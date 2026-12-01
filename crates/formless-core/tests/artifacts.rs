@@ -17,6 +17,14 @@ fn file(dir: &std::path::Path, name: &str, bytes: usize) -> String {
     p.to_string_lossy().into_owned()
 }
 
+struct EmitGateCleanup(std::path::PathBuf);
+
+impl Drop for EmitGateCleanup {
+    fn drop(&mut self) {
+        let _ = std::fs::write(&self.0, "continue");
+    }
+}
+
 #[test]
 fn retention_removes_old_then_oldest_over_the_cap_and_session_deletes_its_own() {
     let dir = std::env::temp_dir().join(format!("fl-art-{}", uuid::Uuid::new_v4()));
@@ -94,9 +102,10 @@ async fn daemon_emit_survives_aged_reconcile_and_registers_complete_output() {
     let store = Store::open(&paths.db_file()).unwrap();
     let session_id = store.create_session(None).unwrap().id;
     let gate = base.join("continue");
+    let gate_cleanup = EmitGateCleanup(gate.clone());
     let gate_js = serde_json::to_string(gate.to_str().unwrap()).unwrap();
     let code = format!(
-        "async function run() {{ emit('early '); while (!fs.exists({gate_js})) await sleep(10); emit('late'); return {{done:true}}; }}"
+        "async function run() {{ emit('early '); let attempts = 0; while (!fs.exists({gate_js}) && attempts < 3000) {{ await sleep(10); attempts++; }} if (!fs.exists({gate_js})) throw new Error('test gate timeout'); emit('late'); return {{done:true}}; }}"
     );
     let capabilities = Capabilities::parse(&[format!("fs:read:{}", base.display())]).unwrap();
     store
@@ -171,6 +180,7 @@ async fn daemon_emit_survives_aged_reconcile_and_registers_complete_output() {
     assert_eq!(std::fs::read_to_string(&rows[0].1).unwrap(), "early late");
     assert_eq!(rows[0].2, 10);
 
+    drop(gate_cleanup);
     drop(daemon);
     drop(store);
     let _ = std::fs::remove_dir_all(base);
