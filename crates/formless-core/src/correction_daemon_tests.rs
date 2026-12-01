@@ -452,6 +452,91 @@ async fn direct_run_script_retention_uses_runtime_completion_without_step_attrib
     assert_eq!(attributed, 1);
 }
 
+#[test]
+fn unrelated_invocation_finish_does_not_apply_its_retention_to_script_wrappers() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let mut cfg = config();
+    cfg.metrics.retention_per_tool = 5;
+    let f = Fixture::new(cfg);
+    let since = chrono::Utc::now().to_rfc3339();
+    for _ in 0..2 {
+        let wrapper = uuid::Uuid::new_v4().to_string();
+        f.daemon
+            .with_store(|st| {
+                st.start_run_script_invocation(&wrapper, &f.session, &f.run, None, "{}")?;
+                st.finish_run_script_invocation(&wrapper, "success", "", "", 0, 5)
+            })
+            .unwrap();
+    }
+    f.daemon
+        .with_store(|st| st.attribute_step_tokens(&f.run, &since, 100, 1, 5))
+        .unwrap();
+    let paths = Paths::from_dirs(f.root.join("data"), f.root.join("config")).unwrap();
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    let attributed: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM invocations
+             WHERE tool_id='builtin:run_script' AND run_id=?1 AND script_step_attributed=1",
+            [&f.run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(attributed, 2);
+    drop(db);
+    let other_tool_id = f
+        .daemon
+        .with_store(|st| {
+            st.create_tool_version(
+                "retention_unrelated",
+                "test",
+                "{}",
+                "{}",
+                "function run(){return null;}",
+                &Capabilities::default(),
+                64,
+                "agent",
+            )
+        })
+        .unwrap()
+        .0
+        .id;
+    let other_invocation = uuid::Uuid::new_v4().to_string();
+    f.daemon
+        .with_store(|st| {
+            st.start_invocation_with_id(
+                &other_invocation,
+                &other_tool_id,
+                1,
+                Some(&f.session),
+                Some(&f.run),
+                None,
+                "{}",
+            )?;
+            st.finish_invocation(
+                &other_invocation,
+                &other_tool_id,
+                "success",
+                "",
+                "{}",
+                "",
+                1,
+                1,
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    let wrappers: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM invocations WHERE tool_id='builtin:run_script' AND run_id=?1",
+            [&f.run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(wrappers, 2);
+}
+
 #[tokio::test]
 async fn terminal_run_cleanup_prunes_unattributed_top_level_script_wrappers() {
     let _env = crate::credential_env::EnvGuard::isolated();

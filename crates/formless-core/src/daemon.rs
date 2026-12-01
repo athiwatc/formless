@@ -9979,13 +9979,28 @@ impl Daemon {
                     )
                 });
                 if run_id == "direct" && parent_inv.is_none() {
-                    if let Err(error) = self.with_store(|st| {
-                        st.mark_direct_script_wrapper_attributed(
-                            &builtin_call_id,
-                            cfg.metrics.retention_per_tool,
-                        )
+                    match self.with_store(|st| {
+                        st.mark_direct_script_wrapper_attributed(&builtin_call_id)
                     }) {
-                        tracing::warn!("could not finalize direct run_script retention: {error:#}");
+                        Ok(()) => match Config::load(&self.paths) {
+                            Ok(current_cfg) => {
+                                if let Err(error) = self.with_store(|st| {
+                                    st.prune_script_wrapper_retention(
+                                        current_cfg.metrics.retention_per_tool,
+                                    )
+                                }) {
+                                    tracing::warn!(
+                                        "could not prune direct run_script wrappers: {error:#}"
+                                    );
+                                }
+                            }
+                            Err(error) => tracing::warn!(
+                                "could not read Tool retention after direct run_script; skipping wrapper pruning: {error:#}"
+                            ),
+                        },
+                        Err(error) => tracing::warn!(
+                            "could not mark direct run_script wrapper for retention: {error:#}"
+                        ),
                     }
                 }
             }
@@ -15883,7 +15898,7 @@ impl Daemon {
         duration_ms: i64,
         cfg: &Config,
     ) {
-        let _ = self.with_store(|st| {
+        match self.with_store(|st| {
             st.finish_invocation(
                 inv_id,
                 &info.id,
@@ -15894,7 +15909,22 @@ impl Daemon {
                 duration_ms,
                 cfg.metrics.retention_per_tool,
             )
-        });
+        }) {
+            Ok(false) => {}
+            Ok(true) => match Config::load(&self.paths) {
+                Ok(current_cfg) => {
+                    if let Err(error) = self.with_store(|st| {
+                        st.prune_script_wrapper_retention(current_cfg.metrics.retention_per_tool)
+                    }) {
+                        tracing::warn!("could not prune completed script wrappers: {error:#}");
+                    }
+                }
+                Err(error) => tracing::warn!(
+                    "could not read Tool retention after Invocation completion; skipping wrapper pruning: {error:#}"
+                ),
+            },
+            Err(error) => tracing::warn!("could not finish Tool Invocation {inv_id}: {error:#}"),
+        }
     }
 
     fn record_data_origin(
