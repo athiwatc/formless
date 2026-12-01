@@ -5281,9 +5281,27 @@ impl Daemon {
                 out["schema_compatibility"] = serde_json::to_value(compatibility)?;
                 Ok(out)
             }
-            Request::ListToolData { id } => Ok(serde_json::to_value(
-                self.with_reader(|st| st.tool_data_namespaces(&id))?,
-            )?),
+            Request::ListToolData { id } => {
+                let namespaces = self.with_store(|st| {
+                    let tool = st
+                        .tool_info(&id)?
+                        .context(RequestFailure::not_found("tool not found"))?;
+                    let namespaces = st.tool_data_namespaces(&id)?;
+                    let entries = namespaces
+                        .iter()
+                        .map(|namespace| namespace.entries.len())
+                        .sum::<usize>();
+                    let detail = crate::secrets::redact(&format!(
+                        "{} namespaces={} entries={entries}",
+                        tool.name,
+                        namespaces.len()
+                    ))
+                    .0;
+                    st.audit("user", "tool.data.list", &detail)?;
+                    Ok(namespaces)
+                })?;
+                Ok(serde_json::to_value(namespaces)?)
+            }
             Request::ShowToolData {
                 id,
                 namespace,
@@ -5292,17 +5310,19 @@ impl Daemon {
             } => {
                 let value = self.with_store(|st| {
                     st.resolve_tool_data_namespace(&id, &namespace)?;
-                    if reveal {
-                        let tool = st
-                            .tool_info(&id)?
-                            .context(RequestFailure::not_found("tool not found"))?;
-                        let safe_key = crate::secrets::redact(&key).0;
-                        st.audit(
-                            "user",
-                            "tool.data.reveal",
-                            &format!("{} {} {safe_key}", tool.name, namespace),
-                        )?;
-                    }
+                    let tool = st
+                        .tool_info(&id)?
+                        .context(RequestFailure::not_found("tool not found"))?;
+                    let safe_key = crate::secrets::redact(&key).0;
+                    let action = if reveal {
+                        "tool.data.reveal"
+                    } else {
+                        "tool.data.show"
+                    };
+                    let detail =
+                        crate::secrets::redact(&format!("{} {} {safe_key}", tool.name, namespace))
+                            .0;
+                    st.audit("user", action, &detail)?;
                     st.tool_data_value(&id, &namespace, &key, reveal)?
                         .ok_or_else(|| anyhow!("Tool data key not found"))
                 })?;
@@ -5338,9 +5358,10 @@ impl Daemon {
                         .ok_or_else(|| anyhow!("namespace not found"))?;
                     if info.shared && !acknowledge_shared {
                         anyhow::bail!(
-                            "clearing shared namespace {} requires acknowledging writers: {}",
+                            "clearing shared namespace {} requires acknowledging recorded writers: {}; possible legacy writers: {}",
                             info.namespace,
-                            info.writers.join(", ")
+                            info.writers.join(", "),
+                            info.potential_writers.join(", ")
                         );
                     }
                     let tool = st
@@ -5350,10 +5371,11 @@ impl Daemon {
                         "user",
                         "tool.data.clear",
                         &format!(
-                            "{} {} writers={}",
+                            "{} {} writers={} possible_legacy_writers={}",
                             tool.name,
                             namespace,
-                            info.writers.join(", ")
+                            info.writers.join(", "),
+                            info.potential_writers.join(", ")
                         ),
                     )?;
                     st.kv_clear(&storage_namespace)
@@ -5388,7 +5410,12 @@ impl Daemon {
                     st.audit(
                         "user",
                         "tool.data.import",
-                        &format!("{} {} entries={}", tool.name, namespace, bundle.values.len()),
+                        &format!(
+                            "{} {} entries={}",
+                            tool.name,
+                            namespace,
+                            bundle.values.len()
+                        ),
                     )?;
                     st.tool_data_import(&id, &namespace, &bundle)
                 })?;

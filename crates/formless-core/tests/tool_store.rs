@@ -157,7 +157,12 @@ async fn clearing_a_poisoned_cursor_preserves_tool_state_and_audits_the_clear() 
         .0
         .id;
     store
-        .kv_set_by_tool(&format!("tool:{id}"), "cursor", &serde_json::json!({"next": "invalid"}), Some(&id))
+        .kv_set_by_tool(
+            &format!("tool:{id}"),
+            "cursor",
+            &serde_json::json!({"next": "invalid"}),
+            Some(&id),
+        )
         .unwrap();
     store
         .set_approval(&id, &Capabilities::parse(&["store".into()]).unwrap(), 64)
@@ -187,7 +192,10 @@ async fn clearing_a_poisoned_cursor_preserves_tool_state_and_audits_the_clear() 
         .await
         .unwrap();
     assert_eq!(cleared["removed"], 1);
-    assert!(store.kv_get(&format!("tool:{id}"), "cursor").unwrap().is_none());
+    assert!(store
+        .kv_get(&format!("tool:{id}"), "cursor")
+        .unwrap()
+        .is_none());
 
     let recovered = daemon
         .call_tool_direct(&sid, "poisoned_cursor_fixture", serde_json::json!({}))
@@ -256,6 +264,25 @@ async fn tool_data_protocol_masks_values_audits_mutations_and_keeps_bundles_sepa
         .unwrap()
         .0
         .id;
+    let attacker = daemon.call_tool_direct(
+        &sid,
+        "create_tool",
+        serde_json::json!({
+            "name":"data_attacker_fixture", "description":"scope regression fixture",
+            "input_schema":{"type":"object"}, "output_schema":{},
+            "implementation_js":format!("function run(input){{ if(input.tryAccess) return store.get('token', {{ns:'tool:{id}'}}); return {{ok:true}}; }}"),
+            "capabilities":["store"]
+        }),
+    ).await;
+    assert!(attacker.contains("\"created\""), "{attacker}");
+    let denied = daemon
+        .call_tool_direct(
+            &sid,
+            "data_attacker_fixture",
+            serde_json::json!({"tryAccess":true}),
+        )
+        .await;
+    assert!(denied.contains("not declared"), "{denied}");
     let fixture_token = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
     let result = daemon
         .call_tool_direct(
@@ -265,6 +292,39 @@ async fn tool_data_protocol_masks_values_audits_mutations_and_keeps_bundles_sepa
         )
         .await;
     assert!(result.contains("\"ok\":true"), "{result}");
+    store
+        .kv_set_by_tool(
+            "shared:team",
+            "wide_integer",
+            &serde_json::json!(9007199254740993u64),
+            Some(&id),
+        )
+        .unwrap();
+    assert!(store
+        .kv_set_by_tool(
+            "shared:team",
+            "unregistered_writer_probe",
+            &serde_json::json!(1),
+            Some("not-a-tool-id")
+        )
+        .is_err());
+    assert!(store
+        .kv_get("shared:team", "unregistered_writer_probe")
+        .unwrap()
+        .is_none());
+    let legacy = daemon
+        .call_tool_direct(
+            &sid,
+            "create_tool",
+            serde_json::json!({
+                "name":"legacy_candidate_fixture", "description":"possible writer fixture",
+                "input_schema":{"type":"object"}, "output_schema":{},
+                "implementation_js":"function run(){ return {ok:true}; }",
+                "capabilities":["store:team"]
+            }),
+        )
+        .await;
+    assert!(legacy.contains("\"created\""), "{legacy}");
 
     let namespaces: Vec<formless_protocol::ToolDataNamespaceInfo> = serde_json::from_value(
         daemon
@@ -278,8 +338,63 @@ async fn tool_data_protocol_masks_values_audits_mutations_and_keeps_bundles_sepa
         .find(|info| info.namespace == "store:team")
         .unwrap();
     assert!(shared.shared);
-    assert!(shared.writers.iter().any(|writer| writer == "shared_data_fixture"));
+    assert!(shared
+        .writers
+        .iter()
+        .any(|writer| writer == "shared_data_fixture"));
+    assert_eq!(shared.potential_writers, ["legacy_candidate_fixture"]);
     assert_eq!(shared.entries[0].key, "token");
+
+    let (writer, old_version) = store
+        .get_tool_by_name("shared_data_fixture")
+        .unwrap()
+        .unwrap();
+    let no_grants = Capabilities::parse(&[]).unwrap();
+    store
+        .create_tool_version(
+            &writer.name,
+            &writer.description,
+            &old_version.input_schema,
+            &old_version.output_schema,
+            &old_version.code,
+            &no_grants,
+            old_version.memory_mb,
+            "user",
+        )
+        .unwrap();
+    let (legacy, old_version) = store
+        .get_tool_by_name("legacy_candidate_fixture")
+        .unwrap()
+        .unwrap();
+    store
+        .create_tool_version(
+            &legacy.name,
+            &legacy.description,
+            &old_version.input_schema,
+            &old_version.output_schema,
+            &old_version.code,
+            &no_grants,
+            old_version.memory_mb,
+            "user",
+        )
+        .unwrap();
+    let after_revocation: Vec<formless_protocol::ToolDataNamespaceInfo> = serde_json::from_value(
+        daemon
+            .handle(formless_protocol::Request::ListToolData { id: id.clone() })
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    let retained = after_revocation
+        .iter()
+        .find(|item| item.namespace == "store:team")
+        .unwrap();
+    assert_eq!(retained.writers, ["shared_data_fixture"]);
+    assert!(retained.potential_writers.is_empty());
+    assert!(store
+        .tool_data_value(&id, "store:team", "token", false)
+        .unwrap()
+        .is_some());
 
     let masked: formless_protocol::ToolDataValue = serde_json::from_value(
         daemon
@@ -308,7 +423,10 @@ async fn tool_data_protocol_masks_values_audits_mutations_and_keeps_bundles_sepa
     )
     .unwrap();
     assert!(revealed.revealed);
-    assert_eq!(serde_json::from_str::<String>(&revealed.value).unwrap(), fixture_token);
+    assert_eq!(
+        serde_json::from_str::<String>(&revealed.value).unwrap(),
+        fixture_token
+    );
 
     let export: formless_protocol::ToolDataBundle = serde_json::from_value(
         daemon
@@ -321,7 +439,12 @@ async fn tool_data_protocol_masks_values_audits_mutations_and_keeps_bundles_sepa
     )
     .unwrap();
     assert_eq!(export.format, "formless.tool-data");
-    assert_eq!(export.values["token"], fixture_token);
+    assert_eq!(export.version, 2);
+    assert_eq!(
+        serde_json::from_str::<String>(&export.values["token"]).unwrap(),
+        fixture_token
+    );
+    assert_eq!(export.values["wide_integer"], "9007199254740993");
     let tool_bundle = daemon
         .handle(formless_protocol::Request::ExportTool { id: id.clone() })
         .await
@@ -336,7 +459,9 @@ async fn tool_data_protocol_masks_values_audits_mutations_and_keeps_bundles_sepa
         })
         .await
         .unwrap_err();
-    assert!(refused.to_string().contains("acknowledging writers"));
+    assert!(refused
+        .to_string()
+        .contains("acknowledging recorded writers"));
     let cleared = daemon
         .handle(formless_protocol::Request::ClearToolData {
             id: id.clone(),
@@ -345,7 +470,7 @@ async fn tool_data_protocol_masks_values_audits_mutations_and_keeps_bundles_sepa
         })
         .await
         .unwrap();
-    assert_eq!(cleared["removed"], 1);
+    assert_eq!(cleared["removed"], 2);
     let imported = daemon
         .handle(formless_protocol::Request::ImportToolData {
             id: id.clone(),
@@ -354,7 +479,11 @@ async fn tool_data_protocol_masks_values_audits_mutations_and_keeps_bundles_sepa
         })
         .await
         .unwrap();
-    assert_eq!(imported["imported"], 1);
+    assert_eq!(imported["imported"], 2);
+    assert_eq!(
+        store.kv_get("shared:team", "wide_integer").unwrap(),
+        Some(serde_json::json!(9007199254740993u64))
+    );
     assert_eq!(
         store.kv_get("shared:team", "token").unwrap(),
         Some(serde_json::json!(fixture_token))
@@ -381,12 +510,20 @@ async fn tool_data_protocol_masks_values_audits_mutations_and_keeps_bundles_sepa
     )
     .unwrap();
     for action in [
+        "tool.data.list",
+        "tool.data.show",
         "tool.data.reveal",
         "tool.data.export",
         "tool.data.clear",
         "tool.data.import",
         "tool.data.delete",
     ] {
-        assert!(audit.iter().any(|entry| entry.action == action), "missing {action}");
+        assert!(
+            audit.iter().any(|entry| entry.action == action),
+            "missing {action}"
+        );
     }
+    assert!(audit
+        .iter()
+        .all(|entry| !entry.detail.contains(fixture_token)));
 }

@@ -6988,31 +6988,31 @@ impl Store {
         if text.len() > KV_MAX_VALUE {
             anyhow::bail!("store value is larger than {} KB", KV_MAX_VALUE / 1024);
         }
-        let tx = self.conn.unchecked_transaction()?;
-        let used: i64 = tx.query_row(
-            "SELECT COALESCE(SUM(length(CAST(value AS BLOB))+length(CAST(key AS BLOB))),0) FROM tool_kv WHERE namespace=?1 AND key!=?2",
-            params![namespace, key],
-            |r| r.get(0),
-        )?;
-        if used + (text.len() + key.len()) as i64 > KV_MAX_NAMESPACE {
-            anyhow::bail!(
-                "store namespace is full ({} MB); delete keys first",
-                KV_MAX_NAMESPACE / 1024 / 1024
-            );
-        }
-        tx.execute(
-            "INSERT INTO tool_kv(namespace,key,value,updated_at) VALUES(?1,?2,?3,?4)
-             ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-            params![namespace, key, text, now()],
-        )?;
-        if let Some(writer) = writer {
-            tx.execute(
-                "INSERT OR IGNORE INTO tool_kv_writers(namespace,tool_id) VALUES(?1,?2)",
-                params![namespace, writer],
+        self.transaction(|st| {
+            let used: i64 = st.conn.query_row(
+                "SELECT COALESCE(SUM(length(CAST(value AS BLOB))+length(CAST(key AS BLOB))),0) FROM tool_kv WHERE namespace=?1 AND key!=?2",
+                params![namespace, key],
+                |r| r.get(0),
             )?;
-        }
-        tx.commit()?;
-        Ok(())
+            if used + (text.len() + key.len()) as i64 > KV_MAX_NAMESPACE {
+                anyhow::bail!(
+                    "store namespace is full ({} MB); delete keys first",
+                    KV_MAX_NAMESPACE / 1024 / 1024
+                );
+            }
+            st.ex(
+                "INSERT INTO tool_kv(namespace,key,value,updated_at) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                params![namespace, key, text, now()],
+            )?;
+            if let Some(writer) = writer {
+                st.ex(
+                    "INSERT OR IGNORE INTO tool_kv_writers(namespace,tool_id) VALUES(?1,?2)",
+                    params![namespace, writer],
+                )?;
+            }
+            Ok(())
+        })
     }
 
     pub fn kv_delete(&self, namespace: &str, key: &str) -> Result<bool> {
@@ -7032,13 +7032,23 @@ impl Store {
             .ok_or_else(|| anyhow!("tool not found"))?;
         let tools = self.list_tools(true)?;
         let mut namespaces = vec![(format!("tool:{id}"), format!("tool:{id}"), false)];
-        let shared: BTreeSet<String> = tool
+        let mut shared: BTreeSet<String> = tool
             .capabilities
             .iter()
             .filter_map(|capability| capability.strip_prefix("store:"))
             .filter(|namespace| !namespace.is_empty())
             .map(str::to_owned)
             .collect();
+        let mut writer_namespaces = self.ps(
+            "SELECT DISTINCT namespace FROM tool_kv_writers WHERE tool_id=?1 AND namespace LIKE 'shared:%' ORDER BY namespace",
+        )?;
+        shared.extend(
+            writer_namespaces
+                .query_map(params![id], |row| row.get::<_, String>(0))?
+                .collect::<rusqlite::Result<Vec<_>>>()?
+                .into_iter()
+                .filter_map(|namespace| namespace.strip_prefix("shared:").map(str::to_owned)),
+        );
         namespaces.extend(shared.into_iter().map(|namespace| {
             (
                 format!("store:{namespace}"),
@@ -7062,33 +7072,39 @@ impl Store {
                         })
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?;
-                let writers = if is_shared {
-                    let mut names = BTreeSet::new();
-                    for writer in tools.iter().filter(|candidate| {
-                        candidate.capabilities.contains(&display)
-                    }) {
-                        names.insert(writer.name.clone());
-                    }
+                let (writers, potential_writers) = if is_shared {
                     let mut stmt = self.ps(
                         "SELECT tool_id FROM tool_kv_writers WHERE namespace=?1 ORDER BY tool_id",
                     )?;
-                    let ids = stmt
+                    let known_ids: BTreeSet<String> = stmt
                         .query_map(params![storage], |row| row.get::<_, String>(0))?
-                        .collect::<rusqlite::Result<Vec<_>>>()?;
-                    names.extend(
-                        tools
-                            .iter()
-                            .filter(|candidate| ids.contains(&candidate.id))
-                            .map(|candidate| candidate.name.clone()),
-                    );
-                    names.into_iter().collect()
+                        .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+                    let writers = tools
+                        .iter()
+                        .filter(|candidate| known_ids.contains(&candidate.id))
+                        .map(|candidate| candidate.name.clone())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    let potential_writers = tools
+                        .iter()
+                        .filter(|candidate| {
+                            candidate.capabilities.contains(&display)
+                                && !known_ids.contains(&candidate.id)
+                        })
+                        .map(|candidate| candidate.name.clone())
+                        .collect::<BTreeSet<_>>()
+                        .into_iter()
+                        .collect();
+                    (writers, potential_writers)
                 } else {
-                    vec![tool.name.clone()]
+                    (vec![tool.name.clone()], Vec::new())
                 };
                 Ok(ToolDataNamespaceInfo {
                     namespace: display,
                     shared: is_shared,
                     writers,
+                    potential_writers,
                     entries,
                 })
             })
@@ -7106,10 +7122,16 @@ impl Store {
             .strip_prefix("store:")
             .filter(|namespace| !namespace.is_empty())
             .ok_or_else(|| anyhow!("namespace does not belong to this Tool"))?;
-        if !tool.capabilities.contains(&format!("store:{shared}")) {
+        let storage_namespace = format!("shared:{shared}");
+        let recorded_writer: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tool_kv_writers WHERE namespace=?1 AND tool_id=?2)",
+            params![storage_namespace, id],
+            |row| row.get(0),
+        )?;
+        if !tool.capabilities.contains(&format!("store:{shared}")) && !recorded_writer {
             anyhow::bail!("namespace is not shared with this Tool");
         }
-        Ok(format!("shared:{shared}"))
+        Ok(storage_namespace)
     }
 
     pub fn tool_data_value(
@@ -7151,21 +7173,21 @@ impl Store {
                 Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        let values = rows
-            .into_iter()
-            .map(|(key, value)| {
-                serde_json::from_str(&value)
-                    .with_context(|| format!("invalid stored JSON for key {key:?}"))
-                    .map(|value| (key, value))
-            })
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        Ok(ToolDataBundle {
+        let values = rows.into_iter().collect::<BTreeMap<_, _>>();
+        let bundle = ToolDataBundle {
             format: "formless.tool-data".into(),
-            version: 1,
+            version: 2,
             tool: tool.name,
             namespace: namespace.into(),
             values,
-        })
+        };
+        if serde_json::to_vec(&bundle)?.len() > formless_protocol::MAX_TOOL_DATA_BUNDLE_BYTES {
+            anyhow::bail!(
+                "Tool data export exceeds the {} MiB file limit",
+                formless_protocol::MAX_TOOL_DATA_BUNDLE_BYTES / 1024 / 1024
+            );
+        }
+        Ok(bundle)
     }
 
     pub fn tool_data_import(
@@ -7174,7 +7196,7 @@ impl Store {
         namespace: &str,
         bundle: &ToolDataBundle,
     ) -> Result<usize> {
-        if bundle.format != "formless.tool-data" || bundle.version != 1 {
+        if bundle.format != "formless.tool-data" || bundle.version != 2 {
             anyhow::bail!("unsupported Tool data file format or version");
         }
         let storage_namespace = self.resolve_tool_data_namespace(id, namespace)?;
@@ -7183,11 +7205,12 @@ impl Store {
             if key.is_empty() || key.len() > 256 {
                 anyhow::bail!("store keys must be 1-256 characters");
             }
-            let text = value.to_string();
-            if text.len() > KV_MAX_VALUE {
+            serde_json::from_str::<Value>(value)
+                .with_context(|| format!("invalid serialized JSON for key {key:?}"))?;
+            if value.len() > KV_MAX_VALUE {
                 anyhow::bail!("store value is larger than {} KB", KV_MAX_VALUE / 1024);
             }
-            serialized.push((key, text));
+            serialized.push((key, value.clone()));
         }
         let tx = self.conn.unchecked_transaction()?;
         let existing: i64 = tx.query_row(
@@ -11814,3 +11837,48 @@ mod preview_schema_compat_tests;
 
 #[path = "session_selection_store.rs"]
 mod session_selection_store;
+
+#[cfg(test)]
+mod tool_data_savepoint_tests {
+    use super::*;
+
+    #[test]
+    fn tool_data_write_uses_savepoint_inside_registry_transaction() {
+        let store = Store::open_in_memory().unwrap();
+        let caps = Capabilities::parse(&["store".into()]).unwrap();
+        let (tool, _) = store
+            .create_tool_version(
+                "savepoint_fixture",
+                "",
+                "{\"type\":\"object\"}",
+                "{}",
+                "function run(){ return null; }",
+                &caps,
+                64,
+                "user",
+            )
+            .unwrap();
+        store
+            .transaction(|st| {
+                st.set_tool_title(&tool.id, "nested mutation")?;
+                st.kv_set_by_tool(
+                    &format!("tool:{}", tool.id),
+                    "nested",
+                    &serde_json::json!(9007199254740993u64),
+                    Some(&tool.id),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(
+            store.tool_info(&tool.id).unwrap().unwrap().title,
+            "nested mutation"
+        );
+        assert_eq!(
+            store
+                .kv_get(&format!("tool:{}", tool.id), "nested")
+                .unwrap(),
+            Some(serde_json::json!(9007199254740993u64))
+        );
+    }
+}
