@@ -396,8 +396,16 @@ pub fn backup(paths: &Paths, store: &Store, keep: usize) -> Result<PathBuf> {
 }
 
 pub(crate) fn create_backup_snapshot(paths: &Paths, source: &Store) -> Result<PathBuf> {
+    create_backup_snapshot_with_compactor(paths, source, Store::vacuum_database)
+}
+
+fn create_backup_snapshot_with_compactor(
+    paths: &Paths,
+    source: &Store,
+    compact: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
     let dest = backup_destination(paths)?;
-    source.backup_incrementally_into(&dest)?;
+    source.backup_incrementally_into(&dest, compact)?;
     crate::backup_verification::verify(paths, &dest)
         .context("verify new backup before retention")?;
     Ok(dest)
@@ -936,6 +944,29 @@ mod tests {
         drop(copied_stats);
         drop(source_stats);
         drop(reader);
+        drop(store);
+        drop(fixture);
+    }
+
+    #[test]
+    fn copied_backup_survives_compaction_failure_for_verification() {
+        let (fixture, paths) = Fixture::new();
+        let store = Store::open(&paths.db_file()).unwrap();
+        let session = store
+            .create_session(Some("compaction failure fixture".into()))
+            .unwrap();
+        let destination = create_backup_snapshot_with_compactor(&paths, &store, |_| {
+            Err(anyhow!("injected no-space VACUUM failure"))
+        })
+        .unwrap_or_else(|error| {
+            panic!("a valid copied database must survive compaction failure: {error:#}")
+        });
+
+        assert!(crate::backup_verification::verified(&paths, &destination).is_some());
+        let copy = Store::open(&destination).unwrap();
+        assert!(copy.get_session(&session.id).unwrap().is_some());
+
+        drop(copy);
         drop(store);
         drop(fixture);
     }

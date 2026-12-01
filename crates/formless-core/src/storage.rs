@@ -4718,7 +4718,11 @@ impl Store {
         Ok(())
     }
 
-    pub(crate) fn backup_incrementally_into(&self, dest: &Path) -> Result<()> {
+    pub(crate) fn backup_incrementally_into(
+        &self,
+        dest: &Path,
+        compact: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
         if dest.exists() {
             return Err(anyhow!(
                 "backup destination already exists: {}",
@@ -4735,17 +4739,23 @@ impl Store {
                     .run_to_completion(128, std::time::Duration::from_millis(10), None)
                     .context("copy incremental database backup")?;
             }
-            Self::vacuum_database(dest).context("compact incremental database backup")?;
             Ok(())
         })();
-        if copied.is_err() {
+        if let Err(error) = copied {
             let _ = std::fs::remove_file(dest);
             for suffix in ["-wal", "-shm", "-journal"] {
                 let sidecar = PathBuf::from(format!("{}{suffix}", dest.display()));
                 let _ = std::fs::remove_file(sidecar);
             }
+            return Err(error);
         }
-        copied
+        if let Err(error) = compact(dest).context("compact incremental database backup") {
+            tracing::warn!(
+                "could not compact incremental database backup {}; retaining copied snapshot: {error:#}",
+                dest.display()
+            );
+        }
+        Ok(())
     }
 
     pub(crate) fn vacuum_database(file: &Path) -> Result<()> {
