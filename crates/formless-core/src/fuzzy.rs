@@ -274,6 +274,17 @@ mod tests {
         );
     }
 
+    #[test]
+    fn ascii_fold_matches_unicode_fallback_for_every_byte() {
+        let ascii: String = (0_u8..=0x7f).map(char::from).collect();
+        let expected = ascii
+            .chars()
+            .enumerate()
+            .flat_map(|(i, ch)| fold_char(ch).map(move |folded| (i, folded)))
+            .collect::<Vec<_>>();
+        assert_eq!(fold(&ascii), expected);
+    }
+
     /// Positions index the original string; NFC and NFD match each other
     /// (#789).
     #[test]
