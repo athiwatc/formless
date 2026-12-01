@@ -288,6 +288,10 @@ fn normalize_failure(error: &str) -> Option<NormalizedFailure> {
         "econnrefused",
         "econnreset",
         "etimedout",
+        "fetch timed out",
+        "fetch connection failed",
+        "operation timed out",
+        "dns resolution for",
         "unreachable",
         "could not resolve",
         "failed to connect",
@@ -795,6 +799,25 @@ mod tests {
         assert_eq!(code.status, "active");
         assert!(!code.environmental);
         assert!(!code.example.contains("/Users/synthetic"));
+    }
+
+    #[test]
+    fn runtime_fetch_timeout_and_dns_diagnostics_hold_their_host() {
+        let errors = [
+            "fetch timed out: DNS resolution for api.example.test exceeded the connection/total deadline (configured tools.fetch_connect_timeout_secs=1s)",
+            "fetch connection failed: error sending request for url (https://api.example.test/items): connection failed",
+            "fetch failed: operation timed out for https://api.example.test/items (reading response body)",
+        ];
+        for error in errors {
+            let normalized = normalize_failure(error).unwrap();
+            assert_eq!(normalized.error_class, "network_unreachable");
+            assert_eq!(normalized.target, "api.example.test", "{error}");
+            assert!(normalized.environmental, "{error}");
+        }
+
+        let unknown_host = normalize_failure("fetch timed out: operation timed out").unwrap();
+        assert_eq!(unknown_host.target, "<unknown host>");
+        assert!(!unknown_host.environmental);
     }
 
     #[test]
