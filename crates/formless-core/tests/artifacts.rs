@@ -93,14 +93,20 @@ async fn daemon_emit_survives_aged_reconcile_and_registers_complete_output() {
     Config::default().save(&paths).unwrap();
     let store = Store::open(&paths.db_file()).unwrap();
     let session_id = store.create_session(None).unwrap().id;
+    let gate = base.join("continue");
+    let gate_js = serde_json::to_string(gate.to_str().unwrap()).unwrap();
+    let code = format!(
+        "async function run() {{ emit('early '); while (!fs.exists({gate_js})) await sleep(10); emit('late'); return {{done:true}}; }}"
+    );
+    let capabilities = Capabilities::parse(&[format!("fs:read:{}", base.display())]).unwrap();
     store
         .create_tool_version(
             "emit_lifecycle",
             "emits while an invocation is active",
             r#"{"type":"object"}"#,
             r#"{"type":"object"}"#,
-            "async function run() { emit('early '); await sleep(3000); emit('late'); return {done:true}; }",
-            &Capabilities::default(),
+            &code,
+            &capabilities,
             64,
             "test",
         )
@@ -117,7 +123,7 @@ async fn daemon_emit_survives_aged_reconcile_and_registers_complete_output() {
     };
     let artifact_dir = paths.data_dir.join("artifacts");
     let emitting_dir = formless_core::artifacts::emitting_dir(&artifact_dir);
-    let emitted_path = match tokio::time::timeout(std::time::Duration::from_secs(2), async {
+    let emitted_path = match tokio::time::timeout(std::time::Duration::from_secs(30), async {
         loop {
             if let Ok(entries) = std::fs::read_dir(&emitting_dir) {
                 if let Some(path) = entries
@@ -139,7 +145,10 @@ async fn daemon_emit_survives_aged_reconcile_and_registers_complete_output() {
             panic!("the invocation did not create its emitting file");
         }
     };
-    std::fs::File::open(&emitted_path)
+    std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(&emitted_path)
         .unwrap()
         .set_times(std::fs::FileTimes::new().set_modified(
             std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600),
@@ -153,6 +162,7 @@ async fn daemon_emit_survives_aged_reconcile_and_registers_complete_output() {
         emitted_path.exists(),
         "active output survives regardless of age"
     );
+    std::fs::write(&gate, "continue").unwrap();
     let (output, ok) = invocation.await.unwrap();
     assert!(ok, "{output}");
     assert!(output.contains("emitted_artifact"), "{output}");

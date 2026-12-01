@@ -576,7 +576,10 @@ mod tests {
         let mut emitted = LiveEmitFile::new(&dir).unwrap();
         emitted.emit("early ", u64::MAX).unwrap();
         let file = emitted.path().to_path_buf();
-        std::fs::File::open(&file)
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&file)
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(
                 std::time::SystemTime::now() - EMIT_ABANDONED - std::time::Duration::from_secs(1),
@@ -590,7 +593,10 @@ mod tests {
         emitted.emit("late", u64::MAX).unwrap();
         let settled = emitted.settle(&dir).unwrap();
         assert_eq!(settled.parent(), Some(dir.as_path()));
-        std::fs::File::open(&settled)
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&settled)
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(
                 std::time::SystemTime::now() - EMIT_ABANDONED - std::time::Duration::from_secs(1),
@@ -621,7 +627,10 @@ mod tests {
         let mut emitted = LiveEmitFile::new(&dir).unwrap();
         emitted.emit("abandoned", u64::MAX).unwrap();
         let path = emitted.path().to_path_buf();
-        std::fs::File::open(&path)
+        std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
             .unwrap()
             .set_times(std::fs::FileTimes::new().set_modified(
                 std::time::SystemTime::now() - EMIT_ABANDONED - std::time::Duration::from_secs(1),
