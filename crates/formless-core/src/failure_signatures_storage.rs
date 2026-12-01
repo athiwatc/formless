@@ -628,7 +628,7 @@ impl Store {
     pub fn failure_signature_invocations(
         &self,
         signature_id: &str,
-        offset: u64,
+        cursor: Option<i64>,
     ) -> Result<formless_protocol::FailureSignatureInvocationPage> {
         let example: Option<String> = self
             .conn
@@ -641,43 +641,47 @@ impl Store {
         let Some(example) = example else {
             return Ok(formless_protocol::FailureSignatureInvocationPage {
                 invocations: Vec::new(),
-                next_offset: None,
+                next_cursor: None,
             });
         };
-        let page_offset = offset.min(i64::MAX as u64);
         let limit = formless_protocol::FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE as i64 + 1;
         let mut statement = self.conn.prepare(
-            "SELECT invocation_id,tool_id,tool_name,session_id,outcome,created_at
-             FROM failure_signature_events WHERE signature_id=?1
-             ORDER BY created_at,id LIMIT ?2 OFFSET ?3",
+            "SELECT id,invocation_id,tool_id,tool_name,session_id,outcome,created_at
+             FROM failure_signature_events WHERE signature_id=?1 AND (?2 IS NULL OR id>?2)
+             ORDER BY id LIMIT ?3",
         )?;
         let rows = statement
-            .query_map(params![signature_id, limit, page_offset as i64], |row| {
-                let outcome: String = row.get(4)?;
-                Ok(FailureSignatureInvocationInfo {
-                    invocation_id: row.get(0)?,
-                    tool_id: row.get(1)?,
-                    tool_name: row.get(2)?,
-                    session_id: row.get(3)?,
-                    error: if outcome == "failure" {
-                        example.clone()
-                    } else {
-                        "Recovered after a matching successful Invocation.".into()
+            .query_map(params![signature_id, cursor, limit], |row| {
+                let outcome: String = row.get(5)?;
+                Ok((
+                    row.get::<_, i64>(0)?,
+                    FailureSignatureInvocationInfo {
+                        invocation_id: row.get(1)?,
+                        tool_id: row.get(2)?,
+                        tool_name: row.get(3)?,
+                        session_id: row.get(4)?,
+                        error: if outcome == "failure" {
+                            example.clone()
+                        } else {
+                            "Recovered after a matching successful Invocation.".into()
+                        },
+                        outcome,
+                        created_at: row.get(6)?,
                     },
-                    outcome,
-                    created_at: row.get(5)?,
-                })
+                ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         let has_more = rows.len() > formless_protocol::FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE;
-        let mut invocations = rows;
-        if has_more {
-            invocations.truncate(formless_protocol::FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE);
-        }
-        let next_offset = has_more.then(|| page_offset + invocations.len() as u64);
+        let next_cursor =
+            has_more.then(|| rows[formless_protocol::FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE - 1].0);
+        let invocations = rows
+            .into_iter()
+            .take(formless_protocol::FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE)
+            .map(|(_, event)| event)
+            .collect();
         Ok(formless_protocol::FailureSignatureInvocationPage {
             invocations,
-            next_offset,
+            next_cursor,
         })
     }
 
@@ -919,21 +923,26 @@ mod tests {
         }
         let signature = store.list_failure_signatures().unwrap().remove(0);
         let first = store
-            .failure_signature_invocations(&signature.id, 0)
+            .failure_signature_invocations(&signature.id, None)
             .unwrap();
         assert_eq!(
             first.invocations.len(),
             formless_protocol::FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE
         );
-        assert_eq!(
-            first.next_offset,
-            Some(formless_protocol::FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE as u64)
-        );
+        assert!(first.next_cursor.is_some());
+        let cursor = first.next_cursor.unwrap();
+        store
+            .conn
+            .execute(
+                "DELETE FROM failure_signature_events WHERE signature_id=?1 AND id<=?2",
+                params![signature.id, cursor],
+            )
+            .unwrap();
         let second = store
-            .failure_signature_invocations(&signature.id, first.next_offset.unwrap())
+            .failure_signature_invocations(&signature.id, Some(cursor))
             .unwrap();
         assert_eq!(second.invocations.len(), 1);
-        assert_eq!(second.next_offset, None);
+        assert_eq!(second.next_cursor, None);
         assert_ne!(
             first.invocations.last().unwrap().invocation_id,
             second.invocations[0].invocation_id
@@ -1157,7 +1166,7 @@ mod tests {
             .unwrap();
         assert_eq!(api.status, "cleared");
         let history = store
-            .failure_signature_invocations(&api.id, 0)
+            .failure_signature_invocations(&api.id, None)
             .unwrap()
             .invocations;
         assert_eq!(
@@ -1181,7 +1190,7 @@ mod tests {
         assert_eq!(other.status, "cleared");
         assert_eq!(
             store
-                .failure_signature_invocations(&other.id, 0)
+                .failure_signature_invocations(&other.id, None)
                 .unwrap()
                 .invocations
                 .iter()
@@ -1304,7 +1313,7 @@ mod tests {
                 .unwrap();
             assert_eq!(signature.status, "cleared");
             assert!(store
-                .failure_signature_invocations(&signature.id, 0)
+                .failure_signature_invocations(&signature.id, None)
                 .unwrap()
                 .invocations
                 .iter()
@@ -1379,7 +1388,7 @@ mod tests {
         assert_eq!(shared.affected_sessions, vec![session_b.clone()]);
         assert_eq!(shared.affected_tools[0].status, "active");
         let history = store
-            .failure_signature_invocations(&shared_id, 0)
+            .failure_signature_invocations(&shared_id, None)
             .unwrap()
             .invocations;
         assert_eq!(history.len(), 1);
@@ -1565,7 +1574,7 @@ mod tests {
         assert_eq!(still_active.status, "active");
         assert!(still_active.affected_tools[0].cleared_at.is_none());
         assert!(store
-            .failure_signature_invocations(&still_active.id, 0)
+            .failure_signature_invocations(&still_active.id, None)
             .unwrap()
             .invocations
             .iter()
@@ -1589,7 +1598,7 @@ mod tests {
         assert_eq!(recovered.status, "cleared");
         assert_eq!(
             store
-                .failure_signature_invocations(&recovered.id, 0)
+                .failure_signature_invocations(&recovered.id, None)
                 .unwrap()
                 .invocations
                 .iter()

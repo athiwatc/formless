@@ -249,7 +249,7 @@
     failureSignatures: [],
     selectedFailureSignature: null,
     failureSignatureInvocations: [],
-    failureSignatureNextOffset: null,
+    failureSignatureNextCursor: null,
     modelStats: [],
     proposals: [],
     settings: null,
@@ -7696,7 +7696,7 @@
     }
     table.append(body);
     detail.append(h("div", { class: "table-wrap" }, table));
-    if (S.failureSignatureNextOffset != null) {
+    if (S.failureSignatureNextCursor != null) {
       detail.append(h("button", {
         class: "btn small",
         type: "button",
@@ -8322,25 +8322,25 @@
   async function selectFailureSignature(id) {
     S.selectedFailureSignature = id;
     S.failureSignatureInvocations = [];
-    S.failureSignatureNextOffset = null;
+    S.failureSignatureNextCursor = null;
     renderFailureSignatures();
-    const page = await act({ type: "list_failure_signature_invocations", signature_id: id, offset: 0 });
+    const page = await act({ type: "list_failure_signature_invocations", signature_id: id, cursor: null });
     if (id !== S.selectedFailureSignature) return;
     if (page && Array.isArray(page.invocations)) {
       S.failureSignatureInvocations = page.invocations;
-      S.failureSignatureNextOffset = page.next_offset ?? null;
+      S.failureSignatureNextCursor = page.next_cursor ?? null;
     }
     renderFailureSignatures();
   }
   async function loadMoreFailureSignatureInvocations() {
     const id = S.selectedFailureSignature;
-    const offset = S.failureSignatureNextOffset;
-    if (!id || offset == null) return;
-    const page = await act({ type: "list_failure_signature_invocations", signature_id: id, offset });
+    const cursor = S.failureSignatureNextCursor;
+    if (!id || cursor == null) return;
+    const page = await act({ type: "list_failure_signature_invocations", signature_id: id, cursor });
     if (id !== S.selectedFailureSignature) return;
     if (page && Array.isArray(page.invocations)) {
       S.failureSignatureInvocations = [...S.failureSignatureInvocations, ...page.invocations];
-      S.failureSignatureNextOffset = page.next_offset ?? null;
+      S.failureSignatureNextCursor = page.next_cursor ?? null;
     }
     renderFailureSignatures();
   }

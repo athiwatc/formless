@@ -1383,11 +1383,11 @@ pub const FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE: usize = 100;
 
 /// A bounded page of redacted Invocation history for a failure signature.
 ///
-/// next_offset is absent when the retained history is exhausted.
+/// next_cursor is the last returned event ID when another page is available.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct FailureSignatureInvocationPage {
     pub invocations: Vec<FailureSignatureInvocationInfo>,
-    pub next_offset: Option<u64>,
+    pub next_cursor: Option<i64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -3465,13 +3465,12 @@ pub enum Request {
     ListFailureSignatures,
     /// Underlying failed and recovery Invocations for one signature. Events
     /// are returned oldest first in pages of
-    /// FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE; use next_offset from the
-    /// response to continue.
+    /// FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE; pass next_cursor to continue.
     ListFailureSignatureInvocations {
         signature_id: String,
-        /// Zero-based history offset; omitted for the first page.
+        /// Exclusive event-ID cursor; omitted for the first page.
         #[serde(default)]
-        offset: u64,
+        cursor: Option<i64>,
     },
     /// Browsers connected through the relay right now (SPEC §12).
     ListRelayClients,
@@ -5931,7 +5930,7 @@ mod failure_signature_history_wire_tests {
     fn invocation_history_request_and_page_round_trip_additively() {
         let request = Request::ListFailureSignatureInvocations {
             signature_id: "sig-a".into(),
-            offset: 100,
+            cursor: Some(100),
         };
         let value = serde_json::to_value(&request).unwrap();
         assert_eq!(
@@ -5939,7 +5938,7 @@ mod failure_signature_history_wire_tests {
             serde_json::json!({
                 "type": "list_failure_signature_invocations",
                 "signature_id": "sig-a",
-                "offset": 100
+                "cursor": 100
             })
         );
         let legacy = serde_json::from_value::<Request>(serde_json::json!({
@@ -5952,12 +5951,12 @@ mod failure_signature_history_wire_tests {
             serde_json::json!({
                 "type": "list_failure_signature_invocations",
                 "signature_id": "sig-a",
-                "offset": 0
+                "cursor": null
             })
         );
         let page = FailureSignatureInvocationPage {
             invocations: Vec::new(),
-            next_offset: Some(200),
+            next_cursor: Some(200),
         };
         assert_eq!(
             serde_json::from_value::<FailureSignatureInvocationPage>(

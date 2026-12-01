@@ -4501,9 +4501,9 @@ impl Daemon {
             }
             Request::ListFailureSignatureInvocations {
                 signature_id,
-                offset,
+                cursor,
             } => Ok(json!(self.with_reader(
-                |st| st.failure_signature_invocations(&signature_id, offset)
+                |st| st.failure_signature_invocations(&signature_id, cursor)
             )?)),
             Request::RunMetrics {
                 limit,
@@ -21992,11 +21992,11 @@ mod failure_signature_history_handler_tests {
         let page = daemon
             .handle_inner(Request::ListFailureSignatureInvocations {
                 signature_id: "missing".into(),
-                offset: 100,
+                cursor: Some(100),
             })
             .await
             .unwrap();
-        assert_eq!(page, json!({"invocations": [], "next_offset": null}));
+        assert_eq!(page, json!({"invocations": [], "next_cursor": null}));
         drop(daemon);
         std::fs::remove_dir_all(root).unwrap();
     }

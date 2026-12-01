@@ -809,9 +809,9 @@ enum ToolsAction {
         /// Show Invocation history for a signature ID or unique prefix
         #[arg(long, value_name = "ID")]
         signature: Option<String>,
-        /// Invocation history offset (use the next_offset printed for the previous page)
-        #[arg(long, default_value_t = 0)]
-        offset: u64,
+        /// Exclusive Invocation event-ID cursor from the previous page
+        #[arg(long)]
+        cursor: Option<i64>,
     },
     /// Switch a Tool off: hidden from the agent and uncallable, nothing else changes
     Disable {
@@ -8807,10 +8807,13 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
         ToolsAction::Failures {
             json,
             signature,
-            offset,
+            cursor,
         } => {
-            if signature.is_none() && offset != 0 {
-                return Err(usage("--offset requires --signature"));
+            if signature.is_none() && cursor.is_some() {
+                return Err(usage("--cursor requires --signature"));
+            }
+            if cursor.is_some_and(|event_id| event_id < 0) {
+                return Err(usage("--cursor must be a nonnegative event ID"));
             }
             let signatures: Vec<formless_protocol::ToolFailureSignatureInfo> =
                 serde_json::from_value(request_once(&paths, Request::ListFailureSignatures)?)?;
@@ -8821,7 +8824,7 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
                         &paths,
                         Request::ListFailureSignatureInvocations {
                             signature_id: entry.id.clone(),
-                            offset,
+                            cursor,
                         },
                     )?)?;
                 if json {
@@ -8844,9 +8847,9 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
                     table.print();
                 }
                 if !json {
-                    if let Some(next_offset) = page.next_offset {
+                    if let Some(next_cursor) = page.next_cursor {
                         println!(
-                            "More history available: rerun with --signature {} --offset {next_offset}.",
+                            "More history available: rerun with --signature {} --cursor {next_cursor}.",
                             entry.id
                         );
                     }

@@ -415,7 +415,7 @@ enum Pending {
     ListFailureSignatures,
     FailureSignatureInvocations {
         signature_id: String,
-        offset: u64,
+        cursor: i64,
     },
     ListProposals,
     UpdateTool,
@@ -1926,7 +1926,7 @@ struct App {
     tool_detail: Option<ToolDetail>,
     failure_signatures: Vec<formless_protocol::ToolFailureSignatureInfo>,
     failure_signature_index: usize,
-    failure_signature_next_page: Option<(String, u64)>,
+    failure_signature_next_page: Option<(String, i64)>,
     /// The Metrics view's range (`METRIC_RANGES`), and per-Tool (calls,
     /// success rate) in it.
     /// The Proposal shown in the pager for review (`a`/`r` decide).
@@ -3759,11 +3759,11 @@ impl App {
                                     .iter()
                                     .find(|info| info.id == signature_id);
                                 self.failure_signature_next_page =
-                                    page.next_offset.map(|offset| (signature_id, offset));
+                                    page.next_cursor.map(|cursor| (signature_id, cursor));
                                 self.pager = Some(failure_signature_pager(
                                     info,
                                     &page.invocations,
-                                    page.next_offset,
+                                    page.next_cursor,
                                 ));
                             }
                         }
@@ -10116,15 +10116,15 @@ impl App {
         // Reviewing a Proposal: decide from the same screen.
         if self.pager.is_some() {
             if key.code == KeyCode::Char('n') {
-                if let Some((signature_id, offset)) = self.failure_signature_next_page.take() {
+                if let Some((signature_id, cursor)) = self.failure_signature_next_page.take() {
                     self.request(
                         Pending::FailureSignatureInvocations {
                             signature_id: signature_id.clone(),
-                            offset,
+                            cursor,
                         },
                         Request::ListFailureSignatureInvocations {
                             signature_id,
-                            offset,
+                            cursor: Some(cursor),
                         },
                     );
                     return;
@@ -10661,11 +10661,11 @@ impl App {
                         self.request(
                             Pending::FailureSignatureInvocations {
                                 signature_id: signature.id.clone(),
-                                offset: 0,
+                                cursor: 0,
                             },
                             Request::ListFailureSignatureInvocations {
                                 signature_id: signature.id.clone(),
-                                offset: 0,
+                                cursor: None,
                             },
                         );
                     }
@@ -18655,7 +18655,7 @@ fn model_metrics_pager(stats: &[formless_protocol::ModelStatInfo], color: bool) 
 fn failure_signature_pager(
     info: Option<&formless_protocol::ToolFailureSignatureInfo>,
     events: &[formless_protocol::FailureSignatureInvocationInfo],
-    next_offset: Option<u64>,
+    next_cursor: Option<i64>,
 ) -> Pager {
     let mut lines = Vec::new();
     if let Some(info) = info {
@@ -18723,9 +18723,9 @@ fn failure_signature_pager(
             lines.push(format!("  {}", truncate_chars(&event.error, 500)));
         }
     }
-    if let Some(offset) = next_offset {
+    if let Some(cursor) = next_cursor {
         lines.push(format!(
-            "More history available · press n for next page (offset {offset})."
+            "More history available · press n for next page (event ID {cursor})."
         ));
     }
     let signature = info
