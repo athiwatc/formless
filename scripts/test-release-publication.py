@@ -423,6 +423,23 @@ class ReleasePublication(unittest.TestCase):
         self.assertIn("group: release-${{ github.ref == 'refs/heads/main' && github.sha || github.ref }}", workflow)
         parts = re.split(r"(?m)^  ([\w-]+):\n", workflow.split("\njobs:\n", 1)[1])
         jobs = dict(zip(parts[1::2], parts[2::2]))
+        build = jobs["build"]
+        self.assertIn(
+            "runs-on: ${{ github.ref == 'refs/heads/main' && matrix.main_os || matrix.os }}",
+            build,
+        )
+        self.assertIn(
+            "os: [self-hosted, macOS, ARM64]\n            main_os: macos-15\n            target: aarch64-apple-darwin",
+            build,
+        )
+        self.assertIn(
+            "os: [self-hosted, macOS, X64]\n            main_os: macos-15-intel\n            target: x86_64-apple-darwin",
+            build,
+        )
+        self.assertIn(
+            "os: windows-latest\n            target: x86_64-pc-windows-msvc",
+            build,
+        )
         desktop = jobs["desktop"]
         self.assertIn("if: github.ref == 'refs/heads/main'", desktop)
         self.assertIn("needs: [build, linux]", desktop)

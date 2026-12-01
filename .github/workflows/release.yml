@@ -53,15 +53,17 @@ jobs:
       matrix:
         include:
           - os: [self-hosted, macOS, ARM64]
+            main_os: macos-15
             target: aarch64-apple-darwin
             suffix: tar.gz
           - os: [self-hosted, macOS, X64]
+            main_os: macos-15-intel
             target: x86_64-apple-darwin
             suffix: tar.gz
           - os: windows-latest
             target: x86_64-pc-windows-msvc
             suffix: zip
-    runs-on: ${{ matrix.os }}
+    runs-on: ${{ github.ref == 'refs/heads/main' && matrix.main_os || matrix.os }}
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
       CARGO_PROFILE_TEST_DEBUG: "0"
