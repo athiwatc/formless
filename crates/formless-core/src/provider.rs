@@ -4120,11 +4120,11 @@ impl Provider {
 /// Whether the configured provider can send image content for `model`.
 pub fn model_sends_images(cfg: &ProviderCfg, model: &str) -> bool {
     let model = cfg.resolve_alias(model);
+    let configured = cfg
+        .model_setting(&cfg.model_meta, &model)
+        .and_then(|meta| meta.vision);
     (!cfg.prompt_tools() || cfg.anthropic())
-        && cfg
-            .model_meta
-            .get(&model)
-            .and_then(|meta| meta.vision)
+        && configured
             .or(cfg.vision)
             .unwrap_or_else(|| is_vision_model(&model))
 }
@@ -4813,6 +4813,39 @@ fn remove_inferred(meta: &mut Value, field: &str) {
     if empty {
         meta.as_object_mut().unwrap().remove("inferred");
     }
+}
+
+/// Whether an ID is one of the built-in canonical model IDs.
+///
+/// `known_model_meta` also infers metadata for model-family guesses; those
+/// guesses are not evidence that an ID exists.
+pub fn is_known_builtin_model_id(id: &str) -> bool {
+    const IDS: &[&str] = &[
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-5",
+        "o1",
+        "o3",
+        "o4",
+        "claude-3-haiku",
+        "claude-3-opus",
+        "claude-3-sonnet",
+        "claude-3-5-haiku",
+        "claude-3-5-sonnet",
+        "claude-3-7-sonnet",
+        "claude-opus-4-0",
+        "claude-opus-4-1",
+        "claude-opus-4-2",
+        "claude-sonnet-5-5",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-3-pro",
+        "gemini-3.8-flash",
+        "deepseek-r1",
+        "qwq",
+    ];
+    let name = id.trim().rsplit('/').next().unwrap_or_default();
+    IDS.iter().any(|known| name.eq_ignore_ascii_case(known))
 }
 
 /// The built-in table: what well-known model families support, by id.
@@ -5604,6 +5637,24 @@ mod breaker_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_metadata_overrides_resolve_aliases() {
+        let mut cfg = crate::config::ProviderCfg::default();
+        cfg.tool_mode = "native".into();
+        cfg.aliases
+            .insert("fast".into(), "custom-image-model".into());
+        cfg.model_meta.insert(
+            "fast".into(),
+            crate::config::ModelMetaCfg {
+                vision: Some(true),
+                ..Default::default()
+            },
+        );
+
+        assert!(super::model_sends_images(&cfg, "fast"));
+        assert!(super::model_sends_images(&cfg, "custom-image-model"));
+    }
+
     #[test]
     fn recovery_diagnostics_ignore_echoed_requests_but_keep_real_protocol_fields() {
         let raw=json!({"error":{"message":"Unknown parameter temperature","param":"temperature","code":"unknown_parameter","request":{"stream_options":{},"input_audio":"unsupported"}},"request":{"stream_options":{},"reasoning_effort":"unsupported","model":"not found"}}).to_string();

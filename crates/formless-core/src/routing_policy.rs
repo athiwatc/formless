@@ -6,6 +6,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Days, Utc};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 /// One model's eligible logical calls or unambiguous whole-role tasks.
 /// `usd` is the total across ALL their physical attempts, or unknown if any
@@ -108,6 +109,28 @@ fn resolved_models(cfg: &ProviderCfg, models: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+fn canonical_stats(cfg: &ProviderCfg, stats: &[Stat]) -> Vec<Stat> {
+    let mut by_model = BTreeMap::<String, Stat>::new();
+    for stat in stats {
+        let model = cfg.resolve_alias(&stat.model);
+        let entry = by_model.entry(model.clone()).or_insert_with(|| Stat {
+            model,
+            total_tokens: Some(0.0),
+            usd: Some(0.0),
+            ..Default::default()
+        });
+        entry.samples += stat.samples;
+        entry.good += stat.good;
+        entry.total_ms += stat.total_ms;
+        entry.total_tokens = entry
+            .total_tokens
+            .zip(stat.total_tokens)
+            .map(|(a, b)| a + b);
+        entry.usd = entry.usd.zip(stat.usd).map(|(a, b)| a + b);
+    }
+    by_model.into_values().collect()
 }
 
 fn routing_subset(cfg: &ProviderCfg, complex: bool) -> (&'static str, &[String]) {
@@ -285,9 +308,10 @@ fn choose(
 }
 pub fn select_auto(cfg: &ProviderCfg, stats: &[Stat], complex: bool) -> Result<Option<Choice>> {
     let (candidates, subset_fallback) = candidates(cfg, complex);
+    let stats = canonical_stats(cfg, stats);
     let mut choice = choose(
         &candidates,
-        stats,
+        &stats,
         cfg.routing_min_samples,
         cfg.routing_quality_bar,
         false,
@@ -302,13 +326,16 @@ pub fn select_auto(cfg: &ProviderCfg, stats: &[Stat], complex: bool) -> Result<O
     Ok(choice)
 }
 pub fn select_task(
+    cfg: &ProviderCfg,
     candidates: &[String],
     stats: &[Stat],
     min: i64,
     bar: f64,
     explore: bool,
 ) -> Result<Option<Choice>> {
-    choose(candidates, stats, min, bar, explore, false)
+    let candidates = resolved_models(cfg, candidates);
+    let stats = canonical_stats(cfg, stats);
+    choose(&candidates, &stats, min, bar, explore, false)
 }
 
 #[cfg(test)]
@@ -338,7 +365,7 @@ mod tests {
             stat("cheap", Some(0.9), 100.0, 1000.0),
         ];
         let main = select_auto(&cfg, &stats, false).unwrap().unwrap();
-        let task = select_task(&cfg.routing_models, &stats, 5, 0.8, false)
+        let task = select_task(&cfg, &cfg.routing_models, &stats, 5, 0.8, false)
             .unwrap()
             .unwrap();
         for choice in [main, task] {
@@ -348,6 +375,39 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("USD"));
+        }
+    }
+    #[test]
+    fn aliases_merge_routing_stats_and_explanation_rows() {
+        let mut cfg = config();
+        cfg.aliases.insert("fast".into(), "middle".into());
+        cfg.aliases.insert("middle".into(), "cheap".into());
+        cfg.routing_models = vec!["fast".into(), "cheap".into()];
+        let stats = [
+            stat("fast", Some(1.0), 10.0, 100.0),
+            stat("cheap", Some(1.0), 20.0, 200.0),
+        ];
+
+        let main = select_auto(&cfg, &stats, false).unwrap().unwrap();
+        let task = select_task(
+            &cfg,
+            &["fast".into(), "cheap".into()],
+            &stats,
+            5,
+            0.8,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+
+        for choice in [main, task] {
+            assert_eq!(choice.model, "cheap");
+            assert_eq!(
+                choice.explanation["candidates"].as_array().unwrap().len(),
+                1
+            );
+            assert_eq!(choice.explanation["candidates"][0]["model"], "cheap");
+            assert_eq!(choice.explanation["candidates"][0]["samples"], 20);
         }
     }
     #[test]
@@ -396,7 +456,7 @@ mod tests {
             select_auto(&cfg, &stats, false).unwrap().unwrap().model,
             "premium"
         );
-        let c = select_task(&cfg.routing_models, &[], 5, 0.8, true)
+        let c = select_task(&cfg, &cfg.routing_models, &[], 5, 0.8, true)
             .unwrap()
             .unwrap();
         assert_eq!(c.model, "premium");
@@ -530,6 +590,6 @@ mod tests {
             "2026-10-02T12:00:00+00:00"
         );
         assert!(window_start(now, 0).is_err());
-        assert!(select_task(&[], &[], 0, 0.8, false).is_err());
+        assert!(select_task(&config(), &[], &[], 0, 0.8, false).is_err());
     }
 }

@@ -555,6 +555,239 @@ fn add_served_model_meta(
     }
 }
 
+fn copy_alias_model_data(
+    provider: &ProviderCfg,
+    meta: &mut std::collections::HashMap<String, Value>,
+    tests: &mut serde_json::Map<String, Value>,
+) {
+    for alias in provider.aliases.keys() {
+        let resolved = provider.resolve_alias(alias);
+        let mut model_meta = meta
+            .get(&resolved)
+            .cloned()
+            .unwrap_or_else(|| crate::provider::known_model_meta(&resolved));
+        if let Some(override_cfg) = provider.model_setting(&provider.model_meta, alias) {
+            crate::provider::apply_model_meta_override(&mut model_meta, override_cfg);
+        }
+        meta.insert(alias.clone(), model_meta);
+        if let Some(test) = tests.get(&resolved).cloned() {
+            tests.insert(alias.clone(), test);
+        }
+    }
+}
+
+fn canonical_model_stats_key(cfg: &Config, model: &str) -> String {
+    let mut targets = std::collections::BTreeSet::new();
+    for provider in std::iter::once(&cfg.provider).chain(cfg.providers.values()) {
+        if provider
+            .aliases
+            .keys()
+            .any(|alias| alias.eq_ignore_ascii_case(model))
+        {
+            targets.insert(provider.resolve_alias(model));
+        }
+    }
+    if targets.len() == 1 {
+        targets
+            .into_iter()
+            .next()
+            .unwrap_or_else(|| model.trim().into())
+    } else {
+        model.trim().into()
+    }
+}
+
+#[cfg(test)]
+mod model_alias_tests {
+    use super::*;
+
+    #[test]
+    fn aliases_receive_target_metadata_and_test_badges() {
+        let provider = ProviderCfg {
+            aliases: [
+                ("fast".into(), "middle".into()),
+                ("middle".into(), "model-x".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let target_meta = json!({"efforts": ["low", "high"]});
+        let target_tests = json!({"passed": true});
+        let mut meta = std::collections::HashMap::from([("model-x".into(), target_meta.clone())]);
+        let mut tests: serde_json::Map<String, Value> = [("model-x".into(), target_tests.clone())]
+            .into_iter()
+            .collect();
+
+        copy_alias_model_data(&provider, &mut meta, &mut tests);
+
+        assert_eq!(meta.get("fast"), Some(&target_meta));
+        assert_eq!(tests.get("fast"), Some(&target_tests));
+    }
+
+    #[tokio::test]
+    async fn list_models_copies_no_effort_metadata_and_test_badges_to_aliases() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("FORMLESS_API_KEY", "fixture-api-key");
+        let root =
+            std::env::temp_dir().join(format!("fl-daemon-list-models-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request).await.unwrap();
+            let body = r#"{"data":[{"id":"custom-real-id"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = Config::default();
+        cfg.provider.base_url = base_url.clone();
+        cfg.provider.model = "fast".into();
+        cfg.provider
+            .aliases
+            .insert("fast".into(), "custom-real-id".into());
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let mut tests = serde_json::Map::new();
+        tests.insert(
+            format!("{base_url} custom-real-id"),
+            json!({"model":"custom-real-id","ok":true}),
+        );
+        std::fs::write(
+            paths.data_dir.join("model_tests.json"),
+            serde_json::to_vec(&tests).unwrap(),
+        )
+        .unwrap();
+
+        let listed = daemon.handle(Request::ListModels).await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!(listed["models"], json!(["custom-real-id"]));
+        assert_eq!(listed["meta"]["fast"], listed["meta"]["custom-real-id"]);
+        assert!(listed["meta"]["fast"].get("efforts").is_none());
+        assert_eq!(listed["tests"]["fast"], listed["tests"]["custom-real-id"]);
+        assert_eq!(listed["tests"]["fast"]["ok"], true);
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn stats_keys_canonicalize_only_unambiguous_aliases() {
+        let mut cfg = Config::default();
+        cfg.provider
+            .aliases
+            .insert("fast".into(), "real-model".into());
+        assert_eq!(canonical_model_stats_key(&cfg, "fast"), "real-model");
+
+        cfg.providers.insert(
+            "other".into(),
+            ProviderCfg {
+                aliases: [("fast".into(), "different-model".into())].into(),
+                ..Default::default()
+            },
+        );
+        assert_eq!(canonical_model_stats_key(&cfg, "fast"), "fast");
+    }
+
+    #[tokio::test]
+    async fn list_providers_rejects_alias_cycles() {
+        let root = std::env::temp_dir().join(format!("fl-daemon-alias-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.provider.aliases.insert("fast".into(), "middle".into());
+        cfg.provider.aliases.insert("middle".into(), "fast".into());
+        std::fs::write(&paths.config_file(), toml::to_string(&cfg).unwrap()).unwrap();
+
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let error = daemon
+            .handle(Request::ListProviders)
+            .await
+            .expect_err("ListProviders must reject an invalid alias cycle");
+        assert!(format!("{error:#}").contains("cycle"), "{error:#}");
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn session_base_and_endpoint_context_resolve_alias_chains() {
+        let root =
+            std::env::temp_dir().join(format!("fl-daemon-alias-context-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let mut cfg = Config::default();
+        cfg.provider.model = "fast".into();
+        cfg.provider.aliases.insert("fast".into(), "middle".into());
+        cfg.provider
+            .aliases
+            .insert("middle".into(), "real-model".into());
+        assert_eq!(
+            daemon.session_base_model("missing-session", &cfg),
+            "real-model"
+        );
+
+        let provider = crate::provider::Provider::with_key(
+            cfg.provider.clone(),
+            String::new(),
+            reqwest::Client::new(),
+        )
+        .with_name("default");
+        daemon.model_windows.lock().unwrap().insert(
+            windows_key(&provider),
+            Ok(std::collections::HashMap::from([(
+                "real-model".into(),
+                64_000,
+            )])),
+        );
+        assert_eq!(
+            daemon.context_window(&provider, "fast").await,
+            (64_000, "endpoint")
+        );
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn model_outcomes_record_alias_and_target_under_one_model_id() {
+        let root =
+            std::env::temp_dir().join(format!("fl-daemon-alias-stats-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let daemon = Daemon::new(paths).unwrap();
+        let mut cfg = Config::default();
+        cfg.provider.aliases.insert("fast".into(), "middle".into());
+        cfg.provider
+            .aliases
+            .insert("middle".into(), "real-model".into());
+
+        daemon.record_model_outcome(&cfg.provider, "fast", true, std::time::Instant::now());
+        daemon.record_model_outcome(
+            &cfg.provider,
+            "real-model",
+            false,
+            std::time::Instant::now(),
+        );
+        let stats = daemon
+            .with_reader(|store| store.list_model_stats())
+            .unwrap();
+
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].model, "real-model");
+        assert_eq!(stats[0].successes, 1);
+        assert_eq!(stats[0].failures, 1);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+}
+
 /// What the daemon's own model calls inside [`counted`] are for, and the
 /// Session/Run they serve ("" when none).
 #[derive(Clone)]
@@ -4052,6 +4285,7 @@ impl Daemon {
             }
             Request::ListProviders => {
                 let cfg = self.config()?;
+                cfg.validate_model_aliases()?;
                 let mut providers = vec![json!({
                     "name": crate::config::DEFAULT_PROVIDER,
                     "base_url": cfg.provider.base_url,
@@ -4071,6 +4305,7 @@ impl Daemon {
             }
             Request::ListModels => {
                 let cfg = self.config()?;
+                cfg.validate_model_aliases()?;
                 let listed = async {
                     let provider = self.provider(&cfg).await?;
                     let (models, windows, meta) = tokio::time::timeout(
@@ -4086,13 +4321,20 @@ impl Daemon {
                         .insert(windows_key(&provider), Ok(windows));
                     Ok::<_, anyhow::Error>((models, meta))
                 };
-                let ((models, mut meta), error) = match listed.await {
+                let ((models, mut meta), mut error) = match listed.await {
                     Ok(m) => (m, None),
                     Err(e) => ((Vec::new(), HashMap::new()), Some(format!("{e:#}"))),
                 };
+                if error.is_none() {
+                    error = cfg
+                        .provider
+                        .validate_aliases(&models)
+                        .err()
+                        .map(|e| format!("{e:#}"));
+                }
                 // Remembered tests for this endpoint's models (SPEC §4.3).
                 let prefix = format!("{} ", cfg.provider.base_url);
-                let tests: serde_json::Map<String, Value> = self
+                let mut tests: serde_json::Map<String, Value> = self
                     .model_tests()
                     .into_iter()
                     .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|m| (m.to_string(), v)))
@@ -4120,11 +4362,14 @@ impl Daemon {
                         .or_else(|| meta.get(model))
                         .cloned()
                         .unwrap_or_else(|| crate::provider::known_model_meta(&resolved));
-                    if let Some(override_cfg) = cfg.provider.model_meta.get(&resolved) {
+                    if let Some(override_cfg) =
+                        cfg.provider.model_setting(&cfg.provider.model_meta, model)
+                    {
                         crate::provider::apply_model_meta_override(&mut model_meta, override_cfg);
                     }
                     meta.insert(model.clone(), model_meta);
                 }
+                copy_alias_model_data(&cfg.provider, &mut meta, &mut tests);
                 Ok(json!({
                     "models": models,
                     "meta": meta,
@@ -5542,6 +5787,7 @@ impl Daemon {
                 self.with_reader(|s| s.list_proposals())?,
             )?),
             Request::ListModelStats { since } => {
+                let cfg = self.config()?;
                 let (stats, usage) = self.with_reader(|s| {
                     let stats = match since.as_deref() {
                         Some(t) => s.model_stats_since(t)?,
@@ -5549,11 +5795,32 @@ impl Daemon {
                     };
                     Ok((stats, s.usage_by_model(since.as_deref())?))
                 })?;
-                let stats: Vec<ModelStatInfo> = stats
-                    .into_iter()
+                let mut stats_by_model = std::collections::BTreeMap::new();
+                for stat in stats {
+                    let model = canonical_model_stats_key(&cfg, &stat.model);
+                    let entry = stats_by_model.entry(model.clone()).or_insert_with(|| {
+                        crate::storage::ModelStat {
+                            model,
+                            ..Default::default()
+                        }
+                    });
+                    entry.successes += stat.successes;
+                    entry.failures += stat.failures;
+                    entry.total_ms += stat.total_ms;
+                }
+                let mut usage_by_model = std::collections::BTreeMap::new();
+                for (model, counts) in usage {
+                    let model = canonical_model_stats_key(&cfg, &model);
+                    let entry = usage_by_model.entry(model).or_insert((0, 0, 0));
+                    entry.0 += counts.0;
+                    entry.1 += counts.1;
+                    entry.2 += counts.2;
+                }
+                let stats: Vec<ModelStatInfo> = stats_by_model
+                    .into_values()
                     .map(|s| {
                         let (prompt, completion, cached) =
-                            usage.get(&s.model).copied().unwrap_or_default();
+                            usage_by_model.get(&s.model).copied().unwrap_or_default();
                         ModelStatInfo {
                             model: s.model,
                             successes: s.successes,
@@ -8168,10 +8435,20 @@ impl Daemon {
             // neutral for routing, but remain real failures in Metrics. Local
             // admission/accounting failures still do not blame a model.
             match &outcome {
-                Ok(result) => self.record_model_outcome(&result.model_used, true, started),
+                Ok(result) => self.record_model_outcome(
+                    provider.settings(),
+                    &result.model_used,
+                    true,
+                    started,
+                ),
                 Err(error) if !cancel.is_cancelled() && is_model_failure(error) => {
                     if let Some(identity) = routing_call.last_sent_identity() {
-                        self.record_model_outcome(&identity.model, false, started);
+                        self.record_model_outcome(
+                            provider.settings(),
+                            &identity.model,
+                            false,
+                            started,
+                        );
                     }
                 }
                 _ => {}
@@ -11442,9 +11719,16 @@ impl Daemon {
         }))
     }
 
-    pub(crate) fn record_model_outcome(&self, model: &str, ok: bool, started: std::time::Instant) {
+    pub(crate) fn record_model_outcome(
+        &self,
+        provider: &ProviderCfg,
+        model: &str,
+        ok: bool,
+        started: std::time::Instant,
+    ) {
         let ms = started.elapsed().as_millis() as i64;
-        let _ = self.with_store(|st| st.record_model_outcome(model, ok, ms));
+        let model = provider.resolve_alias(model);
+        let _ = self.with_store(|st| st.record_model_outcome(&model, ok, ms));
     }
 
     /// The system prompt a Session runs with: snapshotted on its first
@@ -11520,14 +11804,20 @@ impl Daemon {
     fn session_base_model(&self, session_id: &str, cfg: &Config) -> String {
         let (model, _) = self.session_model_effort(session_id, cfg);
         let Some(role) = model.strip_prefix("role:") else {
-            return model;
+            return cfg.provider.resolve_alias(&model);
         };
         match cfg.role(role) {
-            Ok(r) if !r.model.is_empty() => r.model.clone(),
-            Ok(r) => cfg
-                .provider_cfg(r.provider.as_deref())
-                .map(|p| p.model)
-                .unwrap_or_default(),
+            Ok(r) => {
+                let Ok(provider) = cfg.provider_cfg(r.provider.as_deref()) else {
+                    return String::new();
+                };
+                let model = if r.model.is_empty() {
+                    provider.model.clone()
+                } else {
+                    r.model.clone()
+                };
+                provider.resolve_alias(&model)
+            }
             Err(_) => String::new(),
         }
     }
@@ -15562,7 +15852,8 @@ impl Daemon {
     /// (`provider.context_tokens`) (SPEC §11).
     async fn context_window(&self, provider: &Provider, model: &str) -> (u32, &'static str) {
         let cfg = provider.settings();
-        if let Some(n) = cfg.model_context_tokens.get(model) {
+        let model = cfg.resolve_alias(model);
+        if let Some(n) = cfg.model_setting(&cfg.model_context_tokens, &model) {
             return (*n, "configured");
         }
         let key = windows_key(provider);
@@ -15613,7 +15904,7 @@ impl Daemon {
             .unwrap()
             .get(&key)
             .and_then(|w| w.as_ref().ok())
-            .and_then(|w| w.get(model))
+            .and_then(|w| w.get(&model))
         {
             Some(n) => (*n, "endpoint"),
             None => (cfg.context_tokens, "default"),

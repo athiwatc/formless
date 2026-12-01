@@ -700,7 +700,7 @@ async fn real_pending_tool_pins_role_cost_until_last_handle_owner_without_relabe
 }
 
 #[tokio::test]
-async fn selection_keeps_one_pass_aliases_and_admitted_role_identity_without_http() {
+async fn selection_resolves_alias_chains_and_admitted_role_identity_without_http() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::new(&env, Mode::Fallback).await;
     let mut cfg = f.cfg.clone();
@@ -713,12 +713,12 @@ async fn selection_keeps_one_pass_aliases_and_admitted_role_identity_without_htt
         .target(&cfg, &f.sid, Some("first"))
         .await
         .unwrap();
-    assert_eq!(target.model, "second");
+    assert_eq!(target.model, "requested");
     assert_eq!(
         f.daemon()
             .resolve_model_named(&target.model, &cfg, target.provider.name(), false)
             .unwrap(),
-        "second"
+        "requested"
     );
     cfg.roles.insert(
         "worker".into(),
@@ -1001,8 +1001,8 @@ async fn actual_admitted_alias_forecast_and_role_identity_reach_the_same_wire_mo
             .await
             .unwrap();
         assert_eq!(
-            forecast["basis"]["model"], "requested",
-            "raw/default and role aliases resolve exactly once"
+            forecast["basis"]["model"], "agent-model",
+            "raw/default and role alias chains resolve to a fixed point"
         );
         let consent = f
             .daemon()
@@ -1012,7 +1012,7 @@ async fn actual_admitted_alias_forecast_and_role_identity_reach_the_same_wire_mo
             })
             .await
             .unwrap();
-        assert_eq!(consent["basis"]["model"], "requested");
+        assert_eq!(consent["basis"]["model"], "agent-model");
         f.daemon()
             .handle(Request::ConfirmForecast {
                 id: consent["confirmation_id"].as_str().unwrap().into(),
@@ -1030,8 +1030,8 @@ async fn actual_admitted_alias_forecast_and_role_identity_reach_the_same_wire_mo
             .unwrap();
         assert_eq!(
             *f.models.locked(),
-            vec!["requested".to_string()],
-            "admission and Provider serialization must not resolve the frozen model again"
+            vec!["agent-model".to_string()],
+            "admission and Provider serialization must preserve the resolved model"
         );
         f.release.add_permits(1);
         f.idle().await;
@@ -1047,7 +1047,7 @@ async fn actual_admitted_alias_forecast_and_role_identity_reach_the_same_wire_mo
             .daemon()
             .with_reader(|st| st.routing_call_stats(&f.cfg, "default", chrono::Utc::now()))
             .unwrap();
-        assert_eq!(stats[0].model, "requested");
+        assert_eq!(stats[0].model, "agent-model");
         assert_eq!(stats[0].good, 1);
         assert_eq!(stats[0].usd, Some(0.1));
         f.shutdown().await;
@@ -1061,17 +1061,21 @@ async fn scoped_resolved_primary_preserves_independently_aliased_configured_fall
     f.cfg
         .provider
         .aliases
-        .insert("first".into(), "requested".into());
+        .insert("first".into(), "requested-alias".into());
     f.cfg
         .provider
         .aliases
-        .insert("requested".into(), "served".into());
+        .insert("requested-alias".into(), "requested".into());
     f.cfg
         .provider
         .aliases
-        .insert("served".into(), "agent-model".into());
-    // Primary first->requested; configured fallback served->agent-model. A
-    // naive alias-map clear would erase the independent fallback mapping.
+        .insert("served".into(), "fallback-alias".into());
+    f.cfg
+        .provider
+        .aliases
+        .insert("fallback-alias".into(), "agent-model".into());
+    // Resolve the primary and configured fallback chains independently; a
+    // naive alias-map clear would erase the fallback mapping.
     f.cfg.provider.fallback_models = vec!["served".into()];
     f.cfg.save(&f.daemon().paths).unwrap();
     let raw = f.daemon().provider(&f.cfg).await.unwrap();

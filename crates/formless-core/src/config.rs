@@ -1,6 +1,6 @@
 use anyhow::{anyhow, bail, Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
 
 use crate::Paths;
@@ -582,6 +582,20 @@ impl Config {
 
     pub fn provider_cfg(&self, name: Option<&str>) -> Result<ProviderCfg> {
         self.provider_cfg_ref(name).cloned()
+    }
+
+    /// Save-time validation uses the built-in catalog; callers with a provider
+    /// listing pass its IDs to `ProviderCfg::validate_aliases`.
+    pub fn validate_model_aliases(&self) -> Result<()> {
+        self.provider
+            .validate_aliases(&[])
+            .context("invalid aliases for provider default")?;
+        for (name, provider) in &self.providers {
+            provider
+                .validate_aliases(&[])
+                .with_context(|| format!("invalid aliases for provider {name:?}"))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn provider_cfg_ref(&self, name: Option<&str>) -> Result<&ProviderCfg> {
@@ -1495,8 +1509,7 @@ impl ProviderCfg {
             return false;
         }
         let model = self.resolve_alias(model);
-        self.model_audio_input
-            .get(&model)
+        self.model_setting(&self.model_audio_input, &model)
             .copied()
             .or(self.audio_input)
             .unwrap_or_else(|| self.documented_media_default(&model, true))
@@ -1510,8 +1523,7 @@ impl ProviderCfg {
             return false;
         }
         let model = self.resolve_alias(model);
-        self.model_pdf_input
-            .get(&model)
+        self.model_setting(&self.model_pdf_input, &model)
             .copied()
             .or(self.pdf_input)
             .unwrap_or_else(|| self.documented_media_default(&model, false))
@@ -1528,8 +1540,7 @@ impl ProviderCfg {
         }
         let model = self.resolve_alias(model);
         if self
-            .model_audio_input
-            .get(&model)
+            .model_setting(&self.model_audio_input, &model)
             .copied()
             .or(self.audio_input)
             == Some(true)
@@ -1616,21 +1627,67 @@ impl ProviderCfg {
         };
         let mut out: Vec<String> = Vec::new();
         for m in source {
-            let m = m.trim().to_string();
+            let m = self.resolve_alias(m);
             if !m.is_empty() && !m.eq_ignore_ascii_case("auto") && !out.contains(&m) {
                 out.push(m);
             }
         }
         out
     }
-    /// The model id an alias stands for (one level; case-insensitive), or
-    /// `model` itself.
+    /// The final model id an alias chain stands for, or `model` itself.
     pub fn resolve_alias(&self, model: &str) -> String {
-        let m = model.trim();
-        self.aliases
-            .iter()
-            .find(|(k, _)| k.eq_ignore_ascii_case(m))
-            .map_or_else(|| m.to_string(), |(_, v)| v.trim().to_string())
+        self.resolve_alias_checked(model)
+            .unwrap_or_else(|_| model.trim().to_string())
+    }
+
+    pub fn resolve_alias_checked(&self, model: &str) -> Result<String> {
+        let mut current = model.trim().to_string();
+        let mut seen = HashSet::new();
+        loop {
+            if !seen.insert(current.to_ascii_lowercase()) {
+                bail!("provider.aliases contains a cycle involving {current:?}");
+            }
+            let Some((_, target)) = self
+                .aliases
+                .iter()
+                .find(|(alias, _)| alias.eq_ignore_ascii_case(&current))
+            else {
+                return Ok(current);
+            };
+            current = target.trim().to_string();
+        }
+    }
+
+    pub fn validate_aliases(&self, listed_models: &[String]) -> Result<()> {
+        for alias in self.aliases.keys() {
+            if Self::is_auto_model(alias) {
+                bail!("provider.aliases key {alias:?} is reserved for the literal \"auto\"");
+            }
+            if listed_models
+                .iter()
+                .any(|model| model.eq_ignore_ascii_case(alias))
+                || crate::provider::is_known_builtin_model_id(alias)
+            {
+                bail!("provider.aliases key {alias:?} shadows a real model id");
+            }
+            self.resolve_alias_checked(alias)?;
+        }
+        Ok(())
+    }
+
+    pub fn model_setting<'a, T>(
+        &self,
+        settings: &'a HashMap<String, T>,
+        model: &str,
+    ) -> Option<&'a T> {
+        let resolved = self.resolve_alias(model);
+        settings.get(&resolved).or_else(|| {
+            settings
+                .iter()
+                .filter(|(key, _)| self.resolve_alias(key) == resolved)
+                .min_by_key(|(key, _)| *key)
+                .map(|(_, value)| value)
+        })
     }
 
     pub fn is_auto_model(model: &str) -> bool {
@@ -1662,20 +1719,32 @@ impl ProviderCfg {
 
     /// The stored key and price selected by the same fallback lookup.
     pub fn price_entry_for(&self, model: &str) -> Option<(&str, &ModelPrice)> {
+        let resolved = self.resolve_alias(model);
+        let matching_key = || {
+            self.prices
+                .iter()
+                .filter_map(|(key, price)| {
+                    (self.resolve_alias(key) == resolved).then_some((key.as_str(), price))
+                })
+                .min_by_key(|(key, _)| *key)
+        };
         self.prices
-            .get_key_value(model)
+            .get_key_value(&resolved)
+            .map(|(key, price)| (key.as_str(), price))
+            .or_else(matching_key)
             .or_else(|| {
-                let want = bare_model(model);
+                let want = bare_model(&resolved);
                 self.prices
                     .iter()
-                    .filter(|(key, _)| bare_model(key) == want)
+                    .filter_map(|(key, price)| {
+                        (bare_model(&self.resolve_alias(key)) == want)
+                            .then_some((key.as_str(), price))
+                    })
                     .min_by_key(|(key, _)| *key)
             })
-            .map(|(key, price)| (key.as_str(), price))
     }
     pub fn context_for(&self, model: &str) -> u32 {
-        self.model_context_tokens
-            .get(model)
+        self.model_setting(&self.model_context_tokens, model)
             .copied()
             .unwrap_or(self.context_tokens)
     }
@@ -2514,6 +2583,7 @@ impl Config {
     }
 
     fn save_inner(&self, paths: &Paths, discard_setup_draft: bool) -> Result<()> {
+        self.validate_model_aliases()?;
         let file = paths.config_file();
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)?;
@@ -3524,5 +3594,94 @@ mod native_media_capability_tests {
         assert!(c.accepts_pdf_input("claude-opus-5-5"));
         assert!(!c.accepts_pdf_input("claude-mythos-5-1"));
         assert!(!c.accepts_audio_input("claude-opus-5-5"));
+    }
+}
+
+#[cfg(test)]
+mod model_alias_tests {
+    use super::*;
+
+    fn chained_provider() -> ProviderCfg {
+        ProviderCfg {
+            aliases: BTreeMap::from([
+                ("fast".into(), "middle".into()),
+                ("middle".into(), "model-x".into()),
+            ]),
+            routing_models: vec!["fast".into(), "model-x".into(), "middle".into()],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn alias_chains_share_routing_price_and_context_lookups() {
+        let mut provider = chained_provider();
+        provider.prices.insert(
+            "fast".into(),
+            ModelPrice {
+                input: 2.0,
+                ..Default::default()
+            },
+        );
+        provider.model_context_tokens.insert("fast".into(), 32_000);
+
+        assert_eq!(provider.resolve_alias(" FAST "), "model-x");
+        assert_eq!(provider.routing_candidates(), ["model-x"]);
+        assert_eq!(provider.context_for("model-x"), 32_000);
+        assert_eq!(
+            provider.cost_of("model-x", 1_000_000, 0, 0, 0, None),
+            Some(2.0)
+        );
+        assert_eq!(provider.price_entry_for("fast").unwrap().0, "fast");
+    }
+
+    #[test]
+    fn alias_cycles_and_reserved_model_ids_are_configuration_errors() {
+        let mut provider = chained_provider();
+        provider.aliases.insert("model-x".into(), "fast".into());
+        assert!(provider.resolve_alias_checked("fast").is_err());
+        assert!(provider.validate_aliases(&[]).is_err());
+
+        provider.aliases.clear();
+        provider.aliases.insert("auto".into(), "model-x".into());
+        assert!(provider.validate_aliases(&[]).is_err());
+
+        provider.aliases.clear();
+        provider.aliases.insert("gpt-4o".into(), "model-x".into());
+        assert!(provider.validate_aliases(&[]).is_err());
+
+        provider.aliases.clear();
+        provider
+            .aliases
+            .insert("custom-real".into(), "model-x".into());
+        assert!(provider.validate_aliases(&["CUSTOM-REAL".into()]).is_err());
+    }
+
+    #[test]
+    fn inferred_builtin_metadata_does_not_make_a_family_guess_a_real_id() {
+        let mut provider = chained_provider();
+        provider
+            .aliases
+            .insert("gpt-5-custom-alias".into(), "model-x".into());
+
+        assert_eq!(
+            crate::provider::known_model_meta("gpt-5-custom-alias")["source"],
+            "builtin"
+        );
+        assert!(provider.validate_aliases(&[]).is_ok());
+        assert!(crate::provider::is_known_builtin_model_id("openai/gpt-4o"));
+    }
+
+    #[test]
+    fn saving_rejects_invalid_alias_config_before_writing() {
+        let root = std::env::temp_dir().join(format!("fl-model-alias-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.provider.aliases.insert("auto".into(), "model-x".into());
+
+        let result = cfg.save(&paths);
+        let config_was_written = paths.config_file().exists();
+        let _ = std::fs::remove_dir_all(root);
+        assert!(result.is_err());
+        assert!(!config_was_written);
     }
 }

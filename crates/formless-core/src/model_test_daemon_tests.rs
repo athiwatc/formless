@@ -149,20 +149,28 @@ async fn explicit_test_never_credits_a_fallback_or_different_served_model() {
             },
         )
         .unwrap();
-    for (selection, model, stages, mismatch) in [
-        ("alias", "missing", &["stream"][..], false),
-        ("wrong-stream", "wrong-stream", &["stream"][..], true),
+    for (selection, model, stages, mismatch, ok) in [
+        (
+            "alias",
+            "substitute",
+            &["stream", "native"][..],
+            false,
+            true,
+        ),
+        ("wrong-stream", "wrong-stream", &["stream"][..], true, false),
         (
             "wrong-native",
             "wrong-native",
             &["stream", "native"][..],
             true,
+            false,
         ),
         (
             "wrong-prompt",
             "wrong-prompt",
             &["stream", "native", "prompt"][..],
             true,
+            false,
         ),
     ] {
         let result = daemon
@@ -173,17 +181,20 @@ async fn explicit_test_never_credits_a_fallback_or_different_served_model() {
             .await
             .unwrap();
         assert_eq!(result["model"], model, "{result}");
-        assert_eq!(result["ok"], false, "{result}");
+        assert_eq!(result["ok"], ok, "{result}");
         if mismatch {
             assert_eq!(result["served_model"], "substitute");
             assert_eq!(result["tool_calling"], false);
             assert!(result["first_token_ms"].is_null());
-        } else {
+        } else if !ok {
             assert!(result["served_model"].is_null());
             assert!(
                 result["error"].as_str().unwrap().contains("404"),
                 "{result}"
             );
+        } else {
+            assert!(result["served_model"].is_null());
+            assert!(result["error"].is_null());
         }
         let sent = std::mem::take(&mut *requests.locked());
         assert!(
@@ -423,8 +434,8 @@ async fn chained_alias_uses_the_same_background_reservation_and_result_label() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::new(&env, true).await;
     let mut cfg = f.daemon().config().unwrap();
-    // The fixture already maps alias -> model. Keep provider-level alias
-    // behavior unchanged; test only matching reservation/result identities.
+    // The fixture maps alias -> model; add another link to exercise chained
+    // resolution and matching reservation/result identities.
     cfg.provider
         .aliases
         .insert("model".into(), "physical-model".into());
@@ -439,8 +450,8 @@ async fn chained_alias_uses_the_same_background_reservation_and_result_label() {
         .unwrap()
         .unwrap();
     let results = f.daemon().model_tests();
-    assert!(results.contains_key(&format!("{} model", f.base)));
-    assert!(!results.contains_key(&format!("{} physical-model", f.base)));
+    assert!(results.contains_key(&format!("{} physical-model", f.base)));
+    assert!(!results.contains_key(&format!("{} model", f.base)));
     assert_eq!(f.count.load(Ordering::SeqCst), 2);
     assert!(f.daemon().test_new_model(&f.session, "alias").is_none());
     f.selected("alias").await;
@@ -461,7 +472,7 @@ async fn chained_alias_uses_the_same_background_reservation_and_result_label() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(fresh["model"], "model");
+    assert_eq!(fresh["model"], "physical-model");
     assert_eq!(fresh["ok"], true);
     assert_eq!(f.count.load(Ordering::SeqCst), 4);
 }
