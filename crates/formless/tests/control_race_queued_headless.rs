@@ -27,7 +27,10 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::Builder::new().prefix("fl-qh-").tempdir().unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("fl-qh-")
+            .tempdir_in("/tmp")
+            .unwrap();
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
         let paths = Paths::from_dirs(root.path().join("d"), root.path().join("c")).unwrap();
@@ -45,7 +48,13 @@ impl Fixture {
             json!({"type":"message_delta","session_id":session.id,"run_id":"older-run-964","delta":"OLDER_ANSWER_MUST_STAY_OUT"}),
             json!({"type":"run_finished","session_id":session.id,"run_id":"older-run-964","status":"completed"}),
         ].into_iter().map(|value|serde_json::from_value(value).unwrap()).collect();
-        let listener = UnixListener::bind(paths.socket_path()).unwrap();
+        let socket_path = paths.socket_path();
+        assert!(
+            socket_path.starts_with(root.path()),
+            "fixture socket path escaped its temp directory: {}",
+            socket_path.display()
+        );
+        let listener = UnixListener::bind(socket_path).unwrap();
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
