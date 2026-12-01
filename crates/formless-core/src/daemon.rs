@@ -15002,11 +15002,12 @@ impl Daemon {
             let path = emitted
                 .settle(&ops.artifact_dir)
                 .context("could not settle emitted artifact")?;
-            Some((path, emitted.bytes()))
+            let bytes = emitted.bytes();
+            Some((emitted, path, bytes))
         } else {
             None
         };
-        Ok(match outcome {
+        let response = match outcome {
             Ok(out) => {
                 let schema_error = toolreg::compile_schema(&d.output_schema)
                     .map_err(|e| e.to_string())
@@ -15023,7 +15024,7 @@ impl Daemon {
                     res["stage"] = json!("output_validation");
                     res["error"] = json!(e);
                 }
-                if let Some((path, bytes)) = emitted {
+                if let Some((_, path, bytes)) = &emitted {
                     res["emitted"] = json!({"path": path, "bytes": bytes});
                 }
                 self.model_text(session_id, &res, cfg)
@@ -15036,7 +15037,9 @@ impl Daemon {
                 "elapsed_ms": elapsed_ms,
             })
             .to_string(),
-        })
+        };
+        drop(emitted);
+        Ok(response)
     }
 
     #[allow(clippy::too_many_arguments)]

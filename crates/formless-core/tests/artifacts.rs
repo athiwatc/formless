@@ -1,8 +1,15 @@
 //! Artifact retention (SPEC §9.6, §15).
 
-use formless_core::artifacts::{gc, remove_for_session, usage, Collected};
+use formless_core::artifacts::{gc, reconcile, remove_for_session, usage, Collected};
 use formless_core::config::ArtifactsCfg;
-use formless_core::Store;
+use formless_core::daemon::Daemon;
+use formless_core::{Config, Paths, Store};
+use formless_runtime::Capabilities;
+use serde_json::json;
+use std::sync::Arc;
+
+#[path = "support/env.rs"]
+mod credential_env;
 
 fn file(dir: &std::path::Path, name: &str, bytes: usize) -> String {
     let p = dir.join(name);
@@ -76,4 +83,85 @@ fn retention_removes_old_then_oldest_over_the_cap_and_session_deletes_its_own() 
         max_age_days: 0,
     };
     assert_eq!(gc(&store, &off).unwrap(), Collected::default());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn daemon_emit_survives_aged_reconcile_and_registers_complete_output() {
+    let _env = credential_env::EnvGuard::isolated();
+    let base = std::env::temp_dir().join(format!("fl-emit-daemon-{}", uuid::Uuid::new_v4()));
+    let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+    Config::default().save(&paths).unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    let session_id = store.create_session(None).unwrap().id;
+    store
+        .create_tool_version(
+            "emit_lifecycle",
+            "emits while an invocation is active",
+            r#"{"type":"object"}"#,
+            r#"{"type":"object"}"#,
+            "async function run() { emit('early '); await sleep(3000); emit('late'); return {done:true}; }",
+            &Capabilities::default(),
+            64,
+            "test",
+        )
+        .unwrap();
+    let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+    let invocation = {
+        let daemon = daemon.clone();
+        let session_id = session_id.clone();
+        tokio::spawn(async move {
+            daemon
+                .call_tool_direct_outcome(&session_id, "emit_lifecycle", json!({}))
+                .await
+        })
+    };
+    let artifact_dir = paths.data_dir.join("artifacts");
+    let emitting_dir = formless_core::artifacts::emitting_dir(&artifact_dir);
+    let emitted_path = match tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        loop {
+            if let Ok(entries) = std::fs::read_dir(&emitting_dir) {
+                if let Some(path) = entries
+                    .filter_map(Result::ok)
+                    .map(|entry| entry.path())
+                    .find(|path| path.is_file())
+                {
+                    break path;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    {
+        Ok(path) => path,
+        Err(_) => {
+            invocation.abort();
+            panic!("the invocation did not create its emitting file");
+        }
+    };
+    std::fs::File::open(&emitted_path)
+        .unwrap()
+        .set_times(std::fs::FileTimes::new().set_modified(
+            std::time::SystemTime::now() - std::time::Duration::from_secs(8 * 24 * 3600),
+        ))
+        .unwrap();
+
+    let reconciled = reconcile(&store, &artifact_dir, std::time::Duration::ZERO).unwrap();
+
+    assert_eq!(reconciled.orphan_files, 0);
+    assert!(
+        emitted_path.exists(),
+        "active output survives regardless of age"
+    );
+    let (output, ok) = invocation.await.unwrap();
+    assert!(ok, "{output}");
+    assert!(output.contains("emitted_artifact"), "{output}");
+    let rows = store.list_artifacts().unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(std::fs::read_to_string(&rows[0].1).unwrap(), "early late");
+    assert_eq!(rows[0].2, 10);
+
+    drop(daemon);
+    drop(store);
+    let _ = std::fs::remove_dir_all(base);
 }

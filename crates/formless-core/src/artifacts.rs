@@ -231,13 +231,18 @@ impl LiveEmitFile {
     }
 
     pub(crate) fn settle(&mut self, dir: &std::path::Path) -> Result<std::path::PathBuf> {
-        self.settle_with(dir, |from, to| std::fs::rename(from, to))
+        self.settle_with(
+            dir,
+            |from, to| std::fs::rename(from, to),
+            |from, to| std::fs::copy(from, to),
+        )
     }
 
     fn settle_with(
         &mut self,
         dir: &std::path::Path,
         rename: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+        copy: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<u64>,
     ) -> Result<std::path::PathBuf> {
         let settled_key = self
             .path
@@ -249,7 +254,7 @@ impl LiveEmitFile {
         let mut live = live_emits()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let settled = settle_emit_with(dir, &self.path, rename)?;
+        let settled = settle_emit_with(dir, &self.path, rename, copy)?;
         if let Some(settled_key) = settled_key {
             live.remove(&self.active_path);
             live.insert(settled_key.clone());
@@ -273,6 +278,7 @@ fn settle_emit_with(
     dir: &std::path::Path,
     path: &std::path::Path,
     rename: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    copy: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<u64>,
 ) -> Result<std::path::PathBuf> {
     let Some(name) = path.file_name() else {
         return Ok(path.to_path_buf());
@@ -281,7 +287,7 @@ fn settle_emit_with(
     match rename(path, &dest) {
         Ok(()) => Ok(dest),
         Err(rename_error) => {
-            std::fs::copy(path, &dest).with_context(|| {
+            copy(path, &dest).with_context(|| {
                 format!("could not rename emitted artifact ({rename_error}) or copy it to {dest:?}")
             })?;
             tracing::warn!(
@@ -300,7 +306,12 @@ fn settle_emit_with(
 
 /// Move a finished emit file out of [`emitting_dir`] into `dir`.
 pub fn settle_emit(dir: &std::path::Path, path: &std::path::Path) -> Result<std::path::PathBuf> {
-    settle_emit_with(dir, path, |from, to| std::fs::rename(from, to))
+    settle_emit_with(
+        dir,
+        path,
+        |from, to| std::fs::rename(from, to),
+        |from, to| std::fs::copy(from, to),
+    )
 }
 
 /// An inactive, unregistered emit file this old is considered abandoned.
@@ -316,6 +327,9 @@ pub fn reconcile(
     dir: &std::path::Path,
     grace: std::time::Duration,
 ) -> Result<Reconciled> {
+    let live = live_emits()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let rows = store.list_artifacts()?;
     let root = verified_root(Some(dir), crate::artifact_delete::Root::open)?;
     let mut known = std::collections::HashSet::new();
@@ -340,53 +354,48 @@ pub fn reconcile(
             Err(error) => Err(error).context("artifact enumeration uncertain; records retained"),
         }
     }
-    {
-        let live = live_emits()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        for path in entries(&root, std::path::Path::new(""))? {
-            let text = path
-                .to_str()
-                .context("artifact filename encoding is uncertain; records retained")?;
-            let active_path = std::path::absolute(dir.join(&path))
-                .context("artifact path could not be resolved; records retained")?;
-            let Some(meta) = inspect(&root, text)? else {
-                continue;
-            };
-            if known.contains(&meta.identity) || live.contains(&active_path) {
-                continue;
-            }
-            let young = meta
-                .modified()
-                .ok()
-                .and_then(|m| m.elapsed().ok())
-                .is_none_or(|age| age < grace);
-            if !young && remove_verified(&root, text)? {
-                out.orphan_files += 1;
-                out.orphan_bytes = out.orphan_bytes.saturating_add(meta.len());
-            }
+    for path in entries(&root, std::path::Path::new(""))? {
+        let text = path
+            .to_str()
+            .context("artifact filename encoding is uncertain; records retained")?;
+        let active_path = std::path::absolute(dir.join(&path))
+            .context("artifact path could not be resolved; records retained")?;
+        let Some(meta) = inspect(&root, text)? else {
+            continue;
+        };
+        if known.contains(&meta.identity) || live.contains(&active_path) {
+            continue;
         }
-        for path in entries(&root, std::path::Path::new("emitting"))? {
-            let text = path
-                .to_str()
-                .context("artifact filename encoding is uncertain; records retained")?;
-            let active_path = std::path::absolute(dir.join(&path))
-                .context("artifact path could not be resolved; records retained")?;
-            let Some(meta) = inspect(&root, text)? else {
-                continue;
-            };
-            if known.contains(&meta.identity) || live.contains(&active_path) {
-                continue;
-            }
-            let abandoned = meta
-                .modified()
-                .ok()
-                .and_then(|m| m.elapsed().ok())
-                .is_some_and(|age| age > EMIT_ABANDONED.max(grace));
-            if abandoned && remove_verified(&root, text)? {
-                out.orphan_files += 1;
-                out.orphan_bytes = out.orphan_bytes.saturating_add(meta.len());
-            }
+        let young = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_none_or(|age| age < grace);
+        if !young && remove_verified(&root, text)? {
+            out.orphan_files += 1;
+            out.orphan_bytes = out.orphan_bytes.saturating_add(meta.len());
+        }
+    }
+    for path in entries(&root, std::path::Path::new("emitting"))? {
+        let text = path
+            .to_str()
+            .context("artifact filename encoding is uncertain; records retained")?;
+        let active_path = std::path::absolute(dir.join(&path))
+            .context("artifact path could not be resolved; records retained")?;
+        let Some(meta) = inspect(&root, text)? else {
+            continue;
+        };
+        if known.contains(&meta.identity) || live.contains(&active_path) {
+            continue;
+        }
+        let abandoned = meta
+            .modified()
+            .ok()
+            .and_then(|m| m.elapsed().ok())
+            .is_some_and(|age| age > EMIT_ABANDONED.max(grace));
+        if abandoned && remove_verified(&root, text)? {
+            out.orphan_files += 1;
+            out.orphan_bytes = out.orphan_bytes.saturating_add(meta.len());
         }
     }
     // A row is only dropped once its file has had time to appear (another
@@ -597,18 +606,45 @@ mod tests {
     }
 
     #[test]
+    fn dropped_abandoned_live_emit_is_reclaimed() {
+        let dir = std::env::temp_dir().join(format!("fl-emit-abandoned-{}", uuid::Uuid::new_v4()));
+        let store = Store::open_in_memory().unwrap();
+        let mut emitted = LiveEmitFile::new(&dir).unwrap();
+        emitted.emit("abandoned", u64::MAX).unwrap();
+        let path = emitted.path().to_path_buf();
+        std::fs::File::open(&path)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::now() - EMIT_ABANDONED - std::time::Duration::from_secs(1),
+            ))
+            .unwrap();
+
+        drop(emitted);
+        let reconciled = reconcile(&store, &dir, std::time::Duration::ZERO).unwrap();
+
+        assert_eq!(reconciled.orphan_files, 1);
+        assert_eq!(reconciled.orphan_bytes, 9);
+        assert!(!path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn rename_failure_copies_emit_to_artifact_directory() {
         let dir = std::env::temp_dir().join(format!("fl-emit-rename-{}", uuid::Uuid::new_v4()));
         let mut emitted = LiveEmitFile::new(&dir).unwrap();
         emitted.emit("complete output", u64::MAX).unwrap();
         let source = emitted.path().to_path_buf();
         let settled = emitted
-            .settle_with(&dir, |_, _| {
-                Err(std::io::Error::new(
-                    std::io::ErrorKind::PermissionDenied,
-                    "simulated rename failure",
-                ))
-            })
+            .settle_with(
+                &dir,
+                |_, _| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated rename failure",
+                    ))
+                },
+                |from, to| std::fs::copy(from, to),
+            )
             .unwrap();
 
         assert_eq!(settled.parent(), Some(dir.as_path()));
@@ -617,6 +653,38 @@ mod tests {
             std::fs::read_to_string(&settled).unwrap(),
             "complete output"
         );
+        drop(emitted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_and_copy_failure_is_reported_without_losing_source() {
+        let dir = std::env::temp_dir().join(format!("fl-emit-fail-{}", uuid::Uuid::new_v4()));
+        let mut emitted = LiveEmitFile::new(&dir).unwrap();
+        emitted.emit("complete output", u64::MAX).unwrap();
+        let source = emitted.path().to_path_buf();
+        let error = emitted
+            .settle_with(
+                &dir,
+                |_, _| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated rename failure",
+                    ))
+                },
+                |_, _| {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated copy failure",
+                    ))
+                },
+            )
+            .unwrap_err();
+
+        let message = format!("{error:#}");
+        assert!(message.contains("simulated rename failure"), "{message}");
+        assert!(message.contains("simulated copy failure"), "{message}");
+        assert!(source.exists(), "failed fallback retains the source");
         drop(emitted);
         let _ = std::fs::remove_dir_all(&dir);
     }

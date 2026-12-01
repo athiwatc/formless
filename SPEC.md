@@ -3773,6 +3773,12 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
   between writing and recording it) older than an hour is removed, and a
   row whose file is gone is dropped, so usage and retention see the real
   disk. Changes are logged and audited (`artifact.reconcile`).
+- **In-flight emits.** An active `emit` remains protected from reconciliation
+  regardless of file age, including after settlement until its artifact row is
+  recorded. Inactive, unregistered files in `emitting/` are reclaimed after a
+  week. Settlement tries rename first, then copy-and-remove; if the fallback
+  copy or source removal fails, settlement reports an error and the Invocation
+  fails rather than registering an `emitting/` path.
 - **Disk use.** `StorageUsage` (`formless storage [--json]`, TUI
   `/storage`, web Settings → Storage → Disk use) lists the database (and
   roughly what fills it: messages, Invocation logs, Tool versions, file
