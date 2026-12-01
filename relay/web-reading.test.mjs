@@ -314,6 +314,12 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   c.renderRunBanner = () => {};
   c.restoreSessionRunState = () => {};
   c.applySessionLiveState = () => {};
+  c.branchSummaryEvent = () => {};
+  c.scheduleForecast = () => {};
+  c.notifyFor = () => {};
+  c.commitReadingStream = () => {};
+  c.scheduleEventRender = () => {};
+  c.forecastRevision = 0;
   c.autosize = () => {};
   c.refreshAttachmentInventory = () => Promise.resolve();
   c.sessionCacheKey = () => "draft";
@@ -331,7 +337,7 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   c.flushOutbox = () => Promise.resolve();
   c.isRunning = () => false;
   c.sessionSeq = 0;
-  vm.runInContext([fn("sessionLoadNotice"), fn("renderHistory"), fn("renderAll"), asyncFn("openSession")].join("\n"), c);
+  vm.runInContext([fn("sessionLoadNotice"), fn("renderHistory"), fn("renderAll"), asyncFn("openSession"), fn("onEvent")].join("\n"), c);
   const snapshotAnchor = anchor => anchor && ({ top: anchor.top,
     candidates: Array.from(anchor.candidates, ({ id, block, offset }) => ({ id, block, offset })) });
   function record(phase) {
@@ -663,6 +669,29 @@ test("same-session reload preserves expanded Message details and anchor through 
   const loadedRender = trace.findLast(entry => entry.phase === "renderAll-before" && entry.status === "loaded");
   assert.equal(loadedRender.scrollTop, 23400);
   assertBookmark(loadedRender.anchor.candidates[0]);
+});
+
+test("same-session refresh drops cached replies omitted by the snapshot but keeps arrivals during the fetch", async () => {
+  const rows = [
+    { ...rect(0, 80), id: "long-request" },
+    { ...rect(100, 180), id: "discarded-reply" },
+  ];
+  const app = sessionLifecycleFixture({ long: rows }, { top: 40, bottom: 100 });
+  const { c, fixture } = app;
+  c.S.messages = app.messages("long");
+  fixture.replaceRows(rows);
+  c.renderHistory();
+  const reload = c.openSession("long");
+  assert.deepEqual(c.S.messages.map(message => message.id), ["long-request", "discarded-reply"]);
+
+  c.onEvent({ type: "message_appended", session_id: "long", message: {
+    id: "arrived-during-fetch", role: "assistant", seq: 2, content: "new output", meta: "{}", created_at: "2026-11-24T19:01:00Z",
+  } });
+  app.resolve("long", [c.S.messages[0]]);
+  await reload;
+
+  assert.deepEqual(c.S.messages.map(message => message.id), ["long-request", "arrived-during-fetch"]);
+  assert.equal(c.rendered.has("discarded-reply"), false);
 });
 
 test("opening a Session from another view selects and clears it before Chat renders", () => {

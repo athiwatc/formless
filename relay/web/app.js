@@ -8932,6 +8932,7 @@
   }
   async function openSession(id, stay) {
     const sameSession = S.current === id;
+    const cachedMessages = sameSession ? new Map(S.messages.map((message) => [message.id, message])) : new Map();
     const editingMessageId = sameSession ? S.editMessageId : null;
     if (S.current && !S.editMessageId) saveDraft(S.current, $("input").value);
     S.topicFocus = null;
@@ -8996,7 +8997,8 @@
       applySessionLiveState(id, r, snapshot.events);
       const live = S.messages;
       const ids = new Set((r.messages || []).map((m) => m.id));
-      S.messages = (r.messages || []).concat(live.filter((m) => !ids.has(m.id)));
+      S.messages = (r.messages || []).concat(live.filter((message) =>
+        !ids.has(message.id) && cachedMessages.get(message.id) !== message));
       if (!snapshot.events.some((ev) => ev.session_id === id && ["run_started", "run_finished", "run_paused"].includes(ev.type))) {
         S.unfinished = r.unfinished_run || null;
       }
