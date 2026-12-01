@@ -4842,12 +4842,14 @@ pub fn is_known_builtin_model_id(id: &str) -> bool {
         "claude-opus-4-1",
         "claude-opus-4-2",
         "claude-sonnet-5-5",
+        "claude-sonnet-5.5",
         "gemini-2.5-pro",
         "gemini-2.5-flash",
         "gemini-3-pro",
         "gemini-3.8-flash",
         "deepseek-r1",
         "qwq",
+        "llama-3.3-70b-versatile",
     ];
     let name = id.trim().rsplit('/').next().unwrap_or_default();
     IDS.iter().any(|known| name.eq_ignore_ascii_case(known))
@@ -5671,6 +5673,14 @@ mod tests {
 
         assert!(super::model_sends_images(&cfg, "fast"));
         assert!(super::model_sends_images(&cfg, "custom-image-model"));
+    }
+
+    #[test]
+    fn preset_default_model_ids_are_known_builtins() {
+        assert!(super::is_known_builtin_model_id(
+            "anthropic/claude-sonnet-5.5"
+        ));
+        assert!(super::is_known_builtin_model_id("llama-3.3-70b-versatile"));
     }
 
     #[test]
