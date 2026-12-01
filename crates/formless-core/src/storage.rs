@@ -3918,7 +3918,8 @@ impl Store {
         }
         tx.execute(
             "UPDATE invocations SET script_step_attributed=1
-             WHERE tool_id=?1 AND run_id=?2 AND created_at>=?3 AND status!='running'",
+             WHERE tool_id=?1 AND run_id=?2 AND parent_id IS NULL
+               AND created_at>=?3 AND status!='running'",
             params![RUN_SCRIPT_WRAPPER_TOOL_ID, run_id, since],
         )?;
         prune_attributed_script_wrappers(&tx, retention)?;
@@ -7222,6 +7223,54 @@ impl Store {
         )
     }
 
+    pub(crate) fn mark_direct_script_wrapper_attributed(
+        &self,
+        id: &str,
+        retention: usize,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        let marked = tx.execute(
+            "UPDATE invocations SET script_step_attributed=1
+             WHERE id=?1 AND tool_id=?2 AND run_id='direct' AND parent_id IS NULL
+               AND status!='running'",
+            params![id, RUN_SCRIPT_WRAPPER_TOOL_ID],
+        )?;
+        if marked > 0 {
+            prune_attributed_script_wrappers(&tx, retention)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn finalize_script_wrapper_retention_for_run(
+        &self,
+        run_id: &str,
+        retention: usize,
+    ) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE invocations SET script_step_attributed=1
+             WHERE tool_id=?1 AND run_id=?2 AND parent_id IS NULL
+               AND status!='running'",
+            params![RUN_SCRIPT_WRAPPER_TOOL_ID, run_id],
+        )?;
+        prune_attributed_script_wrappers(&tx, retention)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub(crate) fn recover_script_wrapper_retention(&self, retention: usize) -> Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE invocations SET script_step_attributed=1
+             WHERE tool_id=?1 AND status!='running'",
+            params![RUN_SCRIPT_WRAPPER_TOOL_ID],
+        )?;
+        prune_attributed_script_wrappers(&tx, retention)?;
+        tx.commit()?;
+        Ok(())
+    }
+
     /// The daemon allocates identity before a threshold-zero pending handoff, so
     /// lifecycle events and the eventual running row use the same unique ID.
     #[allow(clippy::too_many_arguments)]
@@ -7273,6 +7322,12 @@ impl Store {
             "UPDATE invocations SET status=?2, tag=?3, output=?4, error=?5, duration_ms=?6 WHERE id=?1",
             params![id, status, tag, output, error, duration_ms],
         )?;
+        tx.execute(
+            "UPDATE invocations SET script_step_attributed=1
+             WHERE tool_id=?1 AND parent_id=?2 AND status!='running'",
+            params![RUN_SCRIPT_WRAPPER_TOOL_ID, id],
+        )?;
+        prune_attributed_script_wrappers(&tx, retention)?;
         if tool_id != RUN_SCRIPT_WRAPPER_TOOL_ID {
             prune_invocations(&tx, tool_id, retention)?;
         }

@@ -1179,6 +1179,12 @@ impl Daemon {
             }
         }
         store.mark_orphan_runs_interrupted()?;
+        if !offline {
+            let retention = Config::load(&paths)
+                .map(|cfg| cfg.metrics.retention_per_tool)
+                .unwrap_or_else(|_| Config::default().metrics.retention_per_tool);
+            store.recover_script_wrapper_retention(retention)?;
+        }
         store.recover_topic_workflows()?;
         // Pending handles do not survive a restart; tell each Session's
         // agent instead of leaving a handle that later reads "unknown".
@@ -7163,6 +7169,20 @@ impl Daemon {
             self.record_run_status(&session_id, &run_id, final_status);
         }
         let final_status = self.topic_orchestrator_ended(&session_id, &run_id, final_status);
+        let retention = self
+            .config()
+            .map(|cfg| cfg.metrics.retention_per_tool)
+            .unwrap_or_else(|error| {
+                tracing::warn!("could not read Tool retention during Run cleanup: {error:#}");
+                Config::default().metrics.retention_per_tool
+            });
+        if let Err(error) =
+            self.with_store(|st| st.finalize_script_wrapper_retention_for_run(&run_id, retention))
+        {
+            tracing::warn!(
+                "could not finalize script wrapper retention for Run {run_id}: {error:#}"
+            );
+        }
         // Persist the exact terminal snapshot before a new Run or Resume can
         // acquire this Session, and before any recap event advertises it.
         let changes = self
@@ -9953,6 +9973,16 @@ impl Daemon {
                         cfg.metrics.retention_per_tool,
                     )
                 });
+                if run_id == "direct" && parent_inv.is_none() {
+                    if let Err(error) = self.with_store(|st| {
+                        st.mark_direct_script_wrapper_attributed(
+                            &builtin_call_id,
+                            cfg.metrics.retention_per_tool,
+                        )
+                    }) {
+                        tracing::warn!("could not finalize direct run_script retention: {error:#}");
+                    }
+                }
             }
             let _ = self.with_store(|st| {
                 st.record_builtin_call(&tc.name, session_id, run_id, ok, kind, elapsed_ms)
