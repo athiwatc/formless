@@ -218,6 +218,8 @@
     topics: [],
     mainChat: null,
     topicsAvailable: false,
+    mainBackendSupported: false,
+    mainBackend: null,
     topicsUnsupported: false,
     topicRevision: 0,
     topicFocus: null,
@@ -2430,13 +2432,15 @@
     const attempt = currentTopicAttempt();
     const topic = S.topics.find(item => item.id === S.topicFocus) || topicForSession();
     const pending = S.topics.filter(item => item.source_session_id === S.current && item.status === "pending_approval" && item.id !== topic?.id);
-    root.classList.toggle("hidden", !S.topicsAvailable || !topic && !pending.length);
+    const mainBackend = S.mainBackendSupported && S.mainChat?.id === S.current;
+    root.classList.toggle("hidden", !S.topicsAvailable || !topic && !pending.length && !mainBackend);
     if (!S.topicsAvailable) return;
-    const signature = JSON.stringify([topic, attempt?.id, pending, S.topicBusy, S.topicsError, S.attemptTranscriptError]);
+    const signature = JSON.stringify([topic, attempt?.id, pending, S.topicBusy, S.topicsError, S.attemptTranscriptError, mainBackend, S.mainBackend]);
     if (root.topicSignature === signature) return;
     const control = (label, key, action, primary = false) => h("button", { type: "button", class: "btn small" + (primary ? " primary" : " ghost"),
       disabled: !!S.topicBusy, "data-topic-control": key, onclick: action }, label);
     const children = [];
+    if (mainBackend) children.push(control(S.mainBackend ? "Backend: " + mainBackendLabel(S.mainBackend) : "Main Chat backend", "main-backend", editMainBackend));
     if (topic) {
       children.push(h("div", { class: "topic-summary" }, h("div", { class: "topic-summary-copy" },
         h("div", { class: "topic-eyebrow" }, attempt ? "Harness conversation · read only" : "Topic workflow", topicBadge(topic.status)),
@@ -2516,6 +2520,12 @@
           if (S.channel !== channel || revision !== (S.topicRevision || 0)) return;
           if (!Array.isArray(ping?.features) || !ping.features.includes("topic_orchestration_v2")) {
             throw Object.assign(new Error("Topic orchestration v2 is not supported"), { daemonResponse: true, code: "unsupported" });
+          }
+          S.mainBackendSupported = ping.features.includes("main_chat_backend_v1");
+          S.mainBackend = null;
+          if (S.mainBackendSupported) {
+            await request({ type: "subscribe_main_chat_backend" }).catch(() => {});
+            if (S.channel !== channel || revision !== (S.topicRevision || 0)) return;
           }
         }
         const [main, topics] = await Promise.all([initial ? request({ type: "get_main_chat" }) : S.mainChat, request({ type: "list_topics" })]);
@@ -2642,6 +2652,74 @@
       return options.saveRequest();
     } });
     if (result && S.channel === channel) storeTopic(result);
+  }
+  function mainBackendLabel(backend) {
+    if (backend.kind === "provider") return [backend.name, backend.model, backend.effort].filter(Boolean).join(" · ");
+    if (backend.kind === "harness") return [harnessLabel(backend.harness), backend.acp_agent].filter(Boolean).join(" · ");
+    return "Inherit session model";
+  }
+  async function editMainBackend() {
+    const channel = S.channel;
+    let catalog;
+    try {
+      catalog = await request({ type: "list_main_chat_backends" });
+    } catch (error) {
+      if (channel === S.channel) toast("Could not load Main Chat backends: " + error.message);
+      return;
+    }
+    if (channel !== S.channel || S.current !== S.mainChat?.id) return;
+    const choices = [{ kind: "inherit" }];
+    const select = h("select", { class: "main-backend-select", "aria-label": "Main Chat backend" }, h("option", { value: "0" }, mainBackendLabel(choices[0])));
+    const add = (backend, detail) => {
+      const index = choices.push(backend) - 1;
+      select.append(h("option", { value: String(index) }, mainBackendLabel(backend) + " — " + detail));
+    };
+    for (const provider of catalog.providers) {
+      add({ kind: "provider", name: provider.name }, "Configured model: " + (provider.model || "(enter a model)"));
+    }
+    for (const harness of catalog.harnesses) {
+      const status = !harness.installed ? "Not installed" : harness.signed_in === false ? "Sign in required"
+        : (harness.kind === "acp" ? harness.signed_in == null : !harness.version) ? "Readiness not verified"
+        : harness.signed_in == null ? "Installed; sign-in unknown" : "Ready";
+      add({ kind: "harness", harness: harness.kind, acp_agent: harness.acp_agent ?? null },
+        [status, harness.detail].filter(Boolean).join(" · "));
+    }
+    const selected = catalog.selected;
+    const selectedIndex = choices.findIndex(choice => choice.kind === selected.kind
+      && choice.name === selected.name && choice.harness === selected.harness
+      && (choice.acp_agent ?? null) === (selected.acp_agent ?? null));
+    select.value = String(Math.max(0, selectedIndex));
+    const model = h("input", { type: "text", "aria-label": "Model override", placeholder: "Model override (optional)" });
+    const effort = h("input", { type: "text", "aria-label": "Reasoning effort", placeholder: "Reasoning effort (optional)" });
+    const overrides = h("div", null, model, effort);
+    const update = () => {
+      overrides.hidden = choices[Number(select.value)].kind !== "provider";
+      const saved = Number(select.value) === selectedIndex;
+      model.value = saved ? selected.model || "" : "";
+      effort.value = saved ? selected.effort || "" : "";
+    };
+    select.addEventListener("change", update);
+    update();
+    S.mainBackend = selected;
+    renderTopicContext();
+    const saved = await ask({
+      title: "Main Chat backend",
+      text: "Current: " + mainBackendLabel(selected) + ". Harnesses accept text only and must be ready before sending.",
+      body: h("div", null, select, overrides), ok: "Save backend",
+      saveRequest: () => {
+        if (channel !== S.channel) throw new Error("The daemon connection changed. Reopen the picker.");
+        const backend = { ...choices[Number(select.value)] };
+        if (backend.kind === "provider") {
+          backend.model = model.value.trim() || null;
+          backend.effort = effort.value.trim() || null;
+        }
+        return { type: "set_main_chat_backend", backend };
+      }
+    });
+    if (saved && channel === S.channel) {
+      S.mainBackend = saved;
+      renderTopicContext();
+    }
   }
   async function editTopicContext(topic) {
     const allow = !topic.allow_external_context;
@@ -2792,13 +2870,17 @@
     await openTopic(topic);
   }
 
-  function renderSearch(hits, query) {
+  function renderSearch(hits, query, searchedLatest) {
     const box = $("search-results");
     box.replaceChildren();
     if (hits == null) { box.classList.add("hidden"); return; }
     box.classList.remove("hidden");
     box.append(h("div", { class: "muted", style: "padding:0.25rem 0.5rem;font-size:0.75rem" },
       hits.length + " hit" + (hits.length === 1 ? "" : "s") + " for “" + query + "”"));
+    if (searchedLatest != null) {
+      box.append(h("div", { class: "muted", style: "padding:0.25rem 0.5rem;font-size:0.75rem" },
+        "Searched latest " + searchedLatest + " messages."));
+    }
     const literal = query.trim();
     const words = literal.match(/[\p{Alphabetic}\p{Number}]+/gu);
     const terms = words && new Set(words.map((word) => foldMap(word, foldSearchCharacter).folded).filter(Boolean));
@@ -5064,6 +5146,9 @@
     }
     return retained;
   }
+  function servedModelText(served) {
+    return served && served.name && served.via ? "via " + served.name + " (" + served.via + ")" : "";
+  }
   /** A sub-agent's transcript (GetSubagent) in a dialog. */
   async function showSubagent(id) {
     const r = await act({ type: "get_subagent", id });
@@ -5071,7 +5156,9 @@
     const a = r.subagent || {};
     const body = h("div", { class: "subagent-log" }, (r.messages || []).map((m) => {
       const text = m.tool_calls ? "calls " + m.tool_calls.map((c) => c.function.name + " " + summarizeArgs(c.function.arguments || "")).join(", ") : String(m.content || "");
-      return h("div", { class: "subagent-msg " + m.role }, h("span", { class: "muted" }, m.role), " ", text);
+      const served = m.meta && m.meta.model;
+      const via = servedModelText(served);
+      return h("div", { class: "subagent-msg " + m.role }, h("span", { class: "muted" }, m.role + (via ? " · " + via : "")), " ", text);
     }), a.result ? h("p", null, h("strong", null, "Result: "), a.result) : null);
     await ask({ title: "Sub-agent · " + truncate(a.task || "", 60), text: (a.status || "") + " · " + (a.steps || 0) + " step(s)" + (a.model ? " · " + a.model : ""), body, ok: "Close" });
   }
@@ -7316,6 +7403,13 @@
         h("ul", null, d.attention.map((r) => h("li", null, r)))));
     }
     box.append(metricsBlock(d.metrics));
+    const servedModels = (d.recent_calls || []).flatMap((call) =>
+      (call.served_models || []).map((served) => ({ call, served })));
+    if (servedModels.length) {
+      box.append(h("h3", null, "Recent invocation model use"),
+        h("ul", null, servedModels.map(({ call, served }) =>
+          h("li", null, call.status + " · " + relTime(call.created_at) + " · " + servedModelText(served)))));
+    }
     if (d.example) {
       // A real call: the latest successful Invocation, redacted (SPEC §10.4).
       const pretty = (s) => { try { return JSON.stringify(JSON.parse(s), null, 2); } catch (_) { return s; } };
@@ -8648,7 +8742,13 @@
         if (input.value === memory?.text) return null;
         return { type: "upsert_memory", id: memory?.id, text: input.value };
       } });
-    if (result) { toast(memory ? "Saved" : "Added"); refreshSettings(); }
+    if (result) {
+      const notice = memory ? "Saved" : result.enabled === false
+        ? "Already remembered (disabled); it remains off until you explicitly enable it."
+        : "Added";
+      toast(notice);
+      refreshSettings();
+    }
   }
   async function testProvider(name) {
     toast("Testing " + name + "…");
@@ -9737,6 +9837,7 @@
       const already = mentionAttached[sessionKey] || new Set();
       const fresh = [];
       let attachmentError = "";
+      let failedMention;
       for (const path of mentionsIn(text)) {
         if (toolNames.has(path) || already.has(path)) continue;
         if (!S.daemonOnline || !S.channel) {
@@ -9752,6 +9853,14 @@
         } catch (error) {
           if (/^.+:\+?[0-9]+$/.test(path) || !/^no file/.test(error.message)) {
             note("cannot attach @" + path + ": " + error.message, true);
+            if (S.daemonOnline && !/^no file/.test(error.message)) {
+              if (fresh.length) {
+                failedMention = path;
+                break;
+              }
+              saveCurrentDraft(text);
+              return;
+            }
             if (!S.daemonOnline) attachmentError = "File mentions could not be attached while offline; review before sending.";
           }
         }
@@ -9760,7 +9869,10 @@
         await refreshAttachmentInventory(sid, scope);
         if (S.current === sid && scope === S.storageScope) { saveCurrentDraft(input.value); autosize(); renderChips(); }
         else { attachmentDrafts[sessionCacheKey(scope, sid)] = text; saveCurrentDraft(text); }
-        note("This message attaches " + fresh.join(", ") + " (shown above the box; × removes one). Press Send again to send.");
+        const next = failedMention
+          ? " Fix or remove @" + failedMention + " before sending."
+          : " Press Send again to send.";
+        note("This message attaches " + fresh.join(", ") + " (shown above the box; × removes one)." + next);
         return;
       }
       let forecastPending = false;
@@ -9916,8 +10028,19 @@
     const seq = ++searchSeq;
     q = q.trim();
     if (!q) { renderSearch(null); return; }
-    const hits = await act({ type: "search_sessions", query: q, limit: 50 });
-    if (seq === searchSeq && hits) renderSearch(hits, q);
+    try {
+      const result = await request({ type: "search_sessions_with_scope", query: q, limit: 50 });
+      if (seq === searchSeq) renderSearch(result.hits, q, result.searched_latest);
+    } catch (error) {
+      if (seq !== searchSeq) return;
+      if (error.daemonResponse && error.code === "unsupported") {
+        const hits = await act({ type: "search_sessions", query: q, limit: 50 });
+        if (seq === searchSeq && hits) renderSearch(hits, q);
+      } else {
+        toast(error.message, true);
+        note(error.message, true);
+      }
+    }
   }
 
   function autosize() {
@@ -10073,7 +10196,7 @@
 
   function onEvent(ev) {
     branchSummaryEvent(ev);
-    if (["settings_changed", "registry_changed", "session_updated", "messages_edited", "compaction_notice", "tool_updated", "tool_deleted", "message_appended", "message_complete", "run_started", "run_finished", "run_paused"].includes(ev.type)) {
+    if (["settings_changed", "registry_changed", "main_chat_backend_changed", "session_updated", "messages_edited", "compaction_notice", "tool_updated", "tool_deleted", "message_appended", "message_complete", "run_started", "run_finished", "run_paused"].includes(ev.type)) {
       forecastRevision++;
       scheduleForecast();
     }
@@ -10083,6 +10206,10 @@
     notifyFor(ev);
     const here = ev.session_id === S.current;
     switch (ev.type) {
+      case "main_chat_backend_changed":
+        S.mainBackend = ev.backend;
+        renderTopicContext();
+        break;
       case "deltas_dropped":
         reconcileDropped(ev);
         break;
@@ -10133,12 +10260,14 @@
         return;
       case "comparison_ready":
         if (here) {
+          const modelLabel = (r) => r.served_model && r.served_model.name !== r.model
+            ? r.model + " → " + r.served_model.name + " (via " + r.served_model.via + ")" : r.model;
           const cols = ev.results.map((r) => h("div", { class: "compare-col" },
-            h("h3", null, r.model),
+            h("h3", null, modelLabel(r)),
             h("div", { class: "muted" }, r.status + " · " + uiFixed(r.duration_ms / 1000, 1) + "s · " + r.tokens + " tokens · " + r.steps + " steps" + (r.cost != null ? " · " + uiMoney(r.cost, 4) : "")),
             h("div", { class: "compare-answer" }, markdown(r.answer || "(no answer)")),
             h("button", { class: "btn small", type: "button", onclick: (e) => { closeDialog(e.currentTarget.closest(".backdrop")); openSession(r.session_id); } }, "Continue in this Session")));
-          modal("Compare: " + ev.results.map((r) => r.model).join(" vs "), h("div", { class: "compare" }, cols));
+          modal("Compare: " + ev.results.map(modelLabel).join(" vs "), h("div", { class: "compare" }, cols));
         }
         break;
       case "step_pending":
@@ -10447,7 +10576,15 @@
         if (here) {
           note("sub-agent " + ev.subagent.status + " after " + ev.subagent.steps + " step(s) · click it to read its transcript", ev.subagent.status !== "completed");
           const node = S.liveTools.find((t) => t.subagent === ev.subagent.id);
-          if (node) { node.status = ev.subagent.status === "completed" ? "ok" : "failed"; node.elapsedMs = Date.now() - node.started; }
+          if (node) {
+            if (ev.subagent.model || ev.subagent.served_model) {
+              const served = ev.subagent.served_model;
+              const suffix = served ? " · via " + served.name + " (" + served.via + ")" : "";
+              node.name = "sub-agent (" + (ev.subagent.model || "") + suffix + "): " + truncate(ev.subagent.task, 60);
+            }
+            node.status = ev.subagent.status === "completed" ? "ok" : "failed";
+            node.elapsedMs = Date.now() - node.started;
+          }
           scheduleEventRender({ live: true });
         }
         break;

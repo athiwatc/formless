@@ -3,6 +3,7 @@ mod cli_attach;
 mod cli_commands;
 #[cfg(test)]
 mod cli_help_tests;
+mod cli_main_chat;
 mod cli_mcp_prompts;
 mod cli_mcp_test;
 mod cli_metrics;
@@ -24,6 +25,7 @@ mod cli_session_org;
 mod cli_session_report;
 mod cli_session_templates;
 mod cli_session_usage;
+mod cli_setup;
 mod cli_subagents;
 mod cli_tool_detail;
 mod cli_tool_diff;
@@ -264,6 +266,14 @@ enum Cmd {
         #[arg(long, conflicts_with = "follow")]
         jsonl: bool,
     },
+    /// Configure the backend for the profile's canonical Main Chat
+    #[command(
+        after_help = "Examples:\n  formless main backend show\n  formless main backend set inherit"
+    )]
+    Main {
+        #[command(subcommand)]
+        action: cli_main_chat::Action,
+    },
     /// Print the man page (roff), for packaging: `formless man > formless.1`
     #[command(hide = true)]
     Man,
@@ -483,6 +493,9 @@ enum Cmd {
         #[command(subcommand)]
         action: SessionsAction,
     },
+    /// Accessible line-mode first-time provider setup
+    #[command(after_help = "Examples:\n  formless setup\n  formless --profile work setup")]
+    Setup,
     /// Skills: SKILL.md know-how the agent loads on demand (SPEC §7.10)
     #[command(
         after_help = "Examples:\n  formless skills list\n  formless skills show example-skill"
@@ -537,7 +550,7 @@ enum Cmd {
     },
     /// Check for a newer release, show what changed, and how to upgrade
     #[command(
-        after_help = "Examples:\n  formless update check\n  formless update --check\n  formless update check --json\n\nJSON: {installed, status, newer_releases: [{tag, url, notes}]}. Status is update_available, up_to_date (within the fetched page), or release_check_unavailable (HTTP 404 status). Checks never execute an updater."
+        after_help = "Examples:\n  formless update check\n  formless update --check\n  formless update check --json\n\nJSON: {installed, status, newer_releases: [{tag, url, notes}]}. Status is update_available (newer stable release found), up_to_date (no newer stable release after checking all pages), or release_check_unavailable (HTTP 404 status). Checks never execute an updater."
     )]
     Update {
         #[command(subcommand)]
@@ -2570,6 +2583,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             Ok(())
         }
         Some(Cmd::Modules { action }) => cli_modules::run(&paths, action),
+        Some(Cmd::Main { action }) => cli_main_chat::run(&paths, action),
         Some(Cmd::Memory { action }) => memory_cmd(paths, action),
         Some(Cmd::Runs {
             limit,
@@ -2613,6 +2627,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             Ok(())
         }
         Some(Cmd::Providers { action }) => providers_cmd(paths, action),
+        Some(Cmd::Setup) => cli_setup::run(&paths),
         Some(Cmd::Prices { action }) => match action {
             PricesAction::Import {
                 provider,
@@ -3069,7 +3084,7 @@ fn update_cmd(check: bool, json: bool) -> Result<()> {
         json,
         env!("CARGO_PKG_VERSION"),
         upgrade_command(),
-        || update_http::get("https://api.github.com/repos/athiwatc/formless/releases?per_page=50"),
+        update_http::get_releases,
     )
 }
 
@@ -4725,7 +4740,7 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
                 next: Some(if cfg.provider.oauth() {
                     "formless auth login".into()
                 } else {
-                    "formless (the wizard stores the key), or set FORMLESS_API_KEY".into()
+                    "formless setup, or set FORMLESS_API_KEY".into()
                 }),
                 fix: None,
             });
@@ -5332,6 +5347,13 @@ fn run_headless(
                                     }
                                 }
                             }
+                            summary.served_model = message
+                                .meta
+                                .as_deref()
+                                .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                                .and_then(|meta| {
+                                    serde_json::from_value(meta["model"].clone()).ok()
+                                });
                             final_answer = Some(message.content);
                         }
                     }
@@ -5519,6 +5541,11 @@ fn run_headless(
             summary.line(&status.replace('_', " "), started.elapsed())
         );
     }
+    if !quiet && !matches!(output, RunOutput::Json | RunOutput::JsonlEvents) {
+        if let Some(served) = &summary.served_model {
+            eprintln!("via {} ({})", served.name, served.via);
+        }
+    }
     if policy.has_schema() && code != 0 {
         final_answer = None;
         validated_result = None;
@@ -5584,6 +5611,7 @@ fn run_headless(
                     final_answer.as_deref(),
                     validated_result.as_ref(),
                     run_error.as_deref(),
+                    summary.served_model.as_ref(),
                 )?
             };
             let receipt = formless_core::pipeline::write_result_file(&path, &bytes)?;
@@ -5603,6 +5631,7 @@ fn run_headless(
                 final_answer.as_deref(),
                 validated_result.as_ref(),
                 run_error.as_deref(),
+                summary.served_model.as_ref(),
             )?;
             std::io::stdout().write_all(&bytes)?;
         }
@@ -5647,6 +5676,7 @@ fn headless_preview_request(
 #[derive(Default)]
 struct RunSummary {
     usage: formless_protocol::UsageInfo,
+    served_model: Option<formless_protocol::ServedModelInfo>,
     tools_created: usize,
     tools_used: std::collections::BTreeSet<String>,
 }
@@ -6728,16 +6758,21 @@ fn sessions_cmd(paths: Paths, action: SessionsAction) -> Result<()> {
             cli_subagents::detail(id, json, daemon, &mut std::io::stdout().lock())?;
         }
         SessionsAction::Search { query, limit, json } => {
-            let hits: Vec<formless_protocol::SearchHit> =
-                serde_json::from_value(daemon(Request::SearchSessions {
-                    query: query.clone(),
-                    limit: Some(limit),
-                })?)?;
             if json {
+                let hits: Vec<formless_protocol::SearchHit> =
+                    serde_json::from_value(daemon(Request::SearchSessions {
+                        query,
+                        limit: Some(limit),
+                    })?)?;
                 println!("{}", serde_json::to_string_pretty(&hits)?);
                 return Ok(());
             }
-            print!("{}", session_search_text(&query, limit, &hits));
+            let results: formless_protocol::SearchResults =
+                serde_json::from_value(daemon(Request::SearchSessionsWithScope {
+                    query: query.clone(),
+                    limit: Some(limit),
+                })?)?;
+            print!("{}", scoped_session_search_text(&query, limit, &results));
         }
         SessionsAction::Templates { action } => cli_session_templates::run(&paths, action)?,
         SessionsAction::Archive { id } => set_archived(&paths, &id, true)?,
@@ -7079,6 +7114,19 @@ fn parse_session_search_limit(value: &str) -> std::result::Result<usize, String>
         .ok()
         .filter(|limit| (1..=200).contains(limit))
         .ok_or_else(|| "search limit must be an integer from 1 to 200".into())
+}
+
+fn scoped_session_search_text(
+    query: &str,
+    limit: usize,
+    results: &formless_protocol::SearchResults,
+) -> String {
+    use std::fmt::Write as _;
+    let mut text = session_search_text(query, limit, &results.hits);
+    if let Some(latest) = results.searched_latest {
+        let _ = writeln!(text, "Searched latest {latest} messages.");
+    }
+    text
 }
 
 fn session_search_text(query: &str, limit: usize, hits: &[formless_protocol::SearchHit]) -> String {

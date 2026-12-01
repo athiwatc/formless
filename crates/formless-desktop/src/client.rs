@@ -948,6 +948,7 @@ enum Pending {
         query: String,
     },
     Ping,
+    MainBackendSubscription,
     Subscribe,
     Sessions,
     Snapshot {
@@ -2650,6 +2651,14 @@ impl Engine {
                     }
                 }
                 let changed = match &event {
+                    Event::MainChatBackendChanged { backend } => {
+                        self.updates.push(Update::Topics {
+                            connection: self.connection,
+                            operation: None,
+                            result: Ok(crate::topics::Reply::MainBackendChanged(backend.clone())),
+                        });
+                        None
+                    }
                     Event::SessionUpdated { session } => Some((
                         session.id.as_str(),
                         Some((
@@ -2949,8 +2958,19 @@ impl Engine {
                         .iter()
                         .any(|feature| feature == "future_transcript_attempts_v1")
                 });
+                if result["features"].as_array().is_some_and(|features| {
+                    features
+                        .iter()
+                        .any(|feature| feature == formless_protocol::MAIN_CHAT_BACKEND_FEATURE)
+                }) {
+                    self.request(
+                        Request::SubscribeMainChatBackend,
+                        Pending::MainBackendSubscription,
+                    );
+                }
                 self.subscribe();
             }
+            Pending::MainBackendSubscription => {}
             Pending::Subscribe => {
                 result?;
                 self.ready = true;
@@ -3335,6 +3355,14 @@ impl Engine {
                             .and_then(Value::as_str)
                             .unwrap_or("registry change");
                         format!("Undone: {summary}")
+                    }
+                    Ok(value)
+                        if destination == Destination::Memory
+                            && add.is_some()
+                            && value.get("enabled").and_then(Value::as_bool) == Some(false) =>
+                    {
+                        "Already remembered (disabled); it remains off until you explicitly enable it."
+                            .into()
                     }
                     Ok(value) => match value
                         .get("warning")
@@ -5989,6 +6017,32 @@ mod tests {
             }
             assert_eq!(engine.updates.iter().any(|update| matches!(update, Update::ResourceAdded { destination: Destination::Jobs, text, schedule } if text == "Review" && schedule == "bad schedule")), success);
         }
+    }
+
+    #[test]
+    fn disabled_memory_duplicate_reports_that_it_remains_off() {
+        let mut engine = ready();
+        engine.command(Command::Manage {
+            destination: Destination::Memory,
+            request: Request::UpsertMemory {
+                id: None,
+                text: Some("User prefers concise answers.".into()),
+                scope: None,
+                enabled: None,
+            },
+            label: "add memory".into(),
+        });
+        let outgoing = engine.outgoing.pop_front().unwrap();
+        respond(
+            &mut engine,
+            outgoing.id,
+            json!({"id":"m","text":"User prefers concise answers.","enabled":false}),
+        );
+        assert!(engine.updates.iter().any(|update| matches!(
+            update,
+            Update::ManagementNotice { destination: Destination::Memory, notice }
+                if notice == "Already remembered (disabled); it remains off until you explicitly enable it."
+        )));
     }
 
     #[test]

@@ -60,7 +60,7 @@ use crossterm::terminal::{
 };
 use crossterm::ExecutableCommand;
 use formless_core::auth::has_provider_credential;
-use formless_core::config::{save_api_key, Config};
+use formless_core::config::Config;
 use formless_core::daemon::ensure_daemon;
 use formless_core::onboarding::{load as load_seen, Seen};
 use formless_core::provider::{list_models_blocking, probe_blocking, ProbeResult};
@@ -236,6 +236,7 @@ impl View {
 
 #[derive(Clone, PartialEq)]
 enum Pending {
+    MainBackendSubscription,
     QuestionAnswer {
         question: OpenQuestion,
         index: usize,
@@ -358,6 +359,8 @@ enum Pending {
         generation: u64,
         open: bool,
     },
+    MainBackendCatalog,
+    MainBackendSaved,
     TopicList {
         generation: u64,
     },
@@ -474,6 +477,7 @@ enum Pending {
     ProposalDiff,
     /// Apply, reject or roll back a Proposal: the answer is a note (errors already are).
     ProposalDecision,
+    Remember,
     Usage,
     RunToolInput,
     RunTool,
@@ -1335,6 +1339,8 @@ struct PendingStep {
     step_id: String,
     tool_name: String,
     arguments: String,
+    /// The last edit sent, kept so a rejected edit can be fixed and resent.
+    draft: Option<String>,
     index: usize,
     count: usize,
 }
@@ -1657,7 +1663,12 @@ fn subagent_line(m: &serde_json::Value) -> String {
         ),
         None => m["content"].as_str().unwrap_or_default().replace('\n', " "),
     };
-    format!("  [{role}] {}", truncate_chars(&text, 120))
+    let served = m["meta"]["model"]["name"]
+        .as_str()
+        .zip(m["meta"]["model"]["via"].as_str())
+        .map(|(name, via)| format!(" · via {name} ({via})"))
+        .unwrap_or_default();
+    format!("  [{role}] {}{served}", truncate_chars(&text, 120))
 }
 
 /// Identifies a rendered streaming prefix without hashing all of it: the
@@ -1749,6 +1760,20 @@ fn memory_activity_note(memory: &formless_protocol::MemoryInfo) -> String {
         if memory.enabled { "" } else { ", off" },
         plain::display_text(&memory.text),
     )
+}
+
+fn memory_remember_notice(result: &serde_json::Value) -> String {
+    let text = result
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("memory");
+    if result.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) {
+        format!(
+            "already remembered (disabled): {text} — it remains off until you explicitly enable it"
+        )
+    } else {
+        format!("remembered: {text}")
+    }
 }
 
 /// Borrow this Session's user payloads; collecting the iterator copies only
@@ -2507,13 +2532,18 @@ impl App {
 
     /// Answer the call waiting in step mode.
     fn step_decide(&mut self, action: &str, arguments: Option<String>) {
-        let Some(step) = self.step.clone() else {
+        let Some(step_id) = self.step.as_mut().map(|step| {
+            if action == "edit" {
+                step.draft = arguments.clone();
+            }
+            step.step_id.clone()
+        }) else {
             return;
         };
         self.request(
             Pending::StepDecision,
             Request::StepDecision {
-                step_id: step.step_id,
+                step_id,
                 action: action.into(),
                 arguments,
             },
@@ -3448,7 +3478,9 @@ impl App {
                         self.notes
                             .push(format!("daemon: {}", error.clone().unwrap_or_default()));
                         if matches!(kind, Pending::MentionAttach) {
-                            self.mention_attached();
+                            self.interrupt_attachment_send(
+                                "Attachment failed; the message was not sent.",
+                            );
                         }
                         if matches!(kind, Pending::SaveSetting) {
                             if let Some(key) = self.settings_saving.take() {
@@ -3478,6 +3510,7 @@ impl App {
                         continue;
                     };
                     match kind {
+                        Pending::MainBackendSubscription => {}
                         Pending::ProviderRetry { .. } => {
                             unreachable!("retry acknowledgements handled above")
                         }
@@ -3485,6 +3518,8 @@ impl App {
                             unreachable!("approval acknowledgements handled above")
                         }
                         Pending::TopicCapability { .. }
+                        | Pending::MainBackendCatalog
+                        | Pending::MainBackendSaved
                         | Pending::TopicMain { .. }
                         | Pending::TopicList { .. }
                         | Pending::TopicGet { .. }
@@ -3658,10 +3693,14 @@ impl App {
                                 }
                             }
                         }
-                        Pending::SearchSessions { context, .. } => {
-                            if let Ok(v) = serde_json::from_value::<Vec<SearchHit>>(result) {
-                                self.notes.push(format!("{} search hit(s)", v.len()));
-                                self.search_hits = v;
+                        Pending::SearchSessions { mut context, .. } => {
+                            if let Ok(results) =
+                                serde_json::from_value::<formless_protocol::SearchResults>(result)
+                            {
+                                self.notes
+                                    .push(format!("{} search hit(s)", results.hits.len()));
+                                self.search_hits = results.hits;
+                                context.searched_latest = results.searched_latest;
                                 self.search_context = Some(context);
                                 self.search_idx = 0;
                                 self.open_view(View::Search);
@@ -5287,6 +5326,7 @@ impl App {
                                 None => format!("no step limit for {which}"),
                             });
                         }
+                        Pending::Remember => self.notes.push(memory_remember_notice(&result)),
                         Pending::RunControl => match result["abandoned"].as_bool() {
                             Some(true) => self.notes.push("abandoned the interrupted run".into()),
                             Some(false) => self.notes.push("nothing to abandon".into()),
@@ -6052,6 +6092,7 @@ impl App {
         if matches!(
             &ev,
             Event::SettingsChanged
+                | Event::MainChatBackendChanged { .. }
                 | Event::RegistryChanged { .. }
                 | Event::SessionUpdated { .. }
                 | Event::MessageAppended { .. }
@@ -6107,6 +6148,7 @@ impl App {
             ev @ (Event::HarnessPermissionRequested { .. }
             | Event::HarnessPermissionClosed { .. }) => self.topic_permission_event(ev),
             Event::TopicChanged { topic_id } => self.topic_changed(topic_id),
+            Event::MainChatBackendChanged { backend } => self.topic.main_backend_changed(backend),
             Event::MessageAppended {
                 session_id,
                 message,
@@ -6232,6 +6274,7 @@ impl App {
                         step_id,
                         tool_name,
                         arguments,
+                        draft: None,
                         index,
                         count,
                     });
@@ -7008,6 +7051,19 @@ impl App {
                         .iter_mut()
                         .find(|c| c.subagent.as_deref() == Some(&subagent.id))
                     {
+                        if !subagent.model.is_empty() || subagent.served_model.is_some() {
+                            let served = subagent
+                                .served_model
+                                .as_ref()
+                                .map_or_else(String::new, |served| {
+                                    format!(" · via {} ({})", served.name, served.via)
+                                });
+                            node.name = format!(
+                                "sub-agent ({}{served}): {}",
+                                subagent.model,
+                                truncate_chars(&subagent.task, 60)
+                            );
+                        }
                         node.status = if subagent.status == "completed" {
                             "ok".into()
                         } else {
@@ -7416,12 +7472,13 @@ impl App {
                     context: search_display::Context {
                         query: text.clone(),
                         limit: LIMIT,
+                        searched_latest: None,
                     },
                     serial: self.search_serial,
                     view: self.view,
                     session: self.current.clone(),
                 },
-                Request::SearchSessions {
+                Request::SearchSessionsWithScope {
                     query: text,
                     limit: Some(LIMIT),
                 },
@@ -7429,9 +7486,8 @@ impl App {
             return;
         }
         if self.editing_step {
-            let text = self.input.take();
             self.editing_step = false;
-            self.step_decide("edit", Some(text.trim().to_string()));
+            self.step_decide("edit", Some(text));
             return;
         }
         if let Some(message_id) = self.editing_id.take() {
@@ -7989,6 +8045,7 @@ impl App {
             ),
             "sessions" => self.open_view(View::Sessions),
             "main" | "topics" | "topic" => self.topic_slash(cmd, ""),
+            cmd if cmd.starts_with("main ") => self.topic_slash("main", &cmd[5..]),
             cmd if cmd.starts_with("topic ") => self.topic_slash("topic", &cmd[6..]),
             "fork" => {
                 if let Some(id) = self.current.clone() {
@@ -8279,15 +8336,14 @@ impl App {
                     self.notes.push("usage: /remember TEXT".into());
                 } else {
                     self.request(
-                        Pending::RunControl,
+                        Pending::Remember,
                         Request::UpsertMemory {
                             id: None,
-                            text: Some(text.clone()),
+                            text: Some(text),
                             scope: None,
                             enabled: None,
                         },
                     );
-                    self.notes.push(format!("remembered: {text}"));
                 }
             }
             // Find memories; the same command again deletes them.
@@ -9314,13 +9370,16 @@ impl App {
         w.apply_provider_endpoint(&mut cfg.provider);
         cfg.provider.model = w.model();
         cfg.provider.reasoning_effort = EFFORTS[w.effort_idx].map(str::to_string);
-        if w.prompt_fallback {
-            cfg.provider.tool_mode = "prompt".into();
-        }
-        cfg.save(&self.paths)?;
-        if let WizardKeyUpdate::Save(key) = key_update {
-            save_api_key(&self.paths, &key)?;
-        }
+        let save_key = match key_update {
+            WizardKeyUpdate::Save(key) => Some(key),
+            _ => None,
+        };
+        formless_core::profile_setup::save_verified_provider(
+            &self.paths,
+            &mut cfg,
+            w.prompt_fallback,
+            save_key.as_deref(),
+        )?;
         let w = self.wizard.take().expect("wizard");
         let _ = formless_core::setup_draft::discard(&self.paths);
         // A guided first task, offered once (#393).
@@ -12242,7 +12301,7 @@ impl App {
                     let args = self
                         .step
                         .as_ref()
-                        .map(|s| pretty_json(&s.arguments))
+                        .map(|s| pretty_json(s.draft.as_deref().unwrap_or(&s.arguments)))
                         .unwrap_or_default();
                     self.input.set(&args);
                     self.editing_step = true;
@@ -15026,10 +15085,17 @@ fn wrap_rows(text: &str, width: usize) -> Vec<String> {
 /// columns side by side (stacked when the screen is narrow).
 fn compare_lines(results: &[formless_protocol::ComparisonResult], width: usize) -> Vec<String> {
     use unicode_width::UnicodeWidthStr;
+    let model_label = |r: &formless_protocol::ComparisonResult| {
+        r.served_model
+            .as_ref()
+            .filter(|served| served.name != r.model)
+            .map(|served| format!("{} → {} (via {})", r.model, served.name, served.via))
+            .unwrap_or_else(|| r.model.clone())
+    };
     let head = |r: &formless_protocol::ComparisonResult| {
         format!(
             "{} · {} · {:.1}s · {} tokens · {} steps{}",
-            r.model,
+            model_label(r),
             r.status,
             r.duration_ms as f64 / 1000.0,
             i18n::number(r.tokens),
@@ -15043,7 +15109,7 @@ fn compare_lines(results: &[formless_protocol::ComparisonResult], width: usize) 
     let col = (width.saturating_sub(3 * (n - 1)) / n).max(1);
     if col < 30 {
         for r in results {
-            out.push(format!("── {} ──", r.model));
+            out.push(format!("── {} ──", model_label(r)));
             out.extend(wrap_rows(&r.answer, width));
             out.push(String::new());
         }
@@ -15051,7 +15117,7 @@ fn compare_lines(results: &[formless_protocol::ComparisonResult], width: usize) 
         let cols: Vec<Vec<String>> = results
             .iter()
             .map(|r| {
-                let mut c = vec![format!("── {} ──", r.model)];
+                let mut c = vec![format!("── {} ──", model_label(r))];
                 c.extend(wrap_rows(&r.answer, col));
                 c
             })
@@ -16211,6 +16277,11 @@ impl App {
             lines.push("Output:".into());
             lines.extend(pretty(&c.output).lines().map(str::to_string));
         }
+        lines.extend(
+            c.served_models
+                .iter()
+                .map(|served| format!("Served model: via {} ({})", served.name, served.via)),
+        );
         if !c.error.is_empty() {
             lines.push(String::new());
             lines.push("Error:".into());
@@ -20877,6 +20948,53 @@ mod tests {
             "memory fixture [project:test\\u{202e}, off] note\\r\\n\\u{1b}\\u{9b} · agent\\u{9b}"
         );
     }
+
+    #[test]
+    fn remembering_a_disabled_memory_reports_that_it_remains_off() {
+        let notice = memory_remember_notice(&serde_json::json!({
+            "text":"User prefers concise answers.", "enabled":false
+        }));
+        assert_eq!(
+            notice,
+            "already remembered (disabled): User prefers concise answers. — it remains off until you explicitly enable it"
+        );
+    }
+
+    #[test]
+    fn rejected_step_edit_preserves_draft_for_retry() {
+        let mut app = test_app();
+        app.step = Some(PendingStep {
+            step_id: "step-1".into(),
+            tool_name: "echo".into(),
+            arguments: r#"{"value":1}"#.into(),
+            draft: None,
+            index: 0,
+            count: 1,
+        });
+
+        let draft = r#"{"value":"invalid"}"#;
+        app.step_decide("edit", Some(draft.into()));
+        assert_eq!(
+            app.step.as_ref().unwrap().arguments,
+            r#"{"value":1}"#,
+            "the preview keeps the arguments Enter runs"
+        );
+
+        app.input.clear();
+        app.key(key(KeyCode::Char('e')));
+        assert_eq!(app.input.expanded(), pretty_json(draft));
+
+        let corrected = r#"{"value":2}"#;
+        app.input.set(corrected);
+        app.key(key(KeyCode::Enter));
+        assert!(!app.editing_step);
+        assert_eq!(
+            app.step.as_ref().unwrap().draft.as_deref(),
+            Some(corrected),
+            "Enter in the step editor sends the typed arguments"
+        );
+    }
+
     include!("hunk_tests.rs");
     include!("run_file_coverage_tests.rs");
     include!("invocation_progress_tests.rs");
@@ -22811,8 +22929,9 @@ mod tests {
     #[test]
     fn compare_answers_sit_side_by_side_or_stack_when_narrow() {
         use formless_protocol::ComparisonResult;
-        let r = |m: &str, a: &str| ComparisonResult {
+        let r = |m: &str, a: &str, served_model| ComparisonResult {
             model: m.into(),
+            served_model,
             session_id: format!("s-{m}"),
             status: "completed".into(),
             answer: a.into(),
@@ -22821,9 +22940,20 @@ mod tests {
             cost: Some(0.0012),
             steps: 1,
         };
-        let results = vec![r("alpha", "short"), r("beta", "a longer answer here")];
+        let results = vec![
+            r(
+                "alpha",
+                "short",
+                Some(formless_protocol::ServedModelInfo {
+                    name: "alpha-fallback".into(),
+                    via: "fallback".into(),
+                    requested: "alpha".into(),
+                }),
+            ),
+            r("beta", "a longer answer here", None),
+        ];
         let wide = compare_lines(&results, 100);
-        assert!(wide[0].contains("alpha · completed · 1.5s · 42 tokens · 1 steps · $0.0012"));
+        assert!(wide[0].contains("alpha → alpha-fallback (via fallback) · completed · 1.5s · 42 tokens · 1 steps · $0.0012"));
         assert!(
             wide.iter()
                 .any(|l| l.contains("short") && l.contains("│ a longer answer here")),
@@ -22831,6 +22961,9 @@ mod tests {
         );
         let narrow = compare_lines(&results, 40);
         assert!(narrow.iter().any(|l| l == "── beta ──"));
+        assert!(narrow
+            .iter()
+            .any(|l| l == "── alpha → alpha-fallback (via fallback) ──"));
         assert!(!narrow.iter().any(|l| l.contains('│')));
     }
 
@@ -30246,7 +30379,7 @@ mod tests {
         let envelope: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(matches!(
             envelope.request,
-            Request::SearchSessions { query: text, limit: Some(50) } if text == query
+            Request::SearchSessionsWithScope { query: text, limit: Some(50) } if text == query
         ));
         envelope.id
     }
@@ -30272,14 +30405,26 @@ mod tests {
         app.inbox = Some(rx);
 
         let first = send_fixture_search(&mut app, &sent, "first query");
-        let second = send_fixture_search(&mut app, &sent, "second query");
-        branch_summary_reply(&tx, second, serde_json::json!([]));
-        branch_summary_reply(&tx, first, serde_json::json!([fixture_search_hit(93)]));
+        let second = send_fixture_search(&mut app, &sent, "??");
+        branch_summary_reply(
+            &tx,
+            second,
+            serde_json::json!({"hits":[],"searched_latest":10000}),
+        );
+        branch_summary_reply(
+            &tx,
+            first,
+            serde_json::json!({"hits":[fixture_search_hit(93)]}),
+        );
         app.drain_daemon();
         assert_eq!(app.view, View::Search);
         assert!(app.search_hits.is_empty());
         let screen = render(&mut app, 85, 18);
-        assert!(screen.contains("No hits for “second query”"), "{screen}");
+        assert!(screen.contains("No hits for “??”"), "{screen}");
+        assert!(
+            screen.contains("Searched latest 10000 messages"),
+            "{screen}"
+        );
         assert!(!screen.contains("first query"), "{screen}");
         assert!(!screen.contains("more may exist"), "{screen}");
 
@@ -30288,7 +30433,7 @@ mod tests {
             let current = send_fixture_search(&mut app, &sent, "capped fixture");
             assert_eq!(app.search_context.as_ref().unwrap().limit, 50);
             let hits: Vec<_> = (0..count).rev().map(fixture_search_hit).collect();
-            branch_summary_reply(&tx, current, serde_json::to_value(&hits).unwrap());
+            branch_summary_reply(&tx, current, serde_json::json!({"hits":hits}));
             app.drain_daemon();
             assert_eq!(app.view, View::Search);
             assert_eq!(app.search_hits, hits);
@@ -30334,7 +30479,7 @@ mod tests {
             Instant::now() - REQUEST_DEADLINE - Duration::from_secs(1),
         );
         let notes_before = app.notes.clone();
-        branch_summary_reply(&tx, requests[0], serde_json::json!([]));
+        branch_summary_reply(&tx, requests[0], serde_json::json!({"hits":[]}));
         tx.send(ServerMessage::Response {
             id: requests[1],
             ok: false,
@@ -30351,7 +30496,7 @@ mod tests {
         app.slash("rename auto");
         let suggest: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(matches!(suggest.request, Request::SuggestSessionName { id } if id == "s1"));
-        branch_summary_reply(&tx, before_suggestion, serde_json::json!([]));
+        branch_summary_reply(&tx, before_suggestion, serde_json::json!({"hits":[]}));
         branch_summary_reply(
             &tx,
             suggest.id,
@@ -30366,7 +30511,7 @@ mod tests {
         let before_switch = send_fixture_search(&mut app, &sent, "before switch");
         app.switch_session("other".into());
         app.switch_session("s1".into());
-        branch_summary_reply(&tx, before_switch, serde_json::json!([]));
+        branch_summary_reply(&tx, before_switch, serde_json::json!({"hits":[]}));
         app.drain_daemon();
         assert_eq!(app.view, View::Chat);
         assert!(app.search_context.is_none());
@@ -32051,6 +32196,7 @@ mod tests {
             error: error.into(),
             duration_ms: 120,
             created_at: at.into(),
+            served_models: vec![],
         };
         app.tool_detail = Some(ToolDetail {
             description_review: Default::default(),
@@ -32067,7 +32213,14 @@ mod tests {
             used_by: vec![],
             example: None,
             recent_calls: vec![
-                call("i2", "failure", "timeout after 30s", "2026-01-01T10:05:00Z"),
+                ToolCallInfo {
+                    served_models: vec![formless_protocol::ServedModelInfo {
+                        name: "actual-model".into(),
+                        via: "fallback".into(),
+                        requested: "auto".into(),
+                    }],
+                    ..call("i2", "failure", "timeout after 30s", "2026-01-01T10:05:00Z")
+                },
                 call("i1", "success", "", "2026-01-01T10:00:00Z"),
             ],
             attention: vec!["the last 3 calls failed: timeout after 30s".into()],
@@ -32083,6 +32236,10 @@ mod tests {
         assert_eq!(app.call_idx, Some(0));
         app.key(key(KeyCode::Enter));
         let pager = app.pager.take().expect("pager");
+        assert!(pager
+            .lines
+            .iter()
+            .any(|line| line == "Served model: via actual-model (fallback)"));
         assert!(pager.lines.iter().any(|l| l == "Error:"));
         assert!(pager
             .lines
@@ -33026,6 +33183,20 @@ mod tests {
         f.confirmation_id = required.then(|| "preview-consent".into());
         f
     }
+    #[test]
+    fn backend_change_invalidates_the_draft_forecast() {
+        let mut app = test_app();
+        let generation = app.forecast_generation();
+        app.forecast.hint = Some(forecast_reply("previous backend", false));
+        app.forecast.approved = Some(generation.clone());
+        app.on_event(Event::MainChatBackendChanged {
+            backend: formless_protocol::MainChatBackend::Inherit,
+        });
+        assert_ne!(generation, app.forecast_generation());
+        assert!(app.forecast.hint.is_none());
+        assert!(app.forecast.approved.is_none());
+    }
+
     #[test]
     fn forecast_hint_debounces_and_rejects_stale_draft_model_session_and_files() {
         for change in 0..4 {

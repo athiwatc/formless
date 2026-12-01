@@ -291,6 +291,106 @@ fn tool_list_reports_the_latest_retained_start_independently_of_metadata() {
     assert_eq!(pruned.last_used_at, None);
 }
 
+#[cfg(test)]
+#[test]
+fn invocation_served_models_are_exposed_in_tool_detail() {
+    let store = Store::open_in_memory().unwrap();
+    let caps = Capabilities::parse(&[]).unwrap();
+    let (tool, version) = store
+        .create_tool_version(
+            "served_model_fixture",
+            "served model fixture",
+            "{}",
+            "{}",
+            "",
+            &caps,
+            64,
+            "user",
+        )
+        .unwrap();
+    let invocation = store
+        .record_invocation(
+            &tool.id, version, None, None, None, "success", "", "{}", "answer", "", 1, 20,
+        )
+        .unwrap();
+    let served = formless_protocol::ServedModelInfo {
+        name: "actual-model".into(),
+        via: "fallback".into(),
+        requested: "requested-model".into(),
+    };
+    store
+        .add_invocation_served_model(&invocation, &served)
+        .unwrap();
+    let detail = store.tool_detail(&tool.id).unwrap().unwrap();
+    assert_eq!(detail.recent_calls[0].served_models, vec![served]);
+}
+
+#[cfg(test)]
+#[test]
+fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
+    let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for start_version in [80i64, 81, 82] {
+        let path = dir.join(format!("v{start_version}.db"));
+        {
+            let conn = Connection::open(&path).unwrap();
+            for (target, step) in MIGRATIONS {
+                if target <= start_version {
+                    step(&conn).unwrap();
+                }
+            }
+            conn.execute_batch(&format!("PRAGMA user_version={start_version};"))
+                .unwrap();
+            if start_version >= 81 {
+                conn.execute(
+                    "INSERT INTO sessions(id,name,created_at,updated_at) VALUES('s1','s1','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO imported_session_bundles(fingerprint,session_id) VALUES('fp-1','s1')",
+                    [],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION, "from v{start_version}");
+        if start_version >= 81 {
+            let sid: String = store
+                .conn
+                .query_row(
+                    "SELECT session_id FROM imported_session_bundles WHERE fingerprint='fp-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(sid, "s1");
+        }
+        let has_col = |table: &str, col: &str| -> bool {
+            let mut stmt = store
+                .conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            let found = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .any(|c| c == col);
+            found
+        };
+        assert!(has_col("imported_session_bundles", "fingerprint"));
+        assert!(has_col("jobs", "source_session_id"));
+        assert!(has_col("invocations", "served_models"));
+        assert!(has_col("subagents", "served_model"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const RUN_INSPECT_EXACT: &str = "SELECT id,session_id,status,error,steps,created_at,updated_at,
     start_message_seq,end_message_seq,
     (SELECT COUNT(*) FROM invocations WHERE run_id=runs.id)
@@ -315,25 +415,247 @@ fn run_id_prefix_end(prefix: &str) -> Option<String> {
     Some(upper)
 }
 
-fn make_snippet(content: &str, needle_lower: &str) -> String {
-    let flat: String = content
-        .chars()
-        .map(|c| if c == '\n' { ' ' } else { c })
-        .collect();
-    let chars: Vec<char> = flat.chars().collect();
-    // Found in a folded copy that keeps each char's original index, so
-    // the snippet centres on the match whatever case folding or Unicode
-    // normal form did to the length (#789).
-    let found = crate::fuzzy::find_folded(&flat, needle_lower).unwrap_or(0..0);
-    let start = found.start.saturating_sub(40);
-    let end = (found.end + 60).min(chars.len());
-    let core: String = chars[start..end].iter().collect();
-    format!(
-        "{}{}{}",
-        if start > 0 { "…" } else { "" },
-        core,
-        if end < chars.len() { "…" } else { "" }
-    )
+const SEARCH_RECENT_MESSAGES: usize = 10_000;
+const RECENT_SEARCH_SQL: &str =
+    "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at
+     FROM messages m JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL
+     ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?1";
+
+const SEARCH_READ_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MessageSearchIndex {
+    Words,
+    Unicode,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SearchEncoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+struct SearchContent<'conn>(rusqlite::blob::Blob<'conn>, SearchEncoding);
+
+impl SearchContent<'_> {
+    fn scan<T>(&self, f: impl FnOnce(&mut SearchChars<'_>) -> T) -> Result<T> {
+        let mut chars = SearchChars {
+            blob: &self.0,
+            encoding: self.1,
+            bytes: [0; SEARCH_READ_BYTES],
+            offset: 0,
+            start: 0,
+            end: 0,
+            error: None,
+        };
+        let out = f(&mut chars);
+        match chars.error {
+            Some(error) => Err(error),
+            None => Ok(out),
+        }
+    }
+
+    fn snippet(&self, range: std::ops::Range<usize>) -> Result<String> {
+        self.scan(|chars| {
+            let mut out = String::new();
+            if range.start > 0 {
+                out.push('…');
+            }
+            let mut chars = chars.skip(range.start);
+            for ch in chars.by_ref().take(range.len()) {
+                out.push(if ch == '\n' { ' ' } else { ch });
+            }
+            if chars.next().is_some() {
+                out.push('…');
+            }
+            out
+        })
+    }
+}
+
+struct SearchChars<'a> {
+    blob: &'a rusqlite::blob::Blob<'a>,
+    encoding: SearchEncoding,
+    bytes: [u8; SEARCH_READ_BYTES],
+    offset: usize,
+    start: usize,
+    end: usize,
+    error: Option<anyhow::Error>,
+}
+
+impl SearchChars<'_> {
+    fn refill(&mut self) -> Result<()> {
+        let len = self.blob.read_at(&mut self.bytes, self.offset)?;
+        self.end = if self.encoding == SearchEncoding::Utf8 {
+            match std::str::from_utf8(&self.bytes[..len]) {
+                Ok(_) => len,
+                Err(error)
+                    if error.error_len().is_none() && self.offset + len < self.blob.len() =>
+                {
+                    error.valid_up_to()
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            anyhow::ensure!(len % 2 == 0, "invalid UTF-16 message content");
+            if len > 0
+                && self.offset + len < self.blob.len()
+                && (0xd800..=0xdbff).contains(&self.utf16_unit(len - 2))
+            {
+                len - 2
+            } else {
+                len
+            }
+        };
+        self.start = 0;
+        self.offset += self.end;
+        Ok(())
+    }
+
+    fn utf16_unit(&self, start: usize) -> u16 {
+        let bytes = [self.bytes[start], self.bytes[start + 1]];
+        if self.encoding == SearchEncoding::Utf16Le {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        }
+    }
+
+    fn next_utf16(&mut self) -> Result<char> {
+        let mut units = [self.utf16_unit(self.start), 0];
+        self.start += 2;
+        let len = if (0xd800..=0xdbff).contains(&units[0]) && self.start < self.end {
+            units[1] = self.utf16_unit(self.start);
+            self.start += 2;
+            2
+        } else {
+            1
+        };
+        Ok(char::decode_utf16(units[..len].iter().copied())
+            .next()
+            .unwrap()?)
+    }
+}
+
+impl Iterator for SearchChars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        if self.error.is_some() {
+            return None;
+        }
+        if self.start == self.end {
+            if self.offset == self.blob.len() {
+                return None;
+            }
+            if let Err(error) = self.refill() {
+                self.error = Some(error);
+                return None;
+            }
+        }
+        if self.encoding != SearchEncoding::Utf8 {
+            return match self.next_utf16() {
+                Ok(ch) => Some(ch),
+                Err(error) => {
+                    self.error = Some(error);
+                    None
+                }
+            };
+        }
+        let start = self.start;
+        let byte = self.bytes[start];
+        if byte.is_ascii() {
+            self.start += 1;
+            return Some(char::from(byte));
+        }
+        self.start += byte.leading_ones() as usize;
+        std::str::from_utf8(&self.bytes[start..self.start])
+            .ok()?
+            .chars()
+            .next()
+    }
+
+    fn nth(&mut self, mut n: usize) -> Option<char> {
+        while n != 0 {
+            let available = (self.end - self.start).min(n);
+            let bytes = &self.bytes[self.start..self.start + available];
+            let ascii = if self.encoding != SearchEncoding::Utf8 {
+                0
+            } else if bytes.is_ascii() {
+                available
+            } else {
+                bytes.iter().position(|byte| !byte.is_ascii()).unwrap()
+            };
+            if ascii != 0 {
+                self.start += ascii;
+                n -= ascii;
+            } else {
+                self.next()?;
+                n -= 1;
+            }
+        }
+        self.next()
+    }
+}
+
+fn matching_range(
+    chars: impl Iterator<Item = (usize, char)>,
+    needle: &[char],
+    boundary: bool,
+) -> Option<std::ops::Range<usize>> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut window = VecDeque::with_capacity(needle.len());
+    let mut pending = None;
+    for (index, ch) in chars {
+        if let Some(found) = pending.take() {
+            if !unicode_normalization::char::is_combining_mark(ch) {
+                return Some(found);
+            }
+        }
+        if window.is_empty() && ch != needle[0] {
+            continue;
+        }
+        if window.len() == needle.len() {
+            window.pop_front();
+        }
+        window.push_back((index, ch));
+        if window.len() == needle.len()
+            && window.iter().map(|&(_, ch)| ch).eq(needle.iter().copied())
+        {
+            let found = window[0].0..index + 1;
+            if !boundary {
+                return Some(found);
+            }
+            pending = Some(found);
+        }
+    }
+    pending
+}
+
+fn make_snippet(content: &SearchContent<'_>, needle: &[char]) -> Result<String> {
+    let found = content
+        .scan(|chars| {
+            matching_range(
+                chars.enumerate().flat_map(|(index, ch)| {
+                    let ch = if ch == '\n' { ' ' } else { ch };
+                    let ascii = ch.is_ascii().then(|| (index, ch.to_ascii_lowercase()));
+                    ascii.into_iter().chain(
+                        (!ch.is_ascii())
+                            .then(|| crate::fuzzy::fold_char(ch))
+                            .into_iter()
+                            .flatten()
+                            .map(move |ch| (index, ch)),
+                    )
+                }),
+                needle,
+                false,
+            )
+        })?
+        .unwrap_or(0..0);
+    content.snippet(found.start.saturating_sub(40)..found.end + 60)
 }
 
 /// For multi-term searches, fit as many distinct word-prefix matches as
@@ -347,19 +669,17 @@ fn is_han_char(character: char) -> bool {
     )
 }
 
-type MultiTermSnippetMatch = (usize, usize, usize, usize, Vec<usize>);
+type MultiTermSnippetMatch = (usize, usize, Vec<usize>);
 
 fn record_multi_term_snippet_matches(
     window: &mut VecDeque<MultiTermSnippetMatch>,
-    end_counts: &mut BTreeMap<usize, (usize, usize)>,
+    end_counts: &mut BTreeMap<usize, usize>,
     counts: &mut [usize],
     covered: &mut usize,
-    best: &mut ((usize, Reverse<usize>, Reverse<usize>), usize, usize, usize),
+    best: &mut (usize, Reverse<usize>, Reverse<usize>),
     budget: usize,
     start_char: usize,
-    start_byte: usize,
     end_char: usize,
-    end_byte: usize,
     matched: Vec<usize>,
 ) {
     for &id in &matched {
@@ -368,18 +688,12 @@ fn record_multi_term_snippet_matches(
     }
     let position = window
         .iter()
-        .position(|(start, _, _, _, _)| *start > start_char)
+        .position(|(start, _, _)| *start > start_char)
         .unwrap_or(window.len());
-    window.insert(
-        position,
-        (start_char, start_byte, end_char, end_byte, matched),
-    );
-    end_counts
-        .entry(end_char)
-        .and_modify(|(_, count)| *count += 1)
-        .or_insert((end_byte, 1));
+    window.insert(position, (start_char, end_char, matched));
+    *end_counts.entry(end_char).or_default() += 1;
     loop {
-        let Some((start, _, _, _, ids)) = window.front() else {
+        let Some((start, _, ids)) = window.front() else {
             break;
         };
         let Some((&right_char, _)) = end_counts.last_key_value() else {
@@ -388,139 +702,135 @@ fn record_multi_term_snippet_matches(
         if right_char - *start <= budget && !ids.iter().all(|&id| counts[id] > 1) {
             break;
         }
-        let (_, _, removed_end, _, ids) = window.pop_front().unwrap();
+        let (_, removed_end, ids) = window.pop_front().unwrap();
         for id in ids {
             counts[id] -= 1;
             *covered -= usize::from(counts[id] == 0);
         }
-        let remove_end = if let Some((_, count)) = end_counts.get_mut(&removed_end) {
-            *count -= 1;
-            *count == 0
-        } else {
-            false
-        };
-        if remove_end {
+        let count = end_counts.get_mut(&removed_end).unwrap();
+        *count -= 1;
+        if *count == 0 {
             end_counts.remove(&removed_end);
         }
     }
-    if let (Some(&(start, from, _, _, _)), Some((&end_char, &(end_byte, _)))) =
+    if let (Some(&(start, _, _)), Some((&end_char, _))) =
         (window.front(), end_counts.last_key_value())
     {
-        let width = end_char - start;
-        let score = (*covered, Reverse(width), Reverse(start));
-        if score > best.0 {
-            *best = (score, from, end_byte, width);
-        }
+        *best = (*best).max((*covered, Reverse(end_char - start), Reverse(start)));
     }
 }
 
-fn multi_term_snippet(content: &str, terms: &HashMap<String, usize>) -> String {
+fn multi_term_snippet(
+    content: &SearchContent<'_>,
+    terms: &HashMap<String, usize>,
+) -> Result<String> {
     const BUDGET: usize = 100;
     let max_term_bytes = terms.keys().map(String::len).max().unwrap_or(0);
-    let mut han_terms_by_last_char = HashMap::<char, Vec<(&str, usize, usize)>>::new();
+    let mut han_terms = HashMap::<char, Vec<(&str, usize, usize)>>::new();
     for (term, &id) in terms {
-        if !term.is_empty() && term.chars().all(is_han_char) {
-            han_terms_by_last_char
-                .entry(term.chars().next_back().unwrap())
-                .or_default()
-                .push((term, id, term.chars().count()));
+        if let Some(last) = term.chars().next_back() {
+            if term.chars().all(is_han_char) {
+                han_terms
+                    .entry(last)
+                    .or_default()
+                    .push((term, id, term.chars().count()));
+            }
         }
     }
+    let longest_han = han_terms
+        .values()
+        .flatten()
+        .map(|&(_, _, len)| len)
+        .max()
+        .unwrap_or(0);
     let mut counts = vec![0; terms.len()];
     let mut covered = 0;
-    let mut window: VecDeque<MultiTermSnippetMatch> = VecDeque::new();
+    let mut window = VecDeque::new();
     let mut end_counts = BTreeMap::new();
-    let mut folded = String::new();
-    let mut best = ((0, Reverse(0), Reverse(0)), 0, 0, 0);
-    let mut word_start = None;
-    let chars = content.char_indices().chain([(content.len(), '\0')]);
-    for (end_char, (end_byte, ch)) in chars.enumerate() {
-        if !unicode_normalization::char::is_combining_mark(ch) {
-            if let Some(last_char) = content[..end_byte].chars().next_back() {
-                if let Some(candidates) = han_terms_by_last_char.get(&last_char) {
-                    for &(term, id, term_chars) in candidates {
-                        if end_byte >= term.len() {
-                            let start_byte = end_byte - term.len();
-                            if content.get(start_byte..end_byte) == Some(term) {
-                                if let Some(start_char) = end_char.checked_sub(term_chars) {
-                                    record_multi_term_snippet_matches(
-                                        &mut window,
-                                        &mut end_counts,
-                                        &mut counts,
-                                        &mut covered,
-                                        &mut best,
-                                        BUDGET,
-                                        start_char,
-                                        start_byte,
-                                        end_char,
-                                        end_byte,
-                                        vec![id],
-                                    );
-                                }
-                            }
+    let mut best = (0, Reverse(0), Reverse(0));
+    content.scan(|chars| {
+        let mut suffix = VecDeque::with_capacity(longest_han);
+        let mut word_start = None;
+        let mut word = String::new();
+        let mut folded = String::new();
+        for (end, ch) in chars.chain(['\0']).enumerate() {
+            let combining = unicode_normalization::char::is_combining_mark(ch);
+            if !combining {
+                if let Some(candidates) = suffix.back().and_then(|last| han_terms.get(last)) {
+                    for &(term, id, len) in candidates {
+                        if suffix.len() >= len
+                            && suffix
+                                .iter()
+                                .rev()
+                                .take(len)
+                                .copied()
+                                .eq(term.chars().rev())
+                        {
+                            record_multi_term_snippet_matches(
+                                &mut window,
+                                &mut end_counts,
+                                &mut counts,
+                                &mut covered,
+                                &mut best,
+                                BUDGET,
+                                end - len,
+                                end,
+                                vec![id],
+                            );
                         }
                     }
                 }
             }
-        }
-        if ch.is_alphanumeric() {
-            word_start.get_or_insert((end_char, end_byte));
-            continue;
-        }
-        if unicode_normalization::char::is_combining_mark(ch) {
-            continue;
-        }
-        let Some((start_char, start_byte)) = word_start.take() else {
-            continue;
-        };
-        if end_char - start_char > BUDGET {
-            continue;
-        }
-        folded.clear();
-        let mut matched = Vec::new();
-        for key in crate::fuzzy::fold_chars(&content[start_byte..end_byte]) {
-            if folded.len() + key.len_utf8() > max_term_bytes {
-                break;
+            if longest_han != 0 {
+                if suffix.len() == longest_han {
+                    suffix.pop_front();
+                }
+                suffix.push_back(ch);
             }
-            folded.push(key);
-            if let Some(&id) = terms.get(&folded) {
-                matched.push(id);
+            let alphanumeric = ch.is_alphanumeric();
+            if alphanumeric {
+                word_start.get_or_insert(end);
+            }
+            if alphanumeric || combining {
+                if word_start.is_some_and(|start| end - start < BUDGET) {
+                    word.push(ch);
+                }
+                continue;
+            }
+            if let Some(start) = word_start.take() {
+                if end - start <= BUDGET {
+                    folded.clear();
+                    let mut matched = Vec::new();
+                    for key in crate::fuzzy::fold_chars(&word) {
+                        if folded.len() + key.len_utf8() > max_term_bytes {
+                            break;
+                        }
+                        folded.push(key);
+                        if let Some(&id) = terms.get(&folded) {
+                            matched.push(id);
+                        }
+                    }
+                    if !matched.is_empty() {
+                        record_multi_term_snippet_matches(
+                            &mut window,
+                            &mut end_counts,
+                            &mut counts,
+                            &mut covered,
+                            &mut best,
+                            BUDGET,
+                            start,
+                            end,
+                            matched,
+                        );
+                    }
+                }
+                word.clear();
             }
         }
-        if matched.is_empty() {
-            continue;
-        }
-        record_multi_term_snippet_matches(
-            &mut window,
-            &mut end_counts,
-            &mut counts,
-            &mut covered,
-            &mut best,
-            BUDGET,
-            start_char,
-            start_byte,
-            end_char,
-            end_byte,
-            matched,
-        );
-    }
-    let (_, from, to, width) = best;
-    let mut start = from;
-    let mut after = BUDGET - width;
-    for (index, _) in content[..from].char_indices().rev().take(after.min(40)) {
-        start = index;
-        after -= 1;
-    }
-    let end = content[to..]
-        .char_indices()
-        .nth(after)
-        .map_or(content.len(), |(index, _)| to + index);
-    format!(
-        "{}{}{}",
-        if start > 0 { "…" } else { "" },
-        content[start..end].replace('\n', " "),
-        if end < content.len() { "…" } else { "" }
-    )
+    })?;
+    let (_, Reverse(width), Reverse(start)) = best;
+    let from = start.saturating_sub((BUDGET - width).min(40));
+    content.snippet(from..from + BUDGET)
 }
 
 /// Name of a Session nobody has named yet; auto-naming replaces it.
@@ -802,6 +1112,7 @@ const SESSION_SUMMARY: &str = "s.*";
 // These indexes are rebuilt from existing rows and change no record layout.
 // Install them on writable opens without accepting a new schema stamp.
 const DERIVED_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
     CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, up_to_seq);
     CREATE INDEX IF NOT EXISTS idx_run_usage_created ON run_usage(created_at);
     CREATE INDEX IF NOT EXISTS idx_inv_replay_recent ON invocations(tool_id)
@@ -965,7 +1276,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 82;
+pub const SCHEMA_VERSION: i64 = 84;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1273,7 +1584,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 80] = [
+const MIGRATIONS: [(i64, MigrationStep); 82] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -1642,6 +1953,10 @@ const MIGRATIONS: [(i64, MigrationStep); 80] = [
     (80, migrate_v80),
     (81, migrate_v81),
     (82, migrate_v82),
+    (83, |c| {
+        add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
+    }),
+    (84, |c| add_column(c, "subagents", "served_model TEXT")),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -3087,12 +3402,52 @@ impl Store {
 
     /// English word-prefix and Unicode substring search across session messages.
     pub fn search_sessions(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        Ok(self.search_sessions_with_scope(query, limit)?.hits)
+    }
+
+    pub(crate) fn optimize_message_search_step(
+        &self,
+        index: MessageSearchIndex,
+        start: bool,
+    ) -> Result<bool> {
+        const MERGE_PAGES: i64 = 64;
+        let (merge, optimize) = match index {
+            MessageSearchIndex::Words => (
+                "INSERT INTO messages_fts(messages_fts,rank) VALUES('merge',?1)",
+                "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
+            ),
+            MessageSearchIndex::Unicode => (
+                "INSERT INTO messages_unicode_fts(messages_unicode_fts,rank) VALUES('merge',?1)",
+                "INSERT INTO messages_unicode_fts(messages_unicode_fts) VALUES('optimize')",
+            ),
+        };
+        let before = self.conn.total_changes();
+        self.conn
+            .execute(merge, [if start { -MERGE_PAGES } else { MERGE_PAGES }])?;
+        let changed = self.conn.total_changes() - before >= 2;
+        if start && !changed {
+            // A negative merge found nothing to optimize, so the full FTS
+            // command can finish without holding the writer for a merge.
+            self.conn.execute(optimize, [])?;
+        }
+        Ok(changed)
+    }
+
+    pub fn search_sessions_with_scope(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<formless_protocol::SearchResults> {
         let query = query.trim();
         if query.is_empty() {
-            return Ok(Vec::new());
+            return Ok(formless_protocol::SearchResults {
+                hits: Vec::new(),
+                searched_latest: None,
+            });
         }
         let limit = limit.clamp(1, 200);
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        let mut literal = None;
         let (sql, verify_terms) = if query.is_ascii() {
             let fts = fts_query(query);
             let phrase = fts.as_ref().and_then(|_| identifier_prefix_phrase(query));
@@ -3102,7 +3457,7 @@ impl Store {
                     args.push((limit as i64).into());
                     args.push(phrase.into());
                     (
-                        "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.content, m.created_at \
+                        "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                          FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
                          JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
                          WHERE messages_fts MATCH ?1 \
@@ -3116,7 +3471,7 @@ impl Store {
                     args.push(fts.into());
                     args.push((limit as i64).into());
                     (
-                        "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.content, m.created_at \
+                        "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                          FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
                          JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
                          WHERE messages_fts MATCH ?1 \
@@ -3126,16 +3481,9 @@ impl Store {
                     )
                 }
             } else {
-                args.push(query.to_owned().into());
-                args.push((limit as i64).into());
-                (
-                    "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.content, m.created_at \
-                     FROM messages m JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
-                     WHERE instr(lower(m.content),lower(?1))>0 \
-                     ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?2"
-                        .to_owned(),
-                    None,
-                )
+                literal = Some(query.to_owned());
+                args.push((SEARCH_RECENT_MESSAGES as i64).into());
+                (RECENT_SEARCH_SQL.to_owned(), None)
             }
         } else {
             let normalized_query = search_normalize(query);
@@ -3185,7 +3533,7 @@ impl Store {
                     ));
                 }
                 let sql = format!(
-                    "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.content, m.created_at \
+                    "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                      FROM messages m JOIN sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
                      WHERE {}",
                     conditions.join(" AND ")
@@ -3204,7 +3552,7 @@ impl Store {
                 args.push(ascii_fts.into());
                 args.push((limit as i64).into());
                 (
-                    "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.content, m.created_at \
+                    "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
                      FROM messages_fts f JOIN messages m ON m.rowid=f.rowid \
                      JOIN sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
                      WHERE messages_fts MATCH ?1 \
@@ -3213,16 +3561,9 @@ impl Store {
                     None,
                 )
             } else {
-                args.push(normalized_query.into());
-                args.push((limit as i64).into());
-                (
-                    "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.content, m.created_at \
-                     FROM messages m JOIN sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
-                     WHERE instr(lower(m.content),lower(?1))>0 \
-                     ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?2"
-                        .to_owned(),
-                    None,
-                )
+                literal = Some(normalized_query);
+                args.push((SEARCH_RECENT_MESSAGES as i64).into());
+                (RECENT_SEARCH_SQL.to_owned(), None)
             }
         };
         let mut stmt = self.ps(&sql)?;
@@ -3235,14 +3576,46 @@ impl Store {
                 .entry(crate::fuzzy::fold_chars(word).collect())
                 .or_insert(next);
         }
+        let needle: Vec<_> = crate::fuzzy::fold_chars(&needle).collect();
+        let literal_needle: Option<Vec<_>> = literal
+            .as_ref()
+            .map(|text| text.chars().map(|ch| ch.to_ascii_lowercase()).collect());
+        let encoding: String = self
+            .ps("PRAGMA encoding")?
+            .query_row([], |row| row.get(0))?;
+        let encoding = match encoding.as_str() {
+            "UTF-16le" => SearchEncoding::Utf16Le,
+            "UTF-16be" => SearchEncoding::Utf16Be,
+            _ => SearchEncoding::Utf8,
+        };
         let mut hits = Vec::new();
         while let Some(row) = rows.next()? {
-            let content = row.get_ref(5)?.as_str()?;
-            if verify_terms
-                .as_ref()
-                .is_some_and(|terms| !session_search_matches(content, terms))
-            {
-                continue;
+            let content = SearchContent(
+                self.conn.blob_open(
+                    rusqlite::DatabaseName::Main,
+                    "messages",
+                    "content",
+                    row.get(5)?,
+                    true,
+                )?,
+                encoding,
+            );
+            if let Some(terms) = &verify_terms {
+                if !session_search_matches(&content, terms)? {
+                    continue;
+                }
+            }
+            if let Some(needle) = &literal_needle {
+                if !content.scan(|chars| {
+                    matching_range(
+                        chars.map(|ch| ch.to_ascii_lowercase()).enumerate(),
+                        needle,
+                        false,
+                    )
+                    .is_some()
+                })? {
+                    continue;
+                }
             }
             hits.push(SearchHit {
                 session_id: row.get(0)?,
@@ -3251,9 +3624,9 @@ impl Store {
                 seq: row.get(3)?,
                 role: row.get(4)?,
                 snippet: if terms.len() > 1 {
-                    multi_term_snippet(content, &terms)
+                    multi_term_snippet(&content, &terms)?
                 } else {
-                    make_snippet(content, &needle)
+                    make_snippet(&content, &needle)?
                 },
                 created_at: row.get(6)?,
             });
@@ -3261,7 +3634,10 @@ impl Store {
                 break;
             }
         }
-        Ok(hits)
+        Ok(formless_protocol::SearchResults {
+            hits,
+            searched_latest: literal.map(|_| SEARCH_RECENT_MESSAGES),
+        })
     }
 
     /// Edit a user message in place and delete everything after it
@@ -3577,6 +3953,35 @@ impl Store {
              model_unpriced=MAX(model_unpriced, ?3 IS NULL) WHERE id=?1",
             params![inv_id, tokens, cost],
         )?;
+        Ok(())
+    }
+
+    pub fn add_invocation_served_model(
+        &self,
+        inv_id: &str,
+        served_model: &formless_protocol::ServedModelInfo,
+    ) -> Result<()> {
+        use rusqlite::OptionalExtension;
+        let stored = self
+            .conn
+            .query_row(
+                "SELECT served_models FROM invocations WHERE id=?1",
+                params![inv_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(stored) = stored else {
+            return Ok(());
+        };
+        let mut models: Vec<formless_protocol::ServedModelInfo> =
+            serde_json::from_str(&stored).unwrap_or_default();
+        if !models.contains(served_model) {
+            models.push(served_model.clone());
+            self.ex(
+                "UPDATE invocations SET served_models=?2 WHERE id=?1",
+                params![inv_id, serde_json::to_string(&models)?],
+            )?;
+        }
         Ok(())
     }
 
@@ -4278,7 +4683,7 @@ impl Store {
         };
         Ok(serde_json::json!({
             "messages": sum("SELECT SUM(length(content) + COALESCE(length(meta),0)) FROM messages")?,
-            "invocations": sum("SELECT SUM(length(input) + length(output) + length(error)) FROM invocations")?,
+            "invocations": sum("SELECT SUM(length(input) + length(output) + length(error) + length(served_models)) FROM invocations")?,
             "tool_versions": sum("SELECT SUM(length(code) + length(input_schema) + length(output_schema)) FROM tool_versions")?,
             "run_files": sum("SELECT SUM(COALESCE(length(before),0)) FROM run_files")?,
         }))
@@ -4639,6 +5044,9 @@ impl Store {
     fn row_subagent(r: &rusqlite::Row) -> rusqlite::Result<SubagentInfo> {
         Ok(SubagentInfo {
             model: r.get("model")?,
+            served_model: r
+                .get::<_, Option<String>>("served_model")?
+                .and_then(|value| serde_json::from_str(&value).ok()),
             id: r.get("id")?,
             session_id: r.get("session_id")?,
             run_id: r.get("run_id")?,
@@ -4707,10 +5115,18 @@ impl Store {
         Ok(())
     }
 
-    pub fn finish_subagent(&self, id: &str, status: &str, result: &str) -> Result<SubagentInfo> {
+    pub fn finish_subagent(
+        &self,
+        id: &str,
+        status: &str,
+        result: &str,
+        model: &str,
+        served_model: Option<&formless_protocol::ServedModelInfo>,
+    ) -> Result<SubagentInfo> {
+        let served_model = served_model.map(serde_json::to_string).transpose()?;
         self.ex(
-            "UPDATE subagents SET status=?2, result=?3, updated_at=?4 WHERE id=?1",
-            params![id, status, result, now()],
+            "UPDATE subagents SET status=?2, result=?3, updated_at=?4, model=?5, served_model=?6 WHERE id=?1",
+            params![id, status, result, now(), model, served_model],
         )?;
         self.get_subagent(id)?.context("sub-agent vanished")
     }
@@ -5892,39 +6308,51 @@ impl Store {
             "rolled_back" => ("status='applied'", false),
             other => return Err(anyhow::anyhow!("unknown proposal status '{other}'")),
         };
-        let changed = if applied {
-            self.ex(
-                &format!("UPDATE prompt_proposals SET status='applied', applied_at=?2 WHERE id=?1 AND {from}"),
-                params![id, now()],
-            )?
-        } else {
-            self.ex(
-                &format!("UPDATE prompt_proposals SET status=?2 WHERE id=?1 AND {from}"),
-                params![id, status],
-            )?
-        };
-        if changed == 0 {
-            return Ok(None);
-        }
-        let p = self.get_proposal(id)?;
-        // A memory proposal lives in the memory store (SPEC §7.11).
-        if let Some(p) = p.as_ref().filter(|p| p.kind == "memory") {
-            match status {
-                "applied" => {
-                    let (m, _) = self.add_memory(&p.content, "global", "optimiser", None)?;
-                    self.ex(
-                        "UPDATE memories SET proposal_id=?2 WHERE id=?1",
-                        params![m.id, p.id],
-                    )?;
-                }
-                "rolled_back" => {
-                    self.conn
-                        .execute("DELETE FROM memories WHERE proposal_id=?1", params![p.id])?;
-                }
-                _ => {}
+        self.transaction(|st| {
+            let changed = if applied {
+                st.ex(
+                    &format!("UPDATE prompt_proposals SET status='applied', applied_at=?2 WHERE id=?1 AND {from}"),
+                    params![id, now()],
+                )?
+            } else {
+                st.ex(
+                    &format!("UPDATE prompt_proposals SET status=?2 WHERE id=?1 AND {from}"),
+                    params![id, status],
+                )?
+            };
+            if changed == 0 {
+                return Ok(None);
             }
-        }
-        Ok(p)
+            let p = st.get_proposal(id)?;
+            // A memory proposal lives in the memory store (SPEC §7.11).
+            if let Some(p) = p.as_ref().filter(|p| p.kind == "memory") {
+                match status {
+                    "applied" => {
+                        let (m, created) =
+                            st.add_memory(&p.content, "global", "optimiser", None)?;
+                        if !created && !m.enabled {
+                            anyhow::bail!(
+                                "memory proposal matches an existing disabled note; enable or edit that note before applying the proposal"
+                            );
+                        }
+                        if created {
+                            st.ex(
+                                "UPDATE memories SET proposal_id=?2 WHERE id=?1",
+                                params![m.id, p.id],
+                            )?;
+                        }
+                    }
+                    "rolled_back" => {
+                        st.conn.execute(
+                            "DELETE FROM memories WHERE proposal_id=?1",
+                            params![p.id],
+                        )?;
+                    }
+                    _ => {}
+                }
+            }
+            Ok(p)
+        })
     }
 
     /// Effective system prompt: frozen bootstrap + applied guidance
@@ -6073,7 +6501,7 @@ impl Store {
         };
         let recent_calls = {
             let mut stmt = self.ps(
-                "SELECT id, version, session_id, status, input, output, error, duration_ms, created_at
+                "SELECT id, version, session_id, status, input, output, error, duration_ms, created_at, served_models
                  FROM invocations WHERE tool_id=?1 ORDER BY created_at DESC, rowid DESC LIMIT 20",
             )?;
             let rows = stmt
@@ -6088,6 +6516,8 @@ impl Store {
                         error: cap(r.get(6)?),
                         duration_ms: r.get(7)?,
                         created_at: r.get(8)?,
+                        served_models: serde_json::from_str(&r.get::<_, String>(9)?)
+                            .unwrap_or_default(),
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -7170,7 +7600,8 @@ impl Store {
 
     /// Retire auto-created skills that are unused (no load since `cutoff`,
     /// counting from their latest version) or unhelpful (Runs that loaded
-    /// them complete less often than `min_rate`, once there are `min_runs`).
+    /// them complete without follow-up less often than `min_rate`, once there
+    /// are `min_runs` completed or failed Runs).
     /// Returns the retired names; they stay restorable.
     pub fn retire_auto_skills(
         &self,
@@ -7194,13 +7625,21 @@ impl Store {
                 }
                 None => false,
             };
-            let unhelpful =
-                s.runs >= min_runs.max(1) && (s.runs_completed as f64) < min_rate * s.runs as f64;
+            let (judged_runs, judged_successes): (i64, i64) = self.conn.query_row(
+                "SELECT COUNT(DISTINCT CASE WHEN r.status IN ('completed','failed') THEN l.run_id END),
+                        COUNT(DISTINCT CASE WHEN r.status='completed' AND r.followup='' THEN l.run_id END)
+                 FROM skill_loads l JOIN skills k ON k.id=l.skill_id JOIN runs r ON r.id=l.run_id
+                 WHERE k.name=?1",
+                params![s.name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let unhelpful = judged_runs >= min_runs.max(1)
+                && (judged_successes as f64) < min_rate * judged_runs as f64;
             if idle || unhelpful {
                 let reason = if unhelpful {
                     format!(
-                        "unhelpful: {} of {} Runs that loaded it completed",
-                        s.runs_completed, s.runs
+                        "unhelpful: {} of {} finished Runs that loaded it completed without follow-up",
+                        judged_successes, judged_runs
                     )
                 } else {
                     "unused: not loaded since it was last changed".to_string()
@@ -7325,7 +7764,7 @@ impl Store {
                 .optional()?;
             if let Some(id) = existing {
                 st.ex(
-                    "UPDATE memories SET enabled=1, updated_at=?2 WHERE id=?1",
+                    "UPDATE memories SET updated_at=?2 WHERE id=?1",
                     params![id, t],
                 )?;
                 return Ok((st.get_memory(&id)?.context("memory vanished")?, false));
@@ -7374,21 +7813,52 @@ impl Store {
         let Some(cur) = self.get_memory(id)? else {
             return Ok(None);
         };
+        let revalidate_text_and_scope = text.is_some() || scope.is_some();
+        let text_was_provided = text.is_some();
         let text = text.unwrap_or(&cur.text);
         let scope = scope.unwrap_or(&cur.scope);
-        crate::memory::validate(text, scope)?;
-        self.ex(
-            "UPDATE memories SET text=?2, dedup_key=?3, scope=?4, enabled=?5, updated_at=?6 WHERE id=?1",
-            params![
-                id,
-                crate::memory::clean(text),
-                crate::memory::dedup_key(text),
-                scope,
-                enabled.unwrap_or(cur.enabled),
-                now()
-            ],
-        )?;
-        self.get_memory(id)
+        if revalidate_text_and_scope {
+            let max_chars = if cur.author == "optimiser" {
+                crate::memory::MAX_OPTIMISER_CHARS
+            } else {
+                crate::memory::MAX_CHARS
+            };
+            crate::memory::validate_len(text, max_chars)?;
+            crate::memory::validate_scope(scope)?;
+        }
+        let dedup_key = crate::memory::dedup_key(text);
+        let stored_text = if text_was_provided {
+            crate::memory::clean(text)
+        } else {
+            cur.text.clone()
+        };
+        self.transaction(|st| {
+            let duplicate: Option<String> = st
+                .conn
+                .query_row(
+                    "SELECT id FROM memories WHERE scope=?1 AND dedup_key=?2 AND id<>?3",
+                    params![scope, dedup_key, id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if duplicate.is_some() {
+                anyhow::bail!(
+                    "memory duplicate: another note already has this text in the selected scope; edit that note instead"
+                );
+            }
+            st.ex(
+                "UPDATE memories SET text=?2, dedup_key=?3, scope=?4, enabled=?5, updated_at=?6 WHERE id=?1",
+                params![
+                    id,
+                    stored_text,
+                    dedup_key,
+                    scope,
+                    enabled.unwrap_or(cur.enabled),
+                    now()
+                ],
+            )?;
+            st.get_memory(id)
+        })
     }
 
     pub fn delete_memory(&self, id: &str) -> Result<bool> {
@@ -8537,6 +9007,48 @@ mod subagent_message_projection_tests {
             Some(&serde_json::json!({"appended":"last"}))
         );
     }
+
+    #[test]
+    fn subagent_served_model_is_stored_separately_from_model_label() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store
+            .create_session(Some("served model fixture".into()))
+            .unwrap();
+        let agent = store
+            .create_subagent(
+                &session.id,
+                "fixture-run",
+                "fixture",
+                0,
+                "reviewer · requested",
+            )
+            .unwrap();
+        let served = formless_protocol::ServedModelInfo {
+            name: "fallback".into(),
+            via: "fallback".into(),
+            requested: "requested".into(),
+        };
+        let finished = store
+            .finish_subagent(
+                &agent.id,
+                "completed",
+                "answer",
+                &agent.model,
+                Some(&served),
+            )
+            .unwrap();
+        assert_eq!(finished.model, "reviewer · requested");
+        assert_eq!(finished.served_model, Some(served));
+        assert_eq!(
+            store.list_subagents(&session.id).unwrap(),
+            vec![finished.clone()]
+        );
+
+        let mut legacy = serde_json::to_value(finished).unwrap();
+        legacy.as_object_mut().unwrap().remove("served_model");
+        let legacy: formless_protocol::SubagentInfo = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.served_model.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -9235,12 +9747,7 @@ fn search_words(text: &str) -> impl Iterator<Item = &str> {
 }
 
 fn search_normalize(text: &str) -> String {
-    text.nfc()
-        .flat_map(char::to_lowercase)
-        .map(|character| if character == 'ς' { 'σ' } else { character })
-        .collect::<String>()
-        .nfc()
-        .collect()
+    normalized_search_chars(text.chars()).collect()
 }
 
 fn unicode_search_tokens(text: &str) -> Vec<String> {
@@ -9272,19 +9779,7 @@ struct UnicodeSearchTerm {
 }
 
 fn fold_latin_marks(text: &str) -> String {
-    let mut folded = String::with_capacity(text.len());
-    let mut follows_latin_letter = false;
-    for character in text.nfkd().flat_map(char::to_lowercase) {
-        if unicode_normalization::char::is_combining_mark(character) {
-            if !follows_latin_letter {
-                folded.push(character);
-            }
-        } else {
-            follows_latin_letter = character.is_ascii_alphabetic();
-            folded.push(character);
-        }
-    }
-    folded
+    latin_search_chars(text.chars()).collect()
 }
 
 fn latin_folded_term(term: &str) -> Option<String> {
@@ -9303,39 +9798,86 @@ fn unicode_search_query(terms: &[UnicodeSearchTerm]) -> Option<String> {
     (!tokens.is_empty()).then(|| tokens.into_iter().collect::<Vec<_>>().join(" AND "))
 }
 
-fn contains_without_splitting_combining_marks(content: &str, term: &str) -> bool {
-    !term.is_empty()
-        && content.match_indices(term).any(|(start, matched)| {
-            let end = start + matched.len();
-            !content[start..]
-                .chars()
-                .next()
-                .is_some_and(unicode_normalization::char::is_combining_mark)
-                && !content[end..]
-                    .chars()
-                    .next()
-                    .is_some_and(unicode_normalization::char::is_combining_mark)
+fn normalized_search_chars(chars: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
+    chars
+        .nfc()
+        .flat_map(char::to_lowercase)
+        .map(|character| if character == 'ς' { 'σ' } else { character })
+        .nfc()
+}
+
+fn latin_search_chars(chars: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
+    let mut follows_latin_letter = false;
+    chars
+        .nfkd()
+        .flat_map(char::to_lowercase)
+        .filter(move |&character| {
+            if unicode_normalization::char::is_combining_mark(character) {
+                !follows_latin_letter
+            } else {
+                follows_latin_letter = character.is_ascii_alphabetic();
+                true
+            }
         })
 }
 
-fn session_search_matches(content: &str, unicode_terms: &[UnicodeSearchTerm]) -> bool {
-    let content = search_normalize(content);
-    let folded_content = unicode_terms
-        .iter()
-        .any(|term| term.latin_folded.is_some())
-        .then(|| fold_latin_marks(&content));
-    unicode_terms.iter().all(|term| {
-        contains_without_splitting_combining_marks(&content, &term.normalized)
-            || term.latin_folded.as_ref().is_some_and(|folded_term| {
-                folded_content.as_ref().is_some_and(|folded_content| {
-                    if folded_term.is_ascii() {
-                        search_words(folded_content).any(|word| word.starts_with(folded_term))
-                    } else {
-                        contains_without_splitting_combining_marks(folded_content, folded_term)
+fn session_search_matches(
+    content: &SearchContent<'_>,
+    terms: &[UnicodeSearchTerm],
+) -> Result<bool> {
+    for term in terms {
+        let normalized: Vec<_> = term.normalized.chars().collect();
+        if content.scan(|chars| {
+            matching_range(
+                normalized_search_chars(chars).enumerate(),
+                &normalized,
+                true,
+            )
+            .is_some()
+        })? {
+            continue;
+        }
+        let Some(folded) = &term.latin_folded else {
+            return Ok(false);
+        };
+        let matched = content.scan(|chars| {
+            let chars = latin_search_chars(normalized_search_chars(chars));
+            if folded.is_ascii() {
+                let mut matched = 0;
+                let mut word_started = false;
+                for ch in chars {
+                    if ch.is_alphanumeric() {
+                        word_started = true;
+                    } else if !unicode_normalization::char::is_combining_mark(ch) {
+                        matched = 0;
+                        word_started = false;
                     }
-                })
-            })
-    })
+                    if word_started {
+                        if folded
+                            .as_bytes()
+                            .get(matched)
+                            .is_some_and(|&b| char::from(b) == ch)
+                        {
+                            matched += 1;
+                            if matched == folded.len() {
+                                return true;
+                            }
+                        } else {
+                            matched = folded.len();
+                        }
+                    }
+                }
+                false
+            } else {
+                let folded: Vec<_> = folded.chars().collect();
+                matching_range(chars.enumerate(), &folded, true).is_some()
+            }
+        })?;
+        if !matched {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 /// An FTS5 query from free text: each word quoted as a prefix term, all
@@ -9343,6 +9885,58 @@ fn session_search_matches(content: &str, unicode_terms: &[UnicodeSearchTerm]) ->
 pub fn fts_query(text: &str) -> Option<String> {
     let terms: Vec<String> = search_words(text).map(|w| format!("\"{w}\"*")).collect();
     (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+#[cfg(test)]
+mod message_search_maintenance_tests {
+    use super::*;
+
+    #[test]
+    fn fts_optimization_merges_segments_in_both_indexes() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO messages_fts(messages_fts,rank) VALUES('automerge',0);
+             INSERT INTO messages_unicode_fts(messages_unicode_fts,rank) VALUES('automerge',0);",
+            )
+            .unwrap();
+        for _ in 0..6 {
+            store
+                .append_message(&session.id, "user", "needle 文件目标")
+                .unwrap();
+        }
+        let segments = |table: &str| {
+            store
+                .conn
+                .query_row(
+                    &format!("SELECT count(DISTINCT segid) FROM {table}_idx"),
+                    [],
+                    |row| row.get::<_, usize>(0),
+                )
+                .unwrap()
+        };
+        for table in ["messages_fts", "messages_unicode_fts"] {
+            assert!(segments(table) > 1, "{table}");
+        }
+        for index in [MessageSearchIndex::Words, MessageSearchIndex::Unicode] {
+            let mut start = true;
+            for step in 0..10 {
+                let changed = store.optimize_message_search_step(index, start).unwrap();
+                if start && !changed {
+                    break;
+                }
+                start = !changed;
+                assert!(step < 9, "{index:?} did not finish merging");
+            }
+        }
+        for table in ["messages_fts", "messages_unicode_fts"] {
+            assert_eq!(segments(table), 1, "{table}");
+        }
+        assert_eq!(store.search_sessions("needle", 10).unwrap().len(), 6);
+        assert_eq!(store.search_sessions("目标", 10).unwrap().len(), 6);
+    }
 }
 
 #[cfg(test)]
@@ -9587,7 +10181,39 @@ mod migration_failure_tests {
 
 #[cfg(test)]
 mod snippet_tests {
-    use super::make_snippet;
+    use super::{make_snippet, SearchContent, Store};
+
+    fn snippet(text: &str, needle: &str) -> String {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let message = store.append_message(&session.id, "user", text).unwrap();
+        let rowid = store
+            .conn
+            .query_row(
+                "SELECT rowid FROM messages WHERE id=?1",
+                [message.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let content = SearchContent(
+            store
+                .conn
+                .blob_open(
+                    rusqlite::DatabaseName::Main,
+                    "messages",
+                    "content",
+                    rowid,
+                    true,
+                )
+                .unwrap(),
+            super::SearchEncoding::Utf8,
+        );
+        make_snippet(
+            &content,
+            &crate::fuzzy::fold_chars(needle).collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
 
     /// The snippet centres on the match even when folding changes the
     /// text's length, typed in either normal form (#789).
@@ -9595,12 +10221,12 @@ mod snippet_tests {
     fn snippets_centre_on_folded_matches() {
         let text = format!("{}İstanbul trip{}", "x".repeat(100), "y".repeat(100));
         for needle in ["i\u{307}stanbul", "istanbul"] {
-            let s = make_snippet(&text, needle);
+            let s = snippet(&text, needle);
             assert!(s.contains("İstanbul trip"), "{needle}: {s}");
             let before = s.split("İstanbul").next().unwrap().trim_start_matches('…');
             assert_eq!(before.chars().count(), 40, "{needle}: {s}");
         }
-        let s = make_snippet("a café here", "cafe\u{301}");
+        let s = snippet("a café here", "cafe\u{301}");
         assert!(s.contains("café"), "{s}");
     }
 }
