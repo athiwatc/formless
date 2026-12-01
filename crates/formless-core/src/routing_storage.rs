@@ -275,7 +275,7 @@ impl Store {
              VALUES(?1,?2,?3,?4,?5,?6,?7,
                (SELECT status FROM runs WHERE id=?4),
                (SELECT CASE WHEN status='completed' THEN 1
-                            WHEN status IN ('paused','interrupted','failed','error','abandoned') THEN 0
+                            WHEN status IN ('paused','interrupted','failed','error','abandoned','resumed') THEN 0
                        END FROM runs WHERE id=?4),
                COALESCE((SELECT rating FROM runs WHERE id=?4),''),
                ?8)",
@@ -380,7 +380,7 @@ impl Store {
     pub(crate) fn record_routing_run_outcome(&self, run_id: &str, status: &str) -> Result<()> {
         let success = match status {
             "completed" => Some(1),
-            "paused" | "interrupted" | "failed" | "error" | "abandoned" => Some(0),
+            "paused" | "interrupted" | "failed" | "error" | "abandoned" | "resumed" => Some(0),
             _ => None,
         };
         if let Some(success) = success {
@@ -1273,6 +1273,53 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(store.routing_decisions(2001).unwrap().len(), 2000);
+    }
+
+    #[test]
+    fn resumed_runs_update_existing_and_new_routing_decisions() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        let decision =
+            |picked: &str| serde_json::json!({"kind":"auto","picked":picked,"candidates":[]});
+        store
+            .record_routing_decision(Some(&session.id), Some(&run_id), decision("before"))
+            .unwrap();
+        store.set_run_status(&run_id, "paused").unwrap();
+
+        store
+            .conn
+            .execute_batch(
+                "DROP TRIGGER IF EXISTS routing_decisions_run_status;
+                 CREATE TRIGGER routing_decisions_run_status
+                 AFTER UPDATE OF status ON runs
+                 WHEN NEW.status IN ('completed','paused','interrupted','failed','error','abandoned')
+                 BEGIN
+                   UPDATE routing_decisions SET run_status=NEW.status,
+                     success=CASE WHEN NEW.status='completed' THEN 1 ELSE 0 END
+                   WHERE run_id=NEW.id;
+                 END;",
+            )
+            .unwrap();
+        store.conn.pragma_update(None, "user_version", 85).unwrap();
+        crate::storage::migrate(&store.conn, None).unwrap();
+
+        store
+            .ex(
+                "UPDATE runs SET status='resumed' WHERE id=?1",
+                params![run_id],
+            )
+            .unwrap();
+        store
+            .record_routing_decision(Some(&session.id), Some(&run_id), decision("after"))
+            .unwrap();
+        store.set_run_status(&run_id, "resumed").unwrap();
+
+        let decisions = store.routing_decisions(10).unwrap();
+        assert_eq!(decisions.len(), 2);
+        assert!(decisions
+            .iter()
+            .all(|entry| { entry["run_status"] == "resumed" && entry["success"] == false }));
     }
 
     #[test]
