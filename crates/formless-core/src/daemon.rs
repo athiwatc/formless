@@ -517,6 +517,62 @@ mod request_failure_tests {
     }
 
     #[test]
+    fn maintenance_ignores_completed_unconsumed_handles_but_blocks_live_ones() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root =
+            std::env::temp_dir().join(format!("fl-maintenance-handles-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let session = daemon
+            .with_store(|store| store.create_session(None))
+            .unwrap()
+            .id;
+        let add_handle = |completed: bool| {
+            let handle = uuid::Uuid::new_v4().to_string();
+            let run_id = uuid::Uuid::new_v4().to_string();
+            let entry = Arc::new(PendingEntry {
+                progress: Arc::new(Default::default()),
+                _pipeline: StdMutex::new(None),
+                routing_task: None,
+                taint_scope: daemon.taint_scope(&session, &run_id),
+                tool_name: "maintenance_fixture".into(),
+                run_id,
+                started_ms: epoch_ms(),
+                session_id: session.clone(),
+                result: StdMutex::new(completed.then(|| (true, "finished".into()))),
+                delivered: AtomicBool::new(false),
+                abandoned: AtomicBool::new(false),
+                stalled_noted: AtomicBool::new(false),
+                activity: Arc::new(std::sync::atomic::AtomicU64::new(epoch_ms())),
+                notify: tokio::sync::Notify::new(),
+                cancel: CancellationToken::new(),
+                order: 0,
+            });
+            daemon
+                .with_store(|store| store.add_pending_handle(&handle, &session, &entry.tool_name))
+                .unwrap();
+            daemon.pending.locked().insert(handle.clone(), entry);
+            handle
+        };
+
+        let completed = add_handle(true);
+        assert!(
+            daemon.ensure_maintenance_idle().is_ok(),
+            "a completed, unconsumed handle must not defer maintenance: {completed}"
+        );
+        add_handle(false);
+        let error = daemon.ensure_maintenance_idle().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<RequestFailure>().unwrap().code,
+            codes::BUSY
+        );
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
     fn backup_snapshot_does_not_hold_writer_store_mutex() {
         let _env = crate::credential_env::EnvGuard::isolated();
         let root = std::env::temp_dir().join(format!("fl-backup-lock-{}", uuid::Uuid::new_v4()));
@@ -2133,11 +2189,12 @@ impl Daemon {
     }
 
     fn ensure_maintenance_idle(&self) -> Result<()> {
-        if !self.runs.locked().is_empty() {
+        let (pending_live, completed_handles) = self.review_pending_status(None);
+        if pending_live || !self.runs.locked().is_empty() {
             return Err(RequestFailure::busy("maintenance deferred while a Run is active").into());
         }
         self.with_store(|store| {
-            if store.review_profile_busy(&BTreeSet::new())? {
+            if store.review_profile_busy(&completed_handles)? {
                 return Err(RequestFailure::busy(
                     "maintenance deferred while Runs or tool invocations are active",
                 )
