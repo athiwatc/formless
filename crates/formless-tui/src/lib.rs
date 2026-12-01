@@ -10427,6 +10427,10 @@ impl App {
             }
             return;
         }
+        if key.code == KeyCode::Esc && self.editing_step {
+            self.interrupt_step_edit();
+            return;
+        }
         // The first composer Insert Escape only changes mode. Thereafter
         // completion dialogs keep their normal Escape/navigation ownership
         // before a Normal Escape can stop the Run.
@@ -12196,6 +12200,16 @@ impl App {
 
     /// Chat-view keys: the line editor, history, sending and scrolling
     /// (PgUp/PgDn and the wheel; ↑/↓ belong to the input).
+    fn interrupt_step_edit(&mut self) {
+        self.editing_step = false;
+        self.input.clear();
+        if self.running() {
+            if let Some(id) = self.current.clone() {
+                self.fire(Request::InterruptRun { session_id: id });
+            }
+        }
+    }
+
     fn input_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
@@ -12318,13 +12332,7 @@ impl App {
             }
         }
         if key.code == KeyCode::Esc && self.editing_step {
-            self.editing_step = false;
-            self.input.clear();
-            if self.running() {
-                if let Some(id) = self.current.clone() {
-                    self.fire(Request::InterruptRun { session_id: id });
-                }
-            }
+            self.interrupt_step_edit();
             return;
         }
         if self.vim_mode && self.vim_input.mode == vim::Mode::Insert {
@@ -21042,6 +21050,36 @@ mod tests {
             .notes
             .iter()
             .any(|note| note.contains("Run interrupted")));
+    }
+
+    #[test]
+    fn vim_insert_escape_interrupts_step_edit_through_outer_key_handler() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.running_sessions.insert("s1".into());
+        app.step = Some(PendingStep {
+            step_id: "step-1".into(),
+            tool_name: "echo".into(),
+            arguments: r#"{"value":1}"#.into(),
+            draft: None,
+            index: 0,
+            count: 1,
+        });
+        app.editing_step = true;
+        app.vim_mode = true;
+        app.vim_input.mode = vim::Mode::Insert;
+        app.input.set(r#"{"value":2}"#);
+
+        app.key(key(KeyCode::Esc));
+
+        assert!(!app.editing_step);
+        assert!(app.input.is_empty());
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::InterruptRun { ref session_id } if session_id == "s1"
+        ));
     }
 
     include!("hunk_tests.rs");
