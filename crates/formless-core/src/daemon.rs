@@ -4496,6 +4496,12 @@ impl Daemon {
                     .map(|(id, n, rate)| json!({"tool_id": id, "invocations": n, "success_rate": rate}))
                     .collect::<Vec<_>>()))
             }
+            Request::ListFailureSignatures => {
+                Ok(json!(self.with_reader(|st| st.list_failure_signatures())?))
+            }
+            Request::ListFailureSignatureInvocations { signature_id } => Ok(json!(
+                self.with_reader(|st| st.failure_signature_invocations(&signature_id))?
+            )),
             Request::RunMetrics {
                 limit,
                 session_id,
@@ -5249,9 +5255,13 @@ impl Daemon {
                 Ok(out)
             }
             Request::GetTool { id } => {
+                let cfg = self.config()?;
                 let mut d = self
                     .with_reader(|st| st.tool_detail(&id))?
                     .context(RequestFailure::not_found("tool not found"))?;
+                d.failure_holds = self.with_reader(|st| {
+                    st.failure_holds_for_tool(&id, cfg.optimiser.cooldown_secs)
+                })?;
                 // What listing it costs per request (the price of pinning).
                 if let Some(v) = d
                     .versions
@@ -10203,6 +10213,7 @@ impl Daemon {
             cfg: cfg.clone(),
             handle: tokio::runtime::Handle::current(),
             emitted: StdMutex::new(None),
+            observed_targets: StdMutex::new(Vec::new()),
             // Emitted output lands somewhere throwaway, too.
             artifact_dir: std::env::temp_dir()
                 .join(format!("formless-dry-run-{}", uuid::Uuid::new_v4())),
@@ -14726,6 +14737,7 @@ impl Daemon {
             cfg: cfg.clone(),
             handle: tokio::runtime::Handle::current(),
             emitted: StdMutex::new(None),
+            observed_targets: StdMutex::new(Vec::new()),
             artifact_dir: self.paths.data_dir.join("artifacts"),
         });
         // The script's own stop flag: the Run's cancellation or the timeout.
@@ -14976,6 +14988,7 @@ impl Daemon {
             cfg: cfg.clone(),
             handle: tokio::runtime::Handle::current(),
             emitted: StdMutex::new(None),
+            observed_targets: StdMutex::new(Vec::new()),
             artifact_dir: self.paths.data_dir.join("artifacts"),
         });
         let req = ExecRequest {
@@ -15802,8 +15815,34 @@ impl Daemon {
         duration_ms: i64,
         cfg: &Config,
     ) {
+        self.finish_inv_with_observed_targets(
+            inv_id,
+            info,
+            status,
+            tag,
+            output,
+            error,
+            duration_ms,
+            &[],
+            cfg,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn finish_inv_with_observed_targets(
+        &self,
+        inv_id: &str,
+        info: &ToolInfo,
+        status: &str,
+        tag: &str,
+        output: &str,
+        error: &str,
+        duration_ms: i64,
+        observed_targets: &[crate::storage::failure_signatures_storage::ObservedTarget],
+        cfg: &Config,
+    ) {
         let _ = self.with_store(|st| {
-            st.finish_invocation(
+            st.finish_invocation_with_observed_targets(
                 inv_id,
                 &info.id,
                 status,
@@ -15812,6 +15851,7 @@ impl Daemon {
                 error,
                 duration_ms,
                 cfg.metrics.retention_per_tool,
+                observed_targets,
             )
         });
     }
@@ -16248,6 +16288,7 @@ impl Daemon {
                 cfg: cfg.clone(),
                 handle: tokio::runtime::Handle::current(),
                 emitted: StdMutex::new(None),
+                observed_targets: StdMutex::new(Vec::new()),
                 artifact_dir: self.paths.data_dir.join("artifacts"),
             });
             let req = ExecRequest {
@@ -16267,6 +16308,7 @@ impl Daemon {
                 tokio::task::spawn_blocking(move || formless_runtime::execute(&req, ops_dyn)).await;
             progress.close();
             let elapsed = dur(&started);
+            let observed_targets = ops.observed_targets();
             let finish = |ok: bool, this: &Daemon| {
                 this.broadcast(Event::ToolCallFinished {
                     invocation_id: Some(inv_id.clone()),
@@ -16313,7 +16355,7 @@ impl Daemon {
                             return Err(format!("output failed schema validation: {e}"));
                         }
                     }
-                    self.finish_inv(
+                    self.finish_inv_with_observed_targets(
                         &inv_id,
                         &info,
                         "success",
@@ -16321,6 +16363,7 @@ impl Daemon {
                         &toolreg::redact(&out.output).to_string(),
                         "",
                         elapsed,
+                        &observed_targets,
                         &cfg,
                     );
                     finish(true, &self);
@@ -18390,10 +18433,15 @@ struct NestedOps {
     cfg: Config,
     handle: tokio::runtime::Handle,
     emitted: StdMutex<Option<(std::path::PathBuf, i64)>>,
+    observed_targets: StdMutex<Vec<crate::storage::failure_signatures_storage::ObservedTarget>>,
     artifact_dir: std::path::PathBuf,
 }
 
 impl NestedOps {
+    fn observed_targets(&self) -> Vec<crate::storage::failure_signatures_storage::ObservedTarget> {
+        self.observed_targets.lock().unwrap().clone()
+    }
+
     fn store_namespace(&self, namespace: &str) -> std::borrow::Cow<'_, str> {
         if namespace.is_empty() {
             self.kv_scope.as_str().into()
@@ -18496,6 +18544,18 @@ impl HostOps for NestedOps {
                 origin,
             )
             .map_err(|e| e.to_string())
+    }
+
+    fn operation_succeeded(&self, kind: &str, target: &str) {
+        let Some(target) =
+            crate::storage::failure_signatures_storage::normalize_observed_target(kind, target)
+        else {
+            return;
+        };
+        let mut observed = self.observed_targets.lock().unwrap();
+        if !observed.contains(&target) {
+            observed.push(target);
+        }
     }
 
     fn progress(&self, fraction: Option<f64>, label: &str) {

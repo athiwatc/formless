@@ -44,6 +44,10 @@ _Avoid_: Task, job, turn
 A single execution of one version of a Tool with one input. Invocations are recorded and measured for Tool Success Rate.
 _Avoid_: Call, execution, request
 
+**Failure signature**:
+A locally stored, normalized grouping of related Invocation failures across Tools and Sessions. Environmental signatures can hold Candidate generation until the same Tool successfully exercises the same target or its cooldown expires; expiry does not clear the signature.
+_Avoid_: Error log, raw failure
+
 **Steer**:
 A user message sent while a Run is active that is injected into the Run at the next step boundary. In Formless, pressing Enter during a Run steers by default; queueing a message for after the Run is the alternate action.
 _Avoid_: Interrupt, interjection

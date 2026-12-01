@@ -801,6 +801,15 @@ enum ToolsAction {
         #[arg(long)]
         show_pinned: bool,
     },
+    /// Group recurring Invocation failures across Tools and Sessions
+    Failures {
+        /// Print machine-readable JSON instead of a table
+        #[arg(long)]
+        json: bool,
+        /// Show Invocation history for a signature ID or unique prefix
+        #[arg(long, value_name = "ID")]
+        signature: Option<String>,
+    },
     /// Switch a Tool off: hidden from the agent and uncallable, nothing else changes
     Disable {
         /// Tool name or ID
@@ -8775,6 +8784,94 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
             }
             Ok(())
         }
+        ToolsAction::Failures { json, signature } => {
+            let signatures: Vec<formless_protocol::ToolFailureSignatureInfo> =
+                serde_json::from_value(request_once(&paths, Request::ListFailureSignatures)?)?;
+            if let Some(prefix) = signature {
+                let matches = signatures
+                    .iter()
+                    .filter(|entry| entry.id.starts_with(&prefix))
+                    .collect::<Vec<_>>();
+                if matches.len() != 1 {
+                    anyhow::bail!(
+                        "failure signature prefix matched {} entries (provide a unique ID prefix)",
+                        matches.len()
+                    );
+                }
+                let entries: Vec<formless_protocol::FailureSignatureInvocationInfo> =
+                    serde_json::from_value(request_once(
+                        &paths,
+                        Request::ListFailureSignatureInvocations {
+                            signature_id: matches[0].id.clone(),
+                        },
+                    )?)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&entries)?);
+                } else if entries.is_empty() {
+                    println!("No Invocation history for this failure signature.");
+                } else {
+                    let mut table =
+                        Table::new(&["INVOCATION", "TOOL", "SESSION", "OUTCOME", "SEEN", "ERROR"]);
+                    for entry in entries {
+                        table.row(vec![
+                            c(entry.invocation_id),
+                            c(entry.tool_name),
+                            c(entry.session_id.unwrap_or_else(|| "-".into())),
+                            c(entry.outcome),
+                            c(entry.created_at),
+                            c(entry.error),
+                        ]);
+                    }
+                    table.print();
+                }
+                return Ok(());
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&signatures)?);
+            } else if signatures.is_empty() {
+                println!("No failure signatures recorded.");
+            } else {
+                let mut table = Table::new(&[
+                    "ID",
+                    "STATUS",
+                    "CLASS",
+                    "TARGET",
+                    "FAILURES",
+                    "TOOLS",
+                    "SESSIONS",
+                    "FIRST SEEN",
+                    "LAST SEEN",
+                    "EXAMPLE",
+                    "DURATION",
+                ]);
+                for entry in signatures {
+                    let tools = entry
+                        .affected_tools
+                        .iter()
+                        .map(|tool| format!("{} ({})", tool.tool_name, tool.failures))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    table.row(vec![
+                        c(entry.id.get(..12).unwrap_or(&entry.id).to_string()),
+                        c(entry.status),
+                        c(entry.error_class),
+                        c(entry.target),
+                        c(entry.failures.to_string()),
+                        c(tools),
+                        c(entry.affected_sessions.join(", ")),
+                        c(entry.first_seen),
+                        c(entry.last_seen),
+                        c(entry.example),
+                        c(entry
+                            .duration_ms
+                            .map(|ms| format!("{ms}ms"))
+                            .unwrap_or_else(|| "-".into())),
+                    ]);
+                }
+                table.print();
+            }
+            Ok(())
+        }
         ToolsAction::Export { name, all, output } => {
             let bundle = if all {
                 request_once(&paths, Request::ExportTools)?
@@ -9324,6 +9421,15 @@ fn print_tool_detail(d: &formless_protocol::ToolDetail) {
     }
     for reason in &d.attention {
         println!("attention:    {reason}");
+    }
+    for hold in &d.failure_holds {
+        println!(
+            "held: signature {} · {} · {} · resumes after {}",
+            hold.signature_id.get(..12).unwrap_or(&hold.signature_id),
+            hold.error_class,
+            hold.target,
+            hold.release_condition
+        );
     }
     print!("{}", cli_tool_detail::history(d));
     if let Some(v) = d.versions.iter().find(|v| v.version == t.current_version) {

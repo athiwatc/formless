@@ -576,6 +576,28 @@ impl Daemon {
         let Ok(Some((info, ver))) = self.with_store(|st| st.get_tool_current(tool_id)) else {
             return;
         };
+        let failure_holds = match self
+            .with_store(|st| st.failure_holds_for_tool(tool_id, cfg.optimiser.cooldown_secs))
+        {
+            Ok(holds) => holds,
+            Err(error) => {
+                self.activity(
+                    &info.name,
+                    format!("candidate generation refused: could not read failure holds: {error}"),
+                );
+                return;
+            }
+        };
+        if let Some(hold) = failure_holds.first() {
+            self.activity(
+                &info.name,
+                format!(
+                    "held: signature {} ({})",
+                    hold.signature_id, hold.error_class
+                ),
+            );
+            return;
+        }
         // MCP tools run on their server: there is no code to rewrite.
         if info.name.starts_with(crate::mcp::PREFIX) || !self.guardrails_ok(&info, cfg) {
             return;

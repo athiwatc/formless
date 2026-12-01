@@ -1335,6 +1335,59 @@ pub struct ToolMetricsInfo {
     pub model_cost_per_call: Option<f64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolFailureImpact {
+    pub tool_id: String,
+    pub tool_name: String,
+    pub failures: i64,
+    pub first_seen: String,
+    pub last_seen: String,
+    pub status: String,
+    #[serde(default)]
+    pub cleared_at: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolFailureSignatureInfo {
+    pub id: String,
+    pub error_class: String,
+    pub target: String,
+    pub message_template: String,
+    pub environmental: bool,
+    pub first_seen: String,
+    pub last_seen: String,
+    pub failures: i64,
+    pub affected_tools: Vec<ToolFailureImpact>,
+    pub affected_sessions: Vec<String>,
+    pub example: String,
+    pub status: String,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FailureSignatureInvocationInfo {
+    pub invocation_id: String,
+    pub tool_id: String,
+    pub tool_name: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub outcome: String,
+    pub created_at: String,
+    pub error: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolFailureHoldInfo {
+    pub signature_id: String,
+    pub error_class: String,
+    pub target: String,
+    pub example: String,
+    pub release_condition: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OptimiserAttemptInfo {
     pub id: String,
@@ -2525,6 +2578,9 @@ pub struct ToolDetail {
     pub tool: ToolInfo,
     pub versions: Vec<ToolVersionInfo>,
     pub metrics: ToolMetricsInfo,
+    /// Environmental failure signatures currently holding candidate generation.
+    #[serde(default)]
+    pub failure_holds: Vec<ToolFailureHoldInfo>,
     #[serde(default)]
     pub optimiser_attempts: Vec<OptimiserAttemptInfo>,
     /// Metrics of each version, as (version, metrics).
@@ -3393,6 +3449,12 @@ pub enum Request {
         /// Metrics range); None = all history.
         #[serde(default)]
         since: Option<String>,
+    },
+    /// Cross-Tool failure signatures retained from redacted Invocations.
+    ListFailureSignatures,
+    /// Underlying failed and recovery Invocations for one signature.
+    ListFailureSignatureInvocations {
+        signature_id: String,
     },
     /// Browsers connected through the relay right now (SPEC §12).
     ListRelayClients,

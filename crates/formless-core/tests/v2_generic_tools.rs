@@ -43,13 +43,40 @@ fn seed_reader(paths: &Paths) {
         .unwrap();
 }
 
+fn seed_signature_reader(paths: &Paths, directory: &std::path::Path) {
+    let store = Store::open(&paths.db_file()).unwrap();
+    let schema = r#"{"type":"object","properties":{"path":{"type":"string"},"noop":{"type":"boolean"}},"required":["path"]}"#;
+    let caps = Capabilities::parse(&[format!("fs:read:{}", directory.to_string_lossy())]).unwrap();
+    store
+        .create_tool_version(
+            "signature_reader",
+            "Read a file or return without reading",
+            schema,
+            r#"{"type":"string"}"#,
+            "function run(i){ if (i.noop) return 'no-op'; return fs.read(i.path); }",
+            &caps,
+            256,
+            "test",
+        )
+        .unwrap();
+}
+
 async fn call(daemon: &Arc<Daemon>, session: &str, input: Value) -> Result<Value, String> {
+    call_named(daemon, session, "read_text_file", input).await
+}
+
+async fn call_named(
+    daemon: &Arc<Daemon>,
+    session: &str,
+    tool_name: &str,
+    input: Value,
+) -> Result<Value, String> {
     daemon
         .clone()
         .execute_tool_value(
             session.into(),
             "run".into(),
-            "read_text_file".into(),
+            tool_name.into(),
             input,
             0,
             None,
@@ -134,6 +161,140 @@ async fn unbindable_input_is_a_validation_failure() {
             .tool_metrics(&info.id, None)
             .unwrap()
             .validation_failures,
+        1
+    );
+}
+
+#[tokio::test]
+async fn environmental_signature_recovers_only_after_matching_live_filesystem_success() {
+    let paths = temp_paths("signature-recovery");
+    let directory = paths.data_dir.parent().unwrap().join("project");
+    std::fs::create_dir_all(&directory).unwrap();
+    let target = directory.join("target.txt");
+    let unrelated = directory.join("unrelated.txt");
+    std::fs::write(&unrelated, "unrelated").unwrap();
+    seed_signature_reader(&paths, &directory);
+
+    let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+    let store = Store::open(&paths.db_file()).unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let (tool, _) = store.get_tool_by_name("signature_reader").unwrap().unwrap();
+    store
+        .record_invocation(
+            &tool.id,
+            1,
+            Some(&session),
+            None,
+            None,
+            "failure",
+            "",
+            "{}",
+            "",
+            &format!("ENOENT: open {}", target.display()),
+            1,
+            100,
+        )
+        .unwrap();
+    let signature = store
+        .list_failure_signatures()
+        .unwrap()
+        .into_iter()
+        .find(|signature| signature.error_class == "path_missing")
+        .unwrap();
+    assert!(signature.environmental);
+    assert!(signature.target.starts_with("path:"));
+    assert!(!signature
+        .example
+        .contains(&target.to_string_lossy().to_string()));
+
+    assert_eq!(
+        call_named(
+            &daemon,
+            &session,
+            "signature_reader",
+            json!({"path": unrelated.to_string_lossy()}),
+        )
+        .await
+        .unwrap(),
+        "unrelated"
+    );
+    assert_eq!(
+        store
+            .list_failure_signatures()
+            .unwrap()
+            .iter()
+            .find(|current| current.id == signature.id)
+            .unwrap()
+            .status,
+        "active"
+    );
+
+    assert_eq!(
+        call_named(
+            &daemon,
+            &session,
+            "signature_reader",
+            json!({"path": target.to_string_lossy(), "noop": true}),
+        )
+        .await
+        .unwrap(),
+        "no-op"
+    );
+    assert_eq!(
+        store
+            .list_failure_signatures()
+            .unwrap()
+            .iter()
+            .find(|current| current.id == signature.id)
+            .unwrap()
+            .status,
+        "active"
+    );
+
+    assert!(call_named(
+        &daemon,
+        &session,
+        "signature_reader",
+        json!({"path": target.to_string_lossy()}),
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        store
+            .list_failure_signatures()
+            .unwrap()
+            .iter()
+            .find(|current| current.id == signature.id)
+            .unwrap()
+            .status,
+        "active"
+    );
+
+    std::fs::write(&target, "recovered").unwrap();
+    assert_eq!(
+        call_named(
+            &daemon,
+            &session,
+            "signature_reader",
+            json!({"path": target.to_string_lossy()}),
+        )
+        .await
+        .unwrap(),
+        "recovered"
+    );
+    let recovered = store
+        .list_failure_signatures()
+        .unwrap()
+        .into_iter()
+        .find(|current| current.id == signature.id)
+        .unwrap();
+    assert_eq!(recovered.status, "cleared");
+    let history = store.failure_signature_invocations(&signature.id).unwrap();
+    assert_eq!(
+        history
+            .iter()
+            .filter(|event| event.outcome == "recovery")
+            .count(),
         1
     );
 }

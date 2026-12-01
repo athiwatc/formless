@@ -246,6 +246,9 @@
     toolDetailError: null, // id of the selected Tool whose detail fetch failed
     editingCode: null, // { toolId, code }
     metricTool: null,
+    failureSignatures: [],
+    selectedFailureSignature: null,
+    failureSignatureInvocations: [],
     modelStats: [],
     proposals: [],
     settings: null,
@@ -1521,7 +1524,7 @@
     renderWakeLock();
     prefs.set("view", view);
     if (view === "tools") { refreshTools(); refreshModules(); }
-    if (view === "metrics") { refreshTools(); refreshModelStats(); refreshForecastMetrics(); }
+    if (view === "metrics") { refreshTools(); refreshModelStats(); refreshForecastMetrics(); refreshFailureSignatures(); }
     if (view === "proposals") refreshProposals();
     if (view === "approvals") refreshApprovals();
     if (view === "settings") refreshSettings();
@@ -7402,6 +7405,12 @@
         h("strong", null, t.needs_attention ? "Why it needs attention" : "Worth a look"),
         h("ul", null, d.attention.map((r) => h("li", null, r)))));
     }
+    if (d.failure_holds && d.failure_holds.length) {
+      box.append(h("div", { class: "attention" },
+        h("strong", null, "Optimiser held"),
+        h("ul", null, d.failure_holds.map((hold) => h("li", null,
+          "held: signature " + String(hold.signature_id || "").slice(0, 12) + " · " + hold.error_class + " · " + hold.target + " · resumes after " + hold.release_condition)))));
+    }
     box.append(metricsBlock(d.metrics));
     const servedModels = (d.recent_calls || []).flatMap((call) =>
       (call.served_models || []).map((served) => ({ call, served })));
@@ -7630,6 +7639,63 @@
         h("td", { class: "num" }, st.prompt_tokens ? uiFormat(st.cached_tokens / st.prompt_tokens, { style: "percent", maximumFractionDigits: 0 }) : "-")));
     }
     rt.append(body);
+    renderFailureSignatures();
+  }
+
+  function renderFailureSignatures() {
+    const root = $("failure-signatures");
+    if (!root) return;
+    const signatures = Array.isArray(S.failureSignatures) ? S.failureSignatures : [];
+    const active = signatures.filter((signature) => signature.status === "active").length;
+    root.replaceChildren(h("h3", null, "Failures · " + active + " active signatures"));
+    if (!signatures.length) {
+      root.append(h("p", { class: "muted" }, "No failure signatures recorded."));
+      return;
+    }
+    const list = h("div", { class: "failure-signatures-list" });
+    for (const signature of signatures) {
+      const tools = (signature.affected_tools || []).map((tool) => tool.tool_name + " (" + tool.failures + ", " + tool.status + (tool.duration_ms == null ? "" : ", " + tool.duration_ms + "ms") + ")").join(", ") || "—";
+      const sessions = (signature.affected_sessions || []).join(", ") || "—";
+      const duration = signature.duration_ms == null ? "" : " · duration " + signature.duration_ms + "ms";
+      const button = h("button", {
+        class: "btn small failure-signature-item" + (signature.id === S.selectedFailureSignature ? " selected" : ""),
+        type: "button",
+        "aria-pressed": signature.id === S.selectedFailureSignature ? "true" : "false",
+        onclick: () => selectFailureSignature(signature.id),
+      },
+      h("strong", null, signature.error_class + " · " + signature.target + " · " + signature.failures + " failures · " + signature.status + duration),
+      h("span", { class: "muted" }, "Tools: " + tools + " · Sessions: " + sessions),
+      h("span", { class: "muted" }, "First: " + signature.first_seen + " · Last: " + signature.last_seen),
+      h("span", null, "Redacted example: " + signature.example));
+      list.append(button);
+    }
+    root.append(list);
+
+    const selected = signatures.find((signature) => signature.id === S.selectedFailureSignature);
+    if (!selected) return;
+    const detail = h("div", { class: "detail" }, h("h4", null, "Underlying Invocations · " + selected.id));
+    const events = Array.isArray(S.failureSignatureInvocations) ? S.failureSignatureInvocations : [];
+    if (!events.length) {
+      detail.append(h("p", { class: "muted" }, "No matching Invocations."));
+      root.append(detail);
+      return;
+    }
+    const table = h("table", { class: "table" });
+    table.append(h("thead", null, h("tr", null,
+      ["Invocation", "Tool", "Session", "Outcome", "Seen", "Redacted error"].map((column) => h("th", null, column)))));
+    const body = h("tbody");
+    for (const event of events) {
+      body.append(h("tr", null,
+        h("td", null, event.invocation_id),
+        h("td", null, event.tool_name),
+        h("td", null, event.session_id || "—"),
+        h("td", null, event.outcome),
+        h("td", null, event.created_at),
+        h("td", null, event.error || "—")));
+    }
+    table.append(body);
+    detail.append(h("div", { class: "table-wrap" }, table));
+    root.append(detail);
   }
 
   function renderProposals() {
@@ -8234,6 +8300,25 @@
     const list = await act({ type: "list_model_stats" });
     if (list) S.modelStats = list;
     renderView();
+  }
+  async function refreshFailureSignatures() {
+    const list = await act({ type: "list_failure_signatures" });
+    if (!Array.isArray(list)) return;
+    S.failureSignatures = list;
+    if (!list.some((signature) => signature.id === S.selectedFailureSignature)) {
+      S.selectedFailureSignature = (list.find((signature) => signature.status === "active") || list[0])?.id || null;
+    }
+    renderFailureSignatures();
+    if (S.selectedFailureSignature) await selectFailureSignature(S.selectedFailureSignature);
+  }
+  async function selectFailureSignature(id) {
+    S.selectedFailureSignature = id;
+    S.failureSignatureInvocations = [];
+    renderFailureSignatures();
+    const events = await act({ type: "list_failure_signature_invocations", signature_id: id });
+    if (id !== S.selectedFailureSignature) return;
+    if (Array.isArray(events)) S.failureSignatureInvocations = events;
+    renderFailureSignatures();
   }
   async function refreshProposals() {
     const list = await act({ type: "list_proposals" });
