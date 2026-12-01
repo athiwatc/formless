@@ -224,11 +224,12 @@ fn normalized_template(error: &str) -> String {
             .map_or(String::new(), |(_, rest)| format!("\n{rest}"));
         format!("{prefix}rename <user-path> -> <user-path>: {diagnostic}{rest}")
     } else {
-        url_regex().replace_all(error, "<url>").into_owned()
+        error.to_string()
     };
     if let Some(path) = path_in(error) {
         text = text.replace(&path, "<user-path>");
     }
+    text = url_regex().replace_all(&text, "<url>").into_owned();
     text = CREDENTIALS
         .get_or_init(|| Regex::new(r"(?i)\b[a-z0-9._~+-]+:[^@\s/]+@").unwrap())
         .replace_all(&text, "<credentials>@")
@@ -1245,24 +1246,87 @@ mod tests {
     }
 
     #[test]
-    fn missing_source_rename_diagnostic_groups_and_redacts_both_spaced_paths() {
+    fn missing_source_rename_diagnostic_groups_and_redacts_spaced_paths_and_urls() {
         let source = "/tmp/synthetic source project/missing file.txt";
         let first_destination = "/tmp/synthetic destination project/first output.txt";
         let next_destination = "/tmp/synthetic destination project/next output.txt";
-        let first = normalize_failure(&format!(
-            "rename {source} -> {first_destination}: No such file or directory (os error 2)"
-        ))
-        .unwrap();
-        let next = normalize_failure(&format!(
-            "rename {source} -> {next_destination}: No such file or directory (os error 2)"
-        ))
-        .unwrap();
+        let first_url =
+            "https://synthetic-user:synthetic-password@private.example.test/private/path?token=synthetic-url-secret";
+        let next_url =
+            "http://synthetic-user:synthetic-password@private.example.test/private/path?token=synthetic-url-secret";
+        let first_error = format!(
+            "rename {source} -> {first_destination}: No such file or directory (os error 2): {first_url}"
+        );
+        let next_error = format!(
+            "rename {source} -> {next_destination}: No such file or directory (os error 2): {next_url}"
+        );
+        let first = normalize_failure(&first_error).unwrap();
+        let next = normalize_failure(&next_error).unwrap();
         assert_eq!(first.error_class, "path_missing");
         assert_eq!(first.target, path_identity(source));
         assert_eq!(first.id, next.id);
         assert_eq!(first.message_template, next.message_template);
-        for raw_path in [source, first_destination, next_destination] {
-            assert!(!first.message_template.contains(raw_path));
+        assert!(first.message_template.contains("<url>"));
+        for private_value in [
+            source,
+            first_destination,
+            next_destination,
+            first_url,
+            next_url,
+            "source project",
+            "missing file.txt",
+            "destination project",
+            "first output.txt",
+            "next output.txt",
+            "http://",
+            "https://",
+            "synthetic-user",
+            "synthetic-password",
+            "private.example.test",
+            "/private/path",
+            "synthetic-url-secret",
+        ] {
+            assert!(!first.message_template.contains(private_value));
+        }
+
+        let store = Store::open_in_memory().unwrap();
+        add_tool(&store, "tool-a", "renamer", &[]);
+        let first_session = store.create_session(None).unwrap().id;
+        let next_session = store.create_session(None).unwrap().id;
+        record(
+            &store,
+            "tool-a",
+            &first_session,
+            "failure",
+            "{}",
+            &first_error,
+        );
+        record(
+            &store,
+            "tool-a",
+            &next_session,
+            "failure",
+            "{}",
+            &next_error,
+        );
+        let signatures = store.list_failure_signatures().unwrap();
+        assert_eq!(signatures.len(), 1, "{signatures:#?}");
+        assert_eq!(signatures[0].failures, 2);
+        assert_eq!(signatures[0].target, path_identity(source));
+        assert_eq!(signatures[0].example, first.message_template);
+        for private_value in [
+            source,
+            first_destination,
+            next_destination,
+            first_url,
+            next_url,
+            "synthetic-user",
+            "synthetic-password",
+            "private.example.test",
+            "/private/path",
+            "synthetic-url-secret",
+        ] {
+            assert!(!signatures[0].example.contains(private_value));
         }
     }
 
