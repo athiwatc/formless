@@ -4167,7 +4167,8 @@ pub enum Event {
     /// dropped connection) and waits until `retry_at_ms`; `wait_secs` is
     /// retained for older clients. `model` names the failed model, not
     /// necessarily the next target because the next request may re-enter
-    /// failover. `attempt` of `max_attempts` retries is scoped to this call.
+    /// failover. HTTP retries are counted per candidate model; streaming
+    /// retries use a separate counter. These values are not a call-wide total.
     /// Esc (Interrupt) gives up.
     ProviderRetrying {
         session_id: String,
