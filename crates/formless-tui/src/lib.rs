@@ -12198,8 +12198,6 @@ impl App {
         }
     }
 
-    /// Chat-view keys: the line editor, history, sending and scrolling
-    /// (PgUp/PgDn and the wheel; ↑/↓ belong to the input).
     fn interrupt_step_edit(&mut self) {
         self.editing_step = false;
         self.input.clear();
@@ -12210,6 +12208,8 @@ impl App {
         }
     }
 
+    /// Chat-view keys: the line editor, history, sending and scrolling
+    /// (PgUp/PgDn and the wheel; ↑/↓ belong to the input).
     fn input_key(&mut self, key: KeyEvent) {
         let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
         let alt = key.modifiers.contains(KeyModifiers::ALT);
