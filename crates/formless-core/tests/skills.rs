@@ -848,7 +848,6 @@ fn auto_skill_retirement_judges_finished_runs_and_counts_followups_as_failures()
         (
             "too-few-finished",
             vec![
-                ("completed", false),
                 ("failed", false),
                 ("interrupted", false),
                 ("interrupted", false),
