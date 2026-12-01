@@ -53,6 +53,8 @@ pub(crate) enum Outcome {
 pub(crate) struct AttemptRecord {
     pub id: String,
     pub identity: Identity,
+    #[serde(default)]
+    pub fallback: bool,
     pub sent: bool,
     pub status: Option<u16>,
     pub neutral: Option<Neutral>,
@@ -258,6 +260,7 @@ impl Call {
                 Some(AttemptRecord {
                     id: uuid::Uuid::new_v4().to_string(),
                     identity,
+                    fallback: false,
                     sent: false,
                     status: None,
                     neutral: None,
@@ -370,6 +373,11 @@ impl Attempt {
     pub fn sent(&self) {
         if let Some(record) = self.state.locked().as_mut() {
             record.sent = true;
+        }
+    }
+    pub fn mark_fallback(&self) {
+        if let Some(record) = self.state.locked().as_mut() {
+            record.fallback = true;
         }
     }
     pub fn status(&self, status: u16) {

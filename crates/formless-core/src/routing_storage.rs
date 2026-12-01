@@ -477,7 +477,8 @@ impl Store {
                         .is_some_and(|status| !(200..300).contains(&status))
                         || failed.neutral.is_some());
                 let next_was_attempted = next.sent || next.neutral == Some(Neutral::Unavailable);
-                (failed.identity.model != next.identity.model
+                (next.fallback
+                    && failed.identity.model != next.identity.model
                     && failed_provider_attempt
                     && next_was_attempted)
                     .then_some((failed, next))
@@ -767,6 +768,7 @@ mod tests {
             attempts: vec![AttemptRecord {
                 id: uuid::Uuid::new_v4().to_string(),
                 identity: id,
+                fallback: false,
                 sent: true,
                 status: Some(200),
                 neutral: None,
@@ -853,6 +855,7 @@ mod tests {
                 attempts: vec![AttemptRecord {
                     id: "primary-attempt".into(),
                     identity: primary,
+                    fallback: false,
                     sent: true,
                     status: Some(200),
                     neutral: None,
@@ -877,6 +880,7 @@ mod tests {
                 attempts: vec![AttemptRecord {
                     id: "subagent-attempt".into(),
                     identity: subagent,
+                    fallback: false,
                     sent: true,
                     status: Some(200),
                     neutral: None,
@@ -945,6 +949,7 @@ mod tests {
                     AttemptRecord {
                         id: format!("{id}-primary"),
                         identity: primary,
+                        fallback: false,
                         sent: true,
                         status: Some(503),
                         neutral: Some(Neutral::Server),
@@ -954,6 +959,7 @@ mod tests {
                     AttemptRecord {
                         id: format!("{id}-fallback"),
                         identity: fallback,
+                        fallback: true,
                         sent: true,
                         status: Some(200),
                         neutral: None,
@@ -1036,6 +1042,7 @@ mod tests {
                         AttemptRecord {
                             id: "failed-primary".into(),
                             identity: primary,
+                            fallback: false,
                             sent: true,
                             status: Some(404),
                             neutral: Some(Neutral::Unavailable),
@@ -1045,6 +1052,7 @@ mod tests {
                         AttemptRecord {
                             id: "failed-middle".into(),
                             identity: middle,
+                            fallback: true,
                             sent: true,
                             status: Some(503),
                             neutral: Some(Neutral::Server),
@@ -1054,6 +1062,7 @@ mod tests {
                         AttemptRecord {
                             id: "served-fallback".into(),
                             identity: fallback,
+                            fallback: true,
                             sent: true,
                             status: Some(200),
                             neutral: None,
@@ -1149,6 +1158,7 @@ mod tests {
                     AttemptRecord {
                         id: "failed-primary".into(),
                         identity: primary,
+                        fallback: false,
                         sent: true,
                         status: Some(404),
                         neutral: Some(Neutral::Unavailable),
@@ -1158,6 +1168,7 @@ mod tests {
                     AttemptRecord {
                         id: "failed-middle".into(),
                         identity: middle,
+                        fallback: true,
                         sent: true,
                         status: Some(503),
                         neutral: Some(Neutral::Server),
@@ -1167,6 +1178,7 @@ mod tests {
                     AttemptRecord {
                         id: "failed-fallback".into(),
                         identity: fallback,
+                        fallback: true,
                         sent: true,
                         status: Some(503),
                         neutral: Some(Neutral::Server),
@@ -1375,6 +1387,7 @@ mod tests {
                     AttemptRecord {
                         id: "open-primary".into(),
                         identity: primary,
+                        fallback: false,
                         sent: false,
                         status: None,
                         neutral: Some(Neutral::Unavailable),
@@ -1384,6 +1397,7 @@ mod tests {
                     AttemptRecord {
                         id: "served-fallback".into(),
                         identity: fallback,
+                        fallback: true,
                         sent: true,
                         status: Some(200),
                         neutral: None,
@@ -1418,6 +1432,85 @@ mod tests {
     }
 
     #[test]
+    fn fallback_retry_to_original_model_does_not_create_reverse_transition() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        store
+            .record_routing_decision(
+                Some(&session.id),
+                Some(&run_id),
+                serde_json::json!({"kind":"auto","picked":"primary","task_id":"primary-task","candidates":[]}),
+            )
+            .unwrap();
+        let cfg = crate::Config::default();
+        let primary = identity(&cfg, "primary");
+        let fallback = identity(&cfg, "fallback");
+        store
+            .record_routing(&[Receipt::Call(Record {
+                id: "fallback-stream-retry".into(),
+                session_id: Some(session.id.clone()),
+                run_id: Some(run_id),
+                outcome: Outcome::Success(primary.clone()),
+                attempts: vec![
+                    AttemptRecord {
+                        id: "primary-rejected".into(),
+                        identity: primary.clone(),
+                        fallback: false,
+                        sent: true,
+                        status: Some(404),
+                        neutral: Some(Neutral::Unavailable),
+                        usage: None,
+                        response_complete: false,
+                    },
+                    AttemptRecord {
+                        id: "fallback-stream-error".into(),
+                        identity: fallback,
+                        fallback: true,
+                        sent: true,
+                        status: Some(200),
+                        neutral: Some(Neutral::Server),
+                        usage: None,
+                        response_complete: false,
+                    },
+                    AttemptRecord {
+                        id: "primary-retry-succeeded".into(),
+                        identity: primary,
+                        fallback: false,
+                        sent: true,
+                        status: Some(200),
+                        neutral: None,
+                        usage: None,
+                        response_complete: true,
+                    },
+                ],
+                task_ids: vec!["primary-task".into()],
+                resource_only: false,
+                truncated: false,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                elapsed_ms: Some(1),
+            })])
+            .unwrap();
+
+        let decisions = store.routing_decisions(10).unwrap();
+        let selected = decisions
+            .iter()
+            .find(|decision| decision["kind"] == "auto")
+            .unwrap();
+        assert_eq!(selected["served_model"], "primary");
+        assert_eq!(selected["failover"], true);
+        let fallbacks: Vec<_> = decisions
+            .iter()
+            .filter(|decision| decision["kind"] == "fallback")
+            .collect();
+        assert_eq!(fallbacks.len(), 1);
+        assert_eq!(fallbacks[0]["requested"], "primary");
+        assert_eq!(fallbacks[0]["picked"], "fallback");
+        assert!(fallbacks[0]["served_model"].is_null());
+    }
+
+    #[test]
     fn neutral_http_200_does_not_report_provider_unavailable() {
         let store = Store::open_in_memory().unwrap();
         let session = store.create_session(None).unwrap();
@@ -1440,6 +1533,7 @@ mod tests {
                 attempts: vec![AttemptRecord {
                     id: "refusal-response".into(),
                     identity: primary,
+                    fallback: false,
                     sent: true,
                     status: Some(200),
                     neutral: None,
@@ -1491,6 +1585,7 @@ mod tests {
                 attempts: vec![AttemptRecord {
                     id: "child-primary-attempt".into(),
                     identity: primary.clone(),
+                    fallback: false,
                     sent: true,
                     status: Some(200),
                     neutral: None,
@@ -1525,6 +1620,7 @@ mod tests {
                     AttemptRecord {
                         id: "root-primary-404".into(),
                         identity: primary,
+                        fallback: false,
                         sent: true,
                         status: Some(404),
                         neutral: Some(Neutral::Unavailable),
@@ -1534,6 +1630,7 @@ mod tests {
                     AttemptRecord {
                         id: "root-alternate-503".into(),
                         identity: alternate,
+                        fallback: true,
                         sent: true,
                         status: Some(503),
                         neutral: Some(Neutral::Server),
@@ -1543,6 +1640,7 @@ mod tests {
                     AttemptRecord {
                         id: "root-backup-200".into(),
                         identity: backup,
+                        fallback: true,
                         sent: true,
                         status: Some(200),
                         neutral: None,
@@ -1611,6 +1709,7 @@ mod tests {
                 attempts: vec![AttemptRecord {
                     id: "compaction-failed-attempt".into(),
                     identity: primary,
+                    fallback: false,
                     sent: true,
                     status: Some(503),
                     neutral: Some(Neutral::Server),
@@ -1670,6 +1769,7 @@ mod tests {
                     attempts: vec![AttemptRecord {
                         id: "unpriced-not-sent".into(),
                         identity: unpriced,
+                        fallback: false,
                         sent: false,
                         status: None,
                         neutral: None,
@@ -1692,6 +1792,7 @@ mod tests {
                         AttemptRecord {
                             id: "primary-failed-before-budget-denial".into(),
                             identity: primary,
+                            fallback: false,
                             sent: true,
                             status: Some(503),
                             neutral: Some(Neutral::Server),
@@ -1701,6 +1802,7 @@ mod tests {
                         AttemptRecord {
                             id: "fallback-not-sent".into(),
                             identity: fallback,
+                            fallback: true,
                             sent: false,
                             status: None,
                             neutral: None,
@@ -1723,6 +1825,7 @@ mod tests {
                     attempts: vec![AttemptRecord {
                         id: "stream-failed-after-headers".into(),
                         identity: stream_error,
+                        fallback: false,
                         sent: true,
                         status: Some(200),
                         neutral: Some(Neutral::Server),

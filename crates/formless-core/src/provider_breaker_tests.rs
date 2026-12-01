@@ -457,6 +457,86 @@ async fn response_failed_http_200_is_recorded_as_provider_failure() {
 }
 
 #[tokio::test]
+async fn fallback_stream_retry_marks_only_the_fallback_attempt() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let primary_hits = Arc::new(AtomicUsize::new(0));
+    let counted = primary_hits.clone();
+    let requested_models = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let observed_models = requested_models.clone();
+    let app = Router::new().route(
+        "/chat/completions",
+        post(move |Json(body): Json<Value>| {
+            let counted = counted.clone();
+            let observed_models = observed_models.clone();
+            async move {
+                observed_models
+                    .lock()
+                    .unwrap()
+                    .push(body["model"].as_str().unwrap_or_default().to_owned());
+                if body["model"] == "bad" {
+                    if counted.fetch_add(1, Ordering::SeqCst) < 2 {
+                        return (
+                            axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                            Json(json!({"error":{"code":"server_error","message":"down"}})),
+                        )
+                            .into_response();
+                    }
+                    return good(&body);
+                }
+                format!(
+                    "data: {}\n\ndata: [DONE]\n\n",
+                    json!({"error":{"type":"server_error","message":"down"}})
+                )
+                .into_response()
+            }
+        }),
+    );
+    let (base, task) = server(app).await;
+    let mut cfg = config(&base);
+    cfg.max_retries = 1;
+    cfg.max_backoff_secs = 0;
+    let p = Provider::new(cfg, "k".into()).unwrap();
+
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let received = records.clone();
+    let call = crate::routing_observation::Call::new(Arc::new(move |record| {
+        received.lock().unwrap().push(record);
+    }));
+    let result = crate::routing_observation::scope(call.clone(), stream(&p)).await;
+    assert!(
+        result.is_ok(),
+        "requested models: {:?}",
+        requested_models.lock().unwrap()
+    );
+    assert_eq!(result.unwrap().content, "ok");
+    call.finish(crate::routing_observation::Outcome::Success(
+        crate::routing_observation::Identity::new(&p.name, &p.cfg, "bad"),
+    ));
+    drop(call);
+
+    let record = records.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        requested_models
+            .lock()
+            .unwrap()
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>(),
+        ["bad", "bad", "good", "bad"]
+    );
+    assert_eq!(record.attempts.len(), 4);
+    assert_eq!(record.attempts[0].identity.model, "bad");
+    assert!(!record.attempts[0].fallback);
+    assert_eq!(record.attempts[1].identity.model, "bad");
+    assert!(!record.attempts[1].fallback);
+    assert_eq!(record.attempts[2].identity.model, "good");
+    assert!(record.attempts[2].fallback);
+    assert_eq!(record.attempts[3].identity.model, "bad");
+    assert!(!record.attempts[3].fallback);
+    stop(task).await;
+}
+
+#[tokio::test]
 async fn retryable_error_events_after_successful_headers_count_in_all_stream_apis() {
     let _env = crate::credential_env::EnvGuard::isolated();
     for style in ["chat", "responses", "anthropic"] {

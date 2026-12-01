@@ -2894,6 +2894,9 @@ impl Provider {
                 if let Some(attempt) = crate::routing_observation::begin_attempt(
                     crate::routing_observation::Identity::new(&self.name, &self.cfg, model),
                 ) {
+                    if fallback_attempt > 0 {
+                        attempt.mark_fallback();
+                    }
                     attempt.neutral(crate::routing_observation::Neutral::Unavailable);
                 }
                 last_err =
@@ -2943,6 +2946,11 @@ impl Provider {
                 let routing = crate::routing_observation::begin_attempt(
                     crate::routing_observation::Identity::new(&self.name, &self.cfg, model),
                 );
+                if fallback_attempt > 0 {
+                    if let Some(routing) = &routing {
+                        routing.mark_fallback();
+                    }
+                }
                 if let Some(policy) = &self.request_policy {
                     policy(&b).map_err(|error| auth.annotate(error))?;
                 }
