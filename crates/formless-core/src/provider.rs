@@ -1133,7 +1133,7 @@ pub fn responses_failure(v: &Value) -> (bool, String) {
     let code = provider_error_code(err).unwrap_or_else(|| "unknown".into());
     let message = err["message"].as_str().unwrap_or("no message");
     let retryable = matches!(
-        stream_routing_neutral(&code, ""),
+        stream_routing_neutral(&code),
         crate::routing_observation::Neutral::RateLimit
             | crate::routing_observation::Neutral::Server
             | crate::routing_observation::Neutral::Network
@@ -1604,47 +1604,35 @@ fn http_routing_neutral(status: u16, detail: &str) -> crate::routing_observation
     }
 }
 
-fn stream_routing_neutral(code: &str, message: &str) -> crate::routing_observation::Neutral {
+fn stream_routing_neutral(code: &str) -> crate::routing_observation::Neutral {
     use crate::routing_observation::Neutral;
-    let detail = format!(
-        "{} {}",
-        code.to_ascii_lowercase(),
-        message.to_ascii_lowercase()
-    );
-    let contains_any = |needles: &[&str]| needles.iter().any(|needle| detail.contains(needle));
-    if code == "429" || contains_any(&["rate_limit", "rate limit", "too_many_requests"]) {
-        Neutral::RateLimit
-    } else if contains_any(&[
-        "authentication_error",
-        "authorization_error",
-        "permission_error",
-        "invalid_api_key",
-        "unauthorized",
-        "forbidden",
-    ]) {
-        Neutral::Auth
-    } else if contains_any(&[
-        "context_length_exceeded",
-        "model_context_window_exceeded",
-        "maximum context",
-        "context window",
-    ]) {
-        Neutral::Context
-    } else if contains_any(&[
-        "model_not_found",
-        "model_unavailable",
-        "model not found",
-        "unknown model",
-    ]) {
-        Neutral::Unavailable
-    } else if contains_any(&["invalid_request_error", "bad_request", "invalid_argument"]) {
-        Neutral::CallerInput
-    } else if contains_any(&["server_error", "api_error", "overloaded", "internal_error"]) {
-        Neutral::Server
-    } else if contains_any(&["timeout", "network", "connection_error"]) {
-        Neutral::Network
-    } else {
-        Neutral::Unknown
+    match code.to_ascii_lowercase().as_str() {
+        "429" | "rate_limit" | "rate_limit_error" | "rate_limit_exceeded" | "too_many_requests" => {
+            Neutral::RateLimit
+        }
+        "authentication_error"
+        | "authorization_error"
+        | "permission_error"
+        | "invalid_api_key"
+        | "unauthorized"
+        | "forbidden" => Neutral::Auth,
+        "context_length_exceeded" | "model_context_window_exceeded" | "context_window_exceeded" => {
+            Neutral::Context
+        }
+        "model_not_found" | "model_unavailable" | "not_found_error" => Neutral::Unavailable,
+        "invalid_request_error" | "bad_request" | "invalid_argument" | "unknown_parameter" => {
+            Neutral::CallerInput
+        }
+        "server_error"
+        | "api_error"
+        | "overloaded"
+        | "overloaded_error"
+        | "internal_error"
+        | "internal_server_error" => Neutral::Server,
+        "timeout" | "timeout_error" | "request_timeout" | "network" | "connection_error" => {
+            Neutral::Network
+        }
+        _ => Neutral::Unknown,
     }
 }
 
@@ -3622,7 +3610,7 @@ impl Provider {
                                         let code = provider_error_code(error).unwrap_or_default();
                                         let error_message = error["message"].as_str().unwrap_or_default();
                                         if let Some(routing) = &charged.routing {
-                                            routing.neutral(stream_routing_neutral(&code, error_message));
+                                            routing.neutral(stream_routing_neutral(&code));
                                         }
                                         // A typed full failed response can report final cost
                                         // without being a successful model-quality result.
@@ -3981,7 +3969,7 @@ impl Provider {
             shown |= !f.nothing_streamed();
             if let Some((kind, msg)) = &f.error {
                 if let Some(routing) = &charged.routing {
-                    routing.neutral(stream_routing_neutral(kind, msg));
+                    routing.neutral(stream_routing_neutral(kind));
                 }
                 failed = Some(format!("{kind}: {msg}"));
             } else if failed.is_none() {

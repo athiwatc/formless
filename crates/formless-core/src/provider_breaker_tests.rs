@@ -117,7 +117,7 @@ fn numeric_stream_codes_share_retry_breaker_and_routing_classification() {
                 stream_failure_counts(&code, "opaque failure"),
                 (counts, false)
             );
-            assert_eq!(stream_routing_neutral(&code, "opaque failure"), neutral);
+            assert_eq!(stream_routing_neutral(&code), neutral);
         };
         check(&generic, &generic);
         check(&specific, &specific["error"]);
@@ -127,6 +127,22 @@ fn numeric_stream_codes_share_retry_breaker_and_routing_classification() {
             .as_deref(),
         Some("server_error")
     );
+}
+
+#[test]
+fn stream_routing_neutral_uses_known_error_code_aliases() {
+    use crate::routing_observation::Neutral;
+
+    for (code, neutral) in [
+        ("rate_limit_error", Neutral::RateLimit),
+        ("too_many_requests", Neutral::RateLimit),
+        ("overloaded_error", Neutral::Server),
+        ("timeout_error", Neutral::Network),
+        ("unknown_parameter", Neutral::CallerInput),
+        ("provider_specific_error", Neutral::Unknown),
+    ] {
+        assert_eq!(stream_routing_neutral(code), neutral, "{code}");
+    }
 }
 
 #[test]
@@ -620,6 +636,68 @@ async fn numeric_too_many_requests_retries_and_records_rate_limit() {
     );
     assert!(!record.attempts[0].response_complete);
     assert!(record.attempts[1].response_complete);
+    stop(task).await;
+}
+
+#[tokio::test]
+async fn stream_error_routing_uses_codes_not_conflicting_messages() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = hits.clone();
+    let app = Router::new().route(
+        "/responses",
+        post(move |Json(_body): Json<Value>| {
+            let counted = counted.clone();
+            async move {
+                let (code, message) = match counted.fetch_add(1, Ordering::SeqCst) {
+                    0 => ("unknown_parameter", "unknown rate limit parameter"),
+                    _ => (
+                        "provider_specific_error",
+                        "timeout and rate limit in details",
+                    ),
+                };
+                let event = json!({"type":"error","error":{"code":code,"message":message}});
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {event}\n\ndata: [DONE]\n\n"),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let (base, task) = server(app).await;
+    let mut cfg = config(&base);
+    cfg.api_style = "responses".into();
+    cfg.max_retries = 1;
+    cfg.max_backoff_secs = 0;
+    cfg.fallback_models.clear();
+    let p = Provider::new(cfg, "k".into()).unwrap();
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+
+    for _ in 0..2 {
+        let received = records.clone();
+        let call = crate::routing_observation::Call::new(Arc::new(move |record| {
+            received.lock().unwrap().push(record);
+        }));
+        let result = crate::routing_observation::scope(call.clone(), stream(&p)).await;
+        assert!(result.is_err());
+        call.finish(crate::routing_observation::Outcome::Neutral(
+            crate::routing_observation::Neutral::Unknown,
+        ));
+        drop(call);
+    }
+
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    let records = records.lock().unwrap();
+    assert_eq!(records.len(), 2);
+    assert_eq!(
+        records[0].attempts[0].neutral,
+        Some(crate::routing_observation::Neutral::CallerInput)
+    );
+    assert_eq!(
+        records[1].attempts[0].neutral,
+        Some(crate::routing_observation::Neutral::Unknown)
+    );
     stop(task).await;
 }
 
