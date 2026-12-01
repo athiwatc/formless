@@ -8,6 +8,7 @@ use formless_core::{Config, Paths};
 use formless_runtime::{execute, Capabilities, ExecRequest, HostMode, NoHostOps};
 use serde_json::{json, Value};
 use std::io::Write;
+use std::path::PathBuf;
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
@@ -21,10 +22,20 @@ const CHILD_MODE_ENV: &str = "FL_PROCESS_OUTPUT_CHILD_MODE";
 const CHILD_MODE_TOKEN: &str = "formless-process-output-schema-child-v1";
 const TOOL_CODE: &str = "function run(i) { return process.run(i.cmd, i.args, {env:i.env}); }";
 
-fn temp_paths() -> Paths {
+struct TempProfile(PathBuf);
+
+impl Drop for TempProfile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+fn temp_paths() -> (TempProfile, Paths) {
     let base =
         std::env::temp_dir().join(format!("fl-process-output-schema-{}", uuid::Uuid::new_v4()));
-    Paths::from_dirs(base.join("data"), base.join("config")).unwrap()
+    let cleanup = TempProfile(base.clone());
+    let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+    (cleanup, paths)
 }
 
 fn strict_schema(include_cap_flags: bool, include_dry_run: bool) -> Value {
@@ -119,7 +130,7 @@ fn process_output_schema_fixture() {
 #[tokio::test(flavor = "multi_thread")]
 async fn daemon_validates_live_process_results_against_strict_schemas() {
     let _env = credential_env::EnvGuard::isolated();
-    let paths = temp_paths();
+    let (_temp_profile, paths) = temp_paths();
     let mut config = Config::default();
     config.security.secure = false;
     config.save(&paths).unwrap();
