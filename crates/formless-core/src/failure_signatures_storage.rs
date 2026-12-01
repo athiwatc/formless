@@ -674,11 +674,11 @@ impl Store {
         let limit = formless_protocol::FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE as i64 + 1;
         let mut statement = self.conn.prepare(
             "SELECT id,invocation_id,tool_id,tool_name,session_id,outcome,created_at
-             FROM failure_signature_events WHERE signature_id=?1 AND (?2 IS NULL OR id>?2)
+             FROM failure_signature_events WHERE signature_id=?1 AND id>?2
              ORDER BY id LIMIT ?3",
         )?;
         let rows = statement
-            .query_map(params![signature_id, cursor, limit], |row| {
+            .query_map(params![signature_id, cursor.unwrap_or(0), limit], |row| {
                 let outcome: String = row.get(5)?;
                 Ok((
                     row.get::<_, i64>(0)?,
@@ -1094,6 +1094,38 @@ mod tests {
         assert_ne!(
             first.invocations.last().unwrap().invocation_id,
             second.invocations[0].invocation_id
+        );
+    }
+
+    #[test]
+    fn failure_invocation_history_cursor_uses_indexed_event_id_seek() {
+        let store = Store::open_in_memory().unwrap();
+        let mut statement = store
+            .conn
+            .prepare(
+                "EXPLAIN QUERY PLAN
+                 SELECT id,invocation_id,tool_id,tool_name,session_id,outcome,created_at
+                 FROM failure_signature_events
+                 WHERE signature_id=?1 AND id>?2
+                 ORDER BY id LIMIT ?3",
+            )
+            .unwrap();
+        let plan = statement
+            .query_map(params!["synthetic-signature", 100i64, 101i64], |row| {
+                row.get::<_, String>(3)
+            })
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        assert!(
+            plan.iter().any(|step| {
+                step.contains("SEARCH") && step.contains("idx_failure_events_cursor")
+            }),
+            "{plan:#?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:#?}"
         );
     }
 

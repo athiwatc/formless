@@ -1280,7 +1280,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 85;
+pub const SCHEMA_VERSION: i64 = 86;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1588,7 +1588,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 83] = [
+const MIGRATIONS: [(i64, MigrationStep); 84] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -1998,6 +1998,12 @@ const MIGRATIONS: [(i64, MigrationStep); 83] = [
              CREATE INDEX IF NOT EXISTS idx_failure_targets_tool ON failure_signature_targets(tool_id,cleared_at);",
         )?;
         Ok(())
+    }),
+    (86, |c| {
+        Ok(c.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_failure_events_cursor
+             ON failure_signature_events(signature_id,id);",
+        )?)
     }),
 ];
 
