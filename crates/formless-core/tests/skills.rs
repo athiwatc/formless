@@ -774,9 +774,9 @@ fn auto_skills_are_measured_and_retired() {
     for n in ["idle-skill", "bad-skill", "user-skill"] {
         store.set_skill_enabled(n, true).unwrap();
     }
-    // bad-skill: loaded in 2 Runs, one completed, one interrupted.
+    // bad-skill: one of two finished Runs completed successfully.
     let session = store.create_session(None).unwrap().id;
-    for status in ["completed", "interrupted"] {
+    for status in ["completed", "failed"] {
         let run = store.create_run(&session).unwrap();
         store.set_run_status(&run, status).unwrap();
         store
@@ -795,7 +795,7 @@ fn auto_skills_are_measured_and_retired() {
     let bad = store.get_skill("bad-skill").unwrap().unwrap();
     assert_eq!(
         bad.retire_reason.as_deref(),
-        Some("unhelpful: 1 of 2 Runs that loaded it completed")
+        Some("unhelpful: 1 of 2 finished Runs that loaded it completed")
     );
     // A cutoff in the future: idle-skill was never loaded; user skills are
     // never auto-retired.
@@ -813,6 +813,67 @@ fn auto_skills_are_measured_and_retired() {
     let updated = install_text(&paths, &store, &md("bad-skill"), "auto", "auto").unwrap();
     assert_eq!(updated.version, 2);
     assert!(!updated.retired && updated.retire_reason.is_none());
+}
+
+#[test]
+fn auto_skill_retirement_ignores_unfinished_runs_and_minimum_uses_finished_runs() {
+    use formless_core::skills::install_text;
+    let (_fixture, paths) = temp_paths("retire-unfinished");
+    let store = Store::open(&paths.db_file()).unwrap();
+    let md = |n: &str| format!("---\nname: {n}\ndescription: d\n---\nbody\n");
+    for name in ["mostly-unfinished", "too-few-finished"] {
+        install_text(&paths, &store, &md(name), "auto", "auto").unwrap();
+        store.set_skill_enabled(name, true).unwrap();
+    }
+    let session = store.create_session(None).unwrap().id;
+    for (name, statuses) in [
+        (
+            "mostly-unfinished",
+            [
+                "completed",
+                "completed",
+                "completed",
+                "completed",
+                "completed",
+                "interrupted",
+                "interrupted",
+                "interrupted",
+                "interrupted",
+                "interrupted",
+                "running",
+                "paused",
+                "abandoned",
+            ]
+            .as_slice(),
+        ),
+        (
+            "too-few-finished",
+            [
+                "completed",
+                "interrupted",
+                "interrupted",
+                "interrupted",
+                "interrupted",
+                "running",
+            ]
+            .as_slice(),
+        ),
+    ] {
+        for status in statuses {
+            let run = store.create_run(&session).unwrap();
+            if *status != "running" {
+                store.set_run_status(&run, status).unwrap();
+            }
+            store.record_skill_load(name, &session, &run).unwrap();
+        }
+    }
+
+    assert!(store.retire_auto_skills(None, 0.9, 5).unwrap().is_empty());
+    for name in ["mostly-unfinished", "too-few-finished"] {
+        let skill = store.get_skill(name).unwrap().unwrap();
+        assert!(!skill.retired, "{name} should remain active");
+        assert!(skill.retire_reason.is_none());
+    }
 }
 
 #[tokio::test]

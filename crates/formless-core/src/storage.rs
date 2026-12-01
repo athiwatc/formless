@@ -7624,13 +7624,21 @@ impl Store {
                 }
                 None => false,
             };
-            let unhelpful =
-                s.runs >= min_runs.max(1) && (s.runs_completed as f64) < min_rate * s.runs as f64;
+            let (finished_runs, finished_successes): (i64, i64) = self.conn.query_row(
+                "SELECT COUNT(DISTINCT CASE WHEN r.status IN ('completed','failed') THEN l.run_id END),
+                        COUNT(DISTINCT CASE WHEN r.status='completed' AND r.followup='' THEN l.run_id END)
+                 FROM skill_loads l JOIN skills k ON k.id=l.skill_id JOIN runs r ON r.id=l.run_id
+                 WHERE k.name=?1",
+                params![s.name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let unhelpful = finished_runs >= min_runs.max(1)
+                && (finished_successes as f64) < min_rate * finished_runs as f64;
             if idle || unhelpful {
                 let reason = if unhelpful {
                     format!(
-                        "unhelpful: {} of {} Runs that loaded it completed",
-                        s.runs_completed, s.runs
+                        "unhelpful: {} of {} finished Runs that loaded it completed",
+                        finished_successes, finished_runs
                     )
                 } else {
                     "unused: not loaded since it was last changed".to_string()
