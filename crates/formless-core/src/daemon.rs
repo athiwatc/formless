@@ -808,6 +808,37 @@ mod request_failure_tests {
         drop(daemon);
         let _ = std::fs::remove_dir_all(root);
     }
+
+    #[tokio::test]
+    async fn idle_watcher_keeps_daemon_alive_for_pending_backup_retry() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-idle-backup-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 0;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        daemon.backup_retry_pending.store(true, Ordering::SeqCst);
+        let watcher_daemon = Arc::clone(&daemon);
+        let watcher = tokio::spawn(async move { watcher_daemon.idle_watcher().await });
+
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        assert!(
+            !daemon.shutdown.is_cancelled(),
+            "idle watcher must preserve a pending backup retry"
+        );
+        daemon.backup_retry_pending.store(false, Ordering::SeqCst);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            daemon.shutdown.cancelled(),
+        )
+        .await
+        .expect("idle watcher should resume after backup retry ends");
+        watcher.abort();
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 struct EventFilter {
