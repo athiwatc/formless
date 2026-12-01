@@ -942,6 +942,7 @@ enum ToolsDataAction {
     Show {
         /// Tool name or ID
         name: String,
+        /// Key name to inspect
         key: String,
         /// Defaults to the Tool's own namespace
         #[arg(long)]
@@ -955,14 +956,19 @@ enum ToolsDataAction {
     },
     /// Delete one key
     Rm {
+        /// Tool name or ID
         name: String,
+        /// Key name to delete
         key: String,
+        /// Data namespace; defaults to the Tool's own namespace
         #[arg(long)]
         namespace: Option<String>,
     },
     /// Clear a namespace; shared clears require --acknowledge-shared
     Clear {
+        /// Tool name or ID
         name: String,
+        /// Data namespace; defaults to the Tool's own namespace
         #[arg(long)]
         namespace: Option<String>,
         /// Explicitly acknowledge every listed writer of a shared namespace
@@ -974,16 +980,22 @@ enum ToolsDataAction {
     },
     /// Export one namespace to a new local file (existing files are not overwritten)
     Export {
+        /// Tool name or ID
         name: String,
+        /// Data namespace; defaults to the Tool's own namespace
         #[arg(long)]
         namespace: Option<String>,
+        /// New local export file path
         #[arg(short, long, value_name = "FILE")]
         output: std::path::PathBuf,
     },
     /// Import data from an explicitly named local file
     Import {
+        /// Tool name or ID
         name: String,
+        /// Local Tool data export file to import
         file: std::path::PathBuf,
+        /// Destination namespace; defaults to the Tool's own namespace
         #[arg(long)]
         namespace: Option<String>,
         /// Confirm importing these values without an interactive prompt
@@ -9041,15 +9053,18 @@ fn tools_data_cmd(paths: &Paths, action: ToolsDataAction) -> Result<()> {
         | ToolsDataAction::Rm { namespace, .. }
         | ToolsDataAction::Clear { namespace, .. }
         | ToolsDataAction::Export { namespace, .. }
-        | ToolsDataAction::Import { namespace, .. } => namespace
-            .clone()
-            .unwrap_or_else(|| own_namespace.clone()),
+        | ToolsDataAction::Import { namespace, .. } => {
+            namespace.clone().unwrap_or_else(|| own_namespace.clone())
+        }
     };
 
     match action {
-        ToolsDataAction::List { namespace, json } => {
-            let mut data: Vec<formless_protocol::ToolDataNamespaceInfo> =
-                serde_json::from_value(request_once(paths, Request::ListToolData { id: tool.id })?)?;
+        ToolsDataAction::List {
+            namespace, json, ..
+        } => {
+            let mut data: Vec<formless_protocol::ToolDataNamespaceInfo> = serde_json::from_value(
+                request_once(paths, Request::ListToolData { id: tool.id })?,
+            )?;
             if let Some(namespace) = namespace {
                 data.retain(|item| item.namespace == namespace);
             }
@@ -9062,7 +9077,11 @@ fn tools_data_cmd(paths: &Paths, action: ToolsDataAction) -> Result<()> {
             }
             for item in data {
                 let shared = if item.shared {
-                    format!("shared; writers: {}", comparison_terminal_text(&item.writers.join(", ")))
+                    format!(
+                        "shared; recorded writers: {}; possible legacy writers: {}",
+                        comparison_terminal_text(&item.writers.join(", ")),
+                        comparison_terminal_text(&item.potential_writers.join(", "))
+                    )
                 } else {
                     "Tool-owned".into()
                 };
@@ -9081,10 +9100,7 @@ fn tools_data_cmd(paths: &Paths, action: ToolsDataAction) -> Result<()> {
             }
         }
         ToolsDataAction::Show {
-            key,
-            reveal,
-            json,
-            ..
+            key, reveal, json, ..
         } => {
             let value: formless_protocol::ToolDataValue = serde_json::from_value(request_once(
                 paths,
@@ -9100,7 +9116,9 @@ fn tools_data_cmd(paths: &Paths, action: ToolsDataAction) -> Result<()> {
             } else {
                 println!("{}", comparison_terminal_text(&value.value));
                 if value.masked {
-                    println!("(secret-like content masked; use --reveal to inspect the full value)");
+                    println!(
+                        "(secret-like content masked; use --reveal to inspect the full value)"
+                    );
                 }
             }
         }
@@ -9114,36 +9132,50 @@ fn tools_data_cmd(paths: &Paths, action: ToolsDataAction) -> Result<()> {
                 },
             )?;
             let removed = result["removed"].as_bool().unwrap_or(false);
-            println!("{}", if removed { "Removed data key." } else { "Key did not exist." });
+            println!(
+                "{}",
+                if removed {
+                    "Removed data key."
+                } else {
+                    "Key did not exist."
+                }
+            );
         }
         ToolsDataAction::Clear {
             acknowledge_shared,
             force,
             ..
         } => {
-            let namespaces: Vec<formless_protocol::ToolDataNamespaceInfo> = serde_json::from_value(
-                request_once(paths, Request::ListToolData { id: tool.id.clone() })?,
-            )?;
+            let namespaces: Vec<formless_protocol::ToolDataNamespaceInfo> =
+                serde_json::from_value(request_once(
+                    paths,
+                    Request::ListToolData {
+                        id: tool.id.clone(),
+                    },
+                )?)?;
             let info = namespaces
                 .iter()
                 .find(|item| item.namespace == namespace)
                 .with_context(|| format!("Tool has no data namespace {namespace}"))?;
             if info.shared {
                 eprintln!(
-                    "Shared namespace {} is written by: {}",
+                    "Shared namespace {} has recorded writers: {}; possible legacy writers: {}",
                     comparison_terminal_text(&info.namespace),
-                    comparison_terminal_text(&info.writers.join(", "))
+                    comparison_terminal_text(&info.writers.join(", ")),
+                    comparison_terminal_text(&info.potential_writers.join(", "))
                 );
                 if !acknowledge_shared {
                     bail!("pass --acknowledge-shared to confirm clearing data for these Tools");
                 }
             }
             if std::io::stdin().is_terminal() {
-                if !force && !confirm(&format!(
-                    "Clear all {} key(s) in {}? [y/N] ",
-                    info.entries.len(),
-                    info.namespace
-                ))? {
+                if !force
+                    && !confirm(&format!(
+                        "Clear all {} key(s) in {}? [y/N] ",
+                        info.entries.len(),
+                        info.namespace
+                    ))?
+                {
                     bail!("clear cancelled");
                 }
             } else if !force {
@@ -9157,7 +9189,10 @@ fn tools_data_cmd(paths: &Paths, action: ToolsDataAction) -> Result<()> {
                     acknowledge_shared,
                 },
             )?;
-            println!("Cleared {} data key(s).", result["removed"].as_u64().unwrap_or(0));
+            println!(
+                "Cleared {} data key(s).",
+                result["removed"].as_u64().unwrap_or(0)
+            );
         }
         ToolsDataAction::Export { output, .. } => {
             let value = request_once(
@@ -9167,24 +9202,32 @@ fn tools_data_cmd(paths: &Paths, action: ToolsDataAction) -> Result<()> {
                     namespace,
                 },
             )?;
-            let bytes = serde_json::to_vec_pretty(&value)?;
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
+            let bytes = serde_json::to_vec(&value)?;
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                options.mode(0o600);
+            }
+            let mut file = options
                 .open(&output)
                 .with_context(|| format!("create export file {}", output.display()))?;
             if let Err(error) = file.write_all(&bytes) {
                 drop(file);
                 let _ = std::fs::remove_file(&output);
-                return Err(error).with_context(|| format!("write export file {}", output.display()));
+                return Err(error)
+                    .with_context(|| format!("write export file {}", output.display()));
             }
             println!("Exported Tool data to {}.", output.display());
         }
         ToolsDataAction::Import { file, yes, .. } => {
             let metadata = std::fs::metadata(&file)
                 .with_context(|| format!("read import file {}", file.display()))?;
-            if !metadata.is_file() || metadata.len() > 6 * 1024 * 1024 {
-                bail!("Tool data import must be a regular local file no larger than 6 MiB");
+            if !metadata.is_file()
+                || metadata.len() > formless_protocol::MAX_TOOL_DATA_BUNDLE_BYTES as u64
+            {
+                bail!("Tool data import must be a regular local file no larger than 28 MiB");
             }
             let bytes = std::fs::read(&file)?;
             let bundle: formless_protocol::ToolDataBundle = serde_json::from_slice(&bytes)
@@ -9192,11 +9235,13 @@ fn tools_data_cmd(paths: &Paths, action: ToolsDataAction) -> Result<()> {
             if !std::io::stdin().is_terminal() && !yes {
                 bail!("importing Tool data without a terminal requires --yes");
             }
-            if !yes && !confirm(&format!(
-                "Import {} value(s) into {}? [y/N] ",
-                bundle.values.len(),
-                namespace
-            ))? {
+            if !yes
+                && !confirm(&format!(
+                    "Import {} value(s) into {}? [y/N] ",
+                    bundle.values.len(),
+                    namespace
+                ))?
+            {
                 bail!("import cancelled");
             }
             let result = request_once(
@@ -9207,7 +9252,10 @@ fn tools_data_cmd(paths: &Paths, action: ToolsDataAction) -> Result<()> {
                     bundle,
                 },
             )?;
-            println!("Imported {} data value(s).", result["imported"].as_u64().unwrap_or(0));
+            println!(
+                "Imported {} data value(s).",
+                result["imported"].as_u64().unwrap_or(0)
+            );
         }
     }
     Ok(())

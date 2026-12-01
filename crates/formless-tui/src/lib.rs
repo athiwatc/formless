@@ -1928,6 +1928,7 @@ struct App {
     list_page_rows: std::cell::Cell<[Option<usize>; 5]>,
     tool_detail: Option<ToolDetail>,
     tool_data_idx: usize,
+    tool_data_namespace_idx: usize,
     tool_data_arm: Option<(char, String, String, std::time::Instant)>,
     tool_data_import_target: Option<(String, String)>,
     tool_data_export_target: Option<(String, String)>,
@@ -2316,6 +2317,7 @@ impl App {
             list_page_rows: std::cell::Cell::new([None; 5]),
             tool_detail: None,
             tool_data_idx: 0,
+            tool_data_namespace_idx: 0,
             tool_data_arm: None,
             tool_data_import_target: None,
             tool_data_export_target: None,
@@ -3979,20 +3981,30 @@ impl App {
                                 {
                                     self.call_idx = None;
                                     self.tool_data_idx = 0;
+                                    self.tool_data_namespace_idx = 0;
                                     self.tool_data_arm = None;
                                 }
+                                self.tool_data_namespace_idx = self
+                                    .tool_data_namespace_idx
+                                    .min(d.data.len().saturating_sub(1));
                                 self.tool_detail = Some(d);
-                                self.tool_data_idx = self.tool_data_idx.min(self.tool_data_len().saturating_sub(1));
+                                self.tool_data_idx = self.tool_data_idx.min(self.tool_data_len());
                             }
                         }
                         Pending::ToolDataShow => {
-                            if let Ok(value) = serde_json::from_value::<formless_protocol::ToolDataValue>(result) {
+                            if let Ok(value) =
+                                serde_json::from_value::<formless_protocol::ToolDataValue>(result)
+                            {
                                 let body = serde_json::from_str::<serde_json::Value>(&value.value)
                                     .ok()
                                     .and_then(|parsed| serde_json::to_string_pretty(&parsed).ok())
                                     .unwrap_or(value.value);
                                 self.pager = Some(Pager {
-                                    title: if value.revealed { "Revealed Tool data".into() } else { "Tool data (secret scan applied)".into() },
+                                    title: if value.revealed {
+                                        "Revealed Tool data".into()
+                                    } else {
+                                        "Tool data (secret scan applied)".into()
+                                    },
                                     lines: body.lines().map(str::to_string).collect(),
                                     top: 0,
                                     left: 0,
@@ -4002,32 +4014,42 @@ impl App {
                             }
                         }
                         Pending::ToolDataMutation { tool_id } => {
-                            self.notes.push(if let Some(count) = result["imported"].as_u64() {
-                                format!("imported {count} Tool data value(s)")
-                            } else if let Some(count) = result["removed"].as_u64() {
-                                format!("cleared {count} Tool data value(s)")
-                            } else if result["removed"].as_bool() == Some(true) {
-                                "deleted Tool data key".into()
-                            } else {
-                                "Tool data key did not exist".into()
-                            });
-                            if self.selected_tool().map(|tool| tool.id.as_str()) == Some(tool_id.as_str()) {
+                            self.notes
+                                .push(if let Some(count) = result["imported"].as_u64() {
+                                    format!("imported {count} Tool data value(s)")
+                                } else if let Some(count) = result["removed"].as_u64() {
+                                    format!("cleared {count} Tool data value(s)")
+                                } else if result["removed"].as_bool() == Some(true) {
+                                    "deleted Tool data key".into()
+                                } else {
+                                    "Tool data key did not exist".into()
+                                });
+                            if self.selected_tool().map(|tool| tool.id.as_str())
+                                == Some(tool_id.as_str())
+                            {
                                 self.request(
-                                    Pending::GetTool { description_revision: self.description_editor_revision },
+                                    Pending::GetTool {
+                                        description_revision: self.description_editor_revision,
+                                    },
                                     Request::GetTool { id: tool_id },
                                 );
                             }
                         }
                         Pending::ToolDataExport { path } => {
-                            let written = serde_json::to_vec_pretty(&result)
+                            let written = serde_json::to_vec(&result)
                                 .map_err(|error| error.to_string())
                                 .and_then(|bytes| {
-                                    let mut file = std::fs::OpenOptions::new()
-                                        .write(true)
-                                        .create_new(true)
-                                        .open(&path)
-                                        .map_err(|error| error.to_string())?;
-                                    if let Err(error) = std::io::Write::write_all(&mut file, &bytes) {
+                                    let mut options = std::fs::OpenOptions::new();
+                                    options.write(true).create_new(true);
+                                    #[cfg(unix)]
+                                    {
+                                        use std::os::unix::fs::OpenOptionsExt;
+                                        options.mode(0o600);
+                                    }
+                                    let mut file =
+                                        options.open(&path).map_err(|error| error.to_string())?;
+                                    if let Err(error) = std::io::Write::write_all(&mut file, &bytes)
+                                    {
                                         drop(file);
                                         let _ = std::fs::remove_file(&path);
                                         return Err(error.to_string());
@@ -4035,8 +4057,12 @@ impl App {
                                     Ok(())
                                 });
                             match written {
-                                Ok(()) => self.notes.push(format!("Tool data exported to {}", path.display())),
-                                Err(error) => self.notes.push(format!("Tool data export failed: {error}")),
+                                Ok(()) => self
+                                    .notes
+                                    .push(format!("Tool data exported to {}", path.display())),
+                                Err(error) => {
+                                    self.notes.push(format!("Tool data export failed: {error}"))
+                                }
                             }
                         }
                         Pending::ListSubagents => {
@@ -7511,8 +7537,13 @@ impl App {
                 let loaded = std::fs::metadata(&path)
                     .map_err(|e| e.to_string())
                     .and_then(|metadata| {
-                        if !metadata.is_file() || metadata.len() > 6 * 1024 * 1024 {
-                            return Err("Tool data import must be a regular file no larger than 6 MiB".into());
+                        if !metadata.is_file()
+                            || metadata.len() > formless_protocol::MAX_TOOL_DATA_BUNDLE_BYTES as u64
+                        {
+                            return Err(
+                                "Tool data import must be a regular file no larger than 28 MiB"
+                                    .into(),
+                            );
                         }
                         std::fs::read(&path).map_err(|e| e.to_string())
                     })
@@ -7523,7 +7554,9 @@ impl App {
                 match loaded {
                     Ok(bundle) => {
                         self.request(
-                            Pending::ToolDataMutation { tool_id: tool_id.clone() },
+                            Pending::ToolDataMutation {
+                                tool_id: tool_id.clone(),
+                            },
                             Request::ImportToolData {
                                 id: tool_id,
                                 namespace,
@@ -10112,6 +10145,9 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        if key.kind == KeyEventKind::Repeat && matches!(key.code, KeyCode::Char('V' | 'r' | 'C')) {
+            return;
+        }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
@@ -10907,6 +10943,47 @@ impl App {
                     }
                 }
                 KeyCode::Char('Z') => self.tool_filter.collapsed.clear(),
+                KeyCode::Char('n') | KeyCode::Char('N') => {
+                    let selected_namespace = self.tool_data_target().map(|target| target.0);
+                    let selection = self
+                        .tool_detail
+                        .as_ref()
+                        .filter(|detail| {
+                            Some(&detail.tool.id) == self.selected_tool().map(|tool| &tool.id)
+                        })
+                        .and_then(|detail| {
+                            if detail.data.is_empty() {
+                                return None;
+                            }
+                            let current = selected_namespace
+                                .as_deref()
+                                .and_then(|name| {
+                                    detail.data.iter().position(|item| item.namespace == name)
+                                })
+                                .unwrap_or(self.tool_data_namespace_idx)
+                                .min(detail.data.len() - 1);
+                            let next = if key.code == KeyCode::Char('n') {
+                                (current + 1) % detail.data.len()
+                            } else {
+                                (current + detail.data.len() - 1) % detail.data.len()
+                            };
+                            let start = detail.data[..next]
+                                .iter()
+                                .map(|item| item.entries.len())
+                                .sum::<usize>();
+                            let total = detail
+                                .data
+                                .iter()
+                                .map(|item| item.entries.len())
+                                .sum::<usize>();
+                            Some((next, start, total, detail.data[next].entries.is_empty()))
+                        });
+                    if let Some((namespace, start, total, empty)) = selection {
+                        self.tool_data_namespace_idx = namespace;
+                        self.tool_data_idx = if empty { total } else { start };
+                        self.tool_data_arm = None;
+                    }
+                }
                 KeyCode::Char(',') | KeyCode::Char('.') => {
                     let len = self.tool_data_len();
                     if len > 0 {
@@ -10917,11 +10994,25 @@ impl App {
                         };
                     }
                     self.tool_data_arm = None;
+                    if let Some((namespace, _, _, _, _)) = self.tool_data_target() {
+                        if let Some(index) = self.tool_detail.as_ref().and_then(|detail| {
+                            detail
+                                .data
+                                .iter()
+                                .position(|item| item.namespace == namespace)
+                        }) {
+                            self.tool_data_namespace_idx = index;
+                        }
+                    }
                 }
-                KeyCode::Char('s') => {
-                    if let (Some(tool), Some((namespace, key, _, _))) =
+                KeyCode::Char('m') => {
+                    if let (Some(tool), Some((namespace, key, _, _, _))) =
                         (self.selected_tool().cloned(), self.tool_data_target())
                     {
+                        if key.is_empty() {
+                            self.notes.push("select a Tool data key first".into());
+                            return;
+                        }
                         self.request(
                             Pending::ToolDataShow,
                             Request::ShowToolData {
@@ -10933,9 +11024,9 @@ impl App {
                         );
                     }
                 }
-                KeyCode::Char('v') | KeyCode::Char('r') | KeyCode::Char('C') => {
+                KeyCode::Char('V') | KeyCode::Char('r') | KeyCode::Char('C') => {
                     let action = match key.code {
-                        KeyCode::Char('v') => 'v',
+                        KeyCode::Char('V') => 'v',
                         KeyCode::Char('r') => 'r',
                         KeyCode::Char('C') => 'c',
                         _ => unreachable!(),
@@ -10944,12 +11035,18 @@ impl App {
                         self.tool_data_arm = None;
                         return;
                     };
-                    let Some((namespace, data_key, shared, writers)) = self.tool_data_target()
+                    let Some((namespace, data_key, shared, writers, potential_writers)) =
+                        self.tool_data_target()
                     else {
+                        self.tool_data_arm = None;
+                        self.notes.push("select a Tool data namespace first".into());
+                        return;
+                    };
+                    if action != 'c' && data_key.is_empty() {
                         self.tool_data_arm = None;
                         self.notes.push("select a Tool data key first".into());
                         return;
-                    };
+                    }
                     let confirmed = self.tool_data_arm.as_ref().is_some_and(
                         |(armed, old_namespace, old_key, at)| {
                             *armed == action
@@ -10966,10 +11063,10 @@ impl App {
                             std::time::Instant::now(),
                         ));
                         self.notes.push(match action {
-                            'v' => format!("secret scan is bypassed only for this reveal; press v again for {} / {}", namespace, data_key),
+                            'v' => format!("secret scan is bypassed only for this reveal; press V again for {} / {}", namespace, data_key),
                             'r' => format!("press r again to delete {} / {}", namespace, data_key),
-                            _ if shared => format!("shared namespace writers: {}; press c again to clear {} / {} and acknowledge them", writers.join(", "), namespace, data_key),
-                            _ => format!("press c again to clear Tool data in {}", namespace),
+                            _ if shared => format!("recorded writers: {}; possible legacy writers: {}; press C again to clear {} and acknowledge them", writers.join(", "), potential_writers.join(", "), namespace),
+                            _ => format!("press C again to clear Tool data in {}", namespace),
                         });
                         return;
                     }
@@ -10985,7 +11082,9 @@ impl App {
                             },
                         ),
                         'r' => self.request(
-                            Pending::ToolDataMutation { tool_id: tool.id.clone() },
+                            Pending::ToolDataMutation {
+                                tool_id: tool.id.clone(),
+                            },
                             Request::RemoveToolData {
                                 id: tool.id,
                                 namespace,
@@ -10993,7 +11092,9 @@ impl App {
                             },
                         ),
                         _ => self.request(
-                            Pending::ToolDataMutation { tool_id: tool.id.clone() },
+                            Pending::ToolDataMutation {
+                                tool_id: tool.id.clone(),
+                            },
                             Request::ClearToolData {
                                 id: tool.id,
                                 namespace,
@@ -11002,22 +11103,25 @@ impl App {
                         ),
                     }
                 }
-                KeyCode::Char('g') | KeyCode::Char('u') => {
-                    if let (Some(tool), Some((namespace, _, _, _))) =
+                KeyCode::Char('y') | KeyCode::Char('u') => {
+                    if let (Some(tool), Some((namespace, _, _, _, _))) =
                         (self.selected_tool().cloned(), self.tool_data_target())
                     {
-                        if key.code == KeyCode::Char('g') {
+                        if key.code == KeyCode::Char('y') {
                             self.tool_data_export_target = Some((tool.id, namespace));
                             self.view = View::Chat;
-                            self.notes.push("type a new local export file path, then Enter".into());
+                            self.notes
+                                .push("type a new local export file path, then Enter".into());
                         } else {
                             self.tool_data_import_target = Some((tool.id, namespace));
                             self.import_mode = Some(ImportKind::ToolData);
                             self.view = View::Chat;
-                            self.notes.push("type a local Tool data file path to import, then Enter".into());
+                            self.notes.push(
+                                "type a local Tool data file path to import, then Enter".into(),
+                            );
                         }
                     } else {
-                        self.notes.push("select a Tool data key first".into());
+                        self.notes.push("select a Tool data namespace first".into());
                     }
                 }
                 KeyCode::Char('t') => {
@@ -16471,7 +16575,7 @@ impl App {
     }
 
     /// The recent call selected in the open Tool's detail.
-    fn tool_data_target(&self) -> Option<(String, String, bool, Vec<String>)> {
+    fn tool_data_target(&self) -> Option<(String, String, bool, Vec<String>, Vec<String>)> {
         let detail = self.tool_detail.as_ref()?;
         if self.selected_tool().map(|tool| tool.id.as_str()) != Some(detail.tool.id.as_str()) {
             return None;
@@ -16485,20 +16589,31 @@ impl App {
                         entry.key.clone(),
                         namespace.shared,
                         namespace.writers.clone(),
+                        namespace.potential_writers.clone(),
                     ));
                 }
                 index -= 1;
             }
         }
-        None
+        detail
+            .data
+            .get(self.tool_data_namespace_idx)
+            .map(|namespace| {
+                (
+                    namespace.namespace.clone(),
+                    String::new(),
+                    namespace.shared,
+                    namespace.writers.clone(),
+                    namespace.potential_writers.clone(),
+                )
+            })
     }
 
     fn tool_data_len(&self) -> usize {
         self.tool_detail
             .as_ref()
             .filter(|detail| {
-                self.selected_tool().map(|tool| tool.id.as_str())
-                    == Some(detail.tool.id.as_str())
+                self.selected_tool().map(|tool| tool.id.as_str()) == Some(detail.tool.id.as_str())
             })
             .map(|detail| {
                 detail
@@ -19413,18 +19528,35 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
             if !d.data.is_empty() {
                 lines.push(Line::raw(""));
                 lines.push(Line::styled(
-                    "Data · ,/. select · s show (masked) · v reveal twice · r delete twice · C clear twice · g export · u import",
+                    "Data · n/N namespace · ,/. key · m show (masked) · V reveal twice · r delete twice · C clear twice · y export · u import",
                     bold_fg(app.color, Color::Cyan),
                 ));
                 let mut index = 0usize;
-                for namespace in &d.data {
+                for (namespace_idx, namespace) in d.data.iter().enumerate() {
                     let shared = if namespace.shared {
-                        format!("shared · writers: {}", namespace.writers.join(", "))
+                        format!(
+                            "shared · recorded writers: {} · possible legacy writers: {}",
+                            namespace.writers.join(", "),
+                            namespace.potential_writers.join(", ")
+                        )
                     } else {
                         "Tool-owned".into()
                     };
                     lines.push(Line::from(vec![
-                        Span::styled(format!("  {}", namespace.namespace), fg(app.color, Color::Yellow)),
+                        Span::styled(
+                            format!(
+                                "{}{}",
+                                if app.tool_data_idx >= app.tool_data_len()
+                                    && namespace_idx == app.tool_data_namespace_idx
+                                {
+                                    "› "
+                                } else {
+                                    "  "
+                                },
+                                namespace.namespace
+                            ),
+                            fg(app.color, Color::Yellow),
+                        ),
                         Span::styled(format!("  ({shared})"), ui::dim(app.color)),
                     ]));
                     for entry in &namespace.entries {
@@ -21385,6 +21517,7 @@ mod tests {
             list_page_rows: std::cell::Cell::new([None; 5]),
             tool_detail: None,
             tool_data_idx: 0,
+            tool_data_namespace_idx: 0,
             tool_data_arm: None,
             tool_data_import_target: None,
             tool_data_export_target: None,
@@ -33980,6 +34113,7 @@ mod tests {
             namespace: "store:team".into(),
             shared: true,
             writers: vec!["reader".into()],
+            potential_writers: vec!["possible-reader".into()],
             entries: vec![formless_protocol::ToolDataEntryInfo {
                 key: "cursor".into(),
                 bytes: 12,
@@ -33988,24 +34122,73 @@ mod tests {
         }];
         app.tools = vec![detail.tool.clone()];
         app.tool_detail = Some(detail);
+        app.view = View::Tools;
         let screen = render(&mut app, 140, 40);
         assert!(screen.contains("store:team"), "{screen}");
-        assert!(screen.contains("writers: reader"), "{screen}");
+        assert!(screen.contains("recorded writers: reader"), "{screen}");
+        assert!(
+            screen.contains("possible legacy writers: possible-reader"),
+            "{screen}"
+        );
         assert!(screen.contains("cursor"), "{screen}");
+        app.tool_data_idx = 0;
+        app.tool_data_namespace_idx = 0;
+        assert_eq!(app.tool_data_target().unwrap().1, "cursor");
 
-        app.key(key(KeyCode::Char('s')));
+        app.key(key(KeyCode::Char('m')));
         let masked: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
-        assert!(matches!(masked.request, Request::ShowToolData { reveal: false, .. }));
+        assert!(matches!(
+            masked.request,
+            Request::ShowToolData { reveal: false, .. }
+        ));
 
-        app.key(key(KeyCode::Char('v')));
-        assert!(app.notes.last().unwrap().contains("press v again"));
+        app.key(key(KeyCode::Char('V')));
+        assert!(app.notes.last().unwrap().contains("press V again"));
+        app.key(KeyEvent::new_with_kind(
+            KeyCode::Char('V'),
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
         assert!(sent.try_recv().is_err());
-        app.key(key(KeyCode::Char('v')));
+        app.key(key(KeyCode::Char('V')));
         let revealed: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
-        assert!(matches!(revealed.request, Request::ShowToolData { reveal: true, .. }));
+        assert!(matches!(
+            revealed.request,
+            Request::ShowToolData { reveal: true, .. }
+        ));
+
+        app.key(key(KeyCode::Char('r')));
+        assert!(app
+            .notes
+            .last()
+            .unwrap()
+            .contains("press r again to delete"));
+        app.key(KeyEvent::new_with_kind(
+            KeyCode::Char('r'),
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        assert!(sent.try_recv().is_err());
+        app.key(key(KeyCode::Char('r')));
+        let removed: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(removed.request, Request::RemoveToolData { .. }));
 
         app.key(key(KeyCode::Char('C')));
-        assert!(app.notes.last().unwrap().contains("writers: reader"));
+        assert!(app
+            .notes
+            .last()
+            .unwrap()
+            .contains("recorded writers: reader"));
+        assert!(app
+            .notes
+            .last()
+            .unwrap()
+            .contains("possible legacy writers: possible-reader"));
+        app.key(KeyEvent::new_with_kind(
+            KeyCode::Char('C'),
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
         assert!(sent.try_recv().is_err());
         app.key(key(KeyCode::Char('C')));
         let cleared: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
@@ -34016,6 +34199,21 @@ mod tests {
                 ..
             }
         ));
+
+        app.tool_detail.as_mut().unwrap().data[0].entries.clear();
+        app.tool_data_idx = 0;
+        let empty_target = app.tool_data_target().unwrap();
+        assert_eq!(empty_target.0, "store:team");
+        assert!(empty_target.1.is_empty());
+        let tool_id = app.selected_tool().unwrap().id.clone();
+        app.key(key(KeyCode::Char('y')));
+        assert_eq!(
+            app.tool_data_export_target,
+            Some((tool_id.clone(), "store:team".into()))
+        );
+        app.view = View::Tools;
+        app.key(key(KeyCode::Char('u')));
+        assert!(matches!(app.import_mode, Some(ImportKind::ToolData)));
     }
 
     pub(super) fn description_fixture_detail() -> ToolDetail {
