@@ -498,6 +498,53 @@ async fn tool_data_protocol_masks_values_audits_mutations_and_keeps_bundles_sepa
         .unwrap();
     assert_eq!(removed["removed"], true);
 
+    let escaped_payload =
+        r#"{"payload":"\u0067hp_abcdefghijklmnopqrstuvwxyz0123456789","wide":9007199254740993}"#;
+    let escaped_bundle = formless_protocol::ToolDataBundle {
+        format: "formless.tool-data".into(),
+        version: 2,
+        tool: "shared_data_fixture".into(),
+        namespace: "store:team".into(),
+        values: [("escaped_payload".into(), escaped_payload.into())]
+            .into_iter()
+            .collect(),
+    };
+    daemon
+        .handle(formless_protocol::Request::ImportToolData {
+            id: id.clone(),
+            namespace: "store:team".into(),
+            bundle: escaped_bundle,
+        })
+        .await
+        .unwrap();
+    let escaped_masked: formless_protocol::ToolDataValue = serde_json::from_value(
+        daemon
+            .handle(formless_protocol::Request::ShowToolData {
+                id: id.clone(),
+                namespace: "store:team".into(),
+                key: "escaped_payload".into(),
+                reveal: false,
+            })
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(escaped_masked.masked);
+    assert_eq!(escaped_masked.value, "[REDACTED]");
+    assert!(!escaped_masked.value.contains(fixture_token));
+    let escaped_export: formless_protocol::ToolDataBundle = serde_json::from_value(
+        daemon
+            .handle(formless_protocol::Request::ExportToolData {
+                id: id.clone(),
+                namespace: "store:team".into(),
+            })
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(escaped_export.values["escaped_payload"], escaped_payload);
+    assert_eq!(escaped_export.values["wide_integer"], "9007199254740993");
+
     let audit: Vec<formless_protocol::AuditEntry> = serde_json::from_value(
         daemon
             .handle(formless_protocol::Request::ListAudit {

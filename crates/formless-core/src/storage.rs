@@ -7152,7 +7152,7 @@ impl Store {
             .optional()?;
         value
             .map(|value| {
-                let (masked_value, kind) = crate::secrets::redact(&value);
+                let (masked_value, kind) = crate::secrets::redact_json(&value);
                 Ok(ToolDataValue {
                     value: if reveal { value } else { masked_value },
                     masked: !reveal && kind.is_some(),

@@ -317,6 +317,28 @@ pub fn redact(text: &str) -> (String, Option<&'static str>) {
     (result, kind)
 }
 
+fn decoded_json_secret(value: &serde_json::Value) -> Option<&'static str> {
+    match value {
+        serde_json::Value::String(text) => scan(text),
+        serde_json::Value::Array(values) => values.iter().find_map(decoded_json_secret),
+        serde_json::Value::Object(values) => values
+            .iter()
+            .find_map(|(key, value)| scan(key).or_else(|| decoded_json_secret(value))),
+        _ => None,
+    }
+}
+
+pub fn redact_json(text: &str) -> (String, Option<&'static str>) {
+    let (redacted, kind) = redact(text);
+    let decoded_kind = serde_json::from_str::<serde_json::Value>(text)
+        .ok()
+        .and_then(|value| decoded_json_secret(&value));
+    match decoded_kind {
+        Some(kind) => (MARK.into(), Some(kind)),
+        None => (redacted, kind),
+    }
+}
+
 /// The kind of the first secret in `text`, if any.
 pub fn scan(text: &str) -> Option<&'static str> {
     redact(text).1
@@ -348,6 +370,18 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn json_unicode_escapes_are_scanned_without_rewriting_integer_text() {
+        let escaped = r#"{"payload":"\u0067hp_abcdefghijklmnopqrstuvwxyz0123456789","wide":9007199254740993}"#;
+        assert_eq!(
+            redact_json(escaped),
+            ("[REDACTED]".into(), Some("GitHub token"))
+        );
+
+        let wide = r#"{"wide":9007199254740993}"#;
+        assert_eq!(redact_json(wide), (wide.into(), None));
+    }
 
     #[test]
     fn sendgrid_keys_are_redacted_as_one_dotted_value() {
