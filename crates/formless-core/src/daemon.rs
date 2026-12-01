@@ -572,6 +572,67 @@ mod request_failure_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_run_tool_waits_for_maintenance_admission() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root =
+            std::env::temp_dir().join(format!("fl-run-tool-admission-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let session_id = daemon
+            .with_store(|store| store.create_session(None))
+            .unwrap()
+            .id;
+        let (tool, _) = daemon
+            .with_store(|store| {
+                store.create_tool_version(
+                    "maintenance_run_tool",
+                    "",
+                    "{}",
+                    "{}",
+                    "function run(input) { return input; }",
+                    &formless_runtime::Capabilities::default(),
+                    64,
+                    "user",
+                )
+            })
+            .unwrap();
+        let admission = daemon.forecast_admission.locked();
+        let run_daemon = Arc::clone(&daemon);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let mut task = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            run_daemon
+                .handle_inner(Request::RunTool {
+                    id: tool.id,
+                    input: json!({"value": 1}),
+                    session_id,
+                })
+                .await
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut task)
+                .await
+                .is_err(),
+            "RunTool should wait until maintenance admission ends"
+        );
+        drop(admission);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), &mut task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response["ok"], true);
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[test]
     fn backup_snapshot_does_not_hold_writer_store_mutex() {
         let _env = crate::credential_env::EnvGuard::isolated();
@@ -16392,7 +16453,8 @@ impl Daemon {
                 self.record_data_origin(&session_id, &run_id, &name, "mcp", server)
                     .map_err(|e| e.to_string())?;
             }
-            let inv_id = match self.with_store(|st| {
+            let admission = self.forecast_admission.locked();
+            let invocation = self.with_store(|st| {
                 st.start_invocation_with_id(
                     &progress.id,
                     &info.id,
@@ -16402,7 +16464,9 @@ impl Daemon {
                     parent.as_deref(),
                     &input_text,
                 )
-            }) {
+            });
+            drop(admission);
+            let inv_id = match invocation {
                 Ok(id) => id,
                 Err(e) => return Err(e.to_string()),
             };
