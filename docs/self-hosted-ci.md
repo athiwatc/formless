@@ -20,7 +20,9 @@ runs on `ubuntu-24.04`.
 
 The release preflight and the version-tag Docker build, release publishing,
 Docker publishing, and channel summary jobs still use self-hosted Linux x64.
-The macOS CLI builds still use self-hosted Apple Silicon and Intel Macs. A
+Main-branch preview CLI builds (including manual dispatches on main) use
+GitHub-hosted `macos-15` (ARM64) and `macos-15-intel` (Intel) runners. Version-tag
+CLI builds retain self-hosted Apple Silicon and Intel Macs. A version-tag
 release can queue if a required self-hosted runner is offline. Do not use a
 personal self-hosted runner for untrusted contributions to this public repository.
 
