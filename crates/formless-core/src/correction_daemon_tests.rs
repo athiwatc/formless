@@ -44,6 +44,7 @@ impl Fixture {
                 &Arc::new(AtomicBool::new(false)),
                 &CancellationToken::new(),
                 &HashMap::new(),
+                None,
                 0,
             )
             .await

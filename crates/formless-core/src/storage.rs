@@ -7130,6 +7130,7 @@ impl Store {
         id: &str,
         session_id: &str,
         run_id: &str,
+        parent_id: Option<&str>,
         input: &str,
     ) -> Result<String> {
         self.ex(
@@ -7154,7 +7155,7 @@ impl Store {
             0,
             Some(session_id),
             Some(run_id),
-            None,
+            parent_id,
             input,
         )
     }

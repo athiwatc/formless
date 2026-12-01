@@ -8575,7 +8575,7 @@ impl Daemon {
                         )
                     } else {
                         this.dispatch_call_correction(
-                            &sid, &rid, &tc, &cfg2, &flag, &tok, &denied, 0,
+                            &sid, &rid, &tc, &cfg2, &flag, &tok, &denied, None, 0,
                         )
                         .await
                     };
@@ -9398,6 +9398,7 @@ impl Daemon {
                 cancel_flag,
                 cancel,
                 denied,
+                None,
                 agent_depth,
             )
             .await;
@@ -9414,6 +9415,7 @@ impl Daemon {
         cancel_flag: &Arc<AtomicBool>,
         cancel: &CancellationToken,
         denied: &HashMap<String, bool>,
+        parent_inv: Option<&str>,
         agent_depth: usize,
     ) -> (String, bool, Option<CorrectionClass>) {
         CALL_CORRECTION
@@ -9428,6 +9430,7 @@ impl Daemon {
                             cancel_flag,
                             cancel,
                             denied,
+                            parent_inv,
                             agent_depth,
                         ))
                         .await;
@@ -9452,6 +9455,7 @@ impl Daemon {
         cancel_flag: &Arc<AtomicBool>,
         cancel: &CancellationToken,
         denied: &HashMap<String, bool>,
+        parent_inv: Option<&str>,
         agent_depth: usize,
     ) -> String {
         if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
@@ -9765,6 +9769,7 @@ impl Daemon {
                         &builtin_call_id,
                         session_id,
                         run_id,
+                        parent_inv,
                         &wrapper_input,
                     )
                 }) {
@@ -10341,6 +10346,7 @@ impl Daemon {
             &Arc::new(AtomicBool::new(false)),
             &cancel,
             &denied,
+            None,
             0,
         )
         .await
@@ -11908,6 +11914,7 @@ impl Daemon {
                                 cancel_flag,
                                 cancel,
                                 &denied,
+                                parent_inv,
                                 agent_depth,
                             )
                             .await;
