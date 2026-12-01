@@ -6486,6 +6486,13 @@ impl App {
             }
             Event::StreamRestarted { session_id, .. } => {
                 if self.is_current(&session_id) {
+                    if self
+                        .activity
+                        .as_ref()
+                        .is_some_and(|activity| activity.retry.is_some())
+                    {
+                        self.activity = None;
+                    }
                     self.streaming.clear();
                     self.thinking.clear();
                     self.notes.push("provider stream dropped; retrying".into());
@@ -21760,6 +21767,34 @@ mod tests {
         app.on_event(Event::CompactionNotice {
             session_id: "s1".into(),
             summary_preview: "summary".into(),
+        });
+        assert!(app.activity_text().is_none());
+    }
+
+    #[test]
+    fn stream_restart_clears_provider_retry_activity() {
+        let mut app = test_app();
+        app.on_event(Event::RunStarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        });
+        app.on_event(Event::StreamRestarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
         });
         assert!(app.activity_text().is_none());
     }

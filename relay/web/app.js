@@ -10185,7 +10185,7 @@
         }
         break;
       case "stream_restarted":
-        if (here) { clearLiveText(); note("provider stream dropped; retrying"); scheduleEventRender({ live: true }); }
+        if (here) { if (S.activity?.retryAt) S.activity = null; clearLiveText(); note("provider stream dropped; retrying"); scheduleEventRender({ live: true }); }
         break;
       case "reasoning_delta":
         if (here) { appendLiveText("thinking", ev.delta); if (!S.activity || S.activity.label !== "thinking") setActivity("thinking"); else scheduleEventRender({ live: true }); }

@@ -108,3 +108,21 @@ test('successful compaction clears live and reconnect retry activity', () => {
   assert.equal(c.S.activity, null);
   assert.equal(snapshot.retrying, null);
 });
+
+test('stream restart clears live retry activity after a manual resend', () => {
+  const c = fixture('en');
+  c.S = { current: 's', running: new Set(), messages: [] };
+  c.branchSummaryEvent = () => {};
+  c.notifyFor = () => {};
+  c.scheduleEventRender = () => {};
+  c.scheduleForecast = () => {};
+  c.setActivity = label => { c.S.activity = { label }; };
+  c.note = () => {};
+  c.forecastRevision = 0;
+  c.commitReadingStream = () => {};
+  c.clearLiveText = () => {};
+  vm.runInContext(fn('onEvent'), c);
+  c.onEvent({ type: 'provider_retrying', session_id: 's', run_id: 'r', reason: 'rate limited', retry_at_ms: 2000000005000, wait_secs: 8, attempt: 2, max_attempts: 5, model: 'alternate-model' });
+  c.onEvent({ type: 'stream_restarted', session_id: 's', run_id: 'r' });
+  assert.equal(c.S.activity, null);
+});
