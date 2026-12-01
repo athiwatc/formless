@@ -529,10 +529,11 @@ async fn tool_data_protocol_masks_values_audits_mutations_and_keeps_bundles_sepa
     )
     .unwrap();
     assert!(escaped_masked.masked);
-    assert_eq!(
-        escaped_masked.value,
-        r#"{"payload":"[REDACTED]","safe":"ordinary","wide":9007199254740993}"#
-    );
+    let escaped_preview: serde_json::Value = serde_json::from_str(&escaped_masked.value).unwrap();
+    assert_eq!(escaped_preview["payload"], "[REDACTED]");
+    assert_eq!(escaped_preview["safe"], "ordinary");
+    assert_eq!(escaped_preview["wide"], 9007199254740993u64);
+    assert!(escaped_masked.value.contains("9007199254740993"));
     assert!(!escaped_masked.value.contains(fixture_token));
     let escaped_export: formless_protocol::ToolDataBundle = serde_json::from_value(
         daemon

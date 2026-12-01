@@ -317,53 +317,53 @@ pub fn redact(text: &str) -> (String, Option<&'static str>) {
     (result, kind)
 }
 
-fn redact_json_strings(text: &str) -> (String, Option<&'static str>) {
-    let bytes = text.as_bytes();
-    let mut output = String::with_capacity(text.len());
-    let mut copied_until = 0;
-    let mut index = 0;
-    let mut kind = None;
-    while index < bytes.len() {
-        if bytes[index] != b'"' {
-            index += 1;
-            continue;
+fn redact_json_value(
+    value: &mut serde_json::Value,
+    kind: &mut Option<&'static str>,
+) -> std::result::Result<(), ()> {
+    match value {
+        serde_json::Value::String(text) => {
+            let (redacted, found) = redact(text);
+            *text = redacted;
+            if kind.is_none() {
+                *kind = found;
+            }
         }
-        let start = index;
-        index += 1;
-        while index < bytes.len() {
-            match bytes[index] {
-                b'\\' => index = (index + 2).min(bytes.len()),
-                b'"' => {
-                    index += 1;
-                    break;
+        serde_json::Value::Array(values) => {
+            for value in values {
+                redact_json_value(value, kind)?;
+            }
+        }
+        serde_json::Value::Object(values) => {
+            let entries = std::mem::take(values);
+            for (key, mut value) in entries {
+                let (redacted_key, found) = redact(&key);
+                if kind.is_none() {
+                    *kind = found;
                 }
-                _ => index += 1,
+                redact_json_value(&mut value, kind)?;
+                if values.insert(redacted_key, value).is_some() {
+                    return Err(());
+                }
             }
         }
-        let end = index;
-        if bytes.get(end.saturating_sub(1)) != Some(&b'"') {
-            break;
-        }
-        if let Ok(value) = serde_json::from_str::<String>(&text[start..end]) {
-            if let Some(secret_kind) = scan(&value) {
-                output.push_str(&text[copied_until..start]);
-                output.push_str(r#""[REDACTED]""#);
-                copied_until = end;
-                kind.get_or_insert(secret_kind);
-            }
-        }
+        _ => {}
     }
-    output.push_str(&text[copied_until..]);
-    (output, kind)
+    Ok(())
 }
 
 pub fn redact_json(text: &str) -> (String, Option<&'static str>) {
-    let (redacted, kind) = redact(text);
-    if serde_json::from_str::<serde_json::Value>(text).is_err() {
-        return (redacted, kind);
+    let Ok(mut value) = serde_json::from_str::<serde_json::Value>(text) else {
+        return (MARK.into(), Some("unsafe JSON preview"));
+    };
+    let mut kind = None;
+    if redact_json_value(&mut value, &mut kind).is_err() {
+        return (MARK.into(), kind.or(Some("unsafe JSON preview")));
     }
-    let (redacted_strings, string_kind) = redact_json_strings(&redacted);
-    (redacted_strings, string_kind.or(kind))
+    let Ok(preview) = serde_json::to_string(&value) else {
+        return (MARK.into(), kind.or(Some("unsafe JSON preview")));
+    };
+    (preview, kind)
 }
 
 /// The kind of the first secret in `text`, if any.
@@ -401,16 +401,31 @@ mod tests {
     #[test]
     fn json_unicode_escapes_are_scanned_without_rewriting_integer_text() {
         let escaped = r#"{"payload":"\u0067hp_abcdefghijklmnopqrstuvwxyz0123456789","safe":"keep","wide":9007199254740993}"#;
-        assert_eq!(
-            redact_json(escaped),
-            (
-                r#"{"payload":"[REDACTED]","safe":"keep","wide":9007199254740993}"#.into(),
-                Some("GitHub token")
-            )
-        );
+        let (preview, kind) = redact_json(escaped);
+        let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(kind, Some("GitHub token"));
+        assert_eq!(value["payload"], "[REDACTED]");
+        assert_eq!(value["safe"], "keep");
+        assert_eq!(value["wide"], 9007199254740993u64);
+        assert!(preview.contains("9007199254740993"));
 
-        let wide = r#"{"wide":9007199254740993}"#;
-        assert_eq!(redact_json(wide), (wide.into(), None));
+        let mixed = r#"{"visible":"escaped quote: \" then ghp_abcdefghijklmnopqrstuvwxyz0123456789","items":[{"secret":"\u0067hp_abcdefghijklmnopqrstuvwxyz0123456789"}],"safe":"ordinary"}"#;
+        let (preview, kind) = redact_json(mixed);
+        let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(kind, Some("GitHub token"));
+        assert_eq!(value["visible"], "escaped quote: \" then [REDACTED]");
+        assert_eq!(value["items"][0]["secret"], "[REDACTED]");
+        assert_eq!(value["safe"], "ordinary");
+
+        let object_key = r#"{"\u0067hp_abcdefghijklmnopqrstuvwxyz0123456789":"ordinary"}"#;
+        let (preview, kind) = redact_json(object_key);
+        let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(kind, Some("GitHub token"));
+        assert_eq!(value["[REDACTED]"], "ordinary");
+        assert_eq!(
+            redact_json(r#"{"bad":\u0067}"#),
+            ("[REDACTED]".into(), Some("unsafe JSON preview"))
+        );
     }
 
     #[test]
