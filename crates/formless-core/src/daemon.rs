@@ -8749,12 +8749,12 @@ impl Daemon {
                 st.model_comparison_context(session_id)?;
             let (up_to, text) = match prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty())
             {
-                Some(prompt) => (snapshot_up_to, prompt),
+                Some(prompt) => (Some(snapshot_up_to), prompt),
                 None => {
                     let (seq, text) = last_standalone_user.context(
                         "nothing to compare: give a prompt, or send a message first",
                     )?;
-                    (Some(seq.saturating_sub(1)), text)
+                    (Some(seq.saturating_sub(1).min(snapshot_up_to)), text)
                 }
             };
             let refusal = |f: &RunForecast| {

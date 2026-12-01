@@ -8892,7 +8892,7 @@ impl App {
                 let (a, b) = (words.next(), words.next());
                 let (Some(a), Some(b)) = (a, b) else {
                     self.notes.push(
-                        "usage: /compare-models MODEL_A MODEL_B [prompt] (no prompt: your last message again)".into(),
+                        "usage: /compare-models MODEL_A MODEL_B [prompt] (no prompt: your last standalone user turn again)".into(),
                     );
                     return;
                 };

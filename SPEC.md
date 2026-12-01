@@ -1872,7 +1872,8 @@ pasting paths.
   each fork's model, and asks the prompt there, or, without one, the
   last standalone user turn again (forked just before it); steer messages
   are not prompts. Comparisons are refused while the original Session has
-  an active Run, and a snapshot excludes an unfinished tool-call turn.
+  an active Run, and snapshots end at the last completed assistant turn,
+  excluding an unfinished turn and everything after it.
   Each fork starts a full Run with tools against the original Session's
   shared working directory, so tool side effects can happen once per model.
   The original Session is left as it was.

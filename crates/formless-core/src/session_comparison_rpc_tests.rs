@@ -198,3 +198,63 @@ async fn compare_models_refuses_an_active_origin_run_without_creating_forks() {
         "a refused comparison creates no forks or messages"
     );
 }
+
+#[test]
+fn comparison_context_stops_before_an_earlier_incomplete_turn() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(Some("Comparison".into())).unwrap();
+    store
+        .append_message(&session.id, "user", "completed prompt")
+        .unwrap();
+    let completed_answer = store
+        .append_message(&session.id, "assistant", "completed answer")
+        .unwrap();
+    store
+        .append_message(&session.id, "user", "unfinished prompt")
+        .unwrap();
+    store
+        .append_message_meta(
+            &session.id,
+            "assistant",
+            "unfinished tool-call batch",
+            Some(
+                serde_json::json!({"tool_calls":[
+                    {"id":"earlier-missing","type":"function","function":{"name":"reader","arguments":"{}"}}
+                ]})
+                .to_string(),
+            ),
+        )
+        .unwrap();
+    store
+        .append_message_meta(
+            &session.id,
+            "assistant",
+            "later completed tool-call batch",
+            Some(
+                serde_json::json!({"tool_calls":[
+                    {"id":"later-completed","type":"function","function":{"name":"reader","arguments":"{}"}}
+                ]})
+                .to_string(),
+            ),
+        )
+        .unwrap();
+    store
+        .append_message_meta(
+            &session.id,
+            "tool",
+            "later result",
+            Some(serde_json::json!({"tool_call_id":"later-completed"}).to_string()),
+        )
+        .unwrap();
+    store
+        .append_message(&session.id, "assistant", "later answer")
+        .unwrap();
+    let latest_user = store
+        .append_message(&session.id, "user", "latest user")
+        .unwrap();
+
+    let (snapshot_up_to, prompt) = store.model_comparison_context(&session.id).unwrap();
+    assert_eq!(snapshot_up_to, completed_answer.seq);
+    assert_eq!(prompt, Some((latest_user.seq, "latest user".to_owned())));
+    assert!(latest_user.seq - 1 > snapshot_up_to);
+}

@@ -3690,8 +3690,8 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
         assert_eq!(
             messages
                 .iter()
-                .filter(|message| message.role == "user")
-                .last()
+                .rev()
+                .find(|message| message.role == "user")
                 .unwrap()
                 .content,
             standalone.content
@@ -3723,6 +3723,30 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
             Some(json!({"tool_call_id":"cmp-finished-call"}).to_string()),
         )
         .unwrap();
+    store
+        .append_message_meta(
+            &id,
+            "assistant",
+            "later completed tool-call batch",
+            Some(
+                json!({"tool_calls":[
+                    {"id":"cmp-later-call","type":"function","function":{"name":"reader","arguments":"{}"}}
+                ]})
+                .to_string(),
+            ),
+        )
+        .unwrap();
+    store
+        .append_message_meta(
+            &id,
+            "tool",
+            "later tool result",
+            Some(json!({"tool_call_id":"cmp-later-call"}).to_string()),
+        )
+        .unwrap();
+    store
+        .append_message(&id, "assistant", "later completed answer")
+        .unwrap();
     c.send(compare(Some("explicit prompt".into()))).await;
     let results = loop {
         let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
@@ -3742,13 +3766,70 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
     };
     for result in results {
         let messages = store.list_messages(&result.session_id).unwrap();
-        assert!(!messages
-            .iter()
-            .any(|message| message.content == "unfinished tool-call turn"));
-        assert!(!messages
-            .iter()
-            .any(|message| message.content == "first tool result"));
-        assert_eq!(messages.last().unwrap().content, "explicit prompt");
+        assert!(!messages.iter().any(|message| {
+            matches!(
+                message.content.as_str(),
+                "standalone question"
+                    | "unfinished tool-call turn"
+                    | "first tool result"
+                    | "later completed tool-call batch"
+                    | "later tool result"
+                    | "later completed answer"
+            )
+        }));
+        assert_eq!(
+            messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "user")
+                .unwrap()
+                .content,
+            "explicit prompt"
+        );
+    }
+
+    store
+        .append_message(&id, "user", "after dangling batch")
+        .unwrap();
+    c.send(compare(None)).await;
+    let results = loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event(Event::ComparisonReady {
+            session_id,
+            results,
+            ..
+        })) = serde_json::from_str::<ServerMessage>(&line)
+        {
+            assert_eq!(session_id, id);
+            break results;
+        }
+    };
+    for result in results {
+        let messages = store.list_messages(&result.session_id).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "user")
+                .unwrap()
+                .content,
+            "after dangling batch"
+        );
+        assert!(!messages.iter().any(|message| {
+            matches!(
+                message.content.as_str(),
+                "standalone question"
+                    | "unfinished tool-call turn"
+                    | "first tool result"
+                    | "later completed tool-call batch"
+                    | "later tool result"
+                    | "later completed answer"
+            )
+        }));
     }
     server.abort();
 }
