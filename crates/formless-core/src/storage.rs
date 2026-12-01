@@ -4715,12 +4715,12 @@ impl Store {
         let mut stmt = self.ps("SELECT name, COUNT(*), SUM(failed) FROM (
                SELECT t.name AS name, (i.status <> 'success') AS failed
                  FROM invocations i JOIN tools t ON t.id=i.tool_id
-                WHERE i.run_id=?1 AND i.status NOT IN ('running','pending')
+                WHERE i.run_id=?1 AND i.status NOT IN ('running','pending') AND i.tool_id<>?2
                UNION ALL
                SELECT name, (ok=0) FROM builtin_calls WHERE run_id=?1)
              GROUP BY name ORDER BY COUNT(*) DESC, name")?;
         let rows = stmt
-            .query_map(params![run_id], |r| {
+            .query_map(params![run_id, RUN_SCRIPT_WRAPPER_TOOL_ID], |r| {
                 Ok((
                     r.get(0)?,
                     r.get(1)?,

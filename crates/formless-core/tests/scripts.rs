@@ -613,6 +613,13 @@ async fn an_empty_script_wrapper_keeps_its_share_without_becoming_replayable() {
         store.run_usage("direct").unwrap().prompt_tokens - attributed as u64,
         1
     );
+    let recorded_calls = store.run_invocations("direct").unwrap();
+    assert!(recorded_calls.is_empty());
+    let recap_calls = store.run_calls("direct").unwrap();
+    assert_eq!(
+        recap_calls.iter().find(|(name, _, _)| name == "run_script"),
+        Some(&("run_script".to_string(), 2, 0))
+    );
     assert!(store
         .list_tool_summaries(true)
         .unwrap()
