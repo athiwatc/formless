@@ -16185,8 +16185,6 @@ impl Daemon {
                 let tool = crate::mcp::server_tool_name(&ver.code)
                     .unwrap_or_default()
                     .to_string();
-                let previous_error = self.mcp.last_error_details(&server);
-                let previous_running = self.mcp.is_running(&server).await;
                 let call = self
                     .mcp
                     .call(&self.paths, &cfg.mcp, &server, &tool, input.clone());
@@ -16202,8 +16200,7 @@ impl Daemon {
                             .map_err(|e| ("mcp-tool-error", e)),
                     },
                 };
-                self.broadcast_mcp_state_change(&server, previous_error, previous_running)
-                    .await;
+                self.notify_mcp_servers_changed();
                 let elapsed = dur(&started);
                 let ok = outcome.is_ok();
                 let (status, tag, out, err) = match &outcome {
@@ -17064,13 +17061,14 @@ impl Daemon {
     /// it current (`tools/list_changed`) and stop idle servers.
     async fn mcp_loop(self: Arc<Self>) {
         if let Ok(cfg) = self.config() {
-            self.mcp.reconcile_config(&cfg.mcp).await;
+            let changed_config = self.mcp.reconcile_config(&cfg.mcp).await;
+            let reconfigured = self.sync_reconfigured_mcp_servers(&cfg).await;
             for name in cfg.mcp.servers.keys() {
                 if let Err(e) = self.sync_mcp_server(&cfg, name).await {
                     tracing::warn!("MCP server '{name}': {e}");
                 }
             }
-            if self.mcp.take_config_changed() {
+            if changed_config || reconfigured || self.mcp.take_config_changed() {
                 self.broadcast(Event::McpServersChanged);
             }
         }
@@ -17078,7 +17076,8 @@ impl Daemon {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             let Ok(cfg) = self.config() else { continue };
             let changed_config = self.mcp.reconcile_config(&cfg.mcp).await;
-            let changed_config = self.mcp.take_config_changed() || changed_config;
+            let reconfigured = self.sync_reconfigured_mcp_servers(&cfg).await;
+            let changed_config = self.mcp.take_config_changed() || changed_config || reconfigured;
             // Only running servers can announce changes; idle ones are
             // never started just to check.
             let changed_servers = self.mcp.changed_servers().await;
@@ -17302,8 +17301,9 @@ impl Daemon {
     /// Configured MCP servers with their live state.
     async fn mcp_servers(&self) -> Result<Vec<McpServerInfo>> {
         let cfg = self.config()?;
-        self.mcp.reconcile_config(&cfg.mcp).await;
-        if self.mcp.take_config_changed() {
+        let changed_config = self.mcp.reconcile_config(&cfg.mcp).await;
+        let reconfigured = self.sync_reconfigured_mcp_servers(&cfg).await;
+        if changed_config || reconfigured || self.mcp.take_config_changed() {
             self.broadcast(Event::McpServersChanged);
         }
         let tools = self.with_reader(|st| st.list_tools(false))?;
@@ -17341,17 +17341,34 @@ impl Daemon {
         Ok(out)
     }
 
-    async fn broadcast_mcp_state_change(
-        &self,
-        server: &str,
-        previous_error: Option<crate::mcp::McpServerError>,
-        previous_running: bool,
-    ) {
-        if previous_error != self.mcp.last_error_details(server)
-            || previous_running != self.mcp.is_running(server).await
-        {
-            self.broadcast(Event::McpServersChanged);
+    fn notify_mcp_servers_changed(&self) {
+        self.broadcast(Event::McpServersChanged);
+    }
+
+    async fn sync_reconfigured_mcp_servers(&self, cfg: &Config) -> bool {
+        let changed = self.mcp.take_config_changed_servers();
+        let any_changed = !changed.is_empty();
+        for (name, was_running) in changed {
+            let should_sync = was_running || self.mcp.is_running(&name).await;
+            if let Err(error) =
+                self.with_store(|store| crate::mcp::sync_registry(store, &name, &[]))
+            {
+                tracing::warn!("MCP server '{name}' registry cleanup: {error:#}");
+                continue;
+            }
+            if should_sync
+                && cfg
+                    .mcp
+                    .servers
+                    .get(&name)
+                    .is_some_and(|server| !server.disabled)
+            {
+                if let Err(error) = self.sync_mcp_server(cfg, &name).await {
+                    tracing::warn!("MCP server '{name}': {error:#}");
+                }
+            }
         }
+        any_changed
     }
 
     /// Fetch one server's tool list and mirror it into the registry
@@ -17368,6 +17385,7 @@ impl Daemon {
                 tools.retain(|t| !s.disabled_tools.contains(&t.name));
             }
             self.with_store(|st| crate::mcp::sync_registry(st, name, &tools))?;
+            self.mcp.mark_config_synced(name, &cfg.mcp.servers[name]);
             Ok(tools.len())
         }
         .await;
@@ -18381,11 +18399,7 @@ struct ScriptScope {
 fn mcp_state(s: &McpServerInfo) -> &'static str {
     if s.disabled {
         "disabled"
-    } else if s.transport == "http"
-        && (s.last_error_requires_auth
-            || s.last_error_http_status
-                .is_some_and(|status| matches!(status, 401 | 403)))
-    {
+    } else if s.transport == "http" && s.last_error_requires_auth {
         "auth needed"
     } else if s.last_error.is_some() {
         "failed"
@@ -18400,7 +18414,8 @@ fn mcp_state(s: &McpServerInfo) -> &'static str {
 
 #[cfg(test)]
 mod mcp_state_tests {
-    use super::{mcp_state, Daemon, Event, EventFilter, Paths, ServerMessage, Subscriber};
+    use super::{mcp_state, Config, Daemon, Event, EventFilter, Paths, ServerMessage, Subscriber};
+    use crate::config::McpServerCfg;
     use anyhow::anyhow;
     use formless_protocol::McpServerInfo;
 
@@ -18429,7 +18444,14 @@ mod mcp_state_tests {
         remote.logged_in = true;
         remote.last_error = Some("request failed".into());
         remote.last_error_http_status = Some(403);
+        remote.last_error_requires_auth = true;
         assert_eq!(mcp_state(&remote), "auth needed");
+
+        let mut token_endpoint_error = server("http");
+        token_endpoint_error.logged_in = true;
+        token_endpoint_error.last_error = Some("OAuth client rejected".into());
+        token_endpoint_error.last_error_http_status = Some(401);
+        assert_eq!(mcp_state(&token_endpoint_error), "failed");
 
         let mut invalid_token = server("http");
         invalid_token.logged_in = true;
@@ -18467,20 +18489,55 @@ mod mcp_state_tests {
             gaps: Default::default(),
         });
 
-        daemon
-            .broadcast_mcp_state_change("server", None, false)
-            .await;
-        assert!(events.try_recv().is_err());
-
-        daemon.mcp.set_error("server", Some("tool failed".into()));
-        daemon
-            .broadcast_mcp_state_change("server", None, false)
-            .await;
+        daemon.notify_mcp_servers_changed();
         assert!(matches!(
             events.try_recv().unwrap(),
             ServerMessage::Event(Event::McpServersChanged)
         ));
 
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn idle_endpoint_change_retires_stale_registry_without_starting_server() {
+        let base = std::env::temp_dir().join(format!("fl-mcp-config-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        let daemon = Daemon::new(paths).unwrap();
+        let mut cfg = Config::default();
+        cfg.mcp.servers.insert(
+            "server".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url: "https://old.example/mcp".into(),
+                ..Default::default()
+            },
+        );
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+        daemon.mcp.take_config_changed_servers();
+        daemon.mcp.take_config_changed();
+        daemon
+            .with_store(|store| {
+                crate::mcp::sync_registry(
+                    store,
+                    "server",
+                    &[crate::mcp::McpTool {
+                        name: "search".into(),
+                        description: "search".into(),
+                        input_schema: serde_json::json!({"type":"object"}),
+                        annotations: serde_json::Value::Null,
+                    }],
+                )
+            })
+            .unwrap();
+
+        cfg.mcp.servers.get_mut("server").unwrap().url = "https://new.example/mcp".into();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+        assert!(daemon.sync_reconfigured_mcp_servers(&cfg).await);
+        let tools = daemon.with_reader(|store| store.list_tools(false)).unwrap();
+
+        assert!(!daemon.mcp.is_running("server").await);
+        assert!(!tools.iter().any(|tool| tool.name == "mcp__server__search"));
         drop(daemon);
         let _ = std::fs::remove_dir_all(base);
     }

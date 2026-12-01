@@ -2696,7 +2696,12 @@ None ship by default (principle 1).
   `last_error_at` is the Unix timestamp in seconds;
   `last_error_http_status` records an HTTP failure status and
   `last_error_requires_auth` records a structured authentication error.
-  Config changes or explicit stops clear the error. A dead connection is
+  Connection-identity config changes or explicit stops clear the error.
+  Filter-only `disabled_tools` edits do not change connection identity or,
+  by themselves, clear an error; a successful re-sync clears it. On a
+  connection-identity change, old tool definitions are retired; a server
+  that was running is synced against the new config, while an idle server
+  stays unstarted. A dead connection is
   reaped immediately, but its fresh error remains visible until the idle
   interval expires; a successful sync/call also clears it. Error text does
   not determine the state.

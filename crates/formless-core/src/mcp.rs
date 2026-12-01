@@ -606,15 +606,15 @@ impl Connection {
             }
             let resp = req.send().await?;
             let status = resp.status().as_u16();
-            if status == 401 && !fixed_auth {
-                if bearer.is_some() && !refreshed {
-                    refreshed = true;
-                    bearer = Some(match crate::mcp_auth::refresh(paths, server).await {
-                        Ok(token) => token,
-                        Err(error) => return Err(refresh_request_failure(server, status, error)),
-                    });
-                    continue;
-                }
+            if status == 401 && !fixed_auth && bearer.is_some() && !refreshed {
+                refreshed = true;
+                bearer = Some(match crate::mcp_auth::refresh(paths, server).await {
+                    Ok(token) => token,
+                    Err(error) => return Err(refresh_request_failure(server, status, error)),
+                });
+                continue;
+            }
+            if matches!(status, 401 | 403) {
                 return Err(McpRequestFailure {
                     message: format!(
                         "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
@@ -862,6 +862,7 @@ pub struct Manager {
     conns: Mutex<HashMap<String, Arc<Connection>>>,
     configs: StdMutex<HashMap<String, McpServerCfg>>,
     config_changed: AtomicBool,
+    config_changed_servers: StdMutex<HashMap<String, bool>>,
     /// The last recorded failure per server, for status views.
     errors: StdMutex<HashMap<String, McpServerError>>,
 }
@@ -992,17 +993,33 @@ impl Manager {
         }
         let mut conns = self.conns.lock().await;
         let mut errors = self.errors.locked();
+        let mut changed_configs = self.config_changed_servers.locked();
         for server in changed_servers {
+            let was_running = conns.get(&server).is_some_and(|conn| conn.is_alive());
             if let Some(conn) = conns.remove(&server) {
                 conn.stop();
             }
             errors.remove(&server);
+            changed_configs
+                .entry(server)
+                .and_modify(|existing| *existing |= was_running)
+                .or_insert(was_running);
         }
         true
     }
 
     pub fn take_config_changed(&self) -> bool {
         self.config_changed.swap(false, Ordering::SeqCst)
+    }
+
+    pub fn take_config_changed_servers(&self) -> HashMap<String, bool> {
+        std::mem::take(&mut *self.config_changed_servers.locked())
+    }
+
+    pub fn mark_config_synced(&self, server: &str, config: &McpServerCfg) {
+        if self.configs.locked().get(server) == Some(&connection_config_identity(config)) {
+            self.config_changed_servers.locked().remove(server);
+        }
     }
 
     /// Stop servers idle for `idle_secs` (they restart on the next call).
@@ -1366,6 +1383,25 @@ mod state_regression_tests {
 
         assert_eq!(request_failure(&error), (Some(503), false));
         assert!(format!("{error:#}").contains("token service unavailable"));
+
+        let invalid_client = refresh_request_failure(
+            "server",
+            401,
+            OAuthTokenFailure::new(Some("invalid_client".into()), 401, "client rejected").into(),
+        );
+        assert_eq!(request_failure(&invalid_client), (Some(401), false));
+    }
+
+    #[test]
+    fn resource_auth_statuses_set_structured_auth_marker() {
+        for status in [401, 403] {
+            let error = McpRequestFailure {
+                message: "resource authorization rejected".into(),
+                http_status: Some(status),
+                auth_required: true,
+            };
+            assert_eq!(request_failure(&error.into()), (Some(status), true));
+        }
     }
 
     #[tokio::test]
@@ -1382,6 +1418,7 @@ mod state_regression_tests {
         );
         manager.reconcile_config(&cfg).await;
         manager.take_config_changed();
+        manager.take_config_changed_servers();
 
         let conn = legacy_connection(true);
         manager
@@ -1397,6 +1434,10 @@ mod state_regression_tests {
         assert!(!conn.is_alive());
         assert!(manager.last_error("server").is_none());
         assert!(manager.take_config_changed());
+        assert_eq!(
+            manager.take_config_changed_servers().get("server"),
+            Some(&true)
+        );
     }
 
     #[tokio::test]
@@ -1413,6 +1454,7 @@ mod state_regression_tests {
         );
         manager.reconcile_config(&cfg).await;
         manager.take_config_changed();
+        manager.take_config_changed_servers();
 
         let conn = legacy_connection(true);
         manager
@@ -1431,6 +1473,7 @@ mod state_regression_tests {
         assert!(conn.is_alive());
         assert_eq!(manager.last_error("server").as_deref(), Some("old failure"));
         assert!(!manager.take_config_changed());
+        assert!(manager.take_config_changed_servers().is_empty());
     }
 
     #[tokio::test]
