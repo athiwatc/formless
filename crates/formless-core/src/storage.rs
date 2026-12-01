@@ -7600,7 +7600,8 @@ impl Store {
 
     /// Retire auto-created skills that are unused (no load since `cutoff`,
     /// counting from their latest version) or unhelpful (Runs that loaded
-    /// them complete less often than `min_rate`, once there are `min_runs`).
+    /// them complete without follow-up less often than `min_rate`, once there
+    /// are `min_runs` completed or failed Runs).
     /// Returns the retired names; they stay restorable.
     pub fn retire_auto_skills(
         &self,
@@ -7624,7 +7625,7 @@ impl Store {
                 }
                 None => false,
             };
-            let (finished_runs, finished_successes): (i64, i64) = self.conn.query_row(
+            let (judged_runs, judged_successes): (i64, i64) = self.conn.query_row(
                 "SELECT COUNT(DISTINCT CASE WHEN r.status IN ('completed','failed') THEN l.run_id END),
                         COUNT(DISTINCT CASE WHEN r.status='completed' AND r.followup='' THEN l.run_id END)
                  FROM skill_loads l JOIN skills k ON k.id=l.skill_id JOIN runs r ON r.id=l.run_id
@@ -7632,13 +7633,13 @@ impl Store {
                 params![s.name],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )?;
-            let unhelpful = finished_runs >= min_runs.max(1)
-                && (finished_successes as f64) < min_rate * finished_runs as f64;
+            let unhelpful = judged_runs >= min_runs.max(1)
+                && (judged_successes as f64) < min_rate * judged_runs as f64;
             if idle || unhelpful {
                 let reason = if unhelpful {
                     format!(
                         "unhelpful: {} of {} finished Runs that loaded it completed",
-                        finished_successes, finished_runs
+                        judged_successes, judged_runs
                     )
                 } else {
                     "unused: not loaded since it was last changed".to_string()

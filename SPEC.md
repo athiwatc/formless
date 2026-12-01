@@ -2850,11 +2850,16 @@ Tools fill capability gaps; skills say how to use them well.
   One distillation runs at a time; `skills.auto_create = false` turns
   this off.
 - **Measured and retired.** Each skill reports loads, the Runs that
-  loaded it and how many of those completed. After every Run, auto skills
-  not loaded for `auto_retire_days` (30; 0 = never) or whose Runs
-  complete less than `min_success_rate` (0.5, once loaded in
-  `min_runs_for_rate` = 5 Runs) are **retired**: disabled, kept, and
-  restored by enabling them. Creation and retirement are audit-logged.
+  loaded it and how many completed without follow-up. After every Run, auto
+  skills not loaded for `auto_retire_days` (30; 0 = never) or whose judged
+  outcome rate is below `min_success_rate` (0.5, once there are
+  `min_runs_for_rate` = 5 judged outcomes) are **retired**: disabled, kept,
+  and restored by enabling them. Only persisted `completed` and `failed`
+  statuses are judged outcomes; all other statuses (including `running`,
+  `paused`, `interrupted` and `abandoned`) are excluded. A `completed` Run with a nonempty follow-up
+  (`edited` or `corrected`) remains in the denominator but is not a success;
+  success requires `completed` with no follow-up. Creation and retirement
+  are audit-logged.
 - **Management** goes through the daemon: `ListSkills`, `AddSkill`,
   `RemoveSkill`, `SetSkillEnabled`, `GetSkill`, the `SkillsChanged` event;
   CLI `formless skills add|remove|list|enable|disable|show`; TUI `/skills`
@@ -2870,8 +2875,8 @@ Tools fill capability gaps; skills say how to use them well.
   Session. Once its note is saved, the manual load counts toward skill usage.
   Run completion metrics count skill loads associated with a Run.
 - **Retired skills say why.** An auto-retired skill keeps
-  `retire_reason` ("unused: …" or "unhelpful: N of M Runs that loaded it
-  completed"), shown by `/skills` and the web. Enabling the skill or
+  `retire_reason` ("unused: …" or "unhelpful: N of M finished Runs that
+  loaded it completed"), shown by `/skills` and the web. Enabling the skill or
   installing a new version clears the reason.
 
 ### 7.11 User memory

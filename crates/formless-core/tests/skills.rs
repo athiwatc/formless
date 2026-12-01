@@ -816,12 +816,12 @@ fn auto_skills_are_measured_and_retired() {
 }
 
 #[test]
-fn auto_skill_retirement_ignores_unfinished_runs_and_minimum_uses_finished_runs() {
+fn auto_skill_retirement_judges_finished_runs_and_counts_followups_as_failures() {
     use formless_core::skills::install_text;
     let (_fixture, paths) = temp_paths("retire-unfinished");
     let store = Store::open(&paths.db_file()).unwrap();
     let md = |n: &str| format!("---\nname: {n}\ndescription: d\n---\nbody\n");
-    for name in ["mostly-unfinished", "too-few-finished"] {
+    for name in ["mostly-unfinished", "too-few-finished", "unhelpful-mixed"] {
         install_text(&paths, &store, &md(name), "auto", "auto").unwrap();
         store.set_skill_enabled(name, true).unwrap();
     }
@@ -829,51 +829,77 @@ fn auto_skill_retirement_ignores_unfinished_runs_and_minimum_uses_finished_runs(
     for (name, statuses) in [
         (
             "mostly-unfinished",
-            [
-                "completed",
-                "completed",
-                "completed",
-                "completed",
-                "completed",
-                "interrupted",
-                "interrupted",
-                "interrupted",
-                "interrupted",
-                "interrupted",
-                "running",
-                "paused",
-                "abandoned",
-            ]
-            .as_slice(),
+            vec![
+                ("completed", false),
+                ("completed", false),
+                ("completed", false),
+                ("completed", false),
+                ("completed", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("running", false),
+                ("paused", false),
+                ("abandoned", false),
+            ],
         ),
         (
             "too-few-finished",
-            [
-                "completed",
-                "interrupted",
-                "interrupted",
-                "interrupted",
-                "interrupted",
-                "running",
-            ]
-            .as_slice(),
+            vec![
+                ("completed", false),
+                ("failed", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("running", false),
+            ],
+        ),
+        (
+            "unhelpful-mixed",
+            vec![
+                ("completed", false),
+                ("completed", true),
+                ("failed", false),
+                ("failed", false),
+                ("failed", false),
+                ("failed", false),
+                ("interrupted", false),
+                ("running", false),
+                ("paused", false),
+                ("abandoned", false),
+            ],
         ),
     ] {
-        for status in statuses {
+        for (status, corrective_followup) in statuses {
             let run = store.create_run(&session).unwrap();
-            if *status != "running" {
+            if status != "running" {
                 store.set_run_status(&run, status).unwrap();
             }
             store.record_skill_load(name, &session, &run).unwrap();
+            if corrective_followup {
+                store.mark_last_run_followup(&session, "corrected").unwrap();
+            }
         }
     }
 
-    assert!(store.retire_auto_skills(None, 0.9, 5).unwrap().is_empty());
+    assert_eq!(
+        store.retire_auto_skills(None, 0.5, 5).unwrap(),
+        vec!["unhelpful-mixed".to_string()]
+    );
     for name in ["mostly-unfinished", "too-few-finished"] {
         let skill = store.get_skill(name).unwrap().unwrap();
         assert!(!skill.retired, "{name} should remain active");
         assert!(skill.retire_reason.is_none());
     }
+    let unhelpful = store.get_skill("unhelpful-mixed").unwrap().unwrap();
+    assert!(unhelpful.retired && !unhelpful.enabled);
+    assert_eq!(
+        unhelpful.retire_reason.as_deref(),
+        Some("unhelpful: 1 of 6 finished Runs that loaded it completed")
+    );
 }
 
 #[tokio::test]
