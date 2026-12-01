@@ -90,6 +90,45 @@ fn stream_errors_count_availability_but_not_user_rejections() {
 }
 
 #[test]
+fn numeric_stream_codes_share_retry_breaker_and_routing_classification() {
+    use crate::routing_observation::Neutral;
+
+    let cases = [
+        (429, "rate_limit_exceeded", true, true, Neutral::RateLimit),
+        (503, "server_error", true, true, Neutral::Server),
+        (
+            400,
+            "invalid_request_error",
+            false,
+            false,
+            Neutral::CallerInput,
+        ),
+        (401, "authentication_error", false, false, Neutral::Auth),
+    ];
+    for (status, semantic_code, retryable, counts, neutral) in cases {
+        let generic = json!({"type":"error","code":status,"message":"opaque failure"});
+        let specific = json!({"type":"error","error":{"code":status,"type":semantic_code,"message":"opaque failure"}});
+        let check = |event: &Value, error: &Value| {
+            let code = provider_error_code(error).unwrap();
+            assert_eq!(code, semantic_code, "{event}");
+            assert_eq!(responses_failure(event).0, retryable, "{event}");
+            assert_eq!(
+                stream_failure_counts(&code, "opaque failure"),
+                (counts, false)
+            );
+            assert_eq!(stream_routing_neutral(&code, "opaque failure"), neutral);
+        };
+        check(&generic, &generic);
+        check(&specific, &specific["error"]);
+    }
+    assert_eq!(
+        provider_error_code(&json!({"code":"server_error","type":"invalid_request_error"}))
+            .as_deref(),
+        Some("server_error")
+    );
+}
+
+#[test]
 fn breaker_identity_normalizes_urls_and_separates_credentials_and_names() {
     let _env = crate::credential_env::EnvGuard::isolated();
     let a = Provider::new(config("HTTPS://Example.COM:443/v1/"), "k".into()).unwrap();
@@ -516,6 +555,46 @@ async fn numeric_top_level_rate_limit_retries_and_records_classification() {
     assert_eq!(record.attempts[1].status, Some(200));
     assert_eq!(record.attempts[1].neutral, None);
     assert!(record.attempts[1].response_complete);
+    stop(task).await;
+}
+
+#[tokio::test]
+async fn numeric_bad_request_does_not_trip_breaker() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = hits.clone();
+    let app = Router::new().route(
+        "/responses",
+        post(move |Json(_body): Json<Value>| {
+            let counted = counted.clone();
+            async move {
+                let request = counted.fetch_add(1, Ordering::SeqCst);
+                let event = if request < BREAKER_TRIP as usize {
+                    json!({"type":"error","code":400,"message":"opaque rejection"})
+                } else {
+                    json!({"type":"response.completed","response":{"status":"completed","output_text":"ok"}})
+                };
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {event}\n\ndata: [DONE]\n\n"),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let (base, task) = server(app).await;
+    let mut cfg = config(&base);
+    cfg.api_style = "responses".into();
+    cfg.max_retries = 0;
+    cfg.fallback_models.clear();
+    let p = Provider::new(cfg, "k".into()).unwrap();
+
+    for _ in 0..BREAKER_TRIP {
+        assert!(stream(&p).await.is_err());
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), BREAKER_TRIP as usize);
+    assert_eq!(stream(&p).await.unwrap().content, "ok");
+    assert_eq!(hits.load(Ordering::SeqCst), BREAKER_TRIP as usize + 1);
     stop(task).await;
 }
 

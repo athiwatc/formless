@@ -1146,11 +1146,30 @@ pub fn responses_failure(v: &Value) -> (bool, String) {
 }
 
 fn provider_error_code(error: &Value) -> Option<String> {
-    error["code"]
-        .as_str()
-        .map(str::to_owned)
-        .or_else(|| error["code"].as_i64().map(|code| code.to_string()))
-        .or_else(|| error["type"].as_str().map(str::to_owned))
+    if let Some(code) = error["code"].as_str() {
+        return Some(code.to_owned());
+    }
+    let error_type = error["type"].as_str();
+    if let Some(status) = error["code"].as_i64() {
+        if let Some(error_type) = error_type
+            .filter(|kind| !matches!(*kind, "error" | "response.failed" | "response.incomplete"))
+        {
+            return Some(error_type.to_owned());
+        }
+        return Some(
+            match status {
+                400 => "invalid_request_error",
+                401 => "authentication_error",
+                403 => "permission_error",
+                408 | 504 => "timeout",
+                429 => "rate_limit_exceeded",
+                500..=599 => "server_error",
+                _ => return Some(status.to_string()),
+            }
+            .to_owned(),
+        );
+    }
+    error_type.map(str::to_owned)
 }
 
 pub fn responses_input(messages: &[Value]) -> Vec<Value> {
