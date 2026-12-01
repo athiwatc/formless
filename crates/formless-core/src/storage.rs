@@ -4726,17 +4726,24 @@ impl Store {
             ));
         }
         let copied = (|| -> Result<()> {
-            let mut target =
-                Connection::open(dest).with_context(|| format!("open backup {}", dest.display()))?;
-            let backup = rusqlite::backup::Backup::new(&self.conn, &mut target)
-                .context("start incremental database backup")?;
-            backup
-                .run_to_completion(128, std::time::Duration::from_millis(10), None)
-                .context("copy incremental database backup")?;
+            {
+                let mut target = Connection::open(dest)
+                    .with_context(|| format!("open backup {}", dest.display()))?;
+                let backup = rusqlite::backup::Backup::new(&self.conn, &mut target)
+                    .context("start incremental database backup")?;
+                backup
+                    .run_to_completion(128, std::time::Duration::from_millis(10), None)
+                    .context("copy incremental database backup")?;
+            }
+            Self::vacuum_database(dest).context("compact incremental database backup")?;
             Ok(())
         })();
         if copied.is_err() {
             let _ = std::fs::remove_file(dest);
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let sidecar = PathBuf::from(format!("{}{suffix}", dest.display()));
+                let _ = std::fs::remove_file(sidecar);
+            }
         }
         copied
     }

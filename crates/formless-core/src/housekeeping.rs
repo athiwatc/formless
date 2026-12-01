@@ -888,14 +888,53 @@ mod tests {
         let (fixture, paths) = Fixture::new();
         let store = Store::open(&paths.db_file()).unwrap();
         let session = store.create_session(Some("backup fixture".into())).unwrap();
+        let database = paths.db_file();
+        {
+            let connection = rusqlite::Connection::open(&database).unwrap();
+            connection
+                .execute_batch("CREATE TABLE backup_compaction_fixture(payload BLOB NOT NULL)")
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO backup_compaction_fixture(payload) VALUES (?1)",
+                    rusqlite::params![vec![0x5au8; 2 * 1024 * 1024]],
+                )
+                .unwrap();
+            connection
+                .execute("DELETE FROM backup_compaction_fixture", [])
+                .unwrap();
+            connection
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
+        }
+        let source_stats = rusqlite::Connection::open(&database).unwrap();
+        let source_freelist: i64 = source_stats
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap();
+        let source_bytes = path_bytes(&database);
+        assert!(
+            source_freelist > 0,
+            "fixture should retain unused source pages"
+        );
         let reader = Store::open_reader(&paths.db_file()).unwrap();
 
         let destination = create_backup_snapshot(&paths, &reader).unwrap();
         assert!(crate::backup_verification::verified(&paths, &destination).is_some());
         let copy = Store::open(&destination).unwrap();
         assert!(copy.get_session(&session.id).unwrap().is_some());
+        let copied_stats = rusqlite::Connection::open(&destination).unwrap();
+        let copied_freelist: i64 = copied_stats
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(copied_freelist, 0, "backup should discard unused pages");
+        assert!(
+            path_bytes(&destination) < source_bytes,
+            "compacted backup should be smaller than the source database"
+        );
 
         drop(copy);
+        drop(copied_stats);
+        drop(source_stats);
         drop(reader);
         drop(store);
         drop(fixture);
