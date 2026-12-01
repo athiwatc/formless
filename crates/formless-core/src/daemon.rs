@@ -9518,6 +9518,7 @@ impl Daemon {
         let builtin_call_id = builtin_progress.id.clone();
         let started = std::time::Instant::now();
         let mut created_kind = "";
+        let mut run_script_invocation_started = false;
         if bootstrap {
             self.broadcast(Event::ToolCallStarted {
                 invocation_id: Some(builtin_call_id.clone()),
@@ -9757,21 +9758,36 @@ impl Daemon {
                 Ok(text) => text,
                 Err(e) => call_failed(format!("error: test_tool failed: {e}")),
             },
-            toolreg::RUN_SCRIPT => match self
-                .run_script_impl(
-                    session_id,
-                    run_id,
-                    &args,
-                    cfg,
-                    cancel,
-                    agent_depth,
-                    builtin_progress.clone(),
-                )
-                .await
-            {
-                Ok(text) => text,
-                Err(e) => call_failed(format!("error: run_script failed: {e}")),
-            },
+            toolreg::RUN_SCRIPT => {
+                match self.with_store(|st| {
+                    st.start_run_script_invocation(
+                        &builtin_call_id,
+                        session_id,
+                        run_id,
+                        &tc.arguments,
+                    )
+                }) {
+                    Ok(_) => {
+                        run_script_invocation_started = true;
+                        match self
+                            .run_script_impl(
+                                session_id,
+                                run_id,
+                                &args,
+                                cfg,
+                                cancel,
+                                agent_depth,
+                                builtin_progress.clone(),
+                            )
+                            .await
+                        {
+                            Ok(text) => text,
+                            Err(e) => call_failed(format!("error: run_script failed: {e}")),
+                        }
+                    }
+                    Err(e) => call_failed(format!("error: run_script invocation failed: {e}")),
+                }
+            }
             toolreg::CREATE_MODULE => {
                 match self
                     .create_module_as(&args, cfg, "agent", cancel_flag)
@@ -9910,6 +9926,20 @@ impl Daemon {
             } else {
                 created_kind
             };
+            if tc.name == toolreg::RUN_SCRIPT && run_script_invocation_started {
+                let status = if ok { "success" } else { "failure" };
+                let error = if ok { "" } else { kind };
+                let _ = self.with_store(|st| {
+                    st.finish_run_script_invocation(
+                        &builtin_call_id,
+                        status,
+                        kind,
+                        error,
+                        elapsed_ms,
+                        cfg.metrics.retention_per_tool,
+                    )
+                });
+            }
             let _ = self.with_store(|st| {
                 st.record_builtin_call(&tc.name, session_id, run_id, ok, kind, elapsed_ms)
             });
@@ -14691,7 +14721,7 @@ impl Daemon {
         if cancel.is_cancelled() {
             bail!("interrupted");
         }
-        let script_id = uuid::Uuid::new_v4().to_string();
+        let script_id = progress.id.clone();
         let hash = crate::scripts::recurrence_key(source, &uses);
         self.with_store(|st| {
             st.record_script(

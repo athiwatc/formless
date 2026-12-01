@@ -1062,6 +1062,8 @@ pub const KV_MAX_NAMESPACE: i64 = 5 * 1024 * 1024;
 /// Separate cost-basis groups preserve reported-cost precedence in mixed rows.
 pub type ModelUsage = (String, String, i64, i64, i64, i64, Option<f64>, bool);
 
+pub(crate) const RUN_SCRIPT_WRAPPER_TOOL_ID: &str = "builtin:run_script";
+
 /// Scheduled jobs (SPEC §9.7).
 const SCHEMA_V22: &str = "
 CREATE TABLE IF NOT EXISTS jobs (
@@ -3827,9 +3829,8 @@ impl Store {
         Ok(out)
     }
 
-    /// Split a step's tokens evenly over the tool calls it made: each
-    /// top-level Invocation the Run started since `since` gets one share
-    /// (built-in calls absorb theirs).
+    /// Split a step's tokens evenly over its top-level calls. A run_script
+    /// wrapper with children passes its share to those direct children.
     pub fn attribute_step_tokens(
         &self,
         run_id: &str,
@@ -3843,14 +3844,42 @@ impl Store {
         let share = tokens / calls as i64;
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
-            "UPDATE invocations SET tokens=tokens+?3 WHERE run_id=?1 AND parent_id IS NULL AND created_at>=?2",
-            params![run_id, since, share],
+            "UPDATE invocations SET tokens=tokens+?3 \
+             WHERE run_id=?1 AND parent_id IS NULL AND created_at>=?2 AND tool_id<>?4",
+            params![run_id, since, share, RUN_SCRIPT_WRAPPER_TOOL_ID],
         )?;
-        // A run_script call's share is split over the Tools it called.
         tx.execute(
-            "UPDATE invocations SET tokens=tokens+?3/(SELECT count(*) FROM invocations s WHERE s.parent_id=invocations.parent_id) \
-             WHERE run_id=?1 AND parent_id LIKE 'script:%' AND created_at>=?2",
-            params![run_id, since, share],
+            "WITH ranked_children AS (
+               SELECT child.id,
+                      COUNT(*) OVER (PARTITION BY wrapper.id) AS sibling_count,
+                      ROW_NUMBER() OVER (
+                        PARTITION BY wrapper.id ORDER BY child.created_at, child.id
+                      ) AS sibling_number
+               FROM invocations wrapper
+               JOIN invocations child
+                 ON child.run_id=wrapper.run_id
+                AND child.parent_id='script:'||wrapper.id
+                AND child.created_at>=?2
+               WHERE wrapper.run_id=?1 AND wrapper.tool_id=?4
+                 AND wrapper.parent_id IS NULL AND wrapper.created_at>=?2
+             ), allocations AS (
+               SELECT id, ?3/sibling_count +
+                      CASE WHEN sibling_number<=?3%sibling_count THEN 1 ELSE 0 END AS share
+               FROM ranked_children
+             )
+             UPDATE invocations SET tokens=tokens+(SELECT share FROM allocations WHERE allocations.id=invocations.id)
+             WHERE id IN (SELECT id FROM allocations)",
+            params![run_id, since, share, RUN_SCRIPT_WRAPPER_TOOL_ID],
+        )?;
+        tx.execute(
+            "UPDATE invocations AS wrapper SET tokens=tokens+?3 \
+             WHERE wrapper.run_id=?1 AND wrapper.tool_id=?4 AND wrapper.parent_id IS NULL \
+               AND wrapper.created_at>=?2 \
+               AND NOT EXISTS (
+                 SELECT 1 FROM invocations child WHERE child.run_id=wrapper.run_id \
+                   AND child.parent_id='script:'||wrapper.id AND child.created_at>=?2
+               )",
+            params![run_id, since, share, RUN_SCRIPT_WRAPPER_TOOL_ID],
         )?;
         tx.commit()?;
         Ok(())
@@ -3948,6 +3977,7 @@ impl Store {
         tokens: i64,
         cost: Option<f64>,
     ) -> Result<()> {
+        let inv_id = Self::invocation_row_id(inv_id);
         self.ex(
             "UPDATE invocations SET model_tokens=model_tokens+?2, model_cost=model_cost+COALESCE(?3,0), \
              model_unpriced=MAX(model_unpriced, ?3 IS NULL) WHERE id=?1",
@@ -3962,6 +3992,7 @@ impl Store {
         served_model: &formless_protocol::ServedModelInfo,
     ) -> Result<()> {
         use rusqlite::OptionalExtension;
+        let inv_id = Self::invocation_row_id(inv_id);
         let stored = self
             .conn
             .query_row(
@@ -3986,11 +4017,16 @@ impl Store {
     }
 
     pub fn add_invocation_tokens(&self, inv_id: &str, tokens: i64) -> Result<()> {
+        let inv_id = Self::invocation_row_id(inv_id);
         self.ex(
             "UPDATE invocations SET tokens=tokens+?2 WHERE id=?1",
             params![inv_id, tokens],
         )?;
         Ok(())
+    }
+
+    fn invocation_row_id(inv_id: &str) -> &str {
+        inv_id.strip_prefix("script:").unwrap_or(inv_id)
     }
 
     fn row_job(r: &rusqlite::Row) -> rusqlite::Result<formless_protocol::JobInfo> {
@@ -4256,6 +4292,9 @@ impl Store {
 
     /// Queue a Tool for the optimiser (persisted; no duplicates).
     pub fn enqueue_optimise(&self, tool_id: &str) -> Result<()> {
+        if tool_id == RUN_SCRIPT_WRAPPER_TOOL_ID {
+            return Ok(());
+        }
         self.ex(
             "INSERT OR IGNORE INTO optimiser_queue(tool_id, queued_at) VALUES(?1, ?2)",
             params![tool_id, now()],
@@ -5861,6 +5900,9 @@ impl Store {
     }
 
     pub fn get_tool_current(&self, id: &str) -> Result<Option<(ToolInfo, ToolVersionInfo)>> {
+        if id == RUN_SCRIPT_WRAPPER_TOOL_ID {
+            return Ok(None);
+        }
         let Some(info) = self.tool_info(id)? else {
             return Ok(None);
         };
@@ -5902,10 +5944,10 @@ impl Store {
              FROM tools t
              LEFT JOIN tool_versions v ON v.tool_id=t.id AND v.version=t.current_version
              LEFT JOIN tool_invocation_summary i ON i.tool_id=t.id
-             WHERE (?1 OR t.retired=0)
+             WHERE (?1 OR t.retired=0) AND t.id<>?2
              ORDER BY t.name_lower",
         )?;
-        let rows = stmt.query_map([include_retired], |r| {
+        let rows = stmt.query_map(params![include_retired, RUN_SCRIPT_WRAPPER_TOOL_ID], |r| {
             let invocations = r.get::<_, i64>(16)?;
             let success = r.get::<_, i64>(17)?;
             let failure = r.get::<_, i64>(18)?;
@@ -7083,6 +7125,61 @@ impl Store {
         )
     }
 
+    pub(crate) fn start_run_script_invocation(
+        &self,
+        id: &str,
+        session_id: &str,
+        run_id: &str,
+        input: &str,
+    ) -> Result<String> {
+        self.ex(
+            "INSERT INTO tools(id,name,name_lower,description,current_version,created_at,updated_at) \
+             VALUES(?1,?2,?2,'Internal accounting identity for the built-in run_script wrapper',0,?3,?3) \
+             ON CONFLICT(id) DO NOTHING",
+            params![RUN_SCRIPT_WRAPPER_TOOL_ID, crate::tools::RUN_SCRIPT, now()],
+        )?;
+        let stored_id: String = self.conn.query_row(
+            "SELECT id FROM tools WHERE name_lower=?1",
+            params![crate::tools::RUN_SCRIPT],
+            |row| row.get(0),
+        )?;
+        if stored_id != RUN_SCRIPT_WRAPPER_TOOL_ID {
+            return Err(anyhow!(
+                "run_script wrapper metadata identity does not match"
+            ));
+        }
+        self.start_invocation_with_id(
+            id,
+            RUN_SCRIPT_WRAPPER_TOOL_ID,
+            0,
+            Some(session_id),
+            Some(run_id),
+            None,
+            input,
+        )
+    }
+
+    pub(crate) fn finish_run_script_invocation(
+        &self,
+        id: &str,
+        status: &str,
+        tag: &str,
+        error: &str,
+        duration_ms: i64,
+        retention: usize,
+    ) -> Result<()> {
+        self.finish_invocation(
+            id,
+            RUN_SCRIPT_WRAPPER_TOOL_ID,
+            status,
+            tag,
+            "",
+            error,
+            duration_ms,
+            retention,
+        )
+    }
+
     /// The daemon allocates identity before a threshold-zero pending handoff, so
     /// lifecycle events and the eventual running row use the same unique ID.
     #[allow(clippy::too_many_arguments)]
@@ -7098,7 +7195,7 @@ impl Store {
     ) -> Result<String> {
         uuid::Uuid::parse_str(id)?;
         let tx = self.conn.unchecked_transaction()?;
-        if let Some(run) = run_id {
+        if let Some(run) = run_id.filter(|_| tool_id != RUN_SCRIPT_WRAPPER_TOOL_ID) {
             let _ = tx.execute(
                 "UPDATE invocations SET retried=1 WHERE rowid=(SELECT MAX(rowid) FROM invocations WHERE tool_id=?1 AND run_id=?2 AND status='success')",
                 params![tool_id, run],
