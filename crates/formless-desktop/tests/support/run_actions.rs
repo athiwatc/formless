@@ -673,6 +673,26 @@ fn context_provider_and_compaction_notices_are_live_and_selection_guarded(cx: &m
             s.apply_client_update(
                 Update::RunActivity {
                     owner: owner.clone(),
+                    event: formless_protocol::Event::ProviderStalled {
+                        session_id: owner.session.clone(),
+                        run_id: "r".into(),
+                        idle_secs: 120,
+                    },
+                },
+                window,
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        assert!(window
+            .find("provider-activity")
+            .value()
+            .unwrap()
+            .contains("failed model alternate-model"));
+        shell.update(cx, |s, cx| {
+            s.apply_client_update(
+                Update::RunActivity {
+                    owner: owner.clone(),
                     event: formless_protocol::Event::CompactionNotice {
                         session_id: owner.session.clone(),
                         summary_preview: "Checkpoint decisions".into(),
