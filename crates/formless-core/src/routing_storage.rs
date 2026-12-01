@@ -401,6 +401,14 @@ impl Store {
         else {
             return Ok(());
         };
+        let run_exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM runs WHERE id=?1 AND session_id=?2)",
+            params![run_id, session_id],
+            |row| row.get(0),
+        )?;
+        if !run_exists {
+            return Ok(());
+        }
         let served = match &record.outcome {
             Outcome::Success(identity) | Outcome::ContractFailure(identity) => {
                 Some(identity.model.as_str())
@@ -866,6 +874,85 @@ mod tests {
         assert!(!decisions
             .iter()
             .any(|decision| decision["kind"] == "fallback"));
+    }
+    #[test]
+    fn late_fallback_after_session_purge_does_not_poison_receipt_batch() {
+        let store = Store::open_in_memory().unwrap();
+        let stale = store.create_session(Some("purged".into())).unwrap();
+        let stale_run = store.create_run(&stale.id).unwrap();
+        store
+            .record_routing_decision(
+                Some(&stale.id),
+                Some(&stale_run),
+                serde_json::json!({"kind":"auto","picked":"primary"}),
+            )
+            .unwrap();
+        assert!(store.delete_session(&stale.id).unwrap());
+
+        let current = store.create_session(Some("current".into())).unwrap();
+        let current_run = store.create_run(&current.id).unwrap();
+        store
+            .record_routing_decision(
+                Some(&current.id),
+                Some(&current_run),
+                serde_json::json!({"kind":"auto","picked":"primary"}),
+            )
+            .unwrap();
+        let cfg = crate::Config::default();
+        let make_record = |id: &str, session_id: &str, run_id: &str| {
+            let primary = identity(&cfg, "primary");
+            let fallback = identity(&cfg, "fallback");
+            Record {
+                id: id.into(),
+                session_id: Some(session_id.into()),
+                run_id: Some(run_id.into()),
+                outcome: Outcome::Success(fallback.clone()),
+                attempts: vec![
+                    AttemptRecord {
+                        id: format!("{id}-primary"),
+                        identity: primary,
+                        sent: true,
+                        status: Some(503),
+                        neutral: Some(Neutral::Server),
+                        usage: None,
+                        response_complete: false,
+                    },
+                    AttemptRecord {
+                        id: format!("{id}-fallback"),
+                        identity: fallback,
+                        sent: true,
+                        status: Some(200),
+                        neutral: None,
+                        usage: None,
+                        response_complete: true,
+                    },
+                ],
+                task_ids: Vec::new(),
+                resource_only: false,
+                truncated: false,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                elapsed_ms: Some(1),
+            }
+        };
+        let late = make_record("late-fallback", &stale.id, &stale_run);
+        let current = make_record("current-fallback", &current.id, &current_run);
+
+        store
+            .record_routing(&[Receipt::Call(late), Receipt::Call(current)])
+            .unwrap();
+        let saved: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM routing_calls", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(saved, 2);
+        let decisions = store.routing_decisions(10).unwrap();
+        assert!(decisions
+            .iter()
+            .all(|decision| decision["session_id"] != stale.id));
+        assert!(decisions
+            .iter()
+            .any(|decision| decision["run_id"] == current_run && decision["kind"] == "fallback"));
     }
     #[test]
     fn routing_decisions_survive_restart_and_link_fallback_run_outcomes() {
