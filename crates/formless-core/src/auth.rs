@@ -459,7 +459,24 @@ fn named_store(paths: &Paths, name: &str) -> DualStore {
     }
 }
 
+fn named_secret_lock(paths: &Paths, name: &str) -> Result<std::fs::File> {
+    std::fs::create_dir_all(&paths.config_dir)
+        .with_context(|| format!("create {}", paths.config_dir.display()))?;
+    let path = paths.config_dir.join(format!(".{name}.lock"));
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .read(true)
+        .write(true)
+        .open(&path)
+        .with_context(|| format!("open {}", path.display()))?;
+    file.lock()
+        .with_context(|| format!("lock {}", path.display()))?;
+    Ok(file)
+}
+
 pub fn save_named_secret(paths: &Paths, name: &str, value: &Value) -> Result<()> {
+    let _lock = named_secret_lock(paths, name)?;
     named_store(paths, name).save(&value.to_string())
 }
 
@@ -467,8 +484,30 @@ pub fn load_named_secret(paths: &Paths, name: &str) -> Option<Value> {
     serde_json::from_str(&named_store(paths, name).load()?).ok()
 }
 
+pub(crate) fn compare_and_update_named_secret(
+    paths: &Paths,
+    name: &str,
+    expected: &Value,
+    replacement: &Value,
+) -> Result<bool> {
+    let _lock = named_secret_lock(paths, name)?;
+    let store = named_store(paths, name);
+    let current = store
+        .load()
+        .and_then(|value| serde_json::from_str::<Value>(&value).ok());
+    if current.as_ref() != Some(expected) {
+        return Ok(false);
+    }
+    store.save(&replacement.to_string())?;
+    Ok(true)
+}
+
 /// Delete a named secret; what could not be removed (#868).
 pub fn delete_named_secret(paths: &Paths, name: &str) -> Vec<String> {
+    let _lock = match named_secret_lock(paths, name) {
+        Ok(lock) => lock,
+        Err(error) => return vec![format!("the credential lock ({error:#})")],
+    };
     named_store(paths, name).delete()
 }
 

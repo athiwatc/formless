@@ -777,12 +777,37 @@ async fn mcp_login_is_bound_to_its_server_address() {
     assert!(formless_core::auth::load_named_secret(&paths, "mcp-oauth-srv").is_none());
 }
 
-#[tokio::test]
-async fn cancelled_mcp_refresh_persists_rotated_token() {
-    let _env = credential_env::EnvGuard::isolated();
-    let paths = test_paths("mcp-refresh-cancel");
+fn mcp_login_record(token_url: &str, access: &str, refresh: &str) -> serde_json::Value {
+    json!({
+        "tokens": OAuthTokens {
+            access_token: access.into(),
+            refresh_token: Some(refresh.into()),
+            expires_at: Some(now_epoch() + 600),
+            token_type: "Bearer".into(),
+            scope: None,
+        },
+        "client_id": "client",
+        "token_url": token_url,
+        "server_url": "http://mcp.example/mcp",
+    })
+}
+
+fn mcp_refresh_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+struct PausedMcpRefresh {
+    paths: Paths,
+    task: tokio::task::JoinHandle<anyhow::Result<String>>,
+    release: tokio::sync::oneshot::Sender<()>,
+    server: tokio::task::JoinHandle<()>,
+}
+
+async fn start_paused_mcp_refresh(tag: &str) -> PausedMcpRefresh {
+    let paths = test_paths(tag);
     let (started, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
-    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    let (release, release_rx) = tokio::sync::oneshot::channel();
     #[derive(Clone)]
     struct Gate {
         started: tokio::sync::mpsc::UnboundedSender<()>,
@@ -812,21 +837,14 @@ async fn cancelled_mcp_refresh_persists_rotated_token() {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let address = listener.local_addr().unwrap();
     let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-    let record = json!({
-        "tokens": OAuthTokens {
-            access_token: "old-access".into(),
-            refresh_token: Some("old-refresh".into()),
-            expires_at: Some(now_epoch() + 600),
-            token_type: "Bearer".into(),
-            scope: None,
-        },
-        "client_id": "client",
-        "token_url": format!("http://{address}/token"),
-        "server_url": "http://mcp.example/mcp",
-    });
+    let record = mcp_login_record(
+        &format!("http://{address}/token"),
+        "old-access",
+        "old-refresh",
+    );
     formless_core::auth::save_named_secret(&paths, "mcp-oauth-srv", &record).unwrap();
 
-    let refresh = tokio::spawn({
+    let task = tokio::spawn({
         let paths = paths.clone();
         async move { formless_core::mcp_auth::refresh(&paths, "srv").await }
     });
@@ -834,9 +852,34 @@ async fn cancelled_mcp_refresh_persists_rotated_token() {
         .await
         .expect("refresh request did not start")
         .expect("refresh server closed");
-    refresh.abort();
-    assert!(refresh.await.unwrap_err().is_cancelled());
-    release_tx.send(()).unwrap();
+    PausedMcpRefresh {
+        paths,
+        task,
+        release,
+        server,
+    }
+}
+
+async fn cleanup_paused_mcp_refresh(paths: &Paths, server: tokio::task::JoinHandle<()>) {
+    server.abort();
+    let _ = server.await;
+    formless_core::auth::delete_named_secret(paths, "mcp-oauth-srv");
+    let _ = std::fs::remove_dir_all(paths.config_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn cancelled_mcp_refresh_persists_rotated_token() {
+    let _env = credential_env::EnvGuard::isolated();
+    let _serial = mcp_refresh_test_lock().lock().await;
+    let PausedMcpRefresh {
+        paths,
+        task,
+        release,
+        server,
+    } = start_paused_mcp_refresh("mcp-refresh-cancel").await;
+    task.abort();
+    assert!(task.await.unwrap_err().is_cancelled());
+    release.send(()).unwrap();
 
     tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -850,8 +893,79 @@ async fn cancelled_mcp_refresh_persists_rotated_token() {
     })
     .await
     .expect("cancelled refresh did not persist its rotated token");
+    cleanup_paused_mcp_refresh(&paths, server).await;
+}
 
-    server.abort();
-    let _ = server.await;
-    formless_core::auth::delete_named_secret(&paths, "mcp-oauth-srv");
+#[tokio::test]
+async fn logout_during_mcp_refresh_does_not_restore_login() {
+    let _env = credential_env::EnvGuard::isolated();
+    let _serial = mcp_refresh_test_lock().lock().await;
+    let PausedMcpRefresh {
+        paths,
+        task,
+        release,
+        server,
+    } = start_paused_mcp_refresh("mcp-refresh-logout").await;
+    let logout_paths = paths.clone();
+    let logout =
+        tokio::task::spawn_blocking(move || formless_core::mcp_auth::logout(&logout_paths, "srv"));
+    let logout = tokio::time::timeout(Duration::from_secs(2), logout).await;
+    if logout.is_err() {
+        let _ = release.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        panic!("logout waited for the paused refresh network request");
+    }
+    assert!(formless_core::auth::load_named_secret(&paths, "mcp-oauth-srv").is_none());
+    release.send(()).unwrap();
+    let refreshed = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("refresh did not finish after the token response")
+        .unwrap();
+    assert!(refreshed.is_err());
+    assert!(formless_core::auth::load_named_secret(&paths, "mcp-oauth-srv").is_none());
+    cleanup_paused_mcp_refresh(&paths, server).await;
+}
+
+#[tokio::test]
+async fn replacement_mcp_login_wins_over_in_flight_refresh() {
+    let _env = credential_env::EnvGuard::isolated();
+    let _serial = mcp_refresh_test_lock().lock().await;
+    let PausedMcpRefresh {
+        paths,
+        task,
+        release,
+        server,
+    } = start_paused_mcp_refresh("mcp-refresh-replace").await;
+    let replacement = mcp_login_record(
+        "http://replacement.example/token",
+        "replacement-access",
+        "replacement-refresh",
+    );
+    let replacement_paths = paths.clone();
+    let replacement_for_save = replacement.clone();
+    let save = tokio::task::spawn_blocking(move || {
+        formless_core::auth::save_named_secret(
+            &replacement_paths,
+            "mcp-oauth-srv",
+            &replacement_for_save,
+        )
+    });
+    let save = tokio::time::timeout(Duration::from_secs(2), save).await;
+    if save.is_err() {
+        let _ = release.send(());
+        let _ = tokio::time::timeout(Duration::from_secs(3), task).await;
+        panic!("login replacement waited for the paused refresh network request");
+    }
+    save.unwrap().unwrap().unwrap();
+    release.send(()).unwrap();
+    let refreshed = tokio::time::timeout(Duration::from_secs(3), task)
+        .await
+        .expect("refresh did not finish after the token response")
+        .unwrap();
+    assert!(refreshed.is_err());
+    assert_eq!(
+        formless_core::auth::load_named_secret(&paths, "mcp-oauth-srv"),
+        Some(replacement)
+    );
+    cleanup_paused_mcp_refresh(&paths, server).await;
 }

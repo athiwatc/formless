@@ -191,11 +191,18 @@ async fn refresh_inner(paths: &Paths, server: &str) -> Result<String> {
             return Err(error).with_context(|| format!("refresh MCP login for '{server}'"));
         }
     };
-    save_named_secret(
+    let replacement = record(&fresh, &auth, &about_from_record(&rec));
+    if !crate::auth::compare_and_update_named_secret(
         paths,
         &secret_name(server),
-        &record(&fresh, &auth, &about_from_record(&rec)),
-    )?;
+        &rec,
+        &replacement,
+    )? {
+        return Err(McpRequestFailure::authentication(format!(
+            "MCP server '{server}' login changed while refreshing"
+        ))
+        .into());
+    }
     Ok(fresh.access_token)
 }
 
