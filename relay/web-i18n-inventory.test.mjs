@@ -223,13 +223,15 @@ const sharedInventory = new Set([...tuiCatalog.keys(), ...webCatalog.keys()]);
 const tuiDynamicActivityKeys = new Set(['rate limited']);
 const rustReferences = new Set(rustSources.flatMap(file => [...rustStrings(productionRustByFile.get(file))]));
 const tuiReferences = new Set([...rustReferences, ...tuiWrapped, ...tuiDynamicActivityKeys]);
+// Activity labels are stored first and translated after event dispatch.
+const webActivityKeys = new Set([...webCode.matchAll(/\bsetActivity\s*\(\s*("(?:\\.|[^"\\])*")/g)]
+  .map(([, literal]) => decodeJavaScriptString(literal)));
 const webDynamicActivityKeys = new Set(['rate limited']);
-const webReferences = new Set([...javascriptStrings(webCode), ...webWrapped, ...webCommandKeys, ...webDynamicActivityKeys]);
+const webReferences = new Set([...javascriptStrings(webCode), ...webWrapped, ...webCommandKeys, ...webActivityKeys, ...webDynamicActivityKeys]);
 
 function assertInventory(inventory) {
   const { onboardingCatalog, thCatalog, tuiCatalog, webCatalog, tuiWrapped, webWrapped, tuiReferences, webReferences } = inventory;
   const sharedInventory = new Set([...tuiCatalog.keys(), ...webCatalog.keys()]);
-  const sharedReferences = new Set([...tuiReferences, ...webReferences]);
   assert.ok(sharedInventory.size > 0);
   for (const [key, value] of onboardingCatalog) {
     if (thCatalog.has(key)) assert.equal(thCatalog.get(key), value, `duplicate TUI translations differ: ${key}`);
@@ -243,13 +245,13 @@ function assertInventory(inventory) {
   for (const [key, value] of tuiCatalog) {
     const discoveryTemplate = key.replaceAll('OLLAMA_HOST', '{env}').replaceAll('Ollama', '{app}');
     assert.ok(
-      sharedReferences.has(key) || (onboardingCatalog.has(key) && tuiReferences.has(discoveryTemplate)),
-      `unused shared translation row in TUI catalog: ${key}`,
+      tuiReferences.has(key) || (onboardingCatalog.has(key) && tuiReferences.has(discoveryTemplate)),
+      `unused TUI translation row: ${key}`,
     );
     assert.equal([...key.matchAll(/\{\}/g)].length, [...value.matchAll(/\{\}/g)].length, `TUI placeholder count: ${key}`);
   }
   for (const [key, value] of webCatalog) {
-    assert.ok(sharedReferences.has(key), `unused shared translation row in web catalog: ${key}`);
+    assert.ok(webReferences.has(key), `unused web translation row: ${key}`);
     assert.equal([...key.matchAll(/\{\}/g)].length, [...value.matchAll(/\{\}/g)].length, `web placeholder count: ${key}`);
   }
   for (const [key, value] of tuiCatalog) {
@@ -286,5 +288,12 @@ test('inventory rejects missing production wrappers and dead rows', () => {
   const missingWrapped = new Set([...inventory.tuiWrapped, 'untranslated production wrapper']);
   assert.throws(() => assertInventory({ ...inventory, tuiWrapped: missingWrapped }), /TUI wrapped key lacks a translation/);
   const deadRow = new Map([...inventory.tuiCatalog, ['unused translation row', 'orphan']]);
-  assert.throws(() => assertInventory({ ...inventory, tuiCatalog: deadRow }), /unused shared translation row/);
+  assert.throws(() => assertInventory({ ...inventory, tuiCatalog: deadRow }), /unused TUI translation row/);
+});
+test('web references cannot mask a dead TUI catalog row', () => {
+  const key = 'list and switch Sessions';
+  assert.ok(inventory.webReferences.has(key));
+  const tuiCatalog = new Map([...inventory.tuiCatalog, [key, inventory.webCatalog.get(key)]]);
+  const tuiReferences = new Set([...inventory.tuiReferences].filter(reference => reference !== key));
+  assert.throws(() => assertInventory({ ...inventory, tuiCatalog, tuiReferences }), /unused TUI translation row/);
 });

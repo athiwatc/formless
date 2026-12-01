@@ -271,7 +271,10 @@ const TH: &[(&str, &str)] = &[
         "start a new Session, optionally from a template",
         "เริ่มเซสชันใหม่ (เลือกจากเทมเพลตได้)",
     ),
-    ("list and switch Sessions", "ดูและสลับเซสชัน"),
+    (
+        "list and switch Sessions (T toggles lineage tree)",
+        "ดูและสลับเซสชัน (กด T เพื่อสลับมุมมองต้นไม้)",
+    ),
     ("fork the current Session", "แยกเซสชันปัจจุบัน"),
     ("search all Sessions", "ค้นหาทุกเซสชัน"),
     (
