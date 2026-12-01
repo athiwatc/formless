@@ -985,7 +985,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\r\n");
             script.push_str(
-                "\r\nset FORMLESS_DATA_DIR\r\nset FORMLESS_CONFIG_DIR\r\necho AFTER_ASSIGNMENTS\r\n",
+                "\r\nset FORMLESS_DATA_DIR_BACKUP=prefix-fixture\r\nset FORMLESS_DATA_DIR\r\nset FORMLESS_CONFIG_DIR\r\necho AFTER_ASSIGNMENTS\r\n",
             );
             let file = base.join("fixture.cmd");
             std::fs::write(&file, script).unwrap();
@@ -1000,15 +1000,35 @@ mod tests {
                 String::from_utf8_lossy(&out.stderr)
             );
             let text = String::from_utf8_lossy(&out.stdout);
-            let expected = [
-                format!("FORMLESS_DATA_DIR={data}"),
-                format!("FORMLESS_CONFIG_DIR={config}"),
-                "AFTER_ASSIGNMENTS".into(),
-            ];
+            let expected_data = format!("FORMLESS_DATA_DIR={data}");
+            let expected_config = format!("FORMLESS_CONFIG_DIR={config}");
+            let output_lines = text.lines().collect::<Vec<_>>();
             assert_eq!(
-                text.lines().collect::<Vec<_>>(),
-                expected.iter().map(String::as_str).collect::<Vec<_>>(),
-                "{text}"
+                output_lines
+                    .iter()
+                    .filter(|line| line.starts_with("FORMLESS_DATA_DIR="))
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![expected_data.as_str()],
+                "{output_lines:?}"
+            );
+            assert_eq!(
+                output_lines
+                    .iter()
+                    .filter(|line| line.starts_with("FORMLESS_CONFIG_DIR="))
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![expected_config.as_str()],
+                "{output_lines:?}"
+            );
+            assert!(
+                output_lines.contains(&"FORMLESS_DATA_DIR_BACKUP=prefix-fixture"),
+                "{output_lines:?}"
+            );
+            assert_eq!(
+                output_lines.last().copied(),
+                Some("AFTER_ASSIGNMENTS"),
+                "{output_lines:?}"
             );
         }
         let _ = std::fs::remove_dir_all(base);
