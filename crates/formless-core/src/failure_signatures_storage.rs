@@ -136,6 +136,16 @@ fn path_identity(path: &str) -> String {
 }
 
 fn path_in(error: &str) -> Option<String> {
+    let line = error.lines().next()?.trim_start();
+    let line = line.strip_prefix("Error: ").unwrap_or(line);
+    if let Some(rename) = line.strip_prefix("rename ") {
+        if let Some((source, _)) = rename.split_once(" -> ") {
+            let source = source.trim();
+            if !source.is_empty() {
+                return Some(source.to_string());
+            }
+        }
+    }
     static PATH: OnceLock<Regex> = OnceLock::new();
     let without_urls = url_regex().replace_all(error, " ");
     let path = PATH
@@ -1062,6 +1072,17 @@ mod tests {
         assert!(!missing_binary_path
             .message_template
             .contains(r"C:\Users\synthetic"));
+    }
+
+    #[test]
+    fn missing_source_rename_diagnostic_targets_only_its_source_path() {
+        let source = "/tmp/synthetic source.txt";
+        let destination = "/tmp/synthetic destination.txt";
+        let error =
+            format!("rename {source} -> {destination}: No such file or directory (os error 2)");
+        let failure = normalize_failure(&error).unwrap();
+        assert_eq!(failure.error_class, "path_missing");
+        assert_eq!(failure.target, path_identity(source));
     }
 
     #[test]

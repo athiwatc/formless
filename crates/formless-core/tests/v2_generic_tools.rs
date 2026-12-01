@@ -99,6 +99,27 @@ fn seed_signature_type_error(paths: &Paths) {
         .unwrap();
 }
 
+fn seed_signature_renamer(paths: &Paths, directory: &std::path::Path) {
+    let caps = Capabilities::parse(&[
+        format!("fs:read:{}", directory.display()),
+        format!("fs:write:{}", directory.display()),
+    ])
+    .unwrap();
+    Store::open(&paths.db_file())
+        .unwrap()
+        .create_tool_version(
+            "signature_renamer",
+            "Rename a file or read its source",
+            r#"{"type":"object","properties":{"from":{"type":"string"},"to":{"type":"string"},"read":{"type":"boolean"}},"required":["from","to"]}"#,
+            r#"{"type":"string"}"#,
+            "function run(i) { if (i.read) return fs.read(i.from); fs.rename(i.from, i.to); return 'renamed'; }",
+            &caps,
+            256,
+            "test",
+        )
+        .unwrap();
+}
+
 async fn forbidden_fixture() -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -148,6 +169,55 @@ async fn genuine_runtime_type_errors_keep_type_without_tool_context_in_signature
         assert!(!signature.message_template.contains(secret));
         assert!(!signature.example.contains(secret));
     }
+}
+
+#[tokio::test]
+async fn actual_missing_source_rename_recovers_after_reading_that_source() {
+    let paths = temp_paths("signature-rename-recovery");
+    let directory = paths.data_dir.parent().unwrap().join("rename-root");
+    std::fs::create_dir_all(&directory).unwrap();
+    seed_signature_renamer(&paths, &directory);
+    let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+    let store = Store::open(&paths.db_file()).unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let source = directory.join("missing source.txt");
+    let destination = directory.join("destination.txt");
+    let input = json!({
+        "from": source.to_string_lossy().to_string(),
+        "to": destination.to_string_lossy().to_string(),
+        "read": false
+    });
+    let error = call_named(&daemon, &session, "signature_renamer", input)
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains(&format!(
+            "rename {} -> {}",
+            source.display(),
+            destination.display()
+        )),
+        "{error}"
+    );
+    let active = store.list_failure_signatures().unwrap().pop().unwrap();
+    assert_eq!(active.error_class, "path_missing");
+    assert_eq!(active.status, "active");
+
+    std::fs::write(&source, "restored").unwrap();
+    let output = call_named(
+        &daemon,
+        &session,
+        "signature_renamer",
+        json!({
+            "from": source.to_string_lossy().to_string(),
+            "to": destination.to_string_lossy().to_string(),
+            "read": true
+        }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(output, "restored");
+    let recovered = store.list_failure_signatures().unwrap().pop().unwrap();
+    assert_eq!(recovered.status, "cleared");
 }
 
 async fn call(daemon: &Arc<Daemon>, session: &str, input: Value) -> Result<Value, String> {
