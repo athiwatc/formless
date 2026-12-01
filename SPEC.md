@@ -4578,6 +4578,19 @@ run_tool = "network_policy"     # a registry Tool, or…
   current grant. Clients mark those Capabilities "already allowed" and the
   rest "new". It also carries `code_preview`, the first 15 lines of the
   Tool's code, so the user sees what they are trusting.
+- **Environment evidence.** For a Tool with a `process` Capability,
+  `ApprovalRequested.context.environment` carries display-only names, never
+  values:
+  - `declared_keys` lists the Tool's declared `env:` Capability keys.
+  - `invocation_keys` lists names visible in the invocation's `env` object,
+    when present.
+  - `missing_grants` lists invocation keys that can change which program
+    runs or loads (§7.4) but lack their matching `env:<KEY>` Capability; the
+    prompt warns that the call will be denied at run time without that grant.
+  - `runtime_unknown` is true because Tool code may compute additional child
+    environment names at run time. Clients explain that those names are not
+    known before execution and that steering keys need their matching grant.
+  The call preview preserves `env` key names while redacting their values.
 - **Grants and revoking:** a Tool's detail (`GetTool`) includes its
   accumulated grant (`approval`: Capabilities and memory).
   `RevokeApproval {tool_id, capability?}` removes one Capability spec or

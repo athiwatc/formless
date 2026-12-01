@@ -462,6 +462,11 @@ impl Shell {
             && p.error.is_none()
             && p.prompt.is_some()
             && !self.client.as_ref().unwrap().approval_status().blocked();
+        let environment_guidance = p
+            .prompt
+            .as_ref()
+            .map(|prompt| prompt.environment_guidance().join("\n"))
+            .filter(|guidance| !guidance.is_empty());
         let rows = gpui_kit::uniform_list(
             "approval-evidence-rows",
             p.starts.len(),
@@ -496,6 +501,9 @@ impl Shell {
             .child(readable("approval-review-scope","Profile-wide Tool call review. Allow once grants only this call's exact requested authority. Deny is not remembered. No persistent grant or path widening."))
             .child(readable("approval-review-limits","Arguments are daemon-redacted evidence; code_preview is not full code. Review one selected request at a time. Wider scopes, batches, unsupported/mixed inventories and other decision types require Formless TUI."))
             .child(readable("approval-review-notice",p.notice.clone()));
+        if let Some(guidance) = environment_guidance {
+            body = body.child(readable("approval-environment-guidance", guidance));
+        }
         if p.inventory.prompts().len() > 1 {
             let prompt = p.prompt.as_ref().unwrap();
             body = body.child(readable(

@@ -30,7 +30,9 @@ HOOK = r'''
       addApproval({type: 'approval_requested', approval_id: 'fixture-approval',
         session_id: 'fixture-session', tool_name: 'fixture-tool', tool_id: 'fixture-tool',
         version: 1, memory_mb: 64, capabilities: names.map(name => 'env:' + name),
-        already_allowed: []});
+        already_allowed: [], context: {environment: {declared_keys: ['HOME'],
+          invocation_keys: names, runtime_unknown: true,
+          missing_grants: names.filter(name => name === 'PATH')}}});
       renderApproval();
     }
   };
@@ -108,6 +110,14 @@ def check(page):
     click('always')
     decided('always')
 
+    queue('FOO', 'PATH')
+    environment = modal.locator('.environment-preview')
+    assert environment.get_by_text('Environment names declared for this Tool (values hidden):', exact=False).is_visible()
+    assert environment.get_by_text('FOO', exact=True).is_visible()
+    assert environment.locator('p').nth(1).text_content().endswith('FOO, PATH')
+    assert environment.get_by_text('PATH can change which program runs or loads', exact=False).is_visible()
+    assert environment.get_by_text('Names computed by its code are not known before execution', exact=False).is_visible()
+
 
 def main():
     handler = partial(QuietHandler, directory=str(ROOT / 'web'))
@@ -130,7 +140,7 @@ def main():
         finally:
             server.shutdown()
             thread.join(timeout=5)
-    print('PASS environment key labels, lasting scopes, and one-time confirmation')
+    print('PASS environment key labels, runtime guidance, lasting scopes, and one-time confirmation')
 
 
 if __name__ == '__main__':

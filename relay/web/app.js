@@ -6323,8 +6323,26 @@
   function approvalContextCard(context) {
     if (!context) return null;
     const call = context.call;
+    const environment = context.environment;
     return h("div", { class: "approval-context" },
-      (context.scope_warnings || []).map(warning => h("p", { class: "error scope-warning" }, "⚠ " + approvalText(warning))),
+        (context.scope_warnings || []).map(warning => h("p", { class: "error scope-warning" }, "⚠ " + approvalText(warning))),
+      environment ? h("section", { class: "environment-preview" },
+        (environment.declared_keys || []).length ? h("p", null,
+          "Environment names declared for this Tool (values hidden): ",
+          environment.declared_keys.flatMap((key, index) => [
+            index ? ", " : null,
+            h("code", null, approvalText(key)),
+          ])) : null,
+        (environment.invocation_keys || []).length ? h("p", null,
+          "Environment names in this invocation preview (values hidden): ",
+          environment.invocation_keys.flatMap((key, index) => [
+            index ? ", " : null,
+            h("code", null, approvalText(key)),
+          ])) : null,
+        (environment.missing_grants || []).map(key => h("p", { class: "error scope-warning" },
+          "⚠ " + approvalText(key) + " can change which program runs or loads; this call needs env:" + approvalText(key) + " or will be denied at run time.")),
+        environment.runtime_unknown ? h("p", { class: "muted" },
+          "This Tool may set child environment variables at run time. Names computed by its code are not known before execution. Environment keys that change which program runs or loads need env:<KEY> grants before execution.") : null) : null,
       (context.sources || []).length ? h("section", { class: "attention source-taint" },
         h("strong", null, "This Run read external content:"),
         h("ul", null, context.sources.map(source => h("li", null, approvalText(source.tool + " (" + source.kind + "): " + source.origin))))) : null,

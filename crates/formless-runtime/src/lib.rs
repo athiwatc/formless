@@ -1258,7 +1258,7 @@ fn send_request_with_dependencies(
 /// ordinary programs need to locate binaries, temp dirs and the locale.
 /// An environment variable that changes which program runs or what it
 /// loads: a Tool sets one for a child only with that `env:` grant (#1098).
-fn steers_execution(key: &str) -> bool {
+pub fn steers_execution(key: &str) -> bool {
     let k = key.to_ascii_uppercase();
     const EXACT: &[&str] = &[
         "PATH",
