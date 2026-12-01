@@ -689,6 +689,31 @@ fn context_provider_and_compaction_notices_are_live_and_selection_guarded(cx: &m
             .find("provider-activity")
             .value()
             .unwrap()
+            .contains("Provider stalled"));
+        shell.update(cx, |s, cx| {
+            s.apply_client_update(
+                Update::RunActivity {
+                    owner: owner.clone(),
+                    event: formless_protocol::Event::ProviderRetrying {
+                        session_id: owner.session.clone(),
+                        run_id: "r".into(),
+                        attempt: 1,
+                        max_attempts: 3,
+                        wait_secs: 2,
+                        reason: "temporary error".into(),
+                        model: "alternate-model".into(),
+                        retry_at_ms: 0,
+                    },
+                },
+                window,
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        assert!(window
+            .find("provider-activity")
+            .value()
+            .unwrap()
             .contains("failed model alternate-model"));
         shell.update(cx, |s, cx| {
             s.apply_client_update(
