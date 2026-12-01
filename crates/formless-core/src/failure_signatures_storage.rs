@@ -19,6 +19,11 @@ struct NormalizedFailure {
     environmental: bool,
 }
 
+const FAILURE_SIGNATURE_INVOCATIONS_SQL: &str =
+    "SELECT id,invocation_id,tool_id,tool_name,session_id,outcome,created_at
+     FROM failure_signature_events WHERE signature_id=?1 AND id>?2
+     ORDER BY id LIMIT ?3";
+
 fn url_regex() -> &'static Regex {
     static REGEX: OnceLock<Regex> = OnceLock::new();
     REGEX.get_or_init(|| Regex::new(r#"(?i)\bhttps?://[^\s"'<>]+"#).unwrap())
@@ -673,11 +678,7 @@ impl Store {
             });
         };
         let limit = formless_protocol::FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE as i64 + 1;
-        let mut statement = self.conn.prepare(
-            "SELECT id,invocation_id,tool_id,tool_name,session_id,outcome,created_at
-             FROM failure_signature_events WHERE signature_id=?1 AND id>?2
-             ORDER BY id LIMIT ?3",
-        )?;
+        let mut statement = self.conn.prepare(FAILURE_SIGNATURE_INVOCATIONS_SQL)?;
         let rows = statement
             .query_map(params![signature_id, cursor.unwrap_or(0), limit], |row| {
                 let outcome: String = row.get(5)?;
@@ -1101,16 +1102,8 @@ mod tests {
     #[test]
     fn failure_invocation_history_cursor_uses_indexed_event_id_seek() {
         let store = Store::open_in_memory().unwrap();
-        let mut statement = store
-            .conn
-            .prepare(
-                "EXPLAIN QUERY PLAN
-                 SELECT id,invocation_id,tool_id,tool_name,session_id,outcome,created_at
-                 FROM failure_signature_events
-                 WHERE signature_id=?1 AND id>?2
-                 ORDER BY id LIMIT ?3",
-            )
-            .unwrap();
+        let explain_sql = format!("EXPLAIN QUERY PLAN {FAILURE_SIGNATURE_INVOCATIONS_SQL}");
+        let mut statement = store.conn.prepare(&explain_sql).unwrap();
         let plan = statement
             .query_map(params!["synthetic-signature", 100i64, 101i64], |row| {
                 row.get::<_, String>(3)
@@ -1120,7 +1113,10 @@ mod tests {
             .unwrap();
         assert!(
             plan.iter().any(|step| {
-                step.contains("SEARCH") && step.contains("idx_failure_events_cursor")
+                step.contains(
+                    "SEARCH failure_signature_events USING INDEX idx_failure_events_cursor",
+                ) && step.contains("signature_id=?")
+                    && step.contains("id>?")
             }),
             "{plan:#?}"
         );
