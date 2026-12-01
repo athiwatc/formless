@@ -6160,7 +6160,10 @@ impl App {
                     .retry
                     .as_ref()
                     .is_some_and(|retry| retry.run_id.as_str() == run_id.as_str())
-            }) => Some(session_id),
+            }) =>
+            {
+                Some(session_id)
+            }
             Event::MessageAppended {
                 session_id,
                 message,
