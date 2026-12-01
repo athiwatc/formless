@@ -925,55 +925,92 @@ mod tests {
         }
     }
 
+    #[test]
+    fn windows_batch_assignments_preserve_path_separators() {
+        for (data, config) in [
+            (r"C:\formless\", r"D:\formless"),
+            (r"C:\formless", r"D:\formless\"),
+            ("C:/formless/", "D:/formless"),
+            ("C:/formless", "D:/formless/"),
+        ] {
+            let paths = fixture(data, config, "default");
+            let p = plan_for(
+                &paths,
+                Path::new(r"C:\formless.exe"),
+                Path::new(r"C:\Users\A"),
+                ServiceOs::Windows,
+            )
+            .unwrap();
+            let lines = p.contents.lines().collect::<Vec<_>>();
+
+            assert_eq!(lines[2], format!("set \"FORMLESS_DATA_DIR={data}\""));
+            assert_eq!(lines[3], format!("set \"FORMLESS_CONFIG_DIR={config}\""));
+            assert!(lines.last().unwrap().contains("daemon serve --stay"));
+        }
+    }
+
     #[cfg(windows)]
     #[test]
-    fn native_cmd_preserves_literal_percent_and_exclamation_in_environment_values() {
+    fn native_cmd_preserves_service_assignment_paths_and_continues_script() {
         let base = std::env::temp_dir().join(format!("fl-svc-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&base).unwrap();
-        let paths = fixture(
-            r"C:\a space & %TEMP%!\data",
-            r"C:\a space & %PATH%!\config",
-            "work",
-        );
-        let p = plan_for(
-            &paths,
-            Path::new(r"C:\formless.exe"),
-            &base,
-            ServiceOs::Windows,
-        )
-        .unwrap();
-        // Exercise the generated environment assignments using the native
-        // interpreter, without starting a daemon or registering any task.
-        let mut script = p
-            .contents
-            .lines()
-            .filter(|line| {
-                line.starts_with('@') || line.starts_with("setlocal ") || line.starts_with("set ")
-            })
-            .collect::<Vec<_>>()
-            .join("\r\n");
-        script.push_str("\r\nset FORMLESS_DATA_DIR\r\nset FORMLESS_CONFIG_DIR\r\n");
-        let file = base.join("fixture.cmd");
-        std::fs::write(&file, script).unwrap();
-        let out = std::process::Command::new("cmd.exe")
-            .args(["/D", "/V:ON", "/C"])
-            .arg(&file)
-            .output()
+        for (data, config) in [
+            (
+                r"C:\a space & %TEMP%!\data\",
+                r"D:\a space & %PATH%!\config",
+            ),
+            (
+                r"C:\a space & %TEMP%!\data",
+                r"D:\a space & %PATH%!\config\",
+            ),
+            ("C:/a space & %TEMP%!/data/", "D:/a space & %PATH%!/config"),
+            ("C:/a space & %TEMP%!/data", "D:/a space & %PATH%!/config/"),
+        ] {
+            let paths = fixture(data, config, "work");
+            let p = plan_for(
+                &paths,
+                Path::new(r"C:\formless.exe"),
+                &base,
+                ServiceOs::Windows,
+            )
             .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            text.contains(r"FORMLESS_DATA_DIR=C:\a space & %TEMP%!\data"),
-            "{text}"
-        );
-        assert!(
-            text.contains(r"FORMLESS_CONFIG_DIR=C:\a space & %PATH%!\config"),
-            "{text}"
-        );
+            let mut script = p
+                .contents
+                .lines()
+                .filter(|line| {
+                    line.starts_with('@')
+                        || line.starts_with("setlocal ")
+                        || line.starts_with("set ")
+                })
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            script.push_str(
+                "\r\nset FORMLESS_DATA_DIR\r\nset FORMLESS_CONFIG_DIR\r\necho AFTER_ASSIGNMENTS\r\n",
+            );
+            let file = base.join("fixture.cmd");
+            std::fs::write(&file, script).unwrap();
+            let out = std::process::Command::new("cmd.exe")
+                .args(["/D", "/V:ON", "/C"])
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8_lossy(&out.stdout);
+            let expected = [
+                format!("FORMLESS_DATA_DIR={data}"),
+                format!("FORMLESS_CONFIG_DIR={config}"),
+                "AFTER_ASSIGNMENTS".into(),
+            ];
+            assert_eq!(
+                text.lines().collect::<Vec<_>>(),
+                expected.iter().map(String::as_str).collect::<Vec<_>>(),
+                "{text}"
+            );
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 
