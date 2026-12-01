@@ -273,13 +273,21 @@ fn live_process_run_caps_unicode_and_exact_bytes_independently() {
     assert_eq!(exact["stdout_cap_truncated"], false);
     assert_eq!(exact["truncated"], false);
 
-    let empty_cap = stdout_prefix.len().max(stderr_prefix.len()).max(1);
-    let empty = run_process(empty_cap, &[], &[], None, HostMode::Live, false, false);
-    assert_eq!(empty["stdout"], stdout_prefix);
-    assert_eq!(empty["stderr"], stderr_prefix);
-    assert_eq!(empty["stdout_cap_truncated"], false);
-    assert_eq!(empty["stderr_cap_truncated"], false);
-    assert_eq!(empty["truncated"], false);
+    let empty_payload_cap = stdout_prefix.len().max(stderr_prefix.len()).max(1);
+    let empty_payload = run_process(
+        empty_payload_cap,
+        &[],
+        &[],
+        None,
+        HostMode::Live,
+        false,
+        false,
+    );
+    assert_eq!(empty_payload["stdout"], stdout_prefix);
+    assert_eq!(empty_payload["stderr"], stderr_prefix);
+    assert_eq!(empty_payload["stdout_cap_truncated"], false);
+    assert_eq!(empty_payload["stderr_cap_truncated"], false);
+    assert_eq!(empty_payload["truncated"], false);
 
     let real = run_process(1 << 20, b"live", &[], None, HostMode::Live, true, false);
     let stub = run_process(1 << 20, b"live", &[], None, HostMode::DryRun, true, false);
