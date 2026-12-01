@@ -953,6 +953,7 @@ mod tests {
     #[test]
     fn native_cmd_preserves_service_assignment_paths_and_continues_script() {
         let base = std::env::temp_dir().join(format!("fl-svc-{}", uuid::Uuid::new_v4()));
+        let prefix_variable = concat!("FORMLESS_DATA_DIR", "_BACKUP");
         std::fs::create_dir_all(&base).unwrap();
         for (data, config) in [
             (
@@ -985,7 +986,7 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\r\n");
             script.push_str(
-                "\r\nset FORMLESS_DATA_DIR_BACKUP=prefix-fixture\r\nset FORMLESS_DATA_DIR\r\nset FORMLESS_CONFIG_DIR\r\necho AFTER_ASSIGNMENTS\r\n",
+                &format!("\r\nset {prefix_variable}=prefix-fixture\r\nset FORMLESS_DATA_DIR\r\nset FORMLESS_CONFIG_DIR\r\necho AFTER_ASSIGNMENTS\r\n"),
             );
             let file = base.join("fixture.cmd");
             std::fs::write(&file, script).unwrap();
@@ -1002,6 +1003,7 @@ mod tests {
             let text = String::from_utf8_lossy(&out.stdout);
             let expected_data = format!("FORMLESS_DATA_DIR={data}");
             let expected_config = format!("FORMLESS_CONFIG_DIR={config}");
+            let expected_prefix = format!("{prefix_variable}=prefix-fixture");
             let output_lines = text.lines().collect::<Vec<_>>();
             assert_eq!(
                 output_lines
@@ -1022,7 +1024,7 @@ mod tests {
                 "{output_lines:?}"
             );
             assert!(
-                output_lines.contains(&"FORMLESS_DATA_DIR_BACKUP=prefix-fixture"),
+                output_lines.contains(&expected_prefix.as_str()),
                 "{output_lines:?}"
             );
             assert_eq!(
