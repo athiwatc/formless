@@ -504,6 +504,7 @@ impl Shell {
         if let Some(guidance) = environment_guidance {
             body = body.child(readable("approval-environment-guidance", guidance));
         }
+        let mut navigation_actions = None;
         if p.inventory.prompts().len() > 1 {
             let prompt = p.prompt.as_ref().unwrap();
             body = body.child(readable(
@@ -536,32 +537,24 @@ impl Shell {
                 ),
             ] {
                 navigation = navigation.child(
-                    div()
-                        .id(SharedString::from(format!("{id}-anchor")))
-                        .anchor_scroll(Some(p.controls[slot].1.clone()))
-                        .child(
-                            Button::new(id)
-                                .label(label)
-                                .track_focus(&p.controls[slot].0)
-                                .disabled(
-                                    edge || !self.approval_owner_current(p)
-                                        || p.reading
-                                        || p.submitted
-                                        || p.retired
-                                        || self
-                                            .client
-                                            .as_ref()
-                                            .unwrap()
-                                            .approval_status()
-                                            .blocked(),
-                                )
-                                .on_click(cx.listener(move |this, _, window, cx| {
-                                    this.select_approval(revision, index, window, cx)
-                                })),
-                        ),
+                    div().id(SharedString::from(format!("{id}-anchor"))).child(
+                        Button::new(id)
+                            .label(label)
+                            .track_focus(&p.controls[slot].0)
+                            .disabled(
+                                edge || !self.approval_owner_current(p)
+                                    || p.reading
+                                    || p.submitted
+                                    || p.retired
+                                    || self.client.as_ref().unwrap().approval_status().blocked(),
+                            )
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.select_approval(revision, index, window, cx)
+                            })),
+                    ),
                 );
             }
-            body = body.child(navigation);
+            navigation_actions = Some(navigation);
         }
         if let Some(notice) = p.observed.notice() {
             let target = p
@@ -607,6 +600,7 @@ impl Shell {
                 })
                 .child(rows),
         );
+        let mut utility_actions = h_flex().flex_wrap().gap_2();
         for (i, (id, label)) in [
             ("approval-reload", "Reload approvals"),
             ("approval-copy", "Copy reviewed JSON"),
@@ -614,29 +608,27 @@ impl Shell {
         .into_iter()
         .enumerate()
         {
-            body = body.child(
-                div()
-                    .id(SharedString::from(format!("{id}-anchor")))
-                    .anchor_scroll(Some(p.controls[i].1.clone()))
-                    .child(
-                        Button::new(id)
-                            .label(label)
-                            .track_focus(&p.controls[i].0)
-                            .disabled(if i == 0 {
-                                p.reading
+            utility_actions = utility_actions.child(
+                div().id(SharedString::from(format!("{id}-anchor"))).child(
+                    Button::new(id)
+                        .label(label)
+                        .track_focus(&p.controls[i].0)
+                        .disabled(if i == 0 {
+                            p.reading
+                        } else {
+                            p.prompt.is_none()
+                        })
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if i == 0 {
+                                this.read_approvals(revision, window, cx)
                             } else {
-                                p.prompt.is_none()
-                            })
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if i == 0 {
-                                    this.read_approvals(revision, window, cx)
-                                } else {
-                                    this.copy_approval(revision, cx)
-                                }
-                            })),
-                    ),
+                                this.copy_approval(revision, cx)
+                            }
+                        })),
+                ),
             );
         }
+        let mut decision_actions = h_flex().flex_wrap().gap_2();
         for (i, (id, label, allow)) in [
             ("approval-deny", "Deny this call", false),
             ("approval-allow-once", "Allow this call once", true),
@@ -645,29 +637,29 @@ impl Shell {
         .enumerate()
         {
             let prompt = p.prompt.clone();
-            body = body.child(
-                div()
-                    .id(SharedString::from(format!("{id}-anchor")))
-                    .anchor_scroll(Some(p.controls[i + 2].1.clone()))
-                    .child(
-                        Button::new(id)
-                            .label(label)
-                            .track_focus(&p.controls[i + 2].0)
-                            .disabled(!enabled)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                if let Some(prompt) = &prompt {
-                                    this.submit_approval(
-                                        revision,
-                                        prompt.clone(),
-                                        allow,
-                                        window,
-                                        cx,
-                                    )
-                                }
-                            })),
-                    ),
+            decision_actions = decision_actions.child(
+                div().id(SharedString::from(format!("{id}-anchor"))).child(
+                    Button::new(id)
+                        .label(label)
+                        .track_focus(&p.controls[i + 2].0)
+                        .disabled(!enabled)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if let Some(prompt) = &prompt {
+                                this.submit_approval(revision, prompt.clone(), allow, window, cx)
+                            }
+                        })),
+                ),
             );
         }
+        let mut actions = v_flex()
+            .id("approval-review-actions")
+            .test_support()
+            .flex_shrink_0()
+            .gap_2();
+        if let Some(navigation) = navigation_actions {
+            actions = actions.child(navigation);
+        }
+        let actions = actions.child(utility_actions).child(decision_actions);
         let dialog = v_flex()
             .id("approval-review-dialog")
             .test_support()
@@ -713,6 +705,7 @@ impl Shell {
                     .flex_shrink_0(),
             )
             .child(body)
+            .child(actions)
             .child(
                 Button::new("approval-review-close")
                     .track_focus(&p.close)
