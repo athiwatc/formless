@@ -1717,6 +1717,20 @@ impl ProviderCfg {
         self.price_entry_for(model).map(|(_, price)| price)
     }
 
+    pub(crate) fn price_for_physical(&self, model: &str) -> Option<&ModelPrice> {
+        let model = model.trim();
+        self.prices.get(model).or_else(|| {
+            let want = bare_model(model);
+            self.prices
+                .iter()
+                .filter_map(|(key, price)| {
+                    (bare_model(key) == want).then_some((key.as_str(), price))
+                })
+                .min_by_key(|(key, _)| *key)
+                .map(|(_, price)| price)
+        })
+    }
+
     /// The stored key and price selected by the same fallback lookup.
     pub fn price_entry_for(&self, model: &str) -> Option<(&str, &ModelPrice)> {
         let resolved = self.resolve_alias(model);

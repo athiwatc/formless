@@ -88,16 +88,14 @@ pub fn usage_usd(cfg: &Config, provider: &str, model: &str, usage: &Usage) -> Op
         return None;
     }
     let convert = |n: u64| i64::try_from(n).ok();
-    cfg.cost_of_known(
-        provider,
-        model,
+    let provider_cfg = cfg.providers.get(provider).unwrap_or(&cfg.provider);
+    let price = provider_cfg.price_for_physical(model)?;
+    Some(price.cost(
         convert(usage.prompt_tokens)?,
         convert(usage.completion_tokens)?,
         convert(usage.cached_tokens)?,
         convert(usage.cache_write_tokens)?,
-        None,
-        false,
-    )
+    ))
     .filter(|v| v.is_finite() && *v >= 0.0)
 }
 fn resolved_models(cfg: &ProviderCfg, models: &[String]) -> Vec<String> {
@@ -550,6 +548,40 @@ mod tests {
         assert_eq!(usage_usd(&cfg, "named", "m", &usage), Some(5.0));
         assert_eq!(usage_usd(&cfg, "default", "m", &usage), None);
     }
+
+    #[test]
+    fn historical_physical_usage_keeps_its_price_after_alias_changes() {
+        let mut cfg = Config::default();
+        cfg.provider
+            .aliases
+            .insert("retired-model".into(), "current-model".into());
+        cfg.provider.prices.insert(
+            "retired-model".into(),
+            crate::config::ModelPrice {
+                input: 1.0,
+                ..Default::default()
+            },
+        );
+        cfg.provider.prices.insert(
+            "current-model".into(),
+            crate::config::ModelPrice {
+                input: 10.0,
+                ..Default::default()
+            },
+        );
+        let usage = Usage {
+            prompt_tokens: 1_000_000,
+            reported: 3,
+            ..Default::default()
+        };
+
+        assert_eq!(cfg.provider.price_for("retired-model").unwrap().input, 10.0);
+        assert_eq!(
+            usage_usd(&cfg, "default", "retired-model", &usage),
+            Some(1.0)
+        );
+    }
+
     #[test]
     fn missing_token_counters_do_not_get_a_zero_token_discount() {
         let mut cfg = config();
