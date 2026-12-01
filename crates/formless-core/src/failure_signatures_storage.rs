@@ -138,16 +138,28 @@ fn path_identity(path: &str) -> String {
 fn path_in(error: &str) -> Option<String> {
     static PATH: OnceLock<Regex> = OnceLock::new();
     let without_urls = url_regex().replace_all(error, " ");
-    PATH.get_or_init(|| {
-        Regex::new(r#"(?i)(?:[a-z]:\\[^\s"'<>]+|/(?:[^\s/"'<>]+/)*[^\s/"'<>]+)"#).unwrap()
-    })
-    .find(&without_urls)
-    .map(|path| {
-        path.as_str()
-            .trim_end_matches(|character| matches!(character, ',' | ';' | ':' | ')' | ']'))
-            .to_string()
-    })
-    .filter(|path| !path.is_empty())
+    let path = PATH
+        .get_or_init(|| Regex::new(r#"(?i)(?:[a-z]:\\|/)[^\r\n"'<>]+"#).unwrap())
+        .find(&without_urls)
+        .map(|path| path.as_str())?;
+    let lower = path.to_ascii_lowercase();
+    let end = [
+        " request id=",
+        " trace id=",
+        " invocation id=",
+        " (os error",
+        ": no such file",
+        ": file not found",
+        ": permission denied",
+    ]
+    .iter()
+    .filter_map(|marker| lower.find(marker))
+    .min()
+    .unwrap_or(path.len());
+    let path = path[..end]
+        .trim_end_matches(|character| matches!(character, ',' | ';' | ':' | ')' | ']'))
+        .trim();
+    (!path.is_empty()).then(|| path.to_string())
 }
 
 fn binary_identity(binary: &str) -> Option<String> {
@@ -187,6 +199,9 @@ fn normalized_template(error: &str) -> String {
     static LABELLED_ID: OnceLock<Regex> = OnceLock::new();
     static NUMBER: OnceLock<Regex> = OnceLock::new();
     let mut text = url_regex().replace_all(error, "<url>").into_owned();
+    if let Some(path) = path_in(error) {
+        text = text.replace(&path, "<user-path>");
+    }
     text = CREDENTIALS
         .get_or_init(|| Regex::new(r"(?i)\b[a-z0-9._~+-]+:[^@\s/]+@").unwrap())
         .replace_all(&text, "<credentials>@")
@@ -830,6 +845,51 @@ mod tests {
         assert_eq!(normalized.error_class, "binary_not_found");
         assert_eq!(normalized.target, "synthetic-runner");
         assert!(normalized.environmental);
+    }
+
+    #[test]
+    fn missing_paths_with_spaces_keep_exact_privacy_safe_recovery_identity() {
+        let path = "/home/synthetic/Private Project/missing file.txt";
+        let normalized =
+            normalize_failure(&format!("ENOENT: open {path} request id=12345")).unwrap();
+        assert_eq!(normalized.target, path_identity(path));
+        assert!(!normalized.message_template.contains(path));
+        let sibling = normalize_failure(
+            "ENOENT: open /home/synthetic/Other Project/missing file.txt request id=98765",
+        )
+        .unwrap();
+        assert_ne!(normalized.id, sibling.id);
+
+        let store = Store::open_in_memory().unwrap();
+        add_tool(&store, "tool-spaced-path", "reader", &[]);
+        record(
+            &store,
+            "tool-spaced-path",
+            "session-spaced-path",
+            "failure",
+            "{}",
+            &format!("ENOENT: open {path} request id=12345"),
+        );
+        record_success(
+            &store,
+            "tool-spaced-path",
+            "session-spaced-path",
+            &[observed(
+                "path",
+                "/home/synthetic/Other Project/missing file.txt",
+            )],
+        );
+        assert_eq!(store.list_failure_signatures().unwrap()[0].status, "active");
+        record_success(
+            &store,
+            "tool-spaced-path",
+            "session-spaced-path",
+            &[observed("path", path)],
+        );
+        assert_eq!(
+            store.list_failure_signatures().unwrap()[0].status,
+            "cleared"
+        );
     }
 
     #[test]
