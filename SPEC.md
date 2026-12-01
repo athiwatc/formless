@@ -3169,9 +3169,10 @@ All thresholds in this section are **configurable** (§13); defaults stated.
   path, not a shared parent/root identity, so sibling paths remain distinct
   and recovery is exact without persisting raw paths.
   Invocation history is returned in pages of 100, oldest first. Requests carry
-  an offset (omitted means zero); responses include invocations and a nullable
-  next_cursor event ID. The CLI prints the continuation cursor, the TUI uses n in the
-  Invocation pager, and the web Metrics view offers Load more Invocations.
+  an optional event-ID cursor (`--cursor EVENT_ID` in the CLI; omitted for the
+  first page); responses include invocations and a nullable `next_cursor` event
+  ID. The CLI prints the continuation cursor, the TUI uses n in the Invocation
+  pager, and the web Metrics view offers Load more Invocations.
 
 - **Trigger:** success rate **< 90%** over the last **≥20** Invocations
   (rolling window: last 100). Only the primary metric triggers.
