@@ -846,7 +846,8 @@
   function uiLang() {
     const set = S.settings && S.settings.tui && S.settings.tui.language;
     const l = set && set !== "auto" ? set : (navigator.language || "en");
-    return String(l).toLowerCase().startsWith("th") ? "th" : "en";
+    const language = String(l).trim().toLowerCase().split(/[._@-]/, 1)[0];
+    return language === "th" ? "th" : "en";
   }
   /** `s` in the UI language (English when there is no translation). */
   function tr(s) {
@@ -1385,7 +1386,7 @@
 
   // ------------------------------------------------------------ activity
   // "thinking… 12s", or "rate limited · retrying in 8s (2/5) · Esc to stop".
-  function activityLabel(label) {
+  function activityLabel(label, isAnswering = false) {
     if (label.startsWith("running ")) {
       return trFormat("running {}", [label.slice("running ".length)]);
     }
@@ -1405,7 +1406,7 @@
       const separator = step.indexOf(": ");
       if (separator < 0) return trFormat("sub-agent step {}", [step]);
       const detail = step.slice(separator + 2);
-      const translatedDetail = detail === "answering" ? tr("answering") : detail;
+      const translatedDetail = detail === "answering" && isAnswering ? tr("answering") : detail;
       return trFormat("sub-agent step {}: {}", [step.slice(0, separator), translatedDetail]);
     }
     if (label.startsWith("sub-agent ")) return trFormat("sub-agent {}", [label.slice("sub-agent ".length)]);
@@ -1414,16 +1415,18 @@
   function activityText(a) {
     if (a.retryAt) {
       const left = Math.ceil((a.retryAt - Date.now()) / 1000);
-      const label = activityLabel(a.label), stop = tr("Esc to stop");
+      const label = activityLabel(a.label, a.isAnswering), stop = tr("Esc to stop");
       return left > 0
         ? trFormat("{} · retrying in {}s {} · {}", [label, uiFormat(left), a.count, stop])
         : trFormat("{} · retrying {} · {}", [label, a.count, stop]);
     }
-    return trFormat("{}… {}", [activityLabel(a.label), elapsed(a.since)]);
+    return trFormat("{}… {}", [activityLabel(a.label, a.isAnswering), elapsed(a.since)]);
   }
-  function setActivity(label) {
+  function setActivity(label, isAnswering = false) {
     if (!label) S.activity = null;
-    else if (!S.activity || S.activity.label !== label) S.activity = { label, since: Date.now() };
+    else if (!S.activity || S.activity.label !== label || S.activity.isAnswering !== isAnswering) {
+      S.activity = { label, since: Date.now(), isAnswering };
+    }
     scheduleEventRender({ status: true, live: true });
   }
   const isRunning = () => S.current != null && S.running.has(S.current);
@@ -8176,12 +8179,17 @@
     };
   }
 
+  function settingChoiceValues(key, current, choices) {
+    const selected = current == null ? "" : String(current);
+    return key === "tui.language" && selected && !choices.includes(selected) ? [selected, ...choices] : choices;
+  }
+
   async function editSetting(key, current, kind, choices = [], settings = null) {
     let value;
     if (kind === "bool") value = !(current === "on" || current === true);
     else if (kind === "choice") {
       const select = h("select", { id: "setting-choice" },
-        h("option", { value: "" }, "default"), choices.map(choice => h("option", { value: choice }, choice)));
+        h("option", { value: "" }, "default"), settingChoiceValues(key, current, choices).map(choice => h("option", { value: choice }, choice)));
       select.value = current == null ? "" : String(current);
       const body = h("label", null, "Value ", select);
       if (!await ask({ title: "Set " + key, body, ok: "Save" })) return;
@@ -10478,9 +10486,10 @@
         break;
       case "subagent_step":
         if (here) {
+          const isAnswering = ev.tool_calls.length === 0;
           const node = S.liveTools.find((t) => t.subagent === ev.subagent_id);
-          if (node) node.step = "step " + ev.step + ": " + (ev.tool_calls.length ? ev.tool_calls.join(", ") : "answering");
-          if (isRunning()) setActivity("sub-agent " + (node ? node.step : "step " + ev.step));
+          if (node) node.step = "step " + ev.step + ": " + (isAnswering ? tr("answering") : ev.tool_calls.join(", "));
+          if (isRunning()) setActivity("sub-agent " + (node ? node.step : "step " + ev.step), isAnswering);
           scheduleEventRender({ live: true });
         }
         break;

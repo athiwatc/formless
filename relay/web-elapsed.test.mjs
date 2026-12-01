@@ -17,6 +17,15 @@ function fixture(language) {
   return context;
 }
 
+function languageFixture(language, browserLanguage) {
+  const context = vm.createContext({
+    S: { settings: { tui: { language } } },
+    navigator: { language: browserLanguage },
+  });
+  vm.runInContext(fn('uiLang'), context);
+  return context;
+}
+
 test('elapsed preserves sub-hour strings and rolls long durations into hours', () => {
   for (const language of ['en', 'th']) {
     const c = fixture(language);
@@ -46,6 +55,22 @@ test('formatted relative times and activity labels translate in both clients', (
   const thai = fixture('th');
   assert.equal(thai.activityLabel('pulling ollama: downloading 42%'), 'กำลังดึง ollama: downloading 42%');
   assert.equal(thai.activityLabel('sub-agent worker-1'), 'ตัวแทนย่อย worker-1');
-  assert.equal(thai.activityLabel('sub-agent step 2: answering'), 'ตัวแทนย่อย ขั้นที่ 2: กำลังตอบ');
+  assert.equal(thai.activityLabel('sub-agent step 2: answering', true), 'ตัวแทนย่อย ขั้นที่ 2: กำลังตอบ');
   assert.equal(thai.activityLabel('sub-agent step 2: run_tool'), 'ตัวแทนย่อย ขั้นที่ 2: run_tool');
+  assert.equal(thai.activityLabel('sub-agent step 2: answering'), 'ตัวแทนย่อย ขั้นที่ 2: answering');
+  const since = 2000000000000 - 12000;
+  assert.equal(thai.activityText({ label: 'sub-agent step 2: answering', since, isAnswering: true }), 'ตัวแทนย่อย ขั้นที่ 2: กำลังตอบ… 12s');
+  assert.equal(thai.activityText({ label: 'sub-agent step 2: answering', since, isAnswering: false }), 'ตัวแทนย่อย ขั้นที่ 2: answering… 12s');
+});
+
+test('web language selection honors explicit regional settings before browser language', () => {
+  for (const [language, browserLanguage, expected] of [
+    ['th-TH', 'en-US', 'th'],
+    ['th_TH.UTF-8', 'en-US', 'th'],
+    [' th-TH ', 'en-US', 'th'],
+    ['en-US', 'th-TH', 'en'],
+    ['auto', 'th-TH', 'th'],
+  ]) {
+    assert.equal(languageFixture(language, browserLanguage).uiLang(), expected, `${language} / ${browserLanguage}`);
+  }
 });
