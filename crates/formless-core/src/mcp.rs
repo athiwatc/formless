@@ -879,6 +879,7 @@ pub fn call_result(result: &Value) -> std::result::Result<Value, String> {
 pub struct Manager {
     reconcile_lock: Mutex<()>,
     conns: Mutex<HashMap<String, Arc<Connection>>>,
+    connection_start_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
     running_connections: StdMutex<HashMap<String, std::sync::Weak<Connection>>>,
     configs: StdMutex<HashMap<String, McpServerCfg>>,
     config_changed: AtomicBool,
@@ -945,13 +946,47 @@ impl Manager {
             .servers
             .get(server)
             .filter(|s| !s.disabled)
-            .with_context(|| format!("no enabled MCP server '{server}'"))?;
-        let mut conns = self.conns.lock().await;
-        if let Some(c) = conns.get(server).filter(|c| c.is_alive()) {
-            return Ok(c.clone());
+            .with_context(|| format!("no enabled MCP server '{server}'"))?
+            .clone();
+        let identity = connection_config_identity(&scfg);
+        let start_lock = self
+            .connection_start_locks
+            .locked()
+            .entry(server.to_string())
+            .or_insert_with(|| Arc::new(Mutex::new(())))
+            .clone();
+        let _start = start_lock.lock().await;
+        {
+            let _reconcile = self.reconcile_lock.lock().await;
+            if self.configs.locked().get(server) != Some(&identity) {
+                return Err(anyhow!(
+                    "MCP server '{server}' configuration changed before startup"
+                ));
+            }
         }
-        match Connection::start(paths, server, scfg).await {
+        {
+            let conns = self.conns.lock().await;
+            if let Some(c) = conns.get(server).filter(|c| c.is_alive()) {
+                return Ok(c.clone());
+            }
+        }
+        match Connection::start(paths, server, &scfg).await {
             Ok(conn) => {
+                let _reconcile = self.reconcile_lock.lock().await;
+                if self.configs.locked().get(server) != Some(&identity) {
+                    conn.stop();
+                    return Err(anyhow!(
+                        "MCP server '{server}' configuration changed while connecting"
+                    ));
+                }
+                let mut conns = self.conns.lock().await;
+                if let Some(existing) = conns.get(server).filter(|existing| existing.is_alive()) {
+                    conn.stop();
+                    return Ok(existing.clone());
+                }
+                if let Some(previous) = conns.remove(server) {
+                    previous.stop();
+                }
                 self.errors.locked().remove(server);
                 conns.insert(server.to_string(), conn.clone());
                 self.running_connections
@@ -960,7 +995,10 @@ impl Manager {
                 Ok(conn)
             }
             Err(e) => {
-                self.set_failure(server, Some(&e));
+                let _reconcile = self.reconcile_lock.lock().await;
+                if self.configs.locked().get(server) == Some(&identity) {
+                    self.set_failure(server, Some(&e));
+                }
                 Err(e)
             }
         }
@@ -1699,28 +1737,166 @@ mod state_regression_tests {
         first.servers.get_mut("server").unwrap().url = "http://one.example/mcp".into();
         let mut second = first.clone();
         second.servers.get_mut("server").unwrap().url = "http://two.example/mcp".into();
-        let held_reconcile = manager.reconcile_lock.lock().await;
+        let held_connections = manager.conns.lock().await;
         let barrier = Arc::new(tokio::sync::Barrier::new(3));
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let first_task = manager.clone();
         let second_task = manager.clone();
         let first_barrier = barrier.clone();
         let second_barrier = barrier.clone();
+        let first_started = started.clone();
+        let second_started = started.clone();
         let first_reconcile = tokio::spawn(async move {
             first_barrier.wait().await;
+            first_started.fetch_add(1, Ordering::SeqCst);
             first_task.reconcile_config(&first).await
         });
         let second_reconcile = tokio::spawn(async move {
             second_barrier.wait().await;
+            second_started.fetch_add(1, Ordering::SeqCst);
             second_task.reconcile_config(&second).await
         });
-        barrier.wait().await;
-        tokio::task::yield_now().await;
-        drop(held_reconcile);
+        tokio::time::timeout(std::time::Duration::from_secs(1), async {
+            barrier.wait().await;
+            loop {
+                let identity_changed = manager.configs.locked().get("server")
+                    != Some(&connection_config_identity(&initial.servers["server"]));
+                let reconcile_held = manager.reconcile_lock.try_lock().is_err();
+                if started.load(Ordering::SeqCst) == 2 && identity_changed && reconcile_held {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("reconciliation did not reach the held connection-map lock");
+        drop(held_connections);
         tokio::time::timeout(std::time::Duration::from_secs(1), async move {
             tokio::try_join!(first_reconcile, second_reconcile).unwrap();
         })
         .await
         .expect("concurrent config reconciliation timed out");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stalled_start_does_not_block_config_reconciliation_or_publish_stale_connection() {
+        let base = std::env::temp_dir().join(format!("fl-mcp-start-lock-{}", uuid::Uuid::new_v4()));
+        let paths =
+            Arc::new(crate::Paths::from_dirs(base.join("data"), base.join("config")).unwrap());
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let initializations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post({
+                let accepted = accepted.clone();
+                let release = release.clone();
+                let initializations = initializations.clone();
+                move |axum::Json(message): axum::Json<Value>| {
+                    let accepted = accepted.clone();
+                    let release = release.clone();
+                    let initializations = initializations.clone();
+                    async move {
+                        if message["method"] == "initialize" {
+                            initializations.fetch_add(1, Ordering::SeqCst);
+                            accepted.notify_one();
+                            release.notified().await;
+                        }
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "result": {}
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let server_a_url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let manager = Arc::new(Manager::default());
+        let mut cfg = McpCfg::default();
+        cfg.servers.insert(
+            "a".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url: server_a_url,
+                ..Default::default()
+            },
+        );
+        cfg.servers.insert(
+            "b".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url: "http://b.example/mcp".into(),
+                ..Default::default()
+            },
+        );
+        manager.reconcile_config(&cfg).await;
+
+        let start_manager = manager.clone();
+        let start_paths = paths.clone();
+        let start_cfg = cfg.clone();
+        let start = tokio::spawn(async move {
+            start_manager
+                .connection(&start_paths, &start_cfg, "a")
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), accepted.notified())
+            .await
+            .expect("server A did not receive initialize");
+        let second_start_manager = manager.clone();
+        let second_start_paths = paths.clone();
+        let second_start_cfg = cfg.clone();
+        let second_start_started = Arc::new(tokio::sync::Notify::new());
+        let second_started = second_start_started.clone();
+        let second_start = tokio::spawn(async move {
+            second_started.notify_one();
+            second_start_manager
+                .connection(&second_start_paths, &second_start_cfg, "a")
+                .await
+        });
+        tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            second_start_started.notified(),
+        )
+        .await
+        .expect("second server A start did not begin");
+
+        let mut changed_cfg = cfg.clone();
+        changed_cfg.servers.get_mut("a").unwrap().url = "http://a2.example/mcp".into();
+        changed_cfg.servers.get_mut("b").unwrap().url = "http://b2.example/mcp".into();
+        assert!(tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            manager.reconcile_config(&changed_cfg)
+        )
+        .await
+        .expect("server B config reconciliation blocked by server A startup"));
+
+        release.notify_one();
+        let start_result = tokio::time::timeout(std::time::Duration::from_secs(1), start)
+            .await
+            .expect("stale startup did not finish")
+            .unwrap();
+        assert!(
+            start_result.is_err(),
+            "stale server A connection was returned"
+        );
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), second_start)
+                .await
+                .expect("second startup did not finish")
+                .unwrap()
+                .is_err()
+        );
+        assert_eq!(initializations.load(Ordering::SeqCst), 1);
+        assert!(!manager.conns.lock().await.contains_key("a"));
+
+        server_task.abort();
+        drop(manager);
+        drop(paths);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test]
