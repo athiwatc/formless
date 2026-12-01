@@ -3453,7 +3453,7 @@ such as `read_file`, `read_text_file` and `file_read`.
   deltas (message and reasoning text, progress, usage, activity) are
   dropped for that client, and anything else (responses, approvals,
   questions, results) disconnects it with a log line instead of waiting.
-  `StatusResources.resources.client_queues` shows each client's queue.
+  `Status.resources.client_queues` shows each client's queue.
 - **Panics (#607).** A panic while handling a request becomes that
   request's error reply (`internal error while handling send_message: …`,
   logged) instead of a dead connection. A panic inside a Run frees its

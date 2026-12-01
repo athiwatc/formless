@@ -3393,13 +3393,6 @@ fn daemon_cmd(paths: Paths, action: DaemonAction) -> Result<()> {
         DaemonAction::Status { json, check: false } => {
             if daemon_reachable(&paths) {
                 let mut v = formless_tui::client::request_once(&paths, Request::Status)?;
-                if v["features"].as_array().is_some_and(|features| {
-                    features
-                        .iter()
-                        .any(|feature| feature.as_str() == Some("status_resources_v1"))
-                }) {
-                    v = formless_tui::client::request_once(&paths, Request::StatusResources)?;
-                }
                 #[cfg(unix)]
                 let endpoint = paths.socket_path().to_string_lossy().into_owned();
                 #[cfg(windows)]

@@ -626,7 +626,6 @@ pub const FEATURES: &[&str] = &[
     USAGE_BY_DAY_UTC_OFFSET_FEATURE,
     "reviewed_reference_detach_v1",
     "session_model_compare_set_v1",
-    "status_resources_v1",
 ];
 
 /// Explicit nullable pair; both keys must be present even when inheriting.
@@ -2735,8 +2734,6 @@ pub const MAX_PENDING_STEPS: usize = 64;
 pub enum Request {
     Ping,
     Status,
-    /// Read the detailed daemon status and collect its on-demand resource measurements.
-    StatusResources,
     /// Hide one known model-listing warning for this profile.
     DismissMissingModel {
         provider: String,
@@ -5736,15 +5733,6 @@ mod future_attempt_wire_tests {
         );
         assert!(FEATURES.contains(&"future_transcript_attempts_v1"));
         assert!(FEATURES.contains(&DURABLE_OUTBOX_FEATURE));
-    }
-
-    #[test]
-    fn status_resources_request_round_trips_with_its_feature() {
-        let wire = json!({"type":"status_resources"});
-        let request: Request = serde_json::from_value(wire.clone()).unwrap();
-        assert!(matches!(request, Request::StatusResources));
-        assert_eq!(serde_json::to_value(request).unwrap(), wire);
-        assert!(FEATURES.contains(&"status_resources_v1"));
     }
 
     #[test]

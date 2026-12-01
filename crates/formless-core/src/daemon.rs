@@ -898,6 +898,15 @@ impl MessageSearchMaintenance {
     }
 }
 
+const RESOURCE_CACHE_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
+
+#[derive(Default)]
+struct ResourceCacheState {
+    resources: Option<Value>,
+    sampled_at: Option<std::time::Instant>,
+    sampling: bool,
+}
+
 pub struct Daemon {
     pub(crate) sensitive_anchors: Vec<std::path::PathBuf>,
     pub(crate) paths: Paths,
@@ -905,6 +914,8 @@ pub struct Daemon {
     /// Read-only connections for client queries (lists, search, exports),
     /// so a slow read never holds up writes behind the main store lock.
     readers: Vec<StdMutex<Store>>,
+    resource_cache: Arc<tokio::sync::Mutex<ResourceCacheState>>,
+    resource_cache_changed: tokio::sync::watch::Sender<()>,
     pub(crate) runs: Arc<StdMutex<HashMap<String, RunCtl>>>,
     /// Runs whose terminal snapshot/event publication has not finished yet.
     run_publications: StdMutex<HashMap<(String, String), usize>>,
@@ -1214,6 +1225,8 @@ impl Daemon {
             paths,
             store: Arc::new(StdMutex::new(store)),
             readers,
+            resource_cache: Arc::new(tokio::sync::Mutex::new(ResourceCacheState::default())),
+            resource_cache_changed: tokio::sync::watch::channel(()).0,
             runs: Arc::new(StdMutex::new(HashMap::new())),
             run_publications: StdMutex::new(Default::default()),
             approvals: Arc::new(StdMutex::new(HashMap::new())),
@@ -2092,16 +2105,7 @@ impl Daemon {
         Ok(topic)
     }
 
-    fn status_response(&self, include_resources: bool) -> Result<serde_json::Value> {
-        self.status_response_with(include_resources, crate::housekeeping::process_usage)
-    }
-
-    fn status_response_with(
-        &self,
-        include_resources: bool,
-        process_usage: impl FnOnce(u32) -> serde_json::Value,
-    ) -> Result<serde_json::Value> {
-        let sessions = self.with_reader(|store| store.count_sessions())?;
+    async fn status_response(self: &Arc<Self>) -> Result<serde_json::Value> {
         let auth = self.config().map(|cfg| {
             let status = crate::auth::auth_status(&self.paths, &cfg.provider);
             json!({
@@ -2136,39 +2140,105 @@ impl Daemon {
             "secure": secure,
             "approval_help_seen": crate::onboarding::load(&self.paths)
                 .map(|seen| seen.approval_help).unwrap_or_default(),
-            "sessions": sessions,
             "running_sessions": running,
             "pid": std::process::id(),
             "auth": auth.ok(),
         });
-        if include_resources {
-            // Resource use is collected only for clients explicitly showing
-            // detailed status, not for startup/version and restart probes.
-            let mut resources = process_usage(std::process::id());
-            resources["db_bytes"] = json!(crate::housekeeping::db_bytes(&self.paths));
-            resources["artifacts_bytes"] = json!(self
-                .with_reader(crate::artifacts::usage)
-                .map(|(_, bytes)| bytes)
-                .unwrap_or(0));
-            resources["running_invocations"] = json!(self
-                .pending
-                .lock()
-                .unwrap()
-                .values()
-                .filter(|entry| entry.result.locked().is_none())
-                .count());
-            resources["uptime_secs"] = json!(self.started.elapsed().as_secs());
-            // How full each client's queue is (SPEC §9.3).
-            resources["client_queues"] = json!(self
-                .subs
-                .lock()
-                .unwrap()
-                .iter()
-                .map(|s| json!({"conn": s.conn, "queued": s.tx.max_capacity() - s.tx.capacity()}))
-                .collect::<Vec<_>>());
-            status["resources"] = resources;
+        let mut resources = self.cached_resources().await;
+        status["sessions"] = resources
+            .get("session_count")
+            .cloned()
+            .unwrap_or_else(|| json!(0));
+        if let Some(object) = resources.as_object_mut() {
+            object.remove("session_count");
         }
+        status["resources"] = resources;
         Ok(status)
+    }
+
+    async fn cached_resources(self: &Arc<Self>) -> Value {
+        let daemon = Arc::clone(self);
+        self.cached_resources_with(move || daemon.measure_resources())
+            .await
+    }
+
+    async fn cached_resources_with<F>(self: &Arc<Self>, sample: F) -> Value
+    where
+        F: FnOnce() -> Value + Send + 'static,
+    {
+        let mut sample = Some(sample);
+        loop {
+            let mut changed = self.resource_cache_changed.subscribe();
+            let mut cache = self.resource_cache.lock().await;
+            if cache.sampling {
+                if let Some(resources) = &cache.resources {
+                    return resources.clone();
+                }
+                drop(cache);
+                let _ = changed.changed().await;
+                continue;
+            }
+            if cache
+                .sampled_at
+                .is_some_and(|at| at.elapsed() < RESOURCE_CACHE_INTERVAL)
+            {
+                if let Some(resources) = &cache.resources {
+                    return resources.clone();
+                }
+            }
+
+            cache.sampling = true;
+            let stale = cache.resources.clone();
+            let state = Arc::clone(&self.resource_cache);
+            let sender = self.resource_cache_changed.clone();
+            let sample = sample.take().expect("resource sample starts once");
+            drop(cache);
+
+            tokio::spawn(async move {
+                let resources = tokio::task::spawn_blocking(sample)
+                    .await
+                    .unwrap_or_else(|_| json!({}));
+                let mut cache = state.lock().await;
+                cache.resources = Some(resources);
+                cache.sampled_at = Some(std::time::Instant::now());
+                cache.sampling = false;
+                drop(cache);
+                sender.send_replace(());
+            });
+
+            if let Some(resources) = stale {
+                return resources;
+            }
+            let _ = changed.changed().await;
+        }
+    }
+
+    fn measure_resources(&self) -> Value {
+        let mut resources = crate::housekeeping::process_usage(std::process::id());
+        resources["session_count"] = json!(self
+            .with_reader(|store| store.count_sessions())
+            .unwrap_or(0));
+        resources["db_bytes"] = json!(crate::housekeeping::db_bytes(&self.paths));
+        resources["artifacts_bytes"] = json!(self
+            .with_reader(crate::artifacts::usage)
+            .map(|(_, bytes)| bytes)
+            .unwrap_or(0));
+        resources["running_invocations"] = json!(self
+            .pending
+            .lock()
+            .unwrap()
+            .values()
+            .filter(|entry| entry.result.locked().is_none())
+            .count());
+        resources["uptime_secs"] = json!(self.started.elapsed().as_secs());
+        resources["client_queues"] = json!(self
+            .subs
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|s| json!({"conn": s.conn, "queued": s.tx.max_capacity() - s.tx.capacity()}))
+            .collect::<Vec<_>>());
+        resources
     }
 
     /// Handle one request as a connected client's would be (in-process
@@ -2193,8 +2263,7 @@ impl Daemon {
                 "max_protocol": PROTOCOL_VERSION,
                 "features": formless_protocol::FEATURES,
             })),
-            Request::Status => self.status_response(false),
-            Request::StatusResources => self.status_response(true),
+            Request::Status => self.status_response().await,
             Request::GetSettings => {
                 let mut v = self.config()?.settings_summary(&self.paths);
                 v["jobs_warning"] = json!(self.jobs_keep_alive_warning());

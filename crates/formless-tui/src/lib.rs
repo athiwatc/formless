@@ -316,7 +316,6 @@ enum Pending {
     StepDecision,
     /// `/status`, `/storage`, `/gc [run]`, `/backup` (SPEC §9.6).
     DaemonStatus,
-    DaemonStatusResources,
     Storage,
     Gc,
     Backup,
@@ -4819,27 +4818,6 @@ impl App {
                             }
                         }
                         Pending::DaemonStatus => {
-                            if result["features"].as_array().is_some_and(|features| {
-                                features
-                                    .iter()
-                                    .any(|feature| feature.as_str() == Some("status_resources_v1"))
-                            }) {
-                                self.send_request(
-                                    Pending::DaemonStatusResources,
-                                    Request::StatusResources,
-                                );
-                            } else {
-                                self.pager = Some(Pager {
-                                    title: "Daemon".into(),
-                                    lines: status_lines(&result),
-                                    top: 0,
-                                    left: 0,
-                                    viewport: Default::default(),
-                                    styled: Vec::new(),
-                                });
-                            }
-                        }
-                        Pending::DaemonStatusResources => {
                             self.pager = Some(Pager {
                                 title: "Daemon".into(),
                                 lines: status_lines(&result),

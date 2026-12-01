@@ -8337,12 +8337,8 @@
   // The daemon and what it is using (SPEC §9.3).
   async function showStatus() {
     const trigger = document.activeElement;
-    let v = await act({ type: "status" });
+    const v = await act({ type: "status" });
     if (!v) return;
-    if (Array.isArray(v.features) && v.features.includes("status_resources_v1")) {
-      v = await act({ type: "status_resources" });
-      if (!v) return;
-    }
     const r = v.resources || {};
     const rows = [
       ["daemon", "pid " + v.pid + " · " + v.version],
