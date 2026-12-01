@@ -243,15 +243,23 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
     else parent.replaceChildren(...wanted);
     if (parent !== box) return;
     const ids = [];
+    let hasLiveRoot = false;
     const collect = node => {
       if (node?.dataset?.messageId) { ids.push(node.dataset.messageId); return; }
+      if (node?.dataset?.liveRoot != null) hasLiveRoot = true;
       for (const child of node?.children || []) collect(child);
     };
     for (const node of wanted) collect(node);
-    fixture.replaceRows(ids.map(id => rowById.get(id)).filter(Boolean));
+    const visibleRows = ids.map(id => rowById.get(id)).filter(Boolean);
+    if (hasLiveRoot && c.S.streaming) {
+      const last = rowsBySession[c.S.current]?.at(-1);
+      const top = (last?.bottom || 0) + 100;
+      visibleRows.push({ ...rect(top, top + 300, 300, true) });
+    }
+    fixture.replaceRows(visibleRows);
     if (!ids.length && c.S.current === "long" && c.S.sessionLoad?.status === "pending") {
       box.scrollTop = 0;
-      fixture.replaceRows([{ ...rect(0, 24), live: true }]);
+      fixture.replaceRows([{ ...rect(0, 300, 300, true) }]);
     }
     mutationRecords.push({ type: "childList", target: box, addedNodes: [], removedNodes: [] });
   };
@@ -545,6 +553,55 @@ test("real openSession and renderHistory preserve Long and Short bookmarks acros
   assertBookmark(fixture.capture().candidates[0], "short-065", 27.05);
   assert.ok(trace.some(entry => entry.phase === "renderAll-after" && entry.current === "long"
     && entry.status === "loaded" && entry.scrollTop === 600));
+});
+
+test("same-session reload preserves an active bookmark while a live root remains mounted", async () => {
+  const longRows = Array.from({ length: 240 }, (_, index) => {
+    const top = index * 100;
+    return { ...rect(top, top + 80), id: `long-${String(index).padStart(3, "0")}`,
+      blockOffset: index === 234 ? -10.5 : 2 };
+  });
+  const app = sessionLifecycleFixture({ long: longRows }, { top: 40, bottom: 100 });
+  const { c, fixture, trace } = app;
+  const assertBookmark = candidate => {
+    assert.equal(candidate.id, "long-234");
+    assert.equal(candidate.block, 1);
+    assert.equal(candidate.offset, -10.5);
+  };
+  c.S.streaming = "new output";
+  c.S.running.add("long");
+  c.S.messages = app.messages("long");
+  fixture.replaceRows(longRows);
+  c.renderHistory();
+  fixture.setFollow(false);
+  fixture.setScrollTop(23400);
+  fixture.saveAnchor();
+  assertBookmark(fixture.capture().candidates[0]);
+  c.reading.intentUntil = 1000;
+  c.reading.direction = -1;
+
+  const reload = c.openSession("long");
+  assert.equal(c.S.sessionLoad.status, "pending");
+  assert.equal(c.S.messages.length, longRows.length);
+  assert.equal(c.S.follow, false);
+  assert.equal(c.reading.intentUntil, 1000);
+  assert.equal(fixture.rootCount, longRows.length + 1);
+  assertBookmark(c.reading.anchor.candidates[0]);
+  const pendingRender = trace.findLast(entry => entry.phase === "render-after" && entry.status === "pending");
+  assertBookmark(pendingRender.anchor.candidates[0]);
+
+  app.resolve("long");
+  await reload;
+
+  assert.equal(c.S.sessionLoad.status, "loaded");
+  assert.equal(c.S.follow, false);
+  assert.equal(c.S.streaming, "new output");
+  assert.equal(fixture.rootCount, longRows.length + 1);
+  assert.equal(fixture.capture().top, 23400);
+  assertBookmark(fixture.capture().candidates[0]);
+  const loadedRender = trace.findLast(entry => entry.phase === "renderAll-before" && entry.status === "loaded");
+  assert.equal(loadedRender.scrollTop, 23400);
+  assertBookmark(loadedRender.anchor.candidates[0]);
 });
 
 test("opening a Session from another view selects and clears it before Chat renders", () => {

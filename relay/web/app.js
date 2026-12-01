@@ -8940,8 +8940,8 @@
     S.current = id;
     S.sessionLoad = { id, status: "pending" };
     const snapshot = S.sessionSnapshot = { events: [] };
-    S.messages = [];
     if (!sameSession) {
+      S.messages = [];
       clearLiveText();
       S.liveTools = []; S.liveRun = null;
     }
