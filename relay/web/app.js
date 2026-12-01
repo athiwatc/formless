@@ -817,7 +817,21 @@
       "thinking": "กำลังคิด", "responding": "กำลังตอบ", "waiting for model": "รอโมเดล",
       "provider stalled": "ผู้ให้บริการไม่ตอบสนอง", "awaiting your approval": "รอการอนุมัติจากคุณ",
       "awaiting your answer": "รอคำตอบจากคุณ", "running": "กำลังทำงาน",
-      "just now": "เมื่อกี้", "m ago": " นาทีที่แล้ว", "h ago": " ชม.ที่แล้ว", "d ago": " วันที่แล้ว",
+      "answering": "กำลังตอบ",
+      "rate limited": "ถูกจำกัดอัตราการเรียกใช้",
+      "Esc to stop": "Esc เพื่อหยุด",
+      "just now": "เมื่อกี้",
+      "{}m ago": "{} นาทีที่แล้ว", "{}h ago": "{} ชม.ที่แล้ว", "{}d ago": "{} วันที่แล้ว",
+      "{} · retrying in {}s {} · {}": "{} · ลองใหม่ใน {} วินาที {} · {}",
+      "{} · retrying {} · {}": "{} · ลองใหม่ {} · {}",
+      "{}… {}": "{}… {}",
+      "running {}": "กำลังทำงาน {}",
+      "pulling {}: {}": "กำลังดึง {}: {}",
+      "download progress unavailable for {}; /models checks installed models": "ไม่มีข้อมูลความคืบหน้าการดาวน์โหลด {}; ใช้ /models เพื่อตรวจสอบโมเดลที่ติดตั้ง",
+      "sub-agent {}": "ตัวแทนย่อย {}",
+      "sub-agent step {}": "ตัวแทนย่อย ขั้นที่ {}",
+      "sub-agent step {}: {}": "ตัวแทนย่อย ขั้นที่ {}: {}",
+      "Full arguments are unavailable; this preview cannot be edited.": "ไม่มีอาร์กิวเมนต์ทั้งหมด จึงแก้ไขตัวอย่างนี้ไม่ได้",
       "Session": "เซสชัน", "Run control": "ควบคุมการทำงาน", "Tools": "เครื่องมือ",
       "Integrations": "การเชื่อมต่อ", "Settings": "การตั้งค่า", "App": "แอป",
       "start a new Session, optionally from a template": "เริ่มเซสชันใหม่ (เลือกจากเทมเพลตได้)",
@@ -838,6 +852,10 @@
   function tr(s) {
     const t = I18N[uiLang()];
     return (t && t[s]) || s;
+  }
+  function trFormat(template, values) {
+    let index = 0;
+    return tr(template).replace(/\{\}/g, () => index < values.length ? String(values[index++]) : "{}");
   }
   /** Match the TUI/ISO calendar and digits, independently of browser defaults. */
   function uiLocale() {
@@ -868,9 +886,9 @@
     if (isNaN(t)) return ts || "";
     const s = Math.max(0, (Date.now() - t) / 1000);
     if (s < 60) return tr("just now");
-    if (s < 3600) return uiFormat(Math.floor(s / 60)) + tr("m ago");
-    if (s < 86400) return uiFormat(Math.floor(s / 3600)) + tr("h ago");
-    if (s < 604800) return uiFormat(Math.floor(s / 86400)) + tr("d ago");
+    if (s < 3600) return trFormat("{}m ago", [uiFormat(Math.floor(s / 60))]);
+    if (s < 86400) return trFormat("{}h ago", [uiFormat(Math.floor(s / 3600))]);
+    if (s < 604800) return trFormat("{}d ago", [uiFormat(Math.floor(s / 86400))]);
     return uiFormat(new Date(t), { year: "numeric", month: "numeric", day: "numeric" });
   }
   /** "in 42m": how long until a future time. */
@@ -1367,12 +1385,41 @@
 
   // ------------------------------------------------------------ activity
   // "thinking… 12s", or "rate limited · retrying in 8s (2/5) · Esc to stop".
+  function activityLabel(label) {
+    if (label.startsWith("running ")) {
+      return trFormat("running {}", [label.slice("running ".length)]);
+    }
+    if (label.startsWith("pulling ")) {
+      const separator = label.indexOf(": ", "pulling ".length);
+      if (separator >= 0) {
+        return trFormat("pulling {}: {}", [label.slice("pulling ".length, separator), label.slice(separator + 2)]);
+      }
+    }
+    const unavailable = "download progress unavailable for ";
+    const suffix = "; /models checks installed models";
+    if (label.startsWith(unavailable) && label.endsWith(suffix)) {
+      return trFormat("download progress unavailable for {}; /models checks installed models", [label.slice(unavailable.length, -suffix.length)]);
+    }
+    if (label.startsWith("sub-agent step ")) {
+      const step = label.slice("sub-agent step ".length);
+      const separator = step.indexOf(": ");
+      if (separator < 0) return trFormat("sub-agent step {}", [step]);
+      const detail = step.slice(separator + 2);
+      const translatedDetail = detail === "answering" ? tr("answering") : detail;
+      return trFormat("sub-agent step {}: {}", [step.slice(0, separator), translatedDetail]);
+    }
+    if (label.startsWith("sub-agent ")) return trFormat("sub-agent {}", [label.slice("sub-agent ".length)]);
+    return tr(label);
+  }
   function activityText(a) {
     if (a.retryAt) {
       const left = Math.ceil((a.retryAt - Date.now()) / 1000);
-      return a.label + " · " + (left > 0 ? "retrying in " + left + "s " : "retrying ") + a.count + " · Esc to stop";
+      const label = activityLabel(a.label), stop = tr("Esc to stop");
+      return left > 0
+        ? trFormat("{} · retrying in {}s {} · {}", [label, uiFormat(left), a.count, stop])
+        : trFormat("{} · retrying {} · {}", [label, a.count, stop]);
     }
-    return tr(a.label) + "… " + elapsed(a.since);
+    return trFormat("{}… {}", [activityLabel(a.label), elapsed(a.since)]);
   }
   function setActivity(label) {
     if (!label) S.activity = null;

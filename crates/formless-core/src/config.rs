@@ -869,6 +869,26 @@ pub const CHOICES: &[(&str, &[&str])] = &[
     ("tui.language", &["auto", "en", "th"]),
 ];
 
+fn is_regional_ui_language(value: &str) -> bool {
+    let value = value.trim();
+    let (locale, modifier) = value.split_once('@').unwrap_or((value, ""));
+    let (locale, codeset) = locale.split_once('.').unwrap_or((locale, ""));
+    let parts: Vec<_> = locale.split(|character| character == '-' || character == '_').collect();
+    let has_locale_suffix = parts.len() > 1
+        && parts[1..]
+            .iter()
+            .all(|part| !part.is_empty() && part.chars().all(|character| character.is_ascii_alphanumeric()));
+    let valid_suffix = |suffix: &str| {
+        !suffix.is_empty()
+            && suffix
+                .chars()
+                .all(|character| character.is_ascii_alphanumeric() || character == '-')
+    };
+    let language = parts.first().copied().unwrap_or_default().to_ascii_lowercase();
+    (has_locale_suffix || valid_suffix(codeset) || valid_suffix(modifier))
+        && matches!(language.as_str(), "en" | "th")
+}
+
 /// SPEC §13's settings table is the one description of every key; the
 /// daemon serves it to clients (`GetSettings.docs`).
 const SPEC: &str = include_str!("../../../SPEC.md");
@@ -2013,7 +2033,8 @@ pub struct TuiCfg {
     /// What the TUI opens on launch: "last" (the most recently active
     /// Session), "new" (a fresh one) or "picker" (the Sessions view).
     pub on_start: String,
-    /// UI language: "auto" (the system locale), "en" or "th".
+    /// UI language: "auto" (the system locale), "en" or "th"; locale
+    /// variants such as "th-TH" and "th_TH.UTF-8" are accepted too.
     pub language: String,
     /// Spinners and other moving indicators; false (or the
     /// `REDUCED_MOTION` / `FORMLESS_REDUCED_MOTION` env var) shows static
@@ -2419,7 +2440,10 @@ impl Config {
             );
         }
         if let Some((_, allowed)) = CHOICES.iter().find(|(k, _)| *k == key) {
-            let ok = value.is_null() || value.as_str().is_some_and(|v| allowed.contains(&v));
+            let ok = value.is_null()
+                || value.as_str().is_some_and(|v| {
+                    allowed.contains(&v) || (key == "tui.language" && is_regional_ui_language(v))
+                });
             if !ok {
                 anyhow::bail!("'{key}' must be one of: {}", allowed.join(", "));
             }

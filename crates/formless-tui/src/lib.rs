@@ -5898,23 +5898,32 @@ impl App {
                     .saturating_duration_since(Instant::now())
                     .as_secs_f64()
                     .ceil();
+                let label = i18n::activity_label(&a.label);
                 let stop = i18n::tr("Esc to stop");
                 return if left > 0.0 {
-                    format!(
-                        "{} {} · {} {left}s {count} · {stop}",
-                        self.spinner(),
-                        a.label,
-                        i18n::tr("retrying in")
+                    i18n::tr_format(
+                        "{} · retrying in {}s {} · {}",
+                        &[
+                            &format!("{} {}", self.spinner(), label),
+                            &left.to_string(),
+                            count,
+                            stop,
+                        ],
                     )
                 } else {
-                    format!("{} {} · retrying {count} · {stop}", self.spinner(), a.label)
+                    i18n::tr_format(
+                        "{} · retrying {} · {}",
+                        &[&format!("{} {}", self.spinner(), label), count, stop],
+                    )
                 };
             }
-            format!(
+            i18n::tr_format(
                 "{} {}… ({})",
-                self.spinner(),
-                i18n::tr_str(&a.label),
-                format_live_elapsed(a.since.elapsed())
+                &[
+                    self.spinner(),
+                    &i18n::activity_label(&a.label),
+                    &format_live_elapsed(a.since.elapsed()),
+                ],
             )
         })
     }
@@ -6409,9 +6418,9 @@ impl App {
                 }
                 if kinds.contains(&K::ModelPullProgress) {
                     self.pull_status = None;
-                    self.notes.push(format!(
+                    self.notes.push(i18n::tr_format(
                         "download progress unavailable for {}; /models checks installed models",
-                        model.as_deref().unwrap_or("model")
+                        &[model.as_deref().unwrap_or("model")],
                     ));
                 }
             }
@@ -13938,7 +13947,10 @@ fn status_left(app: &App, width: usize) -> Vec<Span<'static>> {
             bold_fg(app.color, Color::Red),
         )
     } else if let Some(pull) = &app.pull_status {
-        Span::styled(format!("⇣ {pull}"), bold_fg(app.color, Color::Cyan))
+        Span::styled(
+            format!("⇣ {}", i18n::activity_label(pull)),
+            bold_fg(app.color, Color::Cyan),
+        )
     } else if let Some(activity) = app.activity_text() {
         Span::styled(activity, bold_fg(app.color, Color::Yellow))
     } else if app.running() {
@@ -21536,6 +21548,22 @@ mod tests {
             text.contains("rate limited · retrying in 8s (2/5) · Esc to stop"),
             "{text}"
         );
+        i18n::with_lang(i18n::Lang::Th, || {
+            let text = app.activity_text().unwrap();
+            assert!(text.contains("ถูกจำกัดอัตราการเรียกใช้ · ลองใหม่ใน "));
+            assert!(text.contains(" วินาที (2/5) · Esc เพื่อหยุด"));
+        });
+        if let Some((at, _)) = app.activity.as_mut().and_then(|activity| activity.retry.as_mut()) {
+            *at = Instant::now() - Duration::from_secs(1);
+        }
+        assert!(app
+            .activity_text()
+            .unwrap()
+            .contains("rate limited · retrying (2/5) · Esc to stop"));
+        i18n::with_lang(i18n::Lang::Th, || {
+            let text = app.activity_text().unwrap();
+            assert!(text.contains("ถูกจำกัดอัตราการเรียกใช้ · ลองใหม่ (2/5) · Esc เพื่อหยุด"));
+        });
         // The next delta replaces the countdown.
         app.on_event(Event::MessageDelta {
             session_id: "s1".into(),

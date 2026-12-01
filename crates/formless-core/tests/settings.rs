@@ -235,6 +235,26 @@ fn set_key_validates_types_keys_and_the_allow_list() {
 }
 
 #[test]
+fn tui_language_accepts_regional_locale_tags() {
+    let mut config = Config::default();
+    config
+        .set_key("tui.language", serde_json::json!("th-TH"))
+        .unwrap();
+    assert_eq!(config.tui.language, "th-TH");
+    config
+        .set_key("tui.language", serde_json::json!("th_TH.UTF-8"))
+        .unwrap();
+    assert_eq!(config.tui.language, "th_TH.UTF-8");
+    let error = config
+        .set_key("tui.language", serde_json::json!("fr-FR"))
+        .unwrap_err();
+    assert!(error.to_string().contains("must be one of"));
+    assert!(config
+        .set_key("tui.language", serde_json::json!("th-"))
+        .is_err());
+}
+
+#[test]
 fn provider_model_meta_default_setter_and_validation() {
     use serde_json::json;
 
