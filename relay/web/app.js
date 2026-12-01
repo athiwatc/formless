@@ -4152,6 +4152,13 @@
       const parsed = JSON.parse(meta || "{}");
       if (parsed && typeof parsed === "object") resultMeta = parsed;
     } catch (_) {}
+    const legacyStatus = !resultMeta.result_status && resultMeta.is_error === true
+      ? ({
+        "skipped: the user chose not to run this call (step mode). Continue without its result, or ask them.": "skipped",
+        "not run (interrupted): the Run was interrupted before this decided call started.": "not_run_interrupted",
+        "not run (interrupted before a decision): the Run stopped before this call was decided.": "interrupted_before_decision",
+      })[content]
+      : undefined;
     const resultStatus = ({
       completed: "done",
       failed: "failed",
@@ -4159,7 +4166,7 @@
       not_run_interrupted: "not run (interrupted)",
       interrupted_before_decision: "not decided (interrupted)",
       not_run_truncated: "not run (truncated arguments)",
-    })[resultMeta.result_status];
+    })[resultMeta.result_status || legacyStatus];
     const failed = resultStatus === "failed" || (!resultStatus && resultMeta.is_error === true);
     const name = typeof resultMeta.name === "string" ? resultMeta.name : "";
     const duration = Number.isFinite(resultMeta.elapsed_ms) && resultMeta.elapsed_ms >= 0

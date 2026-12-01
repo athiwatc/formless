@@ -1201,14 +1201,17 @@ test('reloaded tool results retain distinct collapsed outcome labels', () => {
     return { label: title.children[1], className: chip.attrs.class };
   };
   const results = [
-    [{ result_status: 'skipped', is_error: true }, 'echo · skipped', false],
-    [{ result_status: 'not_run_interrupted', is_error: true }, 'echo · not run (interrupted)', false],
-    [{ result_status: 'interrupted_before_decision', is_error: true }, 'echo · not decided (interrupted)', false],
-    [{ result_status: 'not_run_truncated', is_error: true }, 'echo · not run (truncated arguments)', false],
-    [{ is_error: true }, 'echo · failed', true],
+    [{ result_status: 'skipped', is_error: true }, 'persisted result', 'echo · skipped', false],
+    [{ result_status: 'not_run_interrupted', is_error: true }, 'persisted result', 'echo · not run (interrupted)', false],
+    [{ result_status: 'interrupted_before_decision', is_error: true }, 'persisted result', 'echo · not decided (interrupted)', false],
+    [{ result_status: 'not_run_truncated', is_error: true }, 'persisted result', 'echo · not run (truncated arguments)', false],
+    [{ is_error: true }, 'persisted result', 'echo · failed', true],
+    [{ is_error: true }, 'skipped: the user chose not to run this call (step mode). Continue without its result, or ask them.', 'echo · skipped', false],
+    [{ is_error: true }, 'not run (interrupted): the Run was interrupted before this decided call started.', 'echo · not run (interrupted)', false],
+    [{ is_error: true }, 'not run (interrupted before a decision): the Run stopped before this call was decided.', 'echo · not decided (interrupted)', false],
   ];
-  for (const [meta, expected, failed] of results) {
-    const message = { role: 'tool', content: 'persisted result', meta: JSON.stringify({ name: 'echo', ...meta }) };
+  for (const [meta, content, expected, failed] of results) {
+    const message = { role: 'tool', content, meta: JSON.stringify({ name: 'echo', ...meta }) };
     const rendered = readLabel(message);
     assert.equal(rendered.label, expected);
     assert.equal(rendered.className.includes('failed'), failed);
