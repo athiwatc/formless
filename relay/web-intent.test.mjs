@@ -1129,6 +1129,17 @@ function node(tag, attrs, ...children) {
     },
     after(node) { this.parentNode.insertBefore(node, this.nextSibling); },
     replaceWith(node) { this.parentNode.insertBefore(node, this); this.remove(); },
+    querySelectorAll(selector) {
+      const matches = [];
+      const visit = parent => {
+        for (const child of parent.children || []) {
+          if (child?.tag === selector) matches.push(child);
+          visit(child);
+        }
+      };
+      visit(this);
+      return matches;
+    },
     querySelector(selector) {
       return this.children.find(child => child?.attrs?.class?.split(' ').includes(selector.slice(1))) || null;
     },

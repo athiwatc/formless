@@ -4631,8 +4631,11 @@
     const changed = !node.messageSignature || signature.some((part, i) => part !== node.messageSignature[i]);
     node.currentMessage = m;
     if (changed) {
+      const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, index) => detail.open ? [index] : []);
       node.replaceChildren();
       build(node);
+      const details = node.querySelectorAll("details");
+      for (const index of expandedDetails) if (details[index]) details[index].open = true;
       if (m.role !== "system-note") {
         node.append(h("button", { class: "msg-menu", type: "button", title: "Message actions", "aria-label": "Message actions", "aria-haspopup": "menu",
           onkeydown: (e) => menuTriggerKey(e, (last) => messageMenu(e.currentTarget, node.currentMessage, node, last)),
@@ -8959,7 +8962,7 @@
       if (r.last_run && r.last_run.steps) (S.usage = S.usage || {})[id] = r.last_run;
       renderStatus();
     }).catch(() => {});
-    rendered.clear(); // a reload may carry edited messages
+    if (!sameSession) rendered.clear(); // a reload may carry edited messages
     renderChips();
     const draftKey = sessionCacheKey(S.storageScope, id);
     const draft = Object.prototype.hasOwnProperty.call(attachmentDrafts, draftKey) ? attachmentDrafts[draftKey] : loadDraft(S.storageScope, id);

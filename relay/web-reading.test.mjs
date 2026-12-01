@@ -189,9 +189,21 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   const mutationRecords = [], pending = new Map(), trace = [];
   const fake = (tag, props = {}, ...kids) => {
     const node = { tag, props: props || {}, children: [], dataset: {}, hidden: false,
+      open: !!props?.open, className: props?.class || "",
       append(...children) { this.children.push(...children.flat(Infinity).filter(child => child != null)); },
       replaceChildren(...children) { this.children = []; this.append(...children); },
       remove() { this.removed = true; },
+      querySelectorAll(selector) {
+        const matches = [];
+        const visit = parent => {
+          for (const child of parent.children || []) {
+            if (child?.tag === selector) matches.push(child);
+            visit(child);
+          }
+        };
+        visit(this);
+        return matches;
+      },
       classList: { add() {}, remove() {}, toggle() {} },
       getAttribute(name) { return this.props[name] ?? null; },
     };
@@ -233,9 +245,22 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   c.renderApproval = () => {};
   c.renderNotes = () => {};
   c.messageBody = (message, fill) => {
-    const node = fake("div", { "data-message-id": message.id });
-    c.rendered.set(message.id, node);
-    fill?.(node);
+    let node = c.rendered.get(message.id);
+    if (!node) {
+      node = fake("div", { "data-message-id": message.id });
+      c.rendered.set(message.id, node);
+    }
+    const signature = [message.role, message.generated_by, message.content, message.meta, message.seq,
+      message.role === "user" && message.generated_by == null ? c.sentElsewhere(message) : null];
+    const changed = !node.messageSignature || signature.some((part, index) => part !== node.messageSignature[index]);
+    if (changed) {
+      const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, index) => detail.open ? [index] : []);
+      node.replaceChildren();
+      fill?.(node);
+      const details = node.querySelectorAll("details");
+      for (const index of expandedDetails) if (details[index]) details[index].open = true;
+      node.messageSignature = signature;
+    }
     return node;
   };
   c.reconcileChildren = (parent, wanted) => {
@@ -250,10 +275,20 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
       for (const child of node?.children || []) collect(child);
     };
     for (const node of wanted) collect(node);
-    const visibleRows = ids.map(id => rowById.get(id)).filter(Boolean);
+    const visibleRows = [];
+    let expandedHeight = 0;
+    for (const id of ids) {
+      const row = rowById.get(id);
+      if (!row) continue;
+      const top = row.top + expandedHeight;
+      const openDetails = c.rendered.get(id)?.querySelectorAll("details").some(detail => detail.open);
+      const extra = openDetails ? 360 : 0;
+      const bottom = row.bottom + expandedHeight + extra;
+      visibleRows.push({ ...row, top, bottom, height: bottom - top });
+      expandedHeight += extra;
+    }
     if (hasLiveRoot && c.S.streaming) {
-      const last = rowsBySession[c.S.current]?.at(-1);
-      const top = (last?.bottom || 0) + 100;
+      const top = (visibleRows.at(-1)?.bottom || 0) + 100;
       visibleRows.push({ ...rect(top, top + 300, 300, true) });
     }
     fixture.replaceRows(visibleRows);
@@ -319,7 +354,16 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
     messages(id) { return rowsBySession[id].map((row, seq) => ({ id: row.id, seq,
       role: seq % 2 ? "assistant" : "user", content: row.id, meta: "{}",
       ...(id === "long" && seq === 234 ? { generated_by: "instructions" } : {}), created_at: "2026-11-24T19:00:00Z" })); },
-    resolve(id) { pending.get(id)({ messages: this.messages(id), session: { id }, queued_items: [] }); pending.delete(id); },
+    shiftRowsAfter(id, delta) {
+      const start = rows.findIndex(row => row.id === id);
+      for (let index = start; index < rows.length; index++) {
+        const row = rowById.get(rows[index].id);
+        const top = row.top + (index === start ? 0 : delta);
+        const bottom = row.bottom + delta;
+        rowById.set(row.id, { ...row, top, bottom, height: bottom - top });
+      }
+    },
+    resolve(id, messages = this.messages(id)) { pending.get(id)({ messages, session: { id }, queued_items: [] }); pending.delete(id); },
   };
 }
 
@@ -555,7 +599,7 @@ test("real openSession and renderHistory preserve Long and Short bookmarks acros
     && entry.status === "loaded" && entry.scrollTop === 600));
 });
 
-test("same-session reload preserves an active bookmark while a live root remains mounted", async () => {
+test("same-session reload preserves expanded Message details and anchor through async row reflow", async () => {
   const longRows = Array.from({ length: 240 }, (_, index) => {
     const top = index * 100;
     return { ...rect(top, top + 80), id: `long-${String(index).padStart(3, "0")}`,
@@ -573,6 +617,12 @@ test("same-session reload preserves an active bookmark while a live root remains
   c.S.messages = app.messages("long");
   fixture.replaceRows(longRows);
   c.renderHistory();
+  const messageNode = c.rendered.get("long-234");
+  const details = messageNode.querySelectorAll("details")[0];
+  assert.equal(details.className, "generated-details");
+  details.open = true;
+  c.renderHistory();
+  assert.equal(fixture.root(234).getBoundingClientRect().height, 440);
   fixture.setFollow(false);
   fixture.setScrollTop(23400);
   fixture.saveAnchor();
@@ -589,15 +639,26 @@ test("same-session reload preserves an active bookmark while a live root remains
   assertBookmark(c.reading.anchor.candidates[0]);
   const pendingRender = trace.findLast(entry => entry.phase === "render-after" && entry.status === "pending");
   assertBookmark(pendingRender.anchor.candidates[0]);
+  assert.strictEqual(c.rendered.get("long-234"), messageNode);
+  assert.equal(details.open, true);
 
-  app.resolve("long");
+  const refreshedMessages = app.messages("long");
+  refreshedMessages[220] = { ...refreshedMessages[220], content: "updated earlier message" };
+  refreshedMessages[234] = { ...refreshedMessages[234], content: "updated instructions" };
+  app.shiftRowsAfter("long-220", 360);
+  app.resolve("long", refreshedMessages);
   await reload;
 
   assert.equal(c.S.sessionLoad.status, "loaded");
   assert.equal(c.S.follow, false);
   assert.equal(c.S.streaming, "new output");
   assert.equal(fixture.rootCount, longRows.length + 1);
-  assert.equal(fixture.capture().top, 23400);
+  assert.strictEqual(c.rendered.get("long-234"), messageNode);
+  const refreshedDetails = messageNode.querySelectorAll("details")[0];
+  assert.notStrictEqual(refreshedDetails, details);
+  assert.equal(refreshedDetails.open, true);
+  assert.equal(fixture.root(234).getBoundingClientRect().height, 440);
+  assert.equal(fixture.capture().top, 23760);
   assertBookmark(fixture.capture().candidates[0]);
   const loadedRender = trace.findLast(entry => entry.phase === "renderAll-before" && entry.status === "loaded");
   assert.equal(loadedRender.scrollTop, 23400);
