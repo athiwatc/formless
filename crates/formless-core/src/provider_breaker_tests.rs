@@ -462,6 +462,64 @@ async fn response_failed_http_200_preserves_rate_limit_classification() {
 }
 
 #[tokio::test]
+async fn numeric_top_level_rate_limit_retries_and_records_classification() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = hits.clone();
+    let app = Router::new().route(
+        "/responses",
+        post(move |Json(_body): Json<Value>| {
+            let counted = counted.clone();
+            async move {
+                let event = if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    json!({"type":"error","code":429,"message":"opaque upstream failure"})
+                } else {
+                    json!({"type":"response.completed","response":{"status":"completed","output_text":"recovered","usage":{"input_tokens":1,"output_tokens":1}}})
+                };
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {event}\n\ndata: [DONE]\n\n"),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let (base, task) = server(app).await;
+    let mut cfg = config(&base);
+    cfg.api_style = "responses".into();
+    cfg.max_retries = 1;
+    cfg.max_backoff_secs = 0;
+    cfg.fallback_models.clear();
+    let p = Provider::new(cfg, "k".into()).unwrap();
+
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let received = records.clone();
+    let call = crate::routing_observation::Call::new(Arc::new(move |record| {
+        received.lock().unwrap().push(record);
+    }));
+    let result = crate::routing_observation::scope(call.clone(), stream(&p)).await;
+    assert_eq!(result.unwrap().content, "recovered");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    call.finish(crate::routing_observation::Outcome::Success(
+        crate::routing_observation::Identity::new(&p.name, &p.cfg, "bad"),
+    ));
+    drop(call);
+
+    let record = records.lock().unwrap().pop().unwrap();
+    assert_eq!(record.attempts.len(), 2);
+    assert_eq!(record.attempts[0].status, Some(200));
+    assert_eq!(
+        record.attempts[0].neutral,
+        Some(crate::routing_observation::Neutral::RateLimit)
+    );
+    assert!(!record.attempts[0].response_complete);
+    assert_eq!(record.attempts[1].status, Some(200));
+    assert_eq!(record.attempts[1].neutral, None);
+    assert!(record.attempts[1].response_complete);
+    stop(task).await;
+}
+
+#[tokio::test]
 async fn fallback_stream_retry_marks_only_the_fallback_attempt() {
     let _env = crate::credential_env::EnvGuard::isolated();
     let primary_hits = Arc::new(AtomicUsize::new(0));

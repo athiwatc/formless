@@ -1148,9 +1148,9 @@ pub fn responses_failure(v: &Value) -> (bool, String) {
 fn provider_error_code(error: &Value) -> Option<String> {
     error["code"]
         .as_str()
-        .or_else(|| error["type"].as_str())
         .map(str::to_owned)
         .or_else(|| error["code"].as_i64().map(|code| code.to_string()))
+        .or_else(|| error["type"].as_str().map(str::to_owned))
 }
 
 pub fn responses_input(messages: &[Value]) -> Vec<Value> {
