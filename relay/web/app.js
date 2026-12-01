@@ -7394,7 +7394,7 @@
     const writers = info.shared ? (info.writers || []) : [];
     const potential = info.shared ? (info.potential_writers || []) : [];
     const explanation = info.shared
-      ? "Recorded writers: " + writers.join(", ") + ". Possible legacy writers (current grants, not confirmed writes): " + potential.join(", ") + ". Clearing affects this shared namespace. "
+      ? "Recorded writers: " + writers.join(", ") + ". Possible legacy writers (declared capability only): " + potential.join(", ") + ". Clearing affects this shared namespace. "
       : "This clears only the Tool's store namespace; versions, history, metrics, and approvals stay intact. ";
     if (!(await ask({ title: "Clear Tool data namespace?", text: explanation + "Clear " + namespace + "? This is audit logged.", ok: "Clear namespace", danger: true }))) return;
     const result = await act({ type: "clear_tool_data", id: t.id, namespace, acknowledge_shared: Boolean(info.shared) }, "Cleared Tool data");
@@ -7402,10 +7402,10 @@
   }
   async function exportToolData(t, namespace) {
     if (!(await ask({ title: "Export Tool data?", text: "Export the complete values in " + namespace + " to a local file? This may include secrets and is audit logged.", ok: "Export" }))) return;
-    const bundle = await act({ type: "export_tool_data", id: t.id, namespace });
+    const response = await act({ type: "export_tool_data", id: t.id, namespace });
+    const bundle = typeof response === "string" ? JSON.parse(response) : response;
     if (bundle) {
-      const contents = typeof bundle === "string" ? bundle : JSON.stringify(bundle);
-      download("formless-tool-data-" + slug(t.name) + "-" + slug(namespace) + ".json", contents);
+      download("formless-tool-data-" + slug(t.name) + "-" + slug(namespace) + ".json", bundle);
     }
   }
   function importToolData(t, namespace) {
@@ -7437,7 +7437,7 @@
       const entries = Array.isArray(info.entries) ? info.entries : [];
       panel.append(h("div", { class: "chip" },
         h("strong", null, info.namespace),
-        info.shared ? h("p", { class: "muted" }, "Shared namespace · recorded writers: " + (info.writers || []).join(", ") + " · possible legacy writers: " + (info.potential_writers || []).join(", ")) : h("p", { class: "muted" }, "Tool-owned namespace"),
+        info.shared ? h("p", { class: "muted" }, "Shared namespace · recorded writers: " + (info.writers || []).join(", ") + " · possible legacy writers (declared capability only): " + (info.potential_writers || []).join(", ")) : h("p", { class: "muted" }, "Tool-owned namespace"),
         entries.length ? h("ul", null, entries.map((entry) => h("li", null,
           h("code", null, entry.key), " · ", entry.bytes, " bytes · ", relTime(entry.updated_at), " ",
           h("button", { class: "btn ghost small", type: "button", onclick: () => showToolData(t, info.namespace, entry.key, false) }, "Show"),

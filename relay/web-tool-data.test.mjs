@@ -11,22 +11,52 @@ function fn(name, end) {
   return source.slice(start, source.indexOf('\n' + end, start));
 }
 
+function section(start, end) {
+  const from = source.indexOf(start), to = source.indexOf(end, from);
+  assert.ok(from >= 0 && to > from, start);
+  return source.slice(from, to);
+}
+
 function fixture(exportAsText = true) {
   const confirmations = [], requests = [], downloads = [], dialogs = [], toasts = [];
   let accepted = true, input, listener;
   const bundle = {format:'formless.tool-data',version:2,tool:'fixture',namespace:'store:team',values:{wide:'9007199254740993'}};
+  const objectUrls = new Map();
+  let nextObjectUrl = 0;
   const context = vm.createContext({
     window: {},
     act: async request => { requests.push(request); return request.type === 'export_tool_data' ? (exportAsText ? JSON.stringify(bundle) : bundle) : {value:'masked',masked:true}; },
     ask: async dialog => { confirmations.push(dialog); dialogs.push(dialog); return accepted; },
     selectTool: async () => {}, slug: value => value,
-    download: (name, content) => downloads.push({name,content}),
     toast: (...args) => toasts.push(args),
-    document: {createElement: () => (input = {addEventListener: (_name, callback) => { listener = callback; }, click: () => {}})},
+    Blob,
+    URL: {
+      createObjectURL: blob => { const href = 'blob:tool-data-' + (++nextObjectUrl); objectUrls.set(href, blob); return href; },
+      revokeObjectURL: () => {},
+    },
+    setTimeout: callback => { callback(); return 0; },
+    document: {
+      body: {append: () => {}},
+      createElement: tag => {
+        if (tag === 'a') return {
+          tagName: 'A', classList: {contains: () => false}, style: {},
+          setAttribute(name, value) { this[name] = value; },
+          addEventListener() {},
+          click() { downloads.push({name: this.download, blob: objectUrls.get(this.href)}); },
+          remove() {},
+        };
+        return (input = {tagName: tag.toUpperCase(), addEventListener: (_name, callback) => { listener = callback; }, click: () => {}});
+      },
+    },
   });
   const names = ['showToolData','removeToolData','clearToolData','exportToolData','importToolData'];
   const ends = ['  async function removeToolData','  async function clearToolData','  async function exportToolData','  function importToolData','  function renderToolData'];
-  vm.runInContext(names.map((name, i) => fn(name, ends[i])).join('\n'), context);
+  const productionDownload = [
+    section('  function h(', '  /** Machine-readable'),
+    section('  function configureTextInput(', '  const prefs ='),
+    section('  function download(name, value)', '  function pickJson()'),
+  ];
+  vm.runInContext([...productionDownload, ...names.map((name, i) => fn(name, ends[i]))].join('\n'), context);
   return {context, confirmations, requests, downloads, dialogs, toasts, bundle,
     setAccepted: value => { accepted = value; }, getInput: () => input, getListener: () => listener};
 }
@@ -44,13 +74,15 @@ test('Tool data web actions confirm, respect cancellation, acknowledge shared cl
   assert.equal(f.requests.at(-1).acknowledge_shared, true);
   assert.match(f.confirmations.at(-1).text, /known-writer/);
   assert.match(f.confirmations.at(-1).text, /possible-writer/);
+  assert.match(f.confirmations.at(-1).text, /declared capability only/);
   await f.context.exportToolData(tool, 'store:team');
-  const raw = f.downloads[0].content;
+  const raw = await f.downloads[0].blob.text();
   const downloaded = JSON.parse(raw);
   assert.equal(typeof downloaded, 'object');
   assert.equal(downloaded.values.wide, '9007199254740993');
+  assert.equal(f.downloads[0].blob.type, 'application/json');
   assert.match(f.confirmations.at(-1).text, /may include secrets/);
-  const file = {name:'fixture.json',size:raw.length,text:async () => raw};
+  const file = {name:f.downloads[0].name,size:f.downloads[0].blob.size,text:() => f.downloads[0].blob.text()};
   await f.context.importToolData(tool, 'store:team');
   f.getInput().files = [file];
   await f.getListener()();
@@ -73,7 +105,8 @@ test('Tool data web export serializes the daemon object response as a bundle', a
   const f = fixture(false), tool = {id:'tool',name:'fixture'};
   f.setAccepted(true);
   await f.context.exportToolData(tool, 'store:team');
-  const bundle = JSON.parse(f.downloads[0].content);
+  const bundle = JSON.parse(await f.downloads[0].blob.text());
   assert.equal(bundle.format, 'formless.tool-data');
   assert.equal(bundle.values.wide, '9007199254740993');
+  assert.equal(f.downloads[0].blob.type, 'application/json');
 });
