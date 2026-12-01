@@ -10427,7 +10427,19 @@ impl App {
             }
             return;
         }
-        if key.code == KeyCode::Esc && self.editing_step {
+        if key.code == KeyCode::Esc
+            && self.editing_step
+            && self.view == View::Chat
+            && self.find.is_none()
+            && self.input.searching().is_none()
+            && self.current_question().is_none()
+            && self.instructing.is_none()
+            && self.import_mode.is_none()
+            && self.bulk.is_none()
+            && self.editing_queued.is_none()
+            && self.editing_id.is_none()
+            && (!modal_open || self.input_focus)
+        {
             self.interrupt_step_edit();
             return;
         }
@@ -21080,6 +21092,69 @@ mod tests {
             request.request,
             Request::InterruptRun { ref session_id } if session_id == "s1"
         ));
+    }
+
+    #[test]
+    fn find_escape_preserves_step_edit_draft_without_interrupting_run() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.running_sessions.insert("s1".into());
+        app.step = Some(PendingStep {
+            step_id: "step-1".into(),
+            tool_name: "echo".into(),
+            arguments: r#"{"value":1}"#.into(),
+            draft: None,
+            index: 0,
+            count: 1,
+        });
+        app.editing_step = true;
+        app.vim_mode = true;
+        app.vim_input.mode = vim::Mode::Insert;
+        let draft = r#"{"value":2}"#;
+        app.input.set(draft);
+
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert!(app.find.is_some());
+        app.key(key(KeyCode::Esc));
+
+        assert!(app.find.is_none());
+        assert!(app.editing_step);
+        assert_eq!(app.input.expanded(), draft.to_string());
+        assert!(
+            sent.try_recv().is_err(),
+            "Find Escape must not interrupt the Run"
+        );
+    }
+
+    #[test]
+    fn sessions_escape_preserves_step_edit_draft_without_interrupting_run() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.running_sessions.insert("s1".into());
+        app.step = Some(PendingStep {
+            step_id: "step-1".into(),
+            tool_name: "echo".into(),
+            arguments: r#"{"value":1}"#.into(),
+            draft: None,
+            index: 0,
+            count: 1,
+        });
+        app.editing_step = true;
+        app.view = View::Sessions;
+        let draft = r#"{"value":2}"#;
+        app.input.set(draft);
+
+        app.key(key(KeyCode::Esc));
+
+        assert_eq!(app.view, View::Chat);
+        assert!(app.editing_step);
+        assert_eq!(app.input.expanded(), draft.to_string());
+        assert!(
+            sent.try_recv().is_err(),
+            "Sessions Escape must not interrupt the Run"
+        );
     }
 
     include!("hunk_tests.rs");
