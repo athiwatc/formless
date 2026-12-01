@@ -10134,16 +10134,6 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
-        if self.view == View::Proposals
-            && key.kind == KeyEventKind::Repeat
-            && key.code == KeyCode::Char('r')
-            && !self.proposal_filter.editing
-            && self.editor.is_none()
-            && self.pager.is_none()
-            && self.wizard.is_none()
-        {
-            return;
-        }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
@@ -10761,6 +10751,9 @@ impl App {
                     }
                 }
                 KeyCode::Char('r') => {
+                    if key.kind == KeyEventKind::Repeat {
+                        return;
+                    }
                     if let Some(p) = self.selected_proposal().cloned() {
                         self.request(
                             Pending::ProposalDecision,
@@ -32437,6 +32430,19 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn repeated_r_in_switcher_is_not_suppressed_by_proposal_action() {
+        let mut app = test_app();
+        app.view = View::Proposals;
+        app.switcher = Some((String::new(), 0));
+        app.key(KeyEvent::new_with_kind(
+            KeyCode::Char('r'),
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        assert_eq!(app.switcher, Some(("r".into(), 0)));
     }
 
     #[test]
