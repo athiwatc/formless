@@ -440,7 +440,7 @@ pub(super) fn record_signature_recoveries(
             let mut statement = tx.prepare(
                 "SELECT s.id FROM failure_signature_targets t
                  JOIN failure_signatures s ON s.id=t.signature_id
-                 WHERE t.tool_id=?1 AND t.cleared_at IS NULL AND s.environmental=1
+                 WHERE t.tool_id=?1 AND s.environmental=1
                    AND s.target_kind=?2 AND s.target=?3",
             )?;
             let rows = statement
@@ -467,7 +467,7 @@ pub(super) fn record_signature_recoveries(
         let mut statement = tx.prepare(
             "SELECT s.id FROM failure_signature_targets t
              JOIN failure_signatures s ON s.id=t.signature_id
-             WHERE t.tool_id=?1 AND t.cleared_at IS NULL
+             WHERE t.tool_id=?1
                AND s.environmental=0 AND s.target_kind='tool'",
         )?;
         let rows = statement
@@ -500,7 +500,7 @@ fn record_signature_recovery(
 ) -> Result<()> {
     let changed = tx.execute(
         "UPDATE failure_signature_targets SET cleared_at=?3
-         WHERE signature_id=?1 AND tool_id=?2 AND cleared_at IS NULL",
+         WHERE signature_id=?1 AND tool_id=?2",
         params![signature_id, tool_id, occurred_at],
     )?;
     if changed > 0 {
@@ -788,6 +788,42 @@ mod tests {
 
     fn observed(kind: &str, target: &str) -> ObservedTarget {
         normalize_observed_target(kind, target).unwrap()
+    }
+
+    #[test]
+    fn deleting_one_recovery_session_preserves_later_recovery_without_deleted_details() {
+        let store = Store::open_in_memory().unwrap();
+        add_tool(&store, "tool-a", "reader", &["api.example.test"]);
+        let failure_session = store.create_session(None).unwrap().id;
+        let first_recovery_session = store.create_session(None).unwrap().id;
+        let later_recovery_session = store.create_session(None).unwrap().id;
+        record(
+            &store,
+            "tool-a",
+            &failure_session,
+            "failure",
+            "{}",
+            "HTTP 503 for https://api.example.test/items",
+        );
+        let target = observed("host", "api.example.test");
+        record_success(&store, "tool-a", &first_recovery_session, &[target.clone()]);
+        record_success(&store, "tool-a", &later_recovery_session, &[target]);
+
+        store.delete_session(&first_recovery_session).unwrap();
+
+        let signature = store.list_failure_signatures().unwrap().pop().unwrap();
+        assert_eq!(signature.status, "cleared");
+        let history = store
+            .failure_signature_invocations(&signature.id, None)
+            .unwrap();
+        assert!(history.invocations.iter().any(|event| {
+            event.session_id.as_deref() == Some(later_recovery_session.as_str())
+                && event.outcome == "recovery"
+        }));
+        assert!(!history
+            .invocations
+            .iter()
+            .any(|event| { event.session_id.as_deref() == Some(first_recovery_session.as_str()) }));
     }
 
     #[test]
