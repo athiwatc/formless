@@ -410,11 +410,11 @@ async fn successful_headers_never_reset_repeated_stream_body_failures() {
 }
 
 #[tokio::test]
-async fn response_failed_http_200_is_recorded_as_provider_failure() {
+async fn response_failed_http_200_preserves_rate_limit_classification() {
     let _env = crate::credential_env::EnvGuard::isolated();
     let failure = json!({
         "type":"response.failed",
-        "response":{"status":"failed","error":{"code":"server_error","message":"stream failed"}}
+        "response":{"status":"failed","error":{"code":"rate_limit_exceeded","message":"slow down"},"usage":{"input_tokens":2,"output_tokens":0}}
     });
     let app = Router::new().route(
         "/responses",
@@ -450,9 +450,9 @@ async fn response_failed_http_200_is_recorded_as_provider_failure() {
     assert_eq!(record.attempts[0].status, Some(200));
     assert_eq!(
         record.attempts[0].neutral,
-        Some(crate::routing_observation::Neutral::Server)
+        Some(crate::routing_observation::Neutral::RateLimit)
     );
-    assert!(!record.attempts[0].response_complete);
+    assert!(record.attempts[0].response_complete);
     stop(task).await;
 }
 
@@ -589,7 +589,27 @@ async fn retryable_error_events_after_successful_headers_count_in_all_stream_api
         let mut cfg = config(&base);
         cfg.api_style = style.into();
         let p = Provider::new(cfg, "k".into()).unwrap();
-        for _ in 0..BREAKER_TRIP {
+        let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let received = records.clone();
+        let call = crate::routing_observation::Call::new(Arc::new(move |record| {
+            received.lock().unwrap().push(record);
+        }));
+        let result = crate::routing_observation::scope(call.clone(), stream(&p)).await;
+        assert!(result.is_err(), "{style}");
+        call.finish(crate::routing_observation::Outcome::Neutral(
+            crate::routing_observation::Neutral::Unknown,
+        ));
+        drop(call);
+        let record = records.lock().unwrap().pop().unwrap();
+        assert_eq!(record.attempts.len(), 1, "{style}");
+        assert_eq!(record.attempts[0].status, Some(200), "{style}");
+        assert_eq!(
+            record.attempts[0].neutral,
+            Some(crate::routing_observation::Neutral::Server),
+            "{style}"
+        );
+        assert!(!record.attempts[0].response_complete, "{style}");
+        for _ in 1..BREAKER_TRIP {
             assert!(stream(&p).await.is_err(), "{style}");
         }
         assert_eq!(stream(&p).await.unwrap().content, "ok", "{style}");

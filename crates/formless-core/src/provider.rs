@@ -1574,6 +1574,50 @@ fn http_routing_neutral(status: u16, detail: &str) -> crate::routing_observation
     }
 }
 
+fn stream_routing_neutral(code: &str, message: &str) -> crate::routing_observation::Neutral {
+    use crate::routing_observation::Neutral;
+    let detail = format!(
+        "{} {}",
+        code.to_ascii_lowercase(),
+        message.to_ascii_lowercase()
+    );
+    let contains_any = |needles: &[&str]| needles.iter().any(|needle| detail.contains(needle));
+    if contains_any(&["rate_limit", "rate limit", "too_many_requests"]) {
+        Neutral::RateLimit
+    } else if contains_any(&[
+        "authentication_error",
+        "authorization_error",
+        "permission_error",
+        "invalid_api_key",
+        "unauthorized",
+        "forbidden",
+    ]) {
+        Neutral::Auth
+    } else if contains_any(&[
+        "context_length_exceeded",
+        "model_context_window_exceeded",
+        "maximum context",
+        "context window",
+    ]) {
+        Neutral::Context
+    } else if contains_any(&[
+        "model_not_found",
+        "model_unavailable",
+        "model not found",
+        "unknown model",
+    ]) {
+        Neutral::Unavailable
+    } else if contains_any(&["invalid_request_error", "bad_request", "invalid_argument"]) {
+        Neutral::CallerInput
+    } else if contains_any(&["server_error", "api_error", "overloaded", "internal_error"]) {
+        Neutral::Server
+    } else if contains_any(&["timeout", "network", "connection_error"]) {
+        Neutral::Network
+    } else {
+        Neutral::Unknown
+    }
+}
+
 impl Provider {
     pub fn new(cfg: ProviderCfg, api_key: String) -> Result<Self> {
         let http = http_client(&cfg.proxy)?;
@@ -3543,10 +3587,12 @@ impl Provider {
                                         v["error"].is_object()
                                     };
                                     if failed {
+                                        let error = if v["response"]["error"].is_object() { &v["response"]["error"] }
+                                            else if v["error"].is_object() { &v["error"] } else { &v };
+                                        let code = error["code"].as_str().or_else(|| error["type"].as_str()).unwrap_or_default();
+                                        let error_message = error["message"].as_str().unwrap_or_default();
                                         if let Some(routing) = &charged.routing {
-                                            routing.neutral(
-                                                crate::routing_observation::Neutral::Server,
-                                            );
+                                            routing.neutral(stream_routing_neutral(code, error_message));
                                         }
                                         // A typed full failed response can report final cost
                                         // without being a successful model-quality result.
@@ -3558,10 +3604,7 @@ impl Provider {
                                         let (retryable, message) = responses_failure(&v);
                                         let nothing_streamed =
                                             content.is_empty() && reasoning.is_empty() && tool_calls.is_empty();
-                                        let error = if v["response"]["error"].is_object() { &v["response"]["error"] }
-                                            else if v["error"].is_object() { &v["error"] } else { &v };
-                                        let code = error["code"].as_str().or_else(|| error["type"].as_str()).unwrap_or_default();
-                                        let (counts, missing) = stream_failure_counts(code, error["message"].as_str().unwrap_or_default());
+                                        let (counts, missing) = stream_failure_counts(code, error_message);
                                         if counts { permit.failure("provider stream error", missing); }
                                         if retryable && nothing_streamed && attempt < self.cfg.max_retries {
                                             tokio::select! {
@@ -3907,6 +3950,9 @@ impl Provider {
             }
             shown |= !f.nothing_streamed();
             if let Some((kind, msg)) = &f.error {
+                if let Some(routing) = &charged.routing {
+                    routing.neutral(stream_routing_neutral(kind, msg));
+                }
                 failed = Some(format!("{kind}: {msg}"));
             } else if failed.is_none() {
                 // An answer is finished only at `message_stop`: anything
