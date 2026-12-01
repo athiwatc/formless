@@ -419,6 +419,13 @@ enum Pending {
     },
     ExportTool,
     ExportSession,
+    ToolDataShow,
+    ToolDataMutation {
+        tool_id: String,
+    },
+    ToolDataExport {
+        path: std::path::PathBuf,
+    },
     /// Resume/abandon: the answer is a note (errors already are).
     RunControl,
     ListSubagents,
@@ -544,6 +551,7 @@ fn reconnect_state_event(event: &Event) -> bool {
 enum ImportKind {
     Tool,
     Session,
+    ToolData,
 }
 
 /// Choosing a version to roll a Tool back to. The first Enter arms that
@@ -1919,6 +1927,10 @@ struct App {
     tool_filter: lists::ListFilter,
     list_page_rows: std::cell::Cell<[Option<usize>; 5]>,
     tool_detail: Option<ToolDetail>,
+    tool_data_idx: usize,
+    tool_data_arm: Option<(char, String, String, std::time::Instant)>,
+    tool_data_import_target: Option<(String, String)>,
+    tool_data_export_target: Option<(String, String)>,
     /// The Metrics view's range (`METRIC_RANGES`), and per-Tool (calls,
     /// success rate) in it.
     /// The Proposal shown in the pager for review (`a`/`r` decide).
@@ -2303,6 +2315,10 @@ impl App {
             tool_filter: lists::ListFilter::default(),
             list_page_rows: std::cell::Cell::new([None; 5]),
             tool_detail: None,
+            tool_data_idx: 0,
+            tool_data_arm: None,
+            tool_data_import_target: None,
+            tool_data_export_target: None,
             metrics_range: 0,
             metrics_tools: Default::default(),
             reviewing: None,
@@ -3962,8 +3978,65 @@ impl App {
                                 if self.tool_detail.as_ref().map(|o| &o.tool.id) != Some(&d.tool.id)
                                 {
                                     self.call_idx = None;
+                                    self.tool_data_idx = 0;
+                                    self.tool_data_arm = None;
                                 }
                                 self.tool_detail = Some(d);
+                                self.tool_data_idx = self.tool_data_idx.min(self.tool_data_len().saturating_sub(1));
+                            }
+                        }
+                        Pending::ToolDataShow => {
+                            if let Ok(value) = serde_json::from_value::<formless_protocol::ToolDataValue>(result) {
+                                let body = serde_json::from_str::<serde_json::Value>(&value.value)
+                                    .ok()
+                                    .and_then(|parsed| serde_json::to_string_pretty(&parsed).ok())
+                                    .unwrap_or(value.value);
+                                self.pager = Some(Pager {
+                                    title: if value.revealed { "Revealed Tool data".into() } else { "Tool data (secret scan applied)".into() },
+                                    lines: body.lines().map(str::to_string).collect(),
+                                    top: 0,
+                                    left: 0,
+                                    viewport: Default::default(),
+                                    styled: Vec::new(),
+                                });
+                            }
+                        }
+                        Pending::ToolDataMutation { tool_id } => {
+                            self.notes.push(if let Some(count) = result["imported"].as_u64() {
+                                format!("imported {count} Tool data value(s)")
+                            } else if let Some(count) = result["removed"].as_u64() {
+                                format!("cleared {count} Tool data value(s)")
+                            } else if result["removed"].as_bool() == Some(true) {
+                                "deleted Tool data key".into()
+                            } else {
+                                "Tool data key did not exist".into()
+                            });
+                            if self.selected_tool().map(|tool| tool.id.as_str()) == Some(tool_id.as_str()) {
+                                self.request(
+                                    Pending::GetTool { description_revision: self.description_editor_revision },
+                                    Request::GetTool { id: tool_id },
+                                );
+                            }
+                        }
+                        Pending::ToolDataExport { path } => {
+                            let written = serde_json::to_vec_pretty(&result)
+                                .map_err(|error| error.to_string())
+                                .and_then(|bytes| {
+                                    let mut file = std::fs::OpenOptions::new()
+                                        .write(true)
+                                        .create_new(true)
+                                        .open(&path)
+                                        .map_err(|error| error.to_string())?;
+                                    if let Err(error) = std::io::Write::write_all(&mut file, &bytes) {
+                                        drop(file);
+                                        let _ = std::fs::remove_file(&path);
+                                        return Err(error.to_string());
+                                    }
+                                    Ok(())
+                                });
+                            match written {
+                                Ok(()) => self.notes.push(format!("Tool data exported to {}", path.display())),
+                                Err(error) => self.notes.push(format!("Tool data export failed: {error}")),
                             }
                         }
                         Pending::ListSubagents => {
@@ -7417,7 +7490,51 @@ impl App {
             }
             return;
         }
+        if let Some((tool_id, namespace)) = self.tool_data_export_target.take() {
+            let path = std::path::PathBuf::from(&text);
+            self.request(
+                Pending::ToolDataExport { path },
+                Request::ExportToolData {
+                    id: tool_id,
+                    namespace,
+                },
+            );
+            return;
+        }
         if let Some(kind) = self.import_mode.take() {
+            if kind == ImportKind::ToolData {
+                let Some((tool_id, namespace)) = self.tool_data_import_target.take() else {
+                    self.notes.push("Tool data import target was lost".into());
+                    return;
+                };
+                let path = std::path::PathBuf::from(&text);
+                let loaded = std::fs::metadata(&path)
+                    .map_err(|e| e.to_string())
+                    .and_then(|metadata| {
+                        if !metadata.is_file() || metadata.len() > 6 * 1024 * 1024 {
+                            return Err("Tool data import must be a regular file no larger than 6 MiB".into());
+                        }
+                        std::fs::read(&path).map_err(|e| e.to_string())
+                    })
+                    .and_then(|bytes| {
+                        serde_json::from_slice::<formless_protocol::ToolDataBundle>(&bytes)
+                            .map_err(|e| e.to_string())
+                    });
+                match loaded {
+                    Ok(bundle) => {
+                        self.request(
+                            Pending::ToolDataMutation { tool_id: tool_id.clone() },
+                            Request::ImportToolData {
+                                id: tool_id,
+                                namespace,
+                                bundle,
+                            },
+                        );
+                    }
+                    Err(error) => self.notes.push(format!("Tool data import failed: {error}")),
+                }
+                return;
+            }
             match formless_core::bundle_json::read_with_text(&text)
                 .map(|(bundle, source)| {
                     let fingerprint = formless_core::descriptions::fingerprint(&source);
@@ -7446,6 +7563,7 @@ impl App {
                     self.fire(match kind {
                         ImportKind::Tool => Request::ImportTool { bundle },
                         ImportKind::Session => Request::ImportSession { bundle },
+                        ImportKind::ToolData => unreachable!("Tool data imports are handled above"),
                     });
                     self.notes.push("import sent".into());
                     self.request(Pending::ListTools, Request::ListTools);
@@ -10789,6 +10907,119 @@ impl App {
                     }
                 }
                 KeyCode::Char('Z') => self.tool_filter.collapsed.clear(),
+                KeyCode::Char(',') | KeyCode::Char('.') => {
+                    let len = self.tool_data_len();
+                    if len > 0 {
+                        self.tool_data_idx = if key.code == KeyCode::Char('.') {
+                            (self.tool_data_idx + 1).min(len - 1)
+                        } else {
+                            self.tool_data_idx.saturating_sub(1)
+                        };
+                    }
+                    self.tool_data_arm = None;
+                }
+                KeyCode::Char('s') => {
+                    if let (Some(tool), Some((namespace, key, _, _))) =
+                        (self.selected_tool().cloned(), self.tool_data_target())
+                    {
+                        self.request(
+                            Pending::ToolDataShow,
+                            Request::ShowToolData {
+                                id: tool.id,
+                                namespace,
+                                key,
+                                reveal: false,
+                            },
+                        );
+                    }
+                }
+                KeyCode::Char('v') | KeyCode::Char('r') | KeyCode::Char('C') => {
+                    let action = match key.code {
+                        KeyCode::Char('v') => 'v',
+                        KeyCode::Char('r') => 'r',
+                        KeyCode::Char('C') => 'c',
+                        _ => unreachable!(),
+                    };
+                    let Some(tool) = self.selected_tool().cloned() else {
+                        self.tool_data_arm = None;
+                        return;
+                    };
+                    let Some((namespace, data_key, shared, writers)) = self.tool_data_target()
+                    else {
+                        self.tool_data_arm = None;
+                        self.notes.push("select a Tool data key first".into());
+                        return;
+                    };
+                    let confirmed = self.tool_data_arm.as_ref().is_some_and(
+                        |(armed, old_namespace, old_key, at)| {
+                            *armed == action
+                                && old_namespace == &namespace
+                                && old_key == &data_key
+                                && at.elapsed() <= std::time::Duration::from_secs(5)
+                        },
+                    );
+                    if !confirmed {
+                        self.tool_data_arm = Some((
+                            action,
+                            namespace.clone(),
+                            data_key.clone(),
+                            std::time::Instant::now(),
+                        ));
+                        self.notes.push(match action {
+                            'v' => format!("secret scan is bypassed only for this reveal; press v again for {} / {}", namespace, data_key),
+                            'r' => format!("press r again to delete {} / {}", namespace, data_key),
+                            _ if shared => format!("shared namespace writers: {}; press c again to clear {} / {} and acknowledge them", writers.join(", "), namespace, data_key),
+                            _ => format!("press c again to clear Tool data in {}", namespace),
+                        });
+                        return;
+                    }
+                    self.tool_data_arm = None;
+                    match action {
+                        'v' => self.request(
+                            Pending::ToolDataShow,
+                            Request::ShowToolData {
+                                id: tool.id,
+                                namespace,
+                                key: data_key,
+                                reveal: true,
+                            },
+                        ),
+                        'r' => self.request(
+                            Pending::ToolDataMutation { tool_id: tool.id.clone() },
+                            Request::RemoveToolData {
+                                id: tool.id,
+                                namespace,
+                                key: data_key,
+                            },
+                        ),
+                        _ => self.request(
+                            Pending::ToolDataMutation { tool_id: tool.id.clone() },
+                            Request::ClearToolData {
+                                id: tool.id,
+                                namespace,
+                                acknowledge_shared: shared,
+                            },
+                        ),
+                    }
+                }
+                KeyCode::Char('g') | KeyCode::Char('u') => {
+                    if let (Some(tool), Some((namespace, _, _, _))) =
+                        (self.selected_tool().cloned(), self.tool_data_target())
+                    {
+                        if key.code == KeyCode::Char('g') {
+                            self.tool_data_export_target = Some((tool.id, namespace));
+                            self.view = View::Chat;
+                            self.notes.push("type a new local export file path, then Enter".into());
+                        } else {
+                            self.tool_data_import_target = Some((tool.id, namespace));
+                            self.import_mode = Some(ImportKind::ToolData);
+                            self.view = View::Chat;
+                            self.notes.push("type a local Tool data file path to import, then Enter".into());
+                        }
+                    } else {
+                        self.notes.push("select a Tool data key first".into());
+                    }
+                }
                 KeyCode::Char('t') => {
                     if let Some(tool) = self.selected_tool().cloned() {
                         match self.tool_detail.clone().filter(|d| d.tool.id == tool.id) {
@@ -16240,6 +16471,45 @@ impl App {
     }
 
     /// The recent call selected in the open Tool's detail.
+    fn tool_data_target(&self) -> Option<(String, String, bool, Vec<String>)> {
+        let detail = self.tool_detail.as_ref()?;
+        if self.selected_tool().map(|tool| tool.id.as_str()) != Some(detail.tool.id.as_str()) {
+            return None;
+        }
+        let mut index = self.tool_data_idx;
+        for namespace in &detail.data {
+            for entry in &namespace.entries {
+                if index == 0 {
+                    return Some((
+                        namespace.namespace.clone(),
+                        entry.key.clone(),
+                        namespace.shared,
+                        namespace.writers.clone(),
+                    ));
+                }
+                index -= 1;
+            }
+        }
+        None
+    }
+
+    fn tool_data_len(&self) -> usize {
+        self.tool_detail
+            .as_ref()
+            .filter(|detail| {
+                self.selected_tool().map(|tool| tool.id.as_str())
+                    == Some(detail.tool.id.as_str())
+            })
+            .map(|detail| {
+                detail
+                    .data
+                    .iter()
+                    .map(|namespace| namespace.entries.len())
+                    .sum()
+            })
+            .unwrap_or(0)
+    }
+
     fn selected_call(&self) -> Option<ToolCallInfo> {
         let d = self.tool_detail.as_ref()?;
         if Some(&d.tool.id) != self.selected_tool().map(|t| &t.id) {
@@ -19140,6 +19410,42 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                     ]));
                 }
             }
+            if !d.data.is_empty() {
+                lines.push(Line::raw(""));
+                lines.push(Line::styled(
+                    "Data · ,/. select · s show (masked) · v reveal twice · r delete twice · C clear twice · g export · u import",
+                    bold_fg(app.color, Color::Cyan),
+                ));
+                let mut index = 0usize;
+                for namespace in &d.data {
+                    let shared = if namespace.shared {
+                        format!("shared · writers: {}", namespace.writers.join(", "))
+                    } else {
+                        "Tool-owned".into()
+                    };
+                    lines.push(Line::from(vec![
+                        Span::styled(format!("  {}", namespace.namespace), fg(app.color, Color::Yellow)),
+                        Span::styled(format!("  ({shared})"), ui::dim(app.color)),
+                    ]));
+                    for entry in &namespace.entries {
+                        let selected = index == app.tool_data_idx;
+                        let updated = ui::relative_time(&entry.updated_at, now);
+                        let line = Line::from(vec![
+                            Span::raw(if selected { "› " } else { "  " }),
+                            Span::raw(format!("{}  {} bytes  {}", entry.key, entry.bytes, updated)),
+                        ]);
+                        lines.push(if selected {
+                            line.style(Style::default().add_modifier(Modifier::REVERSED))
+                        } else {
+                            line
+                        });
+                        index += 1;
+                    }
+                }
+                if app.tool_data_len() == 0 {
+                    lines.push(Line::styled("  (empty)", ui::dim(app.color)));
+                }
+            }
             if !d.recent_calls.is_empty() {
                 lines.push(Line::raw(""));
                 lines.push(Line::from(vec![
@@ -21078,6 +21384,10 @@ mod tests {
             tool_filter: lists::ListFilter::default(),
             list_page_rows: std::cell::Cell::new([None; 5]),
             tool_detail: None,
+            tool_data_idx: 0,
+            tool_data_arm: None,
+            tool_data_import_target: None,
+            tool_data_export_target: None,
             metrics_range: 0,
             metrics_tools: Default::default(),
             reviewing: None,
@@ -31647,6 +31957,7 @@ mod tests {
             version_metrics: vec![],
             approval: None,
             recent_calls: vec![],
+            data: vec![],
             listing_tokens: 0,
             uses: vec![],
             modules: vec![],
@@ -32207,6 +32518,7 @@ mod tests {
             optimiser_attempts: vec![],
             version_metrics: vec![],
             approval: None,
+            data: vec![],
             listing_tokens: 0,
             uses: vec![],
             modules: vec![],
@@ -33656,6 +33968,56 @@ mod tests {
         assert_eq!(last_use_line(&app), "Last used —");
     }
 
+    #[test]
+    fn tool_data_controls_mask_reveal_and_acknowledge_shared_writers() {
+        let (client, sent) = DaemonClient::recording();
+        let mut app = test_app();
+        app.client = Some(client);
+        app.view = View::Tools;
+        let mut detail = description_fixture_detail();
+        detail.tool.capabilities = vec!["store:team".into()];
+        detail.data = vec![formless_protocol::ToolDataNamespaceInfo {
+            namespace: "store:team".into(),
+            shared: true,
+            writers: vec!["reader".into()],
+            entries: vec![formless_protocol::ToolDataEntryInfo {
+                key: "cursor".into(),
+                bytes: 12,
+                updated_at: "2026-01-01T00:00:00Z".into(),
+            }],
+        }];
+        app.tools = vec![detail.tool.clone()];
+        app.tool_detail = Some(detail);
+        let screen = render(&mut app, 140, 40);
+        assert!(screen.contains("store:team"), "{screen}");
+        assert!(screen.contains("writers: reader"), "{screen}");
+        assert!(screen.contains("cursor"), "{screen}");
+
+        app.key(key(KeyCode::Char('s')));
+        let masked: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(masked.request, Request::ShowToolData { reveal: false, .. }));
+
+        app.key(key(KeyCode::Char('v')));
+        assert!(app.notes.last().unwrap().contains("press v again"));
+        assert!(sent.try_recv().is_err());
+        app.key(key(KeyCode::Char('v')));
+        let revealed: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(revealed.request, Request::ShowToolData { reveal: true, .. }));
+
+        app.key(key(KeyCode::Char('C')));
+        assert!(app.notes.last().unwrap().contains("writers: reader"));
+        assert!(sent.try_recv().is_err());
+        app.key(key(KeyCode::Char('C')));
+        let cleared: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            cleared.request,
+            Request::ClearToolData {
+                acknowledge_shared: true,
+                ..
+            }
+        ));
+    }
+
     pub(super) fn description_fixture_detail() -> ToolDetail {
         ToolDetail {
             description_review: formless_core::descriptions::screen("Plain inventory reader"),
@@ -33687,6 +34049,7 @@ mod tests {
             version_metrics: vec![],
             approval: None,
             recent_calls: vec![],
+            data: vec![],
             attention: vec![],
             example: None,
             listing_tokens: 0,

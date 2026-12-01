@@ -41,6 +41,7 @@ pub const REVIEWED_STEER_RUN_FEATURE: &str = "reviewed_steer_run_v1";
 pub const TOPIC_ORCHESTRATION_FEATURE: &str = "topic_orchestration_v2";
 pub const MAIN_CHAT_BACKEND_FEATURE: &str = "main_chat_backend_v1";
 pub const USAGE_BY_DAY_UTC_OFFSET_FEATURE: &str = "usage_by_day_utc_offset_v1";
+pub const TOOL_DATA_MANAGEMENT_FEATURE: &str = "tool_data_management_v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -624,6 +625,7 @@ pub const FEATURES: &[&str] = &[
     MAIN_CHAT_BACKEND_FEATURE,
     IDLE_STEP_OFF_FEATURE,
     USAGE_BY_DAY_UTC_OFFSET_FEATURE,
+    TOOL_DATA_MANAGEMENT_FEATURE,
     "reviewed_reference_detach_v1",
     "session_model_compare_set_v1",
 ];
@@ -2516,6 +2518,40 @@ pub struct ModelStatInfo {
     pub cached_tokens: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolDataEntryInfo {
+    pub key: String,
+    pub bytes: u64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolDataNamespaceInfo {
+    /// User-facing namespace (`tool:<id>` or `store:<name>`).
+    pub namespace: String,
+    pub shared: bool,
+    pub writers: Vec<String>,
+    pub entries: Vec<ToolDataEntryInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolDataValue {
+    /// Serialized JSON text, secret-scanned unless `revealed` is true.
+    pub value: String,
+    pub masked: bool,
+    pub revealed: bool,
+}
+
+/// A local data-only file. Tool bundles remain code/history only.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolDataBundle {
+    pub format: String,
+    pub version: u32,
+    pub tool: String,
+    pub namespace: String,
+    pub values: std::collections::BTreeMap<String, serde_json::Value>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDetail {
     #[serde(default)]
@@ -2536,6 +2572,9 @@ pub struct ToolDetail {
     /// The last 20 Invocations, newest first (SPEC §10.4).
     #[serde(default)]
     pub recent_calls: Vec<ToolCallInfo>,
+    /// User-managed store metadata. Values are never included here.
+    #[serde(default)]
+    pub data: Vec<ToolDataNamespaceInfo>,
     /// Why the Tool needs (or may need) attention, in plain words (SPEC
     /// §10.4); empty when nothing stands out.
     #[serde(default)]
@@ -3785,6 +3824,38 @@ pub enum Request {
     },
     GetTool {
         id: String,
+    },
+    /// List namespace/key metadata and recorded writers for a Tool.
+    ListToolData {
+        id: String,
+    },
+    /// Read one value; `reveal` explicitly bypasses secret masking.
+    ShowToolData {
+        id: String,
+        namespace: String,
+        key: String,
+        #[serde(default)]
+        reveal: bool,
+    },
+    RemoveToolData {
+        id: String,
+        namespace: String,
+        key: String,
+    },
+    ClearToolData {
+        id: String,
+        namespace: String,
+        #[serde(default)]
+        acknowledge_shared: bool,
+    },
+    ExportToolData {
+        id: String,
+        namespace: String,
+    },
+    ImportToolData {
+        id: String,
+        namespace: String,
+        bundle: ToolDataBundle,
     },
     /// Run a Tool by hand with `input` (SPEC §10.4), through the usual
     /// approval path, as part of `session_id` (approvals and the

@@ -512,7 +512,7 @@ enum Cmd {
     },
     /// Tool registry inspection/transfer (SPEC §7.8, §12)
     #[command(
-        after_help = "Examples:\n  formless tools list\n  formless tools list --filter not-retired --tag work --show-pinned\n  formless tools show TOOL_NAME --json\n  formless tools show TOOL_NAME --code\n  formless tools export TOOL_NAME --output tool.json"
+        after_help = "Examples:\n  formless tools list\n  formless tools list --filter not-retired --tag work --show-pinned\n  formless tools show TOOL_NAME --json\n  formless tools show TOOL_NAME --code\n  formless tools data list TOOL_NAME --json\n  formless tools data show TOOL_NAME cursor\n  formless tools data export TOOL_NAME --output data.json\n  formless tools data import TOOL_NAME data.json"
     )]
     Tools {
         #[command(subcommand)]
@@ -915,6 +915,78 @@ enum ToolsAction {
         /// A bundle file, or an https:// URL (gists and GitHub file pages work)
         file: String,
         /// Import from a URL without asking (non-interactive use)
+        #[arg(long)]
+        yes: bool,
+    },
+    /// Inspect, export, import, or clear persistent store values
+    Data {
+        #[command(subcommand)]
+        action: ToolsDataAction,
+    },
+}
+
+#[derive(Subcommand)]
+enum ToolsDataAction {
+    /// List namespaces, keys, byte sizes, last writes, and shared writers
+    List {
+        /// Tool name or ID
+        name: String,
+        /// Limit the listing to one `tool:<id>` or `store:<name>` namespace
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Show one value; scanner matches stay masked unless --reveal is explicit
+    Show {
+        /// Tool name or ID
+        name: String,
+        key: String,
+        /// Defaults to the Tool's own namespace
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Explicitly reveal the complete value (audit logged)
+        #[arg(long)]
+        reveal: bool,
+        /// Print machine-readable JSON
+        #[arg(long)]
+        json: bool,
+    },
+    /// Delete one key
+    Rm {
+        name: String,
+        key: String,
+        #[arg(long)]
+        namespace: Option<String>,
+    },
+    /// Clear a namespace; shared clears require --acknowledge-shared
+    Clear {
+        name: String,
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Explicitly acknowledge every listed writer of a shared namespace
+        #[arg(long)]
+        acknowledge_shared: bool,
+        /// Confirm when running without a terminal
+        #[arg(long)]
+        force: bool,
+    },
+    /// Export one namespace to a new local file (existing files are not overwritten)
+    Export {
+        name: String,
+        #[arg(long)]
+        namespace: Option<String>,
+        #[arg(short, long, value_name = "FILE")]
+        output: std::path::PathBuf,
+    },
+    /// Import data from an explicitly named local file
+    Import {
+        name: String,
+        file: std::path::PathBuf,
+        #[arg(long)]
+        namespace: Option<String>,
+        /// Confirm importing these values without an interactive prompt
         #[arg(long)]
         yes: bool,
     },
@@ -8705,6 +8777,7 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
             to,
             json,
         } => cli_tool_diff::run(&paths, &name, from, to, json),
+        ToolsAction::Data { action } => tools_data_cmd(&paths, action),
         ToolsAction::Reviews { name, kind, json } => {
             description_reviews_cmd(&paths, kind, name, json)
         }
@@ -8945,6 +9018,199 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
             Ok(())
         }
     }
+}
+
+/// User-directed inspection and mutation of a Tool's persisted store data.
+fn tools_data_cmd(paths: &Paths, action: ToolsDataAction) -> Result<()> {
+    use formless_tui::client::request_once;
+    use std::io::{IsTerminal, Write};
+
+    let tool_name = match &action {
+        ToolsDataAction::List { name, .. }
+        | ToolsDataAction::Show { name, .. }
+        | ToolsDataAction::Rm { name, .. }
+        | ToolsDataAction::Clear { name, .. }
+        | ToolsDataAction::Export { name, .. }
+        | ToolsDataAction::Import { name, .. } => name,
+    };
+    let tool = find_tool(paths, tool_name)?;
+    let own_namespace = format!("tool:{}", tool.id);
+    let namespace = match &action {
+        ToolsDataAction::List { namespace, .. }
+        | ToolsDataAction::Show { namespace, .. }
+        | ToolsDataAction::Rm { namespace, .. }
+        | ToolsDataAction::Clear { namespace, .. }
+        | ToolsDataAction::Export { namespace, .. }
+        | ToolsDataAction::Import { namespace, .. } => namespace
+            .clone()
+            .unwrap_or_else(|| own_namespace.clone()),
+    };
+
+    match action {
+        ToolsDataAction::List { namespace, json } => {
+            let mut data: Vec<formless_protocol::ToolDataNamespaceInfo> =
+                serde_json::from_value(request_once(paths, Request::ListToolData { id: tool.id })?)?;
+            if let Some(namespace) = namespace {
+                data.retain(|item| item.namespace == namespace);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&data)?);
+                return Ok(());
+            }
+            if data.is_empty() {
+                println!("No Tool data namespaces.");
+            }
+            for item in data {
+                let shared = if item.shared {
+                    format!("shared; writers: {}", comparison_terminal_text(&item.writers.join(", ")))
+                } else {
+                    "Tool-owned".into()
+                };
+                println!("{} ({shared})", comparison_terminal_text(&item.namespace));
+                if item.entries.is_empty() {
+                    println!("  (empty)");
+                }
+                for entry in item.entries {
+                    println!(
+                        "  {}  {} bytes  {}",
+                        comparison_terminal_text(&entry.key),
+                        entry.bytes,
+                        comparison_terminal_text(&entry.updated_at)
+                    );
+                }
+            }
+        }
+        ToolsDataAction::Show {
+            key,
+            reveal,
+            json,
+            ..
+        } => {
+            let value: formless_protocol::ToolDataValue = serde_json::from_value(request_once(
+                paths,
+                Request::ShowToolData {
+                    id: tool.id,
+                    namespace,
+                    key,
+                    reveal,
+                },
+            )?)?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+            } else {
+                println!("{}", comparison_terminal_text(&value.value));
+                if value.masked {
+                    println!("(secret-like content masked; use --reveal to inspect the full value)");
+                }
+            }
+        }
+        ToolsDataAction::Rm { key, .. } => {
+            let result = request_once(
+                paths,
+                Request::RemoveToolData {
+                    id: tool.id,
+                    namespace,
+                    key: key.clone(),
+                },
+            )?;
+            let removed = result["removed"].as_bool().unwrap_or(false);
+            println!("{}", if removed { "Removed data key." } else { "Key did not exist." });
+        }
+        ToolsDataAction::Clear {
+            acknowledge_shared,
+            force,
+            ..
+        } => {
+            let namespaces: Vec<formless_protocol::ToolDataNamespaceInfo> = serde_json::from_value(
+                request_once(paths, Request::ListToolData { id: tool.id.clone() })?,
+            )?;
+            let info = namespaces
+                .iter()
+                .find(|item| item.namespace == namespace)
+                .with_context(|| format!("Tool has no data namespace {namespace}"))?;
+            if info.shared {
+                eprintln!(
+                    "Shared namespace {} is written by: {}",
+                    comparison_terminal_text(&info.namespace),
+                    comparison_terminal_text(&info.writers.join(", "))
+                );
+                if !acknowledge_shared {
+                    bail!("pass --acknowledge-shared to confirm clearing data for these Tools");
+                }
+            }
+            if std::io::stdin().is_terminal() {
+                if !force && !confirm(&format!(
+                    "Clear all {} key(s) in {}? [y/N] ",
+                    info.entries.len(),
+                    info.namespace
+                ))? {
+                    bail!("clear cancelled");
+                }
+            } else if !force {
+                bail!("clearing Tool data without a terminal requires --force");
+            }
+            let result = request_once(
+                paths,
+                Request::ClearToolData {
+                    id: tool.id,
+                    namespace,
+                    acknowledge_shared,
+                },
+            )?;
+            println!("Cleared {} data key(s).", result["removed"].as_u64().unwrap_or(0));
+        }
+        ToolsDataAction::Export { output, .. } => {
+            let value = request_once(
+                paths,
+                Request::ExportToolData {
+                    id: tool.id,
+                    namespace,
+                },
+            )?;
+            let bytes = serde_json::to_vec_pretty(&value)?;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&output)
+                .with_context(|| format!("create export file {}", output.display()))?;
+            if let Err(error) = file.write_all(&bytes) {
+                drop(file);
+                let _ = std::fs::remove_file(&output);
+                return Err(error).with_context(|| format!("write export file {}", output.display()));
+            }
+            println!("Exported Tool data to {}.", output.display());
+        }
+        ToolsDataAction::Import { file, yes, .. } => {
+            let metadata = std::fs::metadata(&file)
+                .with_context(|| format!("read import file {}", file.display()))?;
+            if !metadata.is_file() || metadata.len() > 6 * 1024 * 1024 {
+                bail!("Tool data import must be a regular local file no larger than 6 MiB");
+            }
+            let bytes = std::fs::read(&file)?;
+            let bundle: formless_protocol::ToolDataBundle = serde_json::from_slice(&bytes)
+                .with_context(|| format!("parse Tool data file {}", file.display()))?;
+            if !std::io::stdin().is_terminal() && !yes {
+                bail!("importing Tool data without a terminal requires --yes");
+            }
+            if !yes && !confirm(&format!(
+                "Import {} value(s) into {}? [y/N] ",
+                bundle.values.len(),
+                namespace
+            ))? {
+                bail!("import cancelled");
+            }
+            let result = request_once(
+                paths,
+                Request::ImportToolData {
+                    id: tool.id,
+                    namespace,
+                    bundle,
+                },
+            )?;
+            println!("Imported {} data value(s).", result["imported"].as_u64().unwrap_or(0));
+        }
+    }
+    Ok(())
 }
 
 /// What a fetched bundle holds, in full, before anything is imported

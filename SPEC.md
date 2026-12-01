@@ -2429,6 +2429,15 @@ pattern (§4.4).
       characters, and `list` returns at most 1000 keys.
     - Values live in the `tool_kv` table (schema v23). They are never
       exported in bundles, and purging a Tool deletes its own namespace.
+    - `formless tools data list|show|rm|clear|export|import` and the Tool
+      detail Data panels inspect and manage these values through the daemon.
+      Values are secret-scanned on display by default; revealing, exporting,
+      deleting, and importing are audit logged. Clearing a namespace does not
+      remove Tool versions, Invocations, metrics, or approvals. Shared clears
+      require explicit acknowledgement of the listed writer Tools.
+    - Data export is a separate local `formless.tool-data` file, never part of
+      Tool bundles. Import requires that explicit data file and a destination
+      namespace.
     - Smoke tests and replay use an in-memory store that is thrown away.
   - Rejected Promises still unhandled when `run` completes fail the
     Invocation with the rejection message, including floating nested calls
