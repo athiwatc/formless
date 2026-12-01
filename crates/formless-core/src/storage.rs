@@ -3118,6 +3118,47 @@ impl Store {
             .optional()?)
     }
 
+    pub(crate) fn model_comparison_context(
+        &self,
+        session_id: &str,
+    ) -> Result<(Option<i64>, Option<(i64, String)>)> {
+        let messages = self.list_messages(session_id)?;
+        let snapshot_up_to = if Self::dangling_tool_calls_in_messages(&messages)?.is_empty() {
+            None
+        } else {
+            let unfinished = messages
+                .iter()
+                .rev()
+                .find(|message| {
+                    message.role == "assistant"
+                        && message
+                            .meta
+                            .as_deref()
+                            .is_some_and(|meta| meta.contains("\"tool_calls\""))
+                })
+                .context("dangling tool calls without an assistant tool-call turn")?;
+            Some(unfinished.seq.saturating_sub(1))
+        };
+        let last_standalone_user = messages
+            .iter()
+            .rev()
+            .find(|message| {
+                if message.seq > snapshot_up_to.unwrap_or(i64::MAX)
+                    || message.role != "user"
+                    || message.generated_by.is_some()
+                {
+                    return false;
+                }
+                !message
+                    .meta
+                    .as_deref()
+                    .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                    .is_some_and(|meta| meta.get("steer").is_some_and(|steer| !steer.is_null()))
+            })
+            .map(|message| (message.seq, message.content.clone()));
+        Ok((snapshot_up_to, last_standalone_user))
+    }
+
     /// Suggest-name prompt: the latest four nonblank user rows, in transcript
     /// order. Step through a single SQL snapshot rather than materializing
     /// unrelated messages or retaining unbounded user text.
@@ -5429,6 +5470,10 @@ impl Store {
     /// result (the Run stopped mid-batch), as (call id, tool name).
     pub fn dangling_tool_calls(&self, session_id: &str) -> Result<Vec<(String, String)>> {
         let msgs = self.list_messages(session_id)?;
+        Self::dangling_tool_calls_in_messages(&msgs)
+    }
+
+    fn dangling_tool_calls_in_messages(msgs: &[MessageInfo]) -> Result<Vec<(String, String)>> {
         let Some(pos) = msgs.iter().rposition(|m| {
             m.role == "assistant"
                 && m.meta

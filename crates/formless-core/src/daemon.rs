@@ -8732,46 +8732,83 @@ impl Daemon {
         }
         let _admission = self.forecast_admission.locked();
         let _settings = self.config_guard();
+        if self.runs.locked().contains_key(session_id) {
+            return Err(RequestFailure::busy(
+                "cannot compare while the Session has an active Run; wait for it to finish",
+            )
+            .into());
+        }
         let cfg = self.config()?;
         let comparison_id = uuid::Uuid::new_v4().to_string();
-        let prepared=self.with_store(|st| {
+        let prepared = self.with_store(|st| {
             Self::ensure_session_description_trust(st, session_id)?;
-            let session=st.get_session(session_id)?.context(RequestFailure::not_found("session not found"))?;
-            let (up_to,text)=match prompt.map(|p|p.trim().to_string()).filter(|p|!p.is_empty()) {
-                Some(p)=>(None,p),
-                None=>{
-                    let (_, seq, text)=st.last_user_message(session_id)?.context("nothing to compare: give a prompt, or send a message first")?;
-                    (Some(seq-1),text)
+            let session = st
+                .get_session(session_id)?
+                .context(RequestFailure::not_found("session not found"))?;
+            let (snapshot_up_to, last_standalone_user) =
+                st.model_comparison_context(session_id)?;
+            let (up_to, text) = match prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty())
+            {
+                Some(prompt) => (snapshot_up_to, prompt),
+                None => {
+                    let (seq, text) = last_standalone_user.context(
+                        "nothing to compare: give a prompt, or send a message first",
+                    )?;
+                    (Some(seq.saturating_sub(1)), text)
                 }
             };
-            let refusal=|f:&RunForecast| anyhow::Error::new(RequestFailure::invalid(format!("Comparison not started: {} requires forecast confirmation. Batch forecast approval is not supported; review and confirm each model in an individual Session before sending. No comparison forks were created.",f.hint)));
+            let refusal = |f: &RunForecast| {
+                anyhow::Error::new(RequestFailure::invalid(format!("Comparison not started: {} requires forecast confirmation. Batch forecast approval is not supported; review and confirm each model in an individual Session before sending. No comparison forks were created.",f.hint)))
+            };
             // Build prospective forks solely in memory BEFORE any source write.
             // Keep the source mutex/config guard until the real atomic admission.
             if cfg.limits.forecast_confirm_usd.is_some() {
-                let copy=st.preview_copy()?;
+                let copy = st.preview_copy()?;
                 for model in &models {
-                    let fork=copy.fork_session(session_id,None,up_to)?.context("session not found")?;
-                    copy.set_session_model(&fork.id,Some(model.clone()),None)?;
-                    copy.append_message(&fork.id,"user",&text)?;
-                    let input=ForecastInput{session_id:Some(fork.id),..Default::default()};
-                    let selected=self.action_model(&copy,&cfg,&input)?;
-                    let f=self.forecast_estimate_selected(&copy,&cfg,&input,Some(&selected))?;
-                    if f.confirmation_required {return Err(refusal(&f));}
+                    let fork = copy
+                        .fork_session(session_id, None, up_to)?
+                        .context("session not found")?;
+                    copy.set_session_model(&fork.id, Some(model.clone()), None)?;
+                    copy.append_message(&fork.id, "user", &text)?;
+                    let input = ForecastInput {
+                        session_id: Some(fork.id),
+                        ..Default::default()
+                    };
+                    let selected = self.action_model(&copy, &cfg, &input)?;
+                    let f = self.forecast_estimate_selected(&copy, &cfg, &input, Some(&selected))?;
+                    if f.confirmation_required {
+                        return Err(refusal(&f));
+                    }
                 }
             }
             st.transaction(|st| {
-                let mut prepared=Vec::new();
+                let mut prepared = Vec::new();
                 for model in &models {
-                    let fork=st.fork_session(session_id,Some(format!("{} · compare {model}",session.name)),up_to)?.context("session not found")?;
-                    let fork=st.set_session_model(&fork.id,Some(model.clone()),None)?.context("fork disappeared")?;
-                    let message=st.append_message(&fork.id,"user",&text)?;
-                    let input=ForecastInput{session_id:Some(fork.id.clone()),..Default::default()};
-                    let selected=self.action_model(st,&cfg,&input)?;
-                    let forecast=self.forecast_estimate_selected(st,&cfg,&input,Some(&selected))?;
-                    if forecast.confirmation_required {return Err(refusal(&forecast));}
+                    let fork = st
+                        .fork_session(
+                            session_id,
+                            Some(format!("{} · compare {model}", session.name)),
+                            up_to,
+                        )?
+                        .context("session not found")?;
+                    let fork = st
+                        .set_session_model(&fork.id, Some(model.clone()), None)?
+                        .context("fork disappeared")?;
+                    let message = st.append_message(&fork.id, "user", &text)?;
+                    let input = ForecastInput {
+                        session_id: Some(fork.id.clone()),
+                        ..Default::default()
+                    };
+                    let selected = self.action_model(st, &cfg, &input)?;
+                    let forecast =
+                        self.forecast_estimate_selected(st, &cfg, &input, Some(&selected))?;
+                    if forecast.confirmation_required {
+                        return Err(refusal(&forecast));
+                    }
                     let admission = self.prepare_run_admission(st, &cfg, &fork.id, &forecast, None)?;
-                    let run=st.create_run(&fork.id)?;st.record_forecast(&run,&forecast)?;
-                    prepared.push((fork,message,run,admission,model.clone()));
+                    let run = st.create_run(&fork.id)?;
+                    st.record_forecast(&run, &forecast)?;
+                    prepared.push((fork, message, run, admission, model.clone()));
                 }
                 Ok(prepared)
             })

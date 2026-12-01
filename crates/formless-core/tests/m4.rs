@@ -3656,6 +3656,100 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
             original
         );
     }
+
+    let standalone = store
+        .append_message(&id, "user", "standalone question")
+        .unwrap();
+    store
+        .append_message_meta(
+            &id,
+            "user",
+            "steer instruction",
+            Some(json!({"steer":{"run_id":"fixture-run"}}).to_string()),
+        )
+        .unwrap();
+    c.send(compare(None)).await;
+    let results = loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event(Event::ComparisonReady {
+            session_id,
+            results,
+            ..
+        })) = serde_json::from_str::<ServerMessage>(&line)
+        {
+            assert_eq!(session_id, id);
+            break results;
+        }
+    };
+    for result in results {
+        let messages = store.list_messages(&result.session_id).unwrap();
+        assert_eq!(
+            messages
+                .iter()
+                .filter(|message| message.role == "user")
+                .last()
+                .unwrap()
+                .content,
+            standalone.content
+        );
+        assert!(!messages
+            .iter()
+            .any(|message| message.content == "steer instruction"));
+    }
+
+    store
+        .append_message_meta(
+            &id,
+            "assistant",
+            "unfinished tool-call turn",
+            Some(
+                json!({"tool_calls":[
+                    {"id":"cmp-finished-call","type":"function","function":{"name":"reader","arguments":"{}"}},
+                    {"id":"cmp-dangling-call","type":"function","function":{"name":"writer","arguments":"{}"}}
+                ]})
+                .to_string(),
+            ),
+        )
+        .unwrap();
+    store
+        .append_message_meta(
+            &id,
+            "tool",
+            "first tool result",
+            Some(json!({"tool_call_id":"cmp-finished-call"}).to_string()),
+        )
+        .unwrap();
+    c.send(compare(Some("explicit prompt".into()))).await;
+    let results = loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event(Event::ComparisonReady {
+            session_id,
+            results,
+            ..
+        })) = serde_json::from_str::<ServerMessage>(&line)
+        {
+            assert_eq!(session_id, id);
+            break results;
+        }
+    };
+    for result in results {
+        let messages = store.list_messages(&result.session_id).unwrap();
+        assert!(!messages
+            .iter()
+            .any(|message| message.content == "unfinished tool-call turn"));
+        assert!(!messages
+            .iter()
+            .any(|message| message.content == "first tool result"));
+        assert_eq!(messages.last().unwrap().content, "explicit prompt");
+    }
     server.abort();
 }
 

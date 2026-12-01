@@ -2930,11 +2930,12 @@ test('Session comparison is strict local read-only data, with honest costs and s
 });
 
 test('paid model comparison has an explicit distinct command route', async () => {
-  const calls=[];const c=setup(['compareModelsCommand'],{act:async req=>{calls.push(req);return null;},note(){},refreshSessions(){}});
+  const calls=[],notes=[];const c=setup(['compareModelsCommand'],{act:async req=>{calls.push(req);return {started:true};},note:text=>notes.push(text),refreshSessions(){}});
   await c.compareModelsCommand('cheap costly explicit prompt');
   assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{type:'compare_models',session_id:'A',models:['cheap','costly'],prompt:'explicit prompt'}]);
+  assert.ok(notes.some(text=>text.includes('shared working directory')&&text.includes('once per model')));
   assert.match(source,/name: "compare",[^\n]*run: compareSessionsCommand/);
-  assert.match(source,/name: "compare-models",[^\n]*run: compareModelsCommand/);
+  assert.match(source,/name: "compare-models",[^\n]*shared working directory[^\n]*run: compareModelsCommand/);
 });
 
 

@@ -145,3 +145,56 @@ fn comparison_attribution_tracks_the_displayed_answer_after_the_fork_prompt() {
     assert!(answer.is_empty());
     assert!(served_model.is_none());
 }
+
+#[tokio::test]
+async fn compare_models_refuses_an_active_origin_run_without_creating_forks() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let root =
+        Fixture(std::env::temp_dir().join(format!("fl-active-compare-{}", uuid::Uuid::new_v4())));
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    Config::default().save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let session = daemon
+        .with_store(|st| {
+            let session = st.create_session(Some("Active".into()))?;
+            st.append_message(&session.id, "user", "in-progress task")?;
+            Ok(session)
+        })
+        .unwrap();
+    let (steer_tx, _steer_rx) = mpsc::unbounded_channel();
+    daemon.runs.locked().insert(
+        session.id.clone(),
+        RunCtl {
+            run_id: "in-flight".into(),
+            cancel: CancellationToken::new(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            steer_tx,
+            steering: Arc::new(Default::default()),
+            retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
+        },
+    );
+
+    let before = daemon
+        .with_reader(|st| Ok((st.list_sessions()?, st.list_messages(&session.id)?)))
+        .unwrap();
+    let error = daemon
+        .handle(Request::CompareModels {
+            session_id: session.id.clone(),
+            models: vec!["alpha".into(), "beta".into()],
+            prompt: Some("compare now".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<RequestFailure>().unwrap().code,
+        codes::BUSY
+    );
+    assert!(error.to_string().contains("active Run"));
+    let after = daemon
+        .with_reader(|st| Ok((st.list_sessions()?, st.list_messages(&session.id)?)))
+        .unwrap();
+    assert_eq!(
+        before, after,
+        "a refused comparison creates no forks or messages"
+    );
+}
