@@ -105,7 +105,7 @@ pub fn tr_format(template: &'static str, values: &[&str]) -> String {
     formless_protocol::fill_display_template(tr(template), values)
 }
 
-pub fn activity_label(label: &str) -> String {
+pub fn activity_label(label: &str, answering: bool) -> String {
     if let Some(tool) = label.strip_prefix("running ") {
         tr_format("running {}", &[tool])
     } else if let Some(tool) = label.strip_prefix("step mode: waiting before ") {
@@ -118,7 +118,7 @@ pub fn activity_label(label: &str) -> String {
         }
     } else if let Some(rest) = label.strip_prefix("sub-agent step ") {
         if let Some((step, detail)) = rest.split_once(": ") {
-            let detail = if detail == "answering" {
+            let detail = if answering && detail == "answering" {
                 tr_str("answering")
             } else {
                 detail.to_string()
@@ -251,12 +251,10 @@ const TH: &[(&str, &str)] = &[
     ("{}m ago", "{} นาทีที่แล้ว"),
     ("{}h ago", "{} ชม.ที่แล้ว"),
     ("{}d ago", "{} วันที่แล้ว"),
+    ("just now", "เมื่อกี้"),
     ("running {}", "กำลังทำงาน {}"),
     ("pulling {}: {}", "กำลังดึง {}: {}"),
-    (
-        "step mode: waiting before {}",
-        "โหมดทีละขั้น: รอก่อนเรียก {}",
-    ),
+    ("step mode: waiting before {}", "โหมดทีละขั้น: รอก่อนเรียก {}"),
     ("sub-agent step {}", "ตัวแทนย่อย ขั้นที่ {}"),
     ("sub-agent step {}: {}", "ตัวแทนย่อย ขั้นที่ {}: {}"),
     ("reconnecting to the daemon…", "กำลังเชื่อมต่อเดมอนใหม่…"),
@@ -271,7 +269,7 @@ const TH: &[(&str, &str)] = &[
     // Common command descriptions.
     (
         "start a new Session, optionally from a template",
-        "เริ่มเซสชันใหม่ (จากเทมเพลต NAME)",
+        "เริ่มเซสชันใหม่ (เลือกจากเทมเพลตได้)",
     ),
     ("list and switch Sessions", "ดูและสลับเซสชัน"),
     ("fork the current Session", "แยกเซสชันปัจจุบัน"),
@@ -469,6 +467,7 @@ mod tests {
         assert_eq!(resolve("th"), Lang::Th);
         assert_eq!(resolve("en"), Lang::En);
         assert_eq!(resolve("th-TH"), Lang::Th);
+        assert_eq!(resolve(" th-TH "), Lang::Th);
         assert_eq!(resolve("th_TH.UTF-8"), Lang::Th);
         assert_eq!(resolve("en-US"), Lang::En);
         assert_eq!(resolve("en_US.UTF-8"), Lang::En);
@@ -485,9 +484,9 @@ mod tests {
     fn positional_templates_translate_relative_times_and_activity_labels() {
         with_lang(Lang::Th, || {
             assert_eq!(tr_format("{}m ago", &["45"]), "45 นาทีที่แล้ว");
-            assert_eq!(activity_label("running build"), "กำลังทำงาน build");
+            assert_eq!(activity_label("running build", false), "กำลังทำงาน build");
             assert_eq!(
-                activity_label("pulling ollama: downloading 42%"),
+                activity_label("pulling ollama: downloading 42%", false),
                 "กำลังดึง ollama: downloading 42%"
             );
             assert_eq!(
@@ -498,15 +497,19 @@ mod tests {
                 "ไม่มีข้อมูลความคืบหน้าการดาวน์โหลด ollama; ใช้ /models เพื่อตรวจสอบโมเดลที่ติดตั้ง"
             );
             assert_eq!(
-                activity_label("sub-agent step 2: answering"),
+                activity_label("sub-agent step 2: answering", true),
                 "ตัวแทนย่อย ขั้นที่ 2: กำลังตอบ"
             );
             assert_eq!(
-                activity_label("sub-agent step 2: run_tool"),
+                activity_label("sub-agent step 2: run_tool", false),
                 "ตัวแทนย่อย ขั้นที่ 2: run_tool"
             );
             assert_eq!(
-                activity_label("step mode: waiting before shell"),
+                activity_label("sub-agent step 2: answering", false),
+                "ตัวแทนย่อย ขั้นที่ 2: answering"
+            );
+            assert_eq!(
+                activity_label("step mode: waiting before shell", false),
                 "โหมดทีละขั้น: รอก่อนเรียก shell"
             );
             assert_eq!(

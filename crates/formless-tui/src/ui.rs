@@ -5,8 +5,8 @@ use chrono::{DateTime, Local, Utc};
 use ratatui::prelude::*;
 use ratatui::widgets::{Block, BorderType, Borders};
 
-use crate::i18n::{tr, tr_format};
 use super::{bold_fg, fg};
+use crate::i18n::{tr, tr_format};
 
 /// Rounded, titled panel used by every view.
 pub(crate) fn panel<'a>(title: impl Into<Line<'a>>, color: bool, border: Color) -> Block<'a> {
@@ -326,6 +326,9 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         assert_eq!(relative_time("2026-10-21T11:59:30Z", now), "just now");
+        crate::i18n::with_lang(crate::i18n::Lang::Th, || {
+            assert_eq!(relative_time("2026-10-21T11:59:30Z", now), "เมื่อกี้");
+        });
         assert_eq!(relative_time("2026-10-21T11:15:00Z", now), "45m ago");
         assert_eq!(relative_time("2026-10-21T09:00:00Z", now), "3h ago");
         assert_eq!(relative_time("2026-10-19T12:00:00Z", now), "2d ago");
