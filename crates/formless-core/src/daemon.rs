@@ -5358,7 +5358,7 @@ impl Daemon {
                         .ok_or_else(|| anyhow!("namespace not found"))?;
                     if info.shared && !acknowledge_shared {
                         anyhow::bail!(
-                            "clearing shared namespace {} requires acknowledging recorded writers: {}; possible legacy writers: {}",
+                            "clearing shared namespace {} requires acknowledging recorded writers: {}; possible legacy writers (declared capability only): {}",
                             info.namespace,
                             info.writers.join(", "),
                             info.potential_writers.join(", ")

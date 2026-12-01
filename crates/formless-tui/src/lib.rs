@@ -3977,18 +3977,7 @@ impl App {
                                     self.description_editor_observed =
                                         Some((d.tool.id.clone(), d.tool.current_version));
                                 }
-                                if self.tool_detail.as_ref().map(|o| &o.tool.id) != Some(&d.tool.id)
-                                {
-                                    self.call_idx = None;
-                                    self.tool_data_idx = 0;
-                                    self.tool_data_namespace_idx = 0;
-                                    self.tool_data_arm = None;
-                                }
-                                self.tool_data_namespace_idx = self
-                                    .tool_data_namespace_idx
-                                    .min(d.data.len().saturating_sub(1));
-                                self.tool_detail = Some(d);
-                                self.tool_data_idx = self.tool_data_idx.min(self.tool_data_len());
+                                self.replace_tool_detail(d);
                             }
                         }
                         Pending::ToolDataShow => {
@@ -10145,9 +10134,6 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
-        if key.kind == KeyEventKind::Repeat && matches!(key.code, KeyCode::Char('V' | 'r' | 'C')) {
-            return;
-        }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
@@ -10912,6 +10898,13 @@ impl App {
                 KeyCode::Esc => self.view = View::Chat,
                 _ => {}
             },
+            View::Tools
+                if key.kind == KeyEventKind::Repeat
+                    && matches!(key.code, KeyCode::Char('V' | 'r' | 'C'))
+                    && self.editor.is_none()
+                    && self.pager.is_none()
+                    && self.wizard.is_none()
+                    && self.tool_data_target().is_some() => {}
             View::Tools => match key.code {
                 KeyCode::Up => self.tool_idx = self.tool_idx.saturating_sub(1),
                 KeyCode::Down => {
@@ -10994,15 +10987,19 @@ impl App {
                         };
                     }
                     self.tool_data_arm = None;
-                    if let Some((namespace, _, _, _, _)) = self.tool_data_target() {
-                        if let Some(index) = self.tool_detail.as_ref().and_then(|detail| {
-                            detail
-                                .data
-                                .iter()
-                                .position(|item| item.namespace == namespace)
-                        }) {
-                            self.tool_data_namespace_idx = index;
-                        }
+                    let selected_namespace = self.tool_detail.as_ref().and_then(|detail| {
+                        let mut remaining = self.tool_data_idx;
+                        detail.data.iter().position(|namespace| {
+                            if remaining < namespace.entries.len() {
+                                true
+                            } else {
+                                remaining -= namespace.entries.len();
+                                false
+                            }
+                        })
+                    });
+                    if let Some(index) = selected_namespace {
+                        self.tool_data_namespace_idx = index;
                     }
                 }
                 KeyCode::Char('m') => {
@@ -11065,7 +11062,7 @@ impl App {
                         self.notes.push(match action {
                             'v' => format!("secret scan is bypassed only for this reveal; press V again for {} / {}", namespace, data_key),
                             'r' => format!("press r again to delete {} / {}", namespace, data_key),
-                            _ if shared => format!("recorded writers: {}; possible legacy writers: {}; press C again to clear {} and acknowledge them", writers.join(", "), potential_writers.join(", "), namespace),
+                            _ if shared => format!("recorded writers: {}; possible legacy writers (declared capability only): {}; press C again to clear {} and acknowledge them", writers.join(", "), potential_writers.join(", "), namespace),
                             _ => format!("press C again to clear Tool data in {}", namespace),
                         });
                         return;
@@ -16574,39 +16571,93 @@ impl App {
         });
     }
 
-    /// The recent call selected in the open Tool's detail.
+    fn replace_tool_detail(&mut self, detail: ToolDetail) {
+        let same_tool = self
+            .tool_detail
+            .as_ref()
+            .is_some_and(|current| current.tool.id == detail.tool.id);
+        let selection = same_tool
+            .then(|| self.tool_data_target())
+            .flatten()
+            .map(|(namespace, key, _, _, _)| (namespace, key));
+        if same_tool {
+            self.restore_tool_data_selection(&detail, selection);
+        } else {
+            self.call_idx = None;
+            self.tool_data_idx = 0;
+            self.tool_data_namespace_idx = 0;
+            self.tool_data_arm = None;
+        }
+        self.tool_detail = Some(detail);
+        self.tool_data_idx = self.tool_data_idx.min(self.tool_data_len());
+    }
+
+    fn restore_tool_data_selection(
+        &mut self,
+        detail: &ToolDetail,
+        selection: Option<(String, String)>,
+    ) {
+        let namespace_index = selection
+            .as_ref()
+            .and_then(|(name, _)| detail.data.iter().position(|item| &item.namespace == name))
+            .unwrap_or(self.tool_data_namespace_idx)
+            .min(detail.data.len().saturating_sub(1));
+        let total = detail
+            .data
+            .iter()
+            .map(|item| item.entries.len())
+            .sum::<usize>();
+        let Some(namespace) = detail.data.get(namespace_index) else {
+            self.tool_data_namespace_idx = 0;
+            self.tool_data_idx = 0;
+            return;
+        };
+        let start = detail.data[..namespace_index]
+            .iter()
+            .map(|item| item.entries.len())
+            .sum::<usize>();
+        let key_index = selection
+            .as_ref()
+            .and_then(|(name, key)| {
+                if name == &namespace.namespace && !key.is_empty() {
+                    namespace.entries.iter().position(|entry| entry.key == *key)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(0)
+            .min(namespace.entries.len().saturating_sub(1));
+        self.tool_data_namespace_idx = namespace_index;
+        self.tool_data_idx = if namespace.entries.is_empty() {
+            total
+        } else {
+            start + key_index
+        };
+    }
+
+    /// The selected Tool data namespace and key in the open detail.
     fn tool_data_target(&self) -> Option<(String, String, bool, Vec<String>, Vec<String>)> {
         let detail = self.tool_detail.as_ref()?;
         if self.selected_tool().map(|tool| tool.id.as_str()) != Some(detail.tool.id.as_str()) {
             return None;
         }
-        let mut index = self.tool_data_idx;
-        for namespace in &detail.data {
-            for entry in &namespace.entries {
-                if index == 0 {
-                    return Some((
-                        namespace.namespace.clone(),
-                        entry.key.clone(),
-                        namespace.shared,
-                        namespace.writers.clone(),
-                        namespace.potential_writers.clone(),
-                    ));
-                }
-                index -= 1;
-            }
-        }
-        detail
-            .data
-            .get(self.tool_data_namespace_idx)
-            .map(|namespace| {
-                (
-                    namespace.namespace.clone(),
-                    String::new(),
-                    namespace.shared,
-                    namespace.writers.clone(),
-                    namespace.potential_writers.clone(),
-                )
-            })
+        let namespace = detail.data.get(self.tool_data_namespace_idx)?;
+        let start = detail.data[..self.tool_data_namespace_idx]
+            .iter()
+            .map(|item| item.entries.len())
+            .sum::<usize>();
+        let local_index = self.tool_data_idx.saturating_sub(start);
+        Some((
+            namespace.namespace.clone(),
+            namespace
+                .entries
+                .get(local_index)
+                .map(|entry| entry.key.clone())
+                .unwrap_or_default(),
+            namespace.shared,
+            namespace.writers.clone(),
+            namespace.potential_writers.clone(),
+        ))
     }
 
     fn tool_data_len(&self) -> usize {
@@ -19535,7 +19586,7 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                 for (namespace_idx, namespace) in d.data.iter().enumerate() {
                     let shared = if namespace.shared {
                         format!(
-                            "shared · recorded writers: {} · possible legacy writers: {}",
+                            "shared · recorded writers: {} · possible legacy writers (declared capability only): {}",
                             namespace.writers.join(", "),
                             namespace.potential_writers.join(", ")
                         )
@@ -33562,6 +33613,20 @@ mod tests {
     }
 
     #[test]
+    fn tool_data_repeat_guard_preserves_repeated_chat_letters() {
+        let mut app = test_app();
+        app.view = View::Chat;
+        for character in ['r', 'V', 'C'] {
+            app.key(KeyEvent::new_with_kind(
+                KeyCode::Char(character),
+                KeyModifiers::NONE,
+                KeyEventKind::Repeat,
+            ));
+        }
+        assert_eq!(&*app.input, "rVC");
+    }
+
+    #[test]
     fn queue_keys_work_without_the_kitty_protocol() {
         let k = |code, m| KeyEvent::new(code, m);
         assert!(is_queue_key(&k(KeyCode::Enter, KeyModifiers::CONTROL)));
@@ -34127,7 +34192,7 @@ mod tests {
         assert!(screen.contains("store:team"), "{screen}");
         assert!(screen.contains("recorded writers: reader"), "{screen}");
         assert!(
-            screen.contains("possible legacy writers: possible-reader"),
+            screen.contains("possible legacy writers (declared capability only): possible-reader"),
             "{screen}"
         );
         assert!(screen.contains("cursor"), "{screen}");
@@ -34183,7 +34248,7 @@ mod tests {
             .notes
             .last()
             .unwrap()
-            .contains("possible legacy writers: possible-reader"));
+            .contains("possible legacy writers (declared capability only): possible-reader"));
         app.key(KeyEvent::new_with_kind(
             KeyCode::Char('C'),
             KeyModifiers::NONE,
@@ -34214,6 +34279,54 @@ mod tests {
         app.view = View::Tools;
         app.key(key(KeyCode::Char('u')));
         assert!(matches!(app.import_mode, Some(ImportKind::ToolData)));
+    }
+
+    #[test]
+    fn tool_data_selection_survives_import_refresh_for_empty_own_namespace() {
+        let mut app = test_app();
+        app.view = View::Tools;
+        let mut detail = description_fixture_detail();
+        let own_namespace = format!("tool:{}", detail.tool.id);
+        detail.data = vec![
+            formless_protocol::ToolDataNamespaceInfo {
+                namespace: own_namespace.clone(),
+                shared: false,
+                writers: vec![],
+                potential_writers: vec![],
+                entries: vec![],
+            },
+            formless_protocol::ToolDataNamespaceInfo {
+                namespace: "store:team".into(),
+                shared: true,
+                writers: vec!["shared".into()],
+                potential_writers: vec![],
+                entries: vec![formless_protocol::ToolDataEntryInfo {
+                    key: "cursor".into(),
+                    bytes: 12,
+                    updated_at: "2026-01-01T00:00:00Z".into(),
+                }],
+            },
+        ];
+        app.tools = vec![detail.tool.clone()];
+        app.tool_detail = Some(detail.clone());
+        app.tool_data_namespace_idx = 0;
+        app.tool_data_idx = 1;
+        let before = app.tool_data_target().unwrap();
+        assert_eq!(before.0, own_namespace);
+        assert!(before.1.is_empty());
+
+        detail.data[0]
+            .entries
+            .push(formless_protocol::ToolDataEntryInfo {
+                key: "imported".into(),
+                bytes: 8,
+                updated_at: "2026-01-02T00:00:00Z".into(),
+            });
+        app.replace_tool_detail(detail);
+        let after = app.tool_data_target().unwrap();
+        assert_eq!(after.0, own_namespace);
+        assert_eq!(after.1, "imported");
+        assert_eq!(app.tool_data_idx, 0);
     }
 
     pub(super) fn description_fixture_detail() -> ToolDetail {

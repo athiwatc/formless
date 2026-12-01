@@ -9078,7 +9078,7 @@ fn tools_data_cmd(paths: &Paths, action: ToolsDataAction) -> Result<()> {
             for item in data {
                 let shared = if item.shared {
                     format!(
-                        "shared; recorded writers: {}; possible legacy writers: {}",
+                        "shared; recorded writers: {}; possible legacy writers (declared capability only): {}",
                         comparison_terminal_text(&item.writers.join(", ")),
                         comparison_terminal_text(&item.potential_writers.join(", "))
                     )
@@ -9159,7 +9159,7 @@ fn tools_data_cmd(paths: &Paths, action: ToolsDataAction) -> Result<()> {
                 .with_context(|| format!("Tool has no data namespace {namespace}"))?;
             if info.shared {
                 eprintln!(
-                    "Shared namespace {} has recorded writers: {}; possible legacy writers: {}",
+                    "Shared namespace {} has recorded writers: {}; possible legacy writers (declared capability only): {}",
                     comparison_terminal_text(&info.namespace),
                     comparison_terminal_text(&info.writers.join(", ")),
                     comparison_terminal_text(&info.potential_writers.join(", "))

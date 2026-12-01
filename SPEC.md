@@ -2445,8 +2445,10 @@ pattern (§4.4).
     - Tool-data RPCs use the normal tagged request envelope:
       `list_tool_data{id}` returns namespace descriptors
       `{namespace,shared,writers,potential_writers,entries}`; `writers` are
-      recorded successful writers and `potential_writers` are current grants
-      without a recorded write. `show_tool_data{id,namespace,key,reveal}`
+      recorded successful writers and `potential_writers` are Tools whose
+      declared store capability matches without a recorded write (possible
+      legacy writers; writes are unconfirmed, not an approval status).
+      `show_tool_data{id,namespace,key,reveal}`
       returns `{value,masked,revealed}` and `reveal` defaults to `false` when
       omitted. `remove_tool_data{id,namespace,key}` returns `{removed}`.
       `clear_tool_data{id,namespace,acknowledge_shared}` returns `{removed}`;
