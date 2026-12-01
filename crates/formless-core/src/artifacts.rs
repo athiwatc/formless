@@ -313,16 +313,6 @@ fn settle_emit_with(
     }
 }
 
-/// Move a finished emit file out of [`emitting_dir`] into `dir`.
-pub fn settle_emit(dir: &std::path::Path, path: &std::path::Path) -> Result<std::path::PathBuf> {
-    settle_emit_with(
-        dir,
-        path,
-        |from, to| std::fs::rename(from, to),
-        |from, to| std::fs::copy(from, to),
-    )
-}
-
 /// An inactive, unregistered emit file this old is considered abandoned.
 const EMIT_ABANDONED: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
