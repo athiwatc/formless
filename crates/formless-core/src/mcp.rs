@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{oneshot, Mutex};
 
+use crate::auth::OAuthTokenFailure;
 use crate::config::{McpCfg, McpServerCfg};
 use crate::{Paths, Store};
 
@@ -145,11 +146,20 @@ impl fmt::Display for McpRequestFailure {
 impl std::error::Error for McpRequestFailure {}
 
 fn refresh_request_failure(server: &str, status: u16, error: anyhow::Error) -> anyhow::Error {
-    if error.chain().any(|cause| {
+    let auth_required = error
+        .downcast_ref::<McpRequestFailure>()
+        .is_some_and(|failure| failure.auth_required)
+        || error.chain().any(|cause| {
+            cause
+                .downcast_ref::<McpRequestFailure>()
+                .is_some_and(|failure| failure.auth_required)
+        });
+    let token_status = error.chain().find_map(|cause| {
         cause
-            .downcast_ref::<McpRequestFailure>()
-            .is_some_and(|failure| failure.auth_required)
-    }) {
+            .downcast_ref::<OAuthTokenFailure>()
+            .map(|failure| failure.http_status)
+    });
+    if auth_required {
         McpRequestFailure {
             message: format!(
                 "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
@@ -158,6 +168,12 @@ fn refresh_request_failure(server: &str, status: u16, error: anyhow::Error) -> a
             auth_required: true,
         }
         .into()
+    } else if let Some(http_status) = token_status {
+        error.context(McpRequestFailure {
+            message: format!("refresh MCP login for '{server}' failed"),
+            http_status: Some(http_status),
+            auth_required: false,
+        })
     } else {
         error.context(format!("refresh MCP login for '{server}' failed"))
     }
@@ -861,6 +877,10 @@ pub struct McpServerError {
 fn request_failure(error: &anyhow::Error) -> (Option<u16>, bool) {
     let mut http_status = None;
     let mut auth_required = false;
+    if let Some(failure) = error.downcast_ref::<McpRequestFailure>() {
+        http_status = http_status.or(failure.http_status);
+        auth_required |= failure.auth_required;
+    }
     for cause in error.chain() {
         if let Some(failure) = cause.downcast_ref::<McpRequestFailure>() {
             http_status = http_status.or(failure.http_status);
@@ -875,6 +895,12 @@ fn request_failure(error: &anyhow::Error) -> (Option<u16>, bool) {
         }
     }
     (http_status, auth_required)
+}
+
+fn connection_config_identity(config: &McpServerCfg) -> McpServerCfg {
+    let mut identity = config.clone();
+    identity.disabled_tools.clear();
+    identity
 }
 
 impl Manager {
@@ -938,13 +964,16 @@ impl Manager {
     pub async fn reconcile_config(&self, cfg: &McpCfg) -> bool {
         let changed_servers = {
             let mut configs = self.configs.locked();
+            let current = cfg
+                .servers
+                .iter()
+                .map(|(name, server)| (name.clone(), connection_config_identity(server)))
+                .collect::<HashMap<_, _>>();
             let changed = configs
                 .iter()
-                .filter_map(|(name, old)| {
-                    (cfg.servers.get(name) != Some(old)).then_some(name.clone())
-                })
+                .filter_map(|(name, old)| (current.get(name) != Some(old)).then_some(name.clone()))
                 .chain(
-                    cfg.servers
+                    current
                         .keys()
                         .filter(|name| !configs.contains_key(*name))
                         .cloned(),
@@ -952,12 +981,8 @@ impl Manager {
                 .collect::<std::collections::BTreeSet<_>>()
                 .into_iter()
                 .collect::<Vec<_>>();
+            *configs = current;
             if !changed.is_empty() {
-                *configs = cfg
-                    .servers
-                    .iter()
-                    .map(|(name, server)| (name.clone(), server.clone()))
-                    .collect();
                 self.config_changed.store(true, Ordering::SeqCst);
             }
             changed
@@ -1326,6 +1351,23 @@ mod state_regression_tests {
         assert_eq!(request_failure(&transient_error), (None, false));
     }
 
+    #[test]
+    fn refresh_failure_preserves_token_endpoint_http_status() {
+        let error = refresh_request_failure(
+            "server",
+            401,
+            OAuthTokenFailure::new(
+                Some("temporarily_unavailable".into()),
+                503,
+                "token service unavailable",
+            )
+            .into(),
+        );
+
+        assert_eq!(request_failure(&error), (Some(503), false));
+        assert!(format!("{error:#}").contains("token service unavailable"));
+    }
+
     #[tokio::test]
     async fn config_identity_change_stops_connection_and_clears_error() {
         let manager = Manager::default();
@@ -1355,6 +1397,40 @@ mod state_regression_tests {
         assert!(!conn.is_alive());
         assert!(manager.last_error("server").is_none());
         assert!(manager.take_config_changed());
+    }
+
+    #[tokio::test]
+    async fn tool_filter_change_keeps_connection_and_error() {
+        let manager = Manager::default();
+        let mut cfg = McpCfg::default();
+        cfg.servers.insert(
+            "server".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url: "http://one.example/mcp".into(),
+                ..Default::default()
+            },
+        );
+        manager.reconcile_config(&cfg).await;
+        manager.take_config_changed();
+
+        let conn = legacy_connection(true);
+        manager
+            .conns
+            .lock()
+            .await
+            .insert("server".into(), conn.clone());
+        manager.set_error("server", Some("old failure".into()));
+        cfg.servers
+            .get_mut("server")
+            .unwrap()
+            .disabled_tools
+            .push("search".into());
+
+        assert!(!manager.reconcile_config(&cfg).await);
+        assert!(conn.is_alive());
+        assert_eq!(manager.last_error("server").as_deref(), Some("old failure"));
+        assert!(!manager.take_config_changed());
     }
 
     #[tokio::test]

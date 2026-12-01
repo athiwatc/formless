@@ -970,13 +970,15 @@ pub fn logout_provider(paths: &Paths, cfg: &ProviderCfg) -> Vec<String> {
 #[derive(Debug)]
 pub(crate) struct OAuthTokenFailure {
     pub code: Option<String>,
+    pub http_status: u16,
     message: String,
 }
 
 impl OAuthTokenFailure {
-    pub(crate) fn new(code: Option<String>, message: impl Into<String>) -> Self {
+    pub(crate) fn new(code: Option<String>, http_status: u16, message: impl Into<String>) -> Self {
         Self {
             code,
+            http_status,
             message: message.into(),
         }
     }
@@ -1071,7 +1073,7 @@ async fn token_request(
         } else {
             format!("OAuth token endpoint returned {status}: {detail}")
         };
-        return Err(OAuthTokenFailure::new(code, message).into());
+        return Err(OAuthTokenFailure::new(code, status.as_u16(), message).into());
     }
     let value: Value =
         serde_json::from_slice(&body).context("OAuth token response is not valid JSON")?;

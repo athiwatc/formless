@@ -420,10 +420,12 @@ mod refresh_failure_tests {
     fn only_structured_invalid_grant_requires_reauthorization() {
         let invalid_grant = anyhow::Error::new(OAuthTokenFailure::new(
             Some("invalid_grant".into()),
+            400,
             "refresh token rejected",
         ));
         let transient = anyhow::Error::new(OAuthTokenFailure::new(
             Some("temporarily_unavailable".into()),
+            503,
             "token service unavailable",
         ));
 
