@@ -506,7 +506,7 @@ async fn response_failed_http_200_preserves_rate_limit_classification() {
     assert!(result.is_err());
     let error = result.unwrap_err().to_string();
     assert!(
-        error.contains("response.failed (429): upstream rejected"),
+        error.contains("response.failed (rate_limit_exceeded): upstream rejected"),
         "{error}"
     );
     call.finish(crate::routing_observation::Outcome::Neutral(
