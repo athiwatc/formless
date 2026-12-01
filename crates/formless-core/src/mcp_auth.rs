@@ -5,7 +5,7 @@
 //! server like the provider's (keychain + `0600` file), refreshed with
 //! rotation, and never shown to the model or Tools.
 
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{anyhow, Context, Result};
 use serde_json::{json, Value};
 
 use crate::auth::{
@@ -13,6 +13,7 @@ use crate::auth::{
     save_named_secret, OAuthTokens,
 };
 use crate::config::{AuthCfg, McpServerCfg};
+use crate::mcp::McpRequestFailure;
 use crate::Paths;
 
 fn secret_name(server: &str) -> String {
@@ -124,10 +125,11 @@ pub async fn bearer(paths: &Paths, server: &str, server_url: &str) -> Result<Opt
     };
     let about = about_from_record(&rec);
     if !about.server_url.is_empty() && about.server_url != server_url {
-        bail!(
+        return Err(McpRequestFailure::authentication(format!(
             "the stored login for MCP server '{server}' was made for {}, not {server_url}: run `formless mcp login {server}`",
             about.server_url
-        );
+        ))
+        .into());
     }
     let tokens: OAuthTokens = serde_json::from_value(rec["tokens"].clone())?;
     if !tokens.is_expired(now_epoch()) {
@@ -141,6 +143,10 @@ fn refresh_lock() -> &'static tokio::sync::Mutex<()> {
     LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
 }
 
+fn refresh_requires_login(error: &anyhow::Error) -> bool {
+    crate::auth::oauth_error_code(error).as_deref() == Some("invalid_grant")
+}
+
 /// Refresh the stored tokens now (e.g. after a 401). Serialised within
 /// this process and across processes; a token another caller already
 /// replaced is used as is (#865).
@@ -149,17 +155,34 @@ pub async fn refresh(paths: &Paths, server: &str) -> Result<String> {
         .and_then(|r| r["tokens"]["access_token"].as_str().map(str::to_string));
     let _guard = refresh_lock().lock().await;
     let _file = crate::auth::refresh_file_lock(paths, &format!("mcp-{server}")).await?;
-    let rec = load_named_secret(paths, &secret_name(server)).with_context(|| {
-        format!("MCP server '{server}' needs authorization: run `formless mcp login {server}`")
+    let rec = load_named_secret(paths, &secret_name(server)).ok_or_else(|| {
+        anyhow::Error::new(McpRequestFailure::authentication(format!(
+            "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
+        )))
     })?;
     let tokens: OAuthTokens = serde_json::from_value(rec["tokens"].clone())?;
     if before.as_deref() != Some(tokens.access_token.as_str()) && !tokens.is_expired(now_epoch()) {
         return Ok(tokens.access_token);
     }
     let auth = auth_from_record(&rec);
-    let fresh = refresh_tokens(&auth, &tokens).await.with_context(|| {
-        format!("refresh MCP login for '{server}' (run `formless mcp login {server}` again)")
-    })?;
+    if tokens.refresh_token.as_deref().is_none_or(str::is_empty) {
+        return Err(McpRequestFailure::authentication(format!(
+            "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
+        ))
+        .into());
+    }
+    let fresh = match refresh_tokens(&auth, &tokens).await {
+        Ok(fresh) => fresh,
+        Err(error) if refresh_requires_login(&error) => {
+            return Err(McpRequestFailure::authentication(format!(
+                "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
+            ))
+            .into());
+        }
+        Err(error) => {
+            return Err(error).with_context(|| format!("refresh MCP login for '{server}'"));
+        }
+    };
     save_named_secret(
         paths,
         &secret_name(server),
@@ -386,4 +409,26 @@ fn login_flow<F: FnMut(&str)>(
     )?;
     about.redirect_port = seen_port;
     Ok((tokens, used))
+}
+
+#[cfg(test)]
+mod refresh_failure_tests {
+    use super::refresh_requires_login;
+    use crate::auth::OAuthTokenFailure;
+
+    #[test]
+    fn only_structured_invalid_grant_requires_reauthorization() {
+        let invalid_grant = anyhow::Error::new(OAuthTokenFailure::new(
+            Some("invalid_grant".into()),
+            "refresh token rejected",
+        ));
+        let transient = anyhow::Error::new(OAuthTokenFailure::new(
+            Some("temporarily_unavailable".into()),
+            "token service unavailable",
+        ));
+
+        assert!(refresh_requires_login(&invalid_grant));
+        assert!(!refresh_requires_login(&transient));
+        assert!(!refresh_requires_login(&anyhow::anyhow!("invalid_grant")));
+    }
 }

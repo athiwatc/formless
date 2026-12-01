@@ -16185,6 +16185,8 @@ impl Daemon {
                 let tool = crate::mcp::server_tool_name(&ver.code)
                     .unwrap_or_default()
                     .to_string();
+                let previous_error = self.mcp.last_error_details(&server);
+                let previous_running = self.mcp.is_running(&server).await;
                 let call = self
                     .mcp
                     .call(&self.paths, &cfg.mcp, &server, &tool, input.clone());
@@ -16200,6 +16202,8 @@ impl Daemon {
                             .map_err(|e| ("mcp-tool-error", e)),
                     },
                 };
+                self.broadcast_mcp_state_change(&server, previous_error, previous_running)
+                    .await;
                 let elapsed = dur(&started);
                 let ok = outcome.is_ok();
                 let (status, tag, out, err) = match &outcome {
@@ -17060,15 +17064,21 @@ impl Daemon {
     /// it current (`tools/list_changed`) and stop idle servers.
     async fn mcp_loop(self: Arc<Self>) {
         if let Ok(cfg) = self.config() {
+            self.mcp.reconcile_config(&cfg.mcp).await;
             for name in cfg.mcp.servers.keys() {
                 if let Err(e) = self.sync_mcp_server(&cfg, name).await {
                     tracing::warn!("MCP server '{name}': {e}");
                 }
             }
+            if self.mcp.take_config_changed() {
+                self.broadcast(Event::McpServersChanged);
+            }
         }
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             let Ok(cfg) = self.config() else { continue };
+            let changed_config = self.mcp.reconcile_config(&cfg.mcp).await;
+            let changed_config = self.mcp.take_config_changed() || changed_config;
             // Only running servers can announce changes; idle ones are
             // never started just to check.
             let changed_servers = self.mcp.changed_servers().await;
@@ -17079,7 +17089,7 @@ impl Daemon {
                 }
             }
             let reaped = self.mcp.reap_idle_changed(cfg.mcp.idle_secs).await;
-            if refreshed || reaped {
+            if refreshed || reaped || changed_config {
                 self.broadcast(Event::McpServersChanged);
             }
         }
@@ -17292,6 +17302,10 @@ impl Daemon {
     /// Configured MCP servers with their live state.
     async fn mcp_servers(&self) -> Result<Vec<McpServerInfo>> {
         let cfg = self.config()?;
+        self.mcp.reconcile_config(&cfg.mcp).await;
+        if self.mcp.take_config_changed() {
+            self.broadcast(Event::McpServersChanged);
+        }
         let tools = self.with_reader(|st| st.list_tools(false))?;
         let mut out = Vec::new();
         for (name, s) in &cfg.mcp.servers {
@@ -17325,6 +17339,19 @@ impl Daemon {
             info.state = mcp_state(info).to_string();
         }
         Ok(out)
+    }
+
+    async fn broadcast_mcp_state_change(
+        &self,
+        server: &str,
+        previous_error: Option<crate::mcp::McpServerError>,
+        previous_running: bool,
+    ) {
+        if previous_error != self.mcp.last_error_details(server)
+            || previous_running != self.mcp.is_running(server).await
+        {
+            self.broadcast(Event::McpServersChanged);
+        }
     }
 
     /// Fetch one server's tool list and mirror it into the registry
@@ -18362,10 +18389,10 @@ fn mcp_state(s: &McpServerInfo) -> &'static str {
         "auth needed"
     } else if s.last_error.is_some() {
         "failed"
-    } else if s.transport == "http" && !s.logged_in {
-        "auth needed"
     } else if s.running {
         "ready"
+    } else if s.transport == "http" && !s.logged_in {
+        "auth needed"
     } else {
         "idle"
     }
@@ -18373,7 +18400,7 @@ fn mcp_state(s: &McpServerInfo) -> &'static str {
 
 #[cfg(test)]
 mod mcp_state_tests {
-    use super::mcp_state;
+    use super::{mcp_state, Daemon, Event, EventFilter, Paths, ServerMessage, Subscriber};
     use anyhow::anyhow;
     use formless_protocol::McpServerInfo;
 
@@ -18417,9 +18444,45 @@ mod mcp_state_tests {
 
         assert_eq!(mcp_state(&server("http")), "auth needed");
 
+        let mut static_header = server("http");
+        static_header.running = true;
+        assert_eq!(mcp_state(&static_header), "ready");
+
         let mut remote_failure = server("http");
         remote_failure.last_error = Some("server unavailable".into());
         assert_eq!(mcp_state(&remote_failure), "failed");
+    }
+
+    #[tokio::test]
+    async fn tool_call_state_change_notifies_subscribers() {
+        let base = std::env::temp_dir().join(format!("fl-mcp-events-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        let daemon = Daemon::new(paths).unwrap();
+        let (tx, mut events) = tokio::sync::mpsc::channel(2);
+        daemon.subs.lock().unwrap().push(Subscriber {
+            conn: 1,
+            tx: tx.into(),
+            filter: std::sync::Arc::new(std::sync::Mutex::new(EventFilter::default())),
+            kick: tokio_util::sync::CancellationToken::new(),
+            gaps: Default::default(),
+        });
+
+        daemon
+            .broadcast_mcp_state_change("server", None, false)
+            .await;
+        assert!(events.try_recv().is_err());
+
+        daemon.mcp.set_error("server", Some("tool failed".into()));
+        daemon
+            .broadcast_mcp_state_change("server", None, false)
+            .await;
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            ServerMessage::Event(Event::McpServersChanged)
+        ));
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
     }
 
     #[tokio::test]

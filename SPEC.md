@@ -2696,9 +2696,10 @@ None ship by default (principle 1).
   `last_error_at` is the Unix timestamp in seconds;
   `last_error_http_status` records an HTTP failure status and
   `last_error_requires_auth` records a structured authentication error.
-  Config changes stop the server and clear its error; errors are also
-  cleared on idle reaping or a subsequent successful sync/call. Error
-  text does not determine the state.
+  Config changes or explicit stops clear the error. A dead connection is
+  reaped immediately, but its fresh error remains visible until the idle
+  interval expires; a successful sync/call also clears it. Error text does
+  not determine the state.
   `McpServerLog {name, lines?}` returns the end of the server's stderr
   log (`formless mcp log NAME`, TUI `/mcp log NAME` in the pager, web Log
   button); the web shows Login (the `formless mcp login` command) only for

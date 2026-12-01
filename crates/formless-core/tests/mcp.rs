@@ -1234,6 +1234,19 @@ async fn mcp_calls_are_measured_with_error_classes() {
             .await;
         assert!(out.contains("it broke"), "{out}");
     }
+    let servers = daemon
+        .handle(formless_protocol::Request::ListMcpServers)
+        .await
+        .unwrap();
+    let fake = servers
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|server| server["name"] == "fake")
+        .unwrap();
+    assert_eq!(fake["state"], "failed");
+    assert!(fake["last_error"].as_str().unwrap().contains("it broke"));
+    assert!(fake["last_error_at"].as_u64().is_some());
     let fails = store.recent_failures(&boom.id, 10).unwrap();
     assert!(fails.iter().all(|f| f.1 == "mcp-tool-error"), "{fails:?}");
     let found: Value = serde_json::from_str(
