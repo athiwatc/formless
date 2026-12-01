@@ -2166,50 +2166,50 @@ impl Daemon {
     where
         F: FnOnce() -> Value + Send + 'static,
     {
-        let mut sample = Some(sample);
+        self.cached_resources_with_interval(RESOURCE_CACHE_INTERVAL, sample)
+            .await
+    }
+
+    async fn cached_resources_with_interval<F>(
+        self: &Arc<Self>,
+        interval: std::time::Duration,
+        sample: F,
+    ) -> Value
+    where
+        F: FnOnce() -> Value + Send + 'static,
+    {
         loop {
             let mut changed = self.resource_cache_changed.subscribe();
             let mut cache = self.resource_cache.lock().await;
-            if cache.sampling {
+            if cache.sampled_at.is_some_and(|at| at.elapsed() < interval) {
                 if let Some(resources) = &cache.resources {
                     return resources.clone();
                 }
+            }
+            if cache.sampling {
                 drop(cache);
                 let _ = changed.changed().await;
                 continue;
             }
-            if cache
-                .sampled_at
-                .is_some_and(|at| at.elapsed() < RESOURCE_CACHE_INTERVAL)
-            {
-                if let Some(resources) = &cache.resources {
-                    return resources.clone();
-                }
-            }
 
             cache.sampling = true;
-            let stale = cache.resources.clone();
             let state = Arc::clone(&self.resource_cache);
             let sender = self.resource_cache_changed.clone();
-            let sample = sample.take().expect("resource sample starts once");
             drop(cache);
 
-            tokio::spawn(async move {
+            let refresh = tokio::spawn(async move {
                 let resources = tokio::task::spawn_blocking(sample)
                     .await
                     .unwrap_or_else(|_| json!({}));
                 let mut cache = state.lock().await;
-                cache.resources = Some(resources);
+                cache.resources = Some(resources.clone());
                 cache.sampled_at = Some(std::time::Instant::now());
                 cache.sampling = false;
                 drop(cache);
                 sender.send_replace(());
+                resources
             });
-
-            if let Some(resources) = stale {
-                return resources;
-            }
-            let _ = changed.changed().await;
+            return refresh.await.unwrap_or_else(|_| json!({}));
         }
     }
 

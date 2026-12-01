@@ -113,21 +113,70 @@ async fn cached_status_samples_are_shared_and_do_not_block_other_requests() {
     assert_eq!(samples.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-    let mut changed = daemon.resource_cache_changed.subscribe();
-    let refresh_samples = std::sync::Arc::clone(&samples);
-    let stale = daemon
-        .cached_resources_with(move || {
-            refresh_samples.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            serde_json::json!({"sample": 2})
-        })
-        .await;
-    assert_eq!(stale["sample"], 1);
-    changed.changed().await.unwrap();
+    let (a, b, c, d) = tokio::join!(
+        daemon.cached_resources_with({
+            let samples = std::sync::Arc::clone(&samples);
+            move || {
+                samples.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                serde_json::json!({"sample": 2})
+            }
+        }),
+        daemon.cached_resources_with({
+            let samples = std::sync::Arc::clone(&samples);
+            move || {
+                samples.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                serde_json::json!({"sample": 99})
+            }
+        }),
+        daemon.cached_resources_with({
+            let samples = std::sync::Arc::clone(&samples);
+            move || {
+                samples.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                serde_json::json!({"sample": 99})
+            }
+        }),
+        daemon.cached_resources_with({
+            let samples = std::sync::Arc::clone(&samples);
+            move || {
+                samples.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                serde_json::json!({"sample": 99})
+            }
+        }),
+    );
+    for result in [&a, &b, &c, &d] {
+        assert_eq!(result["sample"], 2);
+    }
+    assert_eq!(samples.load(std::sync::atomic::Ordering::SeqCst), 2);
+
     let refreshed = daemon
         .cached_resources_with(|| panic!("fresh resource sample should be reused"))
         .await;
     assert_eq!(refreshed["sample"], 2);
     assert_eq!(samples.load(std::sync::atomic::Ordering::SeqCst), 2);
+
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn expired_resource_waiter_does_not_reuse_its_sampler() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let root = std::env::temp_dir().join(format!("fl-status-expired-{}", uuid::Uuid::new_v4()));
+    let paths = Paths::from_dirs(root.join("d"), root.join("c")).unwrap();
+    let daemon = std::sync::Arc::new(Daemon::new(paths).unwrap());
+    let samples = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let refresh_samples = std::sync::Arc::clone(&samples);
+    let result = daemon
+        .cached_resources_with_interval(std::time::Duration::ZERO, move || {
+            refresh_samples.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            serde_json::json!({"sample": 1})
+        })
+        .await;
+
+    assert_eq!(result["sample"], 1);
+    assert_eq!(samples.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     drop(daemon);
     let _ = std::fs::remove_dir_all(root);
