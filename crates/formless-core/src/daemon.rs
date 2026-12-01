@@ -8529,7 +8529,13 @@ impl Daemon {
                             session_id,
                             "tool",
                             &truncated_call_message(&tc.name),
-                            Some(tool_result_meta(&tc.id, &tc.name, true, None)),
+                            Some(Self::tool_result_meta_with_status(
+                                &tc.id,
+                                &tc.name,
+                                true,
+                                None,
+                                "not_run_truncated",
+                            )?),
                         )
                     })?;
                     self.broadcast(Event::MessageAppended {
@@ -8657,6 +8663,7 @@ impl Daemon {
                             &tc.name,
                             is_error,
                             Some(elapsed_ms),
+                            skipped.contains(&tc.id).then_some("skipped"),
                         )?),
                     )
                 })?;
@@ -8986,12 +8993,21 @@ impl Daemon {
         decisions: &HashMap<String, String>,
     ) -> Result<()> {
         for tc in calls {
-            let text = if skipped.contains(&tc.id) {
-                "skipped: the user chose not to run this call (step mode). Continue without its result, or ask them."
+            let (text, result_status) = if skipped.contains(&tc.id) {
+                (
+                    "skipped: the user chose not to run this call (step mode). Continue without its result, or ask them.",
+                    "skipped",
+                )
             } else if decisions.contains_key(&tc.id) {
-                "not run (interrupted): the Run was interrupted before this decided call started."
+                (
+                    "not run (interrupted): the Run was interrupted before this decided call started.",
+                    "not_run_interrupted",
+                )
             } else {
-                "not run (interrupted before a decision): the Run stopped before this call was decided."
+                (
+                    "not run (interrupted before a decision): the Run stopped before this call was decided.",
+                    "interrupted_before_decision",
+                )
             };
             let msg = self.with_store(|st| {
                 st.append_message_meta(
@@ -8999,7 +9015,14 @@ impl Daemon {
                     "tool",
                     text,
                     Some(Self::data_meta(
-                        st, session_id, run_id, &tc.id, &tc.name, true, None,
+                        st,
+                        session_id,
+                        run_id,
+                        &tc.id,
+                        &tc.name,
+                        true,
+                        None,
+                        Some(result_status),
                     )?),
                 )
             })?;
@@ -16036,12 +16059,29 @@ impl Daemon {
         name: &str,
         error: bool,
         elapsed_ms: Option<u64>,
+        result_status: Option<&str>,
     ) -> Result<String> {
         let mut meta: Value =
             serde_json::from_str(&tool_result_meta(call, name, error, elapsed_ms))?;
+        if let Some(result_status) = result_status {
+            meta["result_status"] = json!(result_status);
+        }
         let (source, origins) = Self::result_sources(st, session, run, call, name)?;
         meta["data_source_tool"] = json!(source);
         meta["data_origins"] = json!(origins);
+        Ok(meta.to_string())
+    }
+
+    fn tool_result_meta_with_status(
+        call: &str,
+        name: &str,
+        error: bool,
+        elapsed_ms: Option<u64>,
+        result_status: &str,
+    ) -> Result<String> {
+        let mut meta: Value =
+            serde_json::from_str(&tool_result_meta(call, name, error, elapsed_ms))?;
+        meta["result_status"] = json!(result_status);
         Ok(meta.to_string())
     }
 

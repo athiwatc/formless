@@ -4145,19 +4145,26 @@
       payload(f.arguments || ""));
   }
   function toolResultChip(content, meta) {
-    // The daemon stores the error outcome separately from arbitrary output.
-    // Older or incomplete transcripts may not carry a recorded failure.
-    let failed = false;
+    // The daemon records non-execution outcomes separately from output.
+    // Older or incomplete transcripts may only carry is_error.
     let resultMeta = {};
     try {
       const parsed = JSON.parse(meta || "{}");
       if (parsed && typeof parsed === "object") resultMeta = parsed;
-      failed = resultMeta.is_error === true;
     } catch (_) {}
+    const resultStatus = ({
+      completed: "done",
+      failed: "failed",
+      skipped: "skipped",
+      not_run_interrupted: "not run (interrupted)",
+      interrupted_before_decision: "not decided (interrupted)",
+      not_run_truncated: "not run (truncated arguments)",
+    })[resultMeta.result_status];
+    const failed = resultStatus === "failed" || (!resultStatus && resultMeta.is_error === true);
     const name = typeof resultMeta.name === "string" ? resultMeta.name : "";
     const duration = Number.isFinite(resultMeta.elapsed_ms) && resultMeta.elapsed_ms >= 0
       ? recordedDuration(resultMeta.elapsed_ms) : "";
-    const status = failed ? "failed" : "done";
+    const status = resultStatus || (failed ? "failed" : "done");
     const label = [name || "Tool", status, duration && "duration " + duration].filter(Boolean).join(" · ");
     const lines = logicalLineCount(content);
     const refs = artifactRefs(content);

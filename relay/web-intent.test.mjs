@@ -1185,6 +1185,35 @@ function node(tag, attrs, ...children) {
 }
 const all = (n) => typeof n === 'object' && n ? [n, ...n.children.flatMap(all)] : [];
 const plainText = n => typeof n === 'string' ? n : (n?.children || []).map(plainText).join('');
+test('reloaded tool results retain distinct collapsed outcome labels', () => {
+  const c = setup(['toolResultChip'], {
+    h: node,
+    recordedDuration: () => '',
+    logicalLineCount: () => 1,
+    artifactRefs: () => [],
+    payload: content => node('pre', {}, content),
+    truncate: content => content,
+  });
+  const readLabel = message => {
+    const chip = c.toolResultChip(message.content, message.meta);
+    const summary = chip.children[0];
+    const title = summary.children.find(child => child?.attrs?.class === 'tname');
+    return { label: title.children[1], className: chip.attrs.class };
+  };
+  const results = [
+    [{ result_status: 'skipped', is_error: true }, 'echo · skipped', false],
+    [{ result_status: 'not_run_interrupted', is_error: true }, 'echo · not run (interrupted)', false],
+    [{ result_status: 'interrupted_before_decision', is_error: true }, 'echo · not decided (interrupted)', false],
+    [{ result_status: 'not_run_truncated', is_error: true }, 'echo · not run (truncated arguments)', false],
+    [{ is_error: true }, 'echo · failed', true],
+  ];
+  for (const [meta, expected, failed] of results) {
+    const message = { role: 'tool', content: 'persisted result', meta: JSON.stringify({ name: 'echo', ...meta }) };
+    const rendered = readLabel(message);
+    assert.equal(rendered.label, expected);
+    assert.equal(rendered.className.includes('failed'), failed);
+  }
+});
 test('steering marks update from unrecorded to joined step without reloading the view', async () => {
   const transcript = node('div');
   let editedSnapshot = [];

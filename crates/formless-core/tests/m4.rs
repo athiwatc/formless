@@ -3281,6 +3281,19 @@ async fn step_mode_pauses_edits_and_skips_calls() {
         .collect();
     assert!(tool[0].contains('5'), "edited arguments ran: {tool:?}");
     assert!(tool[1].contains("skipped"), "{tool:?}");
+    let skipped = msgs
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| {
+            message["role"] == "tool"
+                && message["content"]
+                    .as_str()
+                    .is_some_and(|content| content.starts_with("skipped:"))
+        })
+        .unwrap();
+    let skipped_meta: Value = serde_json::from_str(skipped["meta"].as_str().unwrap()).unwrap();
+    assert_eq!(skipped_meta["result_status"], "skipped");
     // The stored call carries the edited arguments too.
     let call = msgs
         .as_array()
@@ -3522,6 +3535,21 @@ async fn interrupting_a_later_step_persists_earlier_decisions_without_dispatchin
             .unwrap()
             .contains("interrupted before a decision"),
         "{results:?}"
+    );
+    let result_statuses: Vec<_> = results
+        .iter()
+        .map(|message| {
+            let meta: Value = serde_json::from_str(message["meta"].as_str().unwrap()).unwrap();
+            meta["result_status"].as_str().unwrap().to_string()
+        })
+        .collect();
+    assert_eq!(
+        result_statuses,
+        [
+            "not_run_interrupted",
+            "skipped",
+            "interrupted_before_decision"
+        ]
     );
     server.abort();
 }
