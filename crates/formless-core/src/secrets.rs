@@ -317,21 +317,38 @@ pub fn redact(text: &str) -> (String, Option<&'static str>) {
     (result, kind)
 }
 
+fn contextual_credential(contexts: &[String], value: &str) -> Option<&'static str> {
+    contexts.iter().rev().find_map(|context| {
+        let (_, kind) = redact(&format!("{context}: {value}"));
+        (kind == Some("credential")).then_some("credential")
+    })
+}
+
 fn redact_json_value(
     value: &mut serde_json::Value,
+    contexts: &mut Vec<String>,
     kind: &mut Option<&'static str>,
 ) -> std::result::Result<(), ()> {
     match value {
         serde_json::Value::String(text) => {
             let (redacted, found) = redact(text);
-            *text = redacted;
+            let contextual = if found.is_none() {
+                contextual_credential(contexts, text)
+            } else {
+                None
+            };
+            *text = if contextual.is_some() {
+                MARK.into()
+            } else {
+                redacted
+            };
             if kind.is_none() {
-                *kind = found;
+                *kind = contextual.or(found);
             }
         }
         serde_json::Value::Array(values) => {
             for value in values {
-                redact_json_value(value, kind)?;
+                redact_json_value(value, contexts, kind)?;
             }
         }
         serde_json::Value::Object(values) => {
@@ -341,9 +358,20 @@ fn redact_json_value(
                 if kind.is_none() {
                     *kind = found;
                 }
-                redact_json_value(&mut value, kind)?;
+                contexts.push(key);
+                redact_json_value(&mut value, contexts, kind)?;
+                contexts.pop();
                 if values.insert(redacted_key, value).is_some() {
                     return Err(());
+                }
+            }
+        }
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) | serde_json::Value::Null => {
+            let serialized = value.to_string();
+            if let Some(contextual) = contextual_credential(contexts, &serialized) {
+                *value = serde_json::Value::String(MARK.into());
+                if kind.is_none() {
+                    *kind = Some(contextual);
                 }
             }
         }
@@ -357,7 +385,7 @@ pub fn redact_json(text: &str) -> (String, Option<&'static str>) {
         return (MARK.into(), Some("unsafe JSON preview"));
     };
     let mut kind = None;
-    if redact_json_value(&mut value, &mut kind).is_err() {
+    if redact_json_value(&mut value, &mut Vec::new(), &mut kind).is_err() {
         return (MARK.into(), kind.or(Some("unsafe JSON preview")));
     }
     let Ok(preview) = serde_json::to_string(&value) else {
@@ -425,6 +453,28 @@ mod tests {
         assert_eq!(
             redact_json(r#"{"bad":\u0067}"#),
             ("[REDACTED]".into(), Some("unsafe JSON preview"))
+        );
+    }
+
+    #[test]
+    fn contextual_credentials_are_redacted_across_nested_json_fields() {
+        let source = r#"{"password":"opaque","safe":"ordinary","nested":[{"credentials":{"password":"nested-opaque"}},{"\u0070assword":"escaped-opaque"}]}"#;
+        let (preview, kind) = redact_json(source);
+        let value: serde_json::Value = serde_json::from_str(&preview).unwrap();
+        assert_eq!(kind, Some("credential"));
+        assert_eq!(value["password"], "[REDACTED]");
+        assert_eq!(value["safe"], "ordinary");
+        assert_eq!(value["nested"][0]["credentials"]["password"], "[REDACTED]");
+        assert_eq!(value["nested"][1]["password"], "[REDACTED]");
+    }
+
+    #[test]
+    fn colliding_redacted_json_keys_fail_closed() {
+        let collision =
+            r#"{"ghp_abcdefghijklmnopqrstuvwxyz0123456789":"first","[REDACTED]":"second"}"#;
+        assert_eq!(
+            redact_json(collision),
+            ("[REDACTED]".into(), Some("GitHub token"))
         );
     }
 

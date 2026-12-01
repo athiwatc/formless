@@ -498,7 +498,7 @@ async fn tool_data_protocol_masks_values_audits_mutations_and_keeps_bundles_sepa
         .unwrap();
     assert_eq!(removed["removed"], true);
 
-    let escaped_payload = r#"{"payload":"\u0067hp_abcdefghijklmnopqrstuvwxyz0123456789","safe":"ordinary","wide":9007199254740993}"#;
+    let escaped_payload = r#"{"payload":"\u0067hp_abcdefghijklmnopqrstuvwxyz0123456789","password":"opaque","safe":"ordinary","wide":9007199254740993,"nested":[{"credentials":{"password":"nested-opaque"}},{"\u0070assword":"escaped-opaque"}]}"#;
     let escaped_bundle = formless_protocol::ToolDataBundle {
         format: "formless.tool-data".into(),
         version: 2,
@@ -531,10 +531,31 @@ async fn tool_data_protocol_masks_values_audits_mutations_and_keeps_bundles_sepa
     assert!(escaped_masked.masked);
     let escaped_preview: serde_json::Value = serde_json::from_str(&escaped_masked.value).unwrap();
     assert_eq!(escaped_preview["payload"], "[REDACTED]");
+    assert_eq!(escaped_preview["password"], "[REDACTED]");
     assert_eq!(escaped_preview["safe"], "ordinary");
     assert_eq!(escaped_preview["wide"], 9007199254740993u64);
+    assert_eq!(
+        escaped_preview["nested"][0]["credentials"]["password"],
+        "[REDACTED]"
+    );
+    assert_eq!(escaped_preview["nested"][1]["password"], "[REDACTED]");
     assert!(escaped_masked.value.contains("9007199254740993"));
     assert!(!escaped_masked.value.contains(fixture_token));
+    let escaped_revealed: formless_protocol::ToolDataValue = serde_json::from_value(
+        daemon
+            .handle(formless_protocol::Request::ShowToolData {
+                id: id.clone(),
+                namespace: "store:team".into(),
+                key: "escaped_payload".into(),
+                reveal: true,
+            })
+            .await
+            .unwrap(),
+    )
+    .unwrap();
+    assert!(escaped_revealed.revealed);
+    assert!(!escaped_revealed.masked);
+    assert_eq!(escaped_revealed.value, escaped_payload);
     let escaped_export: formless_protocol::ToolDataBundle = serde_json::from_value(
         daemon
             .handle(formless_protocol::Request::ExportToolData {
