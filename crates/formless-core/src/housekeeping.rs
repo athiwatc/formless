@@ -390,8 +390,7 @@ fn backup_stamp() -> String {
 pub fn backup(paths: &Paths, store: &Store, keep: usize) -> Result<PathBuf> {
     let dest = backup_destination(paths)?;
     store.backup_into(&dest)?;
-    crate::backup_verification::verify(paths, &dest)
-        .context("verify new backup before retention")?;
+    verify_backup_snapshot(paths, &dest)?;
     finish_backup(paths, store, keep, dest)
 }
 
@@ -406,9 +405,27 @@ fn create_backup_snapshot_with_compactor(
 ) -> Result<PathBuf> {
     let dest = backup_destination(paths)?;
     source.backup_incrementally_into(&dest, compact)?;
-    crate::backup_verification::verify(paths, &dest)
-        .context("verify new backup before retention")?;
+    verify_backup_snapshot(paths, &dest)?;
     Ok(dest)
+}
+
+fn verify_backup_snapshot(paths: &Paths, dest: &Path) -> Result<()> {
+    if let Err(error) = crate::backup_verification::verify(paths, dest)
+        .context("verify new backup before retention")
+    {
+        if let Err(cleanup_error) = crate::backup_verification::remove_copy(paths, dest) {
+            tracing::warn!(
+                "could not remove unverified backup {}: {cleanup_error:#}",
+                dest.display()
+            );
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", dest.display()));
+            let _ = std::fs::remove_file(sidecar);
+        }
+        return Err(error);
+    }
+    Ok(())
 }
 
 pub(crate) fn finish_backup(
@@ -967,6 +984,30 @@ mod tests {
         assert!(copy.get_session(&session.id).unwrap().is_some());
 
         drop(copy);
+        drop(store);
+        drop(fixture);
+    }
+
+    #[test]
+    fn unverified_snapshot_is_discarded_without_replacing_last_backup() {
+        let (fixture, paths) = Fixture::new();
+        let store = Store::open(&paths.db_file()).unwrap();
+        store
+            .create_session(Some("verification failure fixture".into()))
+            .unwrap();
+        let previous = create_backup_snapshot(&paths, &store).unwrap();
+        assert!(crate::backup_verification::verified(&paths, &previous).is_some());
+
+        let failed = create_backup_snapshot_with_compactor(&paths, &store, |dest| {
+            std::fs::write(dest, b"not a SQLite database")?;
+            Ok(())
+        });
+        assert!(failed.is_err(), "corrupted copy should fail verification");
+
+        let (last, _) = last_backup(&paths).expect("previous verified backup remains");
+        assert_eq!(last, previous);
+        assert_eq!(list_backups(&paths), vec![previous]);
+
         drop(store);
         drop(fixture);
     }

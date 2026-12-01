@@ -3824,6 +3824,10 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
   backup API from a reader connection to
   `<data>/backups/formless-<UTC time>.db`, keeping `daemon.backups_keep`
   (7; 0 = none); the snapshot phase does not hold the writer Store mutex.
+  The destination is compacted off the live writer on a best-effort basis;
+  after compaction failure, the copy is retained only if normal verification
+  succeeds. Verification failure discards that candidate and preserves older
+  backups.
   Automatic backups are checked hourly when the newest is a day old. An
   overdue startup backup gets a short grace bounded by the configured idle
   timeout, then retries; a `BUSY` deferral retries after the smaller of ten
