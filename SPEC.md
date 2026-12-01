@@ -5968,8 +5968,9 @@ previous headless Run's Session.
 - `formless tools list|show|run|export|import …` — registry inspection,
   direct runs and transfer.
   - `formless tools failures` lists normalized failure signatures and their
-    affected-Tool Invocation history. --signature ID --offset N retrieves a
-    page of up to 100 Invocations; pass the printed event-ID cursor to continue.
+    affected-Tool Invocation history. `--signature ID --cursor EVENT_ID`
+    retrieves a page of up to 100 Invocations; pass the printed event-ID cursor
+    to continue.
   - `show NAME [--json]` prints the description, Capabilities, memory,
     stats, attention reasons, versions and schemas.
   - `run NAME --input JSON [--yes] [--session ID]` runs the Tool through
