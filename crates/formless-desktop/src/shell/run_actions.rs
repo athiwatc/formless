@@ -462,12 +462,14 @@ impl Shell {
             return;
         }
         match event {
-            Event::ProviderStalled { run_id, idle_secs, .. } => {
-                let retrying = self
-                    .run_actions
-                    .activity
-                    .as_ref()
-                    .is_some_and(|(_, active_run, text)| {
+            Event::ProviderStalled {
+                run_id, idle_secs, ..
+            } => {
+                let retrying =
+                    self.run_actions
+                        .activity
+                        .as_ref()
+                        .is_some_and(|(_, active_run, text)| {
                         active_run == &run_id && text.starts_with("Provider retrying ·")
                     });
                 if !retrying {
@@ -478,9 +480,25 @@ impl Shell {
                 let model = if model.is_empty() { String::new() } else { format!(" · failed model {model}") };
                 self.run_actions.activity = Some((owner, run_id, format!("Provider retrying · {attempt}/{max_attempts}{model} · wait {wait_secs}s · {}", crate::questions::preview(&reason, 300))));
             }
-            Event::CompactionNotice { summary_preview, .. } => {
+            Event::CompactionNotice {
+                summary_preview, ..
+            } => {
+                if self
+                    .run_actions
+                    .activity
+                    .as_ref()
+                    .is_some_and(|(_, _, text)| text.starts_with("Provider retrying ·"))
+                {
+                    self.run_actions.activity = None;
+                }
                 self.run_actions.context = None;
-                self.run_actions.notice = Some((owner, format!("Compaction complete · {}", crate::questions::preview(&summary_preview, 500))));
+                self.run_actions.notice = Some((
+                    owner,
+                    format!(
+                        "Compaction complete · {}",
+                        crate::questions::preview(&summary_preview, 500)
+                    ),
+                ));
             },
             Event::Note { text, .. } if text.starts_with("compaction failed:") => self.run_actions.notice = Some((owner, crate::questions::preview(&text, 500))),
             Event::RunUsage { run_id, usage, .. } => {
