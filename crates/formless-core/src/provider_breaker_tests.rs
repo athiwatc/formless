@@ -130,6 +130,15 @@ fn numeric_stream_codes_share_retry_breaker_and_routing_classification() {
 }
 
 #[test]
+fn responses_failure_does_not_retry_unknown_parameter_from_message_keywords() {
+    for message in ["unknown timeout parameter", "unknown rate limit parameter"] {
+        let failure =
+            json!({"type":"error","error":{"code":"unknown_parameter","message":message}});
+        assert!(!responses_failure(&failure).0, "{failure}");
+    }
+}
+
+#[test]
 fn breaker_identity_normalizes_urls_and_separates_credentials_and_names() {
     let _env = crate::credential_env::EnvGuard::isolated();
     let a = Provider::new(config("HTTPS://Example.COM:443/v1/"), "k".into()).unwrap();
@@ -570,7 +579,7 @@ async fn numeric_too_many_requests_retries_and_records_rate_limit() {
             let counted = counted.clone();
             async move {
                 let event = if counted.fetch_add(1, Ordering::SeqCst) == 0 {
-                    json!({"type":"error","error":{"code":429,"type":"too_many_requests","message":"opaque rate limit"}})
+                    json!({"type":"error","error":{"code":429,"type":"too_many_requests","message":"opaque upstream failure"}})
                 } else {
                     json!({"type":"response.completed","response":{"status":"completed","output_text":"recovered"}})
                 };

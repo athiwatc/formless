@@ -1133,7 +1133,7 @@ pub fn responses_failure(v: &Value) -> (bool, String) {
     let code = provider_error_code(err).unwrap_or_else(|| "unknown".into());
     let message = err["message"].as_str().unwrap_or("no message");
     let retryable = matches!(
-        stream_routing_neutral(&code, message),
+        stream_routing_neutral(&code, ""),
         crate::routing_observation::Neutral::RateLimit
             | crate::routing_observation::Neutral::Server
             | crate::routing_observation::Neutral::Network
