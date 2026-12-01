@@ -774,9 +774,9 @@ fn auto_skills_are_measured_and_retired() {
     for n in ["idle-skill", "bad-skill", "user-skill"] {
         store.set_skill_enabled(n, true).unwrap();
     }
-    // bad-skill: loaded in 2 Runs, one completed, one interrupted.
+    // bad-skill: one of two finished Runs completed successfully.
     let session = store.create_session(None).unwrap().id;
-    for status in ["completed", "interrupted"] {
+    for status in ["completed", "failed"] {
         let run = store.create_run(&session).unwrap();
         store.set_run_status(&run, status).unwrap();
         store
@@ -795,7 +795,7 @@ fn auto_skills_are_measured_and_retired() {
     let bad = store.get_skill("bad-skill").unwrap().unwrap();
     assert_eq!(
         bad.retire_reason.as_deref(),
-        Some("unhelpful: 1 of 2 Runs that loaded it completed")
+        Some("unhelpful: 1 of 2 finished Runs that loaded it completed without follow-up")
     );
     // A cutoff in the future: idle-skill was never loaded; user skills are
     // never auto-retired.
@@ -813,6 +813,92 @@ fn auto_skills_are_measured_and_retired() {
     let updated = install_text(&paths, &store, &md("bad-skill"), "auto", "auto").unwrap();
     assert_eq!(updated.version, 2);
     assert!(!updated.retired && updated.retire_reason.is_none());
+}
+
+#[test]
+fn auto_skill_retirement_judges_finished_runs_and_counts_followups_as_failures() {
+    use formless_core::skills::install_text;
+    let (_fixture, paths) = temp_paths("retire-unfinished");
+    let store = Store::open(&paths.db_file()).unwrap();
+    let md = |n: &str| format!("---\nname: {n}\ndescription: d\n---\nbody\n");
+    for name in ["mostly-unfinished", "too-few-finished", "unhelpful-mixed"] {
+        install_text(&paths, &store, &md(name), "auto", "auto").unwrap();
+        store.set_skill_enabled(name, true).unwrap();
+    }
+    let session = store.create_session(None).unwrap().id;
+    for (name, statuses) in [
+        (
+            "mostly-unfinished",
+            vec![
+                ("completed", false),
+                ("completed", false),
+                ("completed", false),
+                ("completed", false),
+                ("completed", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("running", false),
+                ("paused", false),
+                ("abandoned", false),
+            ],
+        ),
+        (
+            "too-few-finished",
+            vec![
+                ("failed", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("running", false),
+            ],
+        ),
+        (
+            "unhelpful-mixed",
+            vec![
+                ("completed", false),
+                ("completed", true),
+                ("failed", false),
+                ("failed", false),
+                ("failed", false),
+                ("failed", false),
+                ("interrupted", false),
+                ("running", false),
+                ("paused", false),
+                ("abandoned", false),
+            ],
+        ),
+    ] {
+        for (status, corrective_followup) in statuses {
+            let run = store.create_run(&session).unwrap();
+            if status != "running" {
+                store.set_run_status(&run, status).unwrap();
+            }
+            store.record_skill_load(name, &session, &run).unwrap();
+            if corrective_followup {
+                store.mark_last_run_followup(&session, "corrected").unwrap();
+            }
+        }
+    }
+
+    assert_eq!(
+        store.retire_auto_skills(None, 0.5, 5).unwrap(),
+        vec!["unhelpful-mixed".to_string()]
+    );
+    for name in ["mostly-unfinished", "too-few-finished"] {
+        let skill = store.get_skill(name).unwrap().unwrap();
+        assert!(!skill.retired, "{name} should remain active");
+        assert!(skill.retire_reason.is_none());
+    }
+    let unhelpful = store.get_skill("unhelpful-mixed").unwrap().unwrap();
+    assert!(unhelpful.retired && !unhelpful.enabled);
+    assert_eq!(
+        unhelpful.retire_reason.as_deref(),
+        Some("unhelpful: 1 of 6 finished Runs that loaded it completed without follow-up")
+    );
 }
 
 #[tokio::test]
