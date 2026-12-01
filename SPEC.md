@@ -3481,19 +3481,24 @@ such as `read_file`, `read_text_file` and `file_read`.
   connection, so Settings reports the attached daemon's mode. Until the
   reply arrives the mode is shown as unknown. The web already reconnects
   on its own.
-- **Resource use.** `Status` returns version and health fields without
-  measuring resource use. `StatusResources` explicitly requests the same
-  status envelope plus `resources`: daemon memory (RSS), CPU % and CPU time
-  (from `ps`), database and artifact sizes, pending Invocations and uptime.
-  `cpu_percent` is the lifetime average reported by `ps`, not current
-  utilization; all three status views label it as a lifetime average. The
-  process fields `memory_bytes`, `cpu_percent` and `cpu_time` are best-effort
-  on Unix: if `ps` cannot be started or produces no usable row, they are
-  absent, and unparseable numeric values are `null`; Windows returns no
-  process fields. The other resource fields are available on both. Session
-  totals use `COUNT(*)`, and artifact totals use `COUNT(*)` and
-  `SUM()` rather than loading the rows. `formless daemon status` prints these
-  details (`--json` for everything), the TUI's `/status` and the web's
+- **Resource use.** `Status` returns version and health fields with cached
+  `resources`: daemon memory (RSS), CPU % and CPU time (from `ps`), database
+  and artifact sizes, pending Invocations and uptime. The daemon refreshes
+  this snapshot at most once per second; concurrent polls share an in-flight
+  sample.
+  `cpu_percent` is not current or interval utilization. The accompanying
+  `cpu_percent_semantics` value identifies the daemon's `ps` convention:
+  `lifetime_average` on Linux (procps `ps` divides CPU time by elapsed process
+  lifetime), `decaying_average` on macOS (Darwin `ps` averages over up to a
+  minute of previous real time), and `best_effort` on other Unix systems.
+  The CLI, TUI and web label the value from this metadata; missing or unknown
+  metadata is shown as best-effort. `memory_bytes`, `cpu_percent` and
+  `cpu_time` are best-effort on Unix: if `ps` cannot be started or produces no
+  usable row, they are absent, and unparseable numeric values are `null`;
+  Windows returns no process fields. The other resource fields are available
+  on both. Session totals use `COUNT(*)`, and artifact totals use `COUNT(*)`
+  and `SUM()` rather than loading the rows. `formless daemon status` prints
+  these details (`--json` for everything), the TUI's `/status` and the web's
   `/status` show them.
 
 ### 9.2 Concurrency

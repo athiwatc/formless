@@ -3438,9 +3438,13 @@ fn print_daemon_status(v: &serde_json::Value) {
         );
     }
     if r["memory_bytes"].is_u64() {
+        let cpu_semantics = formless_core::housekeeping::cpu_percent_semantics_label(
+            r["cpu_percent_semantics"].as_str(),
+        );
         println!(
-            "memory:      {}  ·  cpu lifetime average {}% (total {})",
+            "memory:      {}  ·  CPU {} {}% (total {})",
             b("memory_bytes"),
+            cpu_semantics,
             r["cpu_percent"]
                 .as_f64()
                 .map_or("?".into(), |c| format!("{c:.1}")),

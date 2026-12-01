@@ -782,6 +782,7 @@ pub fn process_usage(pid: u32) -> Value {
                 return json!({
                     "memory_bytes": rss.parse::<u64>().ok().map(|k| k * 1024),
                     "cpu_percent": cpu.parse::<f64>().ok(),
+                    "cpu_percent_semantics": process_cpu_semantics(),
                     "cpu_time": time,
                 });
             }
@@ -792,6 +793,30 @@ pub fn process_usage(pid: u32) -> Value {
     {
         let _ = pid;
         json!({})
+    }
+}
+
+#[cfg(unix)]
+fn process_cpu_semantics() -> &'static str {
+    #[cfg(target_os = "linux")]
+    {
+        "lifetime_average"
+    }
+    #[cfg(target_os = "macos")]
+    {
+        "decaying_average"
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    {
+        "best_effort"
+    }
+}
+
+pub fn cpu_percent_semantics_label(semantics: Option<&str>) -> &'static str {
+    match semantics {
+        Some("lifetime_average") => "lifetime average",
+        Some("decaying_average") => "decaying average",
+        _ => "best-effort",
     }
 }
 
@@ -814,6 +839,36 @@ pub fn human_bytes(b: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cpu_percent_semantics_labels_are_explicit_and_conservative() {
+        assert_eq!(
+            cpu_percent_semantics_label(Some("lifetime_average")),
+            "lifetime average"
+        );
+        assert_eq!(
+            cpu_percent_semantics_label(Some("decaying_average")),
+            "decaying average"
+        );
+        assert_eq!(
+            cpu_percent_semantics_label(Some("best_effort")),
+            "best-effort"
+        );
+        assert_eq!(cpu_percent_semantics_label(None), "best-effort");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_cpu_semantics_match_the_target_os() {
+        let expected = if cfg!(target_os = "linux") {
+            "lifetime_average"
+        } else if cfg!(target_os = "macos") {
+            "decaying_average"
+        } else {
+            "best_effort"
+        };
+        assert_eq!(process_cpu_semantics(), expected);
+    }
 
     struct Fixture(PathBuf);
     impl Fixture {

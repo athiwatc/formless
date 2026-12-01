@@ -34,24 +34,27 @@ test('Daemon status preserves seconds below an hour and shows hours thereafter',
   }
 });
 
-test('Daemon status uses legacy resources when the feature is not advertised', async () => {
-  const trigger = {};
-  let shown;
-  const requests = [];
-  const context = vm.createContext({
-    document: { activeElement: trigger },
-    act: async request => {
-      requests.push(request.type);
-      assert.equal(request.type, 'status');
-      return { pid: 12, version: 'legacy', resources: { uptime_secs: 90 }, running_sessions: [] };
-    },
-    h: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat() }),
-    humanBytes: () => '0 bytes', uiFixed: String,
-    modal: (title, body, options) => { shown = { title, body, options }; },
-  });
-  vm.runInContext(fn('daemonUptime') + '\n' + fn('showStatus'), context);
-  await context.showStatus();
-  const row = shown.body.children[0].children.find(row => row.children[0].children[0] === 'uptime');
-  assert.equal(row.children[1].children[0], '1m 30s');
-  assert.deepEqual(requests, ['status']);
+test('Daemon status labels CPU percentage using daemon semantics', async () => {
+  for (const [semantics, expected] of [
+    ['lifetime_average', 'CPU lifetime average 12.3%'],
+    ['decaying_average', 'CPU decaying average 12.3%'],
+    ['best_effort', 'CPU best-effort 12.3%'],
+    [undefined, 'CPU best-effort 12.3%'],
+  ]) {
+    let shown;
+    const context = vm.createContext({
+      document: { activeElement: {} },
+      act: async request => {
+        assert.equal(request.type, 'status');
+        return { resources: { memory_bytes: 1024, cpu_percent: 12.3, cpu_percent_semantics: semantics } };
+      },
+      h: (tag, attrs, ...children) => ({ tag, attrs, children: children.flat() }),
+      humanBytes: () => '0 bytes', uiFixed: String,
+      modal: (title, body) => { shown = { title, body }; },
+    });
+    vm.runInContext(fn('showStatus'), context);
+    await context.showStatus();
+    const memory = shown.body.children[0].children.find(row => row.children[0].children[0] === 'memory');
+    assert.equal(memory.children[1].children[0].split(' · ')[1], expected);
+  }
 });
