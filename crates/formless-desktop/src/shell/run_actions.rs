@@ -470,8 +470,8 @@ impl Shell {
                         .activity
                         .as_ref()
                         .is_some_and(|(_, active_run, text)| {
-                        active_run == &run_id && text.starts_with("Provider retrying ·")
-                    });
+                            active_run == &run_id && text.starts_with("Provider retrying ·")
+                        });
                 if !retrying {
                     self.run_actions.activity = Some((owner, run_id, format!("Provider stalled · silent for {idle_secs}s. Retry provider request continues this Run.")));
                 }
