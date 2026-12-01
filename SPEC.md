@@ -2688,12 +2688,21 @@ None ship by default (principle 1).
   `test`, `login`, `logout`; TUI `/mcp` (and `/mcp restart NAME`); the web
   Settings view lists servers with Restart/Remove.
 - **State and logs.** `McpServerInfo.state` is `disabled`, `ready`
-  (running), `idle` (starts on first use), `failed` (the last start or
-  call failed) or `auth needed` (the error is a 401 / missing login).
+  (running without a recorded error), `idle` (starts on first use),
+  `failed` (the latest start, sync, or call failed) or `auth needed` (an
+  HTTP server has no stored login or returned a structured authentication
+  failure). The separate
+  `logged_in` flag reports whether OAuth credentials are stored.
+  `last_error_at` is the Unix timestamp in seconds;
+  `last_error_http_status` records an HTTP failure status and
+  `last_error_requires_auth` records a structured authentication error.
+  Config changes stop the server and clear its error; errors are also
+  cleared on idle reaping or a subsequent successful sync/call. Error
+  text does not determine the state.
   `McpServerLog {name, lines?}` returns the end of the server's stderr
   log (`formless mcp log NAME`, TUI `/mcp log NAME` in the pager, web Log
-  button); the web shows Login (the `formless mcp login` command) for
-  `auth needed`.
+  button); the web shows Login (the `formless mcp login` command) only for
+  HTTP servers in `auth needed`.
 - **Turning tools off.** `ListMcpTools {name}` lists a server's tools with
   whether each is on and its approximate token cost in the tool list
   (definition JSON ÷ 4), plus the total for the enabled ones.

@@ -4684,8 +4684,6 @@ impl Daemon {
                 let cfg = self.config()?;
                 self.mcp.stop(&name).await;
                 let tools = self.sync_mcp_server(&cfg, &name).await;
-                self.mcp
-                    .set_error(&name, tools.as_ref().err().map(|e| format!("{e:#}")));
                 self.broadcast(Event::McpServersChanged);
                 Ok(
                     json!({"restarted": name, "tools": tools.ok(), "error": self.mcp.last_error(&name)}),
@@ -4765,9 +4763,7 @@ impl Daemon {
                     "mcp.tool_disable"
                 };
                 let _ = self.with_store(|st| st.audit("user", action, &format!("{name}: {tool}")));
-                let tools = self.sync_mcp_server(&cfg, &name).await;
-                self.mcp
-                    .set_error(&name, tools.as_ref().err().map(|e| format!("{e:#}")));
+                let _ = self.sync_mcp_server(&cfg, &name).await;
                 self.broadcast(Event::McpServersChanged);
                 Ok(json!({"name": name, "tool": tool, "enabled": enabled}))
             }
@@ -17075,12 +17071,17 @@ impl Daemon {
             let Ok(cfg) = self.config() else { continue };
             // Only running servers can announce changes; idle ones are
             // never started just to check.
-            for name in self.mcp.changed_servers().await {
+            let changed_servers = self.mcp.changed_servers().await;
+            let refreshed = !changed_servers.is_empty();
+            for name in changed_servers {
                 if let Err(e) = self.sync_mcp_server(&cfg, &name).await {
                     tracing::warn!("MCP server '{name}': {e}");
                 }
             }
-            self.mcp.reap_idle(cfg.mcp.idle_secs).await;
+            let reaped = self.mcp.reap_idle_changed(cfg.mcp.idle_secs).await;
+            if refreshed || reaped {
+                self.broadcast(Event::McpServersChanged);
+            }
         }
     }
 
@@ -17108,8 +17109,6 @@ impl Daemon {
         let _ = self.with_store(|st| st.audit(actor, "mcp.add", name));
         self.mcp.stop(name).await;
         let tools = self.sync_mcp_server(&cfg, name).await;
-        self.mcp
-            .set_error(name, tools.as_ref().err().map(|e| format!("{e:#}")));
         self.broadcast(Event::McpServersChanged);
         Ok(json!({"added": name, "tools": tools.ok(), "error": self.mcp.last_error(name)}))
     }
@@ -17298,6 +17297,7 @@ impl Daemon {
         for (name, s) in &cfg.mcp.servers {
             let prefix = crate::mcp::registry_name(name, "").to_lowercase();
             let http = s.transport == "http";
+            let last_error = self.mcp.last_error_details(name);
             out.push(McpServerInfo {
                 name: name.clone(),
                 transport: if http { "http" } else { "stdio" }.into(),
@@ -17308,10 +17308,17 @@ impl Daemon {
                     .iter()
                     .filter(|t| t.name.to_lowercase().starts_with(&prefix))
                     .count(),
-                last_error: self
-                    .mcp
-                    .last_error(name)
+                last_error: last_error
+                    .as_ref()
+                    .map(|error| error.message.clone())
                     .map(|e| crate::mcp_catalog::redact_server_text(s, &e)),
+                last_error_at: last_error.as_ref().map(|error| error.timestamp),
+                last_error_http_status: last_error
+                    .as_ref()
+                    .and_then(|error| error.http_status),
+                last_error_requires_auth: last_error
+                    .as_ref()
+                    .is_some_and(|error| error.auth_required),
                 logged_in: http && crate::mcp_auth::has_login(&self.paths, name),
                 state: String::new(),
                 disabled_tools: s.disabled_tools.clone(),
@@ -17339,12 +17346,24 @@ impl Daemon {
             Ok(tools.len())
         }
         .await;
-        result.map_err(|e| {
-            anyhow!(crate::mcp_catalog::redact_server_text(
-                &cfg.mcp.servers[name],
-                &format!("{e:#}")
-            ))
-        })
+        match result {
+            Ok(count) => {
+                self.mcp.set_error(name, None);
+                Ok(count)
+            }
+            Err(error) => {
+                let message = crate::mcp_catalog::redact_server_text(
+                    &cfg.mcp.servers[name],
+                    &format!("{error:#}"),
+                );
+                self.mcp.set_failure_with_message(
+                    name,
+                    Some(&error),
+                    Some(message.clone()),
+                );
+                Err(anyhow!(message))
+            }
+        }
     }
 
     /// Apply artifact retention at start and then hourly.
@@ -18338,23 +18357,97 @@ struct ScriptScope {
 
 /// A server's state for the MCP view (SPEC §7.9).
 fn mcp_state(s: &McpServerInfo) -> &'static str {
-    let auth = |e: &str| {
-        let e = e.to_lowercase();
-        e.contains("401")
-            || e.contains("unauthorized")
-            || e.contains("login")
-            || e.contains("oauth")
-    };
     if s.disabled {
         "disabled"
-    } else if s.running {
-        "ready"
-    } else if s.last_error.as_deref().is_some_and(auth) {
+    } else if s.transport == "http"
+        && (s.last_error_requires_auth
+            || s.last_error_http_status
+                .is_some_and(|status| matches!(status, 401 | 403)))
+    {
         "auth needed"
     } else if s.last_error.is_some() {
         "failed"
+    } else if s.transport == "http" && !s.logged_in {
+        "auth needed"
+    } else if s.running {
+        "ready"
     } else {
         "idle"
+    }
+}
+
+#[cfg(test)]
+mod mcp_state_tests {
+    use super::mcp_state;
+    use formless_protocol::McpServerInfo;
+    use anyhow::anyhow;
+
+    fn server(transport: &str) -> McpServerInfo {
+        McpServerInfo {
+            name: "server".into(),
+            transport: transport.into(),
+            target: String::new(),
+            disabled: false,
+            running: false,
+            tool_count: 0,
+            last_error: None,
+            last_error_at: None,
+            last_error_http_status: None,
+            last_error_requires_auth: false,
+            logged_in: false,
+            state: String::new(),
+            disabled_tools: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn authentication_state_uses_http_facts_not_error_text() {
+        let mut remote = server("http");
+        remote.running = true;
+        remote.logged_in = true;
+        remote.last_error = Some("request failed".into());
+        remote.last_error_http_status = Some(403);
+        assert_eq!(mcp_state(&remote), "auth needed");
+
+        let mut invalid_token = server("http");
+        invalid_token.logged_in = true;
+        invalid_token.last_error = Some("authorization rejected".into());
+        invalid_token.last_error_requires_auth = true;
+        assert_eq!(mcp_state(&invalid_token), "auth needed");
+
+        let mut stdio = server("stdio");
+        stdio.last_error = Some("oauth-helper failed: login required".into());
+        stdio.last_error_requires_auth = true;
+        assert_eq!(mcp_state(&stdio), "failed");
+
+        assert_eq!(mcp_state(&server("http")), "auth needed");
+
+        let mut remote_failure = server("http");
+        remote_failure.last_error = Some("server unavailable".into());
+        assert_eq!(mcp_state(&remote_failure), "failed");
+    }
+
+    #[tokio::test]
+    async fn fixed_then_idle_server_has_no_stale_failure() {
+        let manager = crate::mcp::Manager::default();
+        let error = anyhow!("old configuration failed");
+        manager.set_failure("server", Some(&error));
+        assert!(manager.last_error_details("server").unwrap().timestamp > 0);
+        let mut failing = server("http");
+        failing.logged_in = true;
+        failing.last_error = manager.last_error("server");
+        assert_eq!(mcp_state(&failing), "failed");
+
+        assert!(manager.reap_idle_changed(0).await);
+        let mut server = server("http");
+        server.logged_in = true;
+        server.running = manager.is_running("server").await;
+        server.last_error = manager.last_error("server");
+        assert_eq!(mcp_state(&server), "idle");
+
+        manager.set_failure("server", Some(&error));
+        manager.stop("server").await;
+        assert!(manager.last_error("server").is_none());
     }
 }
 

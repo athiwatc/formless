@@ -7,6 +7,7 @@ use anyhow::{anyhow, Context, Result};
 use formless_runtime::LockExt as _;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -117,6 +118,78 @@ mod postgres_env_tests {
 }
 
 type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
+
+#[derive(Debug)]
+struct McpRequestFailure {
+    message: String,
+    http_status: Option<u16>,
+    auth_required: bool,
+}
+
+impl fmt::Display for McpRequestFailure {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for McpRequestFailure {}
+
+fn response_error(error: &Value) -> anyhow::Error {
+    let message = error["message"]
+        .as_str()
+        .unwrap_or("MCP error")
+        .to_string();
+    let auth_code = |value: &Value| {
+        matches!(
+            value.as_str(),
+            Some(
+                "invalid_token"
+                    | "authentication_required"
+                    | "token_expired"
+                    | "expired"
+                    | "invalid_grant"
+            )
+        )
+    };
+    let auth_required = auth_code(&error["code"])
+        || auth_code(&error["data"]["error"])
+        || auth_code(&error["data"]["code"]);
+    if auth_required {
+        McpRequestFailure {
+            message,
+            http_status: None,
+            auth_required: true,
+        }
+        .into()
+    } else {
+        anyhow!(message)
+    }
+}
+
+#[cfg(test)]
+mod response_error_tests {
+    use super::{response_error, McpRequestFailure};
+    use serde_json::json;
+
+    #[test]
+    fn invalid_token_is_classified_from_error_code_not_message_text() {
+        let invalid_token = response_error(&json!({
+            "code": "invalid_token",
+            "message": "authorization rejected"
+        }));
+        assert!(invalid_token
+            .downcast_ref::<McpRequestFailure>()
+            .is_some_and(|failure| failure.auth_required));
+
+        let login_word = response_error(&json!({
+            "code": -32000,
+            "message": "login required"
+        }));
+        assert!(login_word
+            .downcast_ref::<McpRequestFailure>()
+            .is_none());
+    }
+}
 
 /// How messages reach the server.
 enum Io {
@@ -438,14 +511,21 @@ impl Connection {
                 headers,
                 ..
             } => {
-                with_headers(client.post(post_url), headers)
+                let result = with_headers(client.post(post_url), headers)
                     .json(msg)
                     .send()
-                    .await?
-                    .error_for_status()?;
+                    .await
+                    .and_then(|response| response.error_for_status());
+                if result.is_err() {
+                    self.alive.store(false, Ordering::SeqCst);
+                }
+                result?;
             }
             Io::Http { .. } => {
-                self.http_post(msg, None).await?;
+                if let Err(error) = self.http_post(msg, None).await {
+                    self.alive.store(false, Ordering::SeqCst);
+                    return Err(error);
+                }
             }
         }
         Ok(())
@@ -492,12 +572,29 @@ impl Connection {
             if status == 401 && !fixed_auth {
                 if bearer.is_some() && !refreshed {
                     refreshed = true;
-                    bearer = Some(crate::mcp_auth::refresh(paths, server).await?);
+                    bearer = Some(match crate::mcp_auth::refresh(paths, server).await {
+                        Ok(token) => token,
+                        Err(_) => {
+                            return Err(McpRequestFailure {
+                                message: format!(
+                                    "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
+                                ),
+                                http_status: Some(status),
+                                auth_required: true,
+                            }
+                            .into());
+                        }
+                    });
                     continue;
                 }
-                return Err(anyhow!(
-                    "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
-                ));
+                return Err(McpRequestFailure {
+                    message: format!(
+                        "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
+                    ),
+                    http_status: Some(status),
+                    auth_required: true,
+                }
+                .into());
             }
             if (status == 429 || resp.status().is_server_error()) && attempt < 3 {
                 let wait = 250u64 << attempt;
@@ -581,13 +678,28 @@ impl Connection {
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let mut guard = CancelOnDrop(Some((self.clone(), id)));
         let answer = if let Io::Http { .. } = self.io {
-            let reply = self
-                .http_post(&msg, Some(id))
-                .await?
-                .context("the server sent no answer")?;
-            match reply.get("error") {
-                Some(e) => Err(e["message"].as_str().unwrap_or("MCP error").to_string()),
-                None => Ok(reply["result"].clone()),
+            match self.http_post(&msg, Some(id)).await {
+                Ok(Some(reply)) => match reply.get("error") {
+                    Some(e) => {
+                        let error = response_error(e);
+                        if error
+                            .downcast_ref::<McpRequestFailure>()
+                            .is_some_and(|failure| failure.auth_required)
+                        {
+                            self.alive.store(false, Ordering::SeqCst);
+                        }
+                        Err(error)
+                    }
+                    None => Ok(reply["result"].clone()),
+                },
+                Ok(None) => {
+                    self.alive.store(false, Ordering::SeqCst);
+                    Err(anyhow!("the server sent no answer"))
+                }
+                Err(error) => {
+                    self.alive.store(false, Ordering::SeqCst);
+                    Err(error)
+                }
             }
         } else {
             let (tx, rx) = oneshot::channel();
@@ -595,9 +707,10 @@ impl Connection {
             self.write(&msg).await?;
             rx.await
                 .map_err(|_| anyhow!("MCP server stopped before answering"))?
+                .map_err(|e| anyhow!("{e}"))
         };
         guard.0 = None;
-        answer.map_err(|e| anyhow!("{e}"))
+        answer
     }
 
     /// Every item of a paginated list method (`resources/list`, …).
@@ -706,8 +819,35 @@ pub fn call_result(result: &Value) -> std::result::Result<Value, String> {
 #[derive(Default)]
 pub struct Manager {
     conns: Mutex<HashMap<String, Arc<Connection>>>,
-    /// The last start/list failure per server, for status views.
-    errors: StdMutex<HashMap<String, String>>,
+    /// The last recorded failure per server, for status views.
+    errors: StdMutex<HashMap<String, McpServerError>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct McpServerError {
+    pub message: String,
+    pub timestamp: u64,
+    pub http_status: Option<u16>,
+    pub auth_required: bool,
+}
+
+fn request_failure(error: &anyhow::Error) -> (Option<u16>, bool) {
+    let mut http_status = None;
+    let mut auth_required = false;
+    for cause in error.chain() {
+        if let Some(failure) = cause.downcast_ref::<McpRequestFailure>() {
+            http_status = http_status.or(failure.http_status);
+            auth_required |= failure.auth_required;
+        }
+        if let Some(error) = cause.downcast_ref::<reqwest::Error>() {
+            if let Some(status) = error.status() {
+                let status = status.as_u16();
+                http_status.get_or_insert(status);
+                auth_required |= matches!(status, 401 | 403);
+            }
+        }
+    }
+    (http_status, auth_required)
 }
 
 impl Manager {
@@ -735,10 +875,7 @@ impl Manager {
                 Ok(conn)
             }
             Err(e) => {
-                self.errors
-                    .lock()
-                    .unwrap()
-                    .insert(server.to_string(), format!("{e:#}"));
+                self.set_failure(server, Some(&e));
                 Err(e)
             }
         }
@@ -753,21 +890,42 @@ impl Manager {
         arguments: Value,
     ) -> Result<Value> {
         let conn = self.connection(paths, cfg, server).await?;
-        conn.request("tools/call", json!({"name": tool, "arguments": arguments}))
-            .await
+        let result = conn
+            .request("tools/call", json!({"name": tool, "arguments": arguments}))
+            .await;
+        self.set_failure(server, result.as_ref().err());
+        result
     }
 
     /// Stop servers idle for `idle_secs` (they restart on the next call).
     pub async fn reap_idle(&self, idle_secs: u64) {
+        self.reap_idle_changed(idle_secs).await;
+    }
+
+    pub(crate) async fn reap_idle_changed(&self, idle_secs: u64) -> bool {
         let now = now_secs();
-        self.conns.lock().await.retain(|_, c| {
+        let mut changed = false;
+        let mut conns = self.conns.lock().await;
+        let mut errors = self.errors.locked();
+        conns.retain(|server, c| {
             let keep =
                 c.is_alive() && now.saturating_sub(c.last_used.load(Ordering::SeqCst)) < idle_secs;
             if !keep {
                 c.stop();
+                errors.remove(server);
+                changed = true;
             }
             keep
         });
+        errors.retain(|server, error| {
+            let keep = conns
+                .get(server)
+                .is_some_and(|connection| connection.is_alive())
+                || now.saturating_sub(error.timestamp) < idle_secs;
+            changed |= !keep;
+            keep
+        });
+        changed
     }
 
     pub async fn is_running(&self, server: &str) -> bool {
@@ -779,15 +937,62 @@ impl Manager {
     }
 
     pub fn last_error(&self, server: &str) -> Option<String> {
+        self.errors
+            .locked()
+            .get(server)
+            .map(|error| error.message.clone())
+    }
+
+    pub fn last_error_details(&self, server: &str) -> Option<McpServerError> {
         self.errors.locked().get(server).cloned()
     }
 
     pub fn set_error(&self, server: &str, error: Option<String>) {
         let mut errors = self.errors.locked();
-        match error {
-            Some(e) => errors.insert(server.to_string(), e),
-            None => errors.remove(server),
-        };
+        if let Some(message) = error {
+            errors.insert(
+                server.to_string(),
+                McpServerError {
+                    message,
+                    timestamp: now_secs(),
+                    http_status: None,
+                    auth_required: false,
+                },
+            );
+        } else {
+            errors.remove(server);
+        }
+    }
+
+    pub fn set_failure(&self, server: &str, error: Option<&anyhow::Error>) {
+        self.set_failure_with_message(
+            server,
+            error,
+            error.map(|error| format!("{error:#}")),
+        );
+    }
+
+    pub fn set_failure_with_message(
+        &self,
+        server: &str,
+        error: Option<&anyhow::Error>,
+        message: Option<String>,
+    ) {
+        let mut errors = self.errors.locked();
+        if let Some(error) = error {
+            let (http_status, auth_required) = request_failure(error);
+            errors.insert(
+                server.to_string(),
+                McpServerError {
+                    message: message.unwrap_or_else(|| format!("{error:#}")),
+                    timestamp: now_secs(),
+                    http_status,
+                    auth_required,
+                },
+            );
+        } else {
+            errors.remove(server);
+        }
     }
 
     /// Stop one server (it starts again on its next use).
@@ -795,6 +1000,7 @@ impl Manager {
         if let Some(c) = self.conns.lock().await.remove(server) {
             c.stop();
         }
+        self.errors.locked().remove(server);
     }
 
     /// Running servers that announced a changed tool list since asked.

@@ -2446,10 +2446,19 @@ pub struct McpServerInfo {
     /// Active registry tools from this server.
     pub tool_count: usize,
     pub last_error: Option<String>,
+    /// Unix timestamp (seconds) of `last_error`, when present.
+    #[serde(default)]
+    pub last_error_at: Option<u64>,
+    /// HTTP response status captured when the last failure was recorded.
+    #[serde(default)]
+    pub last_error_http_status: Option<u16>,
+    /// The last failure had a structured authentication error.
+    #[serde(default)]
+    pub last_error_requires_auth: bool,
     /// http: whether OAuth tokens are stored.
     pub logged_in: bool,
-    /// "disabled", "ready" (running), "idle" (starts on first use),
-    /// "failed" or "auth needed".
+    /// "disabled", "ready" (running without a recorded error), "idle",
+    /// "failed" or "auth needed" (HTTP login or structured auth failure).
     #[serde(default)]
     pub state: String,
     /// The server's own tool names left out (`disabled_tools`).

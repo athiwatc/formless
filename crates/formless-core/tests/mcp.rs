@@ -39,6 +39,14 @@ fn fake_mcp_server() {
         };
         let id = msg["id"].clone();
         let result = match msg["method"].as_str().unwrap_or_default() {
+            "tools/list" if std::env::var("FL_FAKE_LIST_ERROR").is_ok() => {
+                send(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32000, "message": "login is required"}
+                }));
+                continue;
+            }
             "initialize" => {
                 json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {"listChanged": true}}, "serverInfo": {"name": "fake"}})
             }
@@ -541,6 +549,97 @@ async fn streamable_http_servers_work() {
         .await
         .unwrap();
     assert_eq!(call_result(&r).unwrap(), json!("over http"), "503 retried");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn forbidden_http_sync_is_auth_needed_and_records_status() {
+    use axum::{
+        http::StatusCode,
+        response::IntoResponse,
+        routing::post,
+        Json, Router,
+    };
+    use formless_core::{daemon::Daemon, Config};
+    use formless_protocol::Request;
+    use std::sync::Arc;
+
+    let app = Router::new().route(
+        "/mcp",
+        post(|Json(msg): Json<Value>| async move {
+            if msg["method"] == "initialize" {
+                return Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": msg["id"],
+                    "result": {
+                        "protocolVersion": "2025-06-18",
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": "remote"}
+                    }
+                }))
+                .into_response();
+            }
+            if msg.get("id").is_none() {
+                return StatusCode::ACCEPTED.into_response();
+            }
+            StatusCode::FORBIDDEN.into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let paths = temp_paths("mcp403");
+    Config::default().save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    daemon
+        .handle(Request::AddMcpServer {
+            name: "remote".into(),
+            server: json!({"transport": "http", "url": url}),
+        })
+        .await
+        .unwrap();
+    serving.abort();
+
+    let list = daemon.handle(Request::ListMcpServers).await.unwrap();
+    assert_eq!(list[0]["transport"], "http");
+    assert_eq!(list[0]["running"], false);
+    assert_eq!(list[0]["state"], "auth needed");
+    assert_eq!(list[0]["last_error_http_status"], 403);
+    assert!(list[0]["last_error_at"].as_u64().is_some());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn stdio_sync_error_containing_login_is_failed_while_running() {
+    use formless_core::{daemon::Daemon, Config};
+    use formless_protocol::Request;
+    use std::sync::Arc;
+
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcplogin-error");
+    let (mut mcp, _) = fake_server(&paths);
+    mcp.servers
+        .get_mut("fake")
+        .unwrap()
+        .env
+        .insert("FL_FAKE_LIST_ERROR".into(), "1".into());
+    Config {
+        mcp,
+        ..Default::default()
+    }
+    .save(&paths)
+    .unwrap();
+
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    daemon
+        .handle(Request::RestartMcpServer {
+            name: "fake".into(),
+        })
+        .await
+        .unwrap();
+    let list = daemon.handle(Request::ListMcpServers).await.unwrap();
+    assert_eq!(list[0]["running"], true);
+    assert_eq!(list[0]["state"], "failed");
+    assert_eq!(list[0]["last_error_requires_auth"], false);
 }
 
 /// Legacy HTTP+SSE: answers arrive on the GET event stream after the
