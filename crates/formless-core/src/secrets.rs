@@ -366,7 +366,7 @@ fn redact_json_value(
                 }
             }
         }
-        serde_json::Value::Number(_) | serde_json::Value::Bool(_) | serde_json::Value::Null => {
+        serde_json::Value::Number(_) | serde_json::Value::Bool(_) => {
             let serialized = value.to_string();
             if let Some(contextual) = contextual_credential(contexts, &serialized) {
                 *value = serde_json::Value::String(MARK.into());
@@ -375,6 +375,7 @@ fn redact_json_value(
                 }
             }
         }
+        serde_json::Value::Null => {}
         _ => {}
     }
     Ok(())
@@ -476,6 +477,12 @@ mod tests {
             redact_json(collision),
             ("[REDACTED]".into(), Some("GitHub token"))
         );
+    }
+
+    #[test]
+    fn null_credential_fields_remain_unset() {
+        let source = r#"{"password":null,"safe":"ordinary"}"#;
+        assert_eq!(redact_json(source), (source.into(), None));
     }
 
     #[test]

@@ -7150,16 +7150,22 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
-        value
-            .map(|value| {
-                let (masked_value, kind) = crate::secrets::redact_json(&value);
-                Ok(ToolDataValue {
-                    value: if reveal { value } else { masked_value },
-                    masked: !reveal && kind.is_some(),
-                    revealed: reveal,
-                })
-            })
-            .transpose()
+        let Some(value) = value else {
+            return Ok(None);
+        };
+        if reveal {
+            return Ok(Some(ToolDataValue {
+                value,
+                masked: false,
+                revealed: true,
+            }));
+        }
+        let (masked_value, kind) = crate::secrets::redact_json(&value);
+        Ok(Some(ToolDataValue {
+            value: masked_value,
+            masked: kind.is_some(),
+            revealed: false,
+        }))
     }
 
     pub fn tool_data_export(&self, id: &str, namespace: &str) -> Result<ToolDataBundle> {
