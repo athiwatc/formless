@@ -291,3 +291,29 @@ fn comparison_context_stops_before_an_output_truncated_assistant() {
     assert_eq!(snapshot_up_to, completed_answer.seq);
     assert_eq!(prompt, Some((followup.seq, "follow-up prompt".to_owned())));
 }
+
+#[test]
+fn comparison_context_treats_generated_topic_kickoff_as_an_incomplete_turn() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(Some("Comparison".into())).unwrap();
+    let kickoff = store
+        .append_message_generated(
+            &session.id,
+            "user",
+            "generated Topic kickoff",
+            None,
+            Some("topic_kickoff"),
+        )
+        .unwrap();
+    let followup = store
+        .append_message(&session.id, "user", "follow-up prompt")
+        .unwrap();
+    store
+        .append_message(&session.id, "assistant", "follow-up answer")
+        .unwrap();
+
+    let (snapshot_up_to, prompt) = store.model_comparison_context(&session.id).unwrap();
+    assert_eq!(snapshot_up_to, 0);
+    assert!(snapshot_up_to < kickoff.seq);
+    assert_eq!(prompt, Some((followup.seq, "follow-up prompt".to_owned())));
+}

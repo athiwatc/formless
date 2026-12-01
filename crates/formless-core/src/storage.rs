@@ -3133,13 +3133,19 @@ impl Store {
     }
 
     fn is_standalone_user_message(message: &MessageInfo) -> bool {
-        message.role == "user"
-            && message.generated_by.is_none()
-            && !message
-                .meta
-                .as_deref()
-                .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
-                .is_some_and(|meta| meta.get("steer").is_some_and(|steer| !steer.is_null()))
+        Self::is_comparison_turn_start(message) && message.generated_by.is_none()
+    }
+
+    fn is_comparison_turn_start(message: &MessageInfo) -> bool {
+        message.role == "user" && !Self::is_steer_message(message)
+    }
+
+    fn is_steer_message(message: &MessageInfo) -> bool {
+        message
+            .meta
+            .as_deref()
+            .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+            .is_some_and(|meta| meta.get("steer").is_some_and(|steer| !steer.is_null()))
     }
 
     fn comparison_tool_call_ids(message: &MessageInfo) -> Result<Option<Vec<String>>> {
@@ -3189,7 +3195,7 @@ impl Store {
                 return Ok(completed_up_to);
             }
 
-            if Self::is_standalone_user_message(message) {
+            if Self::is_comparison_turn_start(message) {
                 if turn_start.is_some() {
                     return Ok(completed_up_to);
                 }
