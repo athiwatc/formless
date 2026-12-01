@@ -3483,10 +3483,12 @@ fn auth_login_browser_message(
     if no_browser {
         format!("Open this URL to authorize Formless:\n{url}\nWaiting for the browser callback...")
     } else if open(url) {
-        "Browser opened; waiting for the callback...".into()
+        format!(
+            "Browser launch requested; waiting for the callback. If it does not open, press Ctrl+C to cancel this login, then rerun `{login_command} --no-browser` to display the authorization URL for manual use."
+        )
     } else {
         format!(
-            "Could not open a browser automatically; rerun `{login_command} --no-browser` to display the authorization URL for manual use."
+            "Could not open a browser automatically; press Ctrl+C to cancel this login, then rerun `{login_command} --no-browser` to display the authorization URL for manual use."
         )
     }
 }
@@ -3501,9 +3503,9 @@ fn mcp_login_browser_message(
             "Open this URL to authorize Formless with the MCP server:\n{url}\nWaiting for the MCP authorization callback..."
         )
     } else if open(url) {
-        "Browser opened; waiting for the MCP authorization callback...".into()
+        "Browser launch requested; waiting for the MCP authorization callback. If it does not open, press Ctrl+C to cancel this login, then rerun this command with `--no-browser` to display the authorization URL for manual use.".into()
     } else {
-        "Could not open a browser automatically; rerun this command with `--no-browser` to display the authorization URL for manual use.".into()
+        "Could not open a browser automatically; press Ctrl+C to cancel this login, then rerun this command with `--no-browser` to display the authorization URL for manual use.".into()
     }
 }
 
@@ -3511,7 +3513,7 @@ fn web_ui_browser_message(url: &str, no_open: bool, open: impl FnOnce(&str) -> b
     if no_open {
         format!("One-time link (works once):\n{url}")
     } else if open(url) {
-        "Browser opened; rerun with `--no-open` to print the one-time link.".into()
+        "Browser launch requested. If it does not open, rerun this command with `--no-open` to print the one-time link.".into()
     } else {
         "Could not open a browser automatically; rerun this command with `--no-open` to print the one-time link.".into()
     }
@@ -9927,7 +9929,24 @@ mod tests {
         );
         assert_eq!(
             message,
-            "Could not open a browser automatically; rerun `formless auth login --provider fixture --no-browser` to display the authorization URL for manual use."
+            "Could not open a browser automatically; press Ctrl+C to cancel this login, then rerun `formless auth login --provider fixture --no-browser` to display the authorization URL for manual use."
+        );
+        assert!(!message.contains(url));
+        assert!(!message.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn automatic_auth_browser_success_does_not_claim_browser_opened() {
+        let url = "https://provider.example/authorize?state=fixture-secret";
+        let message = super::auth_login_browser_message(
+            url,
+            false,
+            "formless auth login --provider fixture",
+            |_| true,
+        );
+        assert_eq!(
+            message,
+            "Browser launch requested; waiting for the callback. If it does not open, press Ctrl+C to cancel this login, then rerun `formless auth login --provider fixture --no-browser` to display the authorization URL for manual use."
         );
         assert!(!message.contains(url));
         assert!(!message.contains("fixture-secret"));
@@ -9961,7 +9980,19 @@ mod tests {
         let message = super::mcp_login_browser_message(url, false, |_| false);
         assert_eq!(
             message,
-            "Could not open a browser automatically; rerun this command with `--no-browser` to display the authorization URL for manual use."
+            "Could not open a browser automatically; press Ctrl+C to cancel this login, then rerun this command with `--no-browser` to display the authorization URL for manual use."
+        );
+        assert!(!message.contains(url));
+        assert!(!message.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn automatic_mcp_browser_success_does_not_claim_browser_opened() {
+        let url = "https://mcp.example/authorize?state=fixture-secret";
+        let message = super::mcp_login_browser_message(url, false, |_| true);
+        assert_eq!(
+            message,
+            "Browser launch requested; waiting for the MCP authorization callback. If it does not open, press Ctrl+C to cancel this login, then rerun this command with `--no-browser` to display the authorization URL for manual use."
         );
         assert!(!message.contains(url));
         assert!(!message.contains("fixture-secret"));
@@ -10030,7 +10061,7 @@ mod tests {
         let message = super::web_ui_browser_message(url, false, |_| true);
         assert_eq!(
             message,
-            "Browser opened; rerun with `--no-open` to print the one-time link."
+            "Browser launch requested. If it does not open, rerun this command with `--no-open` to print the one-time link."
         );
         assert!(!message.contains(url));
         assert!(!message.contains("fixture-secret"));
