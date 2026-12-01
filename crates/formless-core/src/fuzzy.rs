@@ -10,6 +10,14 @@ use unicode_normalization::UnicodeNormalization;
 /// spellings share keys, without shifting highlights into a folded copy.
 pub fn fold(s: &str) -> Vec<(usize, char)> {
     let mut out = Vec::with_capacity(s.len());
+    if s.is_ascii() {
+        out.extend(
+            s.bytes()
+                .enumerate()
+                .map(|(i, byte)| (i, char::from(byte.to_ascii_lowercase()))),
+        );
+        return out;
+    }
     for (i, ch) in s.chars().enumerate() {
         out.extend(fold_char(ch).map(|c| (i, c)));
     }
@@ -264,6 +272,17 @@ mod tests {
             fuzzy_match("gpt", "openai/gpt-4o"),
             Some((20, vec![7, 8, 9]))
         );
+    }
+
+    #[test]
+    fn ascii_fold_matches_unicode_fallback_for_every_byte() {
+        let ascii: String = (0_u8..=0x7f).map(char::from).collect();
+        let expected = ascii
+            .chars()
+            .enumerate()
+            .flat_map(|(i, ch)| fold_char(ch).map(move |folded| (i, folded)))
+            .collect::<Vec<_>>();
+        assert_eq!(fold(&ascii), expected);
     }
 
     /// Positions index the original string; NFC and NFD match each other
