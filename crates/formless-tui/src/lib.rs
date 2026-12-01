@@ -316,6 +316,7 @@ enum Pending {
     StepDecision,
     /// `/status`, `/storage`, `/gc [run]`, `/backup` (SPEC §9.6).
     DaemonStatus,
+    DaemonStatusResources,
     Storage,
     Gc,
     Backup,
@@ -4818,6 +4819,27 @@ impl App {
                             }
                         }
                         Pending::DaemonStatus => {
+                            if result["features"].as_array().is_some_and(|features| {
+                                features
+                                    .iter()
+                                    .any(|feature| feature.as_str() == Some("status_resources_v1"))
+                            }) {
+                                self.send_request(
+                                    Pending::DaemonStatusResources,
+                                    Request::StatusResources,
+                                );
+                            } else {
+                                self.pager = Some(Pager {
+                                    title: "Daemon".into(),
+                                    lines: status_lines(&result),
+                                    top: 0,
+                                    left: 0,
+                                    viewport: Default::default(),
+                                    styled: Vec::new(),
+                                });
+                            }
+                        }
+                        Pending::DaemonStatusResources => {
                             self.pager = Some(Pager {
                                 title: "Daemon".into(),
                                 lines: status_lines(&result),
@@ -14925,7 +14947,7 @@ fn status_lines(v: &serde_json::Value) -> Vec<String> {
     }
     if r["memory_bytes"].is_u64() {
         out.push(format!(
-            "memory      {} · cpu {}% (total {})",
+            "memory      {} · CPU lifetime average {}% (total {})",
             b("memory_bytes"),
             r["cpu_percent"]
                 .as_f64()
@@ -36048,5 +36070,24 @@ mod tests {
             screens.push(screen);
         }
         assert_eq!(screens[0], screens[1]);
+    }
+
+    #[test]
+    fn daemon_status_labels_cpu_as_lifetime_average() {
+        let lines = status_lines(&serde_json::json!({
+            "pid": 1,
+            "version": "1.0",
+            "protocol": 1,
+            "sessions": 0,
+            "running_sessions": [],
+            "resources": {
+                "memory_bytes": 1024,
+                "cpu_percent": 12.5,
+                "cpu_time": "00:01:00"
+            }
+        }));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("CPU lifetime average 12.5%")));
     }
 }

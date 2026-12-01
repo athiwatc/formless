@@ -3453,7 +3453,7 @@ such as `read_file`, `read_text_file` and `file_read`.
   deltas (message and reasoning text, progress, usage, activity) are
   dropped for that client, and anything else (responses, approvals,
   questions, results) disconnects it with a log line instead of waiting.
-  `Status.resources.client_queues` shows each client's queue.
+  `StatusResources.resources.client_queues` shows each client's queue.
 - **Panics (#607).** A panic while handling a request becomes that
   request's error reply (`internal error while handling send_message: …`,
   logged) instead of a dead connection. A panic inside a Run frees its
@@ -3481,10 +3481,19 @@ such as `read_file`, `read_text_file` and `file_read`.
   connection, so Settings reports the attached daemon's mode. Until the
   reply arrives the mode is shown as unknown. The web already reconnects
   on its own.
-- **Resource use.** `Status.resources` has the daemon's memory (RSS),
-  CPU % and CPU time (from `ps`; absent on Windows), the database and
-  artifact sizes, pending Invocations and uptime. `formless daemon status`
-  prints them (`--json` for everything), the TUI's `/status` and the web's
+- **Resource use.** `Status` returns version and health fields without
+  measuring resource use. `StatusResources` explicitly requests the same
+  status envelope plus `resources`: daemon memory (RSS), CPU % and CPU time
+  (from `ps`), database and artifact sizes, pending Invocations and uptime.
+  `cpu_percent` is the lifetime average reported by `ps`, not current
+  utilization; all three status views label it as a lifetime average. The
+  process fields `memory_bytes`, `cpu_percent` and `cpu_time` are best-effort
+  on Unix: if `ps` cannot be started or produces no usable row, they are
+  absent, and unparseable numeric values are `null`; Windows returns no
+  process fields. The other resource fields are available on both. Session
+  totals use `COUNT(*)`, and artifact totals use `COUNT(*)` and
+  `SUM()` rather than loading the rows. `formless daemon status` prints these
+  details (`--json` for everything), the TUI's `/status` and the web's
   `/status` show them.
 
 ### 9.2 Concurrency

@@ -2092,6 +2092,85 @@ impl Daemon {
         Ok(topic)
     }
 
+    fn status_response(&self, include_resources: bool) -> Result<serde_json::Value> {
+        self.status_response_with(include_resources, crate::housekeeping::process_usage)
+    }
+
+    fn status_response_with(
+        &self,
+        include_resources: bool,
+        process_usage: impl FnOnce(u32) -> serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let sessions = self.with_reader(|store| store.count_sessions())?;
+        let auth = self.config().map(|cfg| {
+            let status = crate::auth::auth_status(&self.paths, &cfg.provider);
+            json!({
+                "mode": status.mode,
+                "credential_present": status.credential_present,
+                "has_refresh_token": status.has_refresh_token,
+                "expires_at": status.expires_at,
+            })
+        });
+        let mut running: Vec<String> = self.runs.locked().keys().cloned().collect();
+        running.sort();
+        let on_disk = build_id();
+        let stale = !on_disk.is_empty() && on_disk != self.build;
+        let secure = self.config().map(|c| c.security.secure).unwrap_or(false);
+        let (missing, model_checked_at, model_checks_skipped) =
+            self.model_listing_health.locked().report();
+        let mut status = json!({
+            "rate_limits": crate::provider::rate_limits(),
+            "missing_models": missing,
+            "model_listing_checked_at": model_checked_at,
+            "model_listing_checks_skipped": model_checks_skipped,
+            "proxy": self.config().ok().and_then(|c| crate::provider::proxy_in_use(&c.provider)),
+            "protocol": PROTOCOL_VERSION,
+            "min_protocol": MIN_PROTOCOL_VERSION,
+            "max_protocol": PROTOCOL_VERSION,
+            "features": formless_protocol::FEATURES,
+            "version": env!("CARGO_PKG_VERSION"),
+            "build": self.build,
+            // The binary on disk was replaced since start-up (§9.3).
+            "stale": stale,
+            // The approval mode this daemon enforces now (§10.3).
+            "secure": secure,
+            "approval_help_seen": crate::onboarding::load(&self.paths)
+                .map(|seen| seen.approval_help).unwrap_or_default(),
+            "sessions": sessions,
+            "running_sessions": running,
+            "pid": std::process::id(),
+            "auth": auth.ok(),
+        });
+        if include_resources {
+            // Resource use is collected only for clients explicitly showing
+            // detailed status, not for startup/version and restart probes.
+            let mut resources = process_usage(std::process::id());
+            resources["db_bytes"] = json!(crate::housekeeping::db_bytes(&self.paths));
+            resources["artifacts_bytes"] = json!(self
+                .with_reader(crate::artifacts::usage)
+                .map(|(_, bytes)| bytes)
+                .unwrap_or(0));
+            resources["running_invocations"] = json!(self
+                .pending
+                .lock()
+                .unwrap()
+                .values()
+                .filter(|entry| entry.result.locked().is_none())
+                .count());
+            resources["uptime_secs"] = json!(self.started.elapsed().as_secs());
+            // How full each client's queue is (SPEC §9.3).
+            resources["client_queues"] = json!(self
+                .subs
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|s| json!({"conn": s.conn, "queued": s.tx.max_capacity() - s.tx.capacity()}))
+                .collect::<Vec<_>>());
+            status["resources"] = resources;
+        }
+        Ok(status)
+    }
+
     /// Handle one request as a connected client's would be (in-process
     /// callers and tests; `Subscribe` needs a connection).
     /// Keep the large protocol dispatch state on the heap. Callers (including
@@ -2114,74 +2193,8 @@ impl Daemon {
                 "max_protocol": PROTOCOL_VERSION,
                 "features": formless_protocol::FEATURES,
             })),
-            Request::Status => {
-                let sessions = self.with_reader(|s| Ok(s.list_sessions()?.len()))?;
-                let auth = self.config().map(|cfg| {
-                    let status = crate::auth::auth_status(&self.paths, &cfg.provider);
-                    json!({
-                        "mode": status.mode,
-                        "credential_present": status.credential_present,
-                        "has_refresh_token": status.has_refresh_token,
-                        "expires_at": status.expires_at,
-                    })
-                });
-                let mut running: Vec<String> = self.runs.locked().keys().cloned().collect();
-                running.sort();
-                let on_disk = build_id();
-                let stale = !on_disk.is_empty() && on_disk != self.build;
-                let secure = self.config().map(|c| c.security.secure).unwrap_or(false);
-                // Why the machine might be busy (SPEC §9.3).
-                let mut resources = crate::housekeeping::process_usage(std::process::id());
-                resources["db_bytes"] = json!(crate::housekeeping::db_bytes(&self.paths));
-                resources["artifacts_bytes"] = json!(self
-                    .with_reader(|st| crate::artifacts::usage(st))
-                    .map(|(_, b)| b)
-                    .unwrap_or(0));
-                resources["running_invocations"] = json!(self
-                    .pending
-                    .lock()
-                    .unwrap()
-                    .values()
-                    .filter(|e| e.result.locked().is_none())
-                    .count());
-                resources["uptime_secs"] = json!(self.started.elapsed().as_secs());
-                // How full each client's queue is (SPEC §9.3).
-                resources["client_queues"] = json!(self
-                    .subs
-                    .lock()
-                    .unwrap()
-                    .iter()
-                    .map(
-                        |s| json!({"conn": s.conn, "queued": s.tx.max_capacity() - s.tx.capacity()})
-                    )
-                    .collect::<Vec<_>>());
-                let (missing, model_checked_at, model_checks_skipped) =
-                    self.model_listing_health.locked().report();
-                Ok(json!({
-                    "rate_limits": crate::provider::rate_limits(),
-                    "missing_models": missing,
-                    "model_listing_checked_at": model_checked_at,
-                    "model_listing_checks_skipped": model_checks_skipped,
-                    "proxy": self.config().ok().and_then(|c| crate::provider::proxy_in_use(&c.provider)),
-                    "resources": resources,
-                    "protocol": PROTOCOL_VERSION,
-                    "min_protocol": MIN_PROTOCOL_VERSION,
-                    "max_protocol": PROTOCOL_VERSION,
-                    "features": formless_protocol::FEATURES,
-                    "version": env!("CARGO_PKG_VERSION"),
-                    "build": self.build,
-                    // The binary on disk was replaced since start-up (§9.3).
-                    "stale": stale,
-                    // The approval mode this daemon enforces now (§10.3).
-                    "secure": secure,
-                    "approval_help_seen": crate::onboarding::load(&self.paths)
-                        .map(|seen| seen.approval_help).unwrap_or_default(),
-                    "sessions": sessions,
-                    "running_sessions": running,
-                    "pid": std::process::id(),
-                    "auth": auth.ok(),
-                }))
-            }
+            Request::Status => self.status_response(false),
+            Request::StatusResources => self.status_response(true),
             Request::GetSettings => {
                 let mut v = self.config()?.settings_summary(&self.paths);
                 v["jobs_warning"] = json!(self.jobs_keep_alive_warning());
@@ -21878,3 +21891,7 @@ mod pending_attachment_inventory_tests;
 #[cfg(test)]
 #[path = "session_selection_daemon_tests.rs"]
 mod session_selection_daemon_tests;
+
+#[cfg(test)]
+#[path = "status_resource_tests.rs"]
+mod status_resource_tests;

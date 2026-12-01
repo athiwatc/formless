@@ -2505,6 +2505,15 @@ impl Store {
         Ok(rows)
     }
 
+    pub(crate) fn count_sessions(&self) -> Result<usize> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count as usize)
+    }
+
     pub fn get_session(&self, id: &str) -> Result<Option<SessionInfo>> {
         let mut stmt = self.ps("SELECT * FROM sessions WHERE id=?1")?;
         let mut rows = stmt.query_map(params![id], Self::row_session)?;
@@ -8355,6 +8364,15 @@ impl Store {
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub(crate) fn artifact_usage(&self) -> Result<(usize, u64)> {
+        let (count, bytes): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(CASE WHEN bytes > 0 THEN bytes ELSE 0 END), 0) FROM artifacts",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        Ok((count as usize, bytes as u64))
     }
 
     /// (session id, path, bytes) of one artifact.
