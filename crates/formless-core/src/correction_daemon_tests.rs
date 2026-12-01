@@ -245,6 +245,238 @@ async fn correction_batch_pauses_with_complete_results(truncated: bool) {
     );
 }
 
+#[tokio::test]
+async fn script_children_keep_step_tokens_under_low_wrapper_retention() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let mut cfg = config();
+    cfg.metrics.retention_per_tool = 1;
+    let f = Fixture::new(cfg);
+    let (tool_a, tool_b) = f
+        .daemon
+        .with_store(|st| {
+            let schema = r#"{"type":"object","properties":{"n":{"type":"integer"}}}"#;
+            let a = st
+                .create_tool_version(
+                    "retention_a",
+                    "test",
+                    schema,
+                    "{}",
+                    "function run(i){return i.n;}",
+                    &Capabilities::default(),
+                    64,
+                    "agent",
+                )?
+                .0
+                .id;
+            let b = st
+                .create_tool_version(
+                    "retention_b",
+                    "test",
+                    schema,
+                    "{}",
+                    "function run(i){return i.n;}",
+                    &Capabilities::default(),
+                    64,
+                    "agent",
+                )?
+                .0
+                .id;
+            Ok((a, b))
+        })
+        .unwrap();
+    let (other_run, other_wrapper) = f
+        .daemon
+        .with_store(|st| {
+            let run = st.create_run(&f.session)?;
+            let wrapper = uuid::Uuid::new_v4().to_string();
+            st.start_run_script_invocation(&wrapper, &f.session, &run, None, "{}")?;
+            st.finish_run_script_invocation(&wrapper, "success", "", "", 0, 1)?;
+            Ok((run, wrapper))
+        })
+        .unwrap();
+    let since = chrono::Utc::now().to_rfc3339();
+    for name in ["retention_a", "retention_b"] {
+        let args = json!({"code": format!("return await tools.{name}({{n: 1}});"), "uses": [name]});
+        let (text, failed, _) = f.dispatch(toolreg::RUN_SCRIPT, &args.to_string()).await;
+        assert!(!failed, "{text}");
+    }
+    f.daemon
+        .with_store(|st| {
+            st.record_usage(
+                &f.session,
+                &f.run,
+                "m",
+                &crate::provider::Usage {
+                    prompt_tokens: 100,
+                    ..Default::default()
+                },
+            )?;
+            st.attribute_step_tokens(&f.run, &since, 100, 2, 1)
+        })
+        .unwrap();
+    let paths = Paths::from_dirs(f.root.join("data"), f.root.join("config")).unwrap();
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    let tokens = |tool_id: &str| {
+        db.query_row(
+            "SELECT tokens FROM invocations WHERE tool_id=?1 AND run_id=?2",
+            rusqlite::params![tool_id, f.run],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(tokens(&tool_a), 50);
+    assert_eq!(tokens(&tool_b), 50);
+    let wrappers_for_run: i64 = db
+        .query_row(
+            "SELECT COUNT(*) FROM invocations WHERE tool_id='builtin:run_script' AND run_id=?1",
+            [&f.run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(wrappers_for_run, 1);
+    let other_wrapper_exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM invocations WHERE id=?1 AND run_id=?2)",
+            rusqlite::params![other_wrapper, other_run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(other_wrapper_exists);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn subagent_script_wrapper_gets_the_main_step_share() {
+    use axum::{response::IntoResponse, routing::post, Json, Router};
+    let env = crate::credential_env::EnvGuard::isolated();
+    env.set("FORMLESS_API_KEY", "private-subagent-script-key");
+    env.set("NO_PROXY", "127.0.0.1,localhost");
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let seen = count.clone();
+    let script_args = json!({"code":"return 1;","uses":[]}).to_string();
+    let app = Router::new().route("/chat/completions", post(move |Json(_): Json<Value>| {
+        let index = seen.fetch_add(1, Ordering::SeqCst);
+        let script_args = script_args.clone();
+        async move {
+            let reply = if index == 0 {
+                json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"sub-script-call","type":"function","function":{"name":"run_script","arguments":script_args}}]},"finish_reason":"tool_calls"}]})
+            } else {
+                json!({"choices":[{"index":0,"delta":{"content":"finished"},"finish_reason":"stop"}]})
+            };
+            ([ ("content-type", "text/event-stream") ], format!("data: {reply}\n\ndata: [DONE]\n\n")).into_response()
+        }
+    }));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let mut cfg = config();
+    cfg.provider.base_url = format!("http://{}", listener.local_addr().unwrap());
+    cfg.provider.model = "private-subagent-script-model".into();
+    cfg.provider.auto_test_models = false;
+    cfg.provider.max_retries = 0;
+    cfg.provider
+        .model_context_tokens
+        .insert(cfg.provider.model.clone(), 100_000);
+    cfg.roles
+        .insert("worker".into(), crate::config::RoleCfg::default());
+    struct Server(tokio::task::JoinHandle<()>);
+    impl Drop for Server {
+        fn drop(&mut self) {
+            self.0.abort();
+        }
+    }
+    let _server = Server(tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    }));
+    let f = Fixture::new(cfg);
+    let parent_tool = f
+        .daemon
+        .with_store(|st| {
+            st.create_tool_version(
+                "subagent_parent",
+                "test",
+                r#"{"type":"object"}"#,
+                "{}",
+                "function run(){return 1;}",
+                &Capabilities::default(),
+                64,
+                "agent",
+            )
+        })
+        .unwrap()
+        .0;
+    let since = chrono::Utc::now().to_rfc3339();
+    let parent_id = f
+        .daemon
+        .with_store(|st| {
+            st.start_invocation(
+                &parent_tool.id,
+                1,
+                Some(&f.session),
+                Some(&f.run),
+                None,
+                "{}",
+            )
+        })
+        .unwrap();
+    let flag = Arc::new(AtomicBool::new(false));
+    let cancel = CancellationToken::new();
+    let answer = f
+        .daemon
+        .run_subagent_text(
+            &f.session,
+            &f.run,
+            "subagent_parent",
+            "run one script",
+            None,
+            Some("role:worker"),
+            &f.cfg,
+            &flag,
+            &cancel,
+            1,
+            Some(&parent_id),
+        )
+        .await
+        .unwrap();
+    assert_eq!(answer, "finished");
+    assert_eq!(count.load(Ordering::SeqCst), 2);
+    f.daemon
+        .with_store(|st| {
+            st.record_usage(
+                &f.session,
+                &f.run,
+                "m",
+                &crate::provider::Usage {
+                    prompt_tokens: 100,
+                    ..Default::default()
+                },
+            )?;
+            st.attribute_step_tokens(&f.run, &since, 100, 1, f.cfg.metrics.retention_per_tool)
+        })
+        .unwrap();
+    let paths = Paths::from_dirs(f.root.join("data"), f.root.join("config")).unwrap();
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    let parent_tokens: i64 = db
+        .query_row(
+            "SELECT tokens FROM invocations WHERE id=?1",
+            [&parent_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let (script_parent, script_tokens): (Option<String>, i64) = db.query_row(
+        "SELECT i.parent_id,i.tokens FROM invocations i JOIN scripts s ON s.id=i.id WHERE i.run_id=?1",
+        [&f.run], |row| Ok((row.get(0)?, row.get(1)?)),
+    ).unwrap();
+    assert_eq!(script_parent.as_deref(), Some(parent_id.as_str()));
+    assert_eq!(parent_tokens, 100);
+    assert_eq!(script_tokens, 0);
+    let invocation_tokens: i64 = db
+        .query_row(
+            "SELECT COALESCE(SUM(tokens),0) FROM invocations WHERE run_id=?1",
+            [&f.run],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(invocation_tokens, 100);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn nested_model_loop_has_independent_correction_guard_and_complete_results() {
     use axum::{response::IntoResponse, routing::post, Router};
