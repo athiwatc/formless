@@ -1313,7 +1313,6 @@ mod tests {
         crate::storage::migrate(&store.conn, None).unwrap();
 
         store
-        store.set_run_status(&run_id, "resumed").unwrap();
             .ex(
                 "UPDATE runs SET status='resumed' WHERE id=?1",
                 params![run_id],
