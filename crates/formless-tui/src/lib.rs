@@ -18716,27 +18716,33 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
         .as_ref()
         .filter(|detail| selected.is_some_and(|index| tools[index].id == detail.tool.id));
     let detail_h = if tools.is_empty() { 0 } else { 5 };
-    let builtins_h = if app.builtin_stats.is_empty() {
+    let mut builtins_h = if app.builtin_stats.is_empty() {
         0
     } else {
         app.builtin_stats.len().min(8) as u16 + 3
     };
     let usage_stride = if theme::redundant(app.color) { 2 } else { 1 };
-    let usage_h = app.usage_rows.len().clamp(1, 10) as u16 * usage_stride + 2;
+    let mut usage_h = app.usage_rows.len().clamp(1, 10) as u16 * usage_stride + 2;
     let hint_h = u16::from(!app.model_stats.is_empty() && area.height > 0);
     let content = Rect {
         height: area.height.saturating_sub(hint_h),
         ..area
     };
     let failure_rows = app.failure_signatures.len().min(3) as u16;
-    let failure_space = content
+    let mut failure_space = content
         .height
         .saturating_sub(5 + detail_h + usage_h + builtins_h);
-    let failures_h = if failure_rows == 0 || failure_space < 4 {
+    let mut failures_h = if failure_rows == 0 || failure_space < 4 {
         0
     } else {
         (failure_rows * 2 + 2).min(failure_space)
     };
+    if failure_rows > 0 && failures_h == 0 {
+        builtins_h = 0;
+        usage_h = usage_h.min(5);
+        failure_space = content.height.saturating_sub(5 + detail_h + usage_h);
+        failures_h = (failure_rows * 2 + 2).min(failure_space);
+    }
     let routing_h = model_preview_height(
         content.height,
         5 + detail_h + usage_h + builtins_h + failures_h,
@@ -33936,6 +33942,62 @@ mod tests {
         assert!(pager.lines.iter().any(|line| line.contains("session-a")));
         assert!(pager.lines.iter().any(|line| line.contains("HTTP 403")));
     }
+
+    #[test]
+    fn failure_signatures_remain_visible_with_crowded_metrics_at_standard_size() {
+        let mut app = test_app();
+        app.view = View::Metrics;
+        app.usage_rows = (0..10)
+            .map(|index| UsageRow {
+                key: format!("day-{index}"),
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                cached_tokens: 2,
+                cost: None,
+            })
+            .collect();
+        app.builtin_stats = (0..8)
+            .map(|index| formless_protocol::BuiltinStatInfo {
+                name: format!("builtin-{index}"),
+                calls: 1,
+                failures: 0,
+                kinds: Default::default(),
+                avg_ms: 1.0,
+                total_ms: 1.0,
+            })
+            .collect();
+        app.failure_signatures = ["http_403", "network_unreachable"]
+            .into_iter()
+            .enumerate()
+            .map(
+                |(index, error_class)| formless_protocol::ToolFailureSignatureInfo {
+                    id: format!("sig-{index}"),
+                    error_class: error_class.into(),
+                    target: "api.example.test".into(),
+                    message_template: error_class.into(),
+                    environmental: true,
+                    first_seen: "2025-01-01T00:00:00Z".into(),
+                    last_seen: "2025-01-02T00:00:00Z".into(),
+                    failures: 1,
+                    affected_tools: Vec::new(),
+                    affected_sessions: Vec::new(),
+                    example: error_class.into(),
+                    status: "active".into(),
+                    duration_ms: None,
+                },
+            )
+            .collect();
+
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("Failure signatures"), "{screen}");
+        assert!(screen.contains("http_403"), "{screen}");
+        app.key(key(KeyCode::Char(']')));
+        assert_eq!(app.failure_signature_index, 1);
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("Failure signatures"), "{screen}");
+        assert!(screen.contains("network_unreachable"), "{screen}");
+    }
+
     #[test]
     fn tool_detail_shows_retained_use_or_a_dash_for_missing_history() {
         let mut app = test_app();
