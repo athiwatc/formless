@@ -2530,7 +2530,11 @@ pub struct ToolDataNamespaceInfo {
     /// User-facing namespace (`tool:<id>` or `store:<name>`).
     pub namespace: String,
     pub shared: bool,
+    /// Tools with a recorded write to this namespace.
     pub writers: Vec<String>,
+    /// Current Capability holders without recorded writes (legacy possibilities).
+    #[serde(default)]
+    pub potential_writers: Vec<String>,
     pub entries: Vec<ToolDataEntryInfo>,
 }
 
@@ -2549,8 +2553,12 @@ pub struct ToolDataBundle {
     pub version: u32,
     pub tool: String,
     pub namespace: String,
-    pub values: std::collections::BTreeMap<String, serde_json::Value>,
+    /// Each value is its raw serialized JSON text, preserving large integers
+    /// across JavaScript clients and local data files.
+    pub values: std::collections::BTreeMap<String, String>,
 }
+
+pub const MAX_TOOL_DATA_BUNDLE_BYTES: usize = 28 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDetail {
@@ -4729,6 +4737,66 @@ pub fn artifact_refs(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tool_data_wire_roundtrips_and_legacy_requests_default_to_safe_values() {
+        let list = super::Request::ListToolData { id: "tool".into() };
+        let encoded = serde_json::to_value(&list).unwrap();
+        assert_eq!(encoded["type"], "list_tool_data");
+        assert!(matches!(
+            serde_json::from_value::<super::Request>(encoded).unwrap(),
+            super::Request::ListToolData { id } if id == "tool"
+        ));
+
+        let show: super::Request = serde_json::from_value(serde_json::json!({
+            "type":"show_tool_data", "id":"tool", "namespace":"tool:tool", "key":"cursor"
+        }))
+        .unwrap();
+        assert!(matches!(
+            show,
+            super::Request::ShowToolData { reveal: false, .. }
+        ));
+        let clear: super::Request = serde_json::from_value(serde_json::json!({
+            "type":"clear_tool_data", "id":"tool", "namespace":"tool:tool"
+        }))
+        .unwrap();
+        assert!(matches!(
+            clear,
+            super::Request::ClearToolData {
+                acknowledge_shared: false,
+                ..
+            }
+        ));
+
+        let bundle = super::ToolDataBundle {
+            format: "formless.tool-data".into(),
+            version: 2,
+            tool: "fixture".into(),
+            namespace: "tool:fixture".into(),
+            values: [("wide".into(), "9007199254740993".into())]
+                .into_iter()
+                .collect(),
+        };
+        let import = super::Request::ImportToolData {
+            id: "tool".into(),
+            namespace: "tool:tool".into(),
+            bundle: bundle.clone(),
+        };
+        match serde_json::from_value::<super::Request>(serde_json::to_value(import).unwrap())
+            .unwrap()
+        {
+            super::Request::ImportToolData {
+                id,
+                namespace,
+                bundle: decoded,
+            } => {
+                assert_eq!(id, "tool");
+                assert_eq!(namespace, "tool:tool");
+                assert_eq!(decoded, bundle);
+            }
+            other => panic!("unexpected roundtrip request: {other:?}"),
+        }
+    }
+
     #[test]
     fn tool_usage_timestamp_is_an_optional_additive_wire_field() {
         let legacy = serde_json::json!({
