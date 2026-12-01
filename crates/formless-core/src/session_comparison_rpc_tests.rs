@@ -317,3 +317,37 @@ fn comparison_context_treats_generated_topic_kickoff_as_an_incomplete_turn() {
     assert!(snapshot_up_to < kickoff.seq);
     assert_eq!(prompt, Some((followup.seq, "follow-up prompt".to_owned())));
 }
+
+#[test]
+fn comparison_context_preserves_confirmed_branch_summary_notes() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(Some("Comparison".into())).unwrap();
+    store
+        .append_message(&session.id, "user", "completed prompt")
+        .unwrap();
+    let completed_answer = store
+        .append_message(&session.id, "assistant", "completed answer")
+        .unwrap();
+    let summary = store
+        .append_message_meta(
+            &session.id,
+            "system-note",
+            "confirmed branch summary",
+            Some(
+                serde_json::json!({
+                    "tool_data":true,
+                    "branch_summary":{"preview_id":"confirmed-preview"}
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+    let latest_user = store
+        .append_message(&session.id, "user", "next prompt")
+        .unwrap();
+
+    let (snapshot_up_to, prompt) = store.model_comparison_context(&session.id).unwrap();
+    assert_eq!(snapshot_up_to, summary.seq);
+    assert!(snapshot_up_to > completed_answer.seq);
+    assert_eq!(prompt, Some((latest_user.seq, "next prompt".to_owned())));
+}

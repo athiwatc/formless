@@ -3186,27 +3186,27 @@ impl Store {
     }
 
     fn completed_turn_boundary(messages: &[MessageInfo]) -> Result<i64> {
-        let mut completed_up_to = 0;
-        let mut turn_start = None;
+        let mut safe_up_to = 0;
+        let mut turn_open = false;
         let mut pending_tool_calls = BTreeSet::new();
 
         for message in messages {
             if Self::assistant_response_was_truncated(message) {
-                return Ok(completed_up_to);
+                return Ok(safe_up_to);
             }
 
             if Self::is_comparison_turn_start(message) {
-                if turn_start.is_some() {
-                    return Ok(completed_up_to);
+                if turn_open {
+                    return Ok(safe_up_to);
                 }
-                turn_start = Some(message.seq);
+                turn_open = true;
             }
 
             if let Some(call_ids) = Self::comparison_tool_call_ids(message)? {
                 if !pending_tool_calls.is_empty() {
-                    return Ok(completed_up_to);
+                    return Ok(safe_up_to);
                 }
-                turn_start.get_or_insert(message.seq);
+                turn_open = true;
                 pending_tool_calls.extend(call_ids);
                 continue;
             }
@@ -3223,6 +3223,13 @@ impl Store {
                 continue;
             }
 
+            if message.role == "system-note" {
+                if !turn_open && pending_tool_calls.is_empty() {
+                    safe_up_to = message.seq;
+                }
+                continue;
+            }
+
             if message.role == "assistant" {
                 let paused = message
                     .meta
@@ -3230,17 +3237,18 @@ impl Store {
                     .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
                     .is_some_and(|meta| meta["stop_reason"].as_str() == Some("pause_turn"));
                 if paused {
+                    turn_open = true;
                     continue;
                 }
                 if !pending_tool_calls.is_empty() {
-                    return Ok(completed_up_to);
+                    return Ok(safe_up_to);
                 }
-                completed_up_to = message.seq;
-                turn_start = None;
+                safe_up_to = message.seq;
+                turn_open = false;
             }
         }
 
-        Ok(completed_up_to)
+        Ok(safe_up_to)
     }
 
     /// Suggest-name prompt: the latest four nonblank user rows, in transcript
