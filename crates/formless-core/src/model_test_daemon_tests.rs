@@ -134,9 +134,6 @@ async fn explicit_test_never_credits_a_fallback_or_different_served_model() {
     cfg.provider
         .aliases
         .insert("alias".into(), "missing".into());
-    cfg.provider
-        .aliases
-        .insert("missing".into(), "substitute".into());
     cfg.save(&paths).unwrap();
     let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
     daemon
@@ -149,28 +146,20 @@ async fn explicit_test_never_credits_a_fallback_or_different_served_model() {
             },
         )
         .unwrap();
-    for (selection, model, stages, mismatch, ok) in [
-        (
-            "alias",
-            "substitute",
-            &["stream", "native"][..],
-            false,
-            true,
-        ),
-        ("wrong-stream", "wrong-stream", &["stream"][..], true, false),
+    for (selection, model, stages, mismatch) in [
+        ("alias", "missing", &["stream"][..], false),
+        ("wrong-stream", "wrong-stream", &["stream"][..], true),
         (
             "wrong-native",
             "wrong-native",
             &["stream", "native"][..],
             true,
-            false,
         ),
         (
             "wrong-prompt",
             "wrong-prompt",
             &["stream", "native", "prompt"][..],
             true,
-            false,
         ),
     ] {
         let result = daemon
@@ -181,20 +170,17 @@ async fn explicit_test_never_credits_a_fallback_or_different_served_model() {
             .await
             .unwrap();
         assert_eq!(result["model"], model, "{result}");
-        assert_eq!(result["ok"], ok, "{result}");
+        assert_eq!(result["ok"], false, "{result}");
         if mismatch {
             assert_eq!(result["served_model"], "substitute");
             assert_eq!(result["tool_calling"], false);
             assert!(result["first_token_ms"].is_null());
-        } else if !ok {
+        } else {
             assert!(result["served_model"].is_null());
             assert!(
                 result["error"].as_str().unwrap().contains("404"),
                 "{result}"
             );
-        } else {
-            assert!(result["served_model"].is_null());
-            assert!(result["error"].is_null());
         }
         let sent = std::mem::take(&mut *requests.locked());
         assert!(
