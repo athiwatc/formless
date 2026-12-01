@@ -1130,21 +1130,27 @@ pub fn responses_failure(v: &Value) -> (bool, String) {
     } else {
         v
     };
-    let code = err["code"]
-        .as_str()
-        .or_else(|| err["type"].as_str())
-        .unwrap_or("unknown");
+    let code = provider_error_code(err).unwrap_or_else(|| "unknown".into());
     let message = err["message"].as_str().unwrap_or("no message");
-    let retryable = [
-        "server",
-        "rate_limit",
-        "overloaded",
-        "unavailable",
-        "timeout",
-    ]
-    .iter()
-    .any(|k| code.contains(k));
+    let retryable = code == "429"
+        || [
+            "server",
+            "rate_limit",
+            "overloaded",
+            "unavailable",
+            "timeout",
+        ]
+        .iter()
+        .any(|k| code.contains(k));
     (retryable, format!("{kind} ({code}): {message}"))
+}
+
+fn provider_error_code(error: &Value) -> Option<String> {
+    error["code"]
+        .as_str()
+        .or_else(|| error["type"].as_str())
+        .map(str::to_owned)
+        .or_else(|| error["code"].as_i64().map(|code| code.to_string()))
 }
 
 pub fn responses_input(messages: &[Value]) -> Vec<Value> {
@@ -1582,7 +1588,7 @@ fn stream_routing_neutral(code: &str, message: &str) -> crate::routing_observati
         message.to_ascii_lowercase()
     );
     let contains_any = |needles: &[&str]| needles.iter().any(|needle| detail.contains(needle));
-    if contains_any(&["rate_limit", "rate limit", "too_many_requests"]) {
+    if code == "429" || contains_any(&["rate_limit", "rate limit", "too_many_requests"]) {
         Neutral::RateLimit
     } else if contains_any(&[
         "authentication_error",
@@ -3589,10 +3595,10 @@ impl Provider {
                                     if failed {
                                         let error = if v["response"]["error"].is_object() { &v["response"]["error"] }
                                             else if v["error"].is_object() { &v["error"] } else { &v };
-                                        let code = error["code"].as_str().or_else(|| error["type"].as_str()).unwrap_or_default();
+                                        let code = provider_error_code(error).unwrap_or_default();
                                         let error_message = error["message"].as_str().unwrap_or_default();
                                         if let Some(routing) = &charged.routing {
-                                            routing.neutral(stream_routing_neutral(code, error_message));
+                                            routing.neutral(stream_routing_neutral(&code, error_message));
                                         }
                                         // A typed full failed response can report final cost
                                         // without being a successful model-quality result.
@@ -3604,7 +3610,7 @@ impl Provider {
                                         let (retryable, message) = responses_failure(&v);
                                         let nothing_streamed =
                                             content.is_empty() && reasoning.is_empty() && tool_calls.is_empty();
-                                        let (counts, missing) = stream_failure_counts(code, error_message);
+                                        let (counts, missing) = stream_failure_counts(&code, error_message);
                                         if counts { permit.failure("provider stream error", missing); }
                                         if retryable && nothing_streamed && attempt < self.cfg.max_retries {
                                             tokio::select! {

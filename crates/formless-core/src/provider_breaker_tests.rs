@@ -414,7 +414,7 @@ async fn response_failed_http_200_preserves_rate_limit_classification() {
     let _env = crate::credential_env::EnvGuard::isolated();
     let failure = json!({
         "type":"response.failed",
-        "response":{"status":"failed","error":{"code":"rate_limit_exceeded","message":"slow down"},"usage":{"input_tokens":2,"output_tokens":0}}
+        "response":{"status":"failed","error":{"code":429,"message":"upstream rejected"},"usage":{"input_tokens":2,"output_tokens":0}}
     });
     let app = Router::new().route(
         "/responses",
@@ -439,6 +439,11 @@ async fn response_failed_http_200_preserves_rate_limit_classification() {
     }));
     let result = crate::routing_observation::scope(call.clone(), stream(&p)).await;
     assert!(result.is_err());
+    let error = result.unwrap_err().to_string();
+    assert!(
+        error.contains("response.failed (429): upstream rejected"),
+        "{error}"
+    );
     call.finish(crate::routing_observation::Outcome::Neutral(
         crate::routing_observation::Neutral::Unknown,
     ));
