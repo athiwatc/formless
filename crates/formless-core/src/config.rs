@@ -621,7 +621,7 @@ impl Config {
         if !ProviderCfg::is_auto_model(&self.provider.model) {
             return None;
         }
-        let candidates = self.provider.routing_candidates();
+        let candidates = self.provider.routing_candidate_inputs();
         self.roles
             .entry(PRIMARY_ROLE.to_string())
             .or_insert_with(|| RoleCfg {
@@ -1619,7 +1619,7 @@ impl ProviderCfg {
     pub fn oauth(&self) -> bool {
         self.auth.mode.eq_ignore_ascii_case("oauth")
     }
-    pub fn routing_candidates(&self) -> Vec<String> {
+    pub fn routing_candidate_inputs(&self) -> Vec<String> {
         let source = if self.routing_models.is_empty() {
             &self.fallback_models
         } else {
@@ -1627,9 +1627,25 @@ impl ProviderCfg {
         };
         let mut out: Vec<String> = Vec::new();
         for m in source {
-            let m = self.resolve_alias(m);
-            if !m.is_empty() && !m.eq_ignore_ascii_case("auto") && !out.contains(&m) {
-                out.push(m);
+            let model = m.trim();
+            if !model.is_empty()
+                && !ProviderCfg::is_auto_model(model)
+                && !out
+                    .iter()
+                    .any(|existing| existing.eq_ignore_ascii_case(model))
+            {
+                out.push(model.to_string());
+            }
+        }
+        out
+    }
+
+    pub fn routing_candidates(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for candidate in self.routing_candidate_inputs() {
+            let model = self.resolve_alias(&candidate);
+            if !model.is_empty() && !ProviderCfg::is_auto_model(&model) && !out.contains(&model) {
+                out.push(model);
             }
         }
         out
@@ -3646,6 +3662,23 @@ mod model_alias_tests {
             Some(2.0)
         );
         assert_eq!(provider.price_entry_for("fast").unwrap().0, "fast");
+    }
+
+    #[test]
+    fn migrating_global_auto_preserves_editable_alias_candidates() {
+        let mut cfg = Config::default();
+        cfg.provider.model = "auto".into();
+        cfg.provider.routing_models = vec!["fast".into(), "slow".into()];
+        cfg.provider
+            .aliases
+            .insert("fast".into(), "real-fast-model".into());
+
+        assert!(cfg.migrate_global_auto().is_some());
+        assert_eq!(cfg.roles[PRIMARY_ROLE].candidates, ["fast", "slow"]);
+        assert_eq!(
+            cfg.provider.routing_candidates(),
+            ["real-fast-model", "slow"]
+        );
     }
 
     #[test]
