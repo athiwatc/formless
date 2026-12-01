@@ -169,26 +169,148 @@ pub fn emitting_dir(dir: &std::path::Path) -> std::path::PathBuf {
     dir.join("emitting")
 }
 
-/// Move a finished emit file out of [`emitting_dir`] into `dir`.
-pub fn settle_emit(dir: &std::path::Path, path: &std::path::Path) -> std::path::PathBuf {
-    let Some(name) = path.file_name() else {
-        return path.to_path_buf();
-    };
-    let dest = dir.join(name);
-    match std::fs::rename(path, &dest) {
-        Ok(()) => dest,
-        Err(_) => path.to_path_buf(),
+static LIVE_EMITS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>>,
+> = std::sync::OnceLock::new();
+
+fn live_emits() -> &'static std::sync::Mutex<std::collections::HashSet<std::path::PathBuf>> {
+    LIVE_EMITS.get_or_init(Default::default)
+}
+
+pub(crate) struct LiveEmitFile {
+    path: std::path::PathBuf,
+    active_path: std::path::PathBuf,
+    bytes: i64,
+}
+
+impl LiveEmitFile {
+    pub(crate) fn new(dir: &std::path::Path) -> std::result::Result<Self, String> {
+        let emitting = emitting_dir(dir);
+        let path = emitting.join(format!("emit-{}.txt", uuid::Uuid::new_v4()));
+        let active_path = std::path::absolute(&path).map_err(|e| e.to_string())?;
+        let mut live = live_emits()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        std::fs::create_dir_all(&emitting).map_err(|e| e.to_string())?;
+        live.insert(active_path.clone());
+        Ok(Self {
+            path,
+            active_path,
+            bytes: 0,
+        })
+    }
+
+    pub(crate) fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+
+    pub(crate) fn bytes(&self) -> i64 {
+        self.bytes
+    }
+
+    pub(crate) fn emit(&mut self, chunk: &str, cap: u64) -> std::result::Result<(), String> {
+        use std::io::Write;
+        if (self.bytes as u64).saturating_add(chunk.len() as u64) > cap {
+            return Err(format!(
+                "emit: over the {} MB resource limit (tools.max_emit_bytes)",
+                cap >> 20
+            ));
+        }
+        let _live = live_emits()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&self.path)
+            .map_err(|e| e.to_string())?;
+        file.write_all(chunk.as_bytes())
+            .map_err(|e| e.to_string())?;
+        self.bytes += chunk.len() as i64;
+        Ok(())
+    }
+
+    pub(crate) fn settle(&mut self, dir: &std::path::Path) -> Result<std::path::PathBuf> {
+        self.settle_with(dir, |from, to| std::fs::rename(from, to))
+    }
+
+    fn settle_with(
+        &mut self,
+        dir: &std::path::Path,
+        rename: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+    ) -> Result<std::path::PathBuf> {
+        let settled_key = self
+            .path
+            .file_name()
+            .map(|name| dir.join(name))
+            .map(|path| std::path::absolute(path))
+            .transpose()
+            .context("emitted artifact destination could not be resolved")?;
+        let mut live = live_emits()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let settled = settle_emit_with(dir, &self.path, rename)?;
+        if let Some(settled_key) = settled_key {
+            live.remove(&self.active_path);
+            live.insert(settled_key.clone());
+            self.active_path = settled_key;
+        }
+        self.path = settled.clone();
+        Ok(settled)
     }
 }
 
-/// An unregistered emit file this old belongs to no live Invocation.
+impl Drop for LiveEmitFile {
+    fn drop(&mut self) {
+        live_emits()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.active_path);
+    }
+}
+
+fn settle_emit_with(
+    dir: &std::path::Path,
+    path: &std::path::Path,
+    rename: impl FnOnce(&std::path::Path, &std::path::Path) -> std::io::Result<()>,
+) -> Result<std::path::PathBuf> {
+    let Some(name) = path.file_name() else {
+        return Ok(path.to_path_buf());
+    };
+    let dest = dir.join(name);
+    match rename(path, &dest) {
+        Ok(()) => Ok(dest),
+        Err(rename_error) => {
+            std::fs::copy(path, &dest).with_context(|| {
+                format!("could not rename emitted artifact ({rename_error}) or copy it to {dest:?}")
+            })?;
+            tracing::warn!(
+                path = %path.display(),
+                destination = %dest.display(),
+                error = %rename_error,
+                "artifact emit rename failed; copied output instead"
+            );
+            std::fs::remove_file(path).with_context(|| {
+                format!("copied emitted artifact to {dest:?} but could not remove {path:?}")
+            })?;
+            Ok(dest)
+        }
+    }
+}
+
+/// Move a finished emit file out of [`emitting_dir`] into `dir`.
+pub fn settle_emit(dir: &std::path::Path, path: &std::path::Path) -> Result<std::path::PathBuf> {
+    settle_emit_with(dir, path, |from, to| std::fs::rename(from, to))
+}
+
+/// An inactive, unregistered emit file this old is considered abandoned.
 const EMIT_ABANDONED: std::time::Duration = std::time::Duration::from_secs(7 * 24 * 3600);
 
 /// Make disk and database agree (#609): a file in `dir` with no row and
 /// older than `grace` is removed, and a row whose file is gone, and was
-/// made longer than `grace` ago, is dropped. Files an `emit` is still
-/// writing live in [`emitting_dir`] and are left alone unless abandoned
-/// for a week (#1105).
+/// made longer than `grace` ago, is dropped. Live emits remain protected
+/// regardless of age; abandoned files in [`emitting_dir`] are removed after
+/// a week (#1105).
 pub fn reconcile(
     store: &Store,
     dir: &std::path::Path,
@@ -218,44 +340,53 @@ pub fn reconcile(
             Err(error) => Err(error).context("artifact enumeration uncertain; records retained"),
         }
     }
-    for path in entries(&root, std::path::Path::new(""))? {
-        let text = path
-            .to_str()
-            .context("artifact filename encoding is uncertain; records retained")?;
-        let Some(meta) = inspect(&root, text)? else {
-            continue;
-        };
-        if known.contains(&meta.identity) {
-            continue;
+    {
+        let live = live_emits()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for path in entries(&root, std::path::Path::new(""))? {
+            let text = path
+                .to_str()
+                .context("artifact filename encoding is uncertain; records retained")?;
+            let active_path = std::path::absolute(dir.join(&path))
+                .context("artifact path could not be resolved; records retained")?;
+            let Some(meta) = inspect(&root, text)? else {
+                continue;
+            };
+            if known.contains(&meta.identity) || live.contains(&active_path) {
+                continue;
+            }
+            let young = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_none_or(|age| age < grace);
+            if !young && remove_verified(&root, text)? {
+                out.orphan_files += 1;
+                out.orphan_bytes = out.orphan_bytes.saturating_add(meta.len());
+            }
         }
-        let young = meta
-            .modified()
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .is_none_or(|age| age < grace);
-        if !young && remove_verified(&root, text)? {
-            out.orphan_files += 1;
-            out.orphan_bytes = out.orphan_bytes.saturating_add(meta.len());
-        }
-    }
-    for path in entries(&root, std::path::Path::new("emitting"))? {
-        let text = path
-            .to_str()
-            .context("artifact filename encoding is uncertain; records retained")?;
-        let Some(meta) = inspect(&root, text)? else {
-            continue;
-        };
-        if known.contains(&meta.identity) {
-            continue;
-        }
-        let abandoned = meta
-            .modified()
-            .ok()
-            .and_then(|m| m.elapsed().ok())
-            .is_some_and(|age| age > EMIT_ABANDONED.max(grace));
-        if abandoned && remove_verified(&root, text)? {
-            out.orphan_files += 1;
-            out.orphan_bytes = out.orphan_bytes.saturating_add(meta.len());
+        for path in entries(&root, std::path::Path::new("emitting"))? {
+            let text = path
+                .to_str()
+                .context("artifact filename encoding is uncertain; records retained")?;
+            let active_path = std::path::absolute(dir.join(&path))
+                .context("artifact path could not be resolved; records retained")?;
+            let Some(meta) = inspect(&root, text)? else {
+                continue;
+            };
+            if known.contains(&meta.identity) || live.contains(&active_path) {
+                continue;
+            }
+            let abandoned = meta
+                .modified()
+                .ok()
+                .and_then(|m| m.elapsed().ok())
+                .is_some_and(|age| age > EMIT_ABANDONED.max(grace));
+            if abandoned && remove_verified(&root, text)? {
+                out.orphan_files += 1;
+                out.orphan_bytes = out.orphan_bytes.saturating_add(meta.len());
+            }
         }
     }
     // A row is only dropped once its file has had time to appear (another
@@ -418,23 +549,75 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// An emit idle for over the grace keeps its early output: it is
-    /// written outside the reconciled folder until registered (#1105).
+    /// A live emit survives after its abandoned-file threshold and registers
+    /// its complete output after the next chunk (#1105, #1132).
     #[test]
-    fn a_live_emit_file_survives_reconcile() {
+    fn live_emit_survives_reconcile_after_week_idle_then_registers_complete_output() {
         let dir = std::env::temp_dir().join(format!("fl-emit-{}", uuid::Uuid::new_v4()));
-        let emitting = emitting_dir(&dir);
-        std::fs::create_dir_all(&emitting).unwrap();
         let store = Store::open_in_memory().unwrap();
-        let file = emitting.join("emit-x.txt");
-        std::fs::write(&file, "early ").unwrap();
-        // An hour quiet (simulated by a zero grace), then reconcile.
-        reconcile(&store, &dir, std::time::Duration::ZERO).unwrap();
-        assert!(file.exists(), "a live emit is left alone");
-        std::fs::write(&file, "early late").unwrap();
-        let settled = settle_emit(&dir, &file);
+        let mut emitted = LiveEmitFile::new(&dir).unwrap();
+        emitted.emit("early ", u64::MAX).unwrap();
+        let file = emitted.path().to_path_buf();
+        std::fs::File::open(&file)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::now() - EMIT_ABANDONED - std::time::Duration::from_secs(1),
+            ))
+            .unwrap();
+
+        let reconciled = reconcile(&store, &dir, std::time::Duration::ZERO).unwrap();
+        assert_eq!(reconciled.orphan_files, 0);
+        assert!(file.exists(), "live emit is kept regardless of mtime");
+
+        emitted.emit("late", u64::MAX).unwrap();
+        let settled = emitted.settle(&dir).unwrap();
         assert_eq!(settled.parent(), Some(dir.as_path()));
-        assert_eq!(std::fs::read_to_string(settled).unwrap(), "early late");
+        std::fs::File::open(&settled)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(
+                std::time::SystemTime::now() - EMIT_ABANDONED - std::time::Duration::from_secs(1),
+            ))
+            .unwrap();
+        let reconciled = reconcile(&store, &dir, std::time::Duration::ZERO).unwrap();
+        assert_eq!(reconciled.orphan_files, 0);
+        assert!(
+            settled.exists(),
+            "settled output stays live until registration"
+        );
+        store
+            .save_artifact(None, settled.to_str().unwrap(), "", emitted.bytes())
+            .unwrap();
+        assert_eq!(std::fs::read_to_string(&settled).unwrap(), "early late");
+        let rows = store.list_artifacts().unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].1, settled.to_string_lossy().into_owned());
+        assert_eq!(rows[0].2, emitted.bytes());
+        drop(emitted);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_failure_copies_emit_to_artifact_directory() {
+        let dir = std::env::temp_dir().join(format!("fl-emit-rename-{}", uuid::Uuid::new_v4()));
+        let mut emitted = LiveEmitFile::new(&dir).unwrap();
+        emitted.emit("complete output", u64::MAX).unwrap();
+        let source = emitted.path().to_path_buf();
+        let settled = emitted
+            .settle_with(&dir, |_, _| {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "simulated rename failure",
+                ))
+            })
+            .unwrap();
+
+        assert_eq!(settled.parent(), Some(dir.as_path()));
+        assert!(!source.exists());
+        assert_eq!(
+            std::fs::read_to_string(&settled).unwrap(),
+            "complete output"
+        );
+        drop(emitted);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
