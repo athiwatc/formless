@@ -8585,12 +8585,20 @@ impl Daemon {
             }
             let results = futures_util::future::join_all(futs).await;
             // Cost per Success (§8.1): this step's tokens, shared by its calls.
-            if let Some(u) = &result.usage {
-                let tokens = (u.prompt_tokens + u.completion_tokens) as i64;
-                let _ = self.with_store(|st| {
-                    st.attribute_step_tokens(run_id, &step_started, tokens, result.tool_calls.len())
-                });
-            }
+            let tokens = result
+                .usage
+                .as_ref()
+                .map(|u| (u.prompt_tokens + u.completion_tokens) as i64)
+                .unwrap_or_default();
+            let _ = self.with_store(|st| {
+                st.attribute_step_tokens(
+                    run_id,
+                    &step_started,
+                    tokens,
+                    result.tool_calls.len(),
+                    cfg.metrics.retention_per_tool,
+                )
+            });
             let mut warned = std::collections::HashSet::new();
             let mut stuck = None;
             let mut correction_batch = CorrectionBatch::default();

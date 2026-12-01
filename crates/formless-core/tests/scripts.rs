@@ -377,7 +377,7 @@ async fn a_mixed_step_attributes_a_script_share_to_its_real_children() {
         )
         .unwrap();
     store
-        .attribute_step_tokens("direct", &since, 101, 2)
+        .attribute_step_tokens("direct", &since, 101, 2, 100)
         .unwrap();
 
     let db = rusqlite::Connection::open(paths.db_file()).unwrap();
@@ -508,7 +508,7 @@ async fn script_only_step_splits_remainder_and_preserves_owned_tokens() {
         )
         .unwrap();
     store
-        .attribute_step_tokens("direct", &since, 101, 1)
+        .attribute_step_tokens("direct", &since, 101, 1, 100)
         .unwrap();
 
     let wrapper: (i64, i64) = db
@@ -579,7 +579,7 @@ async fn an_empty_script_wrapper_keeps_its_share_without_becoming_replayable() {
         )
         .unwrap();
     store
-        .attribute_step_tokens("direct", &since, 17, 2)
+        .attribute_step_tokens("direct", &since, 17, 2, 100)
         .unwrap();
 
     let db = rusqlite::Connection::open(paths.db_file()).unwrap();

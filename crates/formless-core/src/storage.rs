@@ -2277,6 +2277,39 @@ fn prune_invocations(tx: &Connection, tool_id: &str, retention: usize) -> Result
     Ok(())
 }
 
+fn prune_attributed_script_wrappers(tx: &Connection, run_id: &str, retention: usize) -> Result<()> {
+    if retention == 0 {
+        tx.execute(
+            "DELETE FROM invocations WHERE tool_id=?1 AND status!='running'
+             AND (run_id=?2 OR EXISTS(
+                 SELECT 1 FROM runs r WHERE r.id=invocations.run_id AND r.status='completed'
+             ))",
+            params![RUN_SCRIPT_WRAPPER_TOOL_ID, run_id],
+        )?;
+        return Ok(());
+    }
+    let cutoff: i64 = tx.query_row(
+        "SELECT COALESCE(MIN(rowid),0) FROM (
+             SELECT i.rowid FROM invocations i WHERE i.tool_id=?1 AND i.status!='running'
+               AND (i.run_id=?2 OR EXISTS(
+                   SELECT 1 FROM runs r WHERE r.id=i.run_id AND r.status='completed'
+               )) ORDER BY i.rowid DESC LIMIT ?3
+         )",
+        params![RUN_SCRIPT_WRAPPER_TOOL_ID, run_id, retention as i64],
+        |r| r.get(0),
+    )?;
+    if cutoff > 0 {
+        tx.execute(
+            "DELETE FROM invocations WHERE tool_id=?1 AND status!='running' AND rowid < ?3
+             AND (run_id=?2 OR EXISTS(
+                 SELECT 1 FROM runs r WHERE r.id=invocations.run_id AND r.status='completed'
+             ))",
+            params![RUN_SCRIPT_WRAPPER_TOOL_ID, run_id, cutoff],
+        )?;
+    }
+    Ok(())
+}
+
 /// Prepared statements kept per connection: the agent loop and the TUI's
 /// polling re-run the same few dozen statements, so re-parsing them on
 /// every call is pure overhead.
@@ -3837,19 +3870,18 @@ impl Store {
         since: &str,
         tokens: i64,
         calls: usize,
+        retention: usize,
     ) -> Result<()> {
-        if tokens <= 0 || calls == 0 {
-            return Ok(());
-        }
-        let share = tokens / calls as i64;
         let tx = self.conn.unchecked_transaction()?;
-        tx.execute(
-            "UPDATE invocations SET tokens=tokens+?3 \
-             WHERE run_id=?1 AND parent_id IS NULL AND created_at>=?2 AND tool_id<>?4",
-            params![run_id, since, share, RUN_SCRIPT_WRAPPER_TOOL_ID],
-        )?;
-        tx.execute(
-            "WITH ranked_children AS (
+        if tokens > 0 && calls > 0 {
+            let share = tokens / calls as i64;
+            tx.execute(
+                "UPDATE invocations SET tokens=tokens+?3 \
+                 WHERE run_id=?1 AND parent_id IS NULL AND created_at>=?2 AND tool_id<>?4",
+                params![run_id, since, share, RUN_SCRIPT_WRAPPER_TOOL_ID],
+            )?;
+            tx.execute(
+                "WITH ranked_children AS (
                SELECT child.id,
                       COUNT(*) OVER (PARTITION BY wrapper.id) AS sibling_count,
                       ROW_NUMBER() OVER (
@@ -3869,18 +3901,20 @@ impl Store {
              )
              UPDATE invocations SET tokens=tokens+(SELECT share FROM allocations WHERE allocations.id=invocations.id)
              WHERE id IN (SELECT id FROM allocations)",
-            params![run_id, since, share, RUN_SCRIPT_WRAPPER_TOOL_ID],
-        )?;
-        tx.execute(
-            "UPDATE invocations AS wrapper SET tokens=tokens+?3 \
-             WHERE wrapper.run_id=?1 AND wrapper.tool_id=?4 AND wrapper.parent_id IS NULL \
-               AND wrapper.created_at>=?2 \
-               AND NOT EXISTS (
-                 SELECT 1 FROM invocations child WHERE child.run_id=wrapper.run_id \
-                   AND child.parent_id='script:'||wrapper.id AND child.created_at>=?2
-               )",
-            params![run_id, since, share, RUN_SCRIPT_WRAPPER_TOOL_ID],
-        )?;
+                params![run_id, since, share, RUN_SCRIPT_WRAPPER_TOOL_ID],
+            )?;
+            tx.execute(
+                "UPDATE invocations AS wrapper SET tokens=tokens+?3 \
+                 WHERE wrapper.run_id=?1 AND wrapper.tool_id=?4 AND wrapper.parent_id IS NULL \
+                   AND wrapper.created_at>=?2 \
+                   AND NOT EXISTS (
+                     SELECT 1 FROM invocations child WHERE child.run_id=wrapper.run_id \
+                       AND child.parent_id='script:'||wrapper.id AND child.created_at>=?2
+                   )",
+                params![run_id, since, share, RUN_SCRIPT_WRAPPER_TOOL_ID],
+            )?;
+        }
+        prune_attributed_script_wrappers(&tx, run_id, retention)?;
         tx.commit()?;
         Ok(())
     }
@@ -7232,7 +7266,9 @@ impl Store {
             "UPDATE invocations SET status=?2, tag=?3, output=?4, error=?5, duration_ms=?6 WHERE id=?1",
             params![id, status, tag, output, error, duration_ms],
         )?;
-        prune_invocations(&tx, tool_id, retention)?;
+        if tool_id != RUN_SCRIPT_WRAPPER_TOOL_ID {
+            prune_invocations(&tx, tool_id, retention)?;
+        }
         tx.commit()?;
         Ok(())
     }
@@ -7292,7 +7328,9 @@ impl Store {
             "INSERT INTO invocations(id,tool_id,version,session_id,run_id,parent_id,status,tag,input,output,error,duration_ms,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![id, tool_id, version, session_id, run_id, parent_id, status, tag, input, output, error, duration_ms, now()],
         )?;
-        prune_invocations(&tx, tool_id, retention)?;
+        if tool_id != RUN_SCRIPT_WRAPPER_TOOL_ID {
+            prune_invocations(&tx, tool_id, retention)?;
+        }
         tx.commit()?;
         Ok(id)
     }
