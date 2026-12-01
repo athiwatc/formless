@@ -111,10 +111,10 @@ fn resolved_models(cfg: &ProviderCfg, models: &[String]) -> Vec<String> {
     out
 }
 
-fn canonical_stats(cfg: &ProviderCfg, stats: &[Stat]) -> Vec<Stat> {
+fn aggregate_stats(stats: &[Stat]) -> Vec<Stat> {
     let mut by_model = BTreeMap::<String, Stat>::new();
     for stat in stats {
-        let model = cfg.resolve_alias(&stat.model);
+        let model = stat.model.clone();
         let entry = by_model.entry(model.clone()).or_insert_with(|| Stat {
             model,
             total_tokens: Some(0.0),
@@ -308,7 +308,7 @@ fn choose(
 }
 pub fn select_auto(cfg: &ProviderCfg, stats: &[Stat], complex: bool) -> Result<Option<Choice>> {
     let (candidates, subset_fallback) = candidates(cfg, complex);
-    let stats = canonical_stats(cfg, stats);
+    let stats = aggregate_stats(stats);
     let mut choice = choose(
         &candidates,
         &stats,
@@ -334,7 +334,7 @@ pub fn select_task(
     explore: bool,
 ) -> Result<Option<Choice>> {
     let candidates = resolved_models(cfg, candidates);
-    let stats = canonical_stats(cfg, stats);
+    let stats = aggregate_stats(stats);
     choose(&candidates, &stats, min, bar, explore, false)
 }
 
@@ -378,13 +378,13 @@ mod tests {
         }
     }
     #[test]
-    fn aliases_merge_routing_stats_and_explanation_rows() {
+    fn historical_physical_routing_stats_are_not_recanonicalized() {
         let mut cfg = config();
         cfg.aliases.insert("fast".into(), "middle".into());
         cfg.aliases.insert("middle".into(), "cheap".into());
         cfg.routing_models = vec!["fast".into(), "cheap".into()];
         let stats = [
-            stat("fast", Some(1.0), 10.0, 100.0),
+            stat("middle", Some(1.0), 10.0, 100.0),
             stat("cheap", Some(1.0), 20.0, 200.0),
         ];
 
@@ -407,7 +407,7 @@ mod tests {
                 1
             );
             assert_eq!(choice.explanation["candidates"][0]["model"], "cheap");
-            assert_eq!(choice.explanation["candidates"][0]["samples"], 20);
+            assert_eq!(choice.explanation["candidates"][0]["samples"], 10);
         }
     }
     #[test]

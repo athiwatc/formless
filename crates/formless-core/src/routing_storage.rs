@@ -251,8 +251,7 @@ impl Store {
             if record.elapsed_ms.is_none() {
                 continue;
             }
-            let mut identity = identity.clone();
-            identity.model = pcfg.resolve_alias(&identity.model);
+            let identity = identity.clone();
             let mut cost = Cost::zero();
             cost.add_call(&record, &mut pricing);
             accumulate(&mut stats, &identity, good, record.elapsed_ms, cost);
@@ -287,12 +286,11 @@ impl Store {
                 if record.mixed || !record.capture_complete {
                     continue;
                 }
-                let (Some(mut identity), Some(elapsed_ms)) =
+                let (Some(identity), Some(elapsed_ms)) =
                     (record.responsible, record.elapsed_ms)
                 else {
                     continue;
                 };
-                identity.model = pcfg.resolve_alias(&identity.model);
                 let mut good = match record.outcome {
                     TaskOutcome::Completed => true,
                     TaskOutcome::ContractFailure => false,
@@ -463,7 +461,7 @@ mod tests {
         .unwrap();
     }
     #[test]
-    fn direct_routing_stats_reads_canonicalize_legacy_alias_rows() {
+    fn direct_routing_stats_reads_preserve_legacy_physical_models() {
         let st = Store::open_in_memory().unwrap();
         let mut cfg = crate::Config::default();
         cfg.provider.aliases.insert("fast".into(), "middle".into());
@@ -474,20 +472,24 @@ mod tests {
         let time = now.timestamp_millis();
 
         let mut alias_call = record(&cfg, "real-model", Some(0.02), time);
-        set_record_model(&mut alias_call, "fast");
+        set_record_model(&mut alias_call, "middle");
         let target_call = record(&cfg, "real-model", Some(0.03), time);
         st.record_routing(&[Receipt::Call(alias_call), Receipt::Call(target_call)])
             .unwrap();
 
         let call_stats = st.routing_call_stats(&cfg, "default", now).unwrap();
-        assert_eq!(call_stats.len(), 1);
-        assert_eq!(call_stats[0].model, "real-model");
-        assert_eq!(call_stats[0].samples, 2);
+        assert_eq!(call_stats.len(), 2);
+        assert!(call_stats
+            .iter()
+            .any(|stat| stat.model == "middle" && stat.samples == 1));
+        assert!(call_stats
+            .iter()
+            .any(|stat| stat.model == "real-model" && stat.samples == 1));
 
         let alias_id = "legacy-alias-task";
         let target_id = "target-task";
         let mut alias_task_call = record(&cfg, "real-model", Some(0.04), time);
-        set_record_model(&mut alias_task_call, "fast");
+        set_record_model(&mut alias_task_call, "middle");
         alias_task_call.task_ids.push(alias_id.into());
         let alias_task = task_record(&alias_task_call, alias_id);
         let mut target_task_call = record(&cfg, "real-model", Some(0.05), time);
@@ -506,9 +508,13 @@ mod tests {
         let task_stats = st
             .routing_task_stats(&cfg, "worker", "default", now)
             .unwrap();
-        assert_eq!(task_stats.len(), 1);
-        assert_eq!(task_stats[0].model, "real-model");
-        assert_eq!(task_stats[0].samples, 2);
+        assert_eq!(task_stats.len(), 2);
+        assert!(task_stats
+            .iter()
+            .any(|stat| stat.model == "middle" && stat.samples == 1));
+        assert!(task_stats
+            .iter()
+            .any(|stat| stat.model == "real-model" && stat.samples == 1));
     }
     #[test]
     fn window_and_endpoint_scope_do_not_backfill_legacy_rows_or_count_neutral_spend() {
