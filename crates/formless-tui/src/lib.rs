@@ -10134,6 +10134,16 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        if self.view == View::Proposals
+            && key.kind == KeyEventKind::Repeat
+            && key.code == KeyCode::Char('r')
+            && !self.proposal_filter.editing
+            && self.editor.is_none()
+            && self.pager.is_none()
+            && self.wizard.is_none()
+        {
+            return;
+        }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
@@ -19582,8 +19592,10 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                     "Data · n/N namespace · ,/. key · m show (masked) · V reveal twice · r delete twice · C clear twice · y export · u import",
                     bold_fg(app.color, Color::Cyan),
                 ));
-                let mut index = 0usize;
-                for (namespace_idx, namespace) in d.data.iter().enumerate() {
+                let selected_data = app
+                    .tool_data_target()
+                    .map(|(namespace, key, _, _, _)| (namespace, key));
+                for namespace in &d.data {
                     let shared = if namespace.shared {
                         format!(
                             "shared · recorded writers: {} · possible legacy writers (declared capability only): {}",
@@ -19597,9 +19609,9 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                         Span::styled(
                             format!(
                                 "{}{}",
-                                if app.tool_data_idx >= app.tool_data_len()
-                                    && namespace_idx == app.tool_data_namespace_idx
-                                {
+                                if selected_data.as_ref().is_some_and(|(name, key)| {
+                                    name == &namespace.namespace && key.is_empty()
+                                }) {
                                     "› "
                                 } else {
                                     "  "
@@ -19611,7 +19623,9 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                         Span::styled(format!("  ({shared})"), ui::dim(app.color)),
                     ]));
                     for entry in &namespace.entries {
-                        let selected = index == app.tool_data_idx;
+                        let selected = selected_data.as_ref().is_some_and(|(name, key)| {
+                            name == &namespace.namespace && key == &entry.key
+                        });
                         let updated = ui::relative_time(&entry.updated_at, now);
                         let line = Line::from(vec![
                             Span::raw(if selected { "› " } else { "  " }),
@@ -19622,7 +19636,6 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                         } else {
                             line
                         });
-                        index += 1;
                     }
                 }
                 if app.tool_data_len() == 0 {
@@ -32390,6 +32403,43 @@ mod tests {
     }
 
     #[test]
+    fn repeated_proposal_reject_key_does_not_dispatch() {
+        let (client, sent) = DaemonClient::recording();
+        let mut app = test_app();
+        app.client = Some(client);
+        app.view = View::Proposals;
+        app.proposals = vec![PromptProposalInfo {
+            id: "p1".into(),
+            kind: "prompt".into(),
+            content: "Check the output schema.".into(),
+            rationale: "fewer invalid outputs".into(),
+            status: "measured".into(),
+            baseline_score: Some(0.5),
+            candidate_score: Some(0.8),
+            eval_total: 20,
+            est_tokens: 12,
+            created_at: String::new(),
+            applied_at: None,
+        }];
+        app.key(KeyEvent::new_with_kind(
+            KeyCode::Char('r'),
+            KeyModifiers::NONE,
+            KeyEventKind::Repeat,
+        ));
+        assert!(sent.try_recv().is_err());
+        app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
+        let request: formless_protocol::RequestEnvelope =
+            serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            formless_protocol::Request::ProposalDecision {
+                approved: false,
+                ..
+            }
+        ));
+    }
+
+    #[test]
     fn relay_shows_the_pairing_link_as_a_qr_code() {
         let mut app = test_app();
         std::fs::create_dir_all(&app.paths.config_dir).unwrap();
@@ -34314,6 +34364,14 @@ mod tests {
         let before = app.tool_data_target().unwrap();
         assert_eq!(before.0, own_namespace);
         assert!(before.1.is_empty());
+        let rendered = tool_detail_lines(&app)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert!(rendered
+            .iter()
+            .any(|line| line.starts_with(&format!("› {own_namespace}"))));
+        assert!(!rendered.iter().any(|line| line.starts_with("› cursor")));
 
         detail.data[0]
             .entries
@@ -34327,6 +34385,12 @@ mod tests {
         assert_eq!(after.0, own_namespace);
         assert_eq!(after.1, "imported");
         assert_eq!(app.tool_data_idx, 0);
+        let rendered = tool_detail_lines(&app)
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>();
+        assert!(rendered.iter().any(|line| line.starts_with("› imported")));
+        assert!(!rendered.iter().any(|line| line.starts_with("› cursor")));
     }
 
     pub(super) fn description_fixture_detail() -> ToolDetail {
