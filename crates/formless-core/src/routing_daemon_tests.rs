@@ -699,6 +699,67 @@ async fn real_pending_tool_pins_role_cost_until_last_handle_owner_without_relabe
     f.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn nested_llm_role_routing_decision_keeps_its_run_context() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, Mode::Pending).await;
+    let mut cfg = f.cfg.clone();
+    cfg.roles.insert(
+        "nested".into(),
+        crate::config::RoleCfg {
+            model: "auto".into(),
+            candidates: vec!["tool-model".into()],
+            ..Default::default()
+        },
+    );
+    cfg.save(&f.daemon().paths).unwrap();
+    let (created, ok) = f
+        .daemon()
+        .call_tool_direct_outcome(
+            &f.sid,
+            "create_tool",
+            json!({
+                "name":"spender",
+                "description":"private routing scope fixture",
+                "input_schema":{"type":"object"},
+                "output_schema":{},
+                "implementation_js":"function run(){return {text:llm.complete('nested',{model:'role:nested'})};}",
+                "capabilities":["llm"]
+            }),
+        )
+        .await;
+    assert!(ok && created.contains("created"), "{created}");
+
+    f.send().await;
+    tokio::time::timeout(Duration::from_secs(10), f.nested.notified())
+        .await
+        .expect("nested model POST missing");
+    f.idle().await;
+    let st = f
+        .daemon()
+        .with_reader(|st| {
+            let run_id = st.last_run(&f.sid)?.unwrap().0;
+            let pending = f.daemon().pending.locked();
+            let task_id = pending
+                .values()
+                .next()
+                .and_then(|entry| entry.routing_task.as_ref())
+                .map(|task| task.id().to_string())
+                .unwrap();
+            Ok((run_id, task_id, st.routing_decisions(100)?))
+        })
+        .unwrap();
+    let (run_id, task_id, decisions) = st;
+    let decision = decisions
+        .into_iter()
+        .find(|decision| decision["kind"] == "role:nested")
+        .unwrap();
+    assert_eq!(decision["run_id"], run_id);
+    assert_eq!(decision["task_id"], task_id);
+    f.release.add_permits(1);
+    f.shutdown().await;
+}
+
 #[tokio::test]
 async fn selection_keeps_one_pass_aliases_and_admitted_role_identity_without_http() {
     let env = crate::credential_env::EnvGuard::isolated();

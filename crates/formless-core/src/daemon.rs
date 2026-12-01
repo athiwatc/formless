@@ -18893,7 +18893,10 @@ impl HostOps for NestedOps {
             .map_err(|e| e.to_string())?;
         let target = self
             .handle
-            .block_on(self.daemon.target(&self.cfg, &self.session_id, model))
+            .block_on(crate::routing_task_observation::scope(
+                self.routing_task.clone(),
+                self.daemon.target(&self.cfg, &self.session_id, model),
+            ))
             .map_err(|e| e.to_string())?;
         let target_routing_pick = target.routing_pick.clone();
         let provider = target.provider;
@@ -18916,8 +18919,14 @@ impl HostOps for NestedOps {
             .routing_complex(&provider, &requested, &messages, &[], &self.cfg)
             .map_err(|e| e.to_string())?;
         let model = self
-            .daemon
-            .resolve_model_named(&requested, &self.cfg, provider.name(), complex)
+            .handle
+            .block_on(crate::routing_task_observation::scope(
+                self.routing_task.clone(),
+                async {
+                    self.daemon
+                        .resolve_model_named(&requested, &self.cfg, provider.name(), complex)
+                },
+            ))
             .map_err(|e| e.to_string())?;
         let routing_pick = target_routing_pick
             .as_deref()
