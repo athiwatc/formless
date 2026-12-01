@@ -358,6 +358,14 @@ fn normalize_failure(error: &str) -> Option<NormalizedFailure> {
     })
 }
 
+pub(super) fn normalized_failure_target(error: &str) -> Option<ObservedTarget> {
+    let failure = normalize_failure(error)?;
+    matches!(failure.target_kind.as_str(), "host" | "path" | "binary").then(|| ObservedTarget {
+        kind: failure.target_kind,
+        value: failure.target,
+    })
+}
+
 fn timestamp_duration_ms(start: &str, end: &str) -> Option<i64> {
     let start = chrono::DateTime::parse_from_rfc3339(start).ok()?;
     let end = chrono::DateTime::parse_from_rfc3339(end).ok()?;
@@ -416,6 +424,8 @@ pub(super) fn record_signature_recoveries(
     tool_name: &str,
     session_id: Option<&str>,
     observed_targets: &[ObservedTarget],
+    failed_target: Option<&ObservedTarget>,
+    recover_code_shaped: bool,
 ) -> Result<()> {
     let occurred_at = now();
     let targets: std::collections::BTreeSet<_> = observed_targets
@@ -423,6 +433,9 @@ pub(super) fn record_signature_recoveries(
         .map(|target| (target.kind.as_str(), target.value.as_str()))
         .collect();
     for (kind, value) in targets {
+        if failed_target.is_some_and(|failed| failed.kind == kind && failed.value == value) {
+            continue;
+        }
         let signatures = {
             let mut statement = tx.prepare(
                 "SELECT s.id FROM failure_signature_targets t
@@ -446,6 +459,9 @@ pub(super) fn record_signature_recoveries(
                 &occurred_at,
             )?;
         }
+    }
+    if !recover_code_shaped {
+        return Ok(());
     }
     let code_signatures = {
         let mut statement = tx.prepare(
@@ -1273,6 +1289,101 @@ mod tests {
         assert_eq!(history.len(), 1);
         assert_eq!(history[0].session_id.as_deref(), Some(session_b.as_str()));
         assert_eq!(history[0].outcome, "failure");
+    }
+
+    #[test]
+    fn failed_invocations_recover_other_observed_targets_but_not_the_failed_target() {
+        let store = Store::open_in_memory().unwrap();
+        add_tool(
+            &store,
+            "tool-a",
+            "network client",
+            &["net:api-a.example.test", "net:api-b.example.test"],
+        );
+        for host in ["api-a.example.test", "api-b.example.test"] {
+            record(
+                &store,
+                "tool-a",
+                "session-a",
+                "failure",
+                "{}",
+                &format!("HTTP 403 from https://{host}/items"),
+            );
+        }
+        record(
+            &store,
+            "tool-a",
+            "session-a",
+            "failure",
+            "{}",
+            "TypeError: later failure",
+        );
+
+        let invocation_id = store
+            .start_invocation("tool-a", 1, Some("session-a"), None, None, "{}")
+            .unwrap();
+        store
+            .finish_invocation_with_observed_targets_and_signature_error(
+                &invocation_id,
+                "tool-a",
+                "failure",
+                "",
+                "",
+                "enriched TypeError details",
+                Some("TypeError: later failure"),
+                1,
+                100,
+                &[observed("host", "https://api-a.example.test/items")],
+            )
+            .unwrap();
+        let signatures = store.list_failure_signatures().unwrap();
+        assert_eq!(
+            signatures
+                .iter()
+                .find(|signature| signature.target == "api-a.example.test")
+                .unwrap()
+                .status,
+            "cleared"
+        );
+        assert_eq!(
+            signatures
+                .iter()
+                .find(|signature| signature.target == "api-b.example.test")
+                .unwrap()
+                .status,
+            "active"
+        );
+        assert!(signatures
+            .iter()
+            .find(|signature| signature.error_class == "type_error")
+            .is_some_and(|signature| signature.status == "active"));
+
+        let repeated_failure = store
+            .start_invocation("tool-a", 1, Some("session-a"), None, None, "{}")
+            .unwrap();
+        store
+            .finish_invocation_with_observed_targets_and_signature_error(
+                &repeated_failure,
+                "tool-a",
+                "failure",
+                "",
+                "",
+                "enriched HTTP details",
+                Some("HTTP 403 from https://api-a.example.test/another-path"),
+                1,
+                100,
+                &[observed("host", "https://api-a.example.test/items")],
+            )
+            .unwrap();
+        let signatures = store.list_failure_signatures().unwrap();
+        assert_eq!(
+            signatures
+                .iter()
+                .find(|signature| signature.target == "api-a.example.test")
+                .unwrap()
+                .status,
+            "active"
+        );
     }
 
     #[test]

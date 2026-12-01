@@ -16344,14 +16344,16 @@ impl Daemon {
                         serde_json::from_str(&ver.output_schema).unwrap_or(json!({}));
                     if let Ok(v) = toolreg::compile_schema(&out_schema) {
                         if let Err(e) = toolreg::validate_against(&v, &out.output) {
-                            self.finish_inv(
+                            self.finish_inv_with_observed_targets(
                                 &inv_id,
                                 &info,
                                 "failure",
                                 "validation",
                                 &toolreg::redact(&out.output).to_string(),
                                 &e,
+                                None,
                                 elapsed,
+                                &observed_targets,
                                 &cfg,
                             );
                             finish(false, &self);
@@ -16409,7 +16411,7 @@ impl Daemon {
                         &message,
                         Some(&signature_error),
                         elapsed,
-                        &[],
+                        &observed_targets,
                         &cfg,
                     );
                     finish(false, &self);

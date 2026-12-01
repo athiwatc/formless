@@ -7290,6 +7290,11 @@ impl Store {
         let signature_error = signature_error
             .map(|error| crate::secrets::redact(error).0)
             .unwrap_or_else(|| error.clone());
+        let failed_target = if status == "failure" {
+            failure_signatures_storage::normalized_failure_target(&signature_error)
+        } else {
+            None
+        };
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE invocations SET status=?2, tag=?3, output=?4, error=?5, duration_ms=?6 WHERE id=?1",
@@ -7317,15 +7322,28 @@ impl Store {
                 status,
                 &signature_error,
             )?;
-            if status == "success" {
-                failure_signatures_storage::record_signature_recoveries(
+            match status {
+                "success" => failure_signatures_storage::record_signature_recoveries(
                     &tx,
                     id,
                     tool_id,
                     &tool_name,
                     session_id.as_deref(),
                     observed_targets,
-                )?;
+                    None,
+                    true,
+                )?,
+                "failure" => failure_signatures_storage::record_signature_recoveries(
+                    &tx,
+                    id,
+                    tool_id,
+                    &tool_name,
+                    session_id.as_deref(),
+                    observed_targets,
+                    failed_target.as_ref(),
+                    false,
+                )?,
+                _ => {}
             }
         }
         prune_invocations(&tx, tool_id, retention)?;

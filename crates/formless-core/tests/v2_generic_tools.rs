@@ -46,7 +46,7 @@ fn seed_reader(paths: &Paths) {
 
 fn seed_signature_reader(paths: &Paths, directory: &std::path::Path) {
     let store = Store::open(&paths.db_file()).unwrap();
-    let schema = r#"{"type":"object","properties":{"path":{"type":"string"},"noop":{"type":"boolean"}},"required":["path"]}"#;
+    let schema = r#"{"type":"object","properties":{"path":{"type":"string"},"noop":{"type":"boolean"},"failAfterRead":{"type":"string","enum":["unrelated","same-target"]}},"required":["path"]}"#;
     let caps = Capabilities::parse(&[format!("fs:read:{}", directory.to_string_lossy())]).unwrap();
     store
         .create_tool_version(
@@ -54,7 +54,7 @@ fn seed_signature_reader(paths: &Paths, directory: &std::path::Path) {
             "Read a file or return without reading",
             schema,
             r#"{"type":"string"}"#,
-            "function run(i){ if (i.noop) return 'no-op'; return fs.read(i.path); }",
+            "function run(i){ if (i.noop) return 'no-op'; const value = fs.read(i.path); if (i.failAfterRead === 'unrelated') throw new TypeError('later unrelated failure'); if (i.failAfterRead === 'same-target') throw new Error('ENOENT: open ' + i.path); return value; }",
             &caps,
             256,
             "test",
@@ -337,6 +337,108 @@ async fn environmental_signature_recovers_only_after_matching_live_filesystem_su
             .filter(|event| event.outcome == "recovery")
             .count(),
         1
+    );
+}
+
+#[tokio::test]
+async fn successful_filesystem_observations_recover_before_unrelated_failure_only() {
+    let paths = temp_paths("signature-partial-recovery");
+    let directory = paths.data_dir.parent().unwrap().join("project");
+    std::fs::create_dir_all(&directory).unwrap();
+    let unrelated_failure = directory.join("unrelated-failure.txt");
+    let repeated_failure = directory.join("repeated-failure.txt");
+    std::fs::write(&unrelated_failure, "read then fail").unwrap();
+    std::fs::write(&repeated_failure, "read then fail again").unwrap();
+    seed_signature_reader(&paths, &directory);
+
+    let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+    let store = Store::open(&paths.db_file()).unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let (tool, _) = store.get_tool_by_name("signature_reader").unwrap().unwrap();
+    let record_missing = |path: &std::path::Path| {
+        let existing = store
+            .list_failure_signatures()
+            .unwrap()
+            .into_iter()
+            .map(|signature| signature.id)
+            .collect::<Vec<_>>();
+        store
+            .record_invocation(
+                &tool.id,
+                1,
+                Some(&session),
+                None,
+                None,
+                "failure",
+                "",
+                "{}",
+                "",
+                &format!("ENOENT: open {}", path.display()),
+                1,
+                100,
+            )
+            .unwrap();
+        store
+            .list_failure_signatures()
+            .unwrap()
+            .into_iter()
+            .find(|signature| !existing.contains(&signature.id))
+            .unwrap()
+            .id
+    };
+    let unrelated_signature = record_missing(&unrelated_failure);
+    let repeated_signature = record_missing(&repeated_failure);
+
+    let error = call_named(
+        &daemon,
+        &session,
+        "signature_reader",
+        json!({
+            "path": unrelated_failure.to_string_lossy(),
+            "failAfterRead": "unrelated",
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(error.contains("later unrelated failure"), "{error}");
+    let signatures = store.list_failure_signatures().unwrap();
+    assert_eq!(
+        signatures
+            .iter()
+            .find(|signature| signature.id == unrelated_signature)
+            .unwrap()
+            .status,
+        "cleared"
+    );
+    assert_eq!(
+        signatures
+            .iter()
+            .find(|signature| signature.id == repeated_signature)
+            .unwrap()
+            .status,
+        "active"
+    );
+
+    assert!(call_named(
+        &daemon,
+        &session,
+        "signature_reader",
+        json!({
+            "path": repeated_failure.to_string_lossy(),
+            "failAfterRead": "same-target",
+        }),
+    )
+    .await
+    .is_err());
+    assert_eq!(
+        store
+            .list_failure_signatures()
+            .unwrap()
+            .iter()
+            .find(|signature| signature.id == repeated_signature)
+            .unwrap()
+            .status,
+        "active"
     );
 }
 
