@@ -1667,9 +1667,7 @@ impl ProviderCfg {
             let model = m.trim();
             if !model.is_empty()
                 && !ProviderCfg::is_auto_model(model)
-                && !out
-                    .iter()
-                    .any(|existing| existing.eq_ignore_ascii_case(model))
+                && !out.iter().any(|existing| existing == model)
             {
                 out.push(model.to_string());
             }
@@ -3738,6 +3736,14 @@ mod model_alias_tests {
             cfg.provider.routing_candidates(),
             ["real-fast-model", "slow"]
         );
+    }
+
+    #[test]
+    fn routing_candidates_keep_case_distinct_physical_ids() {
+        let mut provider = ProviderCfg::default();
+        provider.routing_models = vec!["Model-X".into(), "model-x".into()];
+        assert_eq!(provider.routing_candidate_inputs(), ["Model-X", "model-x"]);
+        assert_eq!(provider.routing_candidates(), ["Model-X", "model-x"]);
     }
 
     #[test]
