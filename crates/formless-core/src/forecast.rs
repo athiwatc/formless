@@ -347,12 +347,13 @@ pub(crate) fn estimate_store_with_window_and_pending_attachments_and_decision(
             attachments: Vec::new(),
             ..input.clone()
         };
-        let mut result = estimate_store_with_window_and_pending_attachments(
+        let mut result = estimate_store_with_window_and_pending_attachments_and_decision(
             &copy,
             cfg,
             &projected,
             cached,
             selected,
+            selected_decision,
             include_pending_attachments,
         )?;
         result.fingerprint = hash(&(
@@ -1569,6 +1570,67 @@ mod tests {
                 serde_json::to_value(&before).unwrap()
             );
             assert_eq!(st.last_run(&sid).unwrap().unwrap().1, "paused");
+        }
+    }
+    #[test]
+    fn rerun_forecasts_preserve_the_selected_routing_decision() {
+        let st = Store::open_in_memory().unwrap();
+        let mut cfg = config();
+        cfg.provider.model = "auto".into();
+        cfg.provider
+            .model_context_tokens
+            .insert("premium".into(), 100_000);
+        let session_id = st.create_session(None).unwrap().id;
+        let user = st.append_message(&session_id, "user", "original").unwrap();
+        st.append_message(&session_id, "assistant", "answer")
+            .unwrap();
+        let prior = st.create_run(&session_id).unwrap();
+        st.set_run_status(&prior, "paused").unwrap();
+        let decision = json!({
+            "kind":"auto",
+            "requested":"auto",
+            "picked":"premium",
+            "reason":"approved choice",
+            "reason_kind":"explore",
+            "candidates":[]
+        });
+
+        for operation in 0..3 {
+            let input = ForecastInput {
+                session_id: Some(session_id.clone()),
+                model: Some("auto".into()),
+                draft: if operation == 0 {
+                    "edited".into()
+                } else {
+                    String::new()
+                },
+                edit_message_id: (operation == 0).then(|| user.id.clone()),
+                retry: operation == 1,
+                resume: operation == 2,
+                ..Default::default()
+            };
+            let forecast = estimate_store_with_window_and_pending_attachments_and_decision(
+                &st,
+                &cfg,
+                &input,
+                None,
+                Some("premium"),
+                Some(&decision),
+                true,
+            )
+            .unwrap();
+            assert_eq!(forecast.basis.model, "premium");
+            assert_eq!(forecast.routing_decision.as_ref(), Some(&decision));
+            let run = st.create_run(&session_id).unwrap();
+            st.record_forecast(&run, &forecast).unwrap();
+            let persisted = st
+                .routing_decisions(20)
+                .unwrap()
+                .into_iter()
+                .find(|entry| entry["run_id"] == run)
+                .unwrap();
+            assert_eq!(persisted["reason"], "approved choice");
+            st.set_run_status(&run, "paused").unwrap();
         }
     }
     #[test]

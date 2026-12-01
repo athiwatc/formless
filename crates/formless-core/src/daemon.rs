@@ -8871,8 +8871,14 @@ impl Daemon {
                     copy.set_session_model(&fork.id,Some(model.clone()),None)?;
                     copy.append_message(&fork.id,"user",&text)?;
                     let input=ForecastInput{session_id:Some(fork.id),..Default::default()};
-                    let selected=self.action_model(&copy,&cfg,&input)?;
-                    let f=self.forecast_estimate_selected(&copy,&cfg,&input,Some(&selected))?;
+                    let selected=self.action_model_decision(&copy,&cfg,&input)?;
+                    let f=self.forecast_estimate_selected_with_decision(
+                        &copy,
+                        &cfg,
+                        &input,
+                        Some(&selected.model),
+                        selected.routing_decision.as_ref(),
+                    )?;
                     if f.confirmation_required {return Err(refusal(&f));}
                 }
             }
@@ -8883,8 +8889,14 @@ impl Daemon {
                     let fork=st.set_session_model(&fork.id,Some(model.clone()),None)?.context("fork disappeared")?;
                     let message=st.append_message(&fork.id,"user",&text)?;
                     let input=ForecastInput{session_id:Some(fork.id.clone()),..Default::default()};
-                    let selected=self.action_model(st,&cfg,&input)?;
-                    let forecast=self.forecast_estimate_selected(st,&cfg,&input,Some(&selected))?;
+                    let selected=self.action_model_decision(st,&cfg,&input)?;
+                    let forecast=self.forecast_estimate_selected_with_decision(
+                        st,
+                        &cfg,
+                        &input,
+                        Some(&selected.model),
+                        selected.routing_decision.as_ref(),
+                    )?;
                     if forecast.confirmation_required {return Err(refusal(&forecast));}
                     let admission = self.prepare_run_admission(st, &cfg, &fork.id, &forecast, None)?;
                     let run=st.create_run(&fork.id)?;st.record_forecast(&run,&forecast)?;
