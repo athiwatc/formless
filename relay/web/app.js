@@ -7376,7 +7376,7 @@
     }, 0);
   }
   async function showToolData(t, namespace, key, reveal) {
-    if (reveal && !window.confirm("Reveal this Tool data value? Secret scanning is bypassed for this read, and the reveal is audit logged.")) return;
+    if (reveal && !(await ask({ title: "Reveal Tool data value?", text: "Secret scanning is bypassed for this read, and the reveal is audit logged.", ok: "Reveal" }))) return;
     const value = await act({ type: "show_tool_data", id: t.id, namespace, key, reveal });
     if (!value) return;
     await ask({
@@ -7386,23 +7386,27 @@
     });
   }
   async function removeToolData(t, namespace, key) {
-    if (!window.confirm("Delete Tool data key " + key + " from " + namespace + "? This is audit logged.")) return;
+    if (!(await ask({ title: "Delete Tool data key?", text: key + " from " + namespace + ". This is audit logged.", ok: "Delete", danger: true }))) return;
     const result = await act({ type: "remove_tool_data", id: t.id, namespace, key }, "Deleted Tool data key");
     if (result) await selectTool(t.id, true);
   }
   async function clearToolData(t, namespace, info) {
     const writers = info.shared ? (info.writers || []) : [];
+    const potential = info.shared ? (info.potential_writers || []) : [];
     const explanation = info.shared
-      ? "This shared namespace is written by: " + writers.join(", ") + ". Clearing it affects every listed Tool. "
+      ? "Recorded writers: " + writers.join(", ") + ". Possible legacy writers (current grants, not confirmed writes): " + potential.join(", ") + ". Clearing affects this shared namespace. "
       : "This clears only the Tool's store namespace; versions, history, metrics, and approvals stay intact. ";
-    if (!window.confirm(explanation + "Clear " + namespace + "? This is audit logged.")) return;
+    if (!(await ask({ title: "Clear Tool data namespace?", text: explanation + "Clear " + namespace + "? This is audit logged.", ok: "Clear namespace", danger: true }))) return;
     const result = await act({ type: "clear_tool_data", id: t.id, namespace, acknowledge_shared: Boolean(info.shared) }, "Cleared Tool data");
     if (result) await selectTool(t.id, true);
   }
   async function exportToolData(t, namespace) {
-    if (!window.confirm("Export the complete values in " + namespace + " to a local file? This may include secrets and is audit logged.")) return;
+    if (!(await ask({ title: "Export Tool data?", text: "Export the complete values in " + namespace + " to a local file? This may include secrets and is audit logged.", ok: "Export" }))) return;
     const bundle = await act({ type: "export_tool_data", id: t.id, namespace });
-    if (bundle) download("formless-tool-data-" + slug(t.name) + "-" + slug(namespace) + ".json", bundle);
+    if (bundle) {
+      const contents = typeof bundle === "string" ? bundle : JSON.stringify(bundle);
+      download("formless-tool-data-" + slug(t.name) + "-" + slug(namespace) + ".json", contents);
+    }
   }
   function importToolData(t, namespace) {
     const input = document.createElement("input");
@@ -7411,12 +7415,12 @@
     input.addEventListener("change", async () => {
       const file = input.files && input.files[0];
       if (!file) return;
-      if (file.size > 6 * 1024 * 1024) { toast("Tool data import must be no larger than 6 MiB.", true); return; }
+      if (file.size > 28 * 1024 * 1024) { toast("Tool data import must be no larger than 28 MiB.", true); return; }
       let bundle;
       try { bundle = JSON.parse(await file.text()); }
       catch (_) { toast("Could not parse the selected Tool data JSON file.", true); return; }
       const count = bundle && bundle.values && typeof bundle.values === "object" ? Object.keys(bundle.values).length : 0;
-      if (!window.confirm("Import " + count + " value(s) from " + file.name + " into " + namespace + "? This is audit logged.")) return;
+      if (!(await ask({ title: "Import Tool data?", text: "Import " + count + " value(s) from " + file.name + " into " + namespace + "? This is audit logged.", ok: "Import" }))) return;
       const result = await act({ type: "import_tool_data", id: t.id, namespace, bundle }, "Imported Tool data");
       if (result) await selectTool(t.id, true);
     });
@@ -7433,7 +7437,7 @@
       const entries = Array.isArray(info.entries) ? info.entries : [];
       panel.append(h("div", { class: "chip" },
         h("strong", null, info.namespace),
-        info.shared ? h("p", { class: "muted" }, "Shared namespace · writers: " + (info.writers || []).join(", ")) : h("p", { class: "muted" }, "Tool-owned namespace"),
+        info.shared ? h("p", { class: "muted" }, "Shared namespace · recorded writers: " + (info.writers || []).join(", ") + " · possible legacy writers: " + (info.potential_writers || []).join(", ")) : h("p", { class: "muted" }, "Tool-owned namespace"),
         entries.length ? h("ul", null, entries.map((entry) => h("li", null,
           h("code", null, entry.key), " · ", entry.bytes, " bytes · ", relTime(entry.updated_at), " ",
           h("button", { class: "btn ghost small", type: "button", onclick: () => showToolData(t, info.namespace, entry.key, false) }, "Show"),
