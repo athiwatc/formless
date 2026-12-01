@@ -3166,12 +3166,29 @@ impl Store {
         Ok(Some(ids))
     }
 
+    fn assistant_response_was_truncated(message: &MessageInfo) -> bool {
+        message.role == "assistant"
+            && message
+                .meta
+                .as_deref()
+                .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                .is_some_and(|meta| {
+                    meta["truncated"] == true
+                        || meta["stop_reason"] == "model_context_window_exceeded"
+                        || meta["stop_reason"] == "max_tokens"
+                })
+    }
+
     fn completed_turn_boundary(messages: &[MessageInfo]) -> Result<i64> {
         let mut completed_up_to = 0;
         let mut turn_start = None;
         let mut pending_tool_calls = BTreeSet::new();
 
         for message in messages {
+            if Self::assistant_response_was_truncated(message) {
+                return Ok(completed_up_to);
+            }
+
             if Self::is_standalone_user_message(message) {
                 if turn_start.is_some() {
                     return Ok(completed_up_to);

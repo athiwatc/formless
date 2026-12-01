@@ -258,3 +258,36 @@ fn comparison_context_stops_before_an_earlier_incomplete_turn() {
     assert_eq!(prompt, Some((latest_user.seq, "latest user".to_owned())));
     assert!(latest_user.seq - 1 > snapshot_up_to);
 }
+
+#[test]
+fn comparison_context_stops_before_an_output_truncated_assistant() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(Some("Comparison".into())).unwrap();
+    store
+        .append_message(&session.id, "user", "completed prompt")
+        .unwrap();
+    let completed_answer = store
+        .append_message(&session.id, "assistant", "completed answer")
+        .unwrap();
+    store
+        .append_message(&session.id, "user", "cut-off prompt")
+        .unwrap();
+    store
+        .append_message_meta(
+            &session.id,
+            "assistant",
+            "partial answer",
+            Some(serde_json::json!({"truncated":true,"stop_reason":"max_tokens"}).to_string()),
+        )
+        .unwrap();
+    let followup = store
+        .append_message(&session.id, "user", "follow-up prompt")
+        .unwrap();
+    store
+        .append_message(&session.id, "assistant", "follow-up answer")
+        .unwrap();
+
+    let (snapshot_up_to, prompt) = store.model_comparison_context(&session.id).unwrap();
+    assert_eq!(snapshot_up_to, completed_answer.seq);
+    assert_eq!(prompt, Some((followup.seq, "follow-up prompt".to_owned())));
+}
