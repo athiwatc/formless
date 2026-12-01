@@ -39,6 +39,14 @@ test('opening an active run seeds final-answer announcement tracking',async()=>{
   c.onEvent(finished);c.onEvent(finished);
   assert.deepEqual(heard,['Answer finished. The final answer']);
 });
+test('switching to a running session without retry state clears the previous countdown',async()=>{
+  const{c}=setup();c.S.current='old-session';
+  c.S.activity={label:'rate limited',retryAt:2000000005000,retryUntil:2000000035000,count:'(2/5)',model:'old-model'};
+  c.act=async()=>({...snapshot('r-live'),session:{id:'new-session'},running:true,latest_run:{run_id:'r-live',status:'running'},provider_retrying:undefined});
+  await c.openSession('new-session');
+  assert.ok(c.S.running.has('new-session'));
+  assert.equal(c.S.activity,null);
+});
 test('snapshot races preserve newest plan and recap without replaying or duplicate rendering',async()=>{
   const{c,renders}=setup(),wait=deferred();c.act=()=>wait.promise;
   const loading=c.openSession('s');

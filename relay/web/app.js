@@ -8926,6 +8926,7 @@
     if (!sameSession) {
       clearLiveText();
       S.liveTools = []; S.liveRun = null;
+      if (S.activity?.retryAt) S.activity = null;
     }
     renderHistory();
     S.runTools = null;
