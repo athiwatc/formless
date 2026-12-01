@@ -1134,3 +1134,29 @@ async fn scoped_resolved_primary_preserves_independently_aliased_configured_fall
     assert!((stats[0].usd.unwrap() - 0.01).abs() < 1e-12);
     f.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn resolved_dispatch_keeps_frozen_model_when_alias_is_retargeted() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let mut f = Fixture::new(&env, Mode::Neutral(400)).await;
+    f.cfg
+        .provider
+        .aliases
+        .insert("requested".into(), "served".into());
+    f.cfg.save(&f.daemon().paths).unwrap();
+    let raw = f.daemon().provider(&f.cfg).await.unwrap();
+    let dispatch = raw.resolved_dispatch("requested");
+    assert_eq!(raw.settings().resolve_alias("requested"), "served");
+    assert!(dispatch.settings().aliases.is_empty());
+
+    let response = dispatch
+        .complete(
+            &[json!({"role":"user","content":"freeze"})],
+            "requested",
+            None,
+        )
+        .await;
+    assert!(response.is_err());
+    assert_eq!(*f.models.locked(), ["requested"]);
+    f.shutdown().await;
+}
