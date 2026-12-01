@@ -6,7 +6,7 @@
 use anyhow::{anyhow, Context, Result};
 use formless_runtime::LockExt as _;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -882,6 +882,9 @@ pub struct Manager {
     configs: StdMutex<HashMap<String, McpServerCfg>>,
     config_changed: AtomicBool,
     config_changed_servers: StdMutex<HashMap<String, bool>>,
+    registry_refresh_pending: StdMutex<HashSet<String>>,
+    registry_refresh_retired: StdMutex<HashSet<String>>,
+    last_synced_configs: StdMutex<HashMap<String, McpServerCfg>>,
     /// The last recorded failure per server, for status views.
     errors: StdMutex<HashMap<String, McpServerError>>,
 }
@@ -921,6 +924,10 @@ fn connection_config_identity(config: &McpServerCfg) -> McpServerCfg {
     let mut identity = config.clone();
     identity.disabled_tools.clear();
     identity
+}
+
+pub(crate) fn same_connection_config(left: &McpServerCfg, right: &McpServerCfg) -> bool {
+    connection_config_identity(left) == connection_config_identity(right)
 }
 
 impl Manager {
@@ -1007,6 +1014,34 @@ impl Manager {
             *configs = current;
             if !changed.is_empty() {
                 self.config_changed.store(true, Ordering::SeqCst);
+                let mut changed_configs = self.config_changed_servers.locked();
+                let mut registry_refresh = self.registry_refresh_pending.locked();
+                let registry_retired = self.registry_refresh_retired.locked();
+                let mut last_synced = self.last_synced_configs.locked();
+                for server in &changed {
+                    let was_running = self.is_running_cached(server);
+                    changed_configs
+                        .entry(server.clone())
+                        .and_modify(|existing| *existing |= was_running)
+                        .or_insert(was_running);
+                    if cfg
+                        .servers
+                        .get(server)
+                        .is_some_and(|config| !config.disabled)
+                    {
+                        let identity = connection_config_identity(&cfg.servers[server]);
+                        if last_synced.get(server) == Some(&identity)
+                            && !registry_retired.contains(server)
+                        {
+                            registry_refresh.remove(server);
+                        } else {
+                            registry_refresh.insert(server.clone());
+                        }
+                    } else {
+                        registry_refresh.insert(server.clone());
+                        last_synced.remove(server);
+                    }
+                }
             }
             changed
         };
@@ -1015,7 +1050,6 @@ impl Manager {
         }
         let mut conns = self.conns.lock().await;
         let mut errors = self.errors.locked();
-        let mut changed_configs = self.config_changed_servers.locked();
         let mut running_connections = self.running_connections.locked();
         for server in changed_servers {
             let was_running = conns.get(&server).is_some_and(|conn| conn.is_alive());
@@ -1024,10 +1058,11 @@ impl Manager {
             }
             running_connections.remove(&server);
             errors.remove(&server);
-            changed_configs
-                .entry(server)
-                .and_modify(|existing| *existing |= was_running)
-                .or_insert(was_running);
+            if was_running {
+                if let Some(pending) = self.config_changed_servers.locked().get_mut(&server) {
+                    *pending = true;
+                }
+            }
         }
         true
     }
@@ -1044,9 +1079,95 @@ impl Manager {
         self.config_changed_servers.locked().clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn pending_registry_refresh_servers_for(&self, cfg: &McpCfg) -> HashSet<String> {
+        let configs = self.configs.locked();
+        self.registry_refresh_pending
+            .locked()
+            .iter()
+            .filter(
+                |server| match (configs.get(*server), cfg.servers.get(*server)) {
+                    (Some(current), Some(expected)) => {
+                        current == &connection_config_identity(expected)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                },
+            )
+            .cloned()
+            .collect()
+    }
+
+    pub fn with_pending_registry_refresh(
+        &self,
+        cfg: &McpCfg,
+        operation: impl FnOnce(&HashSet<String>) -> HashSet<String>,
+    ) -> (HashSet<String>, HashSet<String>) {
+        let configs = self.configs.locked();
+        let pending = self.registry_refresh_pending.locked();
+        let mut retired_state = self.registry_refresh_retired.locked();
+        let pending_snapshot = pending
+            .iter()
+            .filter(
+                |server| match (configs.get(*server), cfg.servers.get(*server)) {
+                    (Some(current), Some(expected)) => {
+                        current == &connection_config_identity(expected)
+                    }
+                    (None, None) => true,
+                    _ => false,
+                },
+            )
+            .cloned()
+            .collect::<HashSet<_>>();
+        let retired = operation(&pending_snapshot);
+        for server in &retired {
+            if pending_snapshot.contains(server) {
+                retired_state.insert(server.clone());
+            }
+        }
+        (pending_snapshot, retired)
+    }
+
+    pub fn with_config_synced<T>(
+        &self,
+        server: &str,
+        config: &McpServerCfg,
+        operation: impl FnOnce(bool) -> Result<T>,
+    ) -> Result<Option<T>> {
+        let configs = self.configs.locked();
+        let identity = connection_config_identity(config);
+        if configs.get(server) != Some(&identity) {
+            return Ok(None);
+        }
+        let mut changed = self.config_changed_servers.locked();
+        let mut pending = self.registry_refresh_pending.locked();
+        let mut retired = self.registry_refresh_retired.locked();
+        let mut last_synced = self.last_synced_configs.locked();
+        let value = operation(pending.contains(server))?;
+        changed.remove(server);
+        pending.remove(server);
+        retired.remove(server);
+        last_synced.insert(server.to_string(), identity);
+        Ok(Some(value))
+    }
+
+    pub fn clear_config_sync_state(&self, server: &str) {
+        self.config_changed_servers.locked().remove(server);
+        self.registry_refresh_pending.locked().remove(server);
+        self.registry_refresh_retired.locked().remove(server);
+        self.last_synced_configs.locked().remove(server);
+    }
+
     pub fn mark_config_synced(&self, server: &str, config: &McpServerCfg) {
-        if self.configs.locked().get(server) == Some(&connection_config_identity(config)) {
+        let configs = self.configs.locked();
+        let identity = connection_config_identity(config);
+        if configs.get(server) == Some(&identity) {
             self.config_changed_servers.locked().remove(server);
+            self.registry_refresh_pending.locked().remove(server);
+            self.registry_refresh_retired.locked().remove(server);
+            self.last_synced_configs
+                .locked()
+                .insert(server.to_string(), identity);
         }
     }
 
@@ -1216,6 +1337,23 @@ pub fn prompt_text(result: &Value) -> String {
 /// Bring the registry in line with a server's tool list: new tools are
 /// added, changed ones get a new version, vanished ones are retired.
 pub fn sync_registry(store: &Store, server: &str, tools: &[McpTool]) -> Result<usize> {
+    sync_registry_inner(store, server, tools, false)
+}
+
+pub fn sync_registry_preserving_retired(
+    store: &Store,
+    server: &str,
+    tools: &[McpTool],
+) -> Result<usize> {
+    store.transaction(|store| sync_registry_inner(store, server, tools, true))
+}
+
+fn sync_registry_inner(
+    store: &Store,
+    server: &str,
+    tools: &[McpTool],
+    preserve_retired: bool,
+) -> Result<usize> {
     let caps = formless_runtime::Capabilities::parse(&[format!("mcp:{server}")])
         .map_err(|e| anyhow!(e))?;
     let mut seen = std::collections::HashSet::new();
@@ -1233,11 +1371,12 @@ pub fn sync_registry(store: &Store, server: &str, tools: &[McpTool]) -> Result<u
                     && v.input_schema == schema
                     && v.code == code =>
             {
-                if info.retired {
+                if info.retired && !preserve_retired {
                     store.set_tool_retired(&info.id, false)?;
                 }
             }
             Some((info, _)) => {
+                let keep_retired = info.retired && preserve_retired;
                 if info.retired {
                     store.set_tool_retired(&info.id, false)?;
                 }
@@ -1252,6 +1391,9 @@ pub fn sync_registry(store: &Store, server: &str, tools: &[McpTool]) -> Result<u
                     "mcp",
                     crate::tool_compatibility::SchemaWritePolicy::ExternalDefinition,
                 )?;
+                if keep_retired {
+                    store.set_tool_retired(&info.id, true)?;
+                }
             }
             None => {
                 store.create_tool_version_with_schema_policy(
@@ -1546,6 +1688,41 @@ mod state_regression_tests {
         assert_eq!(manager.last_error("server").as_deref(), Some("old failure"));
         assert!(!manager.take_config_changed());
         assert!(manager.take_config_changed_servers().is_empty());
+    }
+
+    #[tokio::test]
+    async fn stale_config_snapshot_does_not_retire_a_synced_registry() {
+        let manager = Manager::default();
+        let mut old = McpCfg::default();
+        let old_server = McpServerCfg {
+            transport: "http".into(),
+            url: "http://old.example/mcp".into(),
+            ..Default::default()
+        };
+        old.servers.insert("server".into(), old_server);
+        manager.reconcile_config(&old).await;
+        manager.mark_config_synced("server", &old.servers["server"]);
+
+        let mut latest = old.clone();
+        latest.servers.get_mut("server").unwrap().url = "http://new.example/mcp".into();
+        manager.reconcile_config(&latest).await;
+        let (_, retired) =
+            manager.with_pending_registry_refresh(&latest, |pending| pending.clone());
+        assert!(retired.contains("server"));
+        manager.reconcile_config(&old).await;
+        assert!(manager
+            .pending_registry_refresh_servers_for(&old)
+            .contains("server"));
+        manager.mark_config_synced("server", &old.servers["server"]);
+
+        manager.reconcile_config(&latest).await;
+        assert!(manager
+            .pending_registry_refresh_servers_for(&old)
+            .is_empty());
+        manager.reconcile_config(&old).await;
+        assert!(manager
+            .pending_registry_refresh_servers_for(&old)
+            .is_empty());
     }
 
     #[tokio::test]
