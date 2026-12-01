@@ -135,10 +135,7 @@ impl fmt::Display for McpRequestFailure {
 impl std::error::Error for McpRequestFailure {}
 
 fn response_error(error: &Value) -> anyhow::Error {
-    let message = error["message"]
-        .as_str()
-        .unwrap_or("MCP error")
-        .to_string();
+    let message = error["message"].as_str().unwrap_or("MCP error").to_string();
     let auth_code = |value: &Value| {
         matches!(
             value.as_str(),
@@ -185,9 +182,7 @@ mod response_error_tests {
             "code": -32000,
             "message": "login required"
         }));
-        assert!(login_word
-            .downcast_ref::<McpRequestFailure>()
-            .is_none());
+        assert!(login_word.downcast_ref::<McpRequestFailure>().is_none());
     }
 }
 
@@ -965,11 +960,7 @@ impl Manager {
     }
 
     pub fn set_failure(&self, server: &str, error: Option<&anyhow::Error>) {
-        self.set_failure_with_message(
-            server,
-            error,
-            error.map(|error| format!("{error:#}")),
-        );
+        self.set_failure_with_message(server, error, error.map(|error| format!("{error:#}")));
     }
 
     pub fn set_failure_with_message(

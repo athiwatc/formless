@@ -553,12 +553,7 @@ async fn streamable_http_servers_work() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn forbidden_http_sync_is_auth_needed_and_records_status() {
-    use axum::{
-        http::StatusCode,
-        response::IntoResponse,
-        routing::post,
-        Json, Router,
-    };
+    use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
     use formless_core::{daemon::Daemon, Config};
     use formless_protocol::Request;
     use std::sync::Arc;

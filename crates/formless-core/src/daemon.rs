@@ -17313,9 +17313,7 @@ impl Daemon {
                     .map(|error| error.message.clone())
                     .map(|e| crate::mcp_catalog::redact_server_text(s, &e)),
                 last_error_at: last_error.as_ref().map(|error| error.timestamp),
-                last_error_http_status: last_error
-                    .as_ref()
-                    .and_then(|error| error.http_status),
+                last_error_http_status: last_error.as_ref().and_then(|error| error.http_status),
                 last_error_requires_auth: last_error
                     .as_ref()
                     .is_some_and(|error| error.auth_required),
@@ -17356,11 +17354,8 @@ impl Daemon {
                     &cfg.mcp.servers[name],
                     &format!("{error:#}"),
                 );
-                self.mcp.set_failure_with_message(
-                    name,
-                    Some(&error),
-                    Some(message.clone()),
-                );
+                self.mcp
+                    .set_failure_with_message(name, Some(&error), Some(message.clone()));
                 Err(anyhow!(message))
             }
         }
@@ -18379,8 +18374,8 @@ fn mcp_state(s: &McpServerInfo) -> &'static str {
 #[cfg(test)]
 mod mcp_state_tests {
     use super::mcp_state;
-    use formless_protocol::McpServerInfo;
     use anyhow::anyhow;
+    use formless_protocol::McpServerInfo;
 
     fn server(transport: &str) -> McpServerInfo {
         McpServerInfo {
