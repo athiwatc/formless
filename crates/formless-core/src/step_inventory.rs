@@ -50,6 +50,7 @@ pub(super) struct Waiting<'a> {
     pub daemon: &'a Daemon,
     pub session: &'a str,
     pub id: &'a str,
+    pub outcome: String,
 }
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
@@ -57,6 +58,7 @@ impl Drop for Waiting<'_> {
         self.daemon.broadcast(Event::StepResolved {
             session_id: self.session.into(),
             step_id: self.id.into(),
+            outcome: self.outcome.clone(),
         });
     }
 }

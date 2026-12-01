@@ -298,6 +298,17 @@ fn sse_tool(cid: &str, name: &str, args: Value) -> String {
     let d = json!({"choices": [{"delta": {"tool_calls": [{"index": 0, "id": cid, "function": {"name": name, "arguments": args.to_string()}}]}}]});
     format!("data: {d}\n\ndata: [DONE]\n\n")
 }
+fn sse_tool_batch(calls: &[(&str, &str, Value)]) -> String {
+    let tool_calls: Vec<_> = calls
+        .iter()
+        .enumerate()
+        .map(|(index, (id, name, args))| {
+            json!({"index": index, "id": id, "function": {"name": name, "arguments": args.to_string()}})
+        })
+        .collect();
+    let d = json!({"choices": [{"delta": {"tool_calls": tool_calls}}]});
+    format!("data: {d}\n\ndata: [DONE]\n\n")
+}
 fn sse_text(text: &str) -> String {
     format!(
         "data: {}\n\ndata: [DONE]\n\n",
@@ -3103,6 +3114,162 @@ async fn step_mode_pauses_edits_and_skips_calls() {
     assert!(
         call["meta"].as_str().unwrap().contains(r#"{\"x\": 5}"#),
         "{call}"
+    );
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupting_a_later_step_persists_earlier_decisions_without_dispatching() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use formless_protocol::{Event, Request, SendMode, ServerMessage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    _env.set("FORMLESS_API_KEY", "test-key");
+    let paths = temp_paths("m4stepinterrupt");
+    seed_sleeper(&paths);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/models",
+            get(|| async { Json(json!({"data": [{"id": "mock-1"}]})) }),
+        )
+        .route(
+            "/chat/completions",
+            post({
+                let calls = calls.clone();
+                move || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n == 0 {
+                            sse_tool_batch(&[
+                                ("c1", "echo_fast", json!({"x": 1})),
+                                ("c2", "echo_fast", json!({"x": 2})),
+                            ])
+                        } else {
+                            sse_text("done")
+                        }
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    write_cfg(&paths, &base, 30, false, 128_000);
+    let server = start_daemon(&paths).await;
+    let mut c = Client::connect(&paths).await;
+    let id = c.rpc(Request::CreateSession { name: None }).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.rpc(Request::SetStepMode {
+        session_id: id.clone(),
+        on: true,
+    })
+    .await;
+    c.send(Request::SendMessage {
+        session_id: id.clone(),
+        content: "run these calls".into(),
+        mode: SendMode::Send,
+        client_msg_id: None,
+    })
+    .await;
+    let first_step = loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event(Event::StepPending {
+            step_id, tool_name, ..
+        })) = serde_json::from_str::<ServerMessage>(&line)
+        {
+            assert_eq!(tool_name, "echo_fast");
+            break step_id;
+        }
+    };
+    c.send(Request::StepDecision {
+        step_id: first_step,
+        action: "continue".into(),
+        arguments: None,
+    })
+    .await;
+    let mut outcomes = Vec::new();
+    loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        match serde_json::from_str::<ServerMessage>(&line) {
+            Ok(ServerMessage::Event(Event::StepResolved { outcome, .. })) => outcomes.push(outcome),
+            Ok(ServerMessage::Event(Event::StepPending { .. })) => {
+                c.send(Request::InterruptRun {
+                    session_id: id.clone(),
+                })
+                .await;
+                break;
+            }
+            _ => {}
+        }
+    }
+    loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        match serde_json::from_str::<ServerMessage>(&line) {
+            Ok(ServerMessage::Event(Event::StepResolved { outcome, .. })) => outcomes.push(outcome),
+            Ok(ServerMessage::Event(Event::RunFinished { status, .. })) => {
+                assert_eq!(status, "interrupted");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        outcomes,
+        vec!["continue".to_string(), "interrupted".to_string()]
+    );
+
+    let messages = c.rpc(Request::GetSession { id }).await["messages"].clone();
+    let call = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| {
+            message["role"] == "assistant"
+                && message["meta"]
+                    .as_str()
+                    .is_some_and(|meta| meta.contains("c1") && meta.contains("c2"))
+        })
+        .expect("the full decided batch is persisted");
+    assert!(call["meta"].as_str().unwrap().contains("c1"));
+    let results: Vec<_> = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(
+        results[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("not run (interrupted)"),
+        "{results:?}"
+    );
+    assert!(
+        results[1]["content"]
+            .as_str()
+            .unwrap()
+            .contains("interrupted before a decision"),
+        "{results:?}"
     );
     server.abort();
 }

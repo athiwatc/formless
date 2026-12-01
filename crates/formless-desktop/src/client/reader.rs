@@ -572,6 +572,7 @@ mod tests {
         Event::StepResolved {
             session_id: "a".into(),
             step_id: "step".into(),
+            outcome: "interrupted".into(),
         }
     }
     #[test]

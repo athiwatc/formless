@@ -10139,7 +10139,11 @@
         if (here) { S.step = ev; renderStep(); }
         break;
       case "step_resolved":
-        if (here && S.step && S.step.step_id === ev.step_id) { S.step = null; renderStep(); }
+        if (here && S.step && S.step.step_id === ev.step_id) {
+          S.step = null;
+          if (ev.outcome === "interrupted") note("Run interrupted before this step was decided");
+          renderStep();
+        }
         break;
       case "plan_updated":
         if (here) {

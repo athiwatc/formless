@@ -4363,6 +4363,7 @@ mod tests {
             .receive(ServerMessage::Event(Event::StepResolved {
                 session_id: "a".into(),
                 step_id: "step".into(),
+                outcome: "continue".into(),
             }))
             .unwrap();
         respond(

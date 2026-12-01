@@ -8463,7 +8463,7 @@ impl Daemon {
             }
             // Step mode (SPEC §5.9): the user sees each call first.
             let mut result = result;
-            let skipped = self
+            let (skipped, decisions, step_interrupted) = self
                 .step_gate(session_id, run_id, &mut result.tool_calls, cancel)
                 .await?;
             // Persist the assistant tool-call turn, execute calls, persist results.
@@ -8535,7 +8535,33 @@ impl Daemon {
                 }
                 continue;
             }
-            if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
+            if step_interrupted || cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
+                if !decisions.is_empty() {
+                    for tc in &result.tool_calls {
+                        let text = if skipped.contains(&tc.id) {
+                            "skipped: the user chose not to run this call (step mode). Continue without its result, or ask them."
+                        } else if decisions.contains_key(&tc.id) {
+                            "not run (interrupted): the Run was interrupted before this approved call started."
+                        } else {
+                            "not run (interrupted before a decision): the Run stopped before this call was approved."
+                        };
+                        let msg = self.with_store(|st| {
+                            st.append_message_meta(
+                                session_id,
+                                "tool",
+                                text,
+                                Some(Self::data_meta(
+                                    st, session_id, run_id, &tc.id, &tc.name, true, None,
+                                )?),
+                            )
+                        })?;
+                        self.broadcast(Event::MessageAppended {
+                            session_id: session_id.to_string(),
+                            message: msg,
+                        });
+                    }
+                    bail!("interrupted");
+                }
                 bail!("interrupted");
             }
             let (denied, approved_calls) = self
@@ -8948,10 +8974,21 @@ impl Daemon {
         run_id: &str,
         calls: &mut [ToolCall],
         cancel: &CancellationToken,
-    ) -> Result<std::collections::HashSet<String>> {
+    ) -> Result<(
+        std::collections::HashSet<String>,
+        HashMap<String, String>,
+        bool,
+    )> {
         let mut skipped = std::collections::HashSet::new();
+        let mut decisions = HashMap::new();
+        let mut interrupted = false;
+        let mut all = false;
         let count = calls.len();
         for (index, tc) in calls.iter_mut().enumerate() {
+            if all {
+                decisions.insert(tc.id.clone(), "all".to_string());
+                continue;
+            }
             let mode_on = self.step_sessions.locked().contains(session_id);
             if !mode_on || self.subscriber_count() == 0 {
                 break;
@@ -8979,20 +9016,29 @@ impl Daemon {
                     .insert(step_id.clone(), step_inventory::Waiter::new(&prompt, tx));
                 (step_id, prompt, rx)
             };
-            let waiting = step_inventory::Waiting {
+            let mut waiting = step_inventory::Waiting {
                 daemon: self,
                 session: session_id,
                 id: &step_id,
+                outcome: "interrupted".into(),
             };
             self.broadcast(prompt);
             let decision = tokio::select! {
                 _ = cancel.cancelled() => None,
                 d = rx => d.ok(),
             };
+            if let Some((action, _)) = &decision {
+                waiting.outcome = action.clone();
+            }
             drop(waiting);
             let Some((action, arguments)) = decision else {
-                return Err(anyhow!("interrupted"));
+                if decisions.is_empty() {
+                    return Err(anyhow!("interrupted"));
+                }
+                interrupted = true;
+                break;
             };
+            decisions.insert(tc.id.clone(), action.clone());
             match action.as_str() {
                 "skip" => {
                     skipped.insert(tc.id.clone());
@@ -9004,11 +9050,12 @@ impl Daemon {
                 }
                 "all" => {
                     self.step_sessions.locked().remove(session_id);
+                    all = true;
                 }
                 _ => {}
             }
         }
-        Ok(skipped)
+        Ok((skipped, decisions, interrupted))
     }
 
     /// Approval pre-pass (SPEC §5.2/§10.3): one prompt per unapproved

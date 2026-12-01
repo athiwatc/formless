@@ -1579,6 +1579,21 @@ test('live step events received during a same-session refresh supersede its olde
   assert.equal(c.S.step.arguments, '{"path":"out"}');
 });
 
+test('interrupted step resolution clears the pending call and reports the outcome', () => {
+  const notices = [];
+  const { c } = liveSetup({ note: text => notices.push(text) });
+  c.S.current = 'A';
+  c.S.step = { step_id: 'step-1' };
+  c.onEvent({ type: 'step_resolved', session_id: 'A', step_id: 'step-1', outcome: 'interrupted' });
+  assert.equal(c.S.step, null);
+  assert.deepEqual(notices, ['Run interrupted before this step was decided']);
+
+  c.S.step = { step_id: 'step-2' };
+  c.onEvent({ type: 'step_resolved', session_id: 'A', step_id: 'step-2', outcome: 'continue' });
+  assert.equal(c.S.step, null);
+  assert.deepEqual(notices, ['Run interrupted before this step was decided']);
+});
+
 test('global attention snapshot preserves another Session question and entered dialog', async () => {
   const cancelled = [], { c, wait } = liveSetup({ cancelAsk: tag => cancelled.push(tag) });
   c.onEvent({ type: 'user_question', question_id: 'qa', session_id: 'A', question: 'A?' });

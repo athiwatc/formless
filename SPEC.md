@@ -1856,12 +1856,18 @@ pasting paths.
   dispatching the edit. `skip` answers the model that the user chose not to
   run it, and `all` runs it and the rest of the Run without stopping (step
   mode off).
-  `StepResolved` tells every client the step was decided. Esc interrupts
-  the Run as usual; with no client connected the Run does not wait.
+  `StepResolved` tells every client the step outcome: its action, or
+  `interrupted` if no decision was received. If a later call is interrupted
+  after earlier calls were decided, the assistant tool-call turn is persisted
+  with results: approved calls say `not run (interrupted)`, skipped calls keep
+  their skip result, and calls not yet decided say they were interrupted
+  before a decision. The Run does not dispatch those calls. Esc interrupts the
+  Run, including while editing arguments; with no client connected the Run
+  does not wait.
 - The TUI shows the call and its arguments at the end of the chat: Enter
   runs it, `e` puts the arguments in the input to edit (Enter runs, Esc
-  cancels), `s` skips, `a` runs the rest; the keys work while the input is
-  empty. The web shows a banner with Run, Edit, Skip and Run the rest.
+  interrupts the Run), `s` skips, `a` runs the rest; the keys work while
+  the input is empty. The web shows a banner with Run, Edit, Skip and Run the rest.
   If a restored prompt only has a bounded arguments preview, the web disables
   Edit with an explanation while keeping Run and Skip available.
 

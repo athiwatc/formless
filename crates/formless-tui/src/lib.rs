@@ -6283,11 +6283,16 @@ impl App {
             Event::StepResolved {
                 session_id,
                 step_id,
+                outcome,
             } => {
                 if self.is_current(&session_id)
                     && self.step.as_ref().is_some_and(|s| s.step_id == step_id)
                 {
                     self.step = None;
+                    if outcome == "interrupted" {
+                        self.notes
+                            .push("Run interrupted before the pending call was decided.".into());
+                    }
                     if self.editing_step {
                         self.editing_step = false;
                         self.input.clear();
@@ -12306,11 +12311,21 @@ impl App {
                     self.input.set(&args);
                     self.editing_step = true;
                     self.notes
-                        .push("Edit the arguments (JSON), then Enter runs the call with them; Esc cancels.".into());
+                        .push("Edit the arguments (JSON), then Enter runs the call with them; Esc interrupts the Run.".into());
                     return;
                 }
                 _ => {}
             }
+        }
+        if key.code == KeyCode::Esc && self.editing_step {
+            self.editing_step = false;
+            self.input.clear();
+            if self.running() {
+                if let Some(id) = self.current.clone() {
+                    self.fire(Request::InterruptRun { session_id: id });
+                }
+            }
+            return;
         }
         if self.vim_mode && self.vim_input.mode == vim::Mode::Insert {
             self.call_focus = None;
@@ -12324,10 +12339,6 @@ impl App {
             }
         }
         match key.code {
-            KeyCode::Esc if self.editing_step => {
-                self.editing_step = false;
-                self.input.clear();
-            }
             KeyCode::Up if ctrl => self.jump_user_message(false),
             KeyCode::Down if ctrl => self.jump_user_message(true),
             KeyCode::Char('{') if empty => self.jump_user_message(false),
@@ -20993,6 +21004,44 @@ mod tests {
             Some(corrected),
             "Enter in the step editor sends the typed arguments"
         );
+    }
+
+    #[test]
+    fn esc_interrupts_a_run_while_editing_step_arguments() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.running_sessions.insert("s1".into());
+        app.step = Some(PendingStep {
+            step_id: "step-1".into(),
+            tool_name: "echo".into(),
+            arguments: r#"{"value":1}"#.into(),
+            draft: None,
+            index: 0,
+            count: 1,
+        });
+        app.editing_step = true;
+        app.input.set(r#"{"value":2}"#);
+
+        app.key(key(KeyCode::Esc));
+
+        assert!(!app.editing_step);
+        assert!(app.input.is_empty());
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::InterruptRun { ref session_id } if session_id == "s1"
+        ));
+        app.on_event(Event::StepResolved {
+            session_id: "s1".into(),
+            step_id: "step-1".into(),
+            outcome: "interrupted".into(),
+        });
+        assert!(app.step.is_none());
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("Run interrupted")));
     }
 
     include!("hunk_tests.rs");
