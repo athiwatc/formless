@@ -8505,6 +8505,19 @@ impl Daemon {
                 session_id: session_id.to_string(),
                 message: call_msg,
             });
+            if step_interrupted || cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
+                if !decisions.is_empty() {
+                    self.append_interrupted_step_results(
+                        session_id,
+                        run_id,
+                        &result.tool_calls,
+                        &skipped,
+                        &decisions,
+                    )?;
+                    bail!("interrupted");
+                }
+                bail!("interrupted");
+            }
             if result.truncated {
                 // The arguments are cut off: running them (or treating them as
                 // a malformed call) would only repeat the failure. Say why.
@@ -8534,19 +8547,6 @@ impl Daemon {
                     return Err(error);
                 }
                 continue;
-            }
-            if step_interrupted || cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
-                if !decisions.is_empty() {
-                    self.append_interrupted_step_results(
-                        session_id,
-                        run_id,
-                        &result.tool_calls,
-                        &skipped,
-                        &decisions,
-                    )?;
-                    bail!("interrupted");
-                }
-                bail!("interrupted");
             }
             let approvals = self
                 .approve_calls(

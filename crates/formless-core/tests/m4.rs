@@ -965,6 +965,166 @@ async fn length_truncated_tool_call_is_explained_not_run() {
     server.abort();
 }
 
+#[cfg(unix)]
+#[tokio::test]
+async fn interrupting_a_truncated_tool_batch_preserves_step_results() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use formless_protocol::{Event, Request, SendMode, ServerMessage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    _env.set("FORMLESS_API_KEY", "test-key");
+    let paths = temp_paths("m4truncatedstepinterrupt");
+    seed_sleeper(&paths);
+    let completions = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/models",
+            get(|| async { Json(json!({"data": [{"id": "mock-1"}]})) }),
+        )
+        .route(
+            "/chat/completions",
+            post({
+                let completions = completions.clone();
+                move || {
+                    let n = completions.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n == 0 {
+                            let response = json!({"choices": [{"delta": {"tool_calls": [
+                                {"index": 0, "id": "c1", "function": {"name": "echo_fast", "arguments": "{\"x\":1}"}},
+                                {"index": 1, "id": "c2", "function": {"name": "echo_fast", "arguments": "{\"x\":2}"}}
+                            ]}, "finish_reason": "length"}]});
+                            format!("data: {response}\n\ndata: [DONE]\n\n")
+                        } else {
+                            sse_text("unexpected continuation")
+                        }
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    write_cfg(&paths, &base, 30, false, 128_000);
+    let server = start_daemon(&paths).await;
+    let mut c = Client::connect(&paths).await;
+    let id = c.rpc(Request::CreateSession { name: None }).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.rpc(Request::SetStepMode {
+        session_id: id.clone(),
+        on: true,
+    })
+    .await;
+    c.send(Request::SendMessage {
+        session_id: id.clone(),
+        content: "run these calls".into(),
+        mode: SendMode::Send,
+        client_msg_id: None,
+    })
+    .await;
+    let mut outcomes = Vec::new();
+    let mut started = Vec::new();
+    let first_step = loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        if let Ok(ServerMessage::Event(event)) = serde_json::from_str::<ServerMessage>(&line) {
+            match event {
+                Event::StepPending {
+                    step_id, tool_name, ..
+                } => {
+                    assert_eq!(tool_name, "echo_fast");
+                    break step_id;
+                }
+                Event::ToolCallStarted { tool_name, .. } => started.push(tool_name),
+                _ => {}
+            }
+        }
+    };
+    c.send(Request::StepDecision {
+        step_id: first_step,
+        action: "skip".into(),
+        arguments: None,
+    })
+    .await;
+    let second_step = loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        match serde_json::from_str::<ServerMessage>(&line) {
+            Ok(ServerMessage::Event(Event::StepResolved { outcome, .. })) => outcomes.push(outcome),
+            Ok(ServerMessage::Event(Event::ToolCallStarted { tool_name, .. })) => {
+                started.push(tool_name)
+            }
+            Ok(ServerMessage::Event(Event::StepPending {
+                step_id, tool_name, ..
+            })) => {
+                assert_eq!(tool_name, "echo_fast");
+                break step_id;
+            }
+            _ => {}
+        }
+    };
+    assert!(!second_step.is_empty());
+    c.send(Request::InterruptRun {
+        session_id: id.clone(),
+    })
+    .await;
+    loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        match serde_json::from_str::<ServerMessage>(&line) {
+            Ok(ServerMessage::Event(Event::StepResolved { outcome, .. })) => outcomes.push(outcome),
+            Ok(ServerMessage::Event(Event::ToolCallStarted { tool_name, .. })) => {
+                started.push(tool_name)
+            }
+            Ok(ServerMessage::Event(Event::RunFinished { status, .. })) => {
+                assert_eq!(status, "interrupted");
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(
+        outcomes,
+        vec!["skip".to_string(), "interrupted".to_string()]
+    );
+    assert!(started.is_empty(), "ToolCallStarted events: {started:?}");
+    assert_eq!(completions.load(Ordering::SeqCst), 1);
+    let messages = c.rpc(Request::GetSession { id }).await["messages"].clone();
+    let results: Vec<_> = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|message| message["role"] == "tool")
+        .collect();
+    assert_eq!(results.len(), 2, "{results:?}");
+    assert!(results[0]["content"]
+        .as_str()
+        .unwrap()
+        .starts_with("skipped:"));
+    assert!(results[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("interrupted before a decision"));
+    assert!(!results.iter().any(|message| message["content"]
+        .as_str()
+        .unwrap()
+        .contains("cut off at the output token limit")));
+    server.abort();
+}
+
 /// Interrupting a Run releases a Tool blocked in llm.complete at once,
 /// instead of waiting out the nested provider call.
 #[cfg(unix)]
