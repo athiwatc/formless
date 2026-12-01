@@ -482,6 +482,79 @@ mod request_failure_tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn gc_and_manual_and_daily_backup_defer_while_a_run_is_active() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-maintenance-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        daemon
+            .with_store(|store| {
+                let session = store.create_session(None)?;
+                let run = store.create_run(&session.id)?;
+                store.set_run_status(&run, "running")
+            })
+            .unwrap();
+
+        let daily_error = daemon.create_backup_if_idle(1).unwrap_err();
+        assert_eq!(
+            daily_error
+                .downcast_ref::<RequestFailure>()
+                .unwrap()
+                .code,
+            codes::BUSY
+        );
+        for request in [Request::Gc { dry_run: false }, Request::Backup] {
+            let error = daemon.handle(request).await.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<RequestFailure>().unwrap().code,
+                codes::BUSY
+            );
+        }
+        assert!(!crate::housekeeping::backup_dir(&paths).exists());
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn backup_snapshot_does_not_hold_writer_store_mutex() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-backup-lock-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_daemon = Arc::clone(&daemon);
+        let worker = std::thread::spawn(move || {
+            worker_daemon.create_backup_if_idle_with(1, |_paths, _source| {
+                started_tx.send(()).context("signal snapshot start")?;
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .context("wait for snapshot release")?;
+                Err(anyhow!("test snapshot finished"))
+            })
+        });
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let writer = daemon.store.try_lock();
+        assert!(
+            writer.is_ok(),
+            "snapshot work must not hold the writer Store mutex"
+        );
+        drop(writer);
+        release_tx.send(()).unwrap();
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("test snapshot finished"));
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 struct EventFilter {
@@ -1992,6 +2065,40 @@ impl Daemon {
             Err(error) => self.broadcast(Event::Note {session_id:None,text:format!("Description review notification failed; inspect the retained Description reviews: {error}")}),
         }
         result
+    }
+
+    fn ensure_maintenance_idle(&self) -> Result<()> {
+        if !self.runs.locked().is_empty() {
+            return Err(RequestFailure::busy("maintenance deferred while a Run is active").into());
+        }
+        self.with_store(|store| {
+            if store.review_profile_busy(&BTreeSet::new())? {
+                return Err(RequestFailure::busy(
+                    "maintenance deferred while Runs or tool invocations are active",
+                )
+                .into());
+            }
+            Ok(())
+        })
+    }
+
+    fn create_backup_if_idle(&self, keep: usize) -> Result<std::path::PathBuf> {
+        self.create_backup_if_idle_with(keep, |paths, source| {
+            crate::housekeeping::create_backup_snapshot(paths, source)
+        })
+    }
+
+    fn create_backup_if_idle_with(
+        &self,
+        keep: usize,
+        snapshot: impl FnOnce(&Paths, &Store) -> Result<std::path::PathBuf>,
+    ) -> Result<std::path::PathBuf> {
+        let _admission = self.forecast_admission.locked();
+        self.ensure_maintenance_idle()?;
+        let snapshot = self.with_reader(|source| snapshot(&self.paths, source))?;
+        self.with_store(|store| {
+            crate::housekeeping::finish_backup(&self.paths, store, keep, snapshot)
+        })
     }
 
     pub(crate) fn propose_topic_request(
@@ -4589,9 +4696,15 @@ impl Daemon {
                 self.with_reader(|st| crate::housekeeping::storage_usage(&self.paths, st))
             }
             Request::Gc { dry_run } => {
+                let _admission = self.forecast_admission.locked();
+                self.ensure_maintenance_idle()?;
                 let cfg = self.config()?;
-                let r =
-                    self.with_store(|st| crate::housekeeping::gc(&self.paths, st, &cfg, dry_run))?;
+                let (r, vacuum_needed) = self.with_store(|st| {
+                    crate::housekeeping::gc_deferred_vacuum(&self.paths, st, &cfg, dry_run)
+                })?;
+                if vacuum_needed {
+                    Store::vacuum_database(&self.paths.db_file())?;
+                }
                 if !dry_run {
                     let _ = self.with_store(|st| {
                         st.audit("user", "gc", &format!("{} bytes", r["total_bytes"]))
@@ -4601,7 +4714,7 @@ impl Daemon {
             }
             Request::Backup => {
                 let keep = self.config()?.daemon.backups_keep.max(1);
-                let f = self.with_store(|st| crate::housekeeping::backup(&self.paths, st, keep))?;
+                let f = self.create_backup_if_idle(keep)?;
                 Ok(
                     json!({"file": f.display().to_string(), "bytes": crate::housekeeping::path_bytes(&f)}),
                 )
@@ -17400,6 +17513,7 @@ impl Daemon {
     /// A database backup when the newest is a day old (checked hourly),
     /// keeping `daemon.backups_keep` (SPEC §9.6).
     async fn backup_loop(self: Arc<Self>) {
+        let mut initial_tick = true;
         loop {
             let paths = self.paths.clone();
             match tokio::task::spawn_blocking(move || {
@@ -17416,8 +17530,10 @@ impl Daemon {
                 let due = crate::housekeeping::last_backup(&self.paths).is_none_or(|(_, at)| {
                     at.elapsed().unwrap_or_default() >= std::time::Duration::from_secs(86_400)
                 });
-                if keep > 0 && due {
-                    match self.with_store(|st| crate::housekeeping::backup(&self.paths, st, keep)) {
+                if keep > 0 && due && initial_tick {
+                    tracing::info!("daily database backup deferred until next hourly check");
+                } else if keep > 0 && due {
+                    match self.create_backup_if_idle(keep) {
                         Ok(f) => {
                             tracing::info!("database backed up to {}", f.display());
                             if cfg.daemon.backup_restore_drill {
@@ -17431,10 +17547,17 @@ impl Daemon {
                                 }
                             }
                         }
+                        Err(e)
+                            if e.downcast_ref::<RequestFailure>()
+                                .is_some_and(|failure| failure.code == codes::BUSY) =>
+                        {
+                            tracing::warn!("database backup deferred: {e:#}")
+                        }
                         Err(e) => tracing::warn!("database backup failed: {e:#}"),
                     }
                 }
             }
+            initial_tick = false;
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
         }
     }
