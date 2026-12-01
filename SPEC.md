@@ -472,7 +472,20 @@ without redesign.
 - **Which model answered.** When another model than the requested one
   produced an answer (a fallback, or auto routing's pick), the message is
   stored with `meta.model {name, via, requested}` and clients show "via
-  gpt-4.1-mini (fallback)" under its header.
+  gpt-4.1-mini (fallback)" under its header. `via` is `fallback` when the
+  provider used a fallback attempt, or `routing:<picked-model>` when auto
+  routing selected the intended model. The pick is captured from the
+  resolved route, not inferred from model-name equality. Tool-call and
+  pause-turn assistant messages retain the same metadata.
+  Sub-agent assistant messages retain it in their transcript; completed
+  sub-agent nodes carry optional structured `served_model` attribution
+  separately from the role/model label. `llm.complete` keeps its text/value
+  result contract and records any served-model attribution on the enclosing
+  Tool Invocation; the invocation detail displays it.
+  Session exports preserve assistant message metadata. Headless `run` prints
+  a `via <name> (<via>)` line for a served-different final answer, and its
+  JSON result includes `served_model`. `ComparisonReady` includes the served
+  model for each fork when it differs from the compared model.
 - **Gateways and Azure.** `provider.query_params` are added to every
   request, `provider.api_key_header` sends the key in that header instead
   of `Authorization: Bearer`, and `extra_headers` as before. The provider
@@ -1040,8 +1053,44 @@ task, with quality as a gate**.
 
 ### 5.2 Run lifecycle
 
-The singleton Main Chat answers everyday questions in place. For an explicit
-request to organize work, the Main or Topic Chat assistant can call
+The singleton Main Chat answers everyday questions in place. A profile's
+Main Chat backend is persisted separately from the Session model. It defaults
+to `inherit`, preserving normal Session model, Role and provider resolution.
+An explicit provider selects the configured default or a configured named
+provider, with optional model and reasoning-effort overrides. A harness
+selection must identify an entry in the daemon's supported Main Chat harness
+inventory; ACP profiles without a supported read-only mode are not offered.
+The picker displays readiness; a send to an unready harness fails without
+falling back. A harness receives only a bounded Main Chat transcript and runs
+in a private scratch working directory with read-only adapter settings, no
+Topic MCP bridge, and no access to Topic Chat context through Formless.
+Questions and permission requests go to the human. Harness-backed Main Chat
+rejects attachments, steering, and provider spending limits; it accepts new
+text messages. Topic Chats and their step-harness choices are unaffected.
+Daemons supporting this setting advertise `main_chat_backend_v1` and expose
+`get_main_chat_backend`, `list_main_chat_backends`, and `set_main_chat_backend`.
+The get request has no arguments and returns the selected backend object.
+The list request has no arguments and returns an object with `selected`
+(the backend object), `providers` (entries with `name` and configured `model`),
+and `harnesses` (supported harness availability entries, including readiness
+details). The setter takes `{"type":"set_main_chat_backend","backend":...}`
+and returns the saved backend object, not the inventory. Backend objects are:
+
+- `{"kind":"inherit"}`
+- `{"kind":"provider","name":"default","model":null,"effort":null}` (use
+  `default` or a configured provider name; omit or set either override to null
+  to use its configured value)
+- `{"kind":"harness","harness":"claude","acp_agent":null}` (use a harness
+  listed by the daemon; specify a listed agent for `"harness":"acp"`)
+
+Clients that support the event opt in with `{"type":"subscribe_main_chat_backend"}`
+on each connection after seeing `main_chat_backend_v1` in the daemon's feature
+list. The reply is `{"subscribed":true}`. A successful setter broadcasts
+`main_chat_backend_changed` with the saved `backend` to those connections,
+regardless of their Session filters.
+
+For an explicit request to organize work, the provider-backed Main or Topic
+Chat assistant can call
 `read_topic_context` for recent persisted user messages, the working directory,
 and the topic hierarchy. Work can be in any domain. A proposal can name a
 workspace or use scratch space. An outline reflects only stated or standing
@@ -1106,6 +1155,8 @@ automatically.
   asked now and how each earlier one was answered. Each call is still
   answered on its own, so some can be approved and others denied. A call
   that an earlier "always" in the same batch already covers isn't asked.
+  Calls skipped in step mode are omitted from this pre-pass; every call left
+  to execute still goes through its approval checks.
 - **Building Tools instead of refusing** (`provider.tool_use_nudge`, on by
   default). The system prompt tells the agent that it has no abilities
   beyond its Tools and can always build one, and that it should never say
@@ -1823,8 +1874,11 @@ pasting paths.
   `StepPending {step_id, tool_name, arguments, index, count}` and waits
   for `StepDecision {step_id, action, arguments?}`: `continue` runs it,
   `edit` runs it with new arguments (a JSON object, also stored on the
-  call), `skip` answers the model that the user chose not to run it, and
-  `all` runs it and the rest of the Run without stopping (step mode off).
+  call) after they pass the Tool's input schema. An invalid edit is returned
+  to the deciding client and leaves the step waiting, without persisting or
+  dispatching the edit. `skip` answers the model that the user chose not to
+  run it, and `all` runs it and the rest of the Run without stopping (step
+  mode off).
   `StepResolved` tells every client the step was decided. Esc interrupts
   the Run as usual; with no client connected the Run does not wait.
 - The TUI shows the call and its arguments at the end of the chat: Enter
@@ -2486,10 +2540,12 @@ pattern (§4.4).
   input-bound scopes, §7.4). v2 adds prompt/memory **self-optimisation**: the optimiser
   proposes one short learned-guidance addendum (kind `prompt`) from Tool
   metrics/failure patterns (user preferences belong to user memory,
-  §7.11; memory-kind proposals from older builds, when applied, become
-  memory notes with author `optimiser` and are deleted again on
-  rollback), measures
-  it against the current prompt on the scenario eval suite (§8.6; baseline vs
+  §7.11). Memory-kind proposals from older builds become optimiser memory
+  notes when applied. Applying one refuses a matching disabled note; a
+  matching enabled note can satisfy the proposal without being linked.
+  Rollback deletes only the note linked to the proposal, preserving a
+  pre-existing duplicate. The optimiser measures the proposal against the
+  current prompt on the scenario eval suite (§8.6; baseline vs
   candidate scores are stored), and only a measured proposal that beats
   the baseline by the promotion margin can be applied — always by the
   user's decision (`formless prompts`, TUI `/proposals`). The generator
@@ -2759,13 +2815,20 @@ Skills package procedural know-how: how to approach a class of task.
 Tools fill capability gaps; skills say how to use them well.
 
 - **Format:** the Agent Skills `SKILL.md` convention: YAML frontmatter with
-  `name` (1-64 lowercase letters, digits, `-`) and `description` (1-1024
-  chars), a Markdown body, and optional extra files. Header comments outside
-  scalar content are ignored; whitespace-separated inline `#` comments leave
-  quoted hashes and URL fragments intact. Only a complete quoted scalar is
-  decoded (JSON-compatible double-quote escapes or doubled single quotes);
-  literal quote fragments and block content retain their characters. Existing
-  skills install as-is; historical installed metadata is not rewritten.
+  `name` (1-64 lowercase letters, digits and hyphens) and `description` (1-1024
+  characters), a Markdown body, and optional extra files. YAML scalar quoting,
+  escapes, multiline plain values, and block folding/chomping follow YAML
+  semantics. The opening and closing `---` delimiters must each be alone on
+  their line. Duplicate keys and malformed YAML are rejected with a
+  source-line error. Missing or invalid `name` and `description` values also
+  identify their source line; missing fields point to the closing fence. Names
+  cannot start or end with a hyphen or contain
+  consecutive hyphens. When the source has a named skill directory (a folder,
+  Git root/subdirectory, or wrapped ZIP), its name must match the frontmatter
+  `name`; mismatches are rejected. `SKILL.md` files are copied unchanged, and
+  historical installed metadata is not rewritten. Reads of already-installed
+  skills extract the body without reparsing historical frontmatter; new
+  installs and reimports still validate it strictly.
 - **Install:** from a folder, a git URL (`--ref`, `--subdir`) or a
   `.zip`; validated, then stored versioned under
   `<data>/skills/<name>/v<N>/` (10 MB max). A `.zip` is extracted
@@ -2844,7 +2907,9 @@ suite cannot measure preferences.
 - **Built-ins:** `remember({text, scope?})` saves a note of at most 300
   characters. `scope` is `global` (the default) or
   `project:<absolute path>`. A duplicate (same scope, same text ignoring
-  case and spacing) refreshes the existing note. `forget({id})` deletes one.
+  case and spacing) refreshes the existing note without changing its enabled
+  state; if it is disabled, the agent and user are told it remains off.
+  `forget({id})` deletes one.
   The bootstrap prompt says to remember lasting preferences and facts,
   never secrets or one-off details, and to forget on request.
 - **Store:** the `memories` table (schema v17) holds the text, scope,
@@ -2857,9 +2922,14 @@ suite cannot measure preferences.
   from this one after compaction, which adds a note to the chat that the
   prompt changed. Disabled notes are left out.
 - **Visible and editable.** Every agent write shows live in the chat
-  (`remembered: …`, `forgot: …`). Management uses `ListMemories`,
+  (`remembered: …`, `already remembered (disabled): …`, `forgot: …`). Management uses `ListMemories`,
   `UpsertMemory` (add with no `id`, author `user`; or edit the text,
-  scope or enabled flag) and `DeleteMemory`. Clients are:
+  scope or enabled flag) and `DeleteMemory`. Edits validate text against the
+  note author's limit (800 characters for optimiser notes, 300 otherwise);
+  flag-only changes do not revalidate unchanged text. An edit that would
+  duplicate another note in the same scope is refused with a named error.
+  Disabled notes stay disabled unless the user explicitly enables them.
+  Clients are:
   - CLI: `formless memory list [--json]|add|rm|edit`
   - TUI: `/memory`, `/memory rm|on|off ID`, `/memory edit ID TEXT`,
     `/remember TEXT` (saved as the user), `/forget TEXT` (lists the
@@ -2892,8 +2962,11 @@ suite cannot measure preferences.
   preference in its own words.
 - Every change is audit-logged and broadcasts `MemoryUpdated`.
 - Optimiser notes (author `optimiser`, up to 800 characters) come from
-  applied memory-kind proposals (§8). Schema v18 migrated the applied
-  ones, and rolling such a proposal back deletes its note.
+  applied memory-kind proposals (§8). Schema v18 migrated applicable applied
+  proposals into notes linked to their proposal IDs. Application refuses a
+  matching disabled note with a named error. A matching enabled note can
+  satisfy a proposal without being linked; rollback deletes only a linked
+  note, preserving the pre-existing duplicate.
 
 ### 7.12 Orchestration scripts (`run_script`, v2.3)
 
@@ -3989,6 +4062,13 @@ run_tool = "network_policy"     # a registry Tool, or…
   stored credential. Enter at an empty key step can reuse the stored
   credential for fetching/probing only when the endpoint matches the
   on-disk provider; it is never reused for a changed endpoint.
+- **Accessible first-time setup.** `formless setup` is a numbered, line-mode
+  alternative: choose a provider preset, enter an API key without echo, pick a
+  listed model or type its ID, and see the endpoint probe verdict. It saves the
+  provider and entered key only after a successful probe. Plain mode, `chat`,
+  and headless `run` name this command when setup is missing; their guidance
+  also names `FORMLESS_BASE_URL`, `FORMLESS_MODEL`, and `FORMLESS_API_KEY` as
+  the environment-based path for headless Runs without setup.
 - **Moving around.** Esc goes back one step at every step (effort →
   model → key → URL → provider), keeping what was typed; the header shows
   "step N of 5". Going back invalidates outstanding model-list/probe
@@ -4297,6 +4377,11 @@ run_tool = "network_policy"     # a registry Tool, or…
     text in those scripts wraps between clusters, never inside one.
   - Key releases (the Windows console, kitty's event types) are ignored;
     in the web client no key handler acts while an IME is composing.
+- **Session search scope.** When a query has no indexable words, search
+  checks only the latest 10,000 messages in non-deleted Sessions, newest
+  timestamp and then recording order first. The `search_sessions` response
+  remains an array; `search_sessions_with_scope` returns `hits` and, for
+  that fallback, `searched_latest`, even if no message matched.
 - **Unicode matching and direction.** Fuzzy pickers, `@` file mentions,
   search snippets and web search highlights match on folded text that
   keeps each character's original position: case folding never shifts a
@@ -5131,6 +5216,9 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
 - **Plain mode for screen readers.** `formless --plain` (or
   `tui.screen_reader = true`) runs a line-oriented client instead of the
   full-screen TUI: no alternate screen, redraws, spinners or box drawing.
+  When no provider is configured, it exits non-zero and points to
+  `formless setup` (or the active profile's equivalent) and the documented
+  environment variables for headless Runs.
   - Each event prints once, as a sentence, in order: the streamed answer
     after "Formless:", "Tool started: name.", "Run paused: why. Next: what
     to do.", and notes.
@@ -5457,6 +5545,7 @@ the TUI. Command-specific arguments and defaults are available through
 | `formless logs` | `--follow`, `--level`, `--since`, `--lines`, `--jsonl` | Read or follow the daemon log and rotated files. |
 | `formless mcp` | `add`, `remove`, `list`, `test`, `login`, `logout`, `catalog`, `import`, `log`, `tools`, `tool`, `prompts`, `prompt` | Manage external MCP servers and inspect their tools/logs. |
 | `formless metrics` | `--since DURATION`, `--json` | Read recorded model, Tool and built-in statistics through independent reports at one cutoff. |
+| `formless main` | `backend [show\|set]` | Inspect or select the provider or harness for Main Chat. |
 | `formless memory` | `list`, `add`, `rm`, `edit`, `used` | Inspect or change saved user-memory notes. |
 | `formless models` | `list [--json]` | Fetch the default-provider model catalog and existing picker report; a non-null listing error prints a partial report and exits 1. |
 | `formless modules` | `list`, `show`; `show --version N` | Read all modules, inspect metadata/history/dependents, or emit an exact stored source version. |
@@ -5475,6 +5564,7 @@ the TUI. Command-specific arguments and defaults are available through
 | `formless runs` | No action: list; `show`, `cancel`, `running` | List recent Runs, inspect/cancel an exact Run, or read a live Invocation snapshot. |
 | `formless security` | `status` | Inspect the daemon's grants, denials, trusted resources, and exposed interfaces. |
 | `formless sessions` | `subagents`, `subagent`, `fork`, `compare`, `list`, `show`, `usage`, `files`, `rewind`, `rename`, `rm`, `restore`, `import`, `search`, `templates list/show`, `archive`, `unarchive`, `pin`, `unpin`, `tag`, `export` | Manage stored Sessions, follow a Run with `show --follow`, or inspect tracked files. `list --pinned --tag TAG` filters the fetched reply; selectors combine with `--archived`, preserving reply order. |
+| `formless setup` | No arguments | Configure a first provider in line mode for screen readers; choose a preset and model, enter a hidden API key, then verify the endpoint. |
 | `formless skills` | `reviews`, `add`, `remove`, `list`, `enable`, `disable`, `show`, `export`, `import` | Inspect and manage Skills and their retained description reviews. |
 | `formless storage` | `--json` | Report disk usage by data category. |
 | `formless tools` | `reviews`, `list`, `disable`, `enable`, `undo`, `pin`, `unpin`, `tag`, `show`, `diff`, `retire`, `restore`, `rollback`, `purge`, `run`, `export`, `import` | Inspect, manage, run, or transfer registry Tools. |
@@ -5582,13 +5672,14 @@ formless sessions subagent exact-subagent-id
 `update --json`, `update check --json`, and `update --check --json` emit one
 object: `{installed, status, newer_releases: [{tag, url, notes}]}`. Notes retain
 the existing trimmed body and oldest-first order; `installed` has no `v` prefix.
-`update_available` means the fetched page contains newer stable releases;
-`up_to_date` means none in that single 50-release response, without pagination.
+The lookup follows GitHub release pages within one 15-second timeout and
+excludes drafts and prereleases. `update_available` means at least one newer
+stable release was found; `up_to_date` means a completed lookup found none.
 `release_check_unavailable` maps to an actual HTTP 404 response,
 not verified absence of releases. Error text alone never selects this status.
 Completed checks exit 0; other fetch or JSON parse failures remain errors with
-no success JSON. Human output stays unchanged, and the JSON form never runs
-an updater.
+no success JSON. The human output format stays unchanged, and the JSON form
+never runs an updater.
 
 ### Root and global flags
 
@@ -6938,6 +7029,13 @@ unrelated history leave an otherwise identical quote valid.
 No history means prompt size only; missing prices mean no dollar range. Cache
 fractions and compaction probabilities describe comparable history, not guarantees.
 A draft already above the local compaction trigger is flagged immediately.
+
+The optional `RunForecast.routing_pick` wire field names the model selected when
+the effective forecast selector was automatically routed. It is omitted when no
+automatic route occurred, rather than serialized as `null`. This records the
+forecast's selection, not a provider attempt or a guarantee of the response's
+served model; response attribution records the model that actually served the
+response, including fallback.
 
 TUI/web composer hints debounce and discard stale results after draft, Session,
 model, attachment, persisted context, Tool or settings changes. Retry, edit and

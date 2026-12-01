@@ -1108,6 +1108,48 @@ test('line citations queue files for review and report missing citations', async
   ]);
 });
 
+test('an online attachment rejection preserves the draft and blocks sending', async () => {
+  const notes = [], calls = [];
+  const c = setup(['submit', 'saveDraft', 'mentionMatches', 'mentionsIn'], {
+    isRunning: () => false, askNotifyPermission() {}, closeMentions() {},
+    note: (message) => notes.push(message),
+    request: async (request) => {
+      calls.push(request.type);
+      throw new Error('Main Chat harnesses cannot accept attachments');
+    },
+  });
+  const draft = 'Review @file.txt';
+  c.$('input').value = draft;
+  await c.submit(false);
+  assert.deepEqual(calls, ['attach_path']);
+  assert.equal(c.$('input').value, draft);
+  assert.match(notes[0], /Main Chat harnesses cannot accept attachments/);
+});
+
+test('a later mention rejection still displays the files already staged for review', async () => {
+  const calls = [], notes = [];
+  let chips;
+  const attachment = { id: 'first', name: 'first.txt' };
+  const c = setup(['submit', 'saveDraft', 'mentionMatches', 'mentionsIn'], {
+    askNotifyPermission() {}, closeMentions() {},
+    renderChips() { chips = c.S.chips.A; },
+    note: (message) => notes.push(message),
+    request: async (request) => {
+      calls.push(request.type);
+      if (request.type === 'list_pending_attachments') return { attachments: [attachment] };
+      if (request.path === 'first.txt') return attachment;
+      throw new Error('Cannot attach this file.');
+    },
+  });
+  const draft = 'Review @first.txt @second.txt';
+  c.$('input').value = draft;
+  await c.submit(false);
+  assert.deepEqual(calls, ['attach_path', 'attach_path', 'list_pending_attachments']);
+  assert.equal(c.$('input').value, draft);
+  assert.equal(chips[0].id, 'first');
+  assert.match(notes.at(-1), /first\.txt.*Fix or remove @second\.txt before sending/);
+});
+
 test('send completion clears only the original Session attachments', async () => {
   const wait = deferred(), calls = []; let inventoryReads = 0;
   const c = setup(['submit','saveDraft','enqueueOutbox','persistOutbox','flushOutbox','canFlushOutbox'], { isRunning: () => false, askNotifyPermission() {}, closeMentions() {},
@@ -2993,6 +3035,33 @@ function storedComparisonFixture() {
   const usage={scope:'whole Runs after fork boundary; straddling usage unallocated',recorded_prompt_tokens:21,recorded_completion_tokens:8,recorded_cached_tokens:3,recorded_cache_write_tokens:2,requests:1,unallocated_requests:1,unallocated_prompt_tokens:9,unallocated_completion_tokens:4,unknown_runs:1,usage_complete:false,cost:null,priced_cost_subtotal:0.25,unallocated_priced_cost_subtotal:0.5,known_records_cost_range:[0.25,0.75],estimated_requests:1,unpriced:['private/model'],warnings:['Missing provider usage']};
   return {left:{session:{id:'left',name:'Left'},usage},right:{session:{id:'right',name:'Right'},usage},common_ancestor:'parent',fork_point_seq:3,diff_from_seq:0,prefix_changed:true,warnings:['Prefix edited'],messages:[{kind:'left_only',left:{id:'m1',seq:4,role:'assistant',content:'private answer\n<script>data only</script>'},right:null}]};
 }
+
+test('invocation served-model details use the actual mechanism label', () => {
+  const context = vm.createContext({});
+  vm.runInContext(fn('servedModelText'), context);
+  assert.equal(context.servedModelText({ name: 'actual-model', via: 'fallback' }), 'via actual-model (fallback)');
+  assert.equal(context.servedModelText({ name: 'picked-model', via: 'routing:picked-model' }), 'via picked-model (routing:picked-model)');
+});
+
+test('model comparison event labels a fork with its served model', () => {
+  const shown = [];
+  const c = setup(['onEvent'], {
+    h: (tag, attrs, ...children) => ({ tag, attrs, children }),
+    modal: (title, body) => shown.push({ title, body }),
+    markdown: content => content,
+    branchSummaryEvent() {},
+    notifyFor() {},
+  });
+  c.onEvent({
+    type: 'comparison_ready', session_id: 'A', results: [
+      { model: 'requested', served_model: { name: 'served', via: 'fallback' }, status: 'completed', duration_ms: 1000, tokens: 2, steps: 1, cost: null, answer: 'answer', session_id: 'fork' },
+      { model: 'unchanged', status: 'completed', duration_ms: 1000, tokens: 2, steps: 1, cost: null, answer: 'answer', session_id: 'other' },
+    ],
+  });
+  assert.equal(shown[0].title, 'Compare: requested → served (via fallback) vs unchanged');
+  assert.ok(plainText(shown[0].body.children[0][0]).includes('requested → served (via fallback)'));
+  assert.ok(plainText(shown[0].body.children[0][1]).includes('unchanged'));
+});
 
 test('Session comparison is strict local read-only data, with honest costs and stale-reply guards', async () => {
   const pending=[],calls=[],shown=[],notes=[];
