@@ -203,6 +203,7 @@
     relayModule: null,
     relayMemory: null, // shared across reconnects; old async consumers stay charged
     relayLink: null,
+    relayActivityAt: null,
     relayLocalProof: false,
     relayRoomReady: false,
     relayReady: false,
@@ -217,6 +218,8 @@
     topics: [],
     mainChat: null,
     topicsAvailable: false,
+    mainBackendSupported: false,
+    mainBackend: null,
     topicsUnsupported: false,
     topicRevision: 0,
     topicFocus: null,
@@ -713,7 +716,7 @@
 
   // ------------------------------------------------------------ transport
   /** Request with a response (rejects on daemon error or timeout). */
-  function request(req, timeoutMs) {
+  function request(req, timeoutMs, extendOnRelayActivity = false) {
     return new Promise((resolve, reject) => {
       if (!S.ws || S.ws.readyState !== 1) return reject(new Error("not connected to the relay"));
       if (!S.channel || (!S.local && !S.relayReady)) return reject(new Error("still connecting to the daemon"));
@@ -729,10 +732,21 @@
           lease = S.relayMemory.reserve(12 * bytes + 1024 * 1024 + 4 * S.relayModule.LIMITS.windowFrames * S.relayModule.LIMITS.wire + 4096);
         }
       } catch (error) { return reject(error); }
-      const timer = setTimeout(() => {
+      const timeout = timeoutMs || 30000;
+      const now = () => typeof performance !== "undefined" ? performance.now() : Date.now();
+      const startedAt = now();
+      let timer;
+      const onTimeout = () => {
+        const lastActivityAt = S.relayActivityAt ?? startedAt;
+        const remaining = timeout - (now() - lastActivityAt);
+        if (extendOnRelayActivity && remaining > 0) {
+          timer = setTimeout(onTimeout, Math.max(1, Math.ceil(remaining)));
+          return;
+        }
         S.pending.delete(id);
         reject(new Error("the daemon did not answer (is it online?)"));
-      }, timeoutMs || 30000);
+      };
+      timer = setTimeout(onTimeout, timeout);
       S.pending.set(id, {
         resolve: (v) => { clearTimeout(timer); resolve(v); },
         reject: (e) => { clearTimeout(timer); reject(e); },
@@ -1088,7 +1102,8 @@
     return caps.map((c) => h("span", { class: "tag" + (isBroad(c) ? " broad" : ""), title: isBroad(c) ? "broad access: " + broadWhy(c) : null }, c));
   }
   function download(name, value) {
-    downloadBlob(name, new Blob([JSON.stringify(value, null, 2)], { type: "application/json" }));
+    const serialized = JSON.stringify(value, null, 2);
+    downloadBlob(name, new Blob([serialized], { type: "application/json" }));
   }
   function downloadBlob(name, blob) {
     const a = h("a", { href: URL.createObjectURL(blob), download: name });
@@ -1486,7 +1501,7 @@
     navigator.serviceWorker.addEventListener("message", handleServiceWorkerMessage);
   }
   window.addEventListener("offline", () => renderAll());
-  window.addEventListener("online", () => { renderAll(); if (S.reconnect) retryNow(); });
+  window.addEventListener("online", () => { renderAll(); if (S.reconnect) retryNow(); else void resumeRelayAfterReturn(); });
 
   function renderView() {
     if (S.view === "tools") renderTools();
@@ -1503,6 +1518,7 @@
       cancelEventRender();
     }
     S.view = view;
+    renderWakeLock();
     prefs.set("view", view);
     if (view === "tools") { refreshTools(); refreshModules(); }
     if (view === "metrics") { refreshTools(); refreshModelStats(); refreshForecastMetrics(); }
@@ -1600,6 +1616,7 @@
    * Keep typography and the main layout width native; only the keyboard's
    * available height and floating controls follow the visible rectangle. */
   let viewportFrame = 0;
+  let viewportGeometryPending = false;
   let composerInputWidth = 0;
   let viewportPrinting = false;
   function viewportBounds() {
@@ -1704,6 +1721,8 @@
   function syncViewport() {
     viewportFrame = 0;
     if (viewportPrinting || document.hidden || matchMedia("print").matches) return;
+    const geometryChanged = viewportGeometryPending;
+    viewportGeometryPending = false;
     const viewport = viewportBounds(), root = document.documentElement;
     const fontSize = parseFloat(getComputedStyle(root).fontSize) || 16;
     const zoomed = Math.abs(viewport.scale - 1) > .01;
@@ -1765,16 +1784,21 @@
         const chrome = focused?.closest(".topbar, .statusbar");
         if (chrome) revealViewportControl(focused, chrome, safeViewportBounds(), { partial: true });
       }
-    }, { newContent: false });
+    }, { newContent: false, geometryChanged });
     // A viewport pan changes which block the user is looking at. Adopt that
     // new visible block rather than compensating away the user's pinch/pan.
-    if (!S.follow && readingVisible()) reading.anchor = captureReadingAnchor();
+    if (!S.follow && readingVisible()) reading.anchor = captureReadingAnchor() || reading.anchor;
   }
   function scheduleViewportSync() {
     if (!viewportFrame) viewportFrame = requestAnimationFrame(syncViewport);
   }
-  window.addEventListener("resize", scheduleViewportSync);
-  window.visualViewport?.addEventListener("resize", scheduleViewportSync);
+  function scheduleViewportGeometrySync() {
+    viewportGeometryPending = true;
+    invalidateReadingRoots();
+    scheduleViewportSync();
+  }
+  window.addEventListener("resize", scheduleViewportGeometrySync);
+  window.visualViewport?.addEventListener("resize", scheduleViewportGeometrySync);
   window.visualViewport?.addEventListener("scroll", scheduleViewportSync);
   document.addEventListener("focusin", scheduleViewportSync);
   document.addEventListener("focusout", scheduleViewportSync);
@@ -2421,13 +2445,15 @@
     const attempt = currentTopicAttempt();
     const topic = S.topics.find(item => item.id === S.topicFocus) || topicForSession();
     const pending = S.topics.filter(item => item.source_session_id === S.current && item.status === "pending_approval" && item.id !== topic?.id);
-    root.classList.toggle("hidden", !S.topicsAvailable || !topic && !pending.length);
+    const mainBackend = S.mainBackendSupported && S.mainChat?.id === S.current;
+    root.classList.toggle("hidden", !S.topicsAvailable || !topic && !pending.length && !mainBackend);
     if (!S.topicsAvailable) return;
-    const signature = JSON.stringify([topic, attempt?.id, pending, S.topicBusy, S.topicsError, S.attemptTranscriptError]);
+    const signature = JSON.stringify([topic, attempt?.id, pending, S.topicBusy, S.topicsError, S.attemptTranscriptError, mainBackend, S.mainBackend]);
     if (root.topicSignature === signature) return;
     const control = (label, key, action, primary = false) => h("button", { type: "button", class: "btn small" + (primary ? " primary" : " ghost"),
       disabled: !!S.topicBusy, "data-topic-control": key, onclick: action }, label);
     const children = [];
+    if (mainBackend) children.push(control(S.mainBackend ? "Backend: " + mainBackendLabel(S.mainBackend) : "Main Chat backend", "main-backend", editMainBackend));
     if (topic) {
       children.push(h("div", { class: "topic-summary" }, h("div", { class: "topic-summary-copy" },
         h("div", { class: "topic-eyebrow" }, attempt ? "Harness conversation · read only" : "Topic workflow", topicBadge(topic.status)),
@@ -2507,6 +2533,12 @@
           if (S.channel !== channel || revision !== (S.topicRevision || 0)) return;
           if (!Array.isArray(ping?.features) || !ping.features.includes("topic_orchestration_v2")) {
             throw Object.assign(new Error("Topic orchestration v2 is not supported"), { daemonResponse: true, code: "unsupported" });
+          }
+          S.mainBackendSupported = ping.features.includes("main_chat_backend_v1");
+          S.mainBackend = null;
+          if (S.mainBackendSupported) {
+            await request({ type: "subscribe_main_chat_backend" }).catch(() => {});
+            if (S.channel !== channel || revision !== (S.topicRevision || 0)) return;
           }
         }
         const [main, topics] = await Promise.all([initial ? request({ type: "get_main_chat" }) : S.mainChat, request({ type: "list_topics" })]);
@@ -2633,6 +2665,74 @@
       return options.saveRequest();
     } });
     if (result && S.channel === channel) storeTopic(result);
+  }
+  function mainBackendLabel(backend) {
+    if (backend.kind === "provider") return [backend.name, backend.model, backend.effort].filter(Boolean).join(" · ");
+    if (backend.kind === "harness") return [harnessLabel(backend.harness), backend.acp_agent].filter(Boolean).join(" · ");
+    return "Inherit session model";
+  }
+  async function editMainBackend() {
+    const channel = S.channel;
+    let catalog;
+    try {
+      catalog = await request({ type: "list_main_chat_backends" });
+    } catch (error) {
+      if (channel === S.channel) toast("Could not load Main Chat backends: " + error.message);
+      return;
+    }
+    if (channel !== S.channel || S.current !== S.mainChat?.id) return;
+    const choices = [{ kind: "inherit" }];
+    const select = h("select", { class: "main-backend-select", "aria-label": "Main Chat backend" }, h("option", { value: "0" }, mainBackendLabel(choices[0])));
+    const add = (backend, detail) => {
+      const index = choices.push(backend) - 1;
+      select.append(h("option", { value: String(index) }, mainBackendLabel(backend) + " — " + detail));
+    };
+    for (const provider of catalog.providers) {
+      add({ kind: "provider", name: provider.name }, "Configured model: " + (provider.model || "(enter a model)"));
+    }
+    for (const harness of catalog.harnesses) {
+      const status = !harness.installed ? "Not installed" : harness.signed_in === false ? "Sign in required"
+        : (harness.kind === "acp" ? harness.signed_in == null : !harness.version) ? "Readiness not verified"
+        : harness.signed_in == null ? "Installed; sign-in unknown" : "Ready";
+      add({ kind: "harness", harness: harness.kind, acp_agent: harness.acp_agent ?? null },
+        [status, harness.detail].filter(Boolean).join(" · "));
+    }
+    const selected = catalog.selected;
+    const selectedIndex = choices.findIndex(choice => choice.kind === selected.kind
+      && choice.name === selected.name && choice.harness === selected.harness
+      && (choice.acp_agent ?? null) === (selected.acp_agent ?? null));
+    select.value = String(Math.max(0, selectedIndex));
+    const model = h("input", { type: "text", "aria-label": "Model override", placeholder: "Model override (optional)" });
+    const effort = h("input", { type: "text", "aria-label": "Reasoning effort", placeholder: "Reasoning effort (optional)" });
+    const overrides = h("div", null, model, effort);
+    const update = () => {
+      overrides.hidden = choices[Number(select.value)].kind !== "provider";
+      const saved = Number(select.value) === selectedIndex;
+      model.value = saved ? selected.model || "" : "";
+      effort.value = saved ? selected.effort || "" : "";
+    };
+    select.addEventListener("change", update);
+    update();
+    S.mainBackend = selected;
+    renderTopicContext();
+    const saved = await ask({
+      title: "Main Chat backend",
+      text: "Current: " + mainBackendLabel(selected) + ". Harnesses accept text only and must be ready before sending.",
+      body: h("div", null, select, overrides), ok: "Save backend",
+      saveRequest: () => {
+        if (channel !== S.channel) throw new Error("The daemon connection changed. Reopen the picker.");
+        const backend = { ...choices[Number(select.value)] };
+        if (backend.kind === "provider") {
+          backend.model = model.value.trim() || null;
+          backend.effort = effort.value.trim() || null;
+        }
+        return { type: "set_main_chat_backend", backend };
+      }
+    });
+    if (saved && channel === S.channel) {
+      S.mainBackend = saved;
+      renderTopicContext();
+    }
   }
   async function editTopicContext(topic) {
     const allow = !topic.allow_external_context;
@@ -2783,13 +2883,17 @@
     await openTopic(topic);
   }
 
-  function renderSearch(hits, query) {
+  function renderSearch(hits, query, searchedLatest) {
     const box = $("search-results");
     box.replaceChildren();
     if (hits == null) { box.classList.add("hidden"); return; }
     box.classList.remove("hidden");
     box.append(h("div", { class: "muted", style: "padding:0.25rem 0.5rem;font-size:0.75rem" },
       hits.length + " hit" + (hits.length === 1 ? "" : "s") + " for “" + query + "”"));
+    if (searchedLatest != null) {
+      box.append(h("div", { class: "muted", style: "padding:0.25rem 0.5rem;font-size:0.75rem" },
+        "Searched latest " + searchedLatest + " messages."));
+    }
     const literal = query.trim();
     const words = literal.match(/[\p{Alphabetic}\p{Number}]+/gu);
     const terms = words && new Set(words.map((word) => foldMap(word, foldSearchCharacter).folded).filter(Boolean));
@@ -3808,7 +3912,7 @@
         img.addEventListener("load", () => {
           // The decoded image may already have resized. Keep the reading
           // anchor captured before that reflow, even after a recent scroll.
-          if (current() && $("transcript").contains(img)) settleReadingLayout();
+          readingDiagramLoaded(img, current);
         }, { once: true });
         update(() => {
           view.replaceChildren(img);
@@ -4405,12 +4509,13 @@
   function modelDetail(m, t) {
     const parts = [];
     m = m || {};
+    const inferred = (field) => Array.isArray(m.inferred) && m.inferred.includes(field);
     const context = modelContextLabel(m.context);
     if (context !== null) parts.push(context);
     if (m.input_price != null && m.output_price != null) parts.push(uiMoney(m.input_price, null) + "/" + uiMoney(m.output_price, null) + " per M");
-    if (m.vision) parts.push("vision");
-    if (m.tools === true) parts.push("tools");
-    if (m.tools === false) parts.push("no tools");
+    if (typeof m.vision === "boolean") parts.push((inferred("vision") ? "~" : "") + (m.vision ? "vision" : "no vision"));
+    if (typeof m.tools === "boolean") parts.push((inferred("tools") ? "~" : "") + (m.tools ? "tools" : "no tools"));
+    if (inferred("efforts")) parts.push(Array.isArray(m.efforts) && m.efforts.length === 0 ? "~no effort effect" : "~effort choices");
     if (t) parts.push(t.ok ? "✓ tested" : t.transient === true ? "✗ temporary test failure (use Test to retry)" : "✗ test failed");
     return parts.join(" · ");
   }
@@ -4438,13 +4543,16 @@
       role: "combobox", "aria-autocomplete": "list", "aria-controls": list.id, "aria-expanded": "false" });
     const effort = h("select", { "aria-label": "Reasoning effort" },
       efforts.map((e) => h("option", { value: e }, e || "default (provider)")));
-    effort.value = (session && session.reasoning_effort) || "";
+    let preferredEffort = (session && session.reasoning_effort) || "";
+    effort.value = preferredEffort;
+    effort.onchange = () => { preferredEffort = effort.value; };
     const status = h("span", { class: "muted" }, "loading models…");
     const cancel = h("button", { class: "btn small", type: "button" }, "Cancel");
     const asDefault = h("button", { class: "btn small", type: "button", title: "Ctrl/⌘+Enter" }, "Set as default");
     const apply = h("button", { class: "btn small primary", type: "button", title: "Enter" }, selectionOnly ? "Retry" : "Use in this Session");
     const test = h("button", { class: "btn small", type: "button", title: "Latency, streaming, reasoning and tool calls" }, "Test");
     let meta = {}, tests = {};
+    let preferredEffortModel = model;
     const title = selectionOnly ? "Retry with a model" : "Model";
     const dialog = h("div", { class: "backdrop", role: "dialog", "aria-modal": "true", "aria-label": title },
       h("div", { class: "modal picker" },
@@ -4491,11 +4599,22 @@
         input.removeAttribute("aria-activedescendant");
       }
       // Only the efforts the highlighted model accepts (SPEC §4.2).
-      const accepted = (meta[choice()] || {}).efforts;
-      const offer = Array.isArray(accepted) ? [""].concat(["minimal", "low", "medium", "high"].filter((e) => accepted.includes(e))) : efforts;
-      const was = effort.value;
+      const selectedModel = choice();
+      if (selectedModel && selectedModel !== preferredEffortModel) {
+        preferredEffort = "";
+        preferredEffortModel = selectedModel;
+        effort.value = "";
+      }
+      const accepted = (meta[selectedModel] || {}).efforts;
+      const offer = Array.isArray(accepted)
+        ? [""].concat([...new Set(accepted.filter((e) => typeof e === "string" && e !== ""))])
+        : efforts.slice();
+      const was = effort.value || preferredEffort;
+      if (!Array.isArray(accepted) && selectedModel === model && was && !offer.includes(was)) offer.push(was);
       effort.replaceChildren(...offer.map((e) => h("option", { value: e }, e || "default (provider)")));
       effort.value = offer.includes(was) ? was : "";
+      if (Array.isArray(accepted) && !offer.includes(was)) preferredEffort = "";
+      else if (effort.value) preferredEffort = effort.value;
       effort.disabled = offer.length <= 1;
       effort.title = offer.length <= 1 ? "Effort has no effect for this model" : "";
       if (!items.length) return;
@@ -4607,8 +4726,11 @@
     const changed = !node.messageSignature || signature.some((part, i) => part !== node.messageSignature[i]);
     node.currentMessage = m;
     if (changed) {
+      const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, index) => detail.open ? [index] : []);
       node.replaceChildren();
       build(node);
+      const details = node.querySelectorAll("details");
+      for (const index of expandedDetails) if (details[index]) details[index].open = true;
       if (m.role !== "system-note") {
         node.append(h("button", { class: "msg-menu", type: "button", title: "Message actions", "aria-label": "Message actions", "aria-haspopup": "menu",
           onkeydown: (e) => menuTriggerKey(e, (last) => messageMenu(e.currentTarget, node.currentMessage, node, last)),
@@ -5037,6 +5159,9 @@
     }
     return retained;
   }
+  function servedModelText(served) {
+    return served && served.name && served.via ? "via " + served.name + " (" + served.via + ")" : "";
+  }
   /** A sub-agent's transcript (GetSubagent) in a dialog. */
   async function showSubagent(id) {
     const r = await act({ type: "get_subagent", id });
@@ -5044,7 +5169,9 @@
     const a = r.subagent || {};
     const body = h("div", { class: "subagent-log" }, (r.messages || []).map((m) => {
       const text = m.tool_calls ? "calls " + m.tool_calls.map((c) => c.function.name + " " + summarizeArgs(c.function.arguments || "")).join(", ") : String(m.content || "");
-      return h("div", { class: "subagent-msg " + m.role }, h("span", { class: "muted" }, m.role), " ", text);
+      const served = m.meta && m.meta.model;
+      const via = servedModelText(served);
+      return h("div", { class: "subagent-msg " + m.role }, h("span", { class: "muted" }, m.role + (via ? " · " + via : "")), " ", text);
     }), a.result ? h("p", null, h("strong", null, "Result: "), a.result) : null);
     await ask({ title: "Sub-agent · " + truncate(a.task || "", 60), text: (a.status || "") + " · " + (a.steps || 0) + " step(s)" + (a.model ? " · " + a.model : ""), body, ok: "Close" });
   }
@@ -5370,7 +5497,8 @@
   // Keep the last committed reading block, not geometry captured after reflow.
   const reading = { session: null, saved: new Map(), anchor: null, unseen: new Map(), unseenIds: new Set(), deferred: new Map(), pendingContent: false, pendingLive: false, afterSeq: -1,
     depth: 0, changed: false, adjustment: 0, intentUntil: 0, direction: 0, writeTop: null,
-    writeUntil: 0, inputFrame: 0, pointer: null, observed: new Set() };
+    writeUntil: 0, inputFrame: 0, pointer: null, observed: new Set(),
+    roots: null, rootTree: null, rootTreeSize: 0 };
   const printMedia = window.matchMedia("print");
   const anchorBlocks = "p, pre, summary, li, h1, h2, h3, h4, .bubble, .diagram-view, .stream-tail";
   function visibleReadingBounds() {
@@ -5391,19 +5519,121 @@
     const bounds = visibleReadingBounds();
     return bounds.height > 0 && bounds.width > 0;
   }
+  function invalidateReadingRoots() {
+    reading.roots = null;
+    reading.rootTree = null;
+    reading.rootTreeSize = 0;
+  }
+  function setReadingRootMaximum(index, value) {
+    let position = reading.rootTreeSize + index;
+    reading.rootTree[position] = value;
+    for (position >>= 1; position > 0; position >>= 1) {
+      reading.rootTree[position] = Math.max(reading.rootTree[position * 2], reading.rootTree[position * 2 + 1]);
+    }
+  }
+  function markReadingRootDirty(index) {
+    if (!reading.roots?.[index] || !reading.rootTree) return false;
+    reading.roots[index].dirty = true;
+    // Unknown geometry stays searchable; traversal refreshes this leaf only
+    // if it could be one of the next four candidates.
+    setReadingRootMaximum(index, Infinity);
+    return true;
+  }
+  function markLiveReadingRootDirty(records) {
+    if (!reading.roots?.length || !reading.rootTree || !records.length) return false;
+    const index = reading.roots.length - 1, root = reading.roots[index].node;
+    if (!root.hasAttribute("data-live-root")) return false;
+    const selector = "[data-message-id], [data-live-root]";
+    const local = records.every(record => {
+      const target = record.type === "characterData" ? record.target.parentElement : record.target;
+      if (!["attributes", "characterData", "childList"].includes(record.type)
+        || !target?.closest?.(selector) || target.closest(selector) !== root) return false;
+      if (record.type === "attributes" && ["data-message-id", "data-live-root"].includes(record.attributeName)) return false;
+      if (record.type === "childList" && [...record.addedNodes, ...record.removedNodes].some(node =>
+        node.matches?.(selector) || node.querySelector?.(selector))) return false;
+      return true;
+    });
+    return local && markReadingRootDirty(index);
+  }
+  function readingGeometryChanged(records) {
+    const box = $("transcript");
+    const changed = records.filter(record => record.type !== "attributes" || record.target !== box || record.attributeName !== "style");
+    if (!changed.length) return false;
+    if (!markLiveReadingRootDirty(changed)) invalidateReadingRoots();
+    return true;
+  }
+  function readingDiagramLoaded(img, isCurrent) {
+    if (!isCurrent() || !$("transcript").contains(img)) return;
+    invalidateReadingRoots();
+    settleReadingLayout();
+  }
+  function readingDetailsWillToggle(event) {
+    if (event.target?.closest?.("summary")?.closest("details")) invalidateReadingRoots();
+  }
+  function watchReadingDetails(box) {
+    box.addEventListener("click", readingDetailsWillToggle, true);
+    box.addEventListener("keydown", event => {
+      if (event.key === "Enter" || event.key === " ") readingDetailsWillToggle(event);
+    }, true);
+  }
+  function readingRoots(box, origin) {
+    if (!reading.roots) {
+      const scrollTop = box.scrollTop, adjustment = reading.adjustment;
+      // Normalize bottoms into transcript content space so scrollTop and the
+      // reading-offset translation only change the query threshold.
+      reading.roots = [...box.querySelectorAll("[data-message-id], [data-live-root]")].map(node => {
+        const rect = node.getBoundingClientRect();
+        return { node, height: rect.height, bottom: rect.bottom - origin + scrollTop - adjustment, dirty: false };
+      });
+      reading.rootTreeSize = 1;
+      while (reading.rootTreeSize < reading.roots.length) reading.rootTreeSize *= 2;
+      reading.rootTree = Array(reading.rootTreeSize * 2).fill(-Infinity);
+      for (let index = 0; index < reading.roots.length; index++) {
+        if (reading.roots[index].dirty) reading.rootTree[reading.rootTreeSize + index] = Infinity;
+        else if (reading.roots[index].height > 0) reading.rootTree[reading.rootTreeSize + index] = reading.roots[index].bottom;
+      }
+      // Range maxima preserve selector order without assuming DOM order is
+      // geometric order, and skip whole ranges that cannot qualify.
+      for (let index = reading.rootTreeSize - 1; index > 0; index--) {
+        reading.rootTree[index] = Math.max(reading.rootTree[index * 2], reading.rootTree[index * 2 + 1]);
+      }
+    }
+    return reading.roots;
+  }
+  function refreshReadingRoot(index, box, origin) {
+    const root = reading.roots[index], rect = root.node.getBoundingClientRect();
+    root.height = rect.height;
+    root.bottom = rect.bottom - origin + box.scrollTop - reading.adjustment;
+    root.dirty = false;
+    setReadingRootMaximum(index, root.height > 0 ? root.bottom : -Infinity);
+  }
+  function firstReadingRoot(start, threshold, left, right, index) {
+    if (right <= start || reading.rootTree[index] <= threshold) return -1;
+    if (right - left === 1) return left < reading.roots.length ? left : -1;
+    const middle = (left + right) >> 1;
+    const found = firstReadingRoot(start, threshold, left, middle, index * 2);
+    return found >= 0 ? found : firstReadingRoot(start, threshold, middle, right, index * 2 + 1);
+  }
   function captureReadingAnchor() {
     if (!readingVisible()) return null;
+    if (S.sessionLoad?.id === S.current && S.sessionLoad.status === "pending" && !S.messages.length) return null;
+    // Take pending records before using the index; observer callbacks may not
+    // have run yet for mutations in this task.
+    readingGeometryChanged(readingRootChanges.takeRecords());
     const box = $("transcript"), bounds = visibleReadingBounds();
     const origin = box.getBoundingClientRect().top;
-    // These are the first four eligible roots in DOM order, not necessarily
-    // inside the viewport. Skip the remaining rectangle reads, but keep the
-    // same lower bound and do not assume the roots are sorted by geometry.
+    const roots = readingRoots(box, origin);
+    const threshold = bounds.top - origin + box.scrollTop - reading.adjustment + 1;
     const messages = [];
-    for (const node of box.querySelectorAll("[data-message-id], [data-live-root]")) {
-      const r = node.getBoundingClientRect();
-      if (!(r.height && r.bottom > bounds.top + 1)) continue;
-      messages.push(node);
-      if (messages.length === 4) break;
+    for (let start = 0; messages.length < 4;) {
+      const index = firstReadingRoot(start, threshold, 0, reading.rootTreeSize, 1);
+      if (index < 0) break;
+      if (roots[index].dirty) {
+        refreshReadingRoot(index, box, origin);
+        continue;
+      }
+      messages.push(roots[index].node);
+      start = index + 1;
     }
     const candidates = [];
     for (const message of messages) {
@@ -5496,7 +5726,7 @@
         const whole = Math.trunc(adjustment);
         setReadingAdjustment(adjustment - whole);
         if (whole) writeReadingTop(box.scrollTop - whole);
-      } else if (Math.abs(residual) >= 1) reading.anchor = captureReadingAnchor();
+      } else if (Math.abs(residual) >= 1) reading.anchor = captureReadingAnchor() || reading.anchor;
       return true;
     }
     // During a Session snapshot load, retain the anchor until its message exists.
@@ -5506,7 +5736,9 @@
   function resetReadingSession(id) {
     if (reading.session === id) return;
     if (reading.session != null) {
-      const anchor = reading.anchor || (!S.follow && captureReadingAnchor());
+      const refreshAnchor = !S.follow && (reading.inputFrame || !reading.anchor);
+      if (refreshAnchor) invalidateReadingRoots();
+      const anchor = refreshAnchor ? captureReadingAnchor() || reading.anchor : reading.anchor;
       const unseenIds = [...reading.unseenIds, ...[...reading.unseen.keys(), ...reading.deferred.keys()].map(node =>
         (node.nodeType === Node.TEXT_NODE ? node.parentElement : node)?.closest("[data-message-id]")?.dataset.messageId).filter(Boolean)];
       const unseenLive = reading.pendingLive || [...reading.unseen.keys(), ...reading.deferred.keys()].some(node =>
@@ -5519,6 +5751,7 @@
       // Reading bookmarks retain IDs/offsets rather than detached transcript DOM.
       if (reading.saved.size > 32) reading.saved.delete(reading.saved.keys().next().value);
     }
+    invalidateReadingRoots();
     const saved = reading.saved.get(id);
     reading.session = id;
     reading.anchor = saved?.anchor || null;
@@ -5599,6 +5832,8 @@
     $("jump").classList.toggle("hidden", S.follow || !reading.unseen.size);
   }
   function observeReadingNodes(records) {
+    const changed = readingGeometryChanged(records);
+    const pending = readingGeometryChanged(readingRootChanges.takeRecords());
     for (const record of records) if (record.type === "childList") {
       for (const root of record.addedNodes) if (root instanceof Element) {
         const nodes = root.matches("[data-message-id], [data-live-root]") ? [root] : [...root.querySelectorAll("[data-message-id], [data-live-root]")];
@@ -5609,6 +5844,7 @@
         for (const node of nodes) if (!$("transcript").contains(node)) { reading.observed.delete(node); readingResize.unobserve(node); }
       }
     }
+    return changed || pending;
   }
   function settleReadingLayout() {
     if (!readingVisible() || reading.depth || reading.inputFrame) return;
@@ -5617,7 +5853,7 @@
     else if (!reading.anchor) reading.anchor = captureReadingAnchor();
     updateReadingPill();
   }
-  function withTranscriptLayout(update, { newContent = false } = {}) {
+  function withTranscriptLayout(update, { newContent = false, geometryChanged = false } = {}) {
     resetReadingSession(S.current);
     const outer = !reading.depth++;
     if (outer) {
@@ -5632,6 +5868,7 @@
       if (outer) {
         const records = readingChanges.takeRecords();
         observeReadingNodes(records);
+        if (geometryChanged) invalidateReadingRoots();
         restoreReadingAnchor();
         if (reading.changed) markNewOutput(records);
         if (S.follow) reading.anchor = null;
@@ -5641,13 +5878,24 @@
     }
   }
   const readingChanges = new MutationObserver(records => {
-    observeReadingNodes(records);
-    settleReadingLayout();
+    if (observeReadingNodes(records)) settleReadingLayout();
   });
-  readingChanges.observe($("transcript"), { childList: true, subtree: true,
-    characterData: true, characterDataOldValue: true, attributes: true, attributeFilter: ["open", "class"] });
-  const readingResize = new ResizeObserver(settleReadingLayout);
+  const readingRootChanges = new MutationObserver(readingGeometryChanged);
+  const readingMutationOptions = { childList: true, subtree: true,
+    characterData: true, characterDataOldValue: true, attributes: true,
+    attributeFilter: ["open", "class", "style", "hidden", "data-message-id", "data-live-root"] };
+  readingChanges.observe($("transcript"), readingMutationOptions);
+  readingRootChanges.observe($("transcript"), readingMutationOptions);
+  function readingResizeChanged(entries = []) {
+    const last = reading.roots?.at(-1);
+    if (entries.length && last?.node.hasAttribute("data-live-root") && entries.every(entry => entry.target === last.node)) {
+      markReadingRootDirty(reading.roots.length - 1);
+    } else invalidateReadingRoots();
+    settleReadingLayout();
+  }
+  const readingResize = new ResizeObserver(readingResizeChanged);
   readingResize.observe($("transcript"));
+  watchReadingDetails($("transcript"));
   function resumeReadingFollow() {
     S.follow = true;
     reading.unseen.clear(); reading.unseenIds.clear(); reading.deferred.clear();
@@ -5660,6 +5908,7 @@
     settleReadingLayout();
   }
   function readingInput(direction, duration = 1200) {
+    if (S.sessionLoad?.id === S.current && S.sessionLoad.status === "pending" && !S.messages.length) return;
     reading.writeTop = null;
     reading.intentUntil = performance.now() + duration;
     reading.direction = direction;
@@ -5671,7 +5920,7 @@
       if (S.current !== session || !readingVisible()) return;
       const box = $("transcript"), bottom = box.scrollHeight - box.clientHeight - box.scrollTop <= 1;
       if (direction > 0 && bottom) resumeReadingFollow();
-      reading.anchor = captureReadingAnchor();
+      reading.anchor = captureReadingAnchor() || reading.anchor;
       updateReadingPill();
     });
   }
@@ -5704,11 +5953,11 @@
     if (now < reading.intentUntil) {
       if (!bottom) S.follow = false;
       else if (reading.direction >= 0) resumeReadingFollow();
-      reading.anchor = captureReadingAnchor();
+      reading.anchor = captureReadingAnchor() || reading.anchor;
       updateReadingPill();
     } else if (S.follow && !bottom) {
       S.follow = false;
-      reading.anchor = captureReadingAnchor();
+      reading.anchor = captureReadingAnchor() || reading.anchor;
     } else settleReadingLayout();
   });
   printMedia.addEventListener("change", () => { if (!printMedia.matches) requestAnimationFrame(settleReadingLayout); });
@@ -5725,6 +5974,7 @@
     note(result.abandoned ? "This run has ended; it cannot be resumed." : "There is no paused run to abandon.");
   }
   function renderRunBanner() {
+    renderWakeLock();
     const box = $("run-banner");
     const u = S.unfinished;
     const resumable = u && ["paused", "interrupted"].includes(u.status);
@@ -5746,6 +5996,59 @@
       h("button", { class: "btn small", type: "button", onclick: () => abandonRun() }, tr("Abandon")));
   }
 
+  let wakeLockEnabled = false;
+  let wakeLockPending = null;
+  let screenWakeLock = null;
+  function releaseScreenWakeLock() {
+    wakeLockPending = null;
+    const lock = screenWakeLock;
+    screenWakeLock = null;
+    if (lock) {
+      try { Promise.resolve(lock.release()).catch(() => {}); } catch (_) {}
+    }
+  }
+  async function acquireScreenWakeLock() {
+    if (screenWakeLock || wakeLockPending) return;
+    const pending = wakeLockPending = {};
+    try {
+      const lock = await navigator.wakeLock.request("screen");
+      if (wakeLockPending !== pending || !wakeLockEnabled || document.hidden || S.view !== "chat" || !isRunning()) {
+        await lock.release();
+        return;
+      }
+      screenWakeLock = lock;
+      lock.addEventListener("release", () => {
+        if (screenWakeLock !== lock) return;
+        screenWakeLock = null;
+        if (wakeLockEnabled && !document.hidden && S.view === "chat" && isRunning()) void acquireScreenWakeLock();
+      }, { once: true });
+    } catch (error) {
+      if (wakeLockPending === pending) {
+        wakeLockEnabled = false;
+        note("Could not keep the screen awake: " + error.message, true);
+        renderWakeLock();
+      }
+    } finally {
+      if (wakeLockPending === pending) wakeLockPending = null;
+    }
+  }
+  function renderWakeLock() {
+    const button = $("keep-awake");
+    const supported = typeof navigator.wakeLock?.request === "function";
+    const watching = S.view === "chat" && !!S.current && isRunning();
+    button.hidden = !supported || !watching;
+    if (!watching) wakeLockEnabled = false;
+    button.setAttribute("aria-pressed", String(wakeLockEnabled));
+    button.textContent = wakeLockEnabled ? "Screen awake" : "Keep awake";
+    if (!supported || !wakeLockEnabled || !watching || document.hidden) releaseScreenWakeLock();
+    else void acquireScreenWakeLock();
+  }
+  $("keep-awake").onclick = () => {
+    if (S.view !== "chat" || !S.current || !isRunning()) return;
+    wakeLockEnabled = !wakeLockEnabled;
+    renderWakeLock();
+  };
+
   /** Step mode (SPEC §5.9): the call waiting for a decision. */
   function renderStep() {
     const box = $("step");
@@ -5753,18 +6056,26 @@
     box.classList.toggle("hidden", !st);
     if (!st) return box.replaceChildren();
     const decide = (action, args) => act({ type: "step_decision", step_id: st.step_id, action, arguments: args || null });
+    const canEdit = st.argumentsComplete !== false;
+    const editReason = tr("Full arguments are unavailable; this preview cannot be edited.");
     let pretty = st.arguments;
     try { pretty = JSON.stringify(JSON.parse(st.arguments), null, 2); } catch (_) {}
-    box.replaceChildren(
+    const content = [
       h("span", { class: "banner-text" }, "⏸ Step mode · about to call ", h("strong", null, st.tool_name), " (" + (st.index + 1) + " of " + st.count + ")",
         h("details", null, h("summary", null, "arguments"), h("pre", { class: "diff" }, pretty))),
       h("button", { class: "btn small primary", type: "button", onclick: () => decide("continue") }, tr("Run")),
-      h("button", { class: "btn small", type: "button", onclick: async () => {
+    ];
+    const edit = { class: "btn small", type: "button", onclick: async () => {
         const v = await ask({ title: "Edit the arguments for " + st.tool_name, inputKind: "machine", text: "JSON object", input: true, value: pretty });
         if (v != null) decide("edit", v);
-      } }, tr("Edit")),
+      } };
+    if (!canEdit) Object.assign(edit, { disabled: true, title: editReason });
+    content.push(h("button", edit, tr("Edit")));
+    if (!canEdit) content.push(h("span", { class: "muted step-edit-reason", role: "note" }, editReason));
+    content.push(
       h("button", { class: "btn small", type: "button", onclick: () => decide("skip") }, tr("Skip")),
       h("button", { class: "btn small", type: "button", onclick: () => { S.stepMode = false; decide("all"); } }, tr("Run the rest")));
+    box.replaceChildren(...content);
   }
 
   /** The agent's checklist (`update_plan`, SPEC §5.8), above the composer. */
@@ -6192,7 +6503,18 @@
       S.approvalHelpSeen = true;
     }
   }
+  function syncAppBadge() {
+    if (typeof navigator === "undefined") return;
+    const count = (S.approvals || []).length;
+    let result;
+    try {
+      if (count && typeof navigator.setAppBadge === "function") result = navigator.setAppBadge(count);
+      else if (!count && typeof navigator.clearAppBadge === "function") result = navigator.clearAppBadge();
+    } catch (_) { return; }
+    if (result && typeof result.catch === "function") result.catch(() => {});
+  }
   function renderApproval() {
+    syncAppBadge();
     const req = S.approvals[0];
     if (!req) S.approvalLater = false;
     const alert = $("modal-confirm");
@@ -7104,6 +7426,13 @@
         h("ul", null, d.attention.map((r) => h("li", null, r)))));
     }
     box.append(metricsBlock(d.metrics));
+    const servedModels = (d.recent_calls || []).flatMap((call) =>
+      (call.served_models || []).map((served) => ({ call, served })));
+    if (servedModels.length) {
+      box.append(h("h3", null, "Recent invocation model use"),
+        h("ul", null, servedModels.map(({ call, served }) =>
+          h("li", null, call.status + " · " + relTime(call.created_at) + " · " + servedModelText(served)))));
+    }
     if (d.example) {
       // A real call: the latest successful Invocation, redacted (SPEC §10.4).
       const pretty = (s) => { try { return JSON.stringify(JSON.parse(s), null, 2); } catch (_) { return s; } };
@@ -7599,7 +7928,8 @@
         h("dt", null, "density"), h("dd", null, h("span", { class: "read-controls" },
           ["comfortable", "compact"].map((d) => h("button", { class: "btn small" + (S.density === d ? " primary" : ""), type: "button", "aria-pressed": String(S.density === d), onclick: () => setReading(null, d) }, d)))),
         h("dt", null, "encryption"), h("dd", null, "AES-256-GCM, key held only in this tab"),
-        S.local ? null : [h("dt", null, "notifications"), h("dd", null, pushControl())]),
+        h("dt", null, "notifications"), h("dd", null, browserNotificationControl(),
+          S.local ? null : pushControl())),
       h("div", { class: "detail-actions" },
         h("button", { class: "btn danger small", type: "button", onclick: forget }, "Disconnect and forget this device"))));
     box.append(grid, h("p", { class: "muted" }, "Edits are validated and applied by the daemon; rows marked for TUI startup need a TUI restart. Credentials, endpoint and relay configuration use config.toml or their CLI. Manage MCP servers above."));
@@ -7712,6 +8042,19 @@
     filterSettings();
   });
 
+  function browserNotificationControl() {
+    const controlKey = "browser-notifications";
+    const status = (message) => h("span", { class: "muted", "data-setting-control": controlKey, tabindex: -1 }, message);
+    if (!("Notification" in window)) return status("not supported in this browser");
+    if (Notification.permission === "granted") return status("allowed by this browser");
+    if (Notification.permission === "denied") return status("blocked; change this site's browser permissions");
+    return h("button", { class: "btn small", type: "button", "data-setting-control": controlKey, onclick: async (event) => {
+      event.currentTarget.focus({ preventScroll: true });
+      try { await Notification.requestPermission(); }
+      catch (_) { note("Couldn't request browser notification permission.", true); }
+      renderView();
+    } }, "Allow browser notifications");
+  }
   /** Web Push (SPEC §12): opt in per device. The relay keeps this
    * browser's subscription and, when an approval or question waits, sends
    * a push with no content; nothing about the Session leaves the daemon. */
@@ -7742,10 +8085,10 @@
         registerRelayPush(S.ws, existing, true);
         return;
       }
+      if ((await Notification.requestPermission()) !== "granted") return toast("Notifications are blocked for this site.", true);
       const r = await fetch("push/key");
       if (!r.ok) return toast("This relay hasn't set up notifications.", true);
       const { key } = await r.json();
-      if ((await Notification.requestPermission()) !== "granted") return toast("Notifications are blocked for this site.", true);
       const reg = await navigator.serviceWorker.ready;
       if (S.forgetting || S.pushRemoval) return;
       S.pushSubscribe = reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(key) });
@@ -8422,7 +8765,13 @@
         if (input.value === memory?.text) return null;
         return { type: "upsert_memory", id: memory?.id, text: input.value };
       } });
-    if (result) { toast(memory ? "Saved" : "Added"); refreshSettings(); }
+    if (result) {
+      const notice = memory ? "Saved" : result.enabled === false
+        ? "Already remembered (disabled); it remains off until you explicitly enable it."
+        : "Added";
+      toast(notice);
+      refreshSettings();
+    }
   }
   async function testProvider(name) {
     toast("Testing " + name + "…");
@@ -8622,6 +8971,7 @@
     S.activity = null;
     clearLiveText();
     S.liveTools = []; S.liveRun = null;
+    renderWakeLock();
     renderApproval();
   }
   function restoreSessionRunState(id, result, events) {
@@ -8704,6 +9054,9 @@
     if (S.view === "chat") renderHistory();
   }
   async function openSession(id, stay) {
+    const sameSession = S.current === id;
+    const cachedMessages = sameSession ? new Map(S.messages.map((message) => [message.id, message])) : new Map();
+    const editingMessageId = sameSession ? S.editMessageId : null;
     if (S.current && !S.editMessageId) saveDraft(S.current, $("input").value);
     S.topicFocus = null;
     if (S.current !== id) invalidateBranchSummary();
@@ -8711,14 +9064,16 @@
     resetReadingSession(id);
     const seq = ++sessionSeq;
     closeSidebar();
-    if (!stay && S.view !== "chat") setView("chat");
     S.current = id;
-    renderSessions();
     S.sessionLoad = { id, status: "pending" };
     const snapshot = S.sessionSnapshot = { events: [] };
-    S.messages = [];
-    clearLiveText();
-    S.liveTools = []; S.liveRun = null;
+    if (!sameSession) {
+      S.messages = [];
+      clearLiveText();
+      S.liveTools = []; S.liveRun = null;
+    }
+    if (!stay && S.view !== "chat") setView("chat");
+    renderSessions();
     renderHistory();
     S.runTools = null;
     renderRunTools();
@@ -8731,13 +9086,13 @@
       if (r.last_run && r.last_run.steps) (S.usage = S.usage || {})[id] = r.last_run;
       renderStatus();
     }).catch(() => {});
-    rendered.clear(); // a reload may carry edited messages
+    if (!sameSession) rendered.clear(); // a reload may carry edited messages
     renderChips();
     const draftKey = sessionCacheKey(S.storageScope, id);
     const draft = Object.prototype.hasOwnProperty.call(attachmentDrafts, draftKey) ? attachmentDrafts[draftKey] : loadDraft(S.storageScope, id);
     S.drafts[id] = draft;
     delete attachmentDrafts[draftKey];
-    $("input").value = draft;
+    if (!editingMessageId) $("input").value = draft;
     saveDraft(id, draft);
     autosize();
     void refreshAttachmentInventory(id);
@@ -8752,10 +9107,10 @@
         renderStatus();
       }).catch(() => {});
     prefs.set(sessionStorageKey(S.storageScope), id);
-    S.editMessageId = null;
+    S.editMessageId = editingMessageId || null;
     S.queued = []; renderQueue();
     S.plan = []; S.planState = null; renderPlan();
-    S.step = null; renderStep();
+    if (!sameSession) { S.step = null; renderStep(); }
     S.recap = null; S.recapRunId = null;
     const r = await act({ type: "get_session", id });
     if (seq !== sessionSeq || S.current !== id) return;
@@ -8765,7 +9120,8 @@
       applySessionLiveState(id, r, snapshot.events);
       const live = S.messages;
       const ids = new Set((r.messages || []).map((m) => m.id));
-      S.messages = (r.messages || []).concat(live.filter((m) => !ids.has(m.id)));
+      S.messages = (r.messages || []).concat(live.filter((message) =>
+        !ids.has(message.id) && cachedMessages.get(message.id) !== message));
       if (!snapshot.events.some((ev) => ev.session_id === id && ["run_started", "run_finished", "run_paused"].includes(ev.type))) {
         S.unfinished = r.unfinished_run || null;
       }
@@ -8778,6 +9134,26 @@
       }
       renderPlan();
       S.stepMode = !!r.step_mode;
+      if (r.pending_steps && Array.isArray(r.pending_steps.prompts)) {
+        const prompt = r.pending_steps.prompts[0];
+        const preview = prompt && typeof prompt.arguments_preview === "string" ? prompt.arguments_preview : "";
+        const sameStep = prompt && S.step && S.step.session_id === prompt.session_id && S.step.run_id === prompt.run_id &&
+          S.step.step_id === prompt.step_id && typeof S.step.arguments === "string" && S.step.argumentsComplete !== false;
+        const previewComplete = prompt && Number.isSafeInteger(prompt.arguments_bytes) &&
+          new TextEncoder().encode(preview).length === prompt.arguments_bytes;
+        let step = prompt ? {
+          ...prompt,
+          arguments: sameStep ? S.step.arguments : preview,
+          argumentsComplete: !!sameStep || !!previewComplete,
+        } : null;
+        for (const ev of snapshot.events) {
+          if (ev.session_id !== id) continue;
+          if (ev.type === "step_pending") step = ev;
+          else if (ev.type === "step_resolved" && step && step.step_id === ev.step_id) step = null;
+        }
+        S.step = step;
+        renderStep();
+      }
       const i = S.sessions.findIndex((s) => s.id === id);
       if (i >= 0 && r.session) S.sessions[i] = r.session;
     }
@@ -9478,13 +9854,13 @@
         await act({ type: "edit_message", session_id: sid, message_id: editMessageId, content: text });
         return;
       }
-      askNotifyPermission();
       closeMentions();
       const toolNames = new Set((S.tools || []).map((tool) => tool.name));
       const sessionKey = sessionCacheKey(scope, sid);
       const already = mentionAttached[sessionKey] || new Set();
       const fresh = [];
       let attachmentError = "";
+      let failedMention;
       for (const path of mentionsIn(text)) {
         if (toolNames.has(path) || already.has(path)) continue;
         if (!S.daemonOnline || !S.channel) {
@@ -9500,6 +9876,14 @@
         } catch (error) {
           if (/^.+:\+?[0-9]+$/.test(path) || !/^no file/.test(error.message)) {
             note("cannot attach @" + path + ": " + error.message, true);
+            if (S.daemonOnline && !/^no file/.test(error.message)) {
+              if (fresh.length) {
+                failedMention = path;
+                break;
+              }
+              saveCurrentDraft(text);
+              return;
+            }
             if (!S.daemonOnline) attachmentError = "File mentions could not be attached while offline; review before sending.";
           }
         }
@@ -9508,7 +9892,10 @@
         await refreshAttachmentInventory(sid, scope);
         if (S.current === sid && scope === S.storageScope) { saveCurrentDraft(input.value); autosize(); renderChips(); }
         else { attachmentDrafts[sessionCacheKey(scope, sid)] = text; saveCurrentDraft(text); }
-        note("This message attaches " + fresh.join(", ") + " (shown above the box; × removes one). Press Send again to send.");
+        const next = failedMention
+          ? " Fix or remove @" + failedMention + " before sending."
+          : " Press Send again to send.";
+        note("This message attaches " + fresh.join(", ") + " (shown above the box; × removes one)." + next);
         return;
       }
       let forecastPending = false;
@@ -9664,8 +10051,19 @@
     const seq = ++searchSeq;
     q = q.trim();
     if (!q) { renderSearch(null); return; }
-    const hits = await act({ type: "search_sessions", query: q, limit: 50 });
-    if (seq === searchSeq && hits) renderSearch(hits, q);
+    try {
+      const result = await request({ type: "search_sessions_with_scope", query: q, limit: 50 });
+      if (seq === searchSeq) renderSearch(result.hits, q, result.searched_latest);
+    } catch (error) {
+      if (seq !== searchSeq) return;
+      if (error.daemonResponse && error.code === "unsupported") {
+        const hits = await act({ type: "search_sessions", query: q, limit: 50 });
+        if (seq === searchSeq && hits) renderSearch(hits, q);
+      } else {
+        toast(error.message, true);
+        note(error.message, true);
+      }
+    }
   }
 
   function autosize() {
@@ -9761,14 +10159,12 @@
   }
   document.addEventListener("visibilitychange", () => {
     syncRunningExposure();
-    if (!document.hidden) { unseen = 0; document.title = baseTitle; }
-  });
-  /** Ask once, from a user gesture (sending a message). */
-  function askNotifyPermission() {
-    if (notifyMode() === "desktop" && "Notification" in window && Notification.permission === "default") {
-      Notification.requestPermission().catch(() => {});
+    renderWakeLock();
+    if (!document.hidden) {
+      unseen = 0; document.title = baseTitle;
+      void resumeRelayAfterReturn();
     }
-  }
+  });
   function sessionName(id) {
     const s = S.sessions.find((x) => x.id === id);
     return (s && s.name) || "Session";
@@ -9823,16 +10219,20 @@
 
   function onEvent(ev) {
     branchSummaryEvent(ev);
-    if (["settings_changed", "registry_changed", "session_updated", "messages_edited", "compaction_notice", "tool_updated", "tool_deleted", "message_appended", "message_complete", "run_started", "run_finished", "run_paused"].includes(ev.type)) {
+    if (["settings_changed", "registry_changed", "main_chat_backend_changed", "session_updated", "messages_edited", "compaction_notice", "tool_updated", "tool_deleted", "message_appended", "message_complete", "run_started", "run_finished", "run_paused"].includes(ev.type)) {
       forecastRevision++;
       scheduleForecast();
     }
-    if (S.sessionSnapshot && ["run_started", "run_finished", "run_paused", "run_recap", "plan_updated", "approval_requested", "approval_answered", "approval_closed", "approval_summary", "promotion_approval_requested", "promotion_approval_resolved", "user_question", "user_question_closed", "harness_permission_requested", "harness_permission_closed"].includes(ev.type)) {
+    if (S.sessionSnapshot && ["run_started", "run_finished", "run_paused", "run_recap", "plan_updated", "step_pending", "step_resolved", "approval_requested", "approval_answered", "approval_closed", "approval_summary", "promotion_approval_requested", "promotion_approval_resolved", "user_question", "user_question_closed", "harness_permission_requested", "harness_permission_closed"].includes(ev.type)) {
       S.sessionSnapshot.events.push(ev);
     }
     notifyFor(ev);
     const here = ev.session_id === S.current;
     switch (ev.type) {
+      case "main_chat_backend_changed":
+        S.mainBackend = ev.backend;
+        renderTopicContext();
+        break;
       case "deltas_dropped":
         reconcileDropped(ev);
         break;
@@ -9883,12 +10283,14 @@
         return;
       case "comparison_ready":
         if (here) {
+          const modelLabel = (r) => r.served_model && r.served_model.name !== r.model
+            ? r.model + " → " + r.served_model.name + " (via " + r.served_model.via + ")" : r.model;
           const cols = ev.results.map((r) => h("div", { class: "compare-col" },
-            h("h3", null, r.model),
+            h("h3", null, modelLabel(r)),
             h("div", { class: "muted" }, r.status + " · " + uiFixed(r.duration_ms / 1000, 1) + "s · " + r.tokens + " tokens · " + r.steps + " steps" + (r.cost != null ? " · " + uiMoney(r.cost, 4) : "")),
             h("div", { class: "compare-answer" }, markdown(r.answer || "(no answer)")),
             h("button", { class: "btn small", type: "button", onclick: (e) => { closeDialog(e.currentTarget.closest(".backdrop")); openSession(r.session_id); } }, "Continue in this Session")));
-          modal("Compare: " + ev.results.map((r) => r.model).join(" vs "), h("div", { class: "compare" }, cols));
+          modal("Compare: " + ev.results.map(modelLabel).join(" vs "), h("div", { class: "compare" }, cols));
         }
         break;
       case "step_pending":
@@ -10197,7 +10599,15 @@
         if (here) {
           note("sub-agent " + ev.subagent.status + " after " + ev.subagent.steps + " step(s) · click it to read its transcript", ev.subagent.status !== "completed");
           const node = S.liveTools.find((t) => t.subagent === ev.subagent.id);
-          if (node) { node.status = ev.subagent.status === "completed" ? "ok" : "failed"; node.elapsedMs = Date.now() - node.started; }
+          if (node) {
+            if (ev.subagent.model || ev.subagent.served_model) {
+              const served = ev.subagent.served_model;
+              const suffix = served ? " · via " + served.name + " (" + served.via + ")" : "";
+              node.name = "sub-agent (" + (ev.subagent.model || "") + suffix + "): " + truncate(ev.subagent.task, 60);
+            }
+            node.status = ev.subagent.status === "completed" ? "ok" : "failed";
+            node.elapsedMs = Date.now() - node.started;
+          }
           scheduleEventRender({ live: true });
         }
         break;
@@ -10590,12 +11000,33 @@
     void flushOutbox();
     loadAll();
   }
+  function resetRelayConnection(ws, reason, disposeTransport = false) {
+    if (ws && S.ws !== ws) return false;
+    S.daemonOnline = false;
+    S.channel = null;
+    S.relayActivityAt = null;
+    clearTimeout(S.handshakeTimer);
+    if (disposeTransport) {
+      S.relayLocalProof = false; S.relayRoomReady = false; S.relayReady = false;
+      if (S.relayLink && (!ws || S.relayLink.ws === ws)) {
+        S.relayLink.endpoint.dispose();
+        S.relayLink = null;
+      }
+    }
+    clearLiveState();
+    for (const p of S.pending.values()) p.reject(new Error(reason));
+    S.pending.clear();
+    return true;
+  }
   function openRelay() {
     S.local = false;
-    if (S.relayLink) S.relayLink.endpoint.dispose();
-    S.relayLink = null;
-    S.relayLocalProof = false; S.relayRoomReady = false; S.relayReady = false;
-    S.channel = null;
+    if (S.ws || S.channel || S.relayLink || S.pending.size || S.daemonOnline) {
+      resetRelayConnection(S.ws, "relay connection replaced", true);
+    } else {
+      S.daemonOnline = false;
+      S.relayLocalProof = false; S.relayRoomReady = false; S.relayReady = false;
+      S.channel = null;
+    }
     const proto = location.protocol === "https:" ? "wss:" : "ws:";
     const ws = new WebSocket(proto + "//" + location.host + "/relay/" + S.room + "?role=client&transport=1");
     S.ws = ws;
@@ -10643,7 +11074,9 @@
           });
           S.relayLink = { ws, endpoint };
         }
-        S.relayLink.endpoint.receive(frame);
+        const endpoint = S.relayLink.endpoint;
+        endpoint.receive(frame);
+        if (!endpoint.closed) S.relayActivityAt = typeof performance !== "undefined" ? performance.now() : Date.now();
       } catch (_) { try { ws.close(1008, "relay transport failed"); } catch (_) {} }
     };
     async function onFrame(ws, frame) {
@@ -10654,11 +11087,7 @@
         S.daemonOnline = online;
         if (online && !was) startHandshake();
         if (!online && was) {
-          S.channel = null;
-          clearTimeout(S.handshakeTimer);
-          clearLiveState();
-          for (const p of S.pending.values()) p.reject(new Error("daemon went offline"));
-          S.pending.clear();
+          resetRelayConnection(ws, "daemon went offline");
           note("daemon went offline", true);
         }
         renderChrome();
@@ -10719,13 +11148,7 @@
         $("pair-error").textContent = "This browser was disconnected by the daemon. Connect again to rejoin.";
         showPair();
       }
-      S.daemonOnline = false;
-      S.channel = null;
-      S.relayLocalProof = false; S.relayRoomReady = false; S.relayReady = false;
-      if (S.relayLink && S.relayLink.ws === ws) S.relayLink.endpoint.dispose();
-      clearLiveState();
-      for (const p of S.pending.values()) p.reject(new Error("relay connection closed"));
-      S.pending.clear();
+      resetRelayConnection(ws, "relay connection closed", true);
       if (!$("app").classList.contains("hidden")) renderAll();
       if (S.userClosed) return;
       // Reconnect with backoff; the relay and daemon are both stateless here.
@@ -10834,9 +11257,50 @@
     renderChrome();
   }
   setInterval(() => { if (S.reconnect) renderChrome(); }, 1000);
-  // A heartbeat, so the daemon can tell a vanished browser from an idle
-  // one and drop it from its device list (#910).
-  setInterval(() => { if (S.channel && !S.local) request({ type: "ping" }, 20000).catch(() => {}); }, 60000);
+  const RELAY_PROBE_INTERVAL_MS = 10000;
+  const RELAY_PROBE_TIMEOUT_MS = 15000;
+  let relayProbe = null;
+  let relayResume = null;
+  function probeRelay() {
+    if (!S.channel || S.local || !S.relayReady || S.userClosed || S.ws?.readyState !== 1 || navigator.onLine === false) return Promise.resolve(false);
+    if (relayProbe) return relayProbe;
+    const ws = S.ws, channel = S.channel;
+    relayProbe = request({ type: "ping" }, RELAY_PROBE_TIMEOUT_MS, true)
+      .then(() => S.ws === ws && S.channel === channel)
+      .catch(() => {
+        if (S.ws !== ws || S.channel !== channel) return false;
+        note("relay probe failed; reconnecting", true);
+        try { openRelay(); }
+        catch (error) {
+          note("Could not replace the relay connection: " + error.message, true);
+          if (S.ws === ws && !S.reconnect) scheduleReconnect(() => {
+            if (!S.userClosed && S.ws === ws) openRelay();
+          });
+        }
+        try { if (ws.readyState === 1) ws.close(4003, "heartbeat timeout"); } catch (_) {}
+        return false;
+      })
+      .finally(() => { relayProbe = null; });
+    return relayProbe;
+  }
+  function resumeRelayAfterReturn() {
+    if (relayResume) return relayResume;
+    relayResume = (async () => {
+      if (document.hidden || S.local || S.userClosed || navigator.onLine === false) return;
+      if (S.reconnect) { retryNow(); return; }
+      if (S.key && (!S.ws || S.ws.readyState === 3)) { openRelay(); return; }
+      const ws = S.ws, channel = S.channel, session = S.current;
+      if (!await probeRelay() || S.ws !== ws || S.channel !== channel || document.hidden || S.current !== session) return;
+      if (session) await openSession(session, true);
+      else await loadAll();
+    })()
+      .catch(error => { note("Could not refresh the Session after returning: " + error.message, true); })
+      .finally(() => { relayResume = null; });
+    return relayResume;
+  }
+  setInterval(() => {
+    if (!document.hidden && S.channel && !S.local && S.relayReady) void probeRelay();
+  }, RELAY_PROBE_INTERVAL_MS);
 
   function showPair() {
     $("app").classList.add("hidden");
@@ -11049,9 +11513,10 @@
   });
   document.addEventListener("click", (e) => {
     if (popover && !popover.contains(e.target)) closePopover();
-    // A modal click belongs to that layer, including a button that removed
-    // its dialog before this event bubbled. Do not dismiss background drawers.
-    if (e.composedPath().some((node) => node instanceof Element && node.classList.contains("backdrop"))) return;
+    // Modal and notification clicks belong to their own layers, including a
+    // button that removes its layer before bubbling. Leave the drawer alone.
+    if (e.composedPath().some((node) => node instanceof Element &&
+        (node.classList.contains("backdrop") || node.id === "toasts"))) return;
     const sb = $("sidebar");
     if (sb.classList.contains("open") && !sb.contains(e.target) && e.target !== $("menu-btn")) closeSidebar();
   });

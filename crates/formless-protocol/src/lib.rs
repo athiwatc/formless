@@ -39,6 +39,7 @@ pub const DURABLE_OUTBOX_FEATURE: &str = "durable_outbox_v1";
 /// A Steer review identifies one active Run and dispatch checks that identity.
 pub const REVIEWED_STEER_RUN_FEATURE: &str = "reviewed_steer_run_v1";
 pub const TOPIC_ORCHESTRATION_FEATURE: &str = "topic_orchestration_v2";
+pub const MAIN_CHAT_BACKEND_FEATURE: &str = "main_chat_backend_v1";
 pub const USAGE_BY_DAY_UTC_OFFSET_FEATURE: &str = "usage_by_day_utc_offset_v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -52,6 +53,139 @@ pub enum HarnessKind {
     Antigravity,
     Acp,
     Muse,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MainChatBackend {
+    #[default]
+    Inherit,
+    Provider {
+        name: String,
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    Harness {
+        harness: HarnessKind,
+        acp_agent: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainChatProvider {
+    pub name: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainChatBackends {
+    pub selected: MainChatBackend,
+    pub providers: Vec<MainChatProvider>,
+    pub harnesses: Vec<HarnessAvailability>,
+}
+
+#[cfg(test)]
+mod main_chat_backend_wire_tests {
+    use super::*;
+
+    #[test]
+    fn main_chat_backend_requests_round_trip() {
+        for wire in [
+            serde_json::json!({"type":"get_main_chat_backend"}),
+            serde_json::json!({"type":"list_main_chat_backends"}),
+            serde_json::json!({"type":"subscribe_main_chat_backend"}),
+            serde_json::json!({"type":"set_main_chat_backend","backend":{"kind":"inherit"}}),
+            serde_json::json!({"type":"set_main_chat_backend","backend":{"kind":"provider","name":"local","model":"model","effort":"high"}}),
+            serde_json::json!({"type":"set_main_chat_backend","backend":{"kind":"harness","harness":"acp","acp_agent":"gemini"}}),
+        ] {
+            let request: Request = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(request).unwrap(), wire);
+        }
+    }
+}
+
+impl MainChatBackend {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Inherit => "Inherit session model".into(),
+            Self::Provider {
+                name,
+                model,
+                effort,
+            } => {
+                let mut label = format!("Provider: {name}");
+                if let Some(model) = model {
+                    label.push_str(&format!(" · {model}"));
+                }
+                if let Some(effort) = effort {
+                    label.push_str(&format!(" · {effort}"));
+                }
+                label
+            }
+            Self::Harness { harness, acp_agent } => match acp_agent {
+                Some(agent) => format!("Harness: ACP ({agent})"),
+                None => format!("Harness: {harness:?}"),
+            },
+        }
+    }
+
+    pub fn same_choice(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Provider { name: a, .. }, Self::Provider { name: b, .. }) => a == b,
+            _ => self == other,
+        }
+    }
+}
+
+impl MainChatBackends {
+    pub fn choices(&self) -> Vec<(MainChatBackend, String)> {
+        let mut choices = vec![(
+            MainChatBackend::Inherit,
+            "Existing model and Role settings".into(),
+        )];
+        choices.extend(self.providers.iter().map(|p| {
+            (
+                MainChatBackend::Provider {
+                    name: p.name.clone(),
+                    model: None,
+                    effort: None,
+                },
+                format!(
+                    "Configured model: {}",
+                    if p.model.is_empty() {
+                        "(enter a model)"
+                    } else {
+                        &p.model
+                    }
+                ),
+            )
+        }));
+        choices.extend(self.harnesses.iter().map(|h| {
+            let state = if !h.installed {
+                "Not installed"
+            } else if h.signed_in == Some(false) {
+                "Sign in required"
+            } else if (h.kind == HarnessKind::Acp && h.signed_in.is_none())
+                || (h.kind != HarnessKind::Acp && h.version.is_none())
+            {
+                "Readiness not verified"
+            } else if h.signed_in.is_none() {
+                "Installed; sign-in unknown"
+            } else {
+                "Ready"
+            };
+            (
+                MainChatBackend::Harness {
+                    harness: h.kind,
+                    acp_agent: h.acp_agent.clone(),
+                },
+                h.detail
+                    .as_ref()
+                    .map_or_else(|| state.into(), |detail| format!("{state} · {detail}")),
+            )
+        }));
+        choices
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -487,6 +621,7 @@ pub const FEATURES: &[&str] = &[
     REVIEWED_SEND_MODE_FEATURE,
     REVIEWED_STEER_RUN_FEATURE,
     TOPIC_ORCHESTRATION_FEATURE,
+    MAIN_CHAT_BACKEND_FEATURE,
     IDLE_STEP_OFF_FEATURE,
     USAGE_BY_DAY_UTC_OFFSET_FEATURE,
     "reviewed_reference_detach_v1",
@@ -816,6 +951,13 @@ pub struct SearchHit {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SearchResults {
+    pub hits: Vec<SearchHit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searched_latest: Option<usize>,
+}
+
 /// [`Request::SecurityStatus`]'s answer as text, for the CLI and TUI.
 pub fn security_report(v: &serde_json::Value) -> String {
     let mut out = Vec::new();
@@ -958,6 +1100,13 @@ pub struct MessageInfo {
     pub meta: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServedModelInfo {
+    pub name: String,
+    pub via: String,
+    pub requested: String,
+}
+
 #[cfg(test)]
 mod generated_message_wire_tests {
     use super::*;
@@ -971,6 +1120,30 @@ mod generated_message_wire_tests {
             serde_json::to_value(message).unwrap()["generated_by"],
             "topic_kickoff"
         );
+    }
+}
+
+#[cfg(test)]
+mod comparison_model_wire_tests {
+    use super::*;
+
+    #[test]
+    fn comparison_result_adds_served_model_without_breaking_old_events() {
+        let old = serde_json::json!({
+            "model": "requested", "session_id": "s", "status": "completed",
+            "answer": "answer", "duration_ms": 1, "tokens": 2, "cost": null, "steps": 1
+        });
+        let mut result: ComparisonResult = serde_json::from_value(old).unwrap();
+        assert!(result.served_model.is_none());
+        result.served_model = Some(ServedModelInfo {
+            name: "served".into(),
+            via: "fallback".into(),
+            requested: "requested".into(),
+        });
+        let value = serde_json::to_value(result).unwrap();
+        assert_eq!(value["served_model"]["name"], "served");
+        assert_eq!(value["served_model"]["via"], "fallback");
+        assert_eq!(value["served_model"]["requested"], "requested");
     }
 }
 
@@ -1642,6 +1815,8 @@ pub struct JobInfo {
     pub prompt: String,
     /// Run in this Session; None starts a new Session each time.
     pub session_id: Option<String>,
+    #[serde(skip)]
+    pub source_session_id: Option<String>,
     /// Recurring schedule (5-field cron, local time); None is one-shot.
     pub cron: Option<String>,
     pub next_run: Option<String>,
@@ -1842,6 +2017,9 @@ pub struct ForecastComparable {
 pub struct RunForecast {
     pub fingerprint: String,
     pub basis: ForecastBasis,
+    /// The model selected by automatic routing, if this request was routed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_pick: Option<String>,
     pub comparable_runs: usize,
     #[serde(default)]
     pub comparables: Vec<ForecastComparable>,
@@ -1910,6 +2088,8 @@ pub struct RunSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ComparisonResult {
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<ServedModelInfo>,
     /// The fork the Run happened in (open it to continue there).
     pub session_id: String,
     /// completed, paused or interrupted.
@@ -2290,6 +2470,9 @@ pub struct SubagentInfo {
     /// The role and model it ran on ("explorer · qwen3", or just a model).
     #[serde(default)]
     pub model: String,
+    /// Attribution for its last response when the provider used another model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<ServedModelInfo>,
     pub status: String,
     pub steps: i64,
     pub result: Option<String>,
@@ -2400,6 +2583,8 @@ pub struct ToolCallInfo {
     pub error: String,
     pub duration_ms: i64,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub served_models: Vec<ServedModelInfo>,
 }
 
 /// What the user has allowed a Tool, accumulated across approvals.
@@ -2615,6 +2800,12 @@ pub enum Request {
     },
     /// Persistent singleton identity for the user's primary chat conversation.
     GetMainChat,
+    GetMainChatBackend,
+    ListMainChatBackends,
+    SubscribeMainChatBackend,
+    SetMainChatBackend {
+        backend: MainChatBackend,
+    },
     /// Persist a pending topic proposal; this never relocates messages or starts a harness.
     ProposeTopic {
         proposal: TopicProposalRequest,
@@ -2705,6 +2896,11 @@ pub enum Request {
         candidate_hash: String,
     },
     SearchSessions {
+        query: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    SearchSessionsWithScope {
         query: String,
         #[serde(default)]
         limit: Option<usize>,
@@ -3848,6 +4044,9 @@ pub enum DroppedEventKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    MainChatBackendChanged {
+        backend: MainChatBackend,
+    },
     TopicChanged {
         topic_id: String,
     },
@@ -4319,6 +4518,7 @@ impl Event {
             Event::SessionUpdated { session } => Some(&session.id),
             Event::SessionDeleted { id } => Some(id),
             Event::SettingsChanged
+            | Event::MainChatBackendChanged { .. }
             | Event::TopicChanged { .. }
             | Event::McpServersChanged
             | Event::ModelPullProgress { .. }
@@ -5534,6 +5734,41 @@ mod future_attempt_wire_tests {
         assert!(FEATURES.contains(&"future_transcript_attempts_v1"));
         assert!(FEATURES.contains(&DURABLE_OUTBOX_FEATURE));
     }
+    #[test]
+    fn scoped_search_round_trips_without_changing_the_legacy_request() {
+        for (wire, expected) in [
+            (
+                json!({"type":"search_sessions","query":"??","limit":10}),
+                Request::SearchSessions {
+                    query: "??".into(),
+                    limit: Some(10),
+                },
+            ),
+            (
+                json!({"type":"search_sessions_with_scope","query":"??","limit":10}),
+                Request::SearchSessionsWithScope {
+                    query: "??".into(),
+                    limit: Some(10),
+                },
+            ),
+        ] {
+            let decoded = serde_json::from_value::<Request>(wire.clone()).unwrap();
+            assert_eq!(
+                std::mem::discriminant(&decoded),
+                std::mem::discriminant(&expected)
+            );
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+        let scoped = json!({"hits":[],"searched_latest":10000});
+        let results: SearchResults = serde_json::from_value(scoped.clone()).unwrap();
+        assert!(results.hits.is_empty());
+        assert_eq!(results.searched_latest, Some(10_000));
+        assert_eq!(serde_json::to_value(results).unwrap(), scoped);
+        assert!(serde_json::from_value::<Vec<SearchHit>>(json!([]))
+            .unwrap()
+            .is_empty());
+    }
+
     #[test]
     fn attempts_have_explicit_scope_identity_offset_and_terminal_semantics() {
         for change in [
