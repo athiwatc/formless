@@ -526,6 +526,65 @@ async fn startup_recovery_prunes_finished_unattributed_script_wrappers() {
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[tokio::test]
+async fn wrapper_cleanup_skips_pruning_when_config_cannot_be_loaded() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let root =
+        std::env::temp_dir().join(format!("fl-wrapper-config-error-{}", uuid::Uuid::new_v4()));
+    let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+    let mut cfg = config();
+    cfg.metrics.retention_per_tool = 500;
+    cfg.save(&paths).unwrap();
+    let (session, run) = {
+        let store = Store::open(&paths.db_file()).unwrap();
+        let session = store.create_session(None).unwrap().id;
+        let run = store.create_run(&session).unwrap();
+        let since = chrono::Utc::now().to_rfc3339();
+        for _ in 0..201 {
+            let wrapper = uuid::Uuid::new_v4().to_string();
+            store
+                .start_run_script_invocation(&wrapper, &session, &run, None, "{}")
+                .unwrap();
+            store
+                .finish_run_script_invocation(&wrapper, "success", "", "", 0, 500)
+                .unwrap();
+        }
+        store
+            .attribute_step_tokens(&run, &since, 201, 1, 500)
+            .unwrap();
+        (session, run)
+    };
+    std::fs::write(paths.config_file(), "metrics = [").unwrap();
+
+    let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    let wrapper_count = || {
+        db.query_row(
+            "SELECT COUNT(*) FROM invocations WHERE tool_id='builtin:run_script' AND run_id=?1",
+            [&run],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(
+        wrapper_count(),
+        201,
+        "startup must not guess a retention cap"
+    );
+    daemon
+        .finish_run(session.clone(), run.clone(), "abandoned")
+        .await;
+    assert_eq!(
+        wrapper_count(),
+        201,
+        "Run cleanup must skip pruning without config"
+    );
+
+    drop(db);
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn subagent_script_wrapper_gets_the_main_step_share() {
     use axum::{response::IntoResponse, routing::post, Json, Router};

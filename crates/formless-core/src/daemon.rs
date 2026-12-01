@@ -1180,10 +1180,12 @@ impl Daemon {
         }
         store.mark_orphan_runs_interrupted()?;
         if !offline {
-            let retention = Config::load(&paths)
-                .map(|cfg| cfg.metrics.retention_per_tool)
-                .unwrap_or_else(|_| Config::default().metrics.retention_per_tool);
-            store.recover_script_wrapper_retention(retention)?;
+            match Config::load(&paths) {
+                Ok(cfg) => store.recover_script_wrapper_retention(cfg.metrics.retention_per_tool)?,
+                Err(error) => tracing::warn!(
+                    "could not read Tool retention during startup; skipping script wrapper cleanup: {error:#}"
+                ),
+            }
         }
         store.recover_topic_workflows()?;
         // Pending handles do not survive a restart; tell each Session's
@@ -7169,19 +7171,22 @@ impl Daemon {
             self.record_run_status(&session_id, &run_id, final_status);
         }
         let final_status = self.topic_orchestrator_ended(&session_id, &run_id, final_status);
-        let retention = self
-            .config()
-            .map(|cfg| cfg.metrics.retention_per_tool)
-            .unwrap_or_else(|error| {
-                tracing::warn!("could not read Tool retention during Run cleanup: {error:#}");
-                Config::default().metrics.retention_per_tool
-            });
-        if let Err(error) =
-            self.with_store(|st| st.finalize_script_wrapper_retention_for_run(&run_id, retention))
-        {
-            tracing::warn!(
-                "could not finalize script wrapper retention for Run {run_id}: {error:#}"
-            );
+        match Config::load(&self.paths) {
+            Ok(cfg) => {
+                if let Err(error) = self.with_store(|st| {
+                    st.finalize_script_wrapper_retention_for_run(
+                        &run_id,
+                        cfg.metrics.retention_per_tool,
+                    )
+                }) {
+                    tracing::warn!(
+                        "could not finalize script wrapper retention for Run {run_id}: {error:#}"
+                    );
+                }
+            }
+            Err(error) => tracing::warn!(
+                "could not read Tool retention during Run cleanup; skipping script wrapper cleanup: {error:#}"
+            ),
         }
         // Persist the exact terminal snapshot before a new Run or Resume can
         // acquire this Session, and before any recap event advertises it.
