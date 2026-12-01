@@ -34,6 +34,8 @@ test('provider retry uses its deadline and clears expired activity without anoth
   c.notifyFor = () => {};
   c.scheduleEventRender = () => {};
   c.scheduleForecast = () => {};
+  c.setActivity = label => { c.S.activity = { label }; };
+  c.note = () => {};
   c.forecastRevision = 0;
   c.commitReadingStream = () => {};
   c.clearLiveText = () => {};
@@ -41,6 +43,8 @@ test('provider retry uses its deadline and clears expired activity without anoth
   vm.runInContext(fn('onEvent'), c);
   c.onEvent({ type: 'provider_retrying', session_id: 's', run_id: 'r', reason: 'rate limited', retry_at_ms: 2000000005000, wait_secs: 8, attempt: 2, max_attempts: 5, model: 'alternate-model' });
   assert.equal(c.S.activity.retryAt, 2000000005000, 'the client must use the daemon deadline, not receipt time plus wait_secs');
+  c.onEvent({ type: 'provider_stalled', session_id: 's', run_id: 'r', idle_secs: 30 });
+  assert.equal(c.S.activity.retryAt, 2000000005000, 'an advisory stall must not replace an active retry countdown');
   assert.equal(c.activityText(c.S.activity), 'rate limited · retrying in 5s (2/5) · failed model alternate-model · Esc to stop');
   vm.runInContext('Date.now = () => 2000000006000;', c);
   assert.equal(c.activityText(c.S.activity), 'rate limited · retrying… (2/5) · failed model alternate-model · Esc to stop');
@@ -61,14 +65,20 @@ test('session reload restores the snapshot retry unless a provider outcome arriv
   c.notifyFor = () => {};
   c.scheduleEventRender = () => {};
   c.scheduleForecast = () => {};
+  c.note = () => {};
   c.forecastRevision = 0;
   c.commitReadingStream = () => {};
   c.clearLiveText = () => {};
   vm.runInContext(fn('onEvent') + '\n' + fn('snapshotRetryActivity'), c);
   const serverRetry = { type: 'provider_retrying', session_id: 's', run_id: 'r', retry_at_ms: 2000000005000, wait_secs: 8, model: 'alternate-model' };
   const snapshot = { id: 's', events: [], retrying: undefined };
+  snapshot.retrying = serverRetry;
   c.S.sessionSnapshot = snapshot;
   assert.equal(c.snapshotRetryActivity(snapshot, { provider_retrying: serverRetry }), serverRetry);
+  c.S.activity = { label: 'rate limited', retryAt: 2000000005000 };
+  c.onEvent({ type: 'provider_stalled', session_id: 's', run_id: 'r', idle_secs: 30 });
+  assert.equal(snapshot.retrying, serverRetry, 'a stall event must not clear the server retry snapshot');
+  assert.equal(c.S.activity.retryAt, 2000000005000);
   c.onEvent({ type: 'message_complete', session_id: 's', run_id: 'r', message: { id: 'm', seq: 1, role: 'assistant', content: 'done' } });
   assert.equal(c.snapshotRetryActivity(snapshot, { provider_retrying: serverRetry }), null);
   c.S.sessionSnapshot = null;

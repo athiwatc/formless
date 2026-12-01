@@ -10082,7 +10082,7 @@
     }
     if (S.sessionSnapshot && ev.session_id === S.sessionSnapshot.id) {
       if (ev.type === "provider_retrying") S.sessionSnapshot.retrying = ev;
-      else if (["run_started", "run_finished", "run_paused", "message_appended", "message_complete", "message_delta", "reasoning_delta", "provider_stalled", "stream_restarted", "tool_call_started", "tool_call_finished"].includes(ev.type)
+      else if (["run_started", "run_finished", "run_paused", "message_appended", "message_complete", "message_delta", "reasoning_delta", "stream_restarted", "tool_call_started", "tool_call_finished"].includes(ev.type)
         && !(ev.type === "message_appended" && ev.message?.role !== "assistant")) S.sessionSnapshot.retrying = null;
     }
     if (S.sessionSnapshot && ["run_started", "run_finished", "run_paused", "run_recap", "plan_updated", "step_pending", "step_resolved", "approval_requested", "approval_answered", "approval_closed", "approval_summary", "promotion_approval_requested", "promotion_approval_resolved", "user_question", "user_question_closed", "harness_permission_requested", "harness_permission_closed"].includes(ev.type)) {
@@ -10138,7 +10138,7 @@
         if (here) { appendLiveText("streaming", ev.delta); if (!S.activity || S.activity.label !== "responding") setActivity("responding"); else scheduleEventRender({ live: true }); }
         break;
       case "provider_stalled":
-        if (here) { setActivity("provider stalled"); note("no data from the provider for " + ev.idle_secs + "s; /resend re-sends the request", true); }
+        if (here) { if (!S.activity?.retryAt) setActivity("provider stalled"); note("no data from the provider for " + ev.idle_secs + "s; /resend re-sends the request", true); }
         break;
       case "model_pull_progress":
         if (ev.done) note(ev.error ? "could not pull " + ev.model + ": " + ev.error : "pulled " + ev.model + "; pick it with /model", !!ev.error);

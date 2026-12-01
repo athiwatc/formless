@@ -6147,7 +6147,6 @@ impl App {
             | Event::MessageDelta { session_id, .. }
             | Event::ReasoningDelta { session_id, .. }
             | Event::MessageComplete { session_id, .. }
-            | Event::ProviderStalled { session_id, .. }
             | Event::StreamRestarted { session_id, .. }
             | Event::ToolCallStarted { session_id, .. }
             | Event::ToolCallFinished { session_id, .. } => Some(session_id),
@@ -6298,7 +6297,13 @@ impl App {
                 ..
             } => {
                 if self.is_current(&session_id) {
-                    self.set_activity("provider stalled");
+                    if self
+                        .activity
+                        .as_ref()
+                        .is_none_or(|activity| activity.retry.is_none())
+                    {
+                        self.set_activity("provider stalled");
+                    }
                     self.notes.push(format!(
                         "no data from the provider for {idle_secs}s; /resend re-sends the request"
                     ));
@@ -21669,6 +21674,11 @@ mod tests {
             model: "alternate-model".into(),
             attempt: 2,
             max_attempts: 5,
+        });
+        app.on_event(Event::ProviderStalled {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            idle_secs: 30,
         });
         let text = app.activity_text().unwrap();
         assert!(text.contains("rate limited · retrying in "), "{text}");

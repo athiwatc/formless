@@ -50,7 +50,6 @@ fn track_provider_retry(activity: &ActiveProviderRetries, event: &Event) {
         | Event::MessageDelta { session_id, .. }
         | Event::ReasoningDelta { session_id, .. }
         | Event::MessageComplete { session_id, .. }
-        | Event::ProviderStalled { session_id, .. }
         | Event::StreamRestarted { session_id, .. }
         | Event::ToolCallStarted { session_id, .. }
         | Event::ToolCallFinished { session_id, .. } => {
@@ -21533,6 +21532,11 @@ mod live_snapshot_tests {
             wait_secs: 8,
             attempt: 2,
             max_attempts: 5,
+        });
+        daemon.broadcast(Event::ProviderStalled {
+            session_id: sid.clone(),
+            run_id: "in-flight".into(),
+            idle_secs: 30,
         });
         let (tx, rx) = oneshot::channel();
         daemon.approvals.locked().insert("pending".into(), tx);
