@@ -238,16 +238,17 @@ fn binary_in(error: &str) -> Option<String> {
         return Some(binary.as_str().to_string());
     }
     static MISSING_EXECUTABLE: OnceLock<Regex> = OnceLock::new();
-    MISSING_EXECUTABLE
-        .get_or_init(|| {
-            Regex::new(
-                r"(?is)^(.+): executable not found in the effective child PATH or not executable$",
-            )
+    let suffix = MISSING_EXECUTABLE.get_or_init(|| {
+        Regex::new(r"(?i)executable not found in the effective child PATH or not executable")
             .unwrap()
-        })
-        .captures(error)
-        .and_then(|captures| captures.get(1))
-        .map(|binary| binary.as_str().to_string())
+    });
+    let end = suffix.find(error)?.start();
+    let prefix = error[..end].trim().trim_end_matches(':').trim();
+    let binary = prefix
+        .rsplit_once(": ")
+        .map(|(_, binary)| binary)
+        .unwrap_or(prefix);
+    (!binary.is_empty()).then(|| binary.to_string())
 }
 
 fn normalize_failure(error: &str) -> Option<NormalizedFailure> {
@@ -818,6 +819,17 @@ mod tests {
         let unknown_host = normalize_failure("fetch timed out: operation timed out").unwrap();
         assert_eq!(unknown_host.target, "<unknown host>");
         assert!(!unknown_host.environmental);
+    }
+
+    #[test]
+    fn enriched_process_run_executable_errors_keep_the_binary_target() {
+        let normalized = normalize_failure(
+            "process.run: synthetic-runner: synthetic-runner: executable not found in the effective child PATH or not executable\nruntime context appended",
+        )
+        .unwrap();
+        assert_eq!(normalized.error_class, "binary_not_found");
+        assert_eq!(normalized.target, "synthetic-runner");
+        assert!(normalized.environmental);
     }
 
     #[test]
