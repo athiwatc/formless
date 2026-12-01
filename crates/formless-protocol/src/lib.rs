@@ -1379,6 +1379,17 @@ pub struct FailureSignatureInvocationInfo {
     pub error: String,
 }
 
+pub const FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE: usize = 100;
+
+/// A bounded page of redacted Invocation history for a failure signature.
+///
+/// next_offset is absent when the retained history is exhausted.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FailureSignatureInvocationPage {
+    pub invocations: Vec<FailureSignatureInvocationInfo>,
+    pub next_offset: Option<u64>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ToolFailureHoldInfo {
     pub signature_id: String,
@@ -3452,9 +3463,15 @@ pub enum Request {
     },
     /// Cross-Tool failure signatures retained from redacted Invocations.
     ListFailureSignatures,
-    /// Underlying failed and recovery Invocations for one signature.
+    /// Underlying failed and recovery Invocations for one signature. Events
+    /// are returned oldest first in pages of
+    /// FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE; use next_offset from the
+    /// response to continue.
     ListFailureSignatureInvocations {
         signature_id: String,
+        /// Zero-based history offset; omitted for the first page.
+        #[serde(default)]
+        offset: u64,
     },
     /// Browsers connected through the relay right now (SPEC §12).
     ListRelayClients,
@@ -5906,6 +5923,51 @@ mod pending_attachment_inventory_wire_tests {
     }
 }
 
+#[cfg(test)]
+mod failure_signature_history_wire_tests {
+    use super::*;
+
+    #[test]
+    fn invocation_history_request_and_page_round_trip_additively() {
+        let request = Request::ListFailureSignatureInvocations {
+            signature_id: "sig-a".into(),
+            offset: 100,
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "list_failure_signature_invocations",
+                "signature_id": "sig-a",
+                "offset": 100
+            })
+        );
+        let legacy = serde_json::from_value::<Request>(serde_json::json!({
+            "type": "list_failure_signature_invocations",
+            "signature_id": "sig-a"
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(legacy).unwrap(),
+            serde_json::json!({
+                "type": "list_failure_signature_invocations",
+                "signature_id": "sig-a",
+                "offset": 0
+            })
+        );
+        let page = FailureSignatureInvocationPage {
+            invocations: Vec::new(),
+            next_offset: Some(200),
+        };
+        assert_eq!(
+            serde_json::from_value::<FailureSignatureInvocationPage>(
+                serde_json::to_value(&page).unwrap()
+            )
+            .unwrap(),
+            page
+        );
+    }
+}
 #[cfg(test)]
 mod reviewed_attachment_send_tests {
     use super::*;

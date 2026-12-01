@@ -415,6 +415,7 @@ enum Pending {
     ListFailureSignatures,
     FailureSignatureInvocations {
         signature_id: String,
+        offset: u64,
     },
     ListProposals,
     UpdateTool,
@@ -1925,6 +1926,7 @@ struct App {
     tool_detail: Option<ToolDetail>,
     failure_signatures: Vec<formless_protocol::ToolFailureSignatureInfo>,
     failure_signature_index: usize,
+    failure_signature_next_page: Option<(String, u64)>,
     /// The Metrics view's range (`METRIC_RANGES`), and per-Tool (calls,
     /// success rate) in it.
     /// The Proposal shown in the pager for review (`a`/`r` decide).
@@ -2311,6 +2313,7 @@ impl App {
             tool_detail: None,
             failure_signatures: Vec::new(),
             failure_signature_index: 0,
+            failure_signature_next_page: None,
             metrics_range: 0,
             metrics_tools: Default::default(),
             reviewing: None,
@@ -3739,9 +3742,9 @@ impl App {
                                     .min(self.failure_signatures.len().saturating_sub(1));
                             }
                         }
-                        Pending::FailureSignatureInvocations { signature_id } => {
-                            if let Ok(events) = serde_json::from_value::<
-                                Vec<formless_protocol::FailureSignatureInvocationInfo>,
+                        Pending::FailureSignatureInvocations { signature_id, .. } => {
+                            if let Ok(page) = serde_json::from_value::<
+                                formless_protocol::FailureSignatureInvocationPage,
                             >(result)
                             {
                                 if !self
@@ -3755,7 +3758,13 @@ impl App {
                                     .failure_signatures
                                     .iter()
                                     .find(|info| info.id == signature_id);
-                                self.pager = Some(failure_signature_pager(info, &events));
+                                self.failure_signature_next_page =
+                                    page.next_offset.map(|offset| (signature_id, offset));
+                                self.pager = Some(failure_signature_pager(
+                                    info,
+                                    &page.invocations,
+                                    page.next_offset,
+                                ));
                             }
                         }
                         Pending::ListProposals => {
@@ -10106,6 +10115,21 @@ impl App {
         }
         // Reviewing a Proposal: decide from the same screen.
         if self.pager.is_some() {
+            if key.code == KeyCode::Char('n') {
+                if let Some((signature_id, offset)) = self.failure_signature_next_page.take() {
+                    self.request(
+                        Pending::FailureSignatureInvocations {
+                            signature_id: signature_id.clone(),
+                            offset,
+                        },
+                        Request::ListFailureSignatureInvocations {
+                            signature_id,
+                            offset,
+                        },
+                    );
+                    return;
+                }
+            }
             if let Some(id) = self.reviewing.clone() {
                 let decision = match key.code {
                     KeyCode::Char('a') => Some(true),
@@ -10137,6 +10161,7 @@ impl App {
         if let Some(p) = &mut self.pager {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                 self.pager = None;
+                self.failure_signature_next_page = None;
                 self.branch_summary.clear();
             } else {
                 p.viewport.key(key.code);
@@ -10632,12 +10657,15 @@ impl App {
                     if let Some(signature) =
                         self.failure_signatures.get(self.failure_signature_index)
                     {
+                        self.failure_signature_next_page = None;
                         self.request(
                             Pending::FailureSignatureInvocations {
                                 signature_id: signature.id.clone(),
+                                offset: 0,
                             },
                             Request::ListFailureSignatureInvocations {
                                 signature_id: signature.id.clone(),
+                                offset: 0,
                             },
                         );
                     }
@@ -18627,6 +18655,7 @@ fn model_metrics_pager(stats: &[formless_protocol::ModelStatInfo], color: bool) 
 fn failure_signature_pager(
     info: Option<&formless_protocol::ToolFailureSignatureInfo>,
     events: &[formless_protocol::FailureSignatureInvocationInfo],
+    next_offset: Option<u64>,
 ) -> Pager {
     let mut lines = Vec::new();
     if let Some(info) = info {
@@ -18693,6 +18722,11 @@ fn failure_signature_pager(
         if !event.error.is_empty() {
             lines.push(format!("  {}", truncate_chars(&event.error, 500)));
         }
+    }
+    if let Some(offset) = next_offset {
+        lines.push(format!(
+            "More history available · press n for next page (offset {offset})."
+        ));
     }
     let signature = info
         .map(|info| info.id.get(..12).unwrap_or(&info.id))
@@ -21329,6 +21363,7 @@ mod tests {
             tool_detail: None,
             failure_signatures: Vec::new(),
             failure_signature_index: 0,
+            failure_signature_next_page: None,
             metrics_range: 0,
             metrics_tools: Default::default(),
             reviewing: None,
@@ -33936,11 +33971,15 @@ mod tests {
             created_at: "2025-01-02T00:00:00Z".into(),
             error: "HTTP 403 from https://api.example.test".into(),
         };
-        let pager = failure_signature_pager(Some(&signature), &[event]);
+        let pager = failure_signature_pager(Some(&signature), &[event], Some(100));
         assert!(pager.title.contains("sig-host-403"));
         assert!(pager.lines.iter().any(|line| line.contains("invocation-a")));
         assert!(pager.lines.iter().any(|line| line.contains("session-a")));
         assert!(pager.lines.iter().any(|line| line.contains("HTTP 403")));
+        assert!(pager
+            .lines
+            .iter()
+            .any(|line| line.contains("press n for next page")));
     }
 
     #[test]

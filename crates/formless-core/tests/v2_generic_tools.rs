@@ -330,7 +330,10 @@ async fn environmental_signature_recovers_only_after_matching_live_filesystem_su
         .find(|current| current.id == signature.id)
         .unwrap();
     assert_eq!(recovered.status, "cleared");
-    let history = store.failure_signature_invocations(&signature.id).unwrap();
+    let history = store
+        .failure_signature_invocations(&signature.id, 0)
+        .unwrap()
+        .invocations;
     assert_eq!(
         history
             .iter()
@@ -504,7 +507,10 @@ async fn enriched_http_failures_group_across_tools_and_sessions_without_context_
         assert!(!signature.message_template.contains(secret));
         assert!(!signature.example.contains(secret));
     }
-    let history = store.failure_signature_invocations(&signature.id).unwrap();
+    let history = store
+        .failure_signature_invocations(&signature.id, 0)
+        .unwrap()
+        .invocations;
     assert_eq!(history.len(), 2);
     assert!(history.iter().all(|event| {
         !event.error.contains("a9bc1111")

@@ -3168,6 +3168,10 @@ All thresholds in this section are **configurable** (§13); defaults stated.
   Missing-path targets use a domain-separated hash of the full normalized
   path, not a shared parent/root identity, so sibling paths remain distinct
   and recovery is exact without persisting raw paths.
+  Invocation history is returned in pages of 100, oldest first. Requests carry
+  an offset (omitted means zero); responses include invocations and a nullable
+  next_offset. The CLI prints the continuation offset, the TUI uses n in the
+  Invocation pager, and the web Metrics view offers Load more Invocations.
 
 - **Trigger:** success rate **< 90%** over the last **≥20** Invocations
   (rolling window: last 100). Only the primary metric triggers.
@@ -5963,7 +5967,8 @@ previous headless Run's Session.
 - `formless tools list|show|run|export|import …` — registry inspection,
   direct runs and transfer.
   - `formless tools failures` lists normalized failure signatures and their
-    affected-Tool Invocation history.
+    affected-Tool Invocation history. --signature ID --offset N retrieves a
+    page of up to 100 Invocations; use the printed next_offset to continue.
   - `show NAME [--json]` prints the description, Capabilities, memory,
     stats, attention reasons, versions and schemas.
   - `run NAME --input JSON [--yes] [--session ID]` runs the Tool through

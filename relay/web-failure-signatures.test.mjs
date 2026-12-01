@@ -44,6 +44,7 @@ function fixture() {
     failureSignatureInvocations: [{ invocation_id: 'invocation-a', tool_name: 'catalog',
       session_id: 'session-a', outcome: 'failure', created_at: '2025-01-02T00:00:00Z',
       error: 'HTTP 403 from https://api.example.test' }],
+    failureSignatureNextOffset: null,
   };
   const context = vm.createContext({
     S,
@@ -52,7 +53,8 @@ function fixture() {
     $: () => root,
     uiFormat: value => String(value),
   });
-  vm.runInContext([fn('configureTextInput'), fn('h'), fn('renderFailureSignatures')].join('\n'), context);
+  vm.runInContext([fn('configureTextInput'), fn('h'), fn('renderFailureSignatures'),
+    fn('loadMoreFailureSignatureInvocations')].join('\n'), context);
   return { context, root, S, signature };
 }
 
@@ -77,4 +79,25 @@ test('Metrics shows the empty state when no failure signatures exist', () => {
   S.failureSignatures = [];
   context.renderFailureSignatures();
   assert.match(root.text(), /No failure signatures recorded\./);
+});
+
+test('Metrics loads the accessible next page of Invocation history', async () => {
+  const { context, root, S } = fixture();
+  S.failureSignatureNextOffset = 100;
+  const next = { invocation_id: 'invocation-b', tool_name: 'catalog', session_id: 'session-b',
+    outcome: 'failure', created_at: '2025-01-03T00:00:00Z', error: 'HTTP 403' };
+  context.act = async request => {
+    assert.deepEqual(JSON.parse(JSON.stringify(request)), {
+      type: 'list_failure_signature_invocations', signature_id: 'sig-403', offset: 100,
+    });
+    return { invocations: [next], next_offset: null };
+  };
+  context.renderFailureSignatures();
+  const more = root.descendants().find(node => node.tagName === 'BUTTON' && node.text().includes('Load more'));
+  assert.ok(more);
+  await more.listeners.get('click')();
+  assert.equal(S.failureSignatureInvocations.length, 2);
+  assert.equal(S.failureSignatureNextOffset, null);
+  assert.ok(root.text().includes('invocation-b'));
+  assert.ok(!root.text().includes('Load more Invocations'));
 });

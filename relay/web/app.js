@@ -249,6 +249,7 @@
     failureSignatures: [],
     selectedFailureSignature: null,
     failureSignatureInvocations: [],
+    failureSignatureNextOffset: null,
     modelStats: [],
     proposals: [],
     settings: null,
@@ -7695,6 +7696,13 @@
     }
     table.append(body);
     detail.append(h("div", { class: "table-wrap" }, table));
+    if (S.failureSignatureNextOffset != null) {
+      detail.append(h("button", {
+        class: "btn small",
+        type: "button",
+        onclick: () => loadMoreFailureSignatureInvocations(),
+      }, "Load more Invocations"));
+    }
     root.append(detail);
   }
 
@@ -8314,10 +8322,26 @@
   async function selectFailureSignature(id) {
     S.selectedFailureSignature = id;
     S.failureSignatureInvocations = [];
+    S.failureSignatureNextOffset = null;
     renderFailureSignatures();
-    const events = await act({ type: "list_failure_signature_invocations", signature_id: id });
+    const page = await act({ type: "list_failure_signature_invocations", signature_id: id, offset: 0 });
     if (id !== S.selectedFailureSignature) return;
-    if (Array.isArray(events)) S.failureSignatureInvocations = events;
+    if (page && Array.isArray(page.invocations)) {
+      S.failureSignatureInvocations = page.invocations;
+      S.failureSignatureNextOffset = page.next_offset ?? null;
+    }
+    renderFailureSignatures();
+  }
+  async function loadMoreFailureSignatureInvocations() {
+    const id = S.selectedFailureSignature;
+    const offset = S.failureSignatureNextOffset;
+    if (!id || offset == null) return;
+    const page = await act({ type: "list_failure_signature_invocations", signature_id: id, offset });
+    if (id !== S.selectedFailureSignature) return;
+    if (page && Array.isArray(page.invocations)) {
+      S.failureSignatureInvocations = [...S.failureSignatureInvocations, ...page.invocations];
+      S.failureSignatureNextOffset = page.next_offset ?? null;
+    }
     renderFailureSignatures();
   }
   async function refreshProposals() {

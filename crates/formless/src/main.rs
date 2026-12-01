@@ -809,6 +809,9 @@ enum ToolsAction {
         /// Show Invocation history for a signature ID or unique prefix
         #[arg(long, value_name = "ID")]
         signature: Option<String>,
+        /// Invocation history offset (use the next_offset printed for the previous page)
+        #[arg(long, default_value_t = 0)]
+        offset: u64,
     },
     /// Switch a Tool off: hidden from the agent and uncallable, nothing else changes
     Disable {
@@ -8784,7 +8787,14 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
             }
             Ok(())
         }
-        ToolsAction::Failures { json, signature } => {
+        ToolsAction::Failures {
+            json,
+            signature,
+            offset,
+        } => {
+            if signature.is_none() && offset != 0 {
+                return Err(usage("--offset requires --signature"));
+            }
             let signatures: Vec<formless_protocol::ToolFailureSignatureInfo> =
                 serde_json::from_value(request_once(&paths, Request::ListFailureSignatures)?)?;
             if let Some(prefix) = signature {
@@ -8798,21 +8808,22 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
                         matches.len()
                     );
                 }
-                let entries: Vec<formless_protocol::FailureSignatureInvocationInfo> =
+                let page: formless_protocol::FailureSignatureInvocationPage =
                     serde_json::from_value(request_once(
                         &paths,
                         Request::ListFailureSignatureInvocations {
                             signature_id: matches[0].id.clone(),
+                            offset,
                         },
                     )?)?;
                 if json {
-                    println!("{}", serde_json::to_string_pretty(&entries)?);
-                } else if entries.is_empty() {
+                    println!("{}", serde_json::to_string_pretty(&page)?);
+                } else if page.invocations.is_empty() {
                     println!("No Invocation history for this failure signature.");
                 } else {
                     let mut table =
                         Table::new(&["INVOCATION", "TOOL", "SESSION", "OUTCOME", "SEEN", "ERROR"]);
-                    for entry in entries {
+                    for entry in page.invocations {
                         table.row(vec![
                             c(entry.invocation_id),
                             c(entry.tool_name),
@@ -8823,6 +8834,14 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
                         ]);
                     }
                     table.print();
+                }
+                if !json {
+                    if let Some(next_offset) = page.next_offset {
+                        println!(
+                            "More history available: rerun with --signature {} --offset {next_offset}.",
+                            matches[0].id
+                        );
+                    }
                 }
                 return Ok(());
             }

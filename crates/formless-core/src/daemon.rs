@@ -4499,9 +4499,12 @@ impl Daemon {
             Request::ListFailureSignatures => {
                 Ok(json!(self.with_reader(|st| st.list_failure_signatures())?))
             }
-            Request::ListFailureSignatureInvocations { signature_id } => Ok(json!(
-                self.with_reader(|st| st.failure_signature_invocations(&signature_id))?
-            )),
+            Request::ListFailureSignatureInvocations {
+                signature_id,
+                offset,
+            } => Ok(json!(self.with_reader(
+                |st| st.failure_signature_invocations(&signature_id, offset)
+            )?)),
             Request::RunMetrics {
                 limit,
                 session_id,
@@ -21963,3 +21966,38 @@ mod pending_attachment_inventory_tests;
 #[cfg(test)]
 #[path = "session_selection_daemon_tests.rs"]
 mod session_selection_daemon_tests;
+
+#[cfg(test)]
+mod failure_signature_history_handler_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn failure_signature_history_requests_return_page_shaped_results() {
+        let root =
+            std::env::temp_dir().join(format!("fl-signature-history-{}", uuid::Uuid::new_v4()));
+        let paths = Paths {
+            data_dir: root.join("data"),
+            config_dir: root.join("config"),
+            profile: "signature-history-handler-test".into(),
+        };
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let signatures = daemon
+            .handle_inner(Request::ListFailureSignatures)
+            .await
+            .unwrap();
+        assert_eq!(signatures, json!([]));
+        let page = daemon
+            .handle_inner(Request::ListFailureSignatureInvocations {
+                signature_id: "missing".into(),
+                offset: 100,
+            })
+            .await
+            .unwrap();
+        assert_eq!(page, json!({"invocations": [], "next_offset": null}));
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
