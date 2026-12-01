@@ -4205,6 +4205,10 @@ pub enum Event {
     },
     CompactionNotice {
         session_id: String,
+        /// Run whose retry-enabled daemon-side summarizer just succeeded.
+        /// Absent for detached/manual or server-side compaction.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         summary_preview: String,
     },
     Note {

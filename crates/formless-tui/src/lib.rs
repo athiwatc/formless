@@ -1353,6 +1353,7 @@ struct Activity {
 }
 
 struct RetryActivity {
+    run_id: String,
     at: Instant,
     clear_at: Instant,
     count: String,
@@ -6148,9 +6149,18 @@ impl App {
             | Event::ReasoningDelta { session_id, .. }
             | Event::MessageComplete { session_id, .. }
             | Event::StreamRestarted { session_id, .. }
-            | Event::CompactionNotice { session_id, .. }
             | Event::ToolCallStarted { session_id, .. }
             | Event::ToolCallFinished { session_id, .. } => Some(session_id),
+            Event::CompactionNotice {
+                session_id,
+                run_id: Some(run_id),
+                ..
+            } if self.activity.as_ref().is_some_and(|activity| {
+                activity
+                    .retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.run_id.as_str() == run_id.as_str())
+            }) => Some(session_id),
             Event::MessageAppended {
                 session_id,
                 message,
@@ -6462,6 +6472,7 @@ impl App {
             }
             Event::ProviderRetrying {
                 session_id,
+                run_id,
                 reason,
                 model,
                 retry_at_ms,
@@ -6476,6 +6487,7 @@ impl App {
                         label: reason,
                         since: Instant::now(),
                         retry: Some(RetryActivity {
+                            run_id,
                             at,
                             clear_at,
                             count: format!("({attempt}/{max_attempts})"),
@@ -6657,15 +6669,20 @@ impl App {
             }
             Event::CompactionNotice {
                 session_id,
+                run_id,
                 summary_preview,
             } => {
-                if self.is_current(&session_id)
-                    && self
-                        .activity
-                        .as_ref()
-                        .is_some_and(|activity| activity.retry.is_some())
-                {
-                    self.activity = None;
+                if let Some(run_id) = run_id.as_deref() {
+                    if self.is_current(&session_id)
+                        && self.activity.as_ref().is_some_and(|activity| {
+                            activity
+                                .retry
+                                .as_ref()
+                                .is_some_and(|retry| retry.run_id.as_str() == run_id)
+                        })
+                    {
+                        self.activity = None;
+                    }
                 }
                 self.notes.push(format!("compacted: {summary_preview}"));
             }
@@ -21744,7 +21761,7 @@ mod tests {
     }
 
     #[test]
-    fn compaction_notice_clears_provider_retry_activity() {
+    fn compaction_notice_clears_only_its_run_retry_activity() {
         let mut app = test_app();
         app.on_event(Event::RunStarted {
             session_id: "s1".into(),
@@ -21766,6 +21783,19 @@ mod tests {
         });
         app.on_event(Event::CompactionNotice {
             session_id: "s1".into(),
+            run_id: None,
+            summary_preview: "summary".into(),
+        });
+        assert!(app.activity_text().unwrap().contains("retrying in "));
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("other-run".into()),
+            summary_preview: "summary".into(),
+        });
+        assert!(app.activity_text().unwrap().contains("retrying in "));
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
             summary_preview: "summary".into(),
         });
         assert!(app.activity_text().is_none());

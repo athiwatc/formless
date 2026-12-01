@@ -481,15 +481,21 @@ impl Shell {
                 self.run_actions.activity = Some((owner, run_id, format!("Provider retrying · {attempt}/{max_attempts}{model} · wait {wait_secs}s · {}", crate::questions::preview(&reason, 300))));
             }
             Event::CompactionNotice {
-                summary_preview, ..
+                run_id,
+                summary_preview,
+                ..
             } => {
-                if self
-                    .run_actions
-                    .activity
-                    .as_ref()
-                    .is_some_and(|(_, _, text)| text.starts_with("Provider retrying ·"))
-                {
-                    self.run_actions.activity = None;
+                if let Some(run_id) = run_id.as_deref() {
+                    if self
+                        .run_actions
+                        .activity
+                        .as_ref()
+                        .is_some_and(|(_, active_run, text)| {
+                            active_run == run_id && text.starts_with("Provider retrying ·")
+                        })
+                    {
+                        self.run_actions.activity = None;
+                    }
                 }
                 self.run_actions.context = None;
                 self.run_actions.notice = Some((

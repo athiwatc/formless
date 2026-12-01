@@ -85,7 +85,7 @@ test('session reload restores the snapshot retry unless a provider outcome arriv
   c.S.sessionSnapshot = null;
 });
 
-test('successful compaction clears live and reconnect retry activity', () => {
+test('compaction clears only the retry activity from its run', () => {
   const c = fixture('en');
   c.S = { current: 's', running: new Set(), messages: [] };
   c.branchSummaryEvent = () => {};
@@ -105,6 +105,12 @@ test('successful compaction clears live and reconnect retry activity', () => {
   c.onEvent(retry);
   assert.ok(c.S.activity.retryAt);
   c.onEvent({ type: 'compaction_notice', session_id: 's', summary_preview: 'summary' });
+  assert.ok(c.S.activity.retryAt);
+  assert.equal(snapshot.retrying, retry);
+  c.onEvent({ type: 'compaction_notice', session_id: 's', run_id: 'other-run', summary_preview: 'summary' });
+  assert.ok(c.S.activity.retryAt);
+  assert.equal(snapshot.retrying, retry);
+  c.onEvent({ type: 'compaction_notice', session_id: 's', run_id: 'r', summary_preview: 'summary' });
   assert.equal(c.S.activity, null);
   assert.equal(snapshot.retrying, null);
 });

@@ -51,13 +51,25 @@ fn track_provider_retry(activity: &ActiveProviderRetries, event: &Event) {
         | Event::ReasoningDelta { session_id, .. }
         | Event::MessageComplete { session_id, .. }
         | Event::StreamRestarted { session_id, .. }
-        | Event::CompactionNotice { session_id, .. }
         | Event::ToolCallStarted { session_id, .. }
         | Event::ToolCallFinished { session_id, .. } => {
             activity
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(session_id);
+        }
+        Event::CompactionNotice {
+            session_id,
+            run_id: Some(run_id),
+            ..
+        } => {
+            let mut active = activity.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                active.get(session_id),
+                Some(Event::ProviderRetrying { run_id: active_run, .. }) if active_run == run_id
+            ) {
+                active.remove(session_id);
+            }
         }
         Event::MessageAppended {
             session_id,
@@ -16623,7 +16635,7 @@ impl Daemon {
             Some(f) => format!("The user asked this summary to focus on: {f}\n\n{input}"),
             None => input,
         };
-        let summary = if cfg.compaction.server_side {
+        let (summary, retry_run_id) = if cfg.compaction.server_side {
             match counted(
                 "compaction",
                 session_id,
@@ -16632,13 +16644,13 @@ impl Daemon {
             )
             .await
             {
-                Ok(s) => s,
+                Ok(summary) => (summary, None),
                 Err(e) => {
                     self.broadcast(Event::Note {
                         session_id: Some(session_id.to_string()),
                         text: format!("Server-side compaction unavailable ({e}); using daemon-side compaction."),
                     });
-                    summarize_in_chunks(
+                    let summary = summarize_in_chunks(
                         provider,
                         &input,
                         &cmodel,
@@ -16647,11 +16659,12 @@ impl Daemon {
                         usage_run,
                         ratio,
                     )
-                    .await?
+                    .await?;
+                    (summary, (!run_id.is_empty()).then(|| run_id.to_string()))
                 }
             }
         } else {
-            summarize_in_chunks(
+            let summary = summarize_in_chunks(
                 provider,
                 &input,
                 &cmodel,
@@ -16660,7 +16673,8 @@ impl Daemon {
                 usage_run,
                 ratio,
             )
-            .await?
+            .await?;
+            (summary, (!run_id.is_empty()).then(|| run_id.to_string()))
         };
         let summary = if previous.is_empty() || condense {
             summary
@@ -16689,6 +16703,7 @@ impl Daemon {
         let preview: String = summary.chars().take(200).collect();
         self.broadcast(Event::CompactionNotice {
             session_id: session_id.to_string(),
+            run_id: retry_run_id,
             summary_preview: preview,
         });
         Ok(())
@@ -21572,13 +21587,40 @@ mod live_snapshot_tests {
         assert_eq!(snapshot["pending_events"][0]["approval_id"], "pending");
         daemon.broadcast(Event::CompactionNotice {
             session_id: sid.clone(),
+            run_id: None,
             summary_preview: "completed summary".into(),
         });
         let after_compaction = daemon
             .handle(Request::GetSession { id: sid.clone() })
             .await
             .unwrap();
-        assert!(after_compaction["provider_retrying"].is_null());
+        assert_eq!(
+            after_compaction["provider_retrying"]["model"],
+            "alternate-model"
+        );
+        daemon.broadcast(Event::CompactionNotice {
+            session_id: sid.clone(),
+            run_id: Some("another-run".into()),
+            summary_preview: "completed summary".into(),
+        });
+        let after_unrelated_compaction = daemon
+            .handle(Request::GetSession { id: sid.clone() })
+            .await
+            .unwrap();
+        assert_eq!(
+            after_unrelated_compaction["provider_retrying"]["model"],
+            "alternate-model"
+        );
+        daemon.broadcast(Event::CompactionNotice {
+            session_id: sid.clone(),
+            run_id: Some("in-flight".into()),
+            summary_preview: "completed summary".into(),
+        });
+        let after_run_compaction = daemon
+            .handle(Request::GetSession { id: sid.clone() })
+            .await
+            .unwrap();
+        assert!(after_run_compaction["provider_retrying"].is_null());
         daemon.broadcast(Event::MessageDelta {
             session_id: sid.clone(),
             run_id: "in-flight".into(),
