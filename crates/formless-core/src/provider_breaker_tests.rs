@@ -228,6 +228,47 @@ async fn model_missing_opens_immediately_but_keys_and_bad_parameters_are_isolate
     stop(task).await;
 }
 
+#[tokio::test]
+async fn open_selected_circuit_is_observed_before_fallback_is_sent() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let app = Router::new().route(
+        "/chat/completions",
+        post(|Json(body): Json<Value>| async move { good(&body) }),
+    );
+    let (base, task) = server(app).await;
+    let p = Provider::new(config(&base), "k".into()).unwrap();
+    open(&p);
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = {
+        let records = records.clone();
+        Arc::new(move |record: crate::routing_observation::Record| {
+            records.lock().unwrap().push(record)
+        })
+    };
+    let call = crate::routing_observation::Call::new(sink);
+    let result = crate::routing_observation::scope(call.clone(), stream(&p))
+        .await
+        .unwrap();
+    assert_eq!(result.model_used, "good");
+    call.finish(crate::routing_observation::Outcome::Neutral(
+        crate::routing_observation::Neutral::Unknown,
+    ));
+    drop(call);
+
+    let record = records.lock().unwrap().pop().unwrap();
+    assert_eq!(record.attempts.len(), 2);
+    assert_eq!(record.attempts[0].identity.model, "bad");
+    assert!(!record.attempts[0].sent);
+    assert_eq!(
+        record.attempts[0].neutral,
+        Some(crate::routing_observation::Neutral::Unavailable)
+    );
+    assert_eq!(record.attempts[1].identity.model, "good");
+    assert!(record.attempts[1].sent);
+    assert_eq!(record.attempts[1].status, Some(200));
+    stop(task).await;
+}
+
 fn failing_body(release: Arc<tokio::sync::Notify>) -> axum::body::Body {
     axum::body::Body::from_stream(futures_util::stream::unfold(0, move |phase| {
         let release = release.clone();

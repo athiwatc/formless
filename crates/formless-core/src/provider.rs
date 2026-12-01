@@ -2891,6 +2891,11 @@ impl Provider {
                 .await
                 .map_err(|error| auth.annotate(error))?;
             let Some(mut permit) = self.breaker_permit(model, &credential) else {
+                if let Some(attempt) = crate::routing_observation::begin_attempt(
+                    crate::routing_observation::Identity::new(&self.name, &self.cfg, model),
+                ) {
+                    attempt.neutral(crate::routing_observation::Neutral::Unavailable);
+                }
                 last_err =
                     format!("model {model}: circuit breaker is open, probing, or at active-identity capacity");
                 continue;
