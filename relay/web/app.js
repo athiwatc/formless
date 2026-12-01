@@ -6339,6 +6339,8 @@
             index ? ", " : null,
             h("code", null, approvalText(key)),
           ])) : null,
+        environment.invocation_keys_incomplete ? h("p", { class: "muted" },
+          "⚠ Invocation environment-name preview is incomplete; additional keys may be omitted and may need env:<KEY> grants if passed to a child process.") : null,
         (environment.missing_grants || []).map(key => h("p", { class: "error scope-warning" },
           "⚠ If passed to a child process, " + approvalText(key) + " requires env:" + approvalText(key) + "; otherwise that process call is denied.")),
         environment.runtime_unknown ? h("p", { class: "muted" },

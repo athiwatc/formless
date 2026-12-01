@@ -175,6 +175,7 @@ impl Prompt {
                 ![
                     "declared_keys",
                     "invocation_keys",
+                    "invocation_keys_incomplete",
                     "runtime_unknown",
                     "missing_grants",
                 ]
@@ -435,7 +436,7 @@ pub fn decode(result: Result<Value, String>, ok: bool) -> Outcome {
 pub fn fixture_inventory() -> Value {
     serde_json::json!([{
      "type":"approval_requested","approval_id":"approval-fixture","session_id":"approval-session","tool_name":"fixture_tool","tool_id":"tool-fixture","version":1,"capabilities":["fs:read:/private-fixture/only","env:PATH"],"already_allowed":[],"memory_mb":8,"detail":null,"code_preview":"export function main(){ return 1; }","batch":null,"path_options":[],
-     "context":{"run_id":"run-fixture","call":{"arguments":{"message":"ไทย 漢字 😀"},"urls":[],"paths":["/private-fixture/only"],"truncated":false,"note":"Redacted evidence"},"environment":{"declared_keys":["PATH"],"invocation_keys":["FOO"],"runtime_unknown":true,"missing_grants":[]},"sources":[],"scope_warnings":[]}
+     "context":{"run_id":"run-fixture","call":{"arguments":{"message":"ไทย 漢字 😀"},"urls":[],"paths":["/private-fixture/only"],"truncated":false,"note":"Redacted evidence"},"environment":{"declared_keys":["PATH"],"invocation_keys":["FOO"],"invocation_keys_incomplete":true,"runtime_unknown":true,"missing_grants":[]},"sources":[],"scope_warnings":[]}
     }])
 }
 #[cfg(any(test, feature = "test-support", feature = "daemon-tests"))]
@@ -475,7 +476,10 @@ mod tests {
         assert!(shown.contains("PATH") && shown.contains("FOO"));
         assert!(!shown.contains("private-value"));
         let guidance = inventory.prompts()[1].environment_guidance().join("\n");
-        assert!(guidance.contains("When passed to a child process, steering keys need matching env:<KEY> grants"));
+        assert!(guidance.contains("Invocation environment-name preview is incomplete"));
+        assert!(guidance.contains(
+            "When passed to a child process, steering keys need matching env:<KEY> grants"
+        ));
         assert!(guidance.contains("not known before execution"));
         assert_eq!(serde_json::from_str::<Value>(&shown).unwrap(), value[1]);
         assert!(inventory.find("unknown").is_none());

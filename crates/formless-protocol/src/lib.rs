@@ -2327,6 +2327,8 @@ pub struct ApprovalEnvironment {
     #[serde(default)]
     pub invocation_keys: Vec<String>,
     #[serde(default)]
+    pub invocation_keys_incomplete: bool,
+    #[serde(default)]
     pub runtime_unknown: bool,
     #[serde(default)]
     pub missing_grants: Vec<String>,
@@ -2408,6 +2410,9 @@ pub fn approval_environment_lines(environment: &ApprovalEnvironment) -> Vec<Stri
             "Environment names in this invocation preview (values hidden): {}",
             environment.invocation_keys.join(", ")
         ));
+    }
+    if environment.invocation_keys_incomplete {
+        lines.push("⚠ Invocation environment-name preview is incomplete; additional keys may be omitted and may need env:<KEY> grants if passed to a child process.".into());
     }
     for key in &environment.missing_grants {
         lines.push(format!(
@@ -5544,6 +5549,7 @@ mod tests {
             environment: Some(Box::new(ApprovalEnvironment {
                 declared_keys: vec!["HOME".into()],
                 invocation_keys: vec!["FOO".into(), "PATH".into()],
+                invocation_keys_incomplete: true,
                 runtime_unknown: true,
                 missing_grants: vec!["PATH".into()],
             })),
@@ -5551,12 +5557,22 @@ mod tests {
         };
         let lines = approval_context_lines(&context).join("\n");
         assert!(lines.contains("HOME") && lines.contains("FOO") && lines.contains("PATH"));
+        assert!(lines.contains("Invocation environment-name preview is incomplete"));
+        assert!(lines.contains("additional keys may be omitted"));
         assert!(lines.contains("If passed to a child process, PATH requires env:PATH"));
         assert!(lines.contains("otherwise that process call is denied"));
-        assert!(lines.contains("When passed to a child process, steering keys need matching env:<KEY> grants"));
+        assert!(lines.contains(
+            "When passed to a child process, steering keys need matching env:<KEY> grants"
+        ));
         assert!(lines.contains("not known before execution"));
         assert!(lines.contains("values hidden"));
         assert!(!lines.contains("private-value"));
+
+        let old_payload: ApprovalEnvironment = serde_json::from_value(serde_json::json!({
+            "invocation_keys": ["PATH"]
+        }))
+        .unwrap();
+        assert!(!old_payload.invocation_keys_incomplete);
     }
 
     #[test]
