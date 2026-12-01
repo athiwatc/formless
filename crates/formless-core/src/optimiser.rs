@@ -222,7 +222,7 @@ impl Daemon {
             }
             // Politeness (§8.3): skip only Tools an active Run is using;
             // the queue is persisted, so nothing is lost meanwhile.
-            if let Some(tool_id) = self.next_idle_queued() {
+            if let Some(tool_id) = self.next_idle_queued(&cfg) {
                 let _ = self.with_store(|st| st.dequeue_optimise(&tool_id));
                 self.optimise_tool(&tool_id, &cfg).await;
             }
@@ -247,9 +247,17 @@ impl Daemon {
     }
 
     /// The oldest queued Tool no active Run is using.
-    pub fn next_idle_queued(&self) -> Option<String> {
+    pub fn next_idle_queued(&self, cfg: &Config) -> Option<String> {
         let queue = self.with_store(|st| st.optimise_queue()).ok()?;
-        queue.into_iter().find(|id| !self.tool_in_use(id))
+        first_eligible_queued_item(&queue, |id| {
+            !self.tool_in_use(id)
+                && matches!(
+                    self.with_store(|st| {
+                        st.failure_holds_for_tool(id, cfg.optimiser.cooldown_secs)
+                    }),
+                    Ok(holds) if holds.is_empty()
+                )
+        })
     }
 
     fn scan_triggers(&self, cfg: &Config) -> Result<Vec<String>> {
@@ -1570,6 +1578,24 @@ impl Daemon {
     }
 }
 
+fn first_eligible_queued_item(
+    queue: &[String],
+    mut eligible: impl FnMut(&str) -> bool,
+) -> Option<String> {
+    queue.iter().find(|id| eligible(id)).cloned()
+}
+
+#[cfg(test)]
+mod failure_hold_queue_tests {
+    use super::first_eligible_queued_item;
+
+    #[test]
+    fn held_queue_entries_do_not_hide_later_eligible_tools() {
+        let queue = vec!["held-tool".into(), "eligible-tool".into()];
+        let next = first_eligible_queued_item(&queue, |tool| tool != "held-tool");
+        assert_eq!(next.as_deref(), Some("eligible-tool"));
+    }
+}
 struct ReplayOps {
     daemon: Arc<Daemon>,
     depth: usize,
