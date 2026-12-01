@@ -580,6 +580,30 @@ mod tests {
             usage_usd(&cfg, "default", "retired-model", &usage),
             Some(1.0)
         );
+
+        cfg.provider
+            .aliases
+            .insert("historical-price".into(), "legacy-model".into());
+        cfg.provider.prices.insert(
+            "historical-price".into(),
+            crate::config::ModelPrice {
+                input: 2.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            usage_usd(
+                &cfg,
+                "default",
+                "legacy-model",
+                &Usage {
+                    prompt_tokens: 1_000_000,
+                    reported: 3,
+                    ..Default::default()
+                }
+            ),
+            Some(2.0)
+        );
     }
 
     #[test]

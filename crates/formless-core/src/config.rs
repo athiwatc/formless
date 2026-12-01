@@ -580,6 +580,43 @@ impl Config {
         })
     }
 
+    pub(crate) fn cost_of_known_physical(
+        &self,
+        provider: &str,
+        model: &str,
+        prompt: i64,
+        completion: i64,
+        cached: i64,
+        cache_write: i64,
+        reported: Option<f64>,
+        unknown: bool,
+    ) -> Option<f64> {
+        reported.or_else(|| {
+            (!unknown)
+                .then(|| {
+                    self.cost_of_physical(provider, model, prompt, completion, cached, cache_write)
+                })
+                .flatten()
+        })
+    }
+
+    fn cost_of_physical(
+        &self,
+        provider: &str,
+        model: &str,
+        prompt: i64,
+        completion: i64,
+        cached: i64,
+        cache_write: i64,
+    ) -> Option<f64> {
+        let p = match provider {
+            "" | DEFAULT_PROVIDER => &self.provider,
+            name => self.providers.get(name).unwrap_or(&self.provider),
+        };
+        p.price_for_physical(model)
+            .map(|price| price.cost(prompt, completion, cached, cache_write))
+    }
+
     pub fn provider_cfg(&self, name: Option<&str>) -> Result<ProviderCfg> {
         self.provider_cfg_ref(name).cloned()
     }
@@ -1735,16 +1772,38 @@ impl ProviderCfg {
 
     pub(crate) fn price_for_physical(&self, model: &str) -> Option<&ModelPrice> {
         let model = model.trim();
-        self.prices.get(model).or_else(|| {
-            let want = bare_model(model);
-            self.prices
-                .iter()
-                .filter_map(|(key, price)| {
-                    (bare_model(key) == want).then_some((key.as_str(), price))
-                })
-                .min_by_key(|(key, _)| *key)
-                .map(|(_, price)| price)
-        })
+        let target = |key: &str| self.resolve_alias(key);
+        self.prices
+            .get(model)
+            .or_else(|| {
+                self.prices
+                    .iter()
+                    .filter_map(|(key, price)| {
+                        (target(key) == model).then_some((key.as_str(), price))
+                    })
+                    .min_by_key(|(key, _)| *key)
+                    .map(|(_, price)| price)
+            })
+            .or_else(|| {
+                let want = bare_model(model);
+                self.prices
+                    .iter()
+                    .filter_map(|(key, price)| {
+                        (bare_model(key) == want).then_some((key.as_str(), price))
+                    })
+                    .min_by_key(|(key, _)| *key)
+                    .map(|(_, price)| price)
+            })
+            .or_else(|| {
+                let want = bare_model(model);
+                self.prices
+                    .iter()
+                    .filter_map(|(key, price)| {
+                        (bare_model(&target(key)) == want).then_some((key.as_str(), price))
+                    })
+                    .min_by_key(|(key, _)| *key)
+                    .map(|(_, price)| price)
+            })
     }
 
     /// The stored key and price selected by the same fallback lookup.

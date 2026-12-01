@@ -1862,7 +1862,7 @@ impl Daemon {
                 let model = body["model"].as_str().unwrap_or_default();
                 if crate::tokens::has_native_media(body)
                     || cfg
-                        .cost_of_known(&provider_name, model, 1, 1, 0, 0, None, false)
+                        .cost_of_known_physical(&provider_name, model, 1, 1, 0, 0, None, false)
                         .is_none()
                 {
                     return Err(RequestFailure::budget("budget: actual physical model/media pricing is unknown under explicit --max-usd; request not sent").into());
@@ -4686,8 +4686,9 @@ impl Daemon {
                 }
                 let mut out: Vec<UsageBucket> = Vec::new();
                 for ((key, provider, model, p, c, cached, cw, reported, unknown), label) in rows {
-                    let price =
-                        cfg.cost_of_known(&provider, &model, p, c, cached, cw, reported, unknown);
+                    let price = cfg.cost_of_known_physical(
+                        &provider, &model, p, c, cached, cw, reported, unknown,
+                    );
                     match out.last_mut().filter(|bucket| bucket.key == key) {
                         Some(bucket) => {
                             bucket.prompt += p;
@@ -12079,7 +12080,7 @@ impl Daemon {
                     if let Some(u) = &result.usage {
                         task_tokens += (u.prompt_tokens + u.completion_tokens) as i64;
                         task_cost = task_cost
-                            .zip(cfg.cost_of_known(
+                            .zip(cfg.cost_of_known_physical(
                                 provider.name(),
                                 &result.model_used,
                                 u.prompt_tokens as i64,
@@ -13118,8 +13119,9 @@ impl Daemon {
             let spend: crate::budget::Spend = rows
                 .iter()
                 .map(|(provider, model, p, c, cached, cw, reported, unknown)| {
-                    budget_cfg
-                        .cost_of_known(provider, model, *p, *c, *cached, *cw, *reported, *unknown)
+                    budget_cfg.cost_of_known_physical(
+                        provider, model, *p, *c, *cached, *cw, *reported, *unknown,
+                    )
                 })
                 .collect();
             let cost = spend.known;
@@ -13137,7 +13139,7 @@ impl Daemon {
                 .iter()
                 .map(
                     |(_, provider, model, p, c, cached, cw, reported, unknown)| {
-                        budget_cfg.cost_of_known(
+                        budget_cfg.cost_of_known_physical(
                             provider, model, *p, *c, *cached, *cw, *reported, *unknown,
                         )
                     },
@@ -13201,7 +13203,8 @@ impl Daemon {
             u.completion_tokens += c;
             u.cached_tokens += cached;
             u.cache_write_tokens += cw;
-            let one = cfg.cost_of_known(&provider, &model, p, c, cached, cw, reported, unknown);
+            let one =
+                cfg.cost_of_known_physical(&provider, &model, p, c, cached, cw, reported, unknown);
             if one.is_none() && !u.unpriced.contains(&model) {
                 u.unpriced.push(model.clone());
             }
@@ -19110,7 +19113,7 @@ impl HostOps for NestedOps {
         // as its model use (§10.4).
         if let (Some(u), Some(inv)) = (usage, &self.parent_inv) {
             let tokens = (u.prompt_tokens + u.completion_tokens) as i64;
-            let cost = self.cfg.cost_of_known(
+            let cost = self.cfg.cost_of_known_physical(
                 provider.name(),
                 &result.model_used,
                 u.prompt_tokens as i64,
