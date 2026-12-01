@@ -1920,6 +1920,23 @@ fn usage(msg: impl Into<String>) -> anyhow::Error {
     Usage(msg.into()).into()
 }
 
+fn failure_signature_by_prefix<'a>(
+    signatures: &'a [formless_protocol::ToolFailureSignatureInfo],
+    prefix: &str,
+) -> anyhow::Result<&'a formless_protocol::ToolFailureSignatureInfo> {
+    let matches = signatures
+        .iter()
+        .filter(|entry| entry.id.starts_with(prefix))
+        .collect::<Vec<_>>();
+    if matches.len() != 1 {
+        return Err(usage(format!(
+            "failure signature prefix matched {} entries (provide a unique ID prefix)",
+            matches.len()
+        )));
+    }
+    Ok(matches[0])
+}
+
 /// Exit 2 for usage mistakes, ours or the daemon's (an unknown id, a bad
 /// request), 1 for everything else.
 fn exit_code(e: &anyhow::Error) -> i32 {
@@ -8798,21 +8815,12 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
             let signatures: Vec<formless_protocol::ToolFailureSignatureInfo> =
                 serde_json::from_value(request_once(&paths, Request::ListFailureSignatures)?)?;
             if let Some(prefix) = signature {
-                let matches = signatures
-                    .iter()
-                    .filter(|entry| entry.id.starts_with(&prefix))
-                    .collect::<Vec<_>>();
-                if matches.len() != 1 {
-                    anyhow::bail!(
-                        "failure signature prefix matched {} entries (provide a unique ID prefix)",
-                        matches.len()
-                    );
-                }
+                let entry = failure_signature_by_prefix(&signatures, &prefix)?;
                 let page: formless_protocol::FailureSignatureInvocationPage =
                     serde_json::from_value(request_once(
                         &paths,
                         Request::ListFailureSignatureInvocations {
-                            signature_id: matches[0].id.clone(),
+                            signature_id: entry.id.clone(),
                             offset,
                         },
                     )?)?;
@@ -8839,7 +8847,7 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
                     if let Some(next_offset) = page.next_offset {
                         println!(
                             "More history available: rerun with --signature {} --offset {next_offset}.",
-                            matches[0].id
+                            entry.id
                         );
                     }
                 }
@@ -10782,6 +10790,42 @@ mod tests {
         .into();
         assert_eq!(super::exit_code(&not_found), 2);
         assert_eq!(super::exit_code(&anyhow::anyhow!("disk full")), 1);
+    }
+
+    #[test]
+    fn failure_signature_prefix_mistakes_are_usage_errors() {
+        let signature = |id: &str| formless_protocol::ToolFailureSignatureInfo {
+            id: id.into(),
+            error_class: "http_403".into(),
+            target: "api.example.test".into(),
+            message_template: "HTTP 403".into(),
+            environmental: true,
+            first_seen: "2025-01-01T00:00:00Z".into(),
+            last_seen: "2025-01-01T00:00:00Z".into(),
+            failures: 1,
+            affected_tools: Vec::new(),
+            affected_sessions: Vec::new(),
+            example: "HTTP 403".into(),
+            status: "active".into(),
+            duration_ms: None,
+        };
+        let signatures = [signature("sig-a"), signature("sig-ab")];
+        assert_eq!(
+            super::exit_code(&super::failure_signature_by_prefix(&[], "missing").unwrap_err()),
+            2
+        );
+        assert_eq!(
+            super::exit_code(
+                &super::failure_signature_by_prefix(&signatures, "sig-a").unwrap_err()
+            ),
+            2
+        );
+        assert_eq!(
+            super::failure_signature_by_prefix(&signatures, "sig-ab")
+                .unwrap()
+                .id,
+            "sig-ab"
+        );
     }
 
     /// The upgrade command names the install script that exists in the
