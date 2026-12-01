@@ -1787,16 +1787,6 @@ impl ProviderCfg {
                 self.prices
                     .iter()
                     .filter_map(|(key, price)| {
-                        (bare_model(key) == want).then_some((key.as_str(), price))
-                    })
-                    .min_by_key(|(key, _)| *key)
-                    .map(|(_, price)| price)
-            })
-            .or_else(|| {
-                let want = bare_model(model);
-                self.prices
-                    .iter()
-                    .filter_map(|(key, price)| {
                         (bare_model(&target(key)) == want).then_some((key.as_str(), price))
                     })
                     .min_by_key(|(key, _)| *key)
@@ -3744,6 +3734,33 @@ mod model_alias_tests {
         provider.routing_models = vec!["Model-X".into(), "model-x".into()];
         assert_eq!(provider.routing_candidate_inputs(), ["Model-X", "model-x"]);
         assert_eq!(provider.routing_candidates(), ["Model-X", "model-x"]);
+    }
+
+    #[test]
+    fn physical_price_suffix_uses_alias_target_not_alias_spelling() {
+        let mut provider = ProviderCfg::default();
+        provider
+            .aliases
+            .insert("openrouter/shared-model".into(), "other-model".into());
+        provider.prices.insert(
+            "openrouter/shared-model".into(),
+            ModelPrice {
+                input: 99.0,
+                ..Default::default()
+            },
+        );
+        provider.prices.insert(
+            "anthropic/shared-model".into(),
+            ModelPrice {
+                input: 2.0,
+                ..Default::default()
+            },
+        );
+
+        assert_eq!(
+            provider.price_for_physical("shared-model").unwrap().input,
+            2.0
+        );
     }
 
     #[test]
