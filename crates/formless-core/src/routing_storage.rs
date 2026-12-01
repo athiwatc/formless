@@ -436,8 +436,23 @@ impl Store {
             let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
             let mut decision_id = None;
             for (id, payload) in rows {
-                let decision: serde_json::Value = serde_json::from_str(&payload)?;
-                if decision["task_id"].as_str() == task_id {
+                let mut decision: serde_json::Value = serde_json::from_str(&payload)?;
+                let matches_task = match decision["task_id"].as_str() {
+                    Some(decision_task_id) => Some(decision_task_id) == task_id,
+                    None => match record.task_ids.as_slice() {
+                        [] => task_id.is_none(),
+                        [primary_task_id] => {
+                            decision["task_id"] = serde_json::json!(primary_task_id);
+                            self.ex(
+                                "UPDATE routing_decisions SET payload=?2 WHERE id=?1",
+                                params![id, serde_json::to_string(&decision)?],
+                            )?;
+                            true
+                        }
+                        _ => false,
+                    },
+                };
+                if matches_task {
                     decision_id = Some(id);
                     break;
                 }
@@ -451,12 +466,17 @@ impl Store {
             .windows(2)
             .filter_map(|pair| {
                 let (failed, next) = (&pair[0], &pair[1]);
-                (failed.identity.model != next.identity.model
+                let failed_provider_attempt = (failed.sent
+                    || failed.neutral == Some(Neutral::Unavailable))
                     && (failed
                         .status
                         .is_some_and(|status| !(200..300).contains(&status))
-                        || failed.status.is_none() && failed.neutral.is_some()))
-                .then_some((failed, next))
+                        || failed.neutral.is_some());
+                let next_was_attempted = next.sent || next.neutral == Some(Neutral::Unavailable);
+                (failed.identity.model != next.identity.model
+                    && failed_provider_attempt
+                    && next_was_attempted)
+                    .then_some((failed, next))
             })
             .collect();
         let failed_attempt = fallback_switches
@@ -469,19 +489,16 @@ impl Store {
                         && (attempt
                             .status
                             .is_some_and(|status| !(200..300).contains(&status))
-                            || attempt.status.is_none() && attempt.neutral.is_some())
+                            || attempt.neutral.is_some())
                 })
             });
-        let successful_response = record.attempts.iter().any(|attempt| {
-            attempt.sent
-                && attempt
-                    .status
-                    .is_some_and(|status| (200..300).contains(&status))
-        });
         let error_class = failed_attempt
             .as_ref()
             .map(|attempt| provider_error_class(attempt))
-            .or_else(|| (!successful_response).then(|| "provider_unavailable".to_owned()));
+            .or_else(|| {
+                matches!(&record.outcome, Outcome::Neutral(Neutral::Budget))
+                    .then(|| "budget".to_owned())
+            });
         match (decision_id.as_deref(), requested, served) {
             (Some(id), Some(_), Some(served)) if failed_attempt.is_some() => {
                 self.ex(
@@ -1443,6 +1460,260 @@ mod tests {
         assert!(decision["served_model"].is_null());
         assert_eq!(decision["failover"], false);
         assert!(decision["error_class"].is_null());
+    }
+
+    #[test]
+    fn forecast_primary_decision_binds_to_root_task_without_matching_child() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        store
+            .record_routing_decision(
+                Some(&session.id),
+                Some(&run_id),
+                serde_json::json!({"kind":"role:primary","picked":"primary","candidates":[]}),
+            )
+            .unwrap();
+        let cfg = crate::Config::default();
+        let primary = identity(&cfg, "primary");
+        let alternate = identity(&cfg, "alternate");
+        let backup = identity(&cfg, "backup");
+        store
+            .record_routing(&[Receipt::Call(Record {
+                id: "child-primary-call".into(),
+                session_id: Some(session.id.clone()),
+                run_id: Some(run_id.clone()),
+                outcome: Outcome::Success(primary.clone()),
+                attempts: vec![AttemptRecord {
+                    id: "child-primary-attempt".into(),
+                    identity: primary.clone(),
+                    sent: true,
+                    status: Some(200),
+                    neutral: None,
+                    usage: None,
+                    response_complete: true,
+                }],
+                task_ids: vec!["child-task".into(), "root-task".into()],
+                resource_only: false,
+                truncated: false,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                elapsed_ms: Some(1),
+            })])
+            .unwrap();
+
+        let before_root_call = store
+            .routing_decisions(10)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry["kind"] == "role:primary")
+            .unwrap();
+        assert!(before_root_call["served_model"].is_null());
+        assert!(before_root_call["task_id"].is_null());
+
+        store
+            .record_routing(&[Receipt::Call(Record {
+                id: "root-primary-fallback".into(),
+                session_id: Some(session.id.clone()),
+                run_id: Some(run_id),
+                outcome: Outcome::Success(backup.clone()),
+                attempts: vec![
+                    AttemptRecord {
+                        id: "root-primary-404".into(),
+                        identity: primary,
+                        sent: true,
+                        status: Some(404),
+                        neutral: Some(Neutral::Unavailable),
+                        usage: None,
+                        response_complete: false,
+                    },
+                    AttemptRecord {
+                        id: "root-alternate-503".into(),
+                        identity: alternate,
+                        sent: true,
+                        status: Some(503),
+                        neutral: Some(Neutral::Server),
+                        usage: None,
+                        response_complete: false,
+                    },
+                    AttemptRecord {
+                        id: "root-backup-200".into(),
+                        identity: backup,
+                        sent: true,
+                        status: Some(200),
+                        neutral: None,
+                        usage: None,
+                        response_complete: true,
+                    },
+                ],
+                task_ids: vec!["root-task".into()],
+                resource_only: false,
+                truncated: false,
+                started_at_ms: 3,
+                finished_at_ms: 4,
+                elapsed_ms: Some(1),
+            })])
+            .unwrap();
+
+        let decisions = store.routing_decisions(10).unwrap();
+        let selected = decisions
+            .iter()
+            .find(|entry| entry["kind"] == "role:primary")
+            .unwrap();
+        assert_eq!(selected["task_id"], "root-task");
+        assert_eq!(selected["served_model"], "backup");
+        assert_eq!(selected["failover"], true);
+        assert_eq!(selected["error_class"], "model_unavailable_http_404");
+
+        let fallbacks: Vec<_> = decisions
+            .iter()
+            .filter(|entry| entry["kind"] == "fallback")
+            .collect();
+        assert_eq!(fallbacks.len(), 2);
+        let first = fallbacks
+            .iter()
+            .find(|entry| entry["requested"] == "primary")
+            .unwrap();
+        assert_eq!(first["picked"], "alternate");
+        assert!(first["served_model"].is_null());
+        let second = fallbacks
+            .iter()
+            .find(|entry| entry["requested"] == "alternate")
+            .unwrap();
+        assert_eq!(second["picked"], "backup");
+        assert_eq!(second["served_model"], "backup");
+    }
+
+    #[test]
+    fn policy_denials_and_http_200_stream_failures_are_classified_from_attempt_evidence() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        for (picked, task_id) in [
+            ("unpriced", "budget-task"),
+            ("primary", "blocked-fallback-task"),
+            ("stream-error", "stream-error-task"),
+        ] {
+            store
+                .record_routing_decision(
+                    Some(&session.id),
+                    Some(&run_id),
+                    serde_json::json!({"kind":"auto","picked":picked,"task_id":task_id,"candidates":[]}),
+                )
+                .unwrap();
+        }
+        let cfg = crate::Config::default();
+        let unpriced = identity(&cfg, "unpriced");
+        let primary = identity(&cfg, "primary");
+        let fallback = identity(&cfg, "fallback");
+        let stream_error = identity(&cfg, "stream-error");
+        store
+            .record_routing(&[
+                Receipt::Call(Record {
+                    id: "budget-blocked-choice".into(),
+                    session_id: Some(session.id.clone()),
+                    run_id: Some(run_id.clone()),
+                    outcome: Outcome::Neutral(Neutral::Budget),
+                    attempts: vec![AttemptRecord {
+                        id: "unpriced-not-sent".into(),
+                        identity: unpriced,
+                        sent: false,
+                        status: None,
+                        neutral: None,
+                        usage: None,
+                        response_complete: false,
+                    }],
+                    task_ids: vec!["budget-task".into()],
+                    resource_only: false,
+                    truncated: false,
+                    started_at_ms: 1,
+                    finished_at_ms: 2,
+                    elapsed_ms: Some(1),
+                }),
+                Receipt::Call(Record {
+                    id: "budget-blocked-fallback".into(),
+                    session_id: Some(session.id.clone()),
+                    run_id: Some(run_id.clone()),
+                    outcome: Outcome::Neutral(Neutral::Budget),
+                    attempts: vec![
+                        AttemptRecord {
+                            id: "primary-failed-before-budget-denial".into(),
+                            identity: primary,
+                            sent: true,
+                            status: Some(503),
+                            neutral: Some(Neutral::Server),
+                            usage: None,
+                            response_complete: false,
+                        },
+                        AttemptRecord {
+                            id: "fallback-not-sent".into(),
+                            identity: fallback,
+                            sent: false,
+                            status: None,
+                            neutral: None,
+                            usage: None,
+                            response_complete: false,
+                        },
+                    ],
+                    task_ids: vec!["blocked-fallback-task".into()],
+                    resource_only: false,
+                    truncated: false,
+                    started_at_ms: 3,
+                    finished_at_ms: 4,
+                    elapsed_ms: Some(1),
+                }),
+                Receipt::Call(Record {
+                    id: "http-200-stream-failure".into(),
+                    session_id: Some(session.id.clone()),
+                    run_id: Some(run_id),
+                    outcome: Outcome::Neutral(Neutral::Unknown),
+                    attempts: vec![AttemptRecord {
+                        id: "stream-failed-after-headers".into(),
+                        identity: stream_error,
+                        sent: true,
+                        status: Some(200),
+                        neutral: Some(Neutral::Server),
+                        usage: None,
+                        response_complete: false,
+                    }],
+                    task_ids: vec!["stream-error-task".into()],
+                    resource_only: false,
+                    truncated: false,
+                    started_at_ms: 5,
+                    finished_at_ms: 6,
+                    elapsed_ms: Some(1),
+                }),
+            ])
+            .unwrap();
+
+        let decisions = store.routing_decisions(20).unwrap();
+        let unpriced = decisions
+            .iter()
+            .find(|entry| entry["picked"] == "unpriced")
+            .unwrap();
+        assert_eq!(unpriced["error_class"], "budget");
+        assert_eq!(unpriced["failover"], false);
+        assert!(unpriced["served_model"].is_null());
+
+        let blocked_fallback = decisions
+            .iter()
+            .find(|entry| entry["picked"] == "primary")
+            .unwrap();
+        assert_eq!(blocked_fallback["error_class"], "server_error_http_503");
+        assert_eq!(blocked_fallback["failover"], false);
+        assert!(blocked_fallback["served_model"].is_null());
+        assert!(!decisions.iter().any(|entry| {
+            entry["kind"] == "fallback"
+                && entry["requested"] == "primary"
+                && entry["picked"] == "fallback"
+        }));
+
+        let stream_error = decisions
+            .iter()
+            .find(|entry| entry["picked"] == "stream-error")
+            .unwrap();
+        assert_eq!(stream_error["error_class"], "server_error_http_200");
+        assert_eq!(stream_error["failover"], false);
     }
 
     #[test]

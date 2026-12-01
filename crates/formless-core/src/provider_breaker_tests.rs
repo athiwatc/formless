@@ -410,6 +410,53 @@ async fn successful_headers_never_reset_repeated_stream_body_failures() {
 }
 
 #[tokio::test]
+async fn response_failed_http_200_is_recorded_as_provider_failure() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let failure = json!({
+        "type":"response.failed",
+        "response":{"status":"failed","error":{"code":"server_error","message":"stream failed"}}
+    });
+    let app = Router::new().route(
+        "/responses",
+        post(move |Json(_body): Json<Value>| {
+            let failure = failure.clone();
+            async move {
+                let body = format!("data: {failure}\n\ndata: [DONE]\n\n");
+                ([("content-type", "text/event-stream")], body).into_response()
+            }
+        }),
+    );
+    let (base, task) = server(app).await;
+    let mut cfg = config(&base);
+    cfg.api_style = "responses".into();
+    cfg.fallback_models.clear();
+    let p = Provider::new(cfg, "k".into()).unwrap();
+
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let received = records.clone();
+    let call = crate::routing_observation::Call::new(Arc::new(move |record| {
+        received.lock().unwrap().push(record);
+    }));
+    let result = crate::routing_observation::scope(call.clone(), stream(&p)).await;
+    assert!(result.is_err());
+    call.finish(crate::routing_observation::Outcome::Neutral(
+        crate::routing_observation::Neutral::Unknown,
+    ));
+    drop(call);
+
+    let record = records.lock().unwrap().pop().unwrap();
+    assert_eq!(record.attempts.len(), 1);
+    assert!(record.attempts[0].sent);
+    assert_eq!(record.attempts[0].status, Some(200));
+    assert_eq!(
+        record.attempts[0].neutral,
+        Some(crate::routing_observation::Neutral::Server)
+    );
+    assert!(!record.attempts[0].response_complete);
+    stop(task).await;
+}
+
+#[tokio::test]
 async fn retryable_error_events_after_successful_headers_count_in_all_stream_apis() {
     let _env = crate::credential_env::EnvGuard::isolated();
     for style in ["chat", "responses", "anthropic"] {

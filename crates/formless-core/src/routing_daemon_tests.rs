@@ -809,6 +809,68 @@ async fn subagent_role_routing_decision_matches_its_child_call() {
     f.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn inherited_session_auto_subagent_resolves_model_inside_child_scope() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, Mode::Pending).await;
+    let mut cfg = f.cfg.clone();
+    cfg.provider.routing_models = vec!["tool-model".into()];
+    cfg.save(&f.daemon().paths).unwrap();
+    f.daemon()
+        .with_store(|st| st.set_session_model(&f.sid, Some("auto".into()), None))
+        .unwrap();
+    let (created, ok) = f
+        .daemon()
+        .call_tool_direct_outcome(
+            &f.sid,
+            "create_tool",
+            json!({
+                "name":"spender",
+                "description":"inherited Session-auto sub-agent routing fixture",
+                "input_schema":{"type":"object"},
+                "output_schema":{},
+                "implementation_js":"async function run(){return {text:await agents.run('nested task')};}",
+                "capabilities":["agent"]
+            }),
+        )
+        .await;
+    assert!(ok && created.contains("created"), "{created}");
+
+    f.send().await;
+    f.idle().await;
+    f.daemon().flush_routing().unwrap();
+    let decisions = f
+        .daemon()
+        .with_reader(|st| st.routing_decisions(100))
+        .unwrap();
+    let auto_decisions: Vec<_> = decisions
+        .iter()
+        .filter(|decision| {
+            decision["kind"]
+                .as_str()
+                .is_some_and(|kind| kind.starts_with("auto"))
+        })
+        .collect();
+    assert!(
+        auto_decisions.len() >= 2,
+        "autos={auto_decisions:?}, all={decisions:?}, models={:?}",
+        f.models.locked()
+    );
+    assert!(
+        auto_decisions.iter().all(|decision| {
+            decision["picked"] == "tool-model" && decision["served_model"] == "tool-model"
+        }),
+        "{auto_decisions:?}"
+    );
+    let task_ids: Vec<_> = auto_decisions
+        .iter()
+        .filter_map(|decision| decision["task_id"].as_str())
+        .collect();
+    assert!(task_ids.len() >= 2, "{auto_decisions:?}");
+    assert_ne!(task_ids[0], task_ids[1], "{auto_decisions:?}");
+    f.shutdown().await;
+}
+
 #[tokio::test]
 async fn selection_keeps_one_pass_aliases_and_admitted_role_identity_without_http() {
     let env = crate::credential_env::EnvGuard::isolated();

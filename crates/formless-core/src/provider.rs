@@ -3535,6 +3535,11 @@ impl Provider {
                                         v["error"].is_object()
                                     };
                                     if failed {
+                                        if let Some(routing) = &charged.routing {
+                                            routing.neutral(
+                                                crate::routing_observation::Neutral::Server,
+                                            );
+                                        }
                                         // A typed full failed response can report final cost
                                         // without being a successful model-quality result.
                                         if self.cfg.responses() && v["type"] == "response.failed"
