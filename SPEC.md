@@ -2678,7 +2678,10 @@ None ship by default (principle 1).
   same name is refused), reuses its registered client and callback port
   on the next login, is revoked on `mcp logout` when the authorization
   server names a revocation endpoint, and is deleted when the server is
-  removed.
+  removed. Normal login attempts to open the authorization URL; if that
+  fails, it withholds the URL and recommends rerunning
+  `formless mcp login <server> --no-browser`. This explicit manual mode
+  prints the URL and waits for the loopback callback.
 - **Management** goes through the daemon (no client-only behaviour):
   `ListMcpServers`, `AddMcpServer {name, server}` (writes `config.toml`
   and lists the tools at once), `RemoveMcpServer` (its tools are retired,

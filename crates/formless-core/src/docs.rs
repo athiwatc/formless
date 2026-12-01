@@ -322,17 +322,25 @@ pub fn open_url(url: &str) -> bool {
     ) {
         return false;
     }
-    let mut cmd = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-    } else if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", ""]);
-        c
-    } else {
-        std::process::Command::new("xdg-open")
-    };
-    cmd.arg(url);
-    run_opener(&mut cmd, std::time::Duration::from_secs(2))
+    #[cfg(windows)]
+    {
+        crate::url_opener::open_url(url).is_ok()
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = if cfg!(target_os = "macos") {
+            std::process::Command::new("open")
+        } else {
+            std::process::Command::new("xdg-open")
+        };
+        cmd.arg(url);
+        crate::url_opener::open_url_with(url, |_| {
+            run_opener(&mut cmd, std::time::Duration::from_secs(2))
+                .then_some(())
+                .ok_or_else(|| std::io::Error::other("system opener failed"))
+        })
+        .is_ok()
+    }
 }
 
 #[cfg(test)]

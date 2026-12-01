@@ -46,6 +46,8 @@ jobs:
         run: cargo test --locked -p formless-bin --test windows_long_daemon -- --test-threads=1
       - name: Legacy console code pages and TUI frame
         run: cargo test --locked -p formless-tui --lib windows_console_smoke -- --test-threads=1
+      - name: Windows URL opener validation
+        run: cargo test --locked -p formless-core --lib url_opener::tests:: -- --test-threads=1
       - name: Windows update guidance
         run: cargo test --locked -p formless-bin --bin formless upgrade
       - name: Release check
