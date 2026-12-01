@@ -11794,12 +11794,25 @@ impl Daemon {
             if task.trim().is_empty() {
                 return Err(anyhow!("sub-agent task is empty"));
             }
+            let routed_model = model
+                .map(str::to_owned)
+                .unwrap_or_else(|| self.session_model_effort(session_id, cfg).0);
+            let routed_role = cfg.provider.resolve_alias(&routed_model);
+            let routed_role = routed_role.strip_prefix("role:").unwrap_or("");
+            let routing_task = crate::routing_task_observation::Task::with_recorder(
+                routed_role,
+                crate::routing_task_observation::current(),
+                self.routing_recorder.clone(),
+            );
             // The Session's model/effort, or a role's provider + model
             // (`role:<name>`), never the daemon default (SPEC §4.5, §7.6).
-            let target = tokio::select! {
-                _ = cancel.cancelled() => bail!("interrupted"),
-                result = self.target(cfg, session_id, model) => result?,
-            };
+            let target = crate::routing_task_observation::scope(routing_task.clone(), async {
+                tokio::select! {
+                    _ = cancel.cancelled() => bail!("interrupted"),
+                    result = self.target(cfg, session_id, model) => result,
+                }
+            })
+            .await?;
             let target_routing_pick = target.routing_pick.clone();
             let provider = target.provider;
             let session_effort = target.effort;
@@ -11849,12 +11862,12 @@ impl Daemon {
                 messages.push(json!({"role":"user","content":crate::provenance::frame(caller_tool,&origins,sys)}));
             }
             messages.push(json!({"role":"user","content":crate::provenance::frame(caller_tool,&origins,task)}));
-            let model = self.resolve_model_named(
-                &requested,
-                cfg,
-                provider.name(),
-                self.routing_complex(&provider, &requested, &messages, &sub_defs()?, cfg)?,
-            )?;
+            let complex =
+                self.routing_complex(&provider, &requested, &messages, &sub_defs()?, cfg)?;
+            let model = crate::routing_task_observation::scope(routing_task.clone(), async {
+                self.resolve_model_named(&requested, cfg, provider.name(), complex)
+            })
+            .await?;
             let routing_pick = target_routing_pick
                 .as_deref()
                 .or_else(|| ProviderCfg::is_auto_model(&requested).then_some(model.as_str()));
@@ -11882,11 +11895,6 @@ impl Daemon {
             let mut corrections = CorrectionStreak::default();
             // No step limit (SPEC principle 3): it ends on a final answer,
             // a fault, or cancellation.
-            let routing_task = crate::routing_task_observation::Task::with_recorder(
-                role.as_deref().unwrap_or(""),
-                crate::routing_task_observation::current(),
-                self.routing_recorder.clone(),
-            );
             let routing_producer = crate::routing_task_observation::Producer(routing_task.clone());
             let outcome: Result<String> = crate::routing_task_observation::scope(routing_task.clone(),async {
                 loop {

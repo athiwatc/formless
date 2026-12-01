@@ -760,6 +760,55 @@ async fn nested_llm_role_routing_decision_keeps_its_run_context() {
     f.shutdown().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 3)]
+async fn subagent_role_routing_decision_matches_its_child_call() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, Mode::Pending).await;
+    let mut cfg = f.cfg.clone();
+    cfg.roles.insert(
+        "nested".into(),
+        crate::config::RoleCfg {
+            model: "auto".into(),
+            candidates: vec!["tool-model".into()],
+            ..Default::default()
+        },
+    );
+    cfg.save(&f.daemon().paths).unwrap();
+    let (created, ok) = f
+        .daemon()
+        .call_tool_direct_outcome(
+            &f.sid,
+            "create_tool",
+            json!({
+                "name":"spender",
+                "description":"private sub-agent routing scope fixture",
+                "input_schema":{"type":"object"},
+                "output_schema":{},
+                "implementation_js":"async function run(){return {text:await agents.run('nested task',{role:'nested'})};}",
+                "capabilities":["agent"]
+            }),
+        )
+        .await;
+    assert!(ok && created.contains("created"), "{created}");
+
+    f.send().await;
+    f.idle().await;
+    f.daemon().flush_routing().unwrap();
+    assert!(f.models.locked().iter().any(|model| model == "tool-model"));
+    let decisions = f
+        .daemon()
+        .with_reader(|st| st.routing_decisions(100))
+        .unwrap();
+    let decision = decisions
+        .iter()
+        .find(|decision| decision["kind"] == "role:nested")
+        .unwrap();
+    assert_eq!(decision["picked"], "tool-model");
+    assert_eq!(decision["served_model"], "tool-model");
+    assert_eq!(decision["failover"], false);
+    f.shutdown().await;
+}
+
 #[tokio::test]
 async fn selection_keeps_one_pass_aliases_and_admitted_role_identity_without_http() {
     let env = crate::credential_env::EnvGuard::isolated();
