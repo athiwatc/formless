@@ -10083,7 +10083,7 @@
     }
     if (S.sessionSnapshot && ev.session_id === S.sessionSnapshot.id) {
       if (ev.type === "provider_retrying") S.sessionSnapshot.retrying = ev;
-      else if (["run_started", "run_finished", "run_paused", "message_appended", "message_complete", "message_delta", "reasoning_delta", "stream_restarted", "tool_call_started", "tool_call_finished"].includes(ev.type)
+      else if (["run_started", "run_finished", "run_paused", "message_appended", "message_complete", "message_delta", "reasoning_delta", "compaction_notice", "stream_restarted", "tool_call_started", "tool_call_finished"].includes(ev.type)
         && !(ev.type === "message_appended" && ev.message?.role !== "assistant")) S.sessionSnapshot.retrying = null;
     }
     if (S.sessionSnapshot && ["run_started", "run_finished", "run_paused", "run_recap", "plan_updated", "step_pending", "step_resolved", "approval_requested", "approval_answered", "approval_closed", "approval_summary", "promotion_approval_requested", "promotion_approval_resolved", "user_question", "user_question_closed", "harness_permission_requested", "harness_permission_closed"].includes(ev.type)) {
@@ -10405,7 +10405,7 @@
         note(ev.text, /fail|error|denied|paused/i.test(ev.text));
         break;
       case "compaction_notice":
-        if (here) note("compacted earlier context: " + truncate(ev.summary_preview, 80));
+        if (here) { if (S.activity?.retryAt) S.activity = null; note("compacted earlier context: " + truncate(ev.summary_preview, 80)); }
         break;
       case "invocation_pending": {
         refreshRunning();

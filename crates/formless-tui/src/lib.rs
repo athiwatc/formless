@@ -6148,6 +6148,7 @@ impl App {
             | Event::ReasoningDelta { session_id, .. }
             | Event::MessageComplete { session_id, .. }
             | Event::StreamRestarted { session_id, .. }
+            | Event::CompactionNotice { session_id, .. }
             | Event::ToolCallStarted { session_id, .. }
             | Event::ToolCallFinished { session_id, .. } => Some(session_id),
             Event::MessageAppended {
@@ -6648,8 +6649,17 @@ impl App {
                 }
             }
             Event::CompactionNotice {
-                summary_preview, ..
+                session_id,
+                summary_preview,
             } => {
+                if self.is_current(&session_id)
+                    && self
+                        .activity
+                        .as_ref()
+                        .is_some_and(|activity| activity.retry.is_some())
+                {
+                    self.activity = None;
+                }
                 self.notes.push(format!("compacted: {summary_preview}"));
             }
             Event::Note { text, .. } => self.notes.push(text),
@@ -21722,6 +21732,34 @@ mod tests {
             session_id: "s1".into(),
             run_id: "r1".into(),
             message: msg("assistant", "complete without a delta"),
+        });
+        assert!(app.activity_text().is_none());
+    }
+
+    #[test]
+    fn compaction_notice_clears_provider_retry_activity() {
+        let mut app = test_app();
+        app.on_event(Event::RunStarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        });
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            summary_preview: "summary".into(),
         });
         assert!(app.activity_text().is_none());
     }

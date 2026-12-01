@@ -36,6 +36,7 @@ test('provider retry uses its deadline and clears expired activity without anoth
   c.scheduleForecast = () => {};
   c.setActivity = label => { c.S.activity = { label }; };
   c.note = () => {};
+  c.truncate = value => value;
   c.forecastRevision = 0;
   c.commitReadingStream = () => {};
   c.clearLiveText = () => {};
@@ -82,4 +83,28 @@ test('session reload restores the snapshot retry unless a provider outcome arriv
   c.onEvent({ type: 'message_complete', session_id: 's', run_id: 'r', message: { id: 'm', seq: 1, role: 'assistant', content: 'done' } });
   assert.equal(c.snapshotRetryActivity(snapshot, { provider_retrying: serverRetry }), null);
   c.S.sessionSnapshot = null;
+});
+
+test('successful compaction clears live and reconnect retry activity', () => {
+  const c = fixture('en');
+  c.S = { current: 's', running: new Set(), messages: [] };
+  c.branchSummaryEvent = () => {};
+  c.notifyFor = () => {};
+  c.scheduleEventRender = () => {};
+  c.scheduleForecast = () => {};
+  c.setActivity = label => { c.S.activity = { label }; };
+  c.note = () => {};
+  c.truncate = value => value;
+  c.forecastRevision = 0;
+  c.commitReadingStream = () => {};
+  c.clearLiveText = () => {};
+  vm.runInContext(fn('onEvent'), c);
+  const retry = { type: 'provider_retrying', session_id: 's', run_id: 'r', reason: 'rate limited', retry_at_ms: 2000000005000, wait_secs: 8, attempt: 2, max_attempts: 5, model: 'alternate-model' };
+  const snapshot = { id: 's', events: [], retrying: undefined };
+  c.S.sessionSnapshot = snapshot;
+  c.onEvent(retry);
+  assert.ok(c.S.activity.retryAt);
+  c.onEvent({ type: 'compaction_notice', session_id: 's', summary_preview: 'summary' });
+  assert.equal(c.S.activity, null);
+  assert.equal(snapshot.retrying, null);
 });

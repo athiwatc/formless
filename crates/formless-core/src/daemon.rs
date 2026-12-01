@@ -51,6 +51,7 @@ fn track_provider_retry(activity: &ActiveProviderRetries, event: &Event) {
         | Event::ReasoningDelta { session_id, .. }
         | Event::MessageComplete { session_id, .. }
         | Event::StreamRestarted { session_id, .. }
+        | Event::CompactionNotice { session_id, .. }
         | Event::ToolCallStarted { session_id, .. }
         | Event::ToolCallFinished { session_id, .. } => {
             activity
@@ -21569,6 +21570,15 @@ mod live_snapshot_tests {
         );
         assert_eq!(snapshot["pending_events"].as_array().unwrap().len(), 2);
         assert_eq!(snapshot["pending_events"][0]["approval_id"], "pending");
+        daemon.broadcast(Event::CompactionNotice {
+            session_id: sid.clone(),
+            summary_preview: "completed summary".into(),
+        });
+        let after_compaction = daemon
+            .handle(Request::GetSession { id: sid.clone() })
+            .await
+            .unwrap();
+        assert!(after_compaction["provider_retrying"].is_null());
         daemon.broadcast(Event::MessageDelta {
             session_id: sid.clone(),
             run_id: "in-flight".into(),
