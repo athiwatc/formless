@@ -4584,12 +4584,15 @@ run_tool = "network_policy"     # a registry Tool, or…
   - `declared_keys` lists the Tool's declared `env:` Capability keys.
   - `invocation_keys` lists names visible in the invocation's `env` object,
     when present.
-  - `missing_grants` lists invocation keys that can change which program
-    runs or loads (§7.4) but lack their matching `env:<KEY>` Capability; the
-    prompt warns that the call will be denied at run time without that grant.
+  - `missing_grants` lists previewed invocation keys that can change which
+    program runs or loads (§7.4) but lack their matching `env:<KEY>` Capability.
+    The preview does not establish that Tool code passes a key to a child
+    process; clients say that such a process call is denied only if the key is
+    passed without its matching grant.
   - `runtime_unknown` is true because Tool code may compute additional child
     environment names at run time. Clients explain that those names are not
-    known before execution and that steering keys need their matching grant.
+    known before execution and that steering keys need their matching grant
+    only when passed to a child process.
   The call preview preserves `env` key names while redacting their values.
 - **Grants and revoking:** a Tool's detail (`GetTool`) includes its
   accumulated grant (`approval`: Capabilities and memory).

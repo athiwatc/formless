@@ -115,7 +115,7 @@ def check(page):
     assert environment.get_by_text('Environment names declared for this Tool (values hidden):', exact=False).is_visible()
     assert environment.get_by_text('FOO', exact=True).is_visible()
     assert environment.locator('p').nth(1).text_content().endswith('FOO, PATH')
-    assert environment.get_by_text('PATH can change which program runs or loads', exact=False).is_visible()
+    assert environment.get_by_text('If passed to a child process, PATH requires env:PATH', exact=False).is_visible()
     assert environment.get_by_text('Names computed by its code are not known before execution', exact=False).is_visible()
 
 

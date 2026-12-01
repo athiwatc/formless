@@ -524,6 +524,8 @@ mod tests {
         );
         assert_eq!(environment.missing_grants, ["PATH"]);
         assert!(environment.runtime_unknown);
+        let guidance = formless_protocol::approval_environment_lines(&environment).join("\n");
+        assert!(guidance.contains("If passed to a child process, PATH requires env:PATH"));
 
         let preview = call(Some(&input), &Config::default());
         let wire = serde_json::to_string(&preview).unwrap();

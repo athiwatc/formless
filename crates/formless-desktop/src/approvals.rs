@@ -475,7 +475,7 @@ mod tests {
         assert!(shown.contains("PATH") && shown.contains("FOO"));
         assert!(!shown.contains("private-value"));
         let guidance = inventory.prompts()[1].environment_guidance().join("\n");
-        assert!(guidance.contains("need env:<KEY> grants before execution"));
+        assert!(guidance.contains("When passed to a child process, steering keys need matching env:<KEY> grants"));
         assert!(guidance.contains("not known before execution"));
         assert_eq!(serde_json::from_str::<Value>(&shown).unwrap(), value[1]);
         assert!(inventory.find("unknown").is_none());

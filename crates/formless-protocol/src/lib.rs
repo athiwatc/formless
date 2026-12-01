@@ -2411,14 +2411,14 @@ pub fn approval_environment_lines(environment: &ApprovalEnvironment) -> Vec<Stri
     }
     for key in &environment.missing_grants {
         lines.push(format!(
-            "⚠ {key} can change which program runs or loads; this call needs env:{key} or will be denied at run time."
+            "⚠ If passed to a child process, {key} requires env:{key}; otherwise that process call is denied."
         ));
     }
     if environment.runtime_unknown {
         lines.push("This Tool may set child environment variables at run time.".into());
         lines.push("Names computed by its code are not known before execution.".into());
         lines.push(
-            "Environment keys that change which program runs or loads need env:<KEY> grants before execution.".into(),
+            "When passed to a child process, steering keys need matching env:<KEY> grants or that process call is denied.".into(),
         );
     }
     lines
@@ -5551,7 +5551,9 @@ mod tests {
         };
         let lines = approval_context_lines(&context).join("\n");
         assert!(lines.contains("HOME") && lines.contains("FOO") && lines.contains("PATH"));
-        assert!(lines.contains("needs env:PATH"));
+        assert!(lines.contains("If passed to a child process, PATH requires env:PATH"));
+        assert!(lines.contains("otherwise that process call is denied"));
+        assert!(lines.contains("When passed to a child process, steering keys need matching env:<KEY> grants"));
         assert!(lines.contains("not known before execution"));
         assert!(lines.contains("values hidden"));
         assert!(!lines.contains("private-value"));

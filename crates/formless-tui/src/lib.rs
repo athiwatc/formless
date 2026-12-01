@@ -29554,6 +29554,7 @@ mod tests {
         );
         assert!(screen.contains("Environment names declared for this Tool (values hidden): HOME"));
         assert!(screen.contains("FOO") && screen.contains("env:PATH"));
+        assert!(screen.contains("If passed to a child process"), "{screen}");
         assert!(screen.contains("not known before execution"), "{screen}");
         assert_eq!(app.approvals.len(), 1, "? doesn't decide");
         app.key(key(KeyCode::Char('v')));
