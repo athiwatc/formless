@@ -19192,6 +19192,75 @@ mod mcp_state_tests {
     }
 
     #[tokio::test]
+    async fn reverted_idle_endpoint_keeps_valid_registry_tools() {
+        let base = std::env::temp_dir().join(format!("fl-mcp-revert-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Daemon::new(paths).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let mut cfg = Config::default();
+        let server_a = McpServerCfg {
+            transport: "http".into(),
+            url: "http://a.example/mcp".into(),
+            ..Default::default()
+        };
+        cfg.mcp.servers.insert("server".into(), server_a.clone());
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+        daemon
+            .with_store(|store| {
+                crate::mcp::sync_registry(
+                    store,
+                    "server",
+                    &[crate::mcp::McpTool {
+                        name: "search".into(),
+                        description: "search".into(),
+                        input_schema: serde_json::json!({"type":"object"}),
+                        annotations: serde_json::Value::Null,
+                    }],
+                )
+            })
+            .unwrap();
+        daemon.mcp.mark_config_synced("server", &server_a);
+
+        let mut server_b = server_a.clone();
+        server_b.url = "http://b.example/mcp".into();
+        cfg.mcp.servers.insert("server".into(), server_b);
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+
+        cfg.mcp.servers.insert("server".into(), server_a.clone());
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+
+        let status = daemon.mcp_servers().await.unwrap();
+        assert_eq!(status[0].tool_count, 1);
+        let tools = daemon.with_reader(|store| store.list_tools(false)).unwrap();
+        assert!(tools
+            .iter()
+            .any(|tool| tool.name == "mcp__server__search" && !tool.retired));
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
     async fn fixed_then_idle_server_has_no_stale_failure() {
         let manager = crate::mcp::Manager::default();
         let error = anyhow!("old configuration failed");

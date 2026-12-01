@@ -877,6 +877,7 @@ pub fn call_result(result: &Value) -> std::result::Result<Value, String> {
 /// Running servers, started on first use and stopped when idle.
 #[derive(Default)]
 pub struct Manager {
+    reconcile_lock: Mutex<()>,
     conns: Mutex<HashMap<String, Arc<Connection>>>,
     running_connections: StdMutex<HashMap<String, std::sync::Weak<Connection>>>,
     configs: StdMutex<HashMap<String, McpServerCfg>>,
@@ -992,6 +993,7 @@ impl Manager {
     }
 
     pub async fn reconcile_config(&self, cfg: &McpCfg) -> bool {
+        let _reconcile = self.reconcile_lock.lock().await;
         let changed_servers = {
             let mut configs = self.configs.locked();
             let current = cfg
@@ -1697,13 +1699,25 @@ mod state_regression_tests {
         first.servers.get_mut("server").unwrap().url = "http://one.example/mcp".into();
         let mut second = first.clone();
         second.servers.get_mut("server").unwrap().url = "http://two.example/mcp".into();
+        let held_reconcile = manager.reconcile_lock.lock().await;
+        let barrier = Arc::new(tokio::sync::Barrier::new(3));
         let first_task = manager.clone();
         let second_task = manager.clone();
+        let first_barrier = barrier.clone();
+        let second_barrier = barrier.clone();
+        let first_reconcile = tokio::spawn(async move {
+            first_barrier.wait().await;
+            first_task.reconcile_config(&first).await
+        });
+        let second_reconcile = tokio::spawn(async move {
+            second_barrier.wait().await;
+            second_task.reconcile_config(&second).await
+        });
+        barrier.wait().await;
+        tokio::task::yield_now().await;
+        drop(held_reconcile);
         tokio::time::timeout(std::time::Duration::from_secs(1), async move {
-            tokio::join!(
-                first_task.reconcile_config(&first),
-                second_task.reconcile_config(&second)
-            );
+            tokio::try_join!(first_reconcile, second_reconcile).unwrap();
         })
         .await
         .expect("concurrent config reconciliation timed out");
