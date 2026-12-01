@@ -1774,10 +1774,22 @@ impl ProviderCfg {
         self.prices
             .get(model)
             .or_else(|| {
+                let want = bare_model(model);
                 self.prices
                     .iter()
                     .filter_map(|(key, price)| {
-                        (target(key) == model).then_some((key.as_str(), price))
+                        (target(key) == key.as_str() && bare_model(key) == want)
+                            .then_some((key.as_str(), price))
+                    })
+                    .min_by_key(|(key, _)| *key)
+                    .map(|(_, price)| price)
+            })
+            .or_else(|| {
+                self.prices
+                    .iter()
+                    .filter_map(|(key, price)| {
+                        (target(key) != key.as_str() && target(key) == model)
+                            .then_some((key.as_str(), price))
                     })
                     .min_by_key(|(key, _)| *key)
                     .map(|(_, price)| price)
@@ -1787,7 +1799,8 @@ impl ProviderCfg {
                 self.prices
                     .iter()
                     .filter_map(|(key, price)| {
-                        (bare_model(&target(key)) == want).then_some((key.as_str(), price))
+                        (target(key) != key.as_str() && bare_model(&target(key)) == want)
+                            .then_some((key.as_str(), price))
                     })
                     .min_by_key(|(key, _)| *key)
                     .map(|(_, price)| price)
@@ -1797,24 +1810,35 @@ impl ProviderCfg {
     /// The stored key and price selected by the same fallback lookup.
     pub fn price_entry_for(&self, model: &str) -> Option<(&str, &ModelPrice)> {
         let resolved = self.resolve_alias(model);
-        let matching_key = || {
-            self.prices
-                .iter()
-                .filter_map(|(key, price)| {
-                    (self.resolve_alias(key) == resolved).then_some((key.as_str(), price))
-                })
-                .min_by_key(|(key, _)| *key)
-        };
+        let target = |key: &str| self.resolve_alias(key);
         self.prices
             .get_key_value(&resolved)
             .map(|(key, price)| (key.as_str(), price))
-            .or_else(matching_key)
             .or_else(|| {
                 let want = bare_model(&resolved);
                 self.prices
                     .iter()
                     .filter_map(|(key, price)| {
-                        (bare_model(&self.resolve_alias(key)) == want)
+                        (target(key) == key.as_str() && bare_model(key) == want)
+                            .then_some((key.as_str(), price))
+                    })
+                    .min_by_key(|(key, _)| *key)
+            })
+            .or_else(|| {
+                self.prices
+                    .iter()
+                    .filter_map(|(key, price)| {
+                        (target(key) != key.as_str() && target(key) == resolved)
+                            .then_some((key.as_str(), price))
+                    })
+                    .min_by_key(|(key, _)| *key)
+            })
+            .or_else(|| {
+                let want = bare_model(&resolved);
+                self.prices
+                    .iter()
+                    .filter_map(|(key, price)| {
+                        (target(key) != key.as_str() && bare_model(&target(key)) == want)
                             .then_some((key.as_str(), price))
                     })
                     .min_by_key(|(key, _)| *key)
@@ -3737,30 +3761,89 @@ mod model_alias_tests {
     }
 
     #[test]
-    fn physical_price_suffix_uses_alias_target_not_alias_spelling() {
-        let mut provider = ProviderCfg::default();
-        provider
-            .aliases
-            .insert("openrouter/shared-model".into(), "other-model".into());
-        provider.prices.insert(
-            "openrouter/shared-model".into(),
-            ModelPrice {
-                input: 99.0,
-                ..Default::default()
-            },
-        );
-        provider.prices.insert(
-            "anthropic/shared-model".into(),
-            ModelPrice {
-                input: 2.0,
-                ..Default::default()
-            },
-        );
+    fn physical_and_configured_price_lookups_prioritize_canonical_matches() {
+        let cases = [
+            (
+                "exact physical price beats alias price",
+                "physical-model",
+                vec![("price-alias", "physical-model")],
+                vec![("physical-model", 1.0), ("price-alias", 99.0)],
+                1.0,
+                1.0,
+            ),
+            (
+                "prefixed canonical price beats earlier alias",
+                "shared-model",
+                vec![("aaa-price-alias", "shared-model")],
+                vec![("aaa-price-alias", 99.0), ("anthropic/shared-model", 2.0)],
+                2.0,
+                2.0,
+            ),
+            (
+                "alias-only price remains available",
+                "legacy-model",
+                vec![("price-alias", "legacy-model")],
+                vec![("price-alias", 2.0)],
+                2.0,
+                2.0,
+            ),
+            (
+                "unrelated alias spelling does not match its suffix",
+                "shared-model",
+                vec![("openrouter/shared-model", "other-model")],
+                vec![
+                    ("openrouter/shared-model", 99.0),
+                    ("anthropic/shared-model", 2.0),
+                ],
+                2.0,
+                2.0,
+            ),
+            (
+                "retired physical exact key beats its current alias target",
+                "retired-model",
+                vec![("retired-model", "current-model")],
+                vec![("retired-model", 1.0), ("current-model", 10.0)],
+                1.0,
+                10.0,
+            ),
+            (
+                "alias target ties choose the first key",
+                "legacy-model",
+                vec![
+                    ("z-price-alias", "legacy-model"),
+                    ("a-price-alias", "legacy-model"),
+                ],
+                vec![("z-price-alias", 99.0), ("a-price-alias", 2.0)],
+                2.0,
+                2.0,
+            ),
+        ];
 
-        assert_eq!(
-            provider.price_for_physical("shared-model").unwrap().input,
-            2.0
-        );
+        for (case, model, aliases, prices, physical, configured) in cases {
+            let mut provider = ProviderCfg::default();
+            for (alias, target) in aliases {
+                provider.aliases.insert(alias.into(), target.into());
+            }
+            for (key, input) in prices {
+                provider.prices.insert(
+                    key.into(),
+                    ModelPrice {
+                        input,
+                        ..Default::default()
+                    },
+                );
+            }
+            assert_eq!(
+                provider.price_for_physical(model).unwrap().input,
+                physical,
+                "physical: {case}"
+            );
+            assert_eq!(
+                provider.price_for(model).unwrap().input,
+                configured,
+                "configured: {case}"
+            );
+        }
     }
 
     #[test]
