@@ -412,6 +412,31 @@ impl Store {
             .iter()
             .filter(|attempt| attempt.sent)
             .collect();
+        let requested = sent_attempts
+            .first()
+            .map(|attempt| attempt.identity.model.as_str());
+        let task_id = record.task_ids.first().map(String::as_str);
+        let decision_id = if let Some(requested) = requested {
+            let mut stmt = self.ps("SELECT id,payload FROM routing_decisions
+                 WHERE run_id=?1 AND picked=?2 AND served_model IS NULL
+                   AND kind!='fallback'
+                 ORDER BY created_at_ms DESC,rowid DESC")?;
+            let rows = stmt.query_map(params![run_id, requested], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let rows = rows.collect::<rusqlite::Result<Vec<_>>>()?;
+            let mut decision_id = None;
+            for (id, payload) in rows {
+                let decision: serde_json::Value = serde_json::from_str(&payload)?;
+                if decision["task_id"].as_str() == task_id {
+                    decision_id = Some(id);
+                    break;
+                }
+            }
+            decision_id
+        } else {
+            None
+        };
         let fallback_switches: Vec<_> = sent_attempts
             .windows(2)
             .filter_map(|pair| {
@@ -437,57 +462,38 @@ impl Store {
                             || attempt.neutral.is_some())
                 })
             });
-        let selected = if let Some(attempt) = failed_attempt {
-            Some(attempt.identity.model.clone())
-        } else if let Some(served) = served {
-            self.conn
-                .query_row(
-                    "SELECT picked FROM routing_decisions
-                     WHERE run_id=?1 AND picked!=?2 AND served_model IS NULL
-                       AND kind!='fallback'
-                     ORDER BY created_at_ms DESC,rowid DESC LIMIT 1",
-                    params![run_id, served],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-        } else {
-            None
-        };
-        let selected = selected.filter(|requested| Some(requested.as_str()) != served);
         let error_class = failed_attempt
             .map(provider_error_class)
             .unwrap_or_else(|| "provider_unavailable".to_owned());
-        match (selected.as_deref(), served) {
-            (Some(requested), Some(served)) => {
+        match (decision_id.as_deref(), requested, served) {
+            (Some(id), Some(_), Some(served)) if failed_attempt.is_some() => {
                 self.ex(
-                    "UPDATE routing_decisions SET served_model=?3,failover=1,error_class=?4
-                     WHERE run_id=?1 AND picked=?2 AND kind!='fallback' AND served_model IS NULL",
-                    params![run_id, requested, served, error_class],
+                    "UPDATE routing_decisions SET served_model=?2,failover=1,error_class=?3
+                     WHERE id=?1 AND served_model IS NULL",
+                    params![id, served, error_class],
                 )?;
             }
-            (Some(requested), None) => {
+            (Some(id), Some(_), Some(served)) => {
                 self.ex(
-                    "UPDATE routing_decisions SET failover=?3,error_class=?4
-                     WHERE run_id=?1 AND picked=?2 AND kind!='fallback' AND served_model IS NULL",
-                    params![
-                        run_id,
-                        requested,
-                        (!fallback_switches.is_empty()) as i64,
-                        error_class
-                    ],
+                    "UPDATE routing_decisions SET served_model=?2,failover=0
+                     WHERE id=?1 AND served_model IS NULL",
+                    params![id, served],
                 )?;
             }
-            (None, Some(served)) => {
+            (Some(id), Some(_), None) => {
                 self.ex(
-                    "UPDATE routing_decisions SET served_model=?3,failover=0
-                     WHERE run_id=?1 AND picked=?2 AND kind!='fallback' AND served_model IS NULL",
-                    params![run_id, served, served],
+                    "UPDATE routing_decisions SET failover=?2,error_class=?3
+                     WHERE id=?1 AND served_model IS NULL",
+                    params![id, (!fallback_switches.is_empty()) as i64, error_class],
                 )?;
             }
-            (None, None) => {}
+            _ => {}
         };
         if fallback_switches.is_empty() {
-            if let (Some(requested), Some(served)) = (selected, served) {
+            if let (Some(requested), Some(served)) = (requested, served) {
+                if requested == served {
+                    return Ok(());
+                }
                 let event = serde_json::json!({
                     "at": chrono::Utc::now().to_rfc3339(),
                     "kind": "fallback",
@@ -766,6 +772,98 @@ mod tests {
             "completed",
         )
         .unwrap();
+    }
+    #[test]
+    fn successful_call_does_not_claim_another_task_routing_decision() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store
+            .create_session(Some("routing-correlation".into()))
+            .unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        store
+            .record_routing_decision(
+                Some(&session.id),
+                Some(&run_id),
+                serde_json::json!({"kind":"auto","picked":"primary"}),
+            )
+            .unwrap();
+        store
+            .record_routing_decision(
+                Some(&session.id),
+                Some(&run_id),
+                serde_json::json!({
+                    "kind":"role:subagent",
+                    "task_id":"subagent-task",
+                    "picked":"subagent"
+                }),
+            )
+            .unwrap();
+        let cfg = crate::Config::default();
+        let primary = identity(&cfg, "primary");
+        store
+            .record_routing(&[Receipt::Call(Record {
+                id: "primary-call".into(),
+                session_id: Some(session.id.clone()),
+                run_id: Some(run_id.clone()),
+                outcome: Outcome::Success(primary.clone()),
+                attempts: vec![AttemptRecord {
+                    id: "primary-attempt".into(),
+                    identity: primary,
+                    sent: true,
+                    status: Some(200),
+                    neutral: None,
+                    usage: None,
+                    response_complete: true,
+                }],
+                task_ids: Vec::new(),
+                resource_only: false,
+                truncated: false,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                elapsed_ms: Some(1),
+            })])
+            .unwrap();
+        let subagent = identity(&cfg, "subagent");
+        store
+            .record_routing(&[Receipt::Call(Record {
+                id: "subagent-call".into(),
+                session_id: Some(session.id.clone()),
+                run_id: Some(run_id.clone()),
+                outcome: Outcome::Success(subagent.clone()),
+                attempts: vec![AttemptRecord {
+                    id: "subagent-attempt".into(),
+                    identity: subagent,
+                    sent: true,
+                    status: Some(200),
+                    neutral: None,
+                    usage: None,
+                    response_complete: true,
+                }],
+                task_ids: vec!["subagent-task".into()],
+                resource_only: false,
+                truncated: false,
+                started_at_ms: 3,
+                finished_at_ms: 4,
+                elapsed_ms: Some(1),
+            })])
+            .unwrap();
+
+        let decisions = store.routing_decisions(10).unwrap();
+        let primary = decisions
+            .iter()
+            .find(|decision| decision["kind"] == "auto")
+            .unwrap();
+        assert_eq!(primary["served_model"], "primary");
+        assert_eq!(primary["failover"], false);
+        let subagent = decisions
+            .iter()
+            .find(|decision| decision["kind"] == "role:subagent")
+            .unwrap();
+        assert_eq!(subagent["served_model"], "subagent");
+        assert_eq!(subagent["failover"], false);
+        assert!(!decisions
+            .iter()
+            .any(|decision| decision["kind"] == "fallback"));
     }
     #[test]
     fn routing_decisions_survive_restart_and_link_fallback_run_outcomes() {

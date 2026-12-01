@@ -11469,6 +11469,9 @@ impl Daemon {
     /// Keep a routing decision for `/routing`.
     fn note_routing(&self, session_id: &str, mut why: Value) {
         why["at"] = json!(chrono::Utc::now().to_rfc3339());
+        if let Some(task) = crate::routing_task_observation::current() {
+            why["task_id"] = json!(task.id());
+        }
         let context = crate::routing_task_observation::run_context();
         let session_id = if session_id.is_empty() {
             context.as_ref().map(|(session, _)| session.as_str())
