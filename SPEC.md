@@ -2876,7 +2876,8 @@ Tools fill capability gaps; skills say how to use them well.
   Run completion metrics count skill loads associated with a Run.
 - **Retired skills say why.** An auto-retired skill keeps
   `retire_reason` ("unused: …" or "unhelpful: N of M finished Runs that
-  loaded it completed"), shown by `/skills` and the web. Enabling the skill or
+  loaded it completed without follow-up"), shown by `/skills` and the web.
+  Enabling the skill or
   installing a new version clears the reason.
 
 ### 7.11 User memory

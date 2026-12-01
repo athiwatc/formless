@@ -795,7 +795,7 @@ fn auto_skills_are_measured_and_retired() {
     let bad = store.get_skill("bad-skill").unwrap().unwrap();
     assert_eq!(
         bad.retire_reason.as_deref(),
-        Some("unhelpful: 1 of 2 finished Runs that loaded it completed")
+        Some("unhelpful: 1 of 2 finished Runs that loaded it completed without follow-up")
     );
     // A cutoff in the future: idle-skill was never loaded; user skills are
     // never auto-retired.
@@ -897,7 +897,7 @@ fn auto_skill_retirement_judges_finished_runs_and_counts_followups_as_failures()
     assert!(unhelpful.retired && !unhelpful.enabled);
     assert_eq!(
         unhelpful.retire_reason.as_deref(),
-        Some("unhelpful: 1 of 6 finished Runs that loaded it completed")
+        Some("unhelpful: 1 of 6 finished Runs that loaded it completed without follow-up")
     );
 }
 

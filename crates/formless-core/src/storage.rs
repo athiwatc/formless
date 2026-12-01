@@ -7638,7 +7638,7 @@ impl Store {
             if idle || unhelpful {
                 let reason = if unhelpful {
                     format!(
-                        "unhelpful: {} of {} finished Runs that loaded it completed",
+                        "unhelpful: {} of {} finished Runs that loaded it completed without follow-up",
                         judged_successes, judged_runs
                     )
                 } else {
