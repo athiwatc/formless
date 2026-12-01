@@ -7193,11 +7193,42 @@ impl Store {
         retention: usize,
         observed_targets: &[failure_signatures_storage::ObservedTarget],
     ) -> Result<()> {
+        self.finish_invocation_with_observed_targets_and_signature_error(
+            id,
+            tool_id,
+            status,
+            tag,
+            output,
+            error,
+            None,
+            duration_ms,
+            retention,
+            observed_targets,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_invocation_with_observed_targets_and_signature_error(
+        &self,
+        id: &str,
+        tool_id: &str,
+        status: &str,
+        tag: &str,
+        output: &str,
+        error: &str,
+        signature_error: Option<&str>,
+        duration_ms: i64,
+        retention: usize,
+        observed_targets: &[failure_signatures_storage::ObservedTarget],
+    ) -> Result<()> {
         // Stored text goes through the one secret scanner (#709).
         let (output, error) = (
             crate::secrets::redact(output).0,
             crate::secrets::redact(error).0,
         );
+        let signature_error = signature_error
+            .map(|error| crate::secrets::redact(error).0)
+            .unwrap_or_else(|| error.clone());
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE invocations SET status=?2, tag=?3, output=?4, error=?5, duration_ms=?6 WHERE id=?1",
@@ -7223,7 +7254,7 @@ impl Store {
                 &tool_name,
                 session_id.as_deref(),
                 status,
-                &error,
+                &signature_error,
             )?;
             if status == "success" {
                 failure_signatures_storage::record_signature_recoveries(

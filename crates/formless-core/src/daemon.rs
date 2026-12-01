@@ -15822,6 +15822,7 @@ impl Daemon {
             tag,
             output,
             error,
+            None,
             duration_ms,
             &[],
             cfg,
@@ -15837,18 +15838,20 @@ impl Daemon {
         tag: &str,
         output: &str,
         error: &str,
+        signature_error: Option<&str>,
         duration_ms: i64,
         observed_targets: &[crate::storage::failure_signatures_storage::ObservedTarget],
         cfg: &Config,
     ) {
         let _ = self.with_store(|st| {
-            st.finish_invocation_with_observed_targets(
+            st.finish_invocation_with_observed_targets_and_signature_error(
                 inv_id,
                 &info.id,
                 status,
                 tag,
                 output,
                 error,
+                signature_error,
                 duration_ms,
                 cfg.metrics.retention_per_tool,
                 observed_targets,
@@ -16362,6 +16365,7 @@ impl Daemon {
                         "",
                         &toolreg::redact(&out.output).to_string(),
                         "",
+                        None,
                         elapsed,
                         &observed_targets,
                         &cfg,
@@ -16376,6 +16380,14 @@ impl Daemon {
                         ExecErrorKind::Denied => ("failure", "denied-capability"),
                         ExecErrorKind::Js => ("failure", ""),
                     };
+                    let signature_error = e
+                        .message
+                        .lines()
+                        .take_while(|line| !line.trim_start().starts_with("at "))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                        .trim_end()
+                        .to_string();
                     // Where in the Tool's code, and on what input (§7.1).
                     let message = if e.kind == ExecErrorKind::Js || e.nested.is_some() {
                         crate::errors::tool_failure_detail(
@@ -16388,7 +16400,18 @@ impl Daemon {
                     } else {
                         e.message
                     };
-                    self.finish_inv(&inv_id, &info, status, tag, "", &message, elapsed, &cfg);
+                    self.finish_inv_with_observed_targets(
+                        &inv_id,
+                        &info,
+                        status,
+                        tag,
+                        "",
+                        &message,
+                        Some(&signature_error),
+                        elapsed,
+                        &[],
+                        &cfg,
+                    );
                     finish(false, &self);
                     Err(message)
                 }

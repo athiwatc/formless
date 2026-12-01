@@ -11,6 +11,7 @@ use formless_runtime::Capabilities;
 use serde_json::{json, Value};
 use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio_util::sync::CancellationToken;
 
 fn temp_paths(tag: &str) -> Paths {
@@ -59,6 +60,46 @@ fn seed_signature_reader(paths: &Paths, directory: &std::path::Path) {
             "test",
         )
         .unwrap();
+}
+
+fn seed_signature_fetchers(paths: &Paths) {
+    let store = Store::open(&paths.db_file()).unwrap();
+    let schema = r#"{"type":"object","properties":{"request":{"type":"string"},"url":{"type":"string"}},"required":["request","url"]}"#;
+    let caps = Capabilities::parse(&["net:127.0.0.1".into()]).unwrap();
+    let code = "function run(i) { const r = fetch(i.url); if (r.status === 403) throw new Error('HTTP 403 from ' + r.url); return r.status; }";
+    for name in ["failure_fetch_a", "failure_fetch_b"] {
+        store
+            .create_tool_version(
+                name,
+                "Fetch a fixture response",
+                schema,
+                r#"{"type":"number"}"#,
+                code,
+                &caps,
+                256,
+                "test",
+            )
+            .unwrap();
+    }
+}
+
+async fn forbidden_fixture() -> (String, tokio::task::JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        for _ in 0..2 {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0; 4096];
+            stream.read(&mut request).await.unwrap();
+            stream
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        }
+    });
+    (base, server)
 }
 
 async fn call(daemon: &Arc<Daemon>, session: &str, input: Value) -> Result<Value, String> {
@@ -297,6 +338,77 @@ async fn environmental_signature_recovers_only_after_matching_live_filesystem_su
             .count(),
         1
     );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn enriched_http_failures_group_across_tools_and_sessions_without_context_leaks() {
+    let paths = temp_paths("signature-http-grouping");
+    seed_signature_fetchers(&paths);
+    let (base, server) = forbidden_fixture().await;
+
+    let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+    let store = Store::open(&paths.db_file()).unwrap();
+    let session_a = store.create_session(None).unwrap().id;
+    let session_b = store.create_session(None).unwrap().id;
+    let error_a = call_named(
+        &daemon,
+        &session_a,
+        "failure_fetch_a",
+        json!({
+            "request": "a9bc1111",
+            "url": format!("{base}/denied?request=a9bc1111"),
+        }),
+    )
+    .await
+    .unwrap_err();
+    let error_b = call_named(
+        &daemon,
+        &session_b,
+        "failure_fetch_b",
+        json!({
+            "request": "b9bc2222",
+            "url": format!("{base}/denied?request=b9bc2222"),
+        }),
+    )
+    .await
+    .unwrap_err();
+    tokio::time::timeout(std::time::Duration::from_secs(5), server)
+        .await
+        .expect("HTTP fixture did not receive both requests")
+        .unwrap();
+
+    assert!(error_a.contains("input:"));
+    assert!(error_a.contains("a9bc1111"));
+    assert!(error_a.contains("fetch(i.url)"));
+    assert!(error_b.contains("input:"));
+    assert!(error_b.contains("b9bc2222"));
+    assert!(error_b.contains("fetch(i.url)"));
+
+    let signatures = store.list_failure_signatures().unwrap();
+    assert_eq!(signatures.len(), 1, "{signatures:#?}");
+    let signature = &signatures[0];
+    assert_eq!(signature.error_class, "http_403");
+    assert_eq!(signature.target, "127.0.0.1");
+    assert_eq!(signature.failures, 2);
+    assert_eq!(signature.affected_tools.len(), 2);
+    assert_eq!(signature.affected_sessions.len(), 2);
+    for secret in [
+        "a9bc1111",
+        "b9bc2222",
+        "input:",
+        "fetch(i.url)",
+        "Tool call chain:",
+    ] {
+        assert!(!signature.message_template.contains(secret));
+        assert!(!signature.example.contains(secret));
+    }
+    let history = store.failure_signature_invocations(&signature.id).unwrap();
+    assert_eq!(history.len(), 2);
+    assert!(history.iter().all(|event| {
+        !event.error.contains("a9bc1111")
+            && !event.error.contains("b9bc2222")
+            && !event.error.contains("fetch(i.url)")
+    }));
 }
 
 #[test]
