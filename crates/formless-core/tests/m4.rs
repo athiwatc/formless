@@ -962,6 +962,15 @@ async fn length_truncated_tool_call_is_explained_not_run() {
         "{answer}"
     );
     assert!(noted, "a truncated answer is flagged");
+    let messages = c.rpc(Request::GetSession { id: sid }).await["messages"].clone();
+    let result = messages
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool")
+        .expect("the truncated tool result is persisted");
+    let result_meta: Value = serde_json::from_str(result["meta"].as_str().unwrap()).unwrap();
+    assert_eq!(result_meta["result_status"], "not_run_truncated");
     server.abort();
 }
 
