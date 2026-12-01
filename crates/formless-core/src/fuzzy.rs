@@ -10,6 +10,14 @@ use unicode_normalization::UnicodeNormalization;
 /// spellings share keys, without shifting highlights into a folded copy.
 pub fn fold(s: &str) -> Vec<(usize, char)> {
     let mut out = Vec::with_capacity(s.len());
+    if s.is_ascii() {
+        out.extend(
+            s.bytes()
+                .enumerate()
+                .map(|(i, byte)| (i, char::from(byte.to_ascii_lowercase()))),
+        );
+        return out;
+    }
     for (i, ch) in s.chars().enumerate() {
         out.extend(fold_char(ch).map(|c| (i, c)));
     }
