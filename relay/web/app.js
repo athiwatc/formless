@@ -2051,10 +2051,17 @@
     return lines.join("\n");
   }
   async function compareModelsCommand(arg) {
-    S.sessionCompareGeneration = (S.sessionCompareGeneration || 0) + 1;
+    const generation = S.sessionCompareGeneration = (S.sessionCompareGeneration || 0) + 1;
+    const session_id = S.current, channel = S.channel, conn = S.conn;
     const [a, b, ...rest] = (arg || "").trim().split(/\s+/);
     if (!a || !b) return note("usage: /compare-models MODEL_A MODEL_B [prompt] (no prompt: your last standalone user turn again)", true);
-    const r = await act({ type: "compare_models", session_id: S.current, models: [a, b], prompt: rest.join(" ") || null });
+    if (!(await ask({
+      title: "Compare models with tool access?",
+      text: "Each model can run tools in the same working directory. File changes, network sends, and other side effects can happen once per model.",
+      ok: "Run comparison",
+    }))) return;
+    if (generation !== S.sessionCompareGeneration || session_id !== S.current || channel !== S.channel || conn !== S.conn || !S.daemonOnline) return;
+    const r = await act({ type: "compare_models", session_id, models: [a, b], prompt: rest.join(" ") || null });
     if (r) { note("comparing " + a + " vs " + b + " in forked Sessions; each model runs tools in the shared working directory, so side effects can happen once per model; answers show here when both finish"); refreshSessions(); }
   }
   async function compareSessionsCommand(arg) {
