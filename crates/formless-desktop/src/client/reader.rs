@@ -673,6 +673,38 @@ mod tests {
             .is_err());
     }
     #[test]
+    fn interrupted_step_resolution_is_notified_but_decisions_are_not() {
+        let mut engine = watching();
+        engine
+            .receive(ServerMessage::Event(Event::StepResolved {
+                session_id: "a".into(),
+                step_id: "step".into(),
+                outcome: "interrupted".into(),
+            }))
+            .unwrap();
+        assert!(engine.updates.iter().any(|update| matches!(
+            update,
+            Update::Notice(text) if text == "Run interrupted before the pending call was decided."
+        )));
+        assert!(engine
+            .updates
+            .iter()
+            .any(|update| matches!(update, Update::SessionStatusInvalidated { .. })));
+
+        let mut engine = watching();
+        engine
+            .receive(ServerMessage::Event(Event::StepResolved {
+                session_id: "a".into(),
+                step_id: "step".into(),
+                outcome: "continue".into(),
+            }))
+            .unwrap();
+        assert!(!engine.updates.iter().any(|update| matches!(
+            update,
+            Update::Notice(text) if text.contains("interrupted before the pending call")
+        )));
+    }
+    #[test]
     fn reordered_start_after_ignored_future_frame_retires_live_and_staged_admission() {
         for staged in [false, true] {
             let (mut engine, load) = if staged { loading() } else { (watching(), 0) };

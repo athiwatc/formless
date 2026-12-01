@@ -8537,34 +8537,18 @@ impl Daemon {
             }
             if step_interrupted || cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
                 if !decisions.is_empty() {
-                    for tc in &result.tool_calls {
-                        let text = if skipped.contains(&tc.id) {
-                            "skipped: the user chose not to run this call (step mode). Continue without its result, or ask them."
-                        } else if decisions.contains_key(&tc.id) {
-                            "not run (interrupted): the Run was interrupted before this approved call started."
-                        } else {
-                            "not run (interrupted before a decision): the Run stopped before this call was approved."
-                        };
-                        let msg = self.with_store(|st| {
-                            st.append_message_meta(
-                                session_id,
-                                "tool",
-                                text,
-                                Some(Self::data_meta(
-                                    st, session_id, run_id, &tc.id, &tc.name, true, None,
-                                )?),
-                            )
-                        })?;
-                        self.broadcast(Event::MessageAppended {
-                            session_id: session_id.to_string(),
-                            message: msg,
-                        });
-                    }
+                    self.append_interrupted_step_results(
+                        session_id,
+                        run_id,
+                        &result.tool_calls,
+                        &skipped,
+                        &decisions,
+                    )?;
                     bail!("interrupted");
                 }
                 bail!("interrupted");
             }
-            let (denied, approved_calls) = self
+            let approvals = self
                 .approve_calls(
                     &cfg,
                     session_id,
@@ -8573,8 +8557,33 @@ impl Daemon {
                     Some(&skipped),
                     cancel,
                 )
-                .await?;
+                .await;
+            let (denied, approved_calls) = match approvals {
+                Ok(approvals) => approvals,
+                Err(_) if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) => {
+                    if !decisions.is_empty() {
+                        self.append_interrupted_step_results(
+                            session_id,
+                            run_id,
+                            &result.tool_calls,
+                            &skipped,
+                            &decisions,
+                        )?;
+                    }
+                    bail!("interrupted");
+                }
+                Err(error) => return Err(error),
+            };
             if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
+                if !decisions.is_empty() {
+                    self.append_interrupted_step_results(
+                        session_id,
+                        run_id,
+                        &result.tool_calls,
+                        &skipped,
+                        &decisions,
+                    )?;
+                }
                 bail!("interrupted");
             }
             // Execute the batch in parallel (isolated sandboxes).
@@ -8968,6 +8977,40 @@ impl Daemon {
         Ok(())
     }
 
+    fn append_interrupted_step_results(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        calls: &[ToolCall],
+        skipped: &std::collections::HashSet<String>,
+        decisions: &HashMap<String, String>,
+    ) -> Result<()> {
+        for tc in calls {
+            let text = if skipped.contains(&tc.id) {
+                "skipped: the user chose not to run this call (step mode). Continue without its result, or ask them."
+            } else if decisions.contains_key(&tc.id) {
+                "not run (interrupted): the Run was interrupted before this decided call started."
+            } else {
+                "not run (interrupted before a decision): the Run stopped before this call was decided."
+            };
+            let msg = self.with_store(|st| {
+                st.append_message_meta(
+                    session_id,
+                    "tool",
+                    text,
+                    Some(Self::data_meta(
+                        st, session_id, run_id, &tc.id, &tc.name, true, None,
+                    )?),
+                )
+            })?;
+            self.broadcast(Event::MessageAppended {
+                session_id: session_id.to_string(),
+                message: msg,
+            });
+        }
+        Ok(())
+    }
+
     async fn step_gate(
         &self,
         session_id: &str,
@@ -9024,8 +9067,9 @@ impl Daemon {
             };
             self.broadcast(prompt);
             let decision = tokio::select! {
-                _ = cancel.cancelled() => None,
+                biased;
                 d = rx => d.ok(),
+                _ = cancel.cancelled() => None,
             };
             if let Some((action, _)) = &decision {
                 waiting.outcome = action.clone();

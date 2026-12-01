@@ -466,6 +466,34 @@ mod tests {
         }
     }
     #[tokio::test]
+    async fn accepted_step_decisions_win_when_cancellation_is_also_ready() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let f = Fixture::new();
+        let mut events = f.subscribe();
+        for _ in 0..16 {
+            let cancel = CancellationToken::new();
+            let task = f.start(cancel.clone());
+            let id = pending(&mut events).await;
+            f.daemon
+                .handle(Request::StepDecision {
+                    step_id: id,
+                    action: "continue".into(),
+                    arguments: None,
+                })
+                .await
+                .unwrap();
+            cancel.cancel();
+            let (_, _, decisions, interrupted) = task.await.unwrap().unwrap();
+            assert_eq!(decisions.get("call").map(String::as_str), Some("continue"));
+            assert!(!interrupted);
+            assert!(matches!(
+                resolved(&mut events).await,
+                Some(ServerMessage::Event(Event::StepResolved { outcome, .. }))
+                    if outcome == "continue"
+            ));
+        }
+    }
+    #[tokio::test]
     async fn cancellation_and_owner_abort_retire_inventory_and_emit_resolution() {
         let _env = crate::credential_env::EnvGuard::isolated();
         let f = Fixture::new();
