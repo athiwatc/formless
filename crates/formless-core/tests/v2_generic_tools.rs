@@ -181,7 +181,7 @@ async fn actual_missing_source_rename_recovers_after_reading_that_source() {
     let store = Store::open(&paths.db_file()).unwrap();
     let session = store.create_session(None).unwrap().id;
     let source = directory.join("missing source.txt");
-    let destination = directory.join("destination.txt");
+    let destination = directory.join("destination folder with spaces.txt");
     let input = json!({
         "from": source.to_string_lossy().to_string(),
         "to": destination.to_string_lossy().to_string(),
@@ -201,6 +201,34 @@ async fn actual_missing_source_rename_recovers_after_reading_that_source() {
     let active = store.list_failure_signatures().unwrap().pop().unwrap();
     assert_eq!(active.error_class, "path_missing");
     assert_eq!(active.status, "active");
+    assert!(!active.message_template.contains("destination folder"));
+
+    let next_destination = directory.join("another destination with extra words.txt");
+    let repeated_error = call_named(
+        &daemon,
+        &session,
+        "signature_renamer",
+        json!({
+            "from": source.to_string_lossy().to_string(),
+            "to": next_destination.to_string_lossy().to_string(),
+            "read": false
+        }),
+    )
+    .await
+    .unwrap_err();
+    assert!(
+        repeated_error.contains(&format!(
+            "rename {} -> {}",
+            source.display(),
+            next_destination.display()
+        )),
+        "{repeated_error}"
+    );
+    let signatures = store.list_failure_signatures().unwrap();
+    assert_eq!(signatures.len(), 1, "{signatures:#?}");
+    assert_eq!(signatures[0].failures, 2);
+    assert!(!signatures[0].message_template.contains("destination"));
+    assert!(!signatures[0].example.contains("destination"));
 
     std::fs::write(&source, "restored").unwrap();
     let output = call_named(

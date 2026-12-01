@@ -135,16 +135,26 @@ fn path_identity(path: &str) -> String {
     )
 }
 
-fn path_in(error: &str) -> Option<String> {
+fn rename_parts(error: &str) -> Option<(&str, &str, &str, &str)> {
     let line = error.lines().next()?.trim_start();
-    let line = line.strip_prefix("Error: ").unwrap_or(line);
-    if let Some(rename) = line.strip_prefix("rename ") {
-        if let Some((source, _)) = rename.split_once(" -> ") {
-            let source = source.trim();
-            if !source.is_empty() {
-                return Some(source.to_string());
-            }
-        }
+    let (prefix, line) = line
+        .strip_prefix("Error: ")
+        .map_or(("", line), |line| ("Error: ", line));
+    let rename = line.strip_prefix("rename ")?;
+    let (source, destination_and_error) = rename.split_once(" -> ")?;
+    let (destination, diagnostic) = destination_and_error.split_once(": ")?;
+    let (source, destination) = (source.trim(), destination.trim());
+    (!source.is_empty() && !destination.is_empty()).then_some((
+        prefix,
+        source,
+        destination,
+        diagnostic,
+    ))
+}
+
+fn path_in(error: &str) -> Option<String> {
+    if let Some((_, source, _, _)) = rename_parts(error) {
+        return Some(source.to_string());
     }
     static PATH: OnceLock<Regex> = OnceLock::new();
     let without_urls = url_regex().replace_all(error, " ");
@@ -208,7 +218,14 @@ fn normalized_template(error: &str) -> String {
     static UUID: OnceLock<Regex> = OnceLock::new();
     static LABELLED_ID: OnceLock<Regex> = OnceLock::new();
     static NUMBER: OnceLock<Regex> = OnceLock::new();
-    let mut text = url_regex().replace_all(error, "<url>").into_owned();
+    let mut text = if let Some((prefix, _, _, diagnostic)) = rename_parts(error) {
+        let rest = error
+            .split_once('\n')
+            .map_or(String::new(), |(_, rest)| format!("\n{rest}"));
+        format!("{prefix}rename <user-path> -> <user-path>: {diagnostic}{rest}")
+    } else {
+        url_regex().replace_all(error, "<url>").into_owned()
+    };
     if let Some(path) = path_in(error) {
         text = text.replace(&path, "<user-path>");
     }
@@ -1196,14 +1213,25 @@ mod tests {
     }
 
     #[test]
-    fn missing_source_rename_diagnostic_targets_only_its_source_path() {
-        let source = "/tmp/synthetic source.txt";
-        let destination = "/tmp/synthetic destination.txt";
-        let error =
-            format!("rename {source} -> {destination}: No such file or directory (os error 2)");
-        let failure = normalize_failure(&error).unwrap();
-        assert_eq!(failure.error_class, "path_missing");
-        assert_eq!(failure.target, path_identity(source));
+    fn missing_source_rename_diagnostic_groups_and_redacts_both_spaced_paths() {
+        let source = "/tmp/synthetic source project/missing file.txt";
+        let first_destination = "/tmp/synthetic destination project/first output.txt";
+        let next_destination = "/tmp/synthetic destination project/next output.txt";
+        let first = normalize_failure(&format!(
+            "rename {source} -> {first_destination}: No such file or directory (os error 2)"
+        ))
+        .unwrap();
+        let next = normalize_failure(&format!(
+            "rename {source} -> {next_destination}: No such file or directory (os error 2)"
+        ))
+        .unwrap();
+        assert_eq!(first.error_class, "path_missing");
+        assert_eq!(first.target, path_identity(source));
+        assert_eq!(first.id, next.id);
+        assert_eq!(first.message_template, next.message_template);
+        for raw_path in [source, first_destination, next_destination] {
+            assert!(!first.message_template.contains(raw_path));
+        }
     }
 
     #[test]
