@@ -208,14 +208,23 @@ impl LiveEmitFile {
         self.bytes
     }
 
-    pub(crate) fn emit(&mut self, chunk: &str, cap: u64) -> std::result::Result<(), String> {
-        use std::io::Write;
-        if (self.bytes as u64).saturating_add(chunk.len() as u64) > cap {
+    pub(crate) fn check_limit(
+        bytes: i64,
+        chunk: &str,
+        cap: u64,
+    ) -> std::result::Result<(), String> {
+        if (bytes as u64).saturating_add(chunk.len() as u64) > cap {
             return Err(format!(
                 "emit: over the {} MB resource limit (tools.max_emit_bytes)",
                 cap >> 20
             ));
         }
+        Ok(())
+    }
+
+    pub(crate) fn emit(&mut self, chunk: &str, cap: u64) -> std::result::Result<(), String> {
+        use std::io::Write;
+        Self::check_limit(self.bytes, chunk, cap)?;
         let _live = live_emits()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);

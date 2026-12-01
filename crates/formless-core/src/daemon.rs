@@ -18946,13 +18946,12 @@ impl HostOps for NestedOps {
     }
     fn emit(&self, chunk: &str) -> std::result::Result<(), String> {
         let mut guard = self.emitted.locked();
+        let cap = self.cfg.tools.max_emit_bytes;
         if guard.is_none() {
+            crate::artifacts::LiveEmitFile::check_limit(0, chunk, cap)?;
             *guard = Some(crate::artifacts::LiveEmitFile::new(&self.artifact_dir)?);
         }
-        guard
-            .as_mut()
-            .unwrap()
-            .emit(chunk, self.cfg.tools.max_emit_bytes)
+        guard.as_mut().unwrap().emit(chunk, cap)
     }
 }
 
