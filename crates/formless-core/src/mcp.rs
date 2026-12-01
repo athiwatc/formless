@@ -1012,45 +1012,51 @@ impl Manager {
                 .into_iter()
                 .collect::<Vec<_>>();
             *configs = current;
-            if !changed.is_empty() {
-                self.config_changed.store(true, Ordering::SeqCst);
-                let mut changed_configs = self.config_changed_servers.locked();
-                let mut registry_refresh = self.registry_refresh_pending.locked();
-                let registry_retired = self.registry_refresh_retired.locked();
-                let mut last_synced = self.last_synced_configs.locked();
-                for server in &changed {
-                    let was_running = self.is_running_cached(server);
-                    changed_configs
-                        .entry(server.clone())
-                        .and_modify(|existing| *existing |= was_running)
-                        .or_insert(was_running);
-                    if cfg
-                        .servers
-                        .get(server)
-                        .is_some_and(|config| !config.disabled)
-                    {
-                        let identity = connection_config_identity(&cfg.servers[server]);
-                        if last_synced.get(server) == Some(&identity)
-                            && !registry_retired.contains(server)
-                        {
-                            registry_refresh.remove(server);
-                        } else {
-                            registry_refresh.insert(server.clone());
-                        }
-                    } else {
-                        registry_refresh.insert(server.clone());
-                        last_synced.remove(server);
-                    }
-                }
-            }
             changed
         };
         if changed_servers.is_empty() {
             return false;
         }
+
+        let cached_liveness = changed_servers
+            .iter()
+            .map(|server| (server.clone(), self.is_running_cached(server)))
+            .collect::<HashMap<_, _>>();
+        {
+            self.config_changed.store(true, Ordering::SeqCst);
+            let mut changed_configs = self.config_changed_servers.locked();
+            let mut registry_refresh = self.registry_refresh_pending.locked();
+            let registry_retired = self.registry_refresh_retired.locked();
+            let mut last_synced = self.last_synced_configs.locked();
+            for server in &changed_servers {
+                let was_running = cached_liveness[server];
+                changed_configs
+                    .entry(server.clone())
+                    .and_modify(|existing| *existing |= was_running)
+                    .or_insert(was_running);
+                if cfg
+                    .servers
+                    .get(server)
+                    .is_some_and(|config| !config.disabled)
+                {
+                    let identity = connection_config_identity(&cfg.servers[server]);
+                    if last_synced.get(server) == Some(&identity)
+                        && !registry_retired.contains(server)
+                    {
+                        registry_refresh.remove(server);
+                    } else {
+                        registry_refresh.insert(server.clone());
+                    }
+                } else {
+                    registry_refresh.insert(server.clone());
+                    last_synced.remove(server);
+                }
+            }
+        }
         let mut conns = self.conns.lock().await;
         let mut errors = self.errors.locked();
         let mut running_connections = self.running_connections.locked();
+        let mut live_after_config_change = Vec::new();
         for server in changed_servers {
             let was_running = conns.get(&server).is_some_and(|conn| conn.is_alive());
             if let Some(conn) = conns.remove(&server) {
@@ -1059,7 +1065,16 @@ impl Manager {
             running_connections.remove(&server);
             errors.remove(&server);
             if was_running {
-                if let Some(pending) = self.config_changed_servers.locked().get_mut(&server) {
+                live_after_config_change.push(server);
+            }
+        }
+        drop(running_connections);
+        drop(errors);
+        drop(conns);
+        if !live_after_config_change.is_empty() {
+            let mut changed_configs = self.config_changed_servers.locked();
+            for server in live_after_config_change {
+                if let Some(pending) = changed_configs.get_mut(&server) {
                     *pending = true;
                 }
             }
@@ -1652,6 +1667,46 @@ mod state_regression_tests {
             manager.take_config_changed_servers().get("server"),
             Some(&true)
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn concurrent_reconciliation_does_not_deadlock_liveness_or_change_tracking() {
+        let manager = Arc::new(Manager::default());
+        let mut initial = McpCfg::default();
+        initial.servers.insert(
+            "server".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url: "http://initial.example/mcp".into(),
+                ..Default::default()
+            },
+        );
+        manager.reconcile_config(&initial).await;
+        let connection = legacy_connection(true);
+        manager
+            .conns
+            .lock()
+            .await
+            .insert("server".into(), connection.clone());
+        manager
+            .running_connections
+            .locked()
+            .insert("server".into(), Arc::downgrade(&connection));
+
+        let mut first = initial.clone();
+        first.servers.get_mut("server").unwrap().url = "http://one.example/mcp".into();
+        let mut second = first.clone();
+        second.servers.get_mut("server").unwrap().url = "http://two.example/mcp".into();
+        let first_task = manager.clone();
+        let second_task = manager.clone();
+        tokio::time::timeout(std::time::Duration::from_secs(1), async move {
+            tokio::join!(
+                first_task.reconcile_config(&first),
+                second_task.reconcile_config(&second)
+            );
+        })
+        .await
+        .expect("concurrent config reconciliation timed out");
     }
 
     #[tokio::test]
