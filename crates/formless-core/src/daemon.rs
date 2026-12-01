@@ -576,27 +576,6 @@ fn copy_alias_model_data(
     }
 }
 
-fn canonical_model_stats_key(cfg: &Config, model: &str) -> String {
-    let mut targets = std::collections::BTreeSet::new();
-    for provider in std::iter::once(&cfg.provider).chain(cfg.providers.values()) {
-        if provider
-            .aliases
-            .keys()
-            .any(|alias| alias.eq_ignore_ascii_case(model))
-        {
-            targets.insert(provider.resolve_alias(model));
-        }
-    }
-    if targets.len() == 1 {
-        targets
-            .into_iter()
-            .next()
-            .unwrap_or_else(|| model.trim().into())
-    } else {
-        model.trim().into()
-    }
-}
-
 #[cfg(test)]
 mod model_alias_tests {
     use super::*;
@@ -679,22 +658,38 @@ mod model_alias_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
-    #[test]
-    fn stats_keys_canonicalize_only_unambiguous_aliases() {
+    #[tokio::test]
+    async fn list_model_stats_preserves_global_physical_keys_without_provenance() {
+        let root =
+            std::env::temp_dir().join(format!("fl-daemon-global-stats-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
         let mut cfg = Config::default();
         cfg.provider
             .aliases
             .insert("fast".into(), "real-model".into());
-        assert_eq!(canonical_model_stats_key(&cfg, "fast"), "real-model");
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        daemon
+            .with_store(|store| {
+                store.record_model_outcome("fast", true, 3)?;
+                store.record_model_outcome("real-model", false, 4)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .unwrap();
 
-        cfg.providers.insert(
-            "other".into(),
-            ProviderCfg {
-                aliases: [("fast".into(), "different-model".into())].into(),
-                ..Default::default()
-            },
-        );
-        assert_eq!(canonical_model_stats_key(&cfg, "fast"), "fast");
+        let listed = daemon
+            .handle(Request::ListModelStats { since: None })
+            .await
+            .unwrap();
+        let models = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["model"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(models, ["fast", "real-model"]);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[tokio::test]
@@ -5787,7 +5782,6 @@ impl Daemon {
                 self.with_reader(|s| s.list_proposals())?,
             )?),
             Request::ListModelStats { since } => {
-                let cfg = self.config()?;
                 let (stats, usage) = self.with_reader(|s| {
                     let stats = match since.as_deref() {
                         Some(t) => s.model_stats_since(t)?,
@@ -5797,7 +5791,7 @@ impl Daemon {
                 })?;
                 let mut stats_by_model = std::collections::BTreeMap::new();
                 for stat in stats {
-                    let model = canonical_model_stats_key(&cfg, &stat.model);
+                    let model = stat.model.trim().to_string();
                     let entry = stats_by_model.entry(model.clone()).or_insert_with(|| {
                         crate::storage::ModelStat {
                             model,
@@ -5810,8 +5804,9 @@ impl Daemon {
                 }
                 let mut usage_by_model = std::collections::BTreeMap::new();
                 for (model, counts) in usage {
-                    let model = canonical_model_stats_key(&cfg, &model);
-                    let entry = usage_by_model.entry(model).or_insert((0, 0, 0));
+                    let entry = usage_by_model
+                        .entry(model.trim().to_string())
+                        .or_insert((0, 0, 0));
                     entry.0 += counts.0;
                     entry.1 += counts.1;
                     entry.2 += counts.2;
