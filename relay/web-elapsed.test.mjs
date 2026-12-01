@@ -10,7 +10,7 @@ function fn(name) {
 }
 function fixture(language) {
   const context = vm.createContext({ uiLang: () => language, tr: value => value });
-  vm.runInContext('Date.now = () => 2000000000000;\n' + ['uiLocale', 'uiFormat', 'elapsed', 'activityText'].map(fn).join('\n'), context);
+  vm.runInContext('const RETRY_OUTCOME_GRACE_MS = 30000;\nDate.now = () => 2000000000000;\n' + ['uiLocale', 'uiFormat', 'elapsed', 'expireRetryActivity', 'activityText'].map(fn).join('\n'), context);
   return context;
 }
 
@@ -25,4 +25,51 @@ test('elapsed preserves sub-hour strings and rolls long durations into hours', (
     assert.equal(c.elapsed(2000000000000 - 3599999), '59m59s');
     assert.equal(c.elapsed(2000000000000 - 3600999), '1h00m00s');
   }
+});
+
+test('provider retry uses its deadline and clears expired activity without another event', () => {
+  const c = fixture('en');
+  c.S = { current: 's', running: new Set() };
+  c.branchSummaryEvent = () => {};
+  c.notifyFor = () => {};
+  c.scheduleEventRender = () => {};
+  c.scheduleForecast = () => {};
+  c.forecastRevision = 0;
+  c.commitReadingStream = () => {};
+  c.clearLiveText = () => {};
+  c.S.messages = [];
+  vm.runInContext(fn('onEvent'), c);
+  c.onEvent({ type: 'provider_retrying', session_id: 's', run_id: 'r', reason: 'rate limited', retry_at_ms: 2000000005000, wait_secs: 8, attempt: 2, max_attempts: 5, model: 'alternate-model' });
+  assert.equal(c.S.activity.retryAt, 2000000005000, 'the client must use the daemon deadline, not receipt time plus wait_secs');
+  assert.equal(c.activityText(c.S.activity), 'rate limited · retrying in 5s (2/5) · model alternate-model · Esc to stop');
+  vm.runInContext('Date.now = () => 2000000006000;', c);
+  assert.equal(c.activityText(c.S.activity), 'rate limited · retrying… (2/5) · model alternate-model · Esc to stop');
+  assert.equal(c.expireRetryActivity(2000000034999), false);
+  assert.equal(c.expireRetryActivity(2000000035000), true);
+  assert.equal(c.S.activity, null);
+
+  c.onEvent({ type: 'provider_retrying', session_id: 's', run_id: 'r', reason: 'rate limited', retry_at_ms: 0, wait_secs: 8, attempt: 1, max_attempts: 5 });
+  assert.equal(c.S.activity.retryAt, 2000000014000, 'legacy events must fall back to wait_secs');
+  c.onEvent({ type: 'message_complete', session_id: 's', run_id: 'r', message: { id: 'm', seq: 1, role: 'assistant', content: 'complete without a delta' } });
+  assert.equal(c.S.activity, null, 'a completed provider outcome clears retry activity without a delta');
+});
+
+test('session reload restores the snapshot retry unless a provider outcome arrives during the read', () => {
+  const c = fixture('en');
+  c.S = { current: 's', running: new Set(), messages: [] };
+  c.branchSummaryEvent = () => {};
+  c.notifyFor = () => {};
+  c.scheduleEventRender = () => {};
+  c.scheduleForecast = () => {};
+  c.forecastRevision = 0;
+  c.commitReadingStream = () => {};
+  c.clearLiveText = () => {};
+  vm.runInContext(fn('onEvent') + '\n' + fn('snapshotRetryActivity'), c);
+  const serverRetry = { type: 'provider_retrying', session_id: 's', run_id: 'r', retry_at_ms: 2000000005000, wait_secs: 8, model: 'alternate-model' };
+  const snapshot = { id: 's', events: [], retrying: undefined };
+  c.S.sessionSnapshot = snapshot;
+  assert.equal(c.snapshotRetryActivity(snapshot, { provider_retrying: serverRetry }), serverRetry);
+  c.onEvent({ type: 'message_complete', session_id: 's', run_id: 'r', message: { id: 'm', seq: 1, role: 'assistant', content: 'done' } });
+  assert.equal(c.snapshotRetryActivity(snapshot, { provider_retrying: serverRetry }), null);
+  c.S.sessionSnapshot = null;
 });

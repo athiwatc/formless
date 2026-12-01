@@ -7,7 +7,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ProviderCfg;
@@ -939,7 +939,11 @@ pub struct RetryNotice {
     /// Short reason: "rate limited", "server error 503", "connection
     /// failed", "stream dropped".
     pub reason: String,
+    /// Model whose request is about to be retried.
+    pub model: String,
     pub wait: Duration,
+    /// Absolute retry deadline in Unix milliseconds.
+    pub retry_at_ms: u64,
     /// 1-based number of the retry about to be made.
     pub attempt: usize,
     pub max_attempts: usize,
@@ -2131,12 +2135,25 @@ impl Provider {
     }
 
     /// Tell the hook, then wait before retry `attempt` (0-based).
-    async fn retry_wait(&self, attempt: usize, server_wait: Option<Duration>, reason: String) {
+    async fn retry_wait(
+        &self,
+        attempt: usize,
+        model: &str,
+        server_wait: Option<Duration>,
+        reason: String,
+    ) {
         let wait = self.backoff(attempt, server_wait);
         if let Some(hook) = &self.on_retry {
+            let retry_at_ms = SystemTime::now()
+                .checked_add(wait)
+                .and_then(|deadline| deadline.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+                .unwrap_or(u64::MAX);
             hook(RetryNotice {
                 reason,
+                model: model.to_string(),
                 wait,
+                retry_at_ms,
                 attempt: attempt + 1,
                 max_attempts: self.cfg.max_retries,
             });
@@ -3202,7 +3219,7 @@ impl Provider {
                     break 'attempts;
                 }
                 if attempt < self.cfg.max_retries {
-                    self.retry_wait(attempt, server_wait, reason).await;
+                    self.retry_wait(attempt, model, server_wait, reason).await;
                 }
                 attempt += 1;
             }
@@ -3463,7 +3480,7 @@ impl Provider {
                                 }
                                 tokio::select! {
                                     _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                                    _ = self.retry_wait(attempt, None, "stream dropped".into()) => {}
+                                    _ = self.retry_wait(attempt, &model_used, None, "stream dropped".into()) => {}
                                 }
                                 attempt += 1;
                                 continue 'request;
@@ -3548,7 +3565,7 @@ impl Provider {
                                         if retryable && nothing_streamed && attempt < self.cfg.max_retries {
                                             tokio::select! {
                                                 _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                                                _ = self.retry_wait(attempt, None, "provider error".into()) => {}
+                                                _ = self.retry_wait(attempt, &model_used, None, "provider error".into()) => {}
                                             }
                                             attempt += 1;
                                             continue 'request;
@@ -3927,7 +3944,7 @@ impl Provider {
                     }
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                        _ = self.retry_wait(attempt, None, reason.to_string()) => {}
+                        _ = self.retry_wait(attempt, &model_used, None, reason.to_string()) => {}
                     }
                     attempt += 1;
                     continue;

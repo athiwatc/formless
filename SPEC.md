@@ -624,10 +624,16 @@ than growing the map or losing an in-flight probe.
 - 429 / 5xx / dropped stream: automatic retry with exponential backoff,
   bounded (default 5 attempts). Exhaustion ⇒ the Run **pauses** and the error
   is surfaced in the TUI; a Run never silently fails.
-  Before each wait the daemon sends `ProviderRetrying {reason, wait_secs,
-  attempt, max_attempts}`, and the TUI and web activity line count it down
-  (`rate limited · retrying in 8s (2/5) · Esc to stop`); Esc interrupts
-  the Run, including a wait in progress.
+  Before each wait the daemon sends `ProviderRetrying` with an absolute
+  `retry_at_ms` deadline, the retrying `model`, and `attempt` of
+  `max_attempts` for that model (`wait_secs` remains for older clients). The
+  TUI and web count down to the deadline, name the model, show `retrying…`
+  for at most 30 seconds after expiry, and clear it on the next provider
+  outcome (`rate limited · retrying in 8s (2/5) · model gpt-4o · Esc to stop`);
+  `GetSession` includes the current retry event while a Run is active, so a
+  reconnect restores the same deadline and model; the daemon clears that
+  snapshot on the next provider outcome. Esc interrupts the Run, including a
+  wait in progress.
   Re-sending a dropped stream starts fresh assembly state for that attempt:
   content, reasoning, tool calls and their fragment modes, Responses call
   indexes, partial SSE fields, usage, truncation and stop reasons are discarded
