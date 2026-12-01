@@ -437,20 +437,24 @@ impl Store {
             let mut decision_id = None;
             for (id, payload) in rows {
                 let mut decision: serde_json::Value = serde_json::from_str(&payload)?;
-                let matches_task = match decision["task_id"].as_str() {
-                    Some(decision_task_id) => Some(decision_task_id) == task_id,
-                    None => match record.task_ids.as_slice() {
-                        [] => task_id.is_none(),
-                        [primary_task_id] => {
-                            decision["task_id"] = serde_json::json!(primary_task_id);
-                            self.ex(
-                                "UPDATE routing_decisions SET payload=?2 WHERE id=?1",
-                                params![id, serde_json::to_string(&decision)?],
-                            )?;
-                            true
-                        }
-                        _ => false,
-                    },
+                let matches_task = if record.resource_only {
+                    false
+                } else {
+                    match decision["task_id"].as_str() {
+                        Some(decision_task_id) => Some(decision_task_id) == task_id,
+                        None => match record.task_ids.as_slice() {
+                            [] => task_id.is_none(),
+                            [primary_task_id] => {
+                                decision["task_id"] = serde_json::json!(primary_task_id);
+                                self.ex(
+                                    "UPDATE routing_decisions SET payload=?2 WHERE id=?1",
+                                    params![id, serde_json::to_string(&decision)?],
+                                )?;
+                                true
+                            }
+                            _ => false,
+                        },
+                    }
                 };
                 if matches_task {
                     decision_id = Some(id);
@@ -1582,6 +1586,55 @@ mod tests {
             .unwrap();
         assert_eq!(second["picked"], "backup");
         assert_eq!(second["served_model"], "backup");
+    }
+
+    #[test]
+    fn resource_only_compaction_receipt_does_not_claim_primary_decision() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        store
+            .record_routing_decision(
+                Some(&session.id),
+                Some(&run_id),
+                serde_json::json!({"kind":"role:primary","picked":"primary","task_id":"root-task","candidates":[]}),
+            )
+            .unwrap();
+        let cfg = crate::Config::default();
+        let primary = identity(&cfg, "primary");
+        store
+            .record_routing(&[Receipt::Call(Record {
+                id: "resource-only-compaction-failure".into(),
+                session_id: Some(session.id.clone()),
+                run_id: Some(run_id),
+                outcome: Outcome::Neutral(Neutral::Server),
+                attempts: vec![AttemptRecord {
+                    id: "compaction-failed-attempt".into(),
+                    identity: primary,
+                    sent: true,
+                    status: Some(503),
+                    neutral: Some(Neutral::Server),
+                    usage: None,
+                    response_complete: false,
+                }],
+                task_ids: vec!["root-task".into()],
+                resource_only: true,
+                truncated: false,
+                started_at_ms: 1,
+                finished_at_ms: 2,
+                elapsed_ms: Some(1),
+            })])
+            .unwrap();
+
+        let decision = store
+            .routing_decisions(10)
+            .unwrap()
+            .into_iter()
+            .find(|entry| entry["kind"] == "role:primary")
+            .unwrap();
+        assert!(decision["served_model"].is_null());
+        assert!(decision["failover"].is_null());
+        assert!(decision["error_class"].is_null());
     }
 
     #[test]
