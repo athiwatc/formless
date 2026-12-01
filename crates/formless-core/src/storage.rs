@@ -2795,6 +2795,66 @@ impl Store {
         Ok(rows)
     }
 
+    fn purge_failure_signature_session_data(&self, session_id: &str) -> Result<()> {
+        self.ex(
+            "DELETE FROM failure_signature_events WHERE session_id=?1",
+            params![session_id],
+        )?;
+        self.ex(
+            "DELETE FROM failure_signature_events AS event
+             WHERE event.outcome='recovery' AND NOT EXISTS(
+               SELECT 1 FROM failure_signature_events failure
+               WHERE failure.signature_id=event.signature_id
+                 AND failure.tool_id=event.tool_id AND failure.outcome='failure')",
+            [],
+        )?;
+        self.ex(
+            "DELETE FROM failure_signature_targets AS target
+             WHERE NOT EXISTS(
+               SELECT 1 FROM failure_signature_events event
+               WHERE event.signature_id=target.signature_id
+                 AND event.tool_id=target.tool_id AND event.outcome='failure')",
+            [],
+        )?;
+        self.ex(
+            "UPDATE failure_signature_targets AS target
+             SET first_seen=(SELECT MIN(event.created_at) FROM failure_signature_events event
+                             WHERE event.signature_id=target.signature_id AND event.tool_id=target.tool_id
+                               AND event.outcome='failure'),
+                 tool_name=(SELECT event.tool_name FROM failure_signature_events event
+                            WHERE event.signature_id=target.signature_id AND event.tool_id=target.tool_id
+                              AND event.outcome='failure' ORDER BY event.created_at DESC,event.id DESC LIMIT 1),
+                 last_failed_at=(SELECT MAX(event.created_at) FROM failure_signature_events event
+                                 WHERE event.signature_id=target.signature_id AND event.tool_id=target.tool_id
+                                   AND event.outcome='failure'),
+                 cleared_at=(SELECT CASE WHEN event.outcome='recovery' THEN event.created_at ELSE NULL END
+                             FROM failure_signature_events event
+                             WHERE event.signature_id=target.signature_id AND event.tool_id=target.tool_id
+                             ORDER BY event.created_at DESC,event.id DESC LIMIT 1)
+             WHERE EXISTS(SELECT 1 FROM failure_signature_events event
+                          WHERE event.signature_id=target.signature_id AND event.tool_id=target.tool_id
+                            AND event.outcome='failure')",
+            [],
+        )?;
+        self.ex(
+            "UPDATE failure_signatures AS signature
+             SET first_seen=(SELECT MIN(event.created_at) FROM failure_signature_events event
+                             WHERE event.signature_id=signature.id AND event.outcome='failure'),
+                 last_seen=(SELECT MAX(event.created_at) FROM failure_signature_events event
+                            WHERE event.signature_id=signature.id AND event.outcome='failure')
+             WHERE EXISTS(SELECT 1 FROM failure_signature_events event
+                          WHERE event.signature_id=signature.id AND event.outcome='failure')",
+            [],
+        )?;
+        self.ex(
+            "DELETE FROM failure_signatures AS signature
+             WHERE NOT EXISTS(SELECT 1 FROM failure_signature_events event
+                              WHERE event.signature_id=signature.id AND event.outcome='failure')",
+            [],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn topic_session_family(&self, id: &str) -> Result<Vec<String>> {
         let descendants = self
             .conn
@@ -2817,6 +2877,7 @@ impl Store {
             let descendants=st.topic_session_family(id)?;
             let mut deleted=false;
             for session_id in descendants {
+                st.purge_failure_signature_session_data(&session_id)?;
                 st.ex("DELETE FROM topics WHERE source_session_id=?1 AND status IN ('pending_approval','rejected')",params![session_id])?;
                 st.ex("DELETE FROM run_files WHERE session_id=?1 OR run_id IN (SELECT id FROM runs WHERE session_id=?1)", params![session_id])?;
                 st.ex("DELETE FROM run_recaps WHERE session_id=?1 OR run_id IN (SELECT id FROM runs WHERE session_id=?1)",params![session_id])?;

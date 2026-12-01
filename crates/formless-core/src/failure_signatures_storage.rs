@@ -1113,6 +1113,74 @@ mod tests {
     }
 
     #[test]
+    fn deleting_a_session_purges_only_its_signature_history_and_recomputes_state() {
+        let store = Store::open_in_memory().unwrap();
+        add_tool(&store, "tool-a", "reader", &["net:api.example.test"]);
+        let session_a = store.create_session(None).unwrap().id;
+        let session_b = store.create_session(None).unwrap().id;
+        record(
+            &store,
+            "tool-a",
+            &session_a,
+            "failure",
+            "{}",
+            "HTTP 403 for https://api.example.test/items",
+        );
+        record(
+            &store,
+            "tool-a",
+            &session_b,
+            "failure",
+            "{}",
+            "HTTP 403 for https://api.example.test/items",
+        );
+        record(
+            &store,
+            "tool-a",
+            &session_a,
+            "failure",
+            "{}",
+            "TypeError: only in the deleted session",
+        );
+        let shared_id = store
+            .list_failure_signatures()
+            .unwrap()
+            .into_iter()
+            .find(|signature| signature.error_class == "http_403")
+            .unwrap()
+            .id;
+        record_success(
+            &store,
+            "tool-a",
+            &session_a,
+            &[observed("host", "https://api.example.test/items")],
+        );
+        assert_eq!(
+            store
+                .list_failure_signatures()
+                .unwrap()
+                .iter()
+                .find(|signature| signature.id == shared_id)
+                .unwrap()
+                .status,
+            "cleared"
+        );
+
+        assert!(store.delete_session(&session_a).unwrap());
+        let signatures = store.list_failure_signatures().unwrap();
+        assert_eq!(signatures.len(), 1);
+        let shared = &signatures[0];
+        assert_eq!(shared.id, shared_id);
+        assert_eq!(shared.failures, 1);
+        assert_eq!(shared.affected_sessions, vec![session_b.clone()]);
+        assert_eq!(shared.affected_tools[0].status, "active");
+        let history = store.failure_signature_invocations(&shared_id).unwrap();
+        assert_eq!(history.len(), 1);
+        assert_eq!(history[0].session_id.as_deref(), Some(session_b.as_str()));
+        assert_eq!(history[0].outcome, "failure");
+    }
+
+    #[test]
     fn environmental_holds_expire_without_clearing_and_code_errors_do_not_hold() {
         let store = Store::open_in_memory().unwrap();
         add_tool(&store, "tool-a", "one", &["net:api.example.test"]);
