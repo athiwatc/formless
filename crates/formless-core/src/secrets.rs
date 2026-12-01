@@ -317,26 +317,53 @@ pub fn redact(text: &str) -> (String, Option<&'static str>) {
     (result, kind)
 }
 
-fn decoded_json_secret(value: &serde_json::Value) -> Option<&'static str> {
-    match value {
-        serde_json::Value::String(text) => scan(text),
-        serde_json::Value::Array(values) => values.iter().find_map(decoded_json_secret),
-        serde_json::Value::Object(values) => values
-            .iter()
-            .find_map(|(key, value)| scan(key).or_else(|| decoded_json_secret(value))),
-        _ => None,
+fn redact_json_strings(text: &str) -> (String, Option<&'static str>) {
+    let bytes = text.as_bytes();
+    let mut output = String::with_capacity(text.len());
+    let mut copied_until = 0;
+    let mut index = 0;
+    let mut kind = None;
+    while index < bytes.len() {
+        if bytes[index] != b'"' {
+            index += 1;
+            continue;
+        }
+        let start = index;
+        index += 1;
+        while index < bytes.len() {
+            match bytes[index] {
+                b'\\' => index = (index + 2).min(bytes.len()),
+                b'"' => {
+                    index += 1;
+                    break;
+                }
+                _ => index += 1,
+            }
+        }
+        let end = index;
+        if bytes.get(end.saturating_sub(1)) != Some(&b'"') {
+            break;
+        }
+        if let Ok(value) = serde_json::from_str::<String>(&text[start..end]) {
+            if let Some(secret_kind) = scan(&value) {
+                output.push_str(&text[copied_until..start]);
+                output.push_str(r#""[REDACTED]""#);
+                copied_until = end;
+                kind.get_or_insert(secret_kind);
+            }
+        }
     }
+    output.push_str(&text[copied_until..]);
+    (output, kind)
 }
 
 pub fn redact_json(text: &str) -> (String, Option<&'static str>) {
     let (redacted, kind) = redact(text);
-    let decoded_kind = serde_json::from_str::<serde_json::Value>(text)
-        .ok()
-        .and_then(|value| decoded_json_secret(&value));
-    match decoded_kind {
-        Some(kind) => (MARK.into(), Some(kind)),
-        None => (redacted, kind),
+    if serde_json::from_str::<serde_json::Value>(text).is_err() {
+        return (redacted, kind);
     }
+    let (redacted_strings, string_kind) = redact_json_strings(&redacted);
+    (redacted_strings, string_kind.or(kind))
 }
 
 /// The kind of the first secret in `text`, if any.
@@ -373,10 +400,13 @@ mod tests {
 
     #[test]
     fn json_unicode_escapes_are_scanned_without_rewriting_integer_text() {
-        let escaped = r#"{"payload":"\u0067hp_abcdefghijklmnopqrstuvwxyz0123456789","wide":9007199254740993}"#;
+        let escaped = r#"{"payload":"\u0067hp_abcdefghijklmnopqrstuvwxyz0123456789","safe":"keep","wide":9007199254740993}"#;
         assert_eq!(
             redact_json(escaped),
-            ("[REDACTED]".into(), Some("GitHub token"))
+            (
+                r#"{"payload":"[REDACTED]","safe":"keep","wide":9007199254740993}"#.into(),
+                Some("GitHub token")
+            )
         );
 
         let wide = r#"{"wide":9007199254740993}"#;
