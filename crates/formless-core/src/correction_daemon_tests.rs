@@ -816,6 +816,8 @@ async fn background_subagent_script_wrapper_waits_for_parent_completion() {
     let first_gate = release_first.clone();
     let second_started = Arc::new(tokio::sync::Notify::new());
     let second_signal = second_started.clone();
+    let release_second = Arc::new(tokio::sync::Notify::new());
+    let second_gate = release_second.clone();
     let script_args = json!({
         "code": "return await tools.background_child({n: 7});",
         "uses": ["background_child"]
@@ -828,13 +830,14 @@ async fn background_subagent_script_wrapper_waits_for_parent_completion() {
             let script_args = script_args.clone();
             let first_gate = first_gate.clone();
             let second_signal = second_signal.clone();
+            let second_gate = second_gate.clone();
             async move {
                 let reply = if index == 0 {
                     first_gate.notified().await;
                     json!({"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"background-script-call","type":"function","function":{"name":"run_script","arguments":script_args}}]},"finish_reason":"tool_calls"}]})
                 } else {
                     second_signal.notify_one();
-                    tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                    second_gate.notified().await;
                     json!({"choices":[{"index":0,"delta":{"content":"finished"},"finish_reason":"stop"}]})
                 };
                 (
@@ -980,6 +983,7 @@ async fn background_subagent_script_wrapper_waits_for_parent_completion() {
         still_waiting,
         "nested wrapper must survive until its parent finishes"
     );
+    release_second.notify_one();
 
     let (result, ok) = f
         .daemon
