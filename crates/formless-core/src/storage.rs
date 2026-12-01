@@ -205,6 +205,19 @@ fn capability_family(capability: &str) -> Option<&str> {
     .then_some(family)
 }
 
+fn net_scope_has_private_address_exception(capability: &str) -> bool {
+    if capability == "net" {
+        return true;
+    }
+    let Some(scope) = capability.strip_prefix("net:") else {
+        return false;
+    };
+    let Some((host, _)) = net_scope_parts(scope) else {
+        return true;
+    };
+    host.contains('*') || host.contains('/')
+}
+
 fn capability_scope_covers(grant: &str, observed: &str) -> bool {
     if grant == observed {
         return true;
@@ -673,6 +686,57 @@ fn capability_audit_does_not_conflate_bound_and_sibling_scopes() {
         ]
     );
     assert!(caps.covers(&Capabilities::parse(audit.suggested_narrowing.as_ref().unwrap()).unwrap()));
+}
+
+#[cfg(test)]
+#[test]
+fn broad_network_narrowing_keeps_private_address_authority_unchanged() {
+    let store = Store::open_in_memory().unwrap();
+    for network in ["net", "net:*.example.com"] {
+        let caps = Capabilities::parse(&[network.into(), "fs:read:/tmp/root".into()]).unwrap();
+        let (tool, version) = store
+            .create_tool_version(
+                &format!("audit_{network}_fixture"),
+                "",
+                "{}",
+                "{}",
+                "",
+                &caps,
+                64,
+                "test",
+            )
+            .unwrap();
+        let invocation = store
+            .start_invocation(&tool.id, version, None, None, None, "{}")
+            .unwrap();
+        store
+            .set_invocation_capability_evidence(
+                &invocation,
+                &[
+                    (network.into(), network.into()),
+                    ("fs:read:/tmp/root".into(), "fs:read:/tmp/root".into()),
+                ],
+                &[
+                    "net:api.example.com:443".into(),
+                    "fs:read:/tmp/root/file".into(),
+                ],
+                true,
+            )
+            .unwrap();
+        store
+            .finish_invocation(&invocation, &tool.id, "success", "", "{}", "", 1, 100)
+            .unwrap();
+
+        let proposal = store
+            .capability_audit(&tool.id, version, &caps.to_specs(), 30)
+            .unwrap()
+            .suggested_narrowing
+            .unwrap();
+        assert!(proposal.contains(&network.to_string()), "{proposal:?}");
+        assert!(proposal.contains(&"fs:read:/tmp/root/file".to_string()));
+        assert!(!proposal.contains(&"net:api.example.com:443".to_string()));
+        assert!(caps.covers(&Capabilities::parse(&proposal).unwrap()));
+    }
 }
 
 #[cfg(test)]
@@ -7306,7 +7370,10 @@ impl Store {
                 let input_bound = Capabilities::parse(std::slice::from_ref(capability))
                     .map(|capabilities| capabilities.has_bindings())
                     .unwrap_or(false);
-                if input_bound || capability_family(capability).is_none() {
+                if input_bound
+                    || net_scope_has_private_address_exception(capability)
+                    || capability_family(capability).is_none()
+                {
                     suggested.insert(capability.clone());
                 } else if let Some(entry) = entries.get(capability) {
                     suggested.extend(entry.exercised.iter().cloned());
