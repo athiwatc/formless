@@ -47,6 +47,30 @@ test('switching to a running session without retry state clears the previous cou
   assert.ok(c.S.running.has('new-session'));
   assert.equal(c.S.activity,null);
 });
+test('compaction during session reload suppresses only its completed retry and preserves a newer live retry',async()=>{
+  const retry=(run,model)=>({type:'provider_retrying',session_id:'s',run_id:run,reason:'rate limited',retry_at_ms:2000000005000,wait_secs:8,attempt:2,max_attempts:5,model});
+  const first=setup(),wait=deferred();first.c.act=()=>wait.promise;
+  first.c.truncate=value=>value;
+  first.c.expireRetryActivity=()=>{};
+  const loading=first.c.openSession('s');
+  first.c.onEvent({type:'compaction_notice',session_id:'s',run_id:'r1',summary_preview:'done'});
+  wait.resolve({...snapshot('r1'),running:true,latest_run:{run_id:'r1',status:'running'},provider_retrying:retry('r1','alternate-model')});
+  await loading;
+  assert.notEqual(first.c.S.activity?.runId,'r1');
+  assert.notEqual(first.c.S.activity?.model,'alternate-model');
+
+  const second=setup(),next=deferred();second.c.act=()=>next.promise;
+  second.c.truncate=value=>value;
+  second.c.RETRY_OUTCOME_GRACE_MS=30000;
+  second.c.expireRetryActivity=()=>{};
+  const nextLoading=second.c.openSession('s');
+  second.c.onEvent({type:'compaction_notice',session_id:'s',run_id:'r1',summary_preview:'done'});
+  second.c.onEvent(retry('r2','latest-model'));
+  next.resolve({...snapshot('r1'),running:true,latest_run:{run_id:'r1',status:'running'},provider_retrying:retry('r1','alternate-model')});
+  await nextLoading;
+  assert.equal(second.c.S.activity?.runId,'r2');
+  assert.equal(second.c.S.activity?.model,'latest-model');
+});
 test('snapshot races preserve newest plan and recap without replaying or duplicate rendering',async()=>{
   const{c,renders}=setup(),wait=deferred();c.act=()=>wait.promise;
   const loading=c.openSession('s');

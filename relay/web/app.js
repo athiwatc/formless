@@ -8921,7 +8921,7 @@
     S.current = id;
     renderSessions();
     S.sessionLoad = { id, status: "pending" };
-    const snapshot = S.sessionSnapshot = { id, events: [], retrying: undefined };
+    const snapshot = S.sessionSnapshot = { id, events: [], retrying: undefined, completedCompactionRuns: new Set() };
     S.messages = [];
     if (!sameSession) {
       clearLiveText();
@@ -9017,7 +9017,9 @@
     void flushOutbox();
   }
   function snapshotRetryActivity(snapshot, result) {
-    return snapshot.retrying === undefined ? result.provider_retrying : snapshot.retrying;
+    if (snapshot.retrying !== undefined) return snapshot.retrying;
+    const retrying = result.provider_retrying;
+    return retrying?.run_id && snapshot.completedCompactionRuns?.has(retrying.run_id) ? null : retrying;
   }
   async function newSession() {
     const s = await act({ type: "create_session", name: null });
@@ -10084,7 +10086,11 @@
     if (S.sessionSnapshot && ev.session_id === S.sessionSnapshot.id) {
       if (ev.type === "provider_retrying") S.sessionSnapshot.retrying = ev;
       else if (ev.type === "compaction_notice") {
-        if (ev.run_id && S.sessionSnapshot.retrying?.run_id === ev.run_id) S.sessionSnapshot.retrying = null;
+        if (ev.run_id) {
+          if (!S.sessionSnapshot.completedCompactionRuns) S.sessionSnapshot.completedCompactionRuns = new Set();
+          S.sessionSnapshot.completedCompactionRuns.add(ev.run_id);
+          if (S.sessionSnapshot.retrying?.run_id === ev.run_id) S.sessionSnapshot.retrying = null;
+        }
       } else if (["run_started", "run_finished", "run_paused", "message_appended", "message_complete", "message_delta", "reasoning_delta", "stream_restarted", "tool_call_started", "tool_call_finished"].includes(ev.type)
         && !(ev.type === "message_appended" && ev.message?.role !== "assistant")) S.sessionSnapshot.retrying = null;
     }

@@ -5474,6 +5474,11 @@ source; online URLs remain on `main`.
 - Compaction is **visible** (notice in chat; checkpoint shown in Session
   detail) — never silent — and persisted in SQLite so resumed Sessions
   continue exactly.
+- `CompactionNotice.run_id` identifies the Run only when a run-bound
+  daemon-side summarizer succeeds, including a daemon-side fallback after
+  server-side compaction fails. It is absent for detached/manual compaction
+  and successful server-side compaction. Clients clear retry activity only
+  when this ID matches the retry's Run.
 
 ## 12. CLI
 

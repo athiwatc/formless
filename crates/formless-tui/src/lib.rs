@@ -2173,7 +2173,7 @@ struct App {
     run_state_revision: u64,
     run_state_reads: HashMap<u64, (String, u64)>,
     retry_activity_revision: u64,
-    retry_activity_reads: HashMap<u64, (String, u64)>,
+    retry_activity_reads: HashMap<u64, (String, u64, HashSet<String>)>,
     /// The agent's checklist (`update_plan`), pinned under the chat.
     plan: Vec<formless_protocol::PlanItem>,
     plan_state: Option<formless_protocol::PlanState>,
@@ -2780,14 +2780,23 @@ impl App {
         }
     }
 
-    fn restore_retry_snapshot(&mut self, result: &serde_json::Value, session_id: &str) {
+    fn restore_retry_snapshot(
+        &mut self,
+        result: &serde_json::Value,
+        session_id: &str,
+        completed_compaction_runs: &HashSet<String>,
+    ) {
         if result["running"] != true {
             return;
         }
         let Ok(event) = serde_json::from_value::<Event>(result["provider_retrying"].clone()) else {
             return;
         };
-        if matches!(&event, Event::ProviderRetrying { session_id: sid, .. } if sid == session_id) {
+        if matches!(
+            &event,
+            Event::ProviderRetrying { session_id: sid, run_id, .. }
+                if sid == session_id && !completed_compaction_runs.contains(run_id)
+        ) {
             self.on_event(event);
         }
     }
@@ -2823,6 +2832,17 @@ impl App {
             return;
         };
         let events = std::mem::take(&mut self.reconnect_events);
+        let completed_compaction_runs: HashSet<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::CompactionNotice {
+                    session_id: sid,
+                    run_id: Some(run_id),
+                    ..
+                } if sid == &session_id => Some(run_id.clone()),
+                _ => None,
+            })
+            .collect();
         let mut plan_state: Option<formless_protocol::PlanState> =
             serde_json::from_value(result["plan_state"].clone()).ok();
         let mut latest_run = result["latest_run"]["run_id"].as_str().map(str::to_string);
@@ -2978,7 +2998,7 @@ impl App {
         self.clear_attention();
         self.finish_reconnect();
         if running && restore_retry {
-            self.restore_retry_snapshot(&result, &session_id);
+            self.restore_retry_snapshot(&result, &session_id, &completed_compaction_runs);
         }
         if running && self.activity.is_none() {
             self.set_activity("working");
@@ -3088,7 +3108,7 @@ impl App {
             };
             let retry_activity_read = match &req {
                 Request::GetSession { id } if matches!(kind, Pending::GetSession) => {
-                    Some((id.clone(), self.retry_activity_revision))
+                    Some((id.clone(), self.retry_activity_revision, HashSet::new()))
                 }
                 _ => None,
             };
@@ -5432,7 +5452,7 @@ impl App {
                                 .as_ref()
                                 .is_none_or(|(_, revision)| *revision == self.run_state_revision);
                             let restore_retry =
-                                retry_activity_read.as_ref().is_none_or(|(_, revision)| {
+                                retry_activity_read.as_ref().is_none_or(|(_, revision, _)| {
                                     *revision == self.retry_activity_revision
                                 });
                             if restore_state {
@@ -5440,7 +5460,16 @@ impl App {
                             }
                             if restore_retry {
                                 let session_id = self.current.clone().unwrap_or_default();
-                                self.restore_retry_snapshot(&result, &session_id);
+                                let completed_compaction_runs = retry_activity_read
+                                    .as_ref()
+                                    .map_or_else(HashSet::new, |(_, _, completed)| {
+                                        completed.clone()
+                                    });
+                                self.restore_retry_snapshot(
+                                    &result,
+                                    &session_id,
+                                    &completed_compaction_runs,
+                                );
                             }
                             if let Some(msgs) = result.get("messages").cloned() {
                                 if let Ok(v) = serde_json::from_value::<Vec<MessageInfo>>(msgs) {
@@ -6140,6 +6169,18 @@ impl App {
     }
 
     fn on_event(&mut self, ev: Event) {
+        if let Event::CompactionNotice {
+            session_id,
+            run_id: Some(run_id),
+            ..
+        } = &ev
+        {
+            for (read_session, _, completed_runs) in self.retry_activity_reads.values_mut() {
+                if read_session == session_id {
+                    completed_runs.insert(run_id.clone());
+                }
+            }
+        }
         let retry_activity_session = match &ev {
             Event::ProviderRetrying { session_id, .. }
             | Event::RunStarted { session_id, .. }
@@ -22350,6 +22391,108 @@ mod tests {
         let text = app.activity_text().unwrap();
         assert!(text.contains("model latest-model"), "{text}");
         assert!(!text.contains("model alternate-model"), "{text}");
+    }
+
+    #[test]
+    fn reconnect_snapshot_filters_compaction_completed_retry_and_keeps_newer_retry() {
+        let begin_reconnect = |app: &mut App| {
+            let (client, _) = DaemonClient::recording();
+            app.current = Some("s1".into());
+            app.client = Some(client);
+            app.offline = Some((Instant::now(), Instant::now()));
+            app.begin_reconnect_snapshot();
+            app.reconnect_request.as_ref().unwrap().0
+        };
+
+        let mut app = test_app();
+        let request = begin_reconnect(&mut app);
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
+            summary_preview: "done".into(),
+        });
+        let mut snapshot = reconnect_snapshot(true, vec![]);
+        snapshot["provider_retrying"] = serde_json::to_value(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: 2_000_000_005_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        })
+        .unwrap();
+        app.apply_reconnect_snapshot(request, snapshot);
+        assert!(app
+            .activity
+            .as_ref()
+            .is_none_or(|activity| activity.retry.is_none()));
+
+        let mut app = test_app();
+        let request = begin_reconnect(&mut app);
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
+            summary_preview: "done".into(),
+        });
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r2".into(),
+            reason: "temporary error".into(),
+            wait_secs: 20,
+            retry_at_ms: 2_000_000_005_000,
+            model: "latest-model".into(),
+            attempt: 1,
+            max_attempts: 5,
+        });
+        let mut snapshot = reconnect_snapshot(true, vec![]);
+        snapshot["provider_retrying"] = serde_json::to_value(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: 2_000_000_005_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        })
+        .unwrap();
+        app.apply_reconnect_snapshot(request, snapshot);
+        let text = app.activity_text().unwrap();
+        assert!(text.contains("model latest-model"), "{text}");
+        assert!(!text.contains("model alternate-model"), "{text}");
+    }
+
+    #[test]
+    fn compaction_completion_is_retained_for_pending_session_snapshot_reads() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        let (client, _) = DaemonClient::recording();
+        app.client = Some(client);
+        app.request(Pending::GetSession, Request::GetSession { id: "s1".into() });
+        let request_id = *app.retry_activity_reads.keys().next().unwrap();
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
+            summary_preview: "done".into(),
+        });
+        let completed_runs = app.retry_activity_reads[&request_id].2.clone();
+        let snapshot = serde_json::json!({
+            "running": true,
+            "provider_retrying": Event::ProviderRetrying {
+                session_id: "s1".into(),
+                run_id: "r1".into(),
+                reason: "rate limited".into(),
+                wait_secs: 20,
+                retry_at_ms: 2_000_000_005_000,
+                model: "alternate-model".into(),
+                attempt: 2,
+                max_attempts: 5,
+            },
+        });
+        app.restore_retry_snapshot(&snapshot, "s1", &completed_runs);
+        assert!(app.activity.is_none());
     }
 
     #[test]
