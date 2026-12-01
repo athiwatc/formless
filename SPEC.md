@@ -4625,7 +4625,14 @@ run_tool = "network_policy"     # a registry Tool, or…
   model. `formless naming remove --all` removes those files for every
   supported naming model. Removal respects the same lock as downloads and
   model loading. If `naming.auto_download` is enabled, a future naming attempt
-  can fetch the configured model again.
+  can fetch the configured model again. The in-memory model cache validates
+  its model specification and weight/tokenizer sizes and modification times
+  before reuse; changed files are loaded again, and an inference failure
+  evicts the cache. A failed model load allows one delete-and-download retry;
+  if that load also fails, the failure is persisted for that specification and
+  file, so naming falls back to a heuristic without downloading again until
+  the specification or files change. Cached weights are unloaded after 15
+  minutes without a generated title (checked every 30 seconds).
 - **Title cleanup.** Model and fallback heuristic titles strip balanced
   quote/backtick/emphasis wrappers and a leading Markdown heading marker only
   when followed by whitespace. Unpaired punctuation is retained: `C#`,
