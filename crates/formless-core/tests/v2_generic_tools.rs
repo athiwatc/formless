@@ -99,6 +99,22 @@ fn seed_signature_type_error(paths: &Paths) {
         .unwrap();
 }
 
+fn seed_signature_primitive_throw(paths: &Paths) {
+    Store::open(&paths.db_file())
+        .unwrap()
+        .create_tool_version(
+            "fixture_primitive_throw",
+            "Throw a synthetic primitive value",
+            r#"{"type":"object"}"#,
+            r#"{"type":"string"}"#,
+            "function run() { throw Symbol('synthetic primitive throw'); }",
+            &Capabilities::parse(&Vec::<String>::new()).unwrap(),
+            256,
+            "test",
+        )
+        .unwrap();
+}
+
 fn seed_signature_renamer(paths: &Paths, directory: &std::path::Path) {
     let caps = Capabilities::parse(&[
         format!("fs:read:{}", directory.display()),
@@ -147,7 +163,7 @@ async fn genuine_runtime_type_errors_keep_type_without_tool_context_in_signature
     let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
     let store = Store::open(&paths.db_file()).unwrap();
     let session = store.create_session(None).unwrap().id;
-    let _error = call_named(
+    let error = call_named(
         &daemon,
         &session,
         "fixture_type_error",
@@ -155,6 +171,10 @@ async fn genuine_runtime_type_errors_keep_type_without_tool_context_in_signature
     )
     .await
     .unwrap_err();
+    assert!(
+        error.contains("TypeError: synthetic <x-probe>escaped marker</x-probe>"),
+        "{error}"
+    );
     let signatures = store.list_failure_signatures().unwrap();
     assert_eq!(signatures.len(), 1, "{signatures:#?}");
     let signature = &signatures[0];
@@ -169,6 +189,29 @@ async fn genuine_runtime_type_errors_keep_type_without_tool_context_in_signature
         assert!(!signature.message_template.contains(secret));
         assert!(!signature.example.contains(secret));
     }
+}
+
+#[tokio::test]
+async fn genuine_primitive_throws_are_serialized_and_do_not_hang() {
+    let paths = temp_paths("signature-primitive-throw");
+    seed_signature_primitive_throw(&paths);
+    let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+    let store = Store::open(&paths.db_file()).unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        call_named(&daemon, &session, "fixture_primitive_throw", json!({})),
+    )
+    .await
+    .expect("a primitive throw must settle the Tool Invocation")
+    .unwrap_err();
+    assert!(
+        error.contains("Symbol(synthetic primitive throw)"),
+        "{error}"
+    );
+    let signatures = store.list_failure_signatures().unwrap();
+    assert_eq!(signatures.len(), 1, "{signatures:#?}");
+    assert_eq!(signatures[0].error_class, "other");
 }
 
 #[tokio::test]

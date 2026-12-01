@@ -3430,7 +3430,30 @@ const RUNNER: &str = r#"
   (function (heapLimitBytes) {
     // QuickJS throws null when it cannot even allocate the out-of-memory
     // error, so a null exception is reported as out of memory.
-    const fail = (e) => { globalThis.__result_json = JSON.stringify({ ok: false, error: e === null ? "out of memory (heap limit reached) (configured limit: " + heapLimitBytes + " bytes)" : String((e && e.name && e.name !== "Error" ? e.name + ": " : "") + ((e && e.message) || e)) + "\n" + String((e && e.stack) || ""), nested: __nestedError(e) }); };
+    const errorText = (e) => {
+      let name = "";
+      let message;
+      try {
+        if (e !== null && (typeof e === "object" || typeof e === "function")) {
+          if (typeof e.name === "string") name = e.name;
+          const detail = e.message;
+          if (detail !== undefined && detail !== null && detail !== "") message = String(detail);
+        }
+      } catch (_) {}
+      if (message === undefined) {
+        try { message = String(e); } catch (_) { message = "<unprintable thrown value>"; }
+      }
+      return name && name !== "Error" && message !== name ? name + ": " + message : message;
+    };
+    const errorStack = (e) => {
+      try { return String((e && e.stack) || ""); } catch (_) { return ""; }
+    };
+    const fail = (e) => {
+      const message = e === null
+        ? "out of memory (heap limit reached) (configured limit: " + heapLimitBytes + " bytes)"
+        : errorText(e);
+      globalThis.__result_json = JSON.stringify({ ok: false, error: message + "\n" + errorStack(e), nested: __nestedError(e) });
+    };
     const done = (v) => {
       try {
         const encoded = JSON.stringify(v === undefined ? null : v);
