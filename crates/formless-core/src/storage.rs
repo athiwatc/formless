@@ -7781,14 +7781,16 @@ impl Store {
         Ok(retired)
     }
 
-    /// Registry Tools a Run called, in order, with input and status.
+    /// Registry Tool calls a Run made, excluding internal script wrappers.
     pub fn run_invocations(&self, run_id: &str) -> Result<Vec<(String, String, String)>> {
         let mut stmt = self.ps(
             "SELECT t.name, i.input, i.status FROM invocations i JOIN tools t ON t.id=i.tool_id
-             WHERE i.run_id=?1 ORDER BY i.created_at, i.rowid",
+             WHERE i.run_id=?1 AND i.tool_id<>?2 ORDER BY i.created_at, i.rowid",
         )?;
         let rows = stmt
-            .query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .query_map(params![run_id, RUN_SCRIPT_WRAPPER_TOOL_ID], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -7798,10 +7800,10 @@ impl Store {
     fn run_tool_names(&self, run_id: &str) -> Result<Vec<String>> {
         let mut stmt = self.ps(
             "SELECT t.name FROM invocations i JOIN tools t ON t.id=i.tool_id
-             WHERE i.run_id=?1 ORDER BY i.created_at, i.rowid",
+             WHERE i.run_id=?1 AND i.tool_id<>?2 ORDER BY i.created_at, i.rowid",
         )?;
         let rows = stmt
-            .query_map(params![run_id], |r| r.get(0))?
+            .query_map(params![run_id, RUN_SCRIPT_WRAPPER_TOOL_ID], |r| r.get(0))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -7811,11 +7813,14 @@ impl Store {
     pub fn tool_sequence_seen_elsewhere(&self, session_id: &str, seq: &[String]) -> Result<bool> {
         let mut stmt = self.ps(
             "SELECT r.id FROM runs r WHERE r.session_id!=?1 AND r.status='completed'
-               AND EXISTS(SELECT 1 FROM invocations i WHERE i.run_id=r.id)
+               AND EXISTS(SELECT 1 FROM invocations i
+                          WHERE i.run_id=r.id AND i.tool_id<>?2)
              ORDER BY r.created_at DESC LIMIT 500",
         )?;
         let runs: Vec<String> = stmt
-            .query_map(params![session_id], |r| r.get(0))?
+            .query_map(params![session_id, RUN_SCRIPT_WRAPPER_TOOL_ID], |r| {
+                r.get(0)
+            })?
             .collect::<rusqlite::Result<_>>()?;
         for run in runs {
             let other = self.run_tool_names(&run)?;
