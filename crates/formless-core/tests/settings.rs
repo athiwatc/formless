@@ -245,12 +245,25 @@ fn tui_language_accepts_regional_locale_tags() {
         .set_key("tui.language", serde_json::json!("th_TH.UTF-8"))
         .unwrap();
     assert_eq!(config.tui.language, "th_TH.UTF-8");
+    config
+        .set_key("tui.language", serde_json::json!(" th-TH "))
+        .unwrap();
+    assert_eq!(config.tui.language, " th-TH ");
     let error = config
         .set_key("tui.language", serde_json::json!("fr-FR"))
         .unwrap_err();
     assert!(error.to_string().contains("must be one of"));
     assert!(config
         .set_key("tui.language", serde_json::json!("th-"))
+        .is_err());
+    assert!(config
+        .set_key("tui.language", serde_json::json!("th-TH.bad!"))
+        .is_err());
+    assert!(config
+        .set_key("tui.language", serde_json::json!("th-TH.UTF-8@bad!"))
+        .is_err());
+    assert!(config
+        .set_key("tui.language", serde_json::json!("th-.UTF-8"))
         .is_err());
 }
 

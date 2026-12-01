@@ -870,22 +870,52 @@ pub const CHOICES: &[(&str, &[&str])] = &[
 ];
 
 fn is_regional_ui_language(value: &str) -> bool {
-    let value = value.trim();
-    let (locale, modifier) = value.split_once('@').unwrap_or((value, ""));
-    let (locale, codeset) = locale.split_once('.').unwrap_or((locale, ""));
-    let parts: Vec<_> = locale.split(|character| character == '-' || character == '_').collect();
-    let has_locale_suffix = parts.len() > 1
-        && parts[1..]
-            .iter()
-            .all(|part| !part.is_empty() && part.chars().all(|character| character.is_ascii_alphanumeric()));
     let valid_suffix = |suffix: &str| {
         !suffix.is_empty()
-            && suffix
-                .chars()
-                .all(|character| character.is_ascii_alphanumeric() || character == '-')
+            && suffix.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .chars()
+                        .all(|character| character.is_ascii_alphanumeric())
+            })
     };
-    let language = parts.first().copied().unwrap_or_default().to_ascii_lowercase();
-    (has_locale_suffix || valid_suffix(codeset) || valid_suffix(modifier))
+    let value = value.trim();
+    let (locale, modifier) = match value.split_once('@') {
+        Some((locale, modifier)) if !modifier.is_empty() && !modifier.contains('@') => {
+            (locale, Some(modifier))
+        }
+        Some(_) => return false,
+        None => (value, None),
+    };
+    if modifier.is_some_and(|modifier| !valid_suffix(modifier)) {
+        return false;
+    }
+    let (locale, codeset) = match locale.split_once('.') {
+        Some((locale, codeset)) if !codeset.is_empty() => (locale, Some(codeset)),
+        Some(_) => return false,
+        None => (locale, None),
+    };
+    if codeset.is_some_and(|codeset| !valid_suffix(codeset)) {
+        return false;
+    }
+    let parts: Vec<_> = locale
+        .split(|character| character == '-' || character == '_')
+        .collect();
+    let has_locale_suffix = parts.len() > 1;
+    let locale_suffix_valid = !has_locale_suffix
+        || parts[1..].iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric())
+        });
+    let language = parts
+        .first()
+        .copied()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    (has_locale_suffix || codeset.is_some() || modifier.is_some())
+        && locale_suffix_valid
         && matches!(language.as_str(), "en" | "th")
 }
 
