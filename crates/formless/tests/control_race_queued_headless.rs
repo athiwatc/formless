@@ -19,7 +19,7 @@ use std::{
 };
 use unix_fixture_io::FixtureStream;
 struct Fixture {
-    root: std::path::PathBuf,
+    root: tempfile::TempDir,
     paths: Paths,
     session: formless_protocol::SessionInfo,
     stop: Arc<AtomicBool>,
@@ -27,18 +27,10 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::path::PathBuf::from("/tmp").join(format!(
-            "fl-qh-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = tempfile::Builder::new().prefix("fl-qh-").tempdir().unwrap();
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let paths = Paths::from_dirs(root.join("d"), root.join("c")).unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = Paths::from_dirs(root.path().join("d"), root.path().join("c")).unwrap();
         let mut config = Config::default();
         config.provider.base_url = "http://127.0.0.1:9".into();
         config.provider.model = "unused-private-fixture".into();
@@ -116,7 +108,7 @@ impl Fixture {
         if file {
             command
                 .arg("--output-file")
-                .arg(self.root.join("answer.txt"));
+                .arg(self.root.path().join("answer.txt"));
         }
         let mut child = command.spawn().unwrap();
         let mut stdout = child.stdout.take().unwrap();
@@ -160,7 +152,6 @@ impl Drop for Fixture {
         if let Some(server) = self.server.take() {
             server.join().unwrap();
         }
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 fn frame(stream: &mut FixtureStream, message: ServerMessage) {
@@ -240,7 +231,7 @@ fn queued_headless_ack_has_no_target_run_or_answer_in_any_output_mode() {
         for quiet in [false, true] {
             for file in [false, true] {
                 let fixture = Fixture::new();
-                let output_path = fixture.root.join("answer.txt");
+                let output_path = fixture.root.path().join("answer.txt");
                 std::fs::write(&output_path, b"EXISTING_RESULT_FILE_964").unwrap();
                 let output = fixture.run(mode, quiet, file, true);
                 assert_eq!(
