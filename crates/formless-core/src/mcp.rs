@@ -281,6 +281,7 @@ pub struct Connection {
     io: Io,
     pending: Pending,
     background_readers: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+    stderr_reader: StdMutex<Option<tokio::task::JoinHandle<()>>>,
     stop_signal: watch::Sender<bool>,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
@@ -446,6 +447,7 @@ impl Connection {
             io,
             pending,
             background_readers: Default::default(),
+            stderr_reader: Default::default(),
             stop_signal,
             next_id: AtomicU64::new(1),
             alive,
@@ -517,9 +519,8 @@ impl Connection {
             // Fail whatever was waiting: the server is gone.
             pending.locked().clear();
         });
-        conn.background_readers
-            .locked()
-            .extend([stderr_reader, stdout_reader]);
+        *conn.stderr_reader.locked() = Some(stderr_reader);
+        conn.background_readers.locked().push(stdout_reader);
         Ok(conn)
     }
 
@@ -904,6 +905,20 @@ impl Connection {
             }
             Io::LegacySse { reader, .. } => reader.abort(),
             Io::Http { .. } => {}
+        }
+        if let Some(mut reader) = self.stderr_reader.locked().take() {
+            if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                runtime.spawn(async move {
+                    if tokio::time::timeout(std::time::Duration::from_secs(1), &mut reader)
+                        .await
+                        .is_err()
+                    {
+                        reader.abort();
+                    }
+                });
+            } else {
+                reader.abort();
+            }
         }
         for reader in std::mem::take(&mut *self.background_readers.locked()) {
             reader.abort();

@@ -776,3 +776,82 @@ async fn mcp_login_is_bound_to_its_server_address() {
     assert!(lines.contains("no revocation endpoint"), "{lines}");
     assert!(formless_core::auth::load_named_secret(&paths, "mcp-oauth-srv").is_none());
 }
+
+#[tokio::test]
+async fn cancelled_mcp_refresh_persists_rotated_token() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = test_paths("mcp-refresh-cancel");
+    let (started, mut started_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel();
+    #[derive(Clone)]
+    struct Gate {
+        started: tokio::sync::mpsc::UnboundedSender<()>,
+        release: Arc<tokio::sync::Mutex<Option<tokio::sync::oneshot::Receiver<()>>>>,
+    }
+    let gate = Gate {
+        started,
+        release: Arc::new(tokio::sync::Mutex::new(Some(release_rx))),
+    };
+    let app = Router::new()
+        .route(
+            "/token",
+            post(|State(gate): State<Gate>| async move {
+                let _ = gate.started.send(());
+                if let Some(release) = gate.release.lock().await.take() {
+                    let _ = release.await;
+                }
+                Json(json!({
+                    "access_token": "new-access",
+                    "refresh_token": "rotated-refresh",
+                    "expires_in": 3600,
+                    "token_type": "Bearer"
+                }))
+            }),
+        )
+        .with_state(gate);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let record = json!({
+        "tokens": OAuthTokens {
+            access_token: "old-access".into(),
+            refresh_token: Some("old-refresh".into()),
+            expires_at: Some(now_epoch() + 600),
+            token_type: "Bearer".into(),
+            scope: None,
+        },
+        "client_id": "client",
+        "token_url": format!("http://{address}/token"),
+        "server_url": "http://mcp.example/mcp",
+    });
+    formless_core::auth::save_named_secret(&paths, "mcp-oauth-srv", &record).unwrap();
+
+    let refresh = tokio::spawn({
+        let paths = paths.clone();
+        async move { formless_core::mcp_auth::refresh(&paths, "srv").await }
+    });
+    tokio::time::timeout(Duration::from_secs(3), started_rx.recv())
+        .await
+        .expect("refresh request did not start")
+        .expect("refresh server closed");
+    refresh.abort();
+    assert!(refresh.await.unwrap_err().is_cancelled());
+    release_tx.send(()).unwrap();
+
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if formless_core::auth::load_named_secret(&paths, "mcp-oauth-srv")
+                .is_some_and(|record| record["tokens"]["refresh_token"] == "rotated-refresh")
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("cancelled refresh did not persist its rotated token");
+
+    server.abort();
+    let _ = server.await;
+    formless_core::auth::delete_named_secret(&paths, "mcp-oauth-srv");
+}

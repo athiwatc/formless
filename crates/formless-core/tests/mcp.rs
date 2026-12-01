@@ -45,6 +45,8 @@ fn fake_mcp_server() {
                     .open(marker)
                 {
                     Ok(mut file) => {
+                        writeln!(std::io::stderr().lock(), "stalled MCP startup diagnostic")
+                            .unwrap();
                         writeln!(file, "{}", std::process::id()).unwrap();
                         file.flush().unwrap();
                         loop {
@@ -263,6 +265,19 @@ async fn stopping_stalled_stdio_start_kills_child_and_allows_restart() {
             .is_err()
     );
     wait_for_child_exit(pid).await;
+    let log_path = paths.data_dir.join("mcp/fake.log");
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        loop {
+            if std::fs::read_to_string(&log_path)
+                .is_ok_and(|log| log.contains("stalled MCP startup diagnostic"))
+            {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("stderr capture dropped the final startup diagnostic");
 
     let connection = tokio::time::timeout(
         std::time::Duration::from_secs(5),
