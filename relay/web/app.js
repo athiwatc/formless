@@ -7674,7 +7674,7 @@
 
     const selected = signatures.find((signature) => signature.id === S.selectedFailureSignature);
     if (!selected) return;
-    const detail = h("div", { class: "detail" }, h("h4", null, "Underlying Invocations · " + selected.id));
+    const detail = h("div", { class: "detail" }, h("h4", { class: "failure-signature-invocations-heading" }, "Underlying Invocations · " + selected.id));
     const events = Array.isArray(S.failureSignatureInvocations) ? S.failureSignatureInvocations : [];
     if (!events.length) {
       detail.append(h("p", { class: "muted" }, "No matching Invocations."));
