@@ -5987,7 +5987,7 @@ impl App {
                 let model = if retry.model.is_empty() {
                     String::new()
                 } else {
-                    format!(" · model {}", retry.model)
+                    format!(" · failed model {}", retry.model)
                 };
                 return if left > 0.0 {
                     format!(
@@ -21683,7 +21683,7 @@ mod tests {
             .saturating_duration_since(Instant::now());
         assert!(retry_in < Duration::from_secs(6), "{retry_in:?}");
         assert!(
-            text.contains("(2/5) · model alternate-model · Esc to stop"),
+            text.contains("(2/5) · failed model alternate-model · Esc to stop"),
             "{text}"
         );
         // The next delta replaces the countdown.

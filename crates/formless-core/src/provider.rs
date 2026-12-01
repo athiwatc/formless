@@ -933,13 +933,14 @@ async fn completed_json(
     }
 }
 
-/// A provider request is about to be retried after `wait`.
+/// A provider attempt failed and will be retried after `wait`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RetryNotice {
     /// Short reason: "rate limited", "server error 503", "connection
     /// failed", "stream dropped".
     pub reason: String,
-    /// Model whose request is about to be retried.
+    /// Model whose failed attempt triggered the wait. Failover may select a
+    /// different model for the next logical request.
     pub model: String,
     pub wait: Duration,
     /// Absolute retry deadline in Unix milliseconds.

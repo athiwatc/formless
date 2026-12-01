@@ -41,9 +41,9 @@ test('provider retry uses its deadline and clears expired activity without anoth
   vm.runInContext(fn('onEvent'), c);
   c.onEvent({ type: 'provider_retrying', session_id: 's', run_id: 'r', reason: 'rate limited', retry_at_ms: 2000000005000, wait_secs: 8, attempt: 2, max_attempts: 5, model: 'alternate-model' });
   assert.equal(c.S.activity.retryAt, 2000000005000, 'the client must use the daemon deadline, not receipt time plus wait_secs');
-  assert.equal(c.activityText(c.S.activity), 'rate limited · retrying in 5s (2/5) · model alternate-model · Esc to stop');
+  assert.equal(c.activityText(c.S.activity), 'rate limited · retrying in 5s (2/5) · failed model alternate-model · Esc to stop');
   vm.runInContext('Date.now = () => 2000000006000;', c);
-  assert.equal(c.activityText(c.S.activity), 'rate limited · retrying… (2/5) · model alternate-model · Esc to stop');
+  assert.equal(c.activityText(c.S.activity), 'rate limited · retrying… (2/5) · failed model alternate-model · Esc to stop');
   assert.equal(c.expireRetryActivity(2000000034999), false);
   assert.equal(c.expireRetryActivity(2000000035000), true);
   assert.equal(c.S.activity, null);

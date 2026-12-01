@@ -1379,7 +1379,7 @@
     if (a.retryAt) {
       const left = Math.ceil((a.retryAt - Date.now()) / 1000);
       const status = left > 0 ? "retrying in " + left + "s " : "retrying… ";
-      return a.label + " · " + status + a.count + (a.model ? " · model " + a.model : "") + " · Esc to stop";
+      return a.label + " · " + status + a.count + (a.model ? " · failed model " + a.model : "") + " · Esc to stop";
     }
     return tr(a.label) + "… " + elapsed(a.since);
   }

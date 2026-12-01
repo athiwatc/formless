@@ -464,7 +464,7 @@ impl Shell {
         match event {
             Event::ProviderStalled { run_id, idle_secs, .. } => self.run_actions.activity = Some((owner, run_id, format!("Provider stalled · silent for {idle_secs}s. Retry provider request continues this Run."))),
             Event::ProviderRetrying { run_id, attempt, max_attempts, wait_secs, reason, model, .. } => {
-                let model = if model.is_empty() { String::new() } else { format!(" on {model}") };
+                let model = if model.is_empty() { String::new() } else { format!(" · failed model {model}") };
                 self.run_actions.activity = Some((owner, run_id, format!("Provider retrying · {attempt}/{max_attempts}{model} · wait {wait_secs}s · {}", crate::questions::preview(&reason, 300))));
             }
             Event::CompactionNotice { summary_preview, .. } => {

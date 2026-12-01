@@ -625,11 +625,13 @@ than growing the map or losing an in-flight probe.
   bounded (default 5 attempts). Exhaustion ⇒ the Run **pauses** and the error
   is surfaced in the TUI; a Run never silently fails.
   Before each wait the daemon sends `ProviderRetrying` with an absolute
-  `retry_at_ms` deadline, the retrying `model`, and `attempt` of
-  `max_attempts` for that model (`wait_secs` remains for older clients). The
-  TUI and web count down to the deadline, name the model, show `retrying…`
+  `retry_at_ms` deadline, the failed `model`, and `attempt` of
+  `max_attempts` (`wait_secs` remains for older clients). The model names the
+  failed attempt; the next logical request may re-enter failover and target a
+  different model. The TUI and web count down to the deadline, name the failed
+  model, show `retrying…`
   for at most 30 seconds after expiry, and clear it on the next provider
-  outcome (`rate limited · retrying in 8s (2/5) · model gpt-4o · Esc to stop`);
+  outcome (`rate limited · retrying in 8s (2/5) · failed model gpt-4o · Esc to stop`);
   `GetSession` includes the current retry event while a Run is active, so a
   reconnect restores the same deadline and model; the daemon clears that
   snapshot on the next provider outcome. Esc interrupts the Run, including a

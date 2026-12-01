@@ -668,7 +668,7 @@ fn context_provider_and_compaction_notices_are_live_and_selection_guarded(cx: &m
             .find("provider-activity")
             .value()
             .unwrap()
-            .contains("alternate-model"));
+            .contains("failed model alternate-model"));
         shell.update(cx, |s, cx| {
             s.apply_client_update(
                 Update::RunActivity {

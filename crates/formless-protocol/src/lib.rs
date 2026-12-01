@@ -4164,13 +4164,16 @@ pub enum Event {
         queued: Vec<QueuedMessage>,
     },
     /// A provider request failed with a retryable error (429, 5xx, a
-    /// dropped connection) and is re-sent at `retry_at_ms`; `wait_secs` is
-    /// retained for older clients. `attempt` of `max_attempts` retries is
-    /// scoped to `model`. Esc (Interrupt) gives up.
+    /// dropped connection) and waits until `retry_at_ms`; `wait_secs` is
+    /// retained for older clients. `model` names the failed model, not
+    /// necessarily the next target because the next request may re-enter
+    /// failover. `attempt` of `max_attempts` retries is scoped to this call.
+    /// Esc (Interrupt) gives up.
     ProviderRetrying {
         session_id: String,
         run_id: String,
         reason: String,
+        /// Model whose failed attempt triggered this wait.
         #[serde(default)]
         model: String,
         /// Absolute retry deadline as Unix epoch milliseconds.
