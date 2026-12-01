@@ -1132,16 +1132,20 @@ pub fn responses_failure(v: &Value) -> (bool, String) {
     };
     let code = provider_error_code(err).unwrap_or_else(|| "unknown".into());
     let message = err["message"].as_str().unwrap_or("no message");
-    let retryable = code == "429"
-        || [
-            "server",
-            "rate_limit",
-            "overloaded",
-            "unavailable",
-            "timeout",
-        ]
-        .iter()
-        .any(|k| code.contains(k));
+    let retryable = matches!(
+        stream_routing_neutral(&code, message),
+        crate::routing_observation::Neutral::RateLimit
+            | crate::routing_observation::Neutral::Server
+            | crate::routing_observation::Neutral::Network
+    ) || [
+        "server",
+        "rate_limit",
+        "overloaded",
+        "unavailable",
+        "timeout",
+    ]
+    .iter()
+    .any(|k| code.contains(k));
     (retryable, format!("{kind} ({code}): {message}"))
 }
 
@@ -1161,8 +1165,9 @@ fn provider_error_code(error: &Value) -> Option<String> {
                 400 => "invalid_request_error",
                 401 => "authentication_error",
                 403 => "permission_error",
-                408 | 504 => "timeout",
+                408 => "timeout",
                 429 => "rate_limit_exceeded",
+                504 => "server_error",
                 500..=599 => "server_error",
                 _ => return Some(status.to_string()),
             }

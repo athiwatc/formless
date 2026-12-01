@@ -96,6 +96,7 @@ fn numeric_stream_codes_share_retry_breaker_and_routing_classification() {
     let cases = [
         (429, "rate_limit_exceeded", true, true, Neutral::RateLimit),
         (503, "server_error", true, true, Neutral::Server),
+        (504, "server_error", true, true, Neutral::Server),
         (
             400,
             "invalid_request_error",
@@ -554,6 +555,61 @@ async fn numeric_top_level_rate_limit_retries_and_records_classification() {
     assert!(!record.attempts[0].response_complete);
     assert_eq!(record.attempts[1].status, Some(200));
     assert_eq!(record.attempts[1].neutral, None);
+    assert!(record.attempts[1].response_complete);
+    stop(task).await;
+}
+
+#[tokio::test]
+async fn numeric_too_many_requests_retries_and_records_rate_limit() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let hits = Arc::new(AtomicUsize::new(0));
+    let counted = hits.clone();
+    let app = Router::new().route(
+        "/responses",
+        post(move |Json(_body): Json<Value>| {
+            let counted = counted.clone();
+            async move {
+                let event = if counted.fetch_add(1, Ordering::SeqCst) == 0 {
+                    json!({"type":"error","error":{"code":429,"type":"too_many_requests","message":"opaque rate limit"}})
+                } else {
+                    json!({"type":"response.completed","response":{"status":"completed","output_text":"recovered"}})
+                };
+                (
+                    [("content-type", "text/event-stream")],
+                    format!("data: {event}\n\ndata: [DONE]\n\n"),
+                )
+                    .into_response()
+            }
+        }),
+    );
+    let (base, task) = server(app).await;
+    let mut cfg = config(&base);
+    cfg.api_style = "responses".into();
+    cfg.max_retries = 1;
+    cfg.max_backoff_secs = 0;
+    cfg.fallback_models.clear();
+    let p = Provider::new(cfg, "k".into()).unwrap();
+
+    let records = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let received = records.clone();
+    let call = crate::routing_observation::Call::new(Arc::new(move |record| {
+        received.lock().unwrap().push(record);
+    }));
+    let result = crate::routing_observation::scope(call.clone(), stream(&p)).await;
+    assert_eq!(result.unwrap().content, "recovered");
+    assert_eq!(hits.load(Ordering::SeqCst), 2);
+    call.finish(crate::routing_observation::Outcome::Success(
+        crate::routing_observation::Identity::new(&p.name, &p.cfg, "bad"),
+    ));
+    drop(call);
+
+    let record = records.lock().unwrap().pop().unwrap();
+    assert_eq!(record.attempts.len(), 2);
+    assert_eq!(
+        record.attempts[0].neutral,
+        Some(crate::routing_observation::Neutral::RateLimit)
+    );
+    assert!(!record.attempts[0].response_complete);
     assert!(record.attempts[1].response_complete);
     stop(task).await;
 }
