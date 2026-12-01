@@ -65,6 +65,10 @@ pub(crate) struct AttemptRecord {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct Record {
     pub id: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    #[serde(default)]
+    pub run_id: Option<String>,
     pub outcome: Outcome,
     pub attempts: Vec<AttemptRecord>,
     pub task_ids: Vec<String>,
@@ -99,6 +103,8 @@ pub(crate) struct Call {
     task: Option<Arc<crate::routing_task_observation::Task>>,
     responsible: bool,
     resource_only: bool,
+    session_id: Option<String>,
+    run_id: Option<String>,
     state: Mutex<State>,
     sink: Sink,
 }
@@ -114,6 +120,11 @@ impl Call {
     }
     fn new_kind(sink: Sink, responsible: bool, resource_only: bool) -> Arc<Self> {
         let task = crate::routing_task_observation::current();
+        let (session_id, run_id) = task
+            .as_ref()
+            .and_then(|task| task.run_context())
+            .map(|(session, run)| (Some(session.to_owned()), Some(run.to_owned())))
+            .unwrap_or((None, None));
         if let Some(task) = &task {
             task.register_call();
         }
@@ -124,6 +135,8 @@ impl Call {
             task,
             responsible,
             resource_only,
+            session_id,
+            run_id,
             state: Mutex::new(State {
                 outcome: Outcome::Neutral(if resource_only {
                     Neutral::Unknown
@@ -323,6 +336,8 @@ impl Drop for Call {
         }
         let record = Record {
             id: self.id.clone(),
+            session_id: self.session_id.clone(),
+            run_id: self.run_id.clone(),
             outcome,
             attempts: std::mem::take(&mut state.attempts),
             task_ids: self.task.as_ref().map_or_else(Vec::new, |task| task.ids()),
@@ -450,6 +465,31 @@ mod tests {
             rows,
         )
     }
+
+    #[tokio::test]
+    async fn call_receipts_inherit_session_and_run_identity() {
+        let rows = Arc::new(Mutex::new(Vec::new()));
+        let sink = rows.clone();
+        let task = crate::routing_task_observation::Task::with_run_context(
+            "worker",
+            "session-id",
+            "run-id",
+            Arc::new(crate::routing_recorder::Recorder::default()),
+        )
+        .unwrap();
+        crate::routing_task_observation::scope(Some(task), async {
+            let call = Call::new(Arc::new(move |record| {
+                sink.locked().push(record);
+            }));
+            call.finish(Outcome::Neutral(Neutral::Unknown));
+            drop(call);
+        })
+        .await;
+        let record = rows.locked().pop().unwrap();
+        assert_eq!(record.session_id.as_deref(), Some("session-id"));
+        assert_eq!(record.run_id.as_deref(), Some("run-id"));
+    }
+
     #[test]
     fn last_attempt_pins_original_call_across_producer_finish_and_new_consumer() {
         let (producer, rows) = capture();

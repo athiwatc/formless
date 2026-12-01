@@ -276,6 +276,26 @@ pub(crate) fn estimate_store_with_window_and_pending_attachments(
     selected: Option<&str>,
     include_pending_attachments: bool,
 ) -> Result<RunForecast> {
+    estimate_store_with_window_and_pending_attachments_and_decision(
+        st,
+        cfg,
+        input,
+        cached,
+        selected,
+        None,
+        include_pending_attachments,
+    )
+}
+
+pub(crate) fn estimate_store_with_window_and_pending_attachments_and_decision(
+    st: &Store,
+    cfg: &Config,
+    input: &ForecastInput,
+    cached: Option<&dyn Fn(&str, &ProviderCfg, &str) -> Option<u32>>,
+    selected: Option<&str>,
+    selected_decision: Option<&Value>,
+    include_pending_attachments: bool,
+) -> Result<RunForecast> {
     if let Some(forecast) = crate::daemon::main_chat_backend::harness_forecast(st, cfg, input)? {
         return Ok(forecast);
     }
@@ -361,25 +381,34 @@ pub(crate) fn estimate_store_with_window_and_pending_attachments(
     let name = selection.provider.as_str();
     let pcfg = cfg.provider_cfg(Some(name))?;
     let mut model = selection.model;
+    let requested_model = model.clone();
     let was_routed = ProviderCfg::is_auto_model(&model);
-    if was_routed {
-        if let Some(r) = rcfg.filter(|r| !r.candidates.is_empty()) {
+    let mut routing_decision = None;
+    if was_routed && selected.is_none() {
+        let choice = if let Some(r) = rcfg.filter(|r| !r.candidates.is_empty()) {
             let candidates: Vec<_> = r.candidates.iter().map(|m| pcfg.resolve_alias(m)).collect();
-            model = st
-                .routing_role_choice(cfg, selected_role.unwrap(), name, &candidates, false)?
+            st.routing_role_choice(cfg, selected_role.unwrap(), name, &candidates, false)?
                 .context("no model candidates")?
-                .model;
         } else {
-            model = st
-                .routing_auto_choice(cfg, name, false)?
+            st.routing_auto_choice(cfg, name, false)?
                 .context("no model candidates")?
-                .model;
-        }
+        };
+        model = choice.model.clone();
+        let mut explanation = choice.explanation;
+        explanation["kind"] = json!(role);
+        explanation["requested"] = json!(requested_model);
+        explanation["reason_kind"] = json!(choice.reason.kind());
+        routing_decision = Some(explanation);
     }
     if let Some(selected) = selected {
-        // This override comes from action_model/consent and is already
-        // resolved, including any auto-routing choice.
         model = selected.to_string();
+        if let Some(decision) = selected_decision {
+            anyhow::ensure!(
+                decision["picked"].as_str() == Some(selected),
+                "routing decision does not match selected model"
+            );
+            routing_decision = Some(decision.clone());
+        }
     }
     let routing_pick = was_routed.then(|| model.clone());
     let (window, window_source) = if let Some(window) = pcfg.model_context_tokens.get(&model) {
@@ -689,6 +718,7 @@ pub(crate) fn estimate_store_with_window_and_pending_attachments(
         fingerprint: String::new(),
         basis,
         routing_pick,
+        routing_decision,
         comparable_runs: n,
         comparables,
         steps: range(steps),
@@ -716,6 +746,12 @@ pub(crate) fn estimate_store_with_window_and_pending_attachments(
     // Updates in other Runs do not invalidate an otherwise identical quote.
     let mut fingerprint_cfg = cfg.clone();
     fingerprint_cfg.naming.auto_download_migration_done = false;
+    let mut fingerprint_forecast = f.clone();
+    if let Some(decision) = fingerprint_forecast.routing_decision.as_mut() {
+        if let Some(fields) = decision.as_object_mut() {
+            fields.remove("as_of");
+        }
+    }
     f.fingerprint = hash(&(
         context_hash,
         &input.draft,
@@ -727,7 +763,7 @@ pub(crate) fn estimate_store_with_window_and_pending_attachments(
         &logical,
         &fingerprint_cfg,
         ratio,
-        &f,
+        &fingerprint_forecast,
     ));
     f.hint = format!(
         "{} prompt tokens · {}{}{}",
@@ -1001,19 +1037,27 @@ mod tests {
         assert_eq!(explicit.basis.model, "explicit-model");
         assert_eq!(explicit.routing_pick, None);
 
-        let automatic = estimate_store(
-            &st,
-            &cfg,
-            &ForecastInput {
-                session_id: Some(session_id),
-                model: Some("auto".into()),
-                draft: "task".into(),
-                ..Default::default()
-            },
-        )
-        .unwrap();
+        let automatic_input = ForecastInput {
+            session_id: Some(session_id),
+            model: Some("auto".into()),
+            draft: "task".into(),
+            ..Default::default()
+        };
+        let automatic = estimate_store(&st, &cfg, &automatic_input).unwrap();
         assert_eq!(automatic.basis.model, "routed-model");
         assert_eq!(automatic.routing_pick.as_deref(), Some("routed-model"));
+        let decision = automatic.routing_decision.as_ref().unwrap();
+        assert_eq!(decision["picked"], automatic.basis.model);
+        assert_eq!(decision["requested"], "auto");
+        assert_eq!(decision["reason_kind"], "explore");
+
+        std::thread::sleep(std::time::Duration::from_millis(10));
+        let refreshed = estimate_store(&st, &cfg, &automatic_input).unwrap();
+        assert_ne!(
+            decision["as_of"],
+            refreshed.routing_decision.as_ref().unwrap()["as_of"]
+        );
+        assert_eq!(automatic.fingerprint, refreshed.fingerprint);
     }
 
     #[test]

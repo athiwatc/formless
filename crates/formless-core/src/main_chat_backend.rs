@@ -181,6 +181,7 @@ pub(crate) fn harness_forecast(
             prompt_tokens: 0,
         },
         routing_pick: None,
+        routing_decision: None,
         comparable_runs: 0,
         comparables: Vec::new(),
         steps: None,

@@ -862,11 +862,15 @@ task, with quality as a gate**.
   recent, provider-scoped routing evidence. Transport failover is unchanged.
 - Pinned roles (a concrete `model`) are unaffected.
 - **Explained.** Every routing decision (per-role candidates, and
-  `provider.model = "auto"`) is kept (the last 50, in memory) with each
-  candidate's samples, good rate, average time, score or relative cost,
-  whether it passed the quality gate, and the rule that decided
-  (exploring, nothing qualified yet, or the cheapest qualified).
-  `RoutingDecisions`; CLI `formless routing [--json]`, TUI `/routing` (pager), web `/routing` (dialog). The CLI preserves report order and returned figures; this wrapper does not change attribution or the report limitations tracked in #1052.
+  `provider.model = "auto"`) keeps its selected model, reason kind,
+  explanation and candidate figures together. Decisions are durably stored
+  with their Session/Run identity when available (schema v85), bounded to
+  2,000 recent entries and 90 days. Run status/success and rating update the
+  linked decision; observed provider failovers add requested-to-served entries
+  with the provider error class. `RoutingDecisions`; CLI
+  `formless routing [--json]`, TUI `/routing` (pager), web `/routing`
+  (dialog). TUI displays Session/Run IDs and outcomes; web links to the Session
+  and Run details.
 
 ## 5. Agent loop, Sessions, and Runs
 

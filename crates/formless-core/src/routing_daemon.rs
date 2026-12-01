@@ -40,6 +40,8 @@ impl Daemon {
         } else {
             "auto (simple task)"
         });
+        choice.explanation["requested"] = json!(requested);
+        choice.explanation["reason_kind"] = json!(choice.reason.kind());
         self.note_routing("", choice.explanation);
         Ok(choice.model)
     }
@@ -129,9 +131,10 @@ impl Daemon {
         } else {
             cfg.provider.resolve_alias(&model)
         };
-        crate::routing_task_observation::Task::with_recorder(
+        crate::routing_task_observation::Task::with_run_context(
             selected.strip_prefix("role:").unwrap_or(""),
-            None,
+            session_id,
+            run_id,
             self.routing_recorder.clone(),
         )
     }

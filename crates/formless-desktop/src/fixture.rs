@@ -211,6 +211,7 @@ pub fn run_forecast(
     RunForecast {
         fingerprint: "fixture-fingerprint".into(),
         routing_pick: None,
+        routing_decision: None,
         basis: ForecastBasis {
             provider_key: "fixture-provider".into(),
             model: "fixture-model".into(),

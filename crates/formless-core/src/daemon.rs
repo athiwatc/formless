@@ -866,6 +866,12 @@ struct ForecastConsent {
     approved: bool,
     requires: bool,
     selected: String,
+    routing_decision: Option<Value>,
+}
+
+struct SelectedForecastModel {
+    model: String,
+    routing_decision: Option<Value>,
 }
 
 struct MessageSearchMaintenance {
@@ -954,8 +960,7 @@ pub struct Daemon {
     step_limits: StdMutex<HashMap<String, u32>>,
     /// A model for a Session's next Run only (`RetryRun {model}`).
     next_run_model: StdMutex<HashMap<String, String>>,
-    /// The latest routing decisions (SPEC §4.6), newest last, at most 50.
-    routing_log: StdMutex<std::collections::VecDeque<Value>>,
+    /// Cached model test results (SPEC §4.3).
     model_test_cache: Arc<crate::model_test_cache::ModelTestCache>,
     routing_recorder: Arc<crate::routing_recorder::Recorder>,
     /// Persistent evidence for configured model listings (SPEC §4.2).
@@ -1259,7 +1264,6 @@ impl Daemon {
             windows_run_file_witnesses: StdMutex::new(Default::default()),
             #[cfg(windows)]
             retained_capture_leases: StdMutex::new(Default::default()),
-            routing_log: StdMutex::new(Default::default()),
             model_test_cache,
             routing_recorder: Arc::new(crate::routing_recorder::Recorder::default()),
             model_listing_health: StdMutex::new(model_listing_health),
@@ -1548,6 +1552,8 @@ impl Daemon {
                     })?
                     .context("no role model candidates")?;
                 choice.explanation["kind"] = json!(format!("role:{role_name}"));
+                choice.explanation["requested"] = json!(role.model);
+                choice.explanation["reason_kind"] = json!(choice.reason.kind());
                 self.note_routing(session_id, choice.explanation);
                 routing_pick = Some(choice.model.clone());
                 choice.model
@@ -2838,11 +2844,19 @@ impl Daemon {
                 }
                 let mut forecast = self.with_reader(|st| {
                     let selected = if for_send {
-                        Some(self.action_model(st, &cfg, &input)?)
+                        Some(self.action_model_decision(st, &cfg, &input)?)
                     } else {
                         None
                     };
-                    self.forecast_estimate_selected(st, &cfg, &input, selected.as_deref())
+                    self.forecast_estimate_selected_with_decision(
+                        st,
+                        &cfg,
+                        &input,
+                        selected.as_ref().map(|choice| choice.model.as_str()),
+                        selected
+                            .as_ref()
+                            .and_then(|choice| choice.routing_decision.as_ref()),
+                    )
                 })?;
                 if forecast.confirmation_required || for_send {
                     let id = uuid::Uuid::new_v4().to_string();
@@ -2861,6 +2875,7 @@ impl Daemon {
                             approved: false,
                             requires: forecast.confirmation_required,
                             selected: forecast.basis.model.clone(),
+                            routing_decision: forecast.routing_decision.clone(),
                         },
                     );
                     forecast.confirmation_id = Some(id);
@@ -2869,7 +2884,7 @@ impl Daemon {
             }
             Request::ConfirmForecast { id } => {
                 let _admission = self.forecast_admission.locked();
-                let (input, fingerprint, selected) = {
+                let (input, fingerprint, selected, routing_decision) = {
                     let consents = self.forecast_consents.locked();
                     let consent = consents
                         .get(&id)
@@ -2884,11 +2899,18 @@ impl Daemon {
                         consent.input.clone(),
                         consent.fingerprint.clone(),
                         consent.selected.clone(),
+                        consent.routing_decision.clone(),
                     )
                 };
                 let cfg = self.config()?;
                 let current = self.with_reader(|st| {
-                    self.forecast_estimate_selected(st, &cfg, &input, Some(&selected))
+                    self.forecast_estimate_selected_with_decision(
+                        st,
+                        &cfg,
+                        &input,
+                        Some(&selected),
+                        routing_decision.as_ref(),
+                    )
                 })?;
                 if current.fingerprint != fingerprint {
                     return Err(anyhow::Error::new(RequestFailure::invalid(
@@ -5450,14 +5472,9 @@ impl Daemon {
                     self.test_model(&cfg, provider.as_deref(), &model).await?
                 ))
             }
-            Request::RoutingDecisions => Ok(json!(self
-                .routing_log
-                .lock()
-                .unwrap()
-                .iter()
-                .rev()
-                .cloned()
-                .collect::<Vec<_>>())),
+            Request::RoutingDecisions => {
+                Ok(json!(self.with_reader(|st| st.routing_decisions(200))?))
+            }
             Request::RateLimits => Ok(json!(crate::provider::rate_limits())),
             Request::OllamaPull { model } => {
                 let cfg = self.config()?;
@@ -6660,8 +6677,43 @@ impl Daemon {
         selected: Option<&str>,
         include_pending_attachments: bool,
     ) -> Result<RunForecast> {
+        self.forecast_estimate_selected_with_pending_attachments_and_decision(
+            st,
+            cfg,
+            input,
+            selected,
+            None,
+            include_pending_attachments,
+        )
+    }
+    fn forecast_estimate_selected_with_decision(
+        &self,
+        st: &Store,
+        cfg: &Config,
+        input: &ForecastInput,
+        selected: Option<&str>,
+        routing_decision: Option<&Value>,
+    ) -> Result<RunForecast> {
+        self.forecast_estimate_selected_with_pending_attachments_and_decision(
+            st,
+            cfg,
+            input,
+            selected,
+            routing_decision,
+            true,
+        )
+    }
+    fn forecast_estimate_selected_with_pending_attachments_and_decision(
+        &self,
+        st: &Store,
+        cfg: &Config,
+        input: &ForecastInput,
+        selected: Option<&str>,
+        routing_decision: Option<&Value>,
+        include_pending_attachments: bool,
+    ) -> Result<RunForecast> {
         st.read_transaction(|st| {
-            crate::forecast::estimate_store_with_window_and_pending_attachments(
+            crate::forecast::estimate_store_with_window_and_pending_attachments_and_decision(
                 st,
                 cfg,
                 input,
@@ -6673,11 +6725,20 @@ impl Daemon {
                         .and_then(|windows| windows.get(model).copied())
                 }),
                 selected,
+                routing_decision,
                 include_pending_attachments,
             )
         })
     }
     fn action_model(&self, st: &Store, cfg: &Config, input: &ForecastInput) -> Result<String> {
+        Ok(self.action_model_decision(st, cfg, input)?.model)
+    }
+    fn action_model_decision(
+        &self,
+        st: &Store,
+        cfg: &Config,
+        input: &ForecastInput,
+    ) -> Result<SelectedForecastModel> {
         let session = input
             .session_id
             .as_deref()
@@ -6692,7 +6753,10 @@ impl Daemon {
         let provider = cfg.provider_cfg_ref(Some(name))?;
         let model = selection.model;
         if !ProviderCfg::is_auto_model(&model) {
-            return Ok(model);
+            return Ok(SelectedForecastModel {
+                model,
+                routing_decision: None,
+            });
         }
         if let Some(role) = role.filter(|r| !r.candidates.is_empty()) {
             let candidates: Vec<_> = role
@@ -6700,7 +6764,7 @@ impl Daemon {
                 .iter()
                 .map(|m| provider.resolve_alias(m))
                 .collect();
-            return Ok(st
+            let choice = st
                 .routing_role_choice(
                     cfg,
                     role_name.unwrap(),
@@ -6708,8 +6772,15 @@ impl Daemon {
                     &candidates,
                     rand::random::<f64>() < cfg.tools.task_explore_rate,
                 )?
-                .context("no role model candidates")?
-                .model);
+                .context("no role model candidates")?;
+            let mut explanation = choice.explanation;
+            explanation["kind"] = json!(format!("role:{}", role_name.unwrap()));
+            explanation["requested"] = json!(model);
+            explanation["reason_kind"] = json!(choice.reason.kind());
+            return Ok(SelectedForecastModel {
+                model: choice.model,
+                routing_decision: Some(explanation),
+            });
         }
         let mut max = 0;
         for candidate in provider.routing_candidates() {
@@ -6730,7 +6801,7 @@ impl Daemon {
             cfg.tools.inline_limit,
         )?
         .len();
-        Ok(st
+        let choice = st
             .routing_auto_choice(
                 cfg,
                 name,
@@ -6744,8 +6815,27 @@ impl Daemon {
                     },
                 ),
             )?
-            .context("no model candidates")?
-            .model)
+            .context("no model candidates")?;
+        let mut explanation = choice.explanation;
+        explanation["kind"] = json!(if crate::routing::is_complex_tokens(
+            max,
+            tools,
+            if selection.main_provider {
+                provider.routing_complex_chars
+            } else {
+                cfg.provider.routing_complex_chars
+            },
+        ) {
+            "auto (complex task)"
+        } else {
+            "auto (simple task)"
+        });
+        explanation["requested"] = json!(model);
+        explanation["reason_kind"] = json!(choice.reason.kind());
+        Ok(SelectedForecastModel {
+            model: choice.model,
+            routing_decision: Some(explanation),
+        })
     }
     fn ensure_session_description_trust(st: &Store, session_id: &str) -> Result<()> {
         if st
@@ -6785,18 +6875,40 @@ impl Daemon {
                     && c.input.retry == input.retry
                     && c.input.options == input.options
             })
-            .map(|(id, c)| (id.clone(), c.selected.clone(), c.fingerprint.clone(), c.at))
+            .map(|(id, c)| {
+                (
+                    id.clone(),
+                    c.selected.clone(),
+                    c.fingerprint.clone(),
+                    c.at,
+                    c.routing_decision.clone(),
+                )
+            })
             .collect();
-        choices.sort_by_key(|(_, _, _, at)| std::cmp::Reverse(*at));
-        for (id, selected, fingerprint, _) in choices {
-            let f = self.forecast_estimate_selected(st, cfg, input, Some(&selected))?;
+        choices.sort_by_key(|(_, _, _, at, _)| std::cmp::Reverse(*at));
+        for (id, selected, fingerprint, _, decision) in choices {
+            let f = self.forecast_estimate_selected_with_decision(
+                st,
+                cfg,
+                input,
+                Some(&selected),
+                decision.as_ref(),
+            )?;
             if f.fingerprint == fingerprint {
                 self.forecast_consents.locked().remove(&id);
+                let mut f = f;
+                f.routing_decision = decision;
                 return Ok(f);
             }
         }
-        let selected = self.action_model(st, cfg, input)?;
-        let f = self.forecast_estimate_selected(st, cfg, input, Some(&selected))?;
+        let selected = self.action_model_decision(st, cfg, input)?;
+        let f = self.forecast_estimate_selected_with_decision(
+            st,
+            cfg,
+            input,
+            Some(&selected.model),
+            selected.routing_decision.as_ref(),
+        )?;
         if f.confirmation_required {
             return Err(anyhow::Error::new(RequestFailure::invalid(
                 "forecast confirmation required; preview and confirm current inputs before sending",
@@ -7320,9 +7432,14 @@ impl Daemon {
                     main_chat_backend::harness_forecast(st, &cfg, &input)?
                         .context("Main Chat backend changed during admission")?
                 } else {
-                    let selected = self.action_model(st, &cfg, &input)?;
-                    self.forecast_estimate_selected_with_pending_attachments(
-                        st, &cfg, &input, Some(&selected), !no_pending_attachments,
+                    let selected = self.action_model_decision(st, &cfg, &input)?;
+                    self.forecast_estimate_selected_with_pending_attachments_and_decision(
+                        st,
+                        &cfg,
+                        &input,
+                        Some(&selected.model),
+                        selected.routing_decision.as_ref(),
+                        !no_pending_attachments,
                     )?
                 };
                 if forecast.confirmation_required {
@@ -11349,16 +11466,29 @@ impl Daemon {
         )
     }
 
-    /// Keep a routing decision for `/routing` (at most the last 50).
+    /// Keep a routing decision for `/routing`.
     fn note_routing(&self, session_id: &str, mut why: Value) {
         why["at"] = json!(chrono::Utc::now().to_rfc3339());
-        if !session_id.is_empty() {
+        let context = crate::routing_task_observation::run_context();
+        let session_id = if session_id.is_empty() {
+            context.as_ref().map(|(session, _)| session.as_str())
+        } else {
+            Some(session_id)
+        };
+        if let Some(session_id) = session_id {
             why["session_id"] = json!(session_id);
         }
-        let mut log = self.routing_log.locked();
-        log.push_back(why);
-        while log.len() > 50 {
-            log.pop_front();
+        let run_id = context
+            .as_ref()
+            .filter(|(session, _)| Some(session.as_str()) == session_id)
+            .map(|(_, run)| run.as_str());
+        if let Some(run_id) = run_id {
+            why["run_id"] = json!(run_id);
+        }
+        if let Err(error) =
+            self.with_store(|st| st.record_routing_decision(session_id, run_id, why))
+        {
+            tracing::warn!("cannot persist routing decision: {error:#}");
         }
     }
 
