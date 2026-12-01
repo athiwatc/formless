@@ -515,12 +515,14 @@ impl Store {
         } else {
             for (index, (failed, next)) in fallback_switches.into_iter().enumerate() {
                 let error_class = provider_error_class(failed);
+                let served_model = (served == Some(next.identity.model.as_str()))
+                    .then_some(next.identity.model.as_str());
                 let event = serde_json::json!({
                     "at": chrono::Utc::now().to_rfc3339(),
                     "kind": "fallback",
                     "requested": failed.identity.model,
                     "picked": next.identity.model,
-                    "served_model": served.map(|_| next.identity.model.as_str()),
+                    "served_model": served_model,
                     "failover": true,
                     "error_class": error_class,
                     "reason": error_class,
@@ -968,7 +970,7 @@ mod tests {
             .find(|decision| decision["kind"] == "fallback" && decision["requested"] == "primary")
             .unwrap();
         assert_eq!(primary_fallback["picked"], "middle");
-        assert_eq!(primary_fallback["served_model"], "middle");
+        assert!(primary_fallback["served_model"].is_null());
         assert_eq!(
             primary_fallback["error_class"],
             "model_unavailable_http_404"
