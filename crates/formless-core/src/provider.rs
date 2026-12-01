@@ -2009,6 +2009,11 @@ impl Provider {
         scoped.cfg.routing_models = resolve(&self.cfg.routing_models);
         scoped.cfg.routing_fast_models = resolve(&self.cfg.routing_fast_models);
         scoped.cfg.routing_strong_models = resolve(&self.cfg.routing_strong_models);
+        canonicalize_alias_settings(&self.cfg, &mut scoped.cfg.model_context_tokens);
+        canonicalize_alias_settings(&self.cfg, &mut *scoped.cfg.model_meta);
+        canonicalize_alias_settings(&self.cfg, &mut scoped.cfg.model_audio_input);
+        canonicalize_alias_settings(&self.cfg, &mut scoped.cfg.model_pdf_input);
+        canonicalize_alias_settings(&self.cfg, &mut scoped.cfg.prices);
         scoped.cfg.model = model.to_string();
         scoped.cfg.aliases.clear();
         scoped
@@ -4846,6 +4851,19 @@ pub fn is_known_builtin_model_id(id: &str) -> bool {
     ];
     let name = id.trim().rsplit('/').next().unwrap_or_default();
     IDS.iter().any(|known| name.eq_ignore_ascii_case(known))
+}
+
+fn canonicalize_alias_settings<T: Clone>(cfg: &ProviderCfg, settings: &mut HashMap<String, T>) {
+    let mut keys: Vec<_> = settings.keys().cloned().collect();
+    keys.sort();
+    for key in keys {
+        let resolved = cfg.resolve_alias(&key);
+        if resolved != key {
+            if let Some(value) = settings.get(&key).cloned() {
+                settings.entry(resolved).or_insert(value);
+            }
+        }
+    }
 }
 
 /// The built-in table: what well-known model families support, by id.

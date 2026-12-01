@@ -1074,6 +1074,22 @@ async fn scoped_resolved_primary_preserves_independently_aliased_configured_fall
         .provider
         .aliases
         .insert("fallback-alias".into(), "agent-model".into());
+    f.cfg
+        .provider
+        .model_context_tokens
+        .insert("first".into(), 32_000);
+    f.cfg
+        .provider
+        .model_audio_input
+        .insert("first".into(), true);
+    f.cfg.provider.model_pdf_input.insert("first".into(), true);
+    f.cfg.provider.model_meta.insert(
+        "first".into(),
+        crate::config::ModelMetaCfg {
+            vision: Some(true),
+            ..Default::default()
+        },
+    );
     // Resolve the primary and configured fallback chains independently; a
     // naive alias-map clear would erase the fallback mapping.
     f.cfg.provider.fallback_models = vec!["served".into()];
@@ -1087,6 +1103,13 @@ async fn scoped_resolved_primary_preserves_independently_aliased_configured_fall
     );
     assert!(scoped.settings().aliases.is_empty());
     assert_eq!(scoped.settings().fallback_models, vec!["agent-model"]);
+    assert_eq!(scoped.settings().context_for("requested"), 32_000);
+    assert!(scoped.settings().accepts_audio_input("requested"));
+    assert!(scoped.settings().accepts_pdf_input("requested"));
+    assert!(crate::provider::model_sends_images(
+        scoped.settings(),
+        "requested"
+    ));
     drop(raw);
     drop(scoped);
     f.send().await;
