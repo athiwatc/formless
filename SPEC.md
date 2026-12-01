@@ -1863,7 +1863,16 @@ pasting paths.
   their skip result, and calls not yet decided say they were interrupted
   before a decision. The Run does not dispatch those calls. Esc interrupts the
   Run, including while editing arguments; with no client connected the Run
-  does not wait.
+  does not wait. Persisted tool-result `meta.result_status` is optional and
+  records non-execution outcomes: `skipped` (the user declined to run the
+  call), `not_run_interrupted` (a decided call was interrupted before dispatch),
+  `interrupted_before_decision` (the call was not decided before interruption),
+  or `not_run_truncated` (the tool call was not run because its arguments were
+  truncated). This is distinct from `meta.is_error`, which remains the
+  provider-facing result flag; a non-execution result may have
+  `is_error: true` so the model knows it has no successful tool result. Clients
+  use a recognized `result_status` for the displayed outcome; `is_error` alone
+  does not establish that tool execution began.
 - The TUI shows the call and its arguments at the end of the chat: Enter
   runs it, `e` puts the arguments in the input to edit (Enter runs, Esc
   interrupts the Run), `s` skips, `a` runs the rest; the keys work while
