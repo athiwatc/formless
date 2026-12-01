@@ -10798,6 +10798,44 @@ impl App {
                         }
                     }
                 }
+                KeyCode::Char('A') | KeyCode::Char('R') | KeyCode::Char('I') => {
+                    let detail = self.tool_detail.clone().filter(|detail| {
+                        self.selected_tool()
+                            .is_some_and(|tool| detail.tool.id == tool.id)
+                    });
+                    if let Some(detail) = detail {
+                        if let Some(proposal) = detail.capability_audit.suggested_narrowing.clone()
+                        {
+                            let (action, note) = match key.code {
+                                KeyCode::Char('A') => (
+                                    formless_protocol::CapabilityNarrowingAction::Accept,
+                                    "narrowing Candidate replay started; network/MCP needs separate consent",
+                                ),
+                                KeyCode::Char('R') => (
+                                    formless_protocol::CapabilityNarrowingAction::Reject,
+                                    "narrowing proposal rejected and remembered",
+                                ),
+                                _ => (
+                                    formless_protocol::CapabilityNarrowingAction::Ignore,
+                                    "narrowing proposal ignored and remembered",
+                                ),
+                            };
+                            self.fire(Request::DecideCapabilityNarrowing {
+                                id: detail.tool.id,
+                                version: detail.tool.current_version,
+                                proposal,
+                                action,
+                            });
+                            self.notes.push(note.into());
+                        } else {
+                            self.notes
+                                .push("no supported narrowing proposal to decide".into());
+                        }
+                    } else {
+                        self.notes
+                            .push("open the selected Tool detail first (Enter)".into());
+                    }
+                }
                 KeyCode::Char('[') | KeyCode::Char(']') => {
                     let n = self
                         .tool_detail
@@ -19088,6 +19126,72 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                             ),
                         ]),
                     ];
+            lines.push(Line::from(vec![
+                label("cap audit"),
+                Span::raw(format!(
+                    "{} days ({} to {}); {} retained invocations: {} eligible, {} complete, {} incomplete, {} excluded, {} unrecorded",
+                    d.capability_audit.window_days,
+                    d.capability_audit.window_start,
+                    d.capability_audit.window_end,
+                    d.capability_audit.invocations,
+                    d.capability_audit.evidence_eligible_invocations,
+                    d.capability_audit.evidence_complete_invocations,
+                    d.capability_audit.evidence_incomplete_invocations,
+                    d.capability_audit.evidence_excluded_invocations,
+                    d.capability_audit.evidence_unrecorded_invocations
+                )),
+            ]));
+            for capability in &d.capability_audit.capabilities {
+                let status = if capability.unknown_invocations > 0 {
+                    format!(
+                        "{} exercised · {} unknown",
+                        capability.exercised_invocations, capability.unknown_invocations
+                    )
+                } else if capability.eligible_invocations == 0 {
+                    "no eligible evidence".to_string()
+                } else if capability.exercised_invocations == 0 {
+                    format!(
+                        "not exercised in {} complete invocations",
+                        capability.unused_invocations
+                    )
+                } else {
+                    format!(
+                        "{} exercised / {} eligible · {} unused",
+                        capability.exercised_invocations,
+                        capability.eligible_invocations,
+                        capability.unused_invocations
+                    )
+                };
+                lines.push(Line::from(vec![
+                    label("declared"),
+                    Span::raw(format!("{} — {status}", capability.declared)),
+                ]));
+                for scope in &capability.exercised {
+                    lines.push(Line::from(vec![
+                        label("observed"),
+                        Span::raw(scope.clone()),
+                    ]));
+                }
+            }
+            if let Some(proposal) = &d.capability_audit.suggested_narrowing {
+                lines.push(Line::from(vec![
+                    label("narrower"),
+                    Span::raw(proposal.join(", ")),
+                ]));
+                lines.push(Line::from(vec![
+                    label("decision"),
+                    Span::raw("A accept/replay · R reject · I ignore; zero-regression replay required; network/MCP asks again"),
+                ]));
+            } else {
+                lines.push(Line::from(vec![
+                    label("narrower"),
+                    Span::raw(match d.capability_audit.suggestion_decision.as_deref() {
+                        Some("rejected") => "proposal rejected (remembered)",
+                        Some("dismissed") => "proposal ignored (remembered)",
+                        _ => "no supported proposal",
+                    }),
+                ]));
+            }
             if m.model_tokens_per_call.is_some() {
                 lines.push(Line::from(vec![
                     label("model use"),
@@ -31651,6 +31755,7 @@ mod tests {
             uses: vec![],
             modules: vec![],
             used_by: vec![],
+            capability_audit: Default::default(),
             example: Some(formless_protocol::ToolExample {
                 version: 1,
                 input: r#"{"repo":"/src/app"}"#.into(),
@@ -32211,6 +32316,7 @@ mod tests {
             uses: vec![],
             modules: vec![],
             used_by: vec![],
+            capability_audit: Default::default(),
             example: None,
             recent_calls: vec![
                 ToolCallInfo {
@@ -33693,7 +33799,60 @@ mod tests {
             uses: vec![],
             modules: vec![],
             used_by: vec![],
+            capability_audit: Default::default(),
         }
+    }
+
+    #[test]
+    fn tool_detail_reports_concrete_capability_evidence_and_unknown_history() {
+        let mut app = test_app();
+        let mut detail = description_fixture_detail();
+        detail.tool.capabilities = vec!["fs:read:$input.root".into()];
+        detail.capability_audit = formless_protocol::CapabilityAudit {
+            window_days: 30,
+            window_start: "2026-01-01T00:00:00Z".into(),
+            window_end: "2026-01-31T00:00:00Z".into(),
+            invocations: 2,
+            evidence_eligible_invocations: 1,
+            evidence_complete_invocations: 1,
+            evidence_incomplete_invocations: 0,
+            evidence_excluded_invocations: 0,
+            evidence_unrecorded_invocations: 1,
+            capabilities: vec![formless_protocol::CapabilityAuditEntry {
+                declared: "fs:read:$input.root".into(),
+                declared_versions: vec![1],
+                exercised: vec!["fs:read:/workspace".into()],
+                eligible_invocations: 1,
+                exercised_invocations: 1,
+                unused_invocations: 0,
+                unknown_invocations: 1,
+            }],
+            suggested_narrowing: None,
+            suggestion_decision: None,
+        };
+        app.tool_detail = Some(detail);
+        app.view = View::Tools;
+        let screen = render(&mut app, 140, 40);
+        assert!(screen.contains("cap audit"), "{screen}");
+        assert!(screen.contains("1 eligible"), "{screen}");
+        assert!(screen.contains("fs:read:$input.root"), "{screen}");
+        assert!(screen.contains("fs:read:/workspace"), "{screen}");
+        assert!(screen.contains("unrecorded"), "{screen}");
+    }
+
+    #[test]
+    fn tool_detail_exposes_explicit_narrowing_decision_keys() {
+        let mut app = test_app();
+        let mut detail = description_fixture_detail();
+        detail.capability_audit.suggested_narrowing = Some(vec!["fs:read:$input.root".into()]);
+        app.tool_detail = Some(detail);
+        app.view = View::Tools;
+        let screen = render(&mut app, 140, 40);
+        assert!(screen.contains("A accept/replay"), "{screen}");
+        assert!(
+            screen.contains("zero-regression replay required"),
+            "{screen}"
+        );
     }
 
     #[test]

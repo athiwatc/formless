@@ -443,6 +443,130 @@ async fn weak_holdout_ack_composes_with_capability_network_and_schema_gates_with
     );
 }
 
+fn seed_narrowing_history(f: &Fixture, grant: &str, exercised: &str) -> (i64, Vec<String>) {
+    let capabilities = Capabilities::parse(&[grant.to_string()]).unwrap();
+    f.daemon
+        .with_store(|st| {
+            let (tool, version) = st.create_tool_version(
+                "held_target",
+                "paired fixture",
+                &f.candidate.input_schema,
+                &f.candidate.output_schema,
+                &f.candidate.code,
+                &capabilities,
+                64,
+                "user",
+            )?;
+            for index in 0..12 {
+                let input = json!({"case":format!("narrowing-{index}"),"optional":1}).to_string();
+                let invocation =
+                    st.start_invocation(&tool.id, version, None, None, None, &input)?;
+                st.set_invocation_capability_evidence(
+                    &invocation,
+                    &[(grant.to_string(), grant.to_string())],
+                    &[exercised.to_string()],
+                    true,
+                )?;
+                st.finish_invocation(&invocation, &tool.id, "success", "", "{}", "", 1, 100)?;
+            }
+            let current_declarations = capabilities.to_specs();
+            let audit = st.capability_audit(&tool.id, version, &current_declarations, 30)?;
+            Ok((
+                version,
+                audit
+                    .suggested_narrowing
+                    .ok_or_else(|| anyhow!("fixture should support narrowing"))?,
+            ))
+        })
+        .unwrap()
+}
+
+async fn wait_for_attempt(f: &Fixture, id: &str, status: &str) {
+    tokio::time::timeout(std::time::Duration::from_secs(15), async {
+        loop {
+            if f.status(id) == status {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap_or_else(|_| {
+        panic!(
+            "attempt {id} did not reach {status}; current status {}: {}",
+            f.status(id),
+            f.detail(id)
+        )
+    });
+}
+
+#[tokio::test]
+async fn user_accepted_narrowing_replays_equal_candidate_and_keeps_rollback_version() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::with_codes(
+        &env,
+        2,
+        "function run(){return {ok:true};}",
+        "function run(){return {ok:true};}",
+    );
+    let (base_version, proposal) =
+        seed_narrowing_history(&f, "fs:read:/tmp/root", "fs:read:/tmp/root/file");
+    assert_eq!(proposal, ["fs:read:/tmp/root/file"]);
+    let attempt = f
+        .daemon
+        .begin_capability_narrowing(&f.tool.id, base_version, &proposal)
+        .unwrap();
+    wait_for_attempt(&f, &attempt, "promoted").await;
+    assert_eq!(
+        f.version(),
+        base_version + 1,
+        "attempt status {}: {}",
+        f.status(&attempt),
+        f.detail(&attempt)
+    );
+    let detail = f
+        .daemon
+        .with_store(|st| st.tool_detail(&f.tool.id))
+        .unwrap()
+        .unwrap();
+    assert!(detail
+        .versions
+        .iter()
+        .any(|version| version.version == base_version));
+    assert_eq!(
+        f.daemon
+            .with_store(|st| st.rollback_tool(&f.tool.id, base_version))
+            .unwrap()
+            .unwrap()
+            .current_version,
+        base_version
+    );
+}
+
+#[tokio::test]
+async fn narrowing_with_network_requires_replay_limited_consent_after_zero_regressions() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::with_codes(
+        &env,
+        2,
+        "function run(){return {ok:true};}",
+        "function run(){return {ok:true};}",
+    );
+    let (base_version, proposal) =
+        seed_narrowing_history(&f, "net:api.example.com", "net:api.example.com:443");
+    let attempt = f
+        .daemon
+        .begin_capability_narrowing(&f.tool.id, base_version, &proposal)
+        .unwrap();
+    wait_for_attempt(&f, &attempt, "awaiting_approval").await;
+    assert_eq!(f.version(), base_version);
+    let ticket = f.ticket();
+    assert!(matches!(ticket.gate, PromotionGate::ReplayLimited));
+    f.daemon.clone().resume_promotion(ticket, true).await;
+    assert_eq!(f.version(), base_version + 1);
+    assert_eq!(f.status(&attempt), "promoted");
+}
+
 #[tokio::test]
 async fn malformed_candidate_output_schema_never_becomes_an_any_schema_replay_success() {
     let env = crate::credential_env::EnvGuard::isolated();

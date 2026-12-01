@@ -7375,9 +7375,40 @@
       if (S.editingCode === editing && area.isConnected && document.activeElement === active) area.focus();
     }, 0);
   }
+  async function decideCapabilityNarrowing(tool, audit, action) {
+    const result = await act({
+      type: "decide_capability_narrowing",
+      id: tool.id,
+      version: tool.current_version,
+      proposal: audit.suggested_narrowing,
+      action,
+    });
+    if (!result) return;
+    toast(action === "accept"
+      ? "Replay started. The current version stays active until the Candidate passes."
+      : action === "reject" ? "Narrowing proposal rejected and remembered." : "Narrowing proposal ignored and remembered.");
+  }
   function renderToolDetail(box, d) {
     const t = d.tool;
     const current = d.versions.find((v) => v.version === t.current_version) || d.versions[d.versions.length - 1];
+    const audit = d.capability_audit || {};
+    const auditRows = (audit.capabilities || []).map((entry) => h("li", null,
+      h("code", null, entry.declared), ` — ${entry.exercised_invocations || 0} exercised / ${entry.eligible_invocations || 0} eligible; ${entry.unused_invocations || 0} unused; ${entry.unknown_invocations || 0} unknown`,
+      (entry.exercised || []).length ? h("ul", null, entry.exercised.map((scope) => h("li", null, h("code", null, scope)))) : null));
+    const auditView = h("div", { class: "capability-audit" },
+      h("p", { class: "muted" }, `Evidence window: ${audit.window_days || 0} days (${audit.window_start || "unknown"} to ${audit.window_end || "unknown"}).`),
+      h("p", { class: "muted" }, `${audit.invocations || 0} retained Invocations; ${audit.evidence_eligible_invocations || 0} eligible, ${audit.evidence_complete_invocations || 0} complete, ${audit.evidence_incomplete_invocations || 0} incomplete, ${audit.evidence_excluded_invocations || 0} excluded, ${audit.evidence_unrecorded_invocations || 0} unrecorded.`),
+      auditRows.length ? h("ul", null, auditRows) : h("p", { class: "muted" }, "No declaration evidence in this window."),
+      audit.suggested_narrowing ? h("div", null,
+        h("strong", null, "Narrower scopes supported by this window"),
+        h("ul", null, audit.suggested_narrowing.map((scope) => h("li", null, h("code", null, scope)))),
+        h("p", { class: "muted" }, "Observed bound roots are evidence only; input-bound declarations remain dynamic. Accept starts held-out replay; no version changes unless it passes with zero regressions. Network/MCP scopes require separate replay-limited approval."),
+        h("div", { class: "topic-actions" },
+          h("button", { class: "btn small", type: "button", onclick: () => decideCapabilityNarrowing(t, audit, "accept") }, "Accept & replay"),
+          h("button", { class: "btn ghost small", type: "button", onclick: () => decideCapabilityNarrowing(t, audit, "reject") }, "Reject"),
+          h("button", { class: "btn ghost small", type: "button", onclick: () => decideCapabilityNarrowing(t, audit, "ignore") }, "Ignore")))
+        : h("p", { class: "muted" }, audit.suggestion_decision === "rejected" ? "This narrowing proposal was rejected and remembered." : audit.suggestion_decision === "dismissed" ? "This narrowing proposal was ignored and remembered." : "No supported narrowing proposal; unknown or incomplete history is not treated as unused."),
+      h("p", { class: "muted" }, "Accepting is explicit; rollback to the prior version remains available."));
     box.append(h("h3", null, toolLabel(t)), h("p", { class: "muted", style: "margin:0" }, t.description), descriptionReviewCard(d.description_review, d.description_reviews));
     box.append(h("dl", { class: "kv" },
       h("dt", null, "Status"), h("dd", null, h("span", { class: "status-pill " + (t.disabled ? "mid" : t.needs_attention ? "bad" : t.retired ? "" : "good") }, t.disabled ? "switched off" : t.needs_attention ? "needs attention" : t.retired ? "retired" : "active")),
@@ -7389,7 +7420,7 @@
         onkeydown: (e) => { if (e.key === "Enter") act({ type: "set_tool_tags", id: t.id, tags: e.target.value.split(/[\s,]+/).filter(Boolean) }, "Tags saved"); } })),
       h("dt", null, "Uses"), h("dd", null, dependencyLinks(d.uses), (d.modules || []).length ? h("span", { class: "muted" }, (d.uses || []).length ? " · modules " : "modules ", d.modules.join(", ")) : null, !(d.uses || []).length && !(d.modules || []).length ? h("span", { class: "muted" }, "nothing") : null),
       h("dt", null, "Used by"), h("dd", null, (d.used_by || []).length ? dependencyLinks(d.used_by) : h("span", { class: "muted" }, "no other Tool")),
-      h("dt", null, "Capabilities"), h("dd", null, capTags(t.capabilities)),
+      h("dt", null, "Capabilities"), h("dd", null, h("div", null, capTags(t.capabilities), auditView)),
       h("dt", null, "Memory"), h("dd", null, t.memory_mb + " MB"),
       h("dt", null, "Approved"), h("dd", null, d.approval
         ? h("div", null,

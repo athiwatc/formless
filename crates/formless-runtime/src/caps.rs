@@ -428,6 +428,25 @@ impl Capabilities {
     }
 }
 
+pub fn effective_capability_bindings(
+    declarations: &[String],
+    input: &serde_json::Value,
+) -> Result<Vec<(String, String)>, String> {
+    let mut bindings = Vec::new();
+    for spec in declarations {
+        let parsed = Capabilities::parse(std::slice::from_ref(spec))?;
+        for declared in parsed.to_specs() {
+            let single = Capabilities::parse(std::slice::from_ref(&declared))?;
+            for effective in single.bind(input)?.to_specs() {
+                bindings.push((declared.clone(), effective));
+            }
+        }
+    }
+    bindings.sort();
+    bindings.dedup();
+    Ok(bindings)
+}
+
 const INPUT_PREFIX: &str = "$input.";
 
 fn input_strings(input: &serde_json::Value, field: &str) -> Result<Vec<String>, String> {
@@ -1425,6 +1444,34 @@ mod tests {
         );
         // The input URL's port stays in the grant (#603).
         assert_eq!(b.net, Some(vec!["api.example.com:8443".to_string()]));
+    }
+
+    #[test]
+    fn effective_capability_bindings_keep_input_templates_per_declaration() {
+        let declarations = vec![
+            "net:$input.primary".to_string(),
+            "net:$input.secondary".to_string(),
+            "net:static.example".to_string(),
+        ];
+        let bindings = effective_capability_bindings(
+            &declarations,
+            &json!({
+                "primary": "https://primary.example/path",
+                "secondary": "https://secondary.example/path"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            bindings,
+            vec![
+                ("net:$input.primary".into(), "net:primary.example".into()),
+                (
+                    "net:$input.secondary".into(),
+                    "net:secondary.example".into()
+                ),
+                ("net:static.example".into(), "net:static.example".into()),
+            ]
+        );
     }
 
     #[test]

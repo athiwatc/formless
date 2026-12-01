@@ -186,6 +186,129 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+fn capability_family(capability: &str) -> Option<&str> {
+    let family = capability.split(':').next()?;
+    matches!(
+        family,
+        "net"
+            | "fs"
+            | "process"
+            | "env"
+            | "store"
+            | "llm"
+            | "agent"
+            | "clipboard"
+            | "notify"
+            | "harness"
+            | "mcp"
+    )
+    .then_some(family)
+}
+
+fn capability_scope_covers(grant: &str, observed: &str) -> bool {
+    if grant == observed {
+        return true;
+    }
+    let Some(family) = capability_family(grant) else {
+        return false;
+    };
+    if capability_family(observed) != Some(family) {
+        return false;
+    }
+    match family {
+        "net" => {
+            let grant = grant.strip_prefix("net:").unwrap_or_default();
+            if grant.is_empty() {
+                return true;
+            }
+            let Some((grant_host, grant_port)) = net_scope_parts(grant) else {
+                return false;
+            };
+            let Some((observed_host, observed_port)) =
+                net_scope_parts(observed.strip_prefix("net:").unwrap_or_default())
+            else {
+                return false;
+            };
+            let host_matches = if let Some(suffix) = grant_host.strip_prefix("*.") {
+                observed_host.len() > suffix.len()
+                    && observed_host
+                        .to_ascii_lowercase()
+                        .ends_with(&format!(".{}", suffix.to_ascii_lowercase()))
+            } else {
+                grant_host.eq_ignore_ascii_case(observed_host)
+            };
+            host_matches && grant_port.map_or(true, |port| observed_port == Some(port))
+        }
+        "fs" => {
+            if grant.split(':').nth(1) != observed.split(':').nth(1) {
+                return false;
+            }
+            let (Some(grant_root), Some(observed_root)) =
+                (grant.splitn(3, ':').nth(2), observed.splitn(3, ':').nth(2))
+            else {
+                return false;
+            };
+            std::path::Path::new(observed_root).starts_with(std::path::Path::new(grant_root))
+        }
+        "process" if grant == "process" => observed.starts_with("process:"),
+        "process" => process_scope_covers(grant, observed),
+        "llm" | "agent" => grant == family && observed.starts_with(&format!("{family}:")),
+        "clipboard" => grant == "clipboard" && observed.starts_with("clipboard:"),
+        _ => false,
+    }
+}
+
+fn net_scope_parts(scope: &str) -> Option<(&str, Option<u16>)> {
+    if let Some(end) = scope.strip_prefix('[').and_then(|s| s.find(']')) {
+        let host_end = end + 2;
+        let host = &scope[..host_end];
+        let suffix = &scope[host_end..];
+        let port = suffix.strip_prefix(':').and_then(|port| port.parse().ok());
+        return Some((host, port));
+    }
+    if let Some((host, port)) = scope.rsplit_once(':') {
+        if let Ok(port) = port.parse() {
+            return Some((host, Some(port)));
+        }
+    }
+    Some((scope, None))
+}
+
+fn process_scope_covers(grant: &str, observed: &str) -> bool {
+    let Some(grant) = grant.strip_prefix("process:") else {
+        return false;
+    };
+    let Some(observed) = observed.strip_prefix("process:") else {
+        return false;
+    };
+    let (grant_command, grant_subcommands) = formless_runtime::process_grant(grant);
+    let (observed_command, observed_subcommands) = formless_runtime::process_grant(observed);
+    let normalize = |path: &str| path.replace('\\', "/");
+    let (grant_command, observed_command) = (normalize(grant_command), normalize(observed_command));
+    let command_matches = if grant_command.contains('/') {
+        if cfg!(windows) {
+            grant_command.eq_ignore_ascii_case(&observed_command)
+        } else {
+            grant_command == observed_command
+        }
+    } else {
+        let observed_name = std::path::Path::new(&observed_command)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or(&observed_command);
+        if cfg!(windows) {
+            grant_command.eq_ignore_ascii_case(observed_name)
+        } else {
+            grant_command == observed_name
+        }
+    };
+    command_matches
+        && grant_subcommands.map_or(true, |allowed| {
+            observed_subcommands
+                .is_some_and(|actual| actual.iter().all(|subcommand| allowed.contains(subcommand)))
+        })
+}
+
 #[cfg(test)]
 #[test]
 fn tool_list_reports_the_latest_retained_start_independently_of_metadata() {
@@ -289,6 +412,447 @@ fn tool_list_reports_the_latest_retained_start_independently_of_metadata() {
         .unwrap();
     assert_eq!(pruned.invocations, 0);
     assert_eq!(pruned.last_used_at, None);
+}
+
+#[cfg(test)]
+#[test]
+fn live_invocation_evidence_persists_scopes_not_url_or_body_content() {
+    use std::io::{Read, Write};
+
+    let store = Store::open_in_memory().unwrap();
+    let caps = Capabilities::parse(&["net:127.0.0.1".into()]).unwrap();
+    let (tool, version) = store
+        .create_tool_version(
+            "capability_evidence_fixture",
+            "capability evidence fixture",
+            "{}",
+            "{}",
+            "",
+            &caps,
+            64,
+            "user",
+        )
+        .unwrap();
+    let invocation = store
+        .start_invocation(&tool.id, version, None, None, None, "{}")
+        .unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let response_body = "response-secret-fixture";
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let mut request = Vec::new();
+        loop {
+            let mut chunk = [0; 1024];
+            let count = stream.read(&mut chunk).unwrap();
+            if count == 0 {
+                break;
+            }
+            request.extend_from_slice(&chunk[..count]);
+            let Some(headers_end) = request.windows(4).position(|window| window == b"\r\n\r\n")
+            else {
+                continue;
+            };
+            let headers = String::from_utf8_lossy(&request[..headers_end]).to_ascii_lowercase();
+            let content_length = headers
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length:"))
+                .and_then(|length| length.trim().parse::<usize>().ok())
+                .unwrap_or_default();
+            if request.len() >= headers_end + 4 + content_length {
+                break;
+            }
+        }
+        let request = String::from_utf8_lossy(&request);
+        assert!(request.contains("token=url-secret-fixture"));
+        assert!(request.contains("request-body-secret-fixture"));
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            response_body.len(),
+            response_body
+        );
+        stream.write_all(response.as_bytes()).unwrap();
+    });
+
+    let request_url = format!("http://{address}/private?token=url-secret-fixture");
+    let request = formless_runtime::ExecRequest {
+        code: "async function run(i) { const r = await fetch(i.url, {method: 'POST', body: i.body}); return r.body; }".into(),
+        input: json!({
+            "url": request_url,
+            "body": "request-body-secret-fixture"
+        }),
+        output_schema: None,
+        caps,
+        memory_mb: 64,
+        mode: formless_runtime::HostMode::Live,
+        cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        overlay: None,
+        activity: None,
+        modules: std::sync::Arc::new(Vec::new()),
+    };
+    let outcome =
+        formless_runtime::execute(&request, std::sync::Arc::new(formless_runtime::NoHostOps))
+            .unwrap();
+    server.join().unwrap();
+    assert_eq!(outcome.output, response_body);
+    assert!(outcome.capability_evidence_complete);
+
+    store
+        .set_invocation_capability_evidence(
+            &invocation,
+            &[("net:127.0.0.1".into(), "net:127.0.0.1".into())],
+            &outcome.exercised_capabilities,
+            outcome.capability_evidence_complete,
+        )
+        .unwrap();
+    let (evidence, effective, complete, eligible): (String, String, i64, i64) = store
+        .conn
+        .query_row(
+            "SELECT exercised,effective,complete,eligible FROM invocation_capability_evidence WHERE invocation_id=?1",
+            params![invocation],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        evidence,
+        serde_json::to_string(&[format!("net:127.0.0.1:{}", address.port())]).unwrap()
+    );
+    assert_eq!(effective, r#"[["net:127.0.0.1","net:127.0.0.1"]]"#);
+    assert_eq!((complete, eligible), (1, 1));
+    for stored in [&evidence, &effective] {
+        assert!(!stored.contains("url-secret-fixture"));
+        assert!(!stored.contains("request-body-secret-fixture"));
+        assert!(!stored.contains("response-secret-fixture"));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn capability_audit_matches_declarations_and_reports_concrete_bound_roots() {
+    let store = Store::open_in_memory().unwrap();
+    let caps = Capabilities::parse(&[
+        "net:api.example.com".into(),
+        "net:unrelated.example".into(),
+        "fs:read:$input.root".into(),
+        "fs:write:/tmp/output".into(),
+    ])
+    .unwrap();
+    let (tool, version) = store
+        .create_tool_version("audit_match_fixture", "", "{}", "{}", "", &caps, 64, "test")
+        .unwrap();
+    let invocation = store
+        .start_invocation(&tool.id, version, None, None, None, "{}")
+        .unwrap();
+    store
+        .set_invocation_capability_evidence(
+            &invocation,
+            &[
+                ("net:api.example.com".into(), "net:api.example.com".into()),
+                (
+                    "net:unrelated.example".into(),
+                    "net:unrelated.example".into(),
+                ),
+                ("fs:read:$input.root".into(), "fs:read:/tmp/bound".into()),
+                ("fs:write:/tmp/output".into(), "fs:write:/tmp/output".into()),
+            ],
+            &[
+                "net:api.example.com:443".into(),
+                "fs:read:/tmp/bound".into(),
+            ],
+            true,
+        )
+        .unwrap();
+
+    let audit = store
+        .capability_audit(&tool.id, version, &tool.capabilities, 30)
+        .unwrap();
+    assert_eq!(audit.invocations, 1);
+    assert_eq!(audit.evidence_eligible_invocations, 1);
+    assert_eq!(audit.evidence_complete_invocations, 1);
+    assert_eq!(audit.evidence_incomplete_invocations, 0);
+    assert_eq!(audit.evidence_unrecorded_invocations, 0);
+    let entry = |declared: &str| {
+        audit
+            .capabilities
+            .iter()
+            .find(|entry| entry.declared == declared)
+            .unwrap()
+    };
+    let bound = entry("fs:read:$input.root");
+    assert_eq!(bound.exercised, ["fs:read:/tmp/bound"]);
+    assert_eq!(bound.exercised_invocations, 1);
+    assert_eq!(bound.declared_versions, [version]);
+    let unrelated = entry("net:unrelated.example");
+    assert!(unrelated.exercised.is_empty());
+    assert_eq!(unrelated.unused_invocations, 1);
+    let write = entry("fs:write:/tmp/output");
+    assert!(write.exercised.is_empty());
+    assert_eq!(write.unused_invocations, 1);
+    assert_eq!(
+        audit.suggested_narrowing.as_ref().unwrap(),
+        &vec![
+            "net:api.example.com:443".to_string(),
+            "fs:read:$input.root".to_string(),
+        ]
+    );
+    assert!(caps.covers(&Capabilities::parse(audit.suggested_narrowing.as_ref().unwrap()).unwrap()));
+}
+
+#[cfg(test)]
+#[test]
+fn capability_audit_does_not_conflate_bound_and_sibling_scopes() {
+    let store = Store::open_in_memory().unwrap();
+    let caps = Capabilities::parse(&[
+        "net:$input.url".into(),
+        "net:static.example".into(),
+        "fs:read:$input.root".into(),
+        "fs:read:/static".into(),
+    ])
+    .unwrap();
+    let (tool, version) = store
+        .create_tool_version(
+            "audit_sibling_fixture",
+            "",
+            "{}",
+            "{}",
+            "",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let invocation = store
+        .start_invocation(&tool.id, version, None, None, None, "{}")
+        .unwrap();
+    let effective = [
+        ("net:$input.url".into(), "net:bound.example".into()),
+        ("net:static.example".into(), "net:static.example".into()),
+        ("fs:read:$input.root".into(), "fs:read:/bound".into()),
+        ("fs:read:/static".into(), "fs:read:/static".into()),
+    ];
+    let exercised = [
+        "net:static.example:443".to_string(),
+        "fs:read:/static".to_string(),
+    ];
+    store
+        .set_invocation_capability_evidence(&invocation, &effective, &exercised, true)
+        .unwrap();
+
+    let audit = store
+        .capability_audit(&tool.id, version, &tool.capabilities, 30)
+        .unwrap();
+    let entry = |declared: &str| {
+        audit
+            .capabilities
+            .iter()
+            .find(|entry| entry.declared == declared)
+            .unwrap()
+    };
+    for declared in ["net:$input.url", "fs:read:$input.root"] {
+        let unused = entry(declared);
+        assert!(unused.exercised.is_empty(), "{declared}");
+        assert_eq!(unused.exercised_invocations, 0, "{declared}");
+        assert_eq!(unused.unused_invocations, 1, "{declared}");
+    }
+    for (declared, scope) in [
+        ("net:static.example", "net:static.example:443"),
+        ("fs:read:/static", "fs:read:/static"),
+    ] {
+        let used = entry(declared);
+        assert_eq!(used.exercised, [scope]);
+        assert_eq!(used.exercised_invocations, 1);
+    }
+    assert_eq!(
+        audit.suggested_narrowing.as_ref().unwrap(),
+        &vec![
+            "net:$input.url".to_string(),
+            "net:static.example:443".to_string(),
+            "fs:read:$input.root".to_string(),
+            "fs:read:/static".to_string(),
+        ]
+    );
+    assert!(caps.covers(&Capabilities::parse(audit.suggested_narrowing.as_ref().unwrap()).unwrap()));
+}
+
+#[cfg(test)]
+#[test]
+fn capability_narrowing_reject_and_ignore_are_remembered_for_the_proposal() {
+    let store = Store::open_in_memory().unwrap();
+    let caps =
+        Capabilities::parse(&["net:api.example.com".into(), "net:unused.example".into()]).unwrap();
+    let (tool, version) = store
+        .create_tool_version(
+            "audit_decision_fixture",
+            "",
+            "{}",
+            "{}",
+            "",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let invocation = store
+        .start_invocation(&tool.id, version, None, None, None, "{}")
+        .unwrap();
+    store
+        .set_invocation_capability_evidence(
+            &invocation,
+            &[
+                ("net:api.example.com".into(), "net:api.example.com".into()),
+                ("net:unused.example".into(), "net:unused.example".into()),
+            ],
+            &["net:api.example.com:443".into()],
+            true,
+        )
+        .unwrap();
+    let proposal = store
+        .capability_audit(&tool.id, version, &tool.capabilities, 30)
+        .unwrap()
+        .suggested_narrowing
+        .unwrap();
+    store
+        .remember_capability_narrowing_decision(&tool.id, version, &proposal, "rejected")
+        .unwrap();
+    let rejected = store
+        .capability_audit(&tool.id, version, &tool.capabilities, 30)
+        .unwrap();
+    assert_eq!(rejected.suggestion_decision.as_deref(), Some("rejected"));
+    assert!(rejected.suggested_narrowing.is_none());
+    store
+        .remember_capability_narrowing_decision(&tool.id, version, &proposal, "dismissed")
+        .unwrap();
+    let ignored = store
+        .capability_audit(&tool.id, version, &tool.capabilities, 30)
+        .unwrap();
+    assert_eq!(ignored.suggestion_decision.as_deref(), Some("dismissed"));
+    assert!(ignored.suggested_narrowing.is_none());
+}
+
+#[cfg(test)]
+#[test]
+fn widened_version_summary_uses_only_the_previous_versions_evidence() {
+    let store = Store::open_in_memory().unwrap();
+    let first_caps = Capabilities::parse(&["net:api.example.com".into()]).unwrap();
+    let (tool, first_version) = store
+        .create_tool_version(
+            "audit_version_fixture",
+            "",
+            "{}",
+            "{}",
+            "",
+            &first_caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let first_invocation = store
+        .start_invocation(&tool.id, first_version, None, None, None, "{}")
+        .unwrap();
+    store
+        .set_invocation_capability_evidence(
+            &first_invocation,
+            &[("net:api.example.com".into(), "net:api.example.com".into())],
+            &["net:api.example.com:443".into()],
+            true,
+        )
+        .unwrap();
+    let second_caps = Capabilities::parse(&["net:other.example".into()]).unwrap();
+    let (tool, second_version) = store
+        .create_tool_version(
+            "audit_version_fixture",
+            "",
+            "{}",
+            "{}",
+            "",
+            &second_caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let second_invocation = store
+        .start_invocation(&tool.id, second_version, None, None, None, "{}")
+        .unwrap();
+    store
+        .set_invocation_capability_evidence(
+            &second_invocation,
+            &[("net:other.example".into(), "net:other.example".into())],
+            &["net:other.example:443".into()],
+            true,
+        )
+        .unwrap();
+    let summary = store
+        .capability_exercise_summary_for_version(&tool.id, first_version, 30)
+        .unwrap()
+        .unwrap();
+    assert!(summary.contains(&format!("Previous version v{first_version}")));
+    assert!(summary.contains("net:api.example.com:443"));
+    assert!(!summary.contains("net:other.example:443"));
+}
+
+#[cfg(test)]
+#[test]
+fn capability_audit_counts_legacy_and_incomplete_evidence_without_proposing() {
+    let store = Store::open_in_memory().unwrap();
+    let caps = Capabilities::parse(&["net:api.example.com".into()]).unwrap();
+    let (tool, version) = store
+        .create_tool_version(
+            "audit_unknown_fixture",
+            "",
+            "{}",
+            "{}",
+            "",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let legacy = store
+        .record_invocation(
+            &tool.id, version, None, None, None, "success", "", "{}", "", "", 1, 10,
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "DELETE FROM invocation_capability_evidence WHERE invocation_id=?1",
+            params![legacy],
+        )
+        .unwrap();
+
+    let effective = [(
+        "net:api.example.com".to_string(),
+        "net:api.example.com".to_string(),
+    )];
+    let exercised = ["net:api.example.com:443".to_string()];
+    let complete = store
+        .start_invocation(&tool.id, version, None, None, None, "{}")
+        .unwrap();
+    store
+        .set_invocation_capability_evidence(&complete, &effective, &exercised, true)
+        .unwrap();
+    let partial = store
+        .start_invocation(&tool.id, version, None, None, None, "{}")
+        .unwrap();
+    store
+        .set_invocation_capability_evidence(&partial, &effective, &exercised, false)
+        .unwrap();
+
+    let audit = store
+        .capability_audit(&tool.id, version, &tool.capabilities, 30)
+        .unwrap();
+    assert_eq!(audit.invocations, 3);
+    assert_eq!(audit.evidence_eligible_invocations, 2);
+    assert_eq!(audit.evidence_complete_invocations, 1);
+    assert_eq!(audit.evidence_incomplete_invocations, 1);
+    assert_eq!(audit.evidence_unrecorded_invocations, 1);
+    let entry = &audit.capabilities[0];
+    assert_eq!(entry.eligible_invocations, 2);
+    assert_eq!(entry.exercised_invocations, 2);
+    assert_eq!(entry.unknown_invocations, 1);
+    assert_eq!(entry.unused_invocations, 0);
+    assert!(audit.suggested_narrowing.is_none());
 }
 
 #[cfg(test)]
@@ -1276,7 +1840,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 86;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1584,7 +2148,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 84] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -1957,6 +2521,40 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, |c| {
+        Ok(c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS invocation_capability_evidence (
+               invocation_id TEXT PRIMARY KEY REFERENCES invocations(id) ON DELETE CASCADE,
+               exercised TEXT NOT NULL DEFAULT '[]'
+             );
+             CREATE TABLE IF NOT EXISTS capability_narrowing_decisions (
+               tool_id TEXT NOT NULL REFERENCES tools(id) ON DELETE CASCADE,
+               version INTEGER NOT NULL,
+               proposed_capabilities TEXT NOT NULL,
+               decision TEXT NOT NULL CHECK(decision IN ('rejected','dismissed')),
+               created_at TEXT NOT NULL,
+               PRIMARY KEY(tool_id, version, proposed_capabilities)
+             );",
+        )?)
+    }),
+    (86, |c| {
+        add_column(
+            c,
+            "invocation_capability_evidence",
+            "effective TEXT NOT NULL DEFAULT '[]'",
+        )?;
+        add_column(
+            c,
+            "invocation_capability_evidence",
+            "complete INTEGER NOT NULL DEFAULT 0",
+        )?;
+        add_column(
+            c,
+            "invocation_capability_evidence",
+            "eligible INTEGER NOT NULL DEFAULT -1",
+        )?;
+        Ok(())
+    }),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -6455,6 +7053,8 @@ impl Store {
         let Some(tool) = self.tool_info(id)? else {
             return Ok(None);
         };
+        let capability_audit =
+            self.capability_audit(id, tool.current_version, &tool.capabilities, 30)?;
         let versions = {
             let mut stmt = self.ps(
                 "SELECT version,author,created_at,capabilities,memory_mb,input_schema,output_schema,code FROM tool_versions WHERE tool_id=?1 ORDER BY version",
@@ -6542,7 +7142,358 @@ impl Store {
             uses: Vec::new(),
             modules: Vec::new(),
             used_by: Vec::new(),
+            capability_audit,
         }))
+    }
+
+    pub fn capability_audit(
+        &self,
+        tool_id: &str,
+        current_version: i64,
+        declared: &[String],
+        window_days: u32,
+    ) -> Result<formless_protocol::CapabilityAudit> {
+        let window_days = window_days.clamp(1, 3650);
+        let window_end = chrono::Utc::now();
+        let window_start = window_end - chrono::Duration::days(i64::from(window_days));
+        let window_start = window_start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let window_end = window_end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut version_stmt = self.ps(
+            "SELECT version,capabilities FROM tool_versions WHERE tool_id=?1 ORDER BY version",
+        )?;
+        let mut version_rows = version_stmt.query(params![tool_id])?;
+        let mut version_declarations = BTreeMap::<i64, BTreeSet<String>>::new();
+        while let Some(row) = version_rows.next()? {
+            let version: i64 = row.get(0)?;
+            let raw: String = row.get(1)?;
+            let capabilities: Vec<String> = serde_json::from_str(&raw)?;
+            version_declarations.insert(version, capabilities.into_iter().collect());
+        }
+        version_declarations
+            .entry(current_version)
+            .or_default()
+            .extend(declared.iter().cloned());
+
+        let mut entries = BTreeMap::<String, formless_protocol::CapabilityAuditEntry>::new();
+        for (version, capabilities) in &version_declarations {
+            for capability in capabilities {
+                let entry = entries.entry(capability.clone()).or_insert_with(|| {
+                    formless_protocol::CapabilityAuditEntry {
+                        declared: capability.clone(),
+                        declared_versions: Vec::new(),
+                        exercised: Vec::new(),
+                        eligible_invocations: 0,
+                        exercised_invocations: 0,
+                        unused_invocations: 0,
+                        unknown_invocations: 0,
+                    }
+                });
+                entry.declared_versions.push(*version);
+            }
+        }
+
+        let mut stmt = self.ps(
+            "SELECT i.version,e.exercised,e.effective,e.complete,e.eligible
+             FROM invocations i
+             LEFT JOIN invocation_capability_evidence e ON e.invocation_id=i.id
+             WHERE i.tool_id=?1 AND datetime(i.created_at)>=datetime(?2)
+               AND datetime(i.created_at)<=datetime(?3)
+             ORDER BY i.created_at, i.rowid",
+        )?;
+        let mut rows = stmt.query(params![tool_id, window_start, window_end])?;
+        let mut invocations = 0usize;
+        let mut evidence_eligible_invocations = 0usize;
+        let mut evidence_complete_invocations = 0usize;
+        let mut evidence_incomplete_invocations = 0usize;
+        let mut evidence_excluded_invocations = 0usize;
+        let mut evidence_unrecorded_invocations = 0usize;
+        let mut observed = BTreeMap::<String, BTreeSet<String>>::new();
+        while let Some(row) = rows.next()? {
+            let version: i64 = row.get(0)?;
+            let raw_exercised: Option<String> = row.get(1)?;
+            let raw_effective: Option<String> = row.get(2)?;
+            let stored_complete: Option<i64> = row.get(3)?;
+            let eligible: Option<i64> = row.get(4)?;
+            invocations += 1;
+            let scopes = raw_exercised
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok());
+            let effective = raw_effective
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Vec<(String, String)>>(raw).ok());
+            let complete = eligible == Some(1)
+                && stored_complete == Some(1)
+                && scopes.is_some()
+                && effective.is_some();
+            match eligible {
+                Some(1) => {
+                    evidence_eligible_invocations += 1;
+                    if complete {
+                        evidence_complete_invocations += 1;
+                    } else {
+                        evidence_incomplete_invocations += 1;
+                    }
+                }
+                Some(0) => evidence_excluded_invocations += 1,
+                _ => evidence_unrecorded_invocations += 1,
+            }
+
+            if eligible == Some(0) {
+                continue;
+            }
+            let Some(invocation_capabilities) = version_declarations.get(&version) else {
+                continue;
+            };
+            for capability in invocation_capabilities {
+                let Some(entry) = entries.get_mut(capability) else {
+                    continue;
+                };
+                if eligible != Some(1) {
+                    entry.unknown_invocations += 1;
+                    continue;
+                }
+                entry.eligible_invocations += 1;
+                let (Some(scopes), Some(effective)) = (&scopes, &effective) else {
+                    entry.unknown_invocations += 1;
+                    continue;
+                };
+                let effective_for_capability: Vec<&String> = effective
+                    .iter()
+                    .filter(|(declaration, _)| declaration == capability)
+                    .map(|(_, scope)| scope)
+                    .collect();
+                if effective_for_capability.is_empty() {
+                    entry.unknown_invocations += 1;
+                    continue;
+                }
+                let used: BTreeSet<String> = scopes
+                    .iter()
+                    .filter(|scope| {
+                        effective_for_capability
+                            .iter()
+                            .any(|grant| capability_scope_covers(grant, scope))
+                    })
+                    .cloned()
+                    .collect();
+                if !used.is_empty() {
+                    observed.entry(capability.clone()).or_default().extend(used);
+                    entry.exercised_invocations += 1;
+                } else if complete {
+                    entry.unused_invocations += 1;
+                } else {
+                    entry.unknown_invocations += 1;
+                }
+            }
+        }
+
+        for (capability, scopes) in observed {
+            if let Some(entry) = entries.get_mut(&capability) {
+                entry.exercised = scopes.into_iter().collect();
+            }
+        }
+        let current_entries_have_complete_coverage = declared.iter().all(|capability| {
+            entries.get(capability).is_some_and(|entry| {
+                entry.eligible_invocations > 0 && entry.unknown_invocations == 0
+            })
+        });
+        let suggestion_ready = evidence_eligible_invocations > 0
+            && evidence_incomplete_invocations == 0
+            && evidence_unrecorded_invocations == 0
+            && current_entries_have_complete_coverage;
+        let suggested_narrowing = if suggestion_ready {
+            let mut suggested = BTreeSet::<String>::new();
+            for capability in declared {
+                let input_bound = Capabilities::parse(std::slice::from_ref(capability))
+                    .map(|capabilities| capabilities.has_bindings())
+                    .unwrap_or(false);
+                if input_bound || capability_family(capability).is_none() {
+                    suggested.insert(capability.clone());
+                } else if let Some(entry) = entries.get(capability) {
+                    suggested.extend(entry.exercised.iter().cloned());
+                }
+            }
+            let suggestion: Vec<String> = suggested.into_iter().collect();
+            match (
+                Capabilities::parse(declared),
+                Capabilities::parse(&suggestion),
+            ) {
+                (Ok(original), Ok(proposed))
+                    if original.covers(&proposed) && original.to_specs() != proposed.to_specs() =>
+                {
+                    Some(proposed.to_specs())
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        let serialized_suggestion = suggested_narrowing
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let suggestion_decision = if let Some(serialized) = &serialized_suggestion {
+            self.conn
+                .query_row(
+                    "SELECT decision FROM capability_narrowing_decisions
+                     WHERE tool_id=?1 AND version=?2 AND proposed_capabilities=?3",
+                    params![tool_id, current_version, serialized],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
+        let suggested_narrowing = if suggestion_decision.is_some() {
+            None
+        } else {
+            suggested_narrowing
+        };
+        let capabilities = entries.into_values().collect();
+        Ok(formless_protocol::CapabilityAudit {
+            window_days,
+            window_start,
+            window_end,
+            invocations,
+            evidence_eligible_invocations,
+            evidence_complete_invocations,
+            evidence_incomplete_invocations,
+            evidence_excluded_invocations,
+            evidence_unrecorded_invocations,
+            capabilities,
+            suggested_narrowing,
+            suggestion_decision,
+        })
+    }
+    pub fn tool_version_capabilities(
+        &self,
+        tool_id: &str,
+        version: i64,
+    ) -> Result<Option<Vec<String>>> {
+        let raw: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT capabilities FROM tool_versions WHERE tool_id=?1 AND version=?2",
+                params![tool_id, version],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match raw {
+            Some(raw) => Ok(Some(serde_json::from_str(&raw)?)),
+            None => Ok(None),
+        }
+    }
+
+    pub fn capability_exercise_summary_for_version(
+        &self,
+        tool_id: &str,
+        version: i64,
+        window_days: u32,
+    ) -> Result<Option<String>> {
+        let raw_declarations: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT capabilities FROM tool_versions WHERE tool_id=?1 AND version=?2",
+                params![tool_id, version],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(raw_declarations) = raw_declarations else {
+            return Ok(None);
+        };
+        let declarations: BTreeSet<String> = serde_json::from_str(&raw_declarations)?;
+        let window_days = window_days.clamp(1, 3650);
+        let window_end = chrono::Utc::now();
+        let window_start = window_end - chrono::Duration::days(i64::from(window_days));
+        let start = window_start.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let end = window_end.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+        let mut stmt = self.ps("SELECT e.exercised,e.effective,e.complete,e.eligible
+             FROM invocations i LEFT JOIN invocation_capability_evidence e ON e.invocation_id=i.id
+             WHERE i.tool_id=?1 AND i.version=?2
+               AND datetime(i.created_at)>=datetime(?3) AND datetime(i.created_at)<=datetime(?4)
+             ORDER BY i.created_at,i.rowid")?;
+        let mut rows = stmt.query(params![tool_id, version, start, end])?;
+        let mut total = 0usize;
+        let mut eligible_count = 0usize;
+        let mut complete_count = 0usize;
+        let mut incomplete_count = 0usize;
+        let mut excluded_count = 0usize;
+        let mut unrecorded_count = 0usize;
+        let mut exercised = BTreeSet::new();
+        while let Some(row) = rows.next()? {
+            total += 1;
+            let raw_exercised: Option<String> = row.get(0)?;
+            let raw_effective: Option<String> = row.get(1)?;
+            let stored_complete: Option<i64> = row.get(2)?;
+            let eligible: Option<i64> = row.get(3)?;
+            let scopes = raw_exercised
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok());
+            let effective = raw_effective
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Vec<(String, String)>>(raw).ok());
+            match eligible {
+                Some(0) => excluded_count += 1,
+                Some(1) => {
+                    eligible_count += 1;
+                    if stored_complete == Some(1) && scopes.is_some() && effective.is_some() {
+                        complete_count += 1;
+                    } else {
+                        incomplete_count += 1;
+                    }
+                }
+                _ => unrecorded_count += 1,
+            }
+            if eligible != Some(1) {
+                continue;
+            }
+            let (Some(scopes), Some(effective)) = (scopes, effective) else {
+                continue;
+            };
+            for scope in scopes {
+                if effective.iter().any(|(declaration, grant)| {
+                    declarations.contains(declaration) && capability_scope_covers(grant, &scope)
+                }) {
+                    exercised.insert(scope);
+                }
+            }
+        }
+        let scopes = if exercised.is_empty() {
+            "no exercised scopes recorded".to_string()
+        } else {
+            format!(
+                "exercised scopes: {}",
+                exercised.into_iter().collect::<Vec<_>>().join(", ")
+            )
+        };
+        Ok(Some(format!(
+            "Previous version v{version} (last {window_days} days): {eligible_count} eligible ({complete_count} complete, {incomplete_count} incomplete), {excluded_count} excluded, {unrecorded_count} unrecorded of {total} retained Invocations; {scopes}. Input-bound scopes are observations, not replacement declarations."
+        )))
+    }
+
+    pub fn remember_capability_narrowing_decision(
+        &self,
+        tool_id: &str,
+        version: i64,
+        proposed_capabilities: &[String],
+        decision: &str,
+    ) -> Result<()> {
+        if !matches!(decision, "rejected" | "dismissed") {
+            return Err(anyhow!("invalid Capability narrowing decision"));
+        }
+        self.ex(
+            "INSERT INTO capability_narrowing_decisions
+             (tool_id,version,proposed_capabilities,decision,created_at)
+             VALUES(?1,?2,?3,?4,datetime('now'))
+             ON CONFLICT(tool_id,version,proposed_capabilities)
+             DO UPDATE SET decision=excluded.decision, created_at=excluded.created_at",
+            params![
+                tool_id,
+                version,
+                serde_json::to_string(proposed_capabilities)?,
+                decision
+            ],
+        )?;
+        Ok(())
     }
 
     /// The latest successful Invocation of a Tool, as its example call
@@ -7108,6 +8059,10 @@ impl Store {
             "INSERT INTO invocations(id,tool_id,version,session_id,run_id,parent_id,status,tag,input,output,error,duration_ms,created_at) VALUES(?1,?2,?3,?4,?5,?6,'running','',?7,'','',0,?8)",
             params![id, tool_id, version, session_id, run_id, parent_id, input, now()],
         )?;
+        tx.execute(
+            "INSERT INTO invocation_capability_evidence(invocation_id,exercised,effective,complete,eligible) VALUES(?1,'[]','[]',0,1)",
+            params![id],
+        )?;
         tx.commit()?;
         Ok(id.to_owned())
     }
@@ -7136,6 +8091,33 @@ impl Store {
         )?;
         prune_invocations(&tx, tool_id, retention)?;
         tx.commit()?;
+        Ok(())
+    }
+
+    pub fn set_invocation_capability_evidence(
+        &self,
+        id: &str,
+        effective: &[(String, String)],
+        exercised: &[String],
+        complete: bool,
+    ) -> Result<()> {
+        let effective = serde_json::to_string(effective)?;
+        let exercised = serde_json::to_string(exercised)?;
+        self.ex(
+            "INSERT INTO invocation_capability_evidence(invocation_id,exercised,effective,complete,eligible) VALUES(?1,?2,?3,?4,1)
+             ON CONFLICT(invocation_id) DO UPDATE SET exercised=excluded.exercised,effective=excluded.effective,complete=excluded.complete",
+            params![id, exercised, effective, complete],
+        )?;
+        Ok(())
+    }
+
+    pub fn mark_invocation_not_executed(&self, id: &str) -> Result<()> {
+        self.ex(
+            "UPDATE invocation_capability_evidence
+             SET exercised='[]',effective='[]',complete=1,eligible=0
+             WHERE invocation_id=?1",
+            params![id],
+        )?;
         Ok(())
     }
 
@@ -7193,6 +8175,10 @@ impl Store {
         tx.execute(
             "INSERT INTO invocations(id,tool_id,version,session_id,run_id,parent_id,status,tag,input,output,error,duration_ms,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![id, tool_id, version, session_id, run_id, parent_id, status, tag, input, output, error, duration_ms, now()],
+        )?;
+        tx.execute(
+            "INSERT INTO invocation_capability_evidence(invocation_id,exercised,effective,complete,eligible) VALUES(?1,'[]','[]',0,-1)",
+            params![id],
         )?;
         prune_invocations(&tx, tool_id, retention)?;
         tx.commit()?;

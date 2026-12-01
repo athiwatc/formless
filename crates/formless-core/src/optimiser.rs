@@ -40,6 +40,7 @@ struct PromotionApprovals {
     replay_limited: bool,
     holdout_context: Option<String>,
     evaluation: Option<Arc<TrustedReplay>>,
+    capability_narrowing: bool,
 }
 #[derive(Clone)]
 enum PromotionGate {
@@ -812,6 +813,31 @@ impl Daemon {
             PromotionGate::ReplayLimited => "replay_limited".to_owned(),
             PromotionGate::Holdout(_) => "Held-out improvement is not yet statistically established (small sample or insignificant paired result). Review the attempt's held-out scores, 95% Wilson intervals, discordant pairs, exact p-value and frozen provenance before manually approving.".into(),
         };
+        let kind = if matches!(&ticket.gate, PromotionGate::Widening) {
+            self.with_store(|st| {
+                let Some(attempt) = st.get_attempt(&ticket.attempt_id)? else {
+                    return Ok(None);
+                };
+                let Some(previous) =
+                    st.tool_version_capabilities(&info.id, attempt.base_version)?
+                else {
+                    return Ok(None);
+                };
+                let previous = Capabilities::parse(&previous).map_err(anyhow::Error::msg)?;
+                let candidate =
+                    Capabilities::parse(&cand.capabilities).map_err(anyhow::Error::msg)?;
+                if previous.covers(&candidate) {
+                    Ok(None)
+                } else {
+                    st.capability_exercise_summary_for_version(&info.id, attempt.base_version, 30)
+                }
+            })
+            .ok()
+            .flatten()
+            .map_or(kind.clone(), |evidence| format!("{kind}. {evidence}"))
+        } else {
+            kind
+        };
         let promotion_id = uuid::Uuid::new_v4().to_string();
         self.promotions
             .locked()
@@ -879,6 +905,85 @@ impl Daemon {
                     .await;
             }
         }
+    }
+
+    pub(crate) fn begin_capability_narrowing(
+        self: &Arc<Self>,
+        tool_id: &str,
+        expected_version: i64,
+        proposal: &[String],
+    ) -> Result<String> {
+        let cfg = self.config()?;
+        cfg.optimiser.validate_replay()?;
+        let (tool, version) = self
+            .with_store(|st| st.get_tool_current(tool_id))?
+            .ok_or_else(|| anyhow!("Tool no longer exists"))?;
+        if version.version != expected_version {
+            return Err(anyhow!(
+                "Tool changed since the narrowing proposal was shown"
+            ));
+        }
+        let audit = self.with_store(|st| {
+            st.capability_audit(tool_id, version.version, &tool.capabilities, 30)
+        })?;
+        if audit.suggested_narrowing.as_deref() != Some(proposal) {
+            return Err(anyhow!(
+                "Narrowing proposal is stale or no longer supported"
+            ));
+        }
+        let declared = Capabilities::parse(&version.capabilities).map_err(|e| anyhow!(e))?;
+        let narrowed = Capabilities::parse(proposal).map_err(|e| anyhow!(e))?;
+        if !declared.covers(&narrowed) || declared.to_specs() == narrowed.to_specs() {
+            return Err(anyhow!(
+                "Narrowing proposal is not a strict semantic subset"
+            ));
+        }
+        let snapshot = self.with_store(|st| {
+            st.create_replay_snapshot(
+                tool_id,
+                version.version,
+                cfg.optimiser.replay_pool_limit,
+                cfg.optimiser.replay_holdout_percent,
+            )
+        })?;
+        if snapshot.holdout.is_empty() {
+            let _ = self.with_store(|st| st.discard_unbound_replay_snapshot(&snapshot.id));
+            return Err(anyhow!(
+                "Not enough distinct recorded inputs for held-out replay"
+            ));
+        }
+        let candidate = CandidateData {
+            code: version.code,
+            description: tool.description.clone(),
+            input_schema: version.input_schema,
+            output_schema: version.output_schema,
+            capabilities: narrowed.to_specs(),
+            memory_mb: version.memory_mb,
+        };
+        let attempt_id = self.with_store(|st| {
+            st.create_attempt_with_replay_snapshot(
+                tool_id,
+                expected_version,
+                &candidate,
+                0,
+                &snapshot.id,
+            )
+        })?;
+        let replay_attempt_id = attempt_id.clone();
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            daemon
+                .replay_and_maybe_promote(
+                    replay_attempt_id,
+                    &cfg,
+                    PromotionApprovals {
+                        capability_narrowing: true,
+                        ..PromotionApprovals::default()
+                    },
+                )
+                .await;
+        });
+        Ok(attempt_id)
     }
 
     async fn replay_and_maybe_promote(
@@ -1090,8 +1195,14 @@ impl Daemon {
             "held-out candidate {cand_pass}/{total} baseline {base_pass}/{total} regressions {regressions}; paired p={:.6}, candidate 95% CI [{:.4},{:.4}], baseline 95% CI [{:.4},{:.4}]",
             evaluation.report.p_value,evaluation.report.candidate_ci.0,evaluation.report.candidate_ci.1,evaluation.report.baseline_ci.0,evaluation.report.baseline_ci.1
         );
-        if wins_by_margin && cand_pass > base_pass && regressions == 0 {
-            if !evaluation.report.eligible_auto
+        let replay_passed = if approvals.capability_narrowing {
+            regressions == 0 && cand_pass >= base_pass
+        } else {
+            wins_by_margin && cand_pass > base_pass && regressions == 0
+        };
+        if replay_passed {
+            if !approvals.capability_narrowing
+                && !evaluation.report.eligible_auto
                 && approvals.holdout_context.as_ref() != Some(&evaluation.context)
             {
                 let _ = self.with_store(|st| {
@@ -1223,6 +1334,11 @@ impl Daemon {
         approvals: PromotionApprovals,
     ) {
         let caps = Capabilities::parse(&cand.capabilities).unwrap_or_default();
+        let author = if approvals.capability_narrowing {
+            "user"
+        } else {
+            "optimiser"
+        };
         match self.with_store(|st| {
             st.transaction(|st| {
                 // Checked under the same store lock as the write: a Tool
@@ -1285,15 +1401,25 @@ impl Daemon {
                 let latest_cfg = self.config()?;
                 let fresh = statistics::evaluate(evaluated.counts,replay_criteria(&latest_cfg)?)?;
                 let fresh_context = replay_context(&identity,&fresh,evaluated.counts,evaluated.regressions)?;
-                if fresh.candidate_passes <= fresh.baseline_passes || evaluated.regressions != 0
-                    || (fresh.candidate_passes-fresh.baseline_passes)*100 < latest_cfg.optimiser.promotion_margin_points as u64 * fresh.n {
-                    return Err(anyhow!("Fresh held-out margin or regression gate refused promotion"));
+                let replay_refused = if approvals.capability_narrowing {
+                    fresh.candidate_passes < fresh.baseline_passes || evaluated.regressions != 0
+                } else {
+                    fresh.candidate_passes <= fresh.baseline_passes
+                        || evaluated.regressions != 0
+                        || (fresh.candidate_passes - fresh.baseline_passes) * 100
+                            < latest_cfg.optimiser.promotion_margin_points as u64 * fresh.n
+                };
+                if replay_refused {
+                    return Err(anyhow!("Fresh held-out replay gate refused promotion"));
                 }
                 let fresh_eval = TrustedReplay { report:fresh.clone(), context:fresh_context.clone(), ..(**evaluated).clone() };
                 let mut evidence = replay_detail(&snapshot,&fresh_eval);
                 evidence["manual_acknowledged"] = json!(approvals.holdout_context.as_ref() == Some(&fresh_context));
                 st.set_attempt_holdout_detail(attempt_id,&evidence)?;
-                if !fresh.eligible_auto && approvals.holdout_context.as_ref() != Some(&fresh_context) {
+                if !approvals.capability_narrowing
+                    && !fresh.eligible_auto
+                    && approvals.holdout_context.as_ref() != Some(&fresh_context)
+                {
                     let(detail,cs,bs,total,regressions)=st.attempt_scores(attempt_id)?;
                     st.update_attempt(attempt_id,"awaiting_approval",&detail,cs,bs,total,regressions)?;
                     return Ok(PromotionCommit::HoldoutApproval(fresh_context));
@@ -1325,7 +1451,7 @@ impl Daemon {
                     &cand.code,
                     &caps,
                     cand.memory_mb,
-                    "optimiser",
+                    author,
                     crate::tool_compatibility::SchemaWritePolicy::Agent {
                         allow_breaking: schema_approved,
                     },
@@ -1339,11 +1465,7 @@ impl Daemon {
                 let _ = self.with_store(|st| {
                     let _ = st.set_consecutive_failures(&info.id, 0);
                     let _ = st.set_needs_attention(&info.id, false);
-                    st.audit(
-                        "optimiser",
-                        "tool.promote",
-                        &format!("{} v{version}", info.name),
-                    )
+                    st.audit(author, "tool.promote", &format!("{} v{version}", info.name))
                 });
                 self.set_cooldown_now(&info.id, cfg);
                 self.activity(&info.name, format!("promoted candidate as v{version}"));

@@ -325,6 +325,8 @@ pub struct ExecRequest {
 pub struct ExecOutcome {
     pub output: Value,
     pub logs: Vec<String>,
+    pub exercised_capabilities: Vec<String>,
+    pub capability_evidence_complete: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -356,6 +358,8 @@ pub struct ExecError {
     pub logs: Vec<String>,
     /// A propagated tools.call rejection, separate from this Tool's stack.
     pub nested: Option<NestedToolError>,
+    pub exercised_capabilities: Vec<String>,
+    pub capability_evidence_complete: bool,
 }
 impl std::fmt::Display for ExecError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -483,6 +487,7 @@ struct State {
     processes: Mutex<HashMap<u64, Arc<processes::Process>>>,
     next_process: AtomicU64,
     stubbed: AtomicBool,
+    capability_evidence: CapabilityEvidence,
     /// The Invocation's cancel flag: blocking host calls (process, network)
     /// poll it so Esc stops them, not only the JS interpreter.
     cancel: Arc<AtomicBool>,
@@ -492,6 +497,49 @@ struct State {
     calls: Mutex<AsyncCalls>,
     settled_tx: std::sync::mpsc::Sender<Settled>,
     settled_rx: Mutex<std::sync::mpsc::Receiver<Settled>>,
+}
+
+#[derive(Clone)]
+struct CapabilityEvidence {
+    mode: HostMode,
+    scopes: Arc<Mutex<BTreeSet<String>>>,
+    complete: Arc<AtomicBool>,
+}
+
+impl CapabilityEvidence {
+    fn new(mode: HostMode) -> Self {
+        Self {
+            mode,
+            scopes: Arc::new(Mutex::new(BTreeSet::new())),
+            complete: Arc::new(AtomicBool::new(true)),
+        }
+    }
+
+    fn observe(&self, capability: String) {
+        if self.mode != HostMode::Live {
+            return;
+        }
+        if capability.is_empty() || capability.len() > 4096 {
+            self.complete.store(false, Ordering::SeqCst);
+            return;
+        }
+        let mut observed = self.scopes.locked();
+        if observed.contains(&capability) {
+            return;
+        }
+        if observed.len() < 256 {
+            observed.insert(capability);
+        } else {
+            self.complete.store(false, Ordering::SeqCst);
+        }
+    }
+
+    fn snapshot(&self) -> (Vec<String>, bool) {
+        (
+            self.scopes.locked().iter().cloned().collect(),
+            self.complete.load(Ordering::SeqCst),
+        )
+    }
 }
 
 /// A finished `tools.call`: its id and result.
@@ -1148,10 +1196,23 @@ fn fetch_error(
 /// Like reqwest's own policy: 303 (and 301/302 after a POST) become a
 /// bodiless GET, and credentials are not sent on to another host.
 fn send_request(req: FetchRequest) -> Result<reqwest::blocking::Response, String> {
+    send_request_with_observer(req, |_| {})
+}
+
+fn send_request_with_observer(
+    req: FetchRequest,
+    mut observe: impl FnMut(&reqwest::Url),
+) -> Result<reqwest::blocking::Response, String> {
     let timeouts = req.timeouts;
-    send_request_with_resolver(req, &|host, port, deadline| {
-        dns::resolve(host, port, deadline, timeouts)
-    })
+    send_request_with_dependencies_observed(
+        req,
+        &|host, port, deadline| dns::resolve(host, port, deadline, timeouts),
+        &|url, pinned, timeouts| match url.host_str() {
+            Some(host) if !pinned.is_empty() => pinned_client(host, pinned, timeouts),
+            _ => http_client(timeouts),
+        },
+        &mut observe,
+    )
 }
 
 fn send_request_with_resolver(
@@ -1173,6 +1234,18 @@ fn send_request_with_resolver(
 // short header/body budget before its server has received any HTTP request.
 // Production always supplies the checked, pooled client selector above.
 fn send_request_with_dependencies(
+    req: FetchRequest,
+    resolve: &DnsResolver<'_>,
+    client_for: &dyn Fn(
+        &reqwest::Url,
+        &[std::net::SocketAddr],
+        FetchTimeouts,
+    ) -> Result<reqwest::blocking::Client, String>,
+) -> Result<reqwest::blocking::Response, String> {
+    send_request_with_dependencies_observed(req, resolve, client_for, &mut |_| {})
+}
+
+fn send_request_with_dependencies_observed(
     mut req: FetchRequest,
     resolve: &DnsResolver<'_>,
     client_for: &dyn Fn(
@@ -1180,6 +1253,7 @@ fn send_request_with_dependencies(
         &[std::net::SocketAddr],
         FetchTimeouts,
     ) -> Result<reqwest::blocking::Client, String>,
+    observe: &mut dyn FnMut(&reqwest::Url),
 ) -> Result<reqwest::blocking::Response, String> {
     use reqwest::header::{AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE, COOKIE, LOCATION};
     let deadline =
@@ -1208,6 +1282,7 @@ fn send_request_with_dependencies(
         if let Some(body) = &req.body {
             builder = builder.body(body.clone());
         }
+        observe(&req.url);
         let resp = builder
             .send()
             .map_err(|e| fetch_error(&e, req.timeouts, "sending request"))?;
@@ -1413,6 +1488,61 @@ impl State {
         v
     }
 
+    fn observe_capability(&self, capability: String) {
+        self.capability_evidence.observe(capability);
+    }
+
+    fn observe_net_url(evidence: &CapabilityEvidence, url: &reqwest::Url) {
+        if let Some(host) = url.host_str() {
+            if let Some(port) = url.port_or_known_default() {
+                evidence.observe(format!("net:{host}:{port}"));
+            } else {
+                evidence.observe(format!("net:{host}"));
+            }
+        }
+    }
+
+    fn observe_fs(&self, path: &Path, access: &str, directory: bool) {
+        let roots: Vec<(&str, &str)> = if access == "write" {
+            self.caps
+                .fs_write
+                .iter()
+                .map(|root| (root.as_str(), "write"))
+                .collect()
+        } else {
+            self.caps
+                .fs_read
+                .iter()
+                .map(|root| (root.as_str(), "read"))
+                .chain(
+                    self.caps
+                        .sensitive_read
+                        .iter()
+                        .map(|root| (root.as_str(), "read-sensitive")),
+                )
+                .collect()
+        };
+        if let Some((kind, root)) = roots
+            .into_iter()
+            .filter_map(|(root, kind)| caps::canonical_path(root).ok().map(|root| (kind, root)))
+            .filter(|(_, root)| path.starts_with(root))
+            .max_by_key(|(_, root)| root.components().count())
+        {
+            self.observe_capability(format!("fs:{kind}:{}", root.to_string_lossy()));
+            return;
+        }
+        let root = if directory || path.is_dir() {
+            path
+        } else {
+            path.parent().unwrap_or(path)
+        };
+        self.observe_capability(format!("fs:{access}:{}", root.to_string_lossy()));
+    }
+
+    fn capability_evidence(&self) -> (Vec<String>, bool) {
+        self.capability_evidence.snapshot()
+    }
+
     fn dispatch(&self, op: &str, a: &Value) -> Result<Value, String> {
         match op {
             "log" => {
@@ -1494,6 +1624,7 @@ impl State {
                     HostMode::Live | HostMode::DryRun => {
                         let content = clipboard_read()?;
                         self.ops.data_observed("clipboard", "clipboard")?;
+                        self.observe_capability("clipboard:read".into());
                         Ok(json!(content))
                     }
                 }
@@ -1512,6 +1643,7 @@ impl State {
                     }
                     HostMode::Live => {
                         clipboard_write(a["text"].as_str().unwrap_or_default())?;
+                        self.observe_capability("clipboard:write".into());
                         Ok(Value::Null)
                     }
                 }
@@ -1535,6 +1667,7 @@ impl State {
                             a["title"].as_str().unwrap_or_default(),
                             a["body"].as_str().unwrap_or_default(),
                         )?;
+                        self.observe_capability("notify".into());
                         Ok(Value::Null)
                     }
                 }
@@ -1558,6 +1691,7 @@ impl State {
                         Ok(json!({"dry_run": true}))
                     }
                     HostMode::Live => {
+                        self.observe_capability(format!("harness:{scope}"));
                         self.ops
                             .harness(op, &a["args"], a["reason"].as_str().unwrap_or_default())
                     }
@@ -1575,7 +1709,14 @@ impl State {
                 let key = a["key"].as_str().unwrap_or_default();
                 let value = a.get("value").filter(|v| !v.is_null());
                 match self.mode {
-                    HostMode::Live => self.ops.kv(op, ns, key, value),
+                    HostMode::Live => {
+                        self.observe_capability(if ns.is_empty() {
+                            "store".into()
+                        } else {
+                            format!("store:{ns}")
+                        });
+                        self.ops.kv(op, ns, key, value)
+                    }
                     mode => {
                         let mut overlay = self.kv_overlay.locked();
                         let values = overlay.entry(ns.to_owned()).or_default();
@@ -1633,12 +1774,20 @@ impl State {
                     })),
                     HostMode::Replay => Err(denied("llm denied in replay")),
                     // A model call changes nothing: made for real.
-                    HostMode::Live | HostMode::DryRun => self.ops.llm_complete_with_options(
-                        a["prompt"].as_str().unwrap_or_default(),
-                        a["system"].as_str(),
-                        model,
-                        &options,
-                    ),
+                    HostMode::Live | HostMode::DryRun => {
+                        self.observe_capability(
+                            model
+                                .map(|model| format!("llm:{model}"))
+                                .unwrap_or_else(|| "llm".into()),
+                        );
+                        let result = self.ops.llm_complete_with_options(
+                            a["prompt"].as_str().unwrap_or_default(),
+                            a["system"].as_str(),
+                            model,
+                            &options,
+                        )?;
+                        Ok(result)
+                    }
                 }
             }
             "agent_run" => {
@@ -1653,11 +1802,19 @@ impl State {
                         ));
                         Ok(json!(""))
                     }
-                    HostMode::Live => Ok(json!(self.ops.run_subagent(
-                        a["task"].as_str().unwrap_or_default(),
-                        a["system"].as_str(),
-                        model,
-                    )?)),
+                    HostMode::Live => {
+                        self.observe_capability(
+                            model
+                                .map(|model| format!("agent:{model}"))
+                                .unwrap_or_else(|| "agent".into()),
+                        );
+                        let result = self.ops.run_subagent(
+                            a["task"].as_str().unwrap_or_default(),
+                            a["system"].as_str(),
+                            model,
+                        )?;
+                        Ok(json!(result))
+                    }
                 }
             }
             "module_load" => {
@@ -1685,6 +1842,7 @@ impl State {
                     HostMode::Smoke => Ok(self.stub(json!(""))),
                     HostMode::Replay => Ok(json!("")),
                     HostMode::Live | HostMode::DryRun => {
+                        self.observe_capability(format!("env:{key}"));
                         Ok(json!(std::env::var(key).unwrap_or_default()))
                     }
                 }
@@ -1715,6 +1873,7 @@ impl State {
                     None => {}
                 }
                 self.guard_read(a["path"].as_str().unwrap_or_default(), &p, "file contents")?;
+                self.observe_fs(&p, "read", false);
                 read_capped(&p).map(|b| encode(&b, enc))
             }
             "fs_write" => {
@@ -1729,6 +1888,7 @@ impl State {
                         "append prior contents",
                     )?;
                 }
+                self.observe_fs(&p, "write", false);
                 if self.mode.is_overlay() {
                     // Capability must still be declared; the write lands in
                     // the overlay (readable this run, never on disk) (§8.4).
@@ -1773,6 +1933,7 @@ impl State {
             }
             "fs_exists" => {
                 let p = self.resolve(a["path"].as_str().unwrap_or_default(), false)?;
+                self.observe_fs(&p, "read", false);
                 Ok(json!(match self.overlay_read(&p, |_| ()) {
                     Some(v) => v.is_some(),
                     None => p.exists(),
@@ -1780,6 +1941,7 @@ impl State {
             }
             "fs_stat" => {
                 let p = self.resolve(a["path"].as_str().unwrap_or_default(), false)?;
+                self.observe_fs(&p, "read", false);
                 match self.overlay_read(&p, <[u8]>::len) {
                     Some(Some(size)) => {
                         return Ok(json!({"type": "file", "size": size, "modified_ms": null}))
@@ -1801,6 +1963,7 @@ impl State {
             "fs_list" => self.fs_list(a),
             "fs_mkdir" => {
                 let p = self.resolve(a["path"].as_str().unwrap_or_default(), true)?;
+                self.observe_fs(&p, "write", true);
                 if !self.mode.is_overlay() {
                     self.create_tracked_directories(&p)?;
                 } else if self.mode == HostMode::DryRun {
@@ -1813,6 +1976,7 @@ impl State {
                 if a["recursive"].as_bool().unwrap_or(false) {
                     self.guard_container(&p)?;
                 }
+                self.observe_fs(&p, "write", false);
                 if self.mode.is_overlay() {
                     if self.mode == HostMode::DryRun {
                         self.would(format!("delete {}", p.display()));
@@ -1864,6 +2028,8 @@ impl State {
                 if to.is_dir() {
                     self.guard_container(&to)?;
                 }
+                self.observe_fs(&from, "write", false);
+                self.observe_fs(&to, "write", false);
 
                 if self.mode.is_overlay() {
                     let bytes = match self.overlay_read(&from, <[u8]>::to_vec) {
@@ -1897,6 +2063,7 @@ impl State {
                 let offset = a["offset"].as_u64().unwrap_or(0);
                 let size = a["size"].as_u64().unwrap_or(65536).clamp(4, 1 << 20) as usize;
                 self.guard_read(a["path"].as_str().unwrap_or_default(), &p, "file chunk")?;
+                self.observe_fs(&p, "read", false);
                 let overlay_chunk = self.overlay_read(&p, |bytes| {
                     let start = offset.min(bytes.len() as u64) as usize;
                     let end = (start + size).min(bytes.len());
@@ -2000,6 +2167,7 @@ impl State {
 
     fn fs_list(&self, a: &Value) -> Result<Value, String> {
         let p = self.resolve(a["path"].as_str().unwrap_or_default(), false)?;
+        self.observe_fs(&p, "read", true);
         let details = a["details"].as_bool().unwrap_or(false);
         let mut entries: std::collections::BTreeMap<String, Value> = Default::default();
         if self.overlay_read(&p, |_| ()) != Some(None) {
@@ -2274,8 +2442,10 @@ impl State {
         let req = self.build_request(a, parsed, scope)?;
         let timeouts = req.timeouts;
         let ops = self.ops.clone();
+        let evidence = self.capability_evidence.clone();
         let (mut meta, bytes) = self.cancellable(move || {
-            let mut resp = send_request(req)?;
+            let mut resp =
+                send_request_with_observer(req, |url| State::observe_net_url(&evidence, url))?;
             let meta = Self::response_meta(&resp);
             if let Some(url) = meta["url"].as_str() {
                 ops.data_observed("url", url)?;
@@ -2323,7 +2493,10 @@ impl State {
         }
         let req = self.build_request(a, parsed, scope)?;
         let timeouts = req.timeouts;
-        let resp = self.cancellable(move || send_request(req))?;
+        let evidence = self.capability_evidence.clone();
+        let resp = self.cancellable(move || {
+            send_request_with_observer(req, |url| State::observe_net_url(&evidence, url))
+        })?;
         let mut meta = Self::response_meta(&resp);
         if let Some(url) = meta["url"].as_str() {
             self.ops.data_observed("url", url)?;
@@ -2535,6 +2708,31 @@ impl State {
         self.ops.untracked_writes_possible();
         let process = processes::Process::start(command, stdin, timeout, self.cancel.clone(), enc)
             .map_err(|error| format!("{cmd}: {error}"))?;
+        let broad_grant = allowed.is_empty()
+            || allowed.iter().any(|grant| {
+                process_grant(grant).1.is_none()
+                    && process_allowed(std::slice::from_ref(grant), cmd, first_arg)
+            });
+        let observed_subcommand = (!broad_grant).then_some(first_arg).flatten().filter(|arg| {
+            allowed.iter().any(|grant| {
+                process_grant(grant)
+                    .1
+                    .is_some_and(|subcommands| subcommands.contains(arg))
+                    && process_allowed(std::slice::from_ref(grant), cmd, Some(arg))
+            })
+        });
+        let binary = executable.canonical.to_string_lossy();
+        let scope = observed_subcommand
+            .map(|subcommand| format!("process:{binary}:{subcommand}"))
+            .unwrap_or_else(|| format!("process:{binary}"));
+        self.observe_capability(scope);
+        if let Some(env) = a["env"].as_object() {
+            for key in env.keys() {
+                if steers_execution(key) && self.caps.env.iter().any(|grant| grant == key) {
+                    self.observe_capability(format!("env:{key}"));
+                }
+            }
+        }
         self.ops.data_observed("process", cmd)?;
         Ok(Some(process))
     }
@@ -3140,6 +3338,8 @@ fn classify(msg: &str, cancelled: bool) -> ExecError {
             after_stub: false,
             logs: Vec::new(),
             nested: None,
+            exercised_capabilities: Vec::new(),
+            capability_evidence_complete: false,
         };
     }
     let low = msg.to_lowercase();
@@ -3160,6 +3360,8 @@ fn classify(msg: &str, cancelled: bool) -> ExecError {
         after_stub: false,
         logs: Vec::new(),
         nested: None,
+        exercised_capabilities: Vec::new(),
+        capability_evidence_complete: false,
     }
 }
 
@@ -3443,6 +3645,7 @@ pub fn execute(req: &ExecRequest, ops: Arc<dyn HostOps>) -> Result<ExecOutcome, 
         processes: Mutex::new(HashMap::new()),
         next_process: AtomicU64::new(0),
         stubbed: AtomicBool::new(false),
+        capability_evidence: CapabilityEvidence::new(req.mode),
         cancel: req.cancel.clone(),
         kv_overlay: Mutex::new(Default::default()),
         calls: Mutex::new(AsyncCalls::default()),
@@ -3461,6 +3664,9 @@ pub fn execute(req: &ExecRequest, ops: Arc<dyn HostOps>) -> Result<ExecOutcome, 
     let cancelled = req.cancel.clone();
     let err = |e: &dyn std::fmt::Display| {
         let mut x = classify(&e.to_string(), cancelled.load(Ordering::SeqCst));
+        let (scopes, complete) = state.capability_evidence();
+        x.exercised_capabilities = scopes;
+        x.capability_evidence_complete = complete;
         x.after_stub = state.stubbed.load(Ordering::SeqCst);
         x.logs = state.logs.lock().map(|l| l.snapshot()).unwrap_or_default();
         x
@@ -3690,7 +3896,13 @@ pub fn execute(req: &ExecRequest, ops: Arc<dyn HostOps>) -> Result<ExecOutcome, 
         )));
     }
     let logs = state.logs.lock().map(|l| l.snapshot()).unwrap_or_default();
-    Ok(ExecOutcome { output, logs })
+    let (exercised_capabilities, capability_evidence_complete) = state.capability_evidence();
+    Ok(ExecOutcome {
+        output,
+        logs,
+        exercised_capabilities,
+        capability_evidence_complete,
+    })
 }
 
 /// Convenience for callers that only need a Result.
@@ -4959,6 +5171,250 @@ mod tests {
         }
     }
 
+    struct CapabilityTestOps;
+
+    impl HostOps for CapabilityTestOps {
+        fn kv(
+            &self,
+            _op: &str,
+            _namespace: &str,
+            _key: &str,
+            _value: Option<&Value>,
+        ) -> Result<Value, String> {
+            Ok(Value::Null)
+        }
+
+        fn kv_contains(&self, _namespace: &str, _key: &str) -> Result<bool, String> {
+            Ok(false)
+        }
+
+        fn llm_complete(
+            &self,
+            _prompt: &str,
+            _system: Option<&str>,
+            _model: Option<&str>,
+        ) -> Result<String, String> {
+            Ok("fixture completion".into())
+        }
+
+        fn run_subagent(
+            &self,
+            _task: &str,
+            _system: Option<&str>,
+            _model: Option<&str>,
+        ) -> Result<String, String> {
+            Ok("fixture agent".into())
+        }
+    }
+
+    #[test]
+    fn live_observations_cover_the_declared_capability_kinds() {
+        #[cfg(windows)]
+        let (binary, args, observed_binary) = (
+            "cmd.exe",
+            vec!["/C".to_string(), "exit".to_string(), "0".to_string()],
+            "cmd.exe",
+        );
+        #[cfg(not(windows))]
+        let (binary, args, observed_binary) = ("true", Vec::<String>::new(), "true");
+
+        let mut request = live(
+            r#"async function run(i) {
+                const child = await process.run(i.binary, i.args, {env: i.env});
+                await env.get('HOME');
+                await store.get('key', {ns: 'audit_fixture'});
+                await llm.complete('fixture prompt', {model: 'fixture-model'});
+                await agents.run('fixture task', {model: 'fixture-agent'});
+                return child.code;
+            }"#,
+        );
+        request.input = json!({"binary": binary, "args": args, "env": {"LANG": "C"}});
+        request.caps = Capabilities::parse(&[
+            "env:HOME".into(),
+            "store:audit_fixture".into(),
+            "llm:fixture-model".into(),
+            "agent:fixture-agent".into(),
+            format!("process:{observed_binary}"),
+        ])
+        .unwrap();
+
+        let outcome = execute(&request, Arc::new(CapabilityTestOps)).unwrap();
+        let process_scope = outcome
+            .exercised_capabilities
+            .iter()
+            .find(|scope| scope.starts_with("process:"))
+            .unwrap()
+            .clone();
+        assert!(process_scope.ends_with(observed_binary));
+        let mut expected = vec![
+            "agent:fixture-agent".to_string(),
+            "env:HOME".to_string(),
+            "llm:fixture-model".to_string(),
+            process_scope,
+            "store:audit_fixture".to_string(),
+        ];
+        expected.sort();
+        assert_eq!(outcome.exercised_capabilities, expected);
+
+        let mut flags = live(
+            r#"async function run() {
+                await llm.complete('fixture prompt', {});
+                await agents.run('fixture task', {});
+                return true;
+            }"#,
+        );
+        flags.caps = Capabilities::parse(&["llm".into(), "agent".into()]).unwrap();
+        let flags_outcome = execute(&flags, Arc::new(CapabilityTestOps)).unwrap();
+        assert_eq!(flags_outcome.exercised_capabilities, ["agent", "llm"]);
+    }
+
+    struct FailingCapabilityOps;
+
+    impl HostOps for FailingCapabilityOps {
+        fn kv(
+            &self,
+            _op: &str,
+            _namespace: &str,
+            _key: &str,
+            _value: Option<&Value>,
+        ) -> Result<Value, String> {
+            Err("fixture store dispatch failed".into())
+        }
+
+        fn llm_complete(
+            &self,
+            _prompt: &str,
+            _system: Option<&str>,
+            _model: Option<&str>,
+        ) -> Result<String, String> {
+            Err("fixture model dispatch failed".into())
+        }
+
+        fn run_subagent(
+            &self,
+            _task: &str,
+            _system: Option<&str>,
+            _model: Option<&str>,
+        ) -> Result<String, String> {
+            Err("fixture agent dispatch failed".into())
+        }
+    }
+
+    #[test]
+    fn failed_host_dispatches_still_record_the_attempted_scope() {
+        for (code, capability, scope) in [
+            (
+                "async function run(){await store.get('key',{ns:'audit_fixture'});}",
+                "store:audit_fixture",
+                "store:audit_fixture",
+            ),
+            (
+                "async function run(){await llm.complete('fixture',{model:'fixture-model'});}",
+                "llm:fixture-model",
+                "llm:fixture-model",
+            ),
+            (
+                "async function run(){await agents.run('fixture',{model:'fixture-agent'});}",
+                "agent:fixture-agent",
+                "agent:fixture-agent",
+            ),
+        ] {
+            let mut request = live(code);
+            request.caps = Capabilities::parse(&[capability.into()]).unwrap();
+            let error = execute(&request, Arc::new(FailingCapabilityOps)).unwrap_err();
+            assert_eq!(error.exercised_capabilities, [scope]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_environment_override_records_only_a_consumed_steering_grant() {
+        let mut request = live(
+            "async function run(){return (await process.run('true',[],{env:{LANG:'C',PATH:'/bin:/usr/bin'}})).code;}",
+        );
+        request.caps = Capabilities::parse(&["process:true".into(), "env:PATH".into()]).unwrap();
+        let outcome = execute(&request, Arc::new(NoHostOps)).unwrap();
+        assert_eq!(outcome.exercised_capabilities.len(), 2);
+        assert!(outcome.exercised_capabilities.contains(&"env:PATH".into()));
+        assert!(outcome
+            .exercised_capabilities
+            .iter()
+            .any(|scope| scope.starts_with("process:") && scope.ends_with("true")));
+        assert!(!outcome
+            .exercised_capabilities
+            .iter()
+            .any(|scope| scope == "env:LANG"));
+    }
+
+    #[test]
+    fn capped_scope_capture_is_marked_incomplete() {
+        let evidence = CapabilityEvidence::new(HostMode::Live);
+        for i in 0..257 {
+            evidence.observe(format!("env:KEY_{i}"));
+        }
+        let (scopes, complete) = evidence.snapshot();
+        assert_eq!(scopes.len(), 256);
+        assert!(!complete);
+
+        let oversized = CapabilityEvidence::new(HostMode::Live);
+        oversized.observe(format!("env:{}", "x".repeat(4096)));
+        assert!(!oversized.snapshot().1);
+    }
+
+    #[test]
+    fn input_bound_filesystem_evidence_is_the_concrete_bound_root() {
+        struct Fixture(PathBuf);
+        impl Drop for Fixture {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let fixture = Fixture(
+            std::env::temp_dir().join(format!("fl-bound-capability-{}", uuid::Uuid::new_v4())),
+        );
+        std::fs::create_dir_all(fixture.0.join("nested")).unwrap();
+        std::fs::write(fixture.0.join("nested/data.txt"), "benign fixture").unwrap();
+        let root = fixture.0.canonicalize().unwrap();
+        let mut request = live("function run(i) { return fs.read(i.root + '/nested/data.txt'); }");
+        request.input = json!({"root": root.to_string_lossy()});
+        request.caps = Capabilities::parse(&["fs:read:$input.root".into()])
+            .unwrap()
+            .bind(&request.input)
+            .unwrap();
+
+        let outcome = execute(&request, Arc::new(NoHostOps)).unwrap();
+        assert_eq!(outcome.output, "benign fixture");
+        assert_eq!(
+            outcome.exercised_capabilities,
+            [format!("fs:read:{}", root.display())]
+        );
+        assert!(!outcome.exercised_capabilities[0].contains("$input"));
+    }
+
+    #[test]
+    fn smoke_dry_run_and_replay_do_not_report_net_exercise() {
+        let mut request = live(
+            r#"function run(i) {
+                return fetch(i.url, {method: 'POST', body: i.body});
+            }"#,
+        );
+        request.input = json!({
+            "url": "http://127.0.0.1:1/private?token=fixture-secret",
+            "body": "request-body-fixture-secret"
+        });
+        request.caps = Capabilities::parse(&["net:127.0.0.1".into()]).unwrap();
+
+        for mode in [HostMode::Smoke, HostMode::DryRun, HostMode::Replay] {
+            request.mode = mode;
+            let exercised = match execute(&request, Arc::new(NoHostOps)) {
+                Ok(outcome) => outcome.exercised_capabilities,
+                Err(error) => error.exercised_capabilities,
+            };
+            assert!(exercised.is_empty(), "{mode:?} recorded {exercised:?}");
+        }
+    }
+
     #[test]
     fn fs_list_open_keeps_the_first_error_without_consuming_a_later_success() {
         use std::{cell::Cell, collections::VecDeque, io};
@@ -5365,6 +5821,76 @@ mod tests {
         assert_eq!(
             fetch_error(&eof, timeouts, phase),
             "fetch failed: operation timed out"
+        );
+    }
+
+    /// The peer remains connected until the request's own deadline closes it.
+    /// Both literal-IP (shared client) and hostname (pinned client) paths run.
+    #[test]
+    fn contacted_redirect_hosts_are_each_observed() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let port = addr.port();
+        let server = std::thread::spawn(move || {
+            let locations = [
+                Some(format!("http://middle.audit.test:{port}/middle")),
+                Some(format!("http://end.audit.test:{port}/end")),
+                None,
+            ];
+            for location in locations {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut request = [0; 2048];
+                let _ = stream.read(&mut request).unwrap();
+                if let Some(location) = location {
+                    write!(
+                        stream,
+                        "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                    .unwrap();
+                } else {
+                    write!(
+                        stream,
+                        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok"
+                    )
+                    .unwrap();
+                }
+            }
+        });
+
+        let mut req = timeout_request("start.audit.test", addr, 3_000);
+        req.url = reqwest::Url::parse(&format!("http://start.audit.test:{port}/start")).unwrap();
+        req.scope = ["start.audit.test", "middle.audit.test", "end.audit.test"]
+            .into_iter()
+            .map(str::to_owned)
+            .collect();
+        let evidence = CapabilityEvidence::new(HostMode::Live);
+        let resolve = |_host: &str, port, _deadline| {
+            Ok(vec![std::net::SocketAddr::new(
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                port,
+            )])
+        };
+        let client_for = |url: &reqwest::Url, pinned: &[std::net::SocketAddr], timeouts| {
+            pinned_client(url.host_str().unwrap_or_default(), pinned, timeouts)
+        };
+        let mut observe = |url: &reqwest::Url| State::observe_net_url(&evidence, url);
+        let response =
+            send_request_with_dependencies_observed(req, &resolve, &client_for, &mut observe)
+                .unwrap();
+        assert_eq!(response.status(), reqwest::StatusCode::OK);
+        server.join().unwrap();
+
+        let (scopes, complete) = evidence.snapshot();
+        assert!(complete);
+        assert_eq!(
+            scopes,
+            [
+                format!("net:end.audit.test:{port}"),
+                format!("net:middle.audit.test:{port}"),
+                format!("net:start.audit.test:{port}"),
+            ]
         );
     }
 
