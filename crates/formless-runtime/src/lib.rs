@@ -3430,7 +3430,7 @@ const RUNNER: &str = r#"
   (function (heapLimitBytes) {
     // QuickJS throws null when it cannot even allocate the out-of-memory
     // error, so a null exception is reported as out of memory.
-    const fail = (e) => { globalThis.__result_json = JSON.stringify({ ok: false, error: e === null ? "out of memory (heap limit reached) (configured limit: " + heapLimitBytes + " bytes)" : String((e && e.message) || e) + "\n" + String((e && e.stack) || ""), nested: __nestedError(e) }); };
+    const fail = (e) => { globalThis.__result_json = JSON.stringify({ ok: false, error: e === null ? "out of memory (heap limit reached) (configured limit: " + heapLimitBytes + " bytes)" : String((e && e.name && e.name !== "Error" ? e.name + ": " : "") + ((e && e.message) || e)) + "\n" + String((e && e.stack) || ""), nested: __nestedError(e) }); };
     const done = (v) => {
       try {
         const encoded = JSON.stringify(v === undefined ? null : v);

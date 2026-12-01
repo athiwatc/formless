@@ -275,7 +275,7 @@ fn normalize_failure(error: &str) -> Option<NormalizedFailure> {
     let lower = error.to_ascii_lowercase();
     let host = host_in(&error);
     let binary = binary_in(&error);
-    let (error_class, target_kind, target, environmental) = if lower.contains("typeerror") {
+    let (error_class, target_kind, target, environmental) = if lower.starts_with("typeerror") {
         ("type_error".into(), "tool".into(), "Tool".into(), false)
     } else if lower.contains("schema mismatch")
         || lower.contains("does not match schema")

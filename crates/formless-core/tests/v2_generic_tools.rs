@@ -83,6 +83,22 @@ fn seed_signature_fetchers(paths: &Paths) {
     }
 }
 
+fn seed_signature_type_error(paths: &Paths) {
+    Store::open(&paths.db_file())
+        .unwrap()
+        .create_tool_version(
+            "fixture_type_error",
+            "Raise a synthetic JavaScript TypeError",
+            r#"{"type":"object","properties":{"fail":{"type":"boolean"}},"required":["fail"]}"#,
+            r#"{"type":"string"}"#,
+            "function run(i) { if (!i.fail) return 'ok'; throw new TypeError('synthetic <x-probe>escaped marker</x-probe>'); }",
+            &Capabilities::parse(&Vec::<String>::new()).unwrap(),
+            256,
+            "test",
+        )
+        .unwrap();
+}
+
 async fn forbidden_fixture() -> (String, tokio::task::JoinHandle<()>) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -101,6 +117,37 @@ async fn forbidden_fixture() -> (String, tokio::task::JoinHandle<()>) {
         }
     });
     (base, server)
+}
+
+#[tokio::test]
+async fn genuine_runtime_type_errors_keep_type_without_tool_context_in_signature() {
+    let paths = temp_paths("signature-type-error");
+    seed_signature_type_error(&paths);
+    let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+    let store = Store::open(&paths.db_file()).unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let _error = call_named(
+        &daemon,
+        &session,
+        "fixture_type_error",
+        json!({"fail": true, "marker": "synthetic-input-canary"}),
+    )
+    .await
+    .unwrap_err();
+    let signatures = store.list_failure_signatures().unwrap();
+    assert_eq!(signatures.len(), 1, "{signatures:#?}");
+    let signature = &signatures[0];
+    assert_eq!(signature.error_class, "type_error");
+    assert!(!signature.environmental);
+    for secret in [
+        "function run",
+        "synthetic-input-canary",
+        "input:",
+        "Tool call chain:",
+    ] {
+        assert!(!signature.message_template.contains(secret));
+        assert!(!signature.example.contains(secret));
+    }
 }
 
 async fn call(daemon: &Arc<Daemon>, session: &str, input: Value) -> Result<Value, String> {
