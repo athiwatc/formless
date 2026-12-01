@@ -90,7 +90,8 @@ async fn forbidden_fixture() -> (String, tokio::task::JoinHandle<()>) {
         for _ in 0..2 {
             let (mut stream, _) = listener.accept().await.unwrap();
             let mut request = [0; 4096];
-            stream.read(&mut request).await.unwrap();
+            let request_len = stream.read(&mut request).await.unwrap();
+            assert!(request_len > 0, "HTTP fixture should receive a request");
             stream
                 .write_all(
                     b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
