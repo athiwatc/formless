@@ -14,7 +14,9 @@ use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::PathBuf;
-use std::time::{Duration, Instant, UNIX_EPOCH};
+#[cfg(any(feature = "embedded-llm", test))]
+use std::time::Instant;
+use std::time::{Duration, UNIX_EPOCH};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::Paths;
@@ -136,12 +138,14 @@ struct LoadFailureState {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(feature = "embedded-llm", test))]
 enum LoadDisposition {
     FirstAttempt,
     Retry,
     Blocked,
 }
 
+#[cfg(any(feature = "embedded-llm", test))]
 fn load_disposition(
     state: Option<&LoadFailureState>,
     signature: &str,
@@ -262,6 +266,7 @@ fn write_load_failure_state(
     write_result
 }
 
+#[cfg(feature = "embedded-llm")]
 fn clear_load_failure_state(paths: &Paths, spec: &ModelSpec) -> Result<()> {
     match std::fs::remove_file(load_failure_path(paths, spec)) {
         Ok(()) => Ok(()),
@@ -286,15 +291,22 @@ fn discard_model_files(paths: &Paths, spec: &ModelSpec) {
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CacheIdentity {
     spec_signature: String,
+    gguf_path: PathBuf,
+    tokenizer_path: PathBuf,
     files: ModelFiles,
 }
 
+#[cfg(any(feature = "embedded-llm", test))]
 impl CacheIdentity {
-    fn matches(&self, signature: &str, files: ModelFiles) -> bool {
-        self.spec_signature == signature && self.files == files
+    fn matches(&self, paths: &Paths, spec: &ModelSpec, signature: &str, files: ModelFiles) -> bool {
+        self.spec_signature == signature
+            && self.gguf_path == spec.gguf_path(paths)
+            && self.tokenizer_path == spec.tokenizer_path(paths)
+            && self.files == files
     }
 }
 
+#[cfg(any(feature = "embedded-llm", test))]
 fn evict_cache_on_error<T, U, E>(
     cache: &mut Option<T>,
     result: std::result::Result<U, E>,
@@ -305,12 +317,19 @@ fn evict_cache_on_error<T, U, E>(
     result
 }
 
-fn cache_idle(
-    last_used: std::time::Instant,
-    now: std::time::Instant,
+#[cfg(any(feature = "embedded-llm", test))]
+fn evict_idle_cache<T>(
+    cache: &mut Option<T>,
+    last_used: Instant,
+    now: Instant,
     idle_period: Duration,
 ) -> bool {
-    now.saturating_duration_since(last_used) >= idle_period
+    if cache.is_some() && now.saturating_duration_since(last_used) >= idle_period {
+        *cache = None;
+        true
+    } else {
+        false
+    }
 }
 
 /// Default: Qwen2.5-0.5B-Instruct (Apache-2.0). It titles better than
@@ -902,10 +921,13 @@ fn truncate_chars(s: &str, n: usize) -> &str {
     }
 }
 
+#[cfg(any(feature = "embedded-llm", test))]
 const SYSTEM: &str = "You write short titles for chat conversations. Reply with only the title, a short phrase in the same language as the conversation (a few words; for Thai, Chinese or Japanese a short phrase without spaces), no quotes, no trailing punctuation.";
 const MAX_PROMPT_CHARS: usize = 1200;
+#[cfg(feature = "embedded-llm")]
 const MAX_NEW_TOKENS: usize = 24;
 
+#[cfg(any(feature = "embedded-llm", test))]
 fn prompt(spec: &ModelSpec, user: &str) -> String {
     format!(
         "{}<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\nConversation:\n{}\n\nTitle:<|im_end|>\n<|im_start|>assistant\n",
@@ -916,12 +938,7 @@ fn prompt(spec: &ModelSpec, user: &str) -> String {
 
 #[cfg(feature = "embedded-llm")]
 mod embedded {
-    use super::{
-        cache_idle, clear_load_failure_state, discard_model_files, evict_cache_on_error,
-        load_disposition, model_files, prompt, read_load_failure_state, spec_signature,
-        write_load_failure_state, Arch, CacheIdentity, LoadDisposition, LoadFailurePhase,
-        LoadFailureState, ModelSpec, MAX_NEW_TOKENS,
-    };
+    use super::{evict_idle_cache, prompt, Arch, CacheIdentity, ModelSpec, MAX_NEW_TOKENS};
     use crate::Paths;
     use anyhow::{bail, Result};
     use candle_core::{quantized::gguf_file, Device, Tensor};
@@ -976,9 +993,9 @@ mod embedded {
     }
 
     pub(super) struct CachedLoaded {
-        identity: CacheIdentity,
-        last_used: Instant,
-        loaded: Loaded,
+        pub(super) identity: CacheIdentity,
+        pub(super) last_used: Instant,
+        pub(super) loaded: Loaded,
     }
 
     pub(super) static CACHE: std::sync::Mutex<Option<CachedLoaded>> = std::sync::Mutex::new(None);
@@ -991,10 +1008,10 @@ mod embedded {
                 .spawn(|| loop {
                     std::thread::sleep(CACHE_SWEEP_INTERVAL);
                     let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
-                    if cache.as_ref().is_some_and(|cached| {
-                        cache_idle(cached.last_used, Instant::now(), CACHE_IDLE_PERIOD)
+                    let last_used = cache.as_ref().map(|cached| cached.last_used);
+                    if last_used.is_some_and(|last_used| {
+                        evict_idle_cache(&mut cache, last_used, Instant::now(), CACHE_IDLE_PERIOD)
                     }) {
-                        cache.take();
                         tracing::debug!("unloaded idle session-naming model");
                     }
                 })
@@ -1057,6 +1074,17 @@ pub fn llm_title(paths: &Paths, spec: &ModelSpec, user: &str) -> Result<String> 
         *cache = None;
         bail!("naming model files are missing");
     }
+    let _model_lock = match try_model_lock(&models_dir(paths), spec) {
+        Ok(lock) => lock,
+        Err(error) => {
+            *cache = None;
+            return Err(error);
+        }
+    };
+    if !spec.installed(paths) {
+        *cache = None;
+        bail!("naming model files are missing");
+    }
     let signature = spec_signature(spec);
     let files = match model_files(paths, spec) {
         Ok(files) => files,
@@ -1065,14 +1093,17 @@ pub fn llm_title(paths: &Paths, spec: &ModelSpec, user: &str) -> Result<String> 
             return Err(error);
         }
     };
+    let identity = CacheIdentity {
+        spec_signature: signature.clone(),
+        gguf_path: spec.gguf_path(paths),
+        tokenizer_path: spec.tokenizer_path(paths),
+        files,
+    };
     if !cache
         .as_ref()
-        .is_some_and(|cached| cached.identity.matches(&signature, files))
+        .is_some_and(|cached| cached.identity.matches(paths, spec, &signature, files))
     {
         *cache = None;
-        let _lock = try_model_lock(&models_dir(paths), spec)?;
-        anyhow::ensure!(spec.installed(paths), "naming model files are missing");
-        let files = model_files(paths, spec)?;
         let disposition = load_disposition(
             read_load_failure_state(paths, spec)?.as_ref(),
             &signature,
@@ -1088,10 +1119,7 @@ pub fn llm_title(paths: &Paths, spec: &ModelSpec, user: &str) -> Result<String> 
             Ok(loaded) => {
                 clear_load_failure_state(paths, spec)?;
                 *cache = Some(embedded::CachedLoaded {
-                    identity: CacheIdentity {
-                        spec_signature: signature,
-                        files,
-                    },
+                    identity,
                     last_used: Instant::now(),
                     loaded,
                 });
@@ -1186,15 +1214,20 @@ mod tests {
         let signature = spec_signature(&spec);
         let identity = CacheIdentity {
             spec_signature: signature.clone(),
+            gguf_path: spec.gguf_path(&paths),
+            tokenizer_path: spec.tokenizer_path(&paths),
             files,
         };
-        assert!(identity.matches(&signature, files));
+        assert!(identity.matches(&paths, &spec, &signature, files));
+
+        let other_paths = Paths::from_dirs(root.join("other-d"), root.join("other-c")).unwrap();
+        assert!(!identity.matches(&other_paths, &spec, &signature, files));
 
         let changed_spec = ModelSpec {
             gguf_sha256: "changed checksum",
             ..spec
         };
-        assert!(!identity.matches(&spec_signature(&changed_spec), files));
+        assert!(!identity.matches(&paths, &changed_spec, &spec_signature(&changed_spec), files));
 
         let weights = spec.gguf_path(&paths);
         let modified = std::time::SystemTime::now() + Duration::from_secs(10);
@@ -1206,7 +1239,7 @@ mod tests {
             .unwrap();
         let changed_files = model_files(&paths, &spec).unwrap();
         assert_ne!(files, changed_files);
-        assert!(!identity.matches(&signature, changed_files));
+        assert!(!identity.matches(&paths, &spec, &signature, changed_files));
         std::fs::remove_dir_all(root).unwrap();
     }
 
@@ -1293,17 +1326,22 @@ mod tests {
         assert_eq!(result, Err("inference failed"));
         assert!(cache.is_none());
 
-        let last_used = std::time::Instant::now();
-        assert!(!cache_idle(
+        let last_used = Instant::now();
+        let mut cache = Some("loaded weights");
+        assert!(!evict_idle_cache(
+            &mut cache,
             last_used,
             last_used + Duration::from_secs(899),
             Duration::from_secs(900)
         ));
-        assert!(cache_idle(
+        assert!(cache.is_some());
+        assert!(evict_idle_cache(
+            &mut cache,
             last_used,
             last_used + Duration::from_secs(900),
             Duration::from_secs(900)
         ));
+        assert!(cache.is_none());
     }
 
     #[test]
