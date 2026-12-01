@@ -3573,6 +3573,9 @@ async fn interrupting_approval_prepass_persists_step_results_without_dispatch() 
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     write_cfg(&paths, &base, 30, false, 128_000);
+    let mut config = formless_core::Config::load_file_only(&paths).unwrap();
+    config.tools.approval_summaries = false;
+    config.save(&paths).unwrap();
     let server = start_daemon(&paths).await;
     let mut c = Client::connect(&paths).await;
     let id = c.rpc(Request::CreateSession { name: None }).await["id"]
@@ -3689,6 +3692,11 @@ async fn interrupting_approval_prepass_persists_step_results_without_dispatch() 
             _ => {}
         }
     }
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "an interrupted approval pre-pass must not continue the run"
+    );
     assert!(started.is_empty(), "ToolCallStarted events: {started:?}");
     assert!(
         !marker.exists(),
