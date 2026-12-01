@@ -327,7 +327,7 @@ fn invocation_served_models_are_exposed_in_tool_detail() {
 
 #[cfg(test)]
 #[test]
-fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
+fn upgrade_paths_from_v80_v81_and_v82_reach_v85_and_preserve_data() {
     let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     for start_version in [80i64, 81, 82] {
@@ -386,6 +386,7 @@ fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
         assert!(has_col("imported_session_bundles", "fingerprint"));
         assert!(has_col("jobs", "source_session_id"));
         assert!(has_col("invocations", "served_models"));
+        assert!(has_col("invocations", "script_step_attributed"));
         assert!(has_col("subagents", "served_model"));
     }
     let _ = std::fs::remove_dir_all(&dir);
@@ -1278,7 +1279,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 85;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1586,7 +1587,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 83] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -1959,6 +1960,13 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, |c| {
+        add_column(
+            c,
+            "invocations",
+            "script_step_attributed INTEGER NOT NULL DEFAULT 0",
+        )
+    }),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -2277,34 +2285,28 @@ fn prune_invocations(tx: &Connection, tool_id: &str, retention: usize) -> Result
     Ok(())
 }
 
-fn prune_attributed_script_wrappers(tx: &Connection, run_id: &str, retention: usize) -> Result<()> {
+fn prune_attributed_script_wrappers(tx: &Connection, retention: usize) -> Result<()> {
     if retention == 0 {
         tx.execute(
             "DELETE FROM invocations WHERE tool_id=?1 AND status!='running'
-             AND (run_id=?2 OR EXISTS(
-                 SELECT 1 FROM runs r WHERE r.id=invocations.run_id AND r.status='completed'
-             ))",
-            params![RUN_SCRIPT_WRAPPER_TOOL_ID, run_id],
+             AND script_step_attributed=1",
+            params![RUN_SCRIPT_WRAPPER_TOOL_ID],
         )?;
         return Ok(());
     }
     let cutoff: i64 = tx.query_row(
         "SELECT COALESCE(MIN(rowid),0) FROM (
-             SELECT i.rowid FROM invocations i WHERE i.tool_id=?1 AND i.status!='running'
-               AND (i.run_id=?2 OR EXISTS(
-                   SELECT 1 FROM runs r WHERE r.id=i.run_id AND r.status='completed'
-               )) ORDER BY i.rowid DESC LIMIT ?3
+             SELECT rowid FROM invocations WHERE tool_id=?1 AND status!='running'
+               AND script_step_attributed=1 ORDER BY rowid DESC LIMIT ?2
          )",
-        params![RUN_SCRIPT_WRAPPER_TOOL_ID, run_id, retention as i64],
+        params![RUN_SCRIPT_WRAPPER_TOOL_ID, retention as i64],
         |r| r.get(0),
     )?;
     if cutoff > 0 {
         tx.execute(
-            "DELETE FROM invocations WHERE tool_id=?1 AND status!='running' AND rowid < ?3
-             AND (run_id=?2 OR EXISTS(
-                 SELECT 1 FROM runs r WHERE r.id=invocations.run_id AND r.status='completed'
-             ))",
-            params![RUN_SCRIPT_WRAPPER_TOOL_ID, run_id, cutoff],
+            "DELETE FROM invocations WHERE tool_id=?1 AND status!='running'
+             AND script_step_attributed=1 AND rowid < ?2",
+            params![RUN_SCRIPT_WRAPPER_TOOL_ID, cutoff],
         )?;
     }
     Ok(())
@@ -3914,7 +3916,12 @@ impl Store {
                 params![run_id, since, share, RUN_SCRIPT_WRAPPER_TOOL_ID],
             )?;
         }
-        prune_attributed_script_wrappers(&tx, run_id, retention)?;
+        tx.execute(
+            "UPDATE invocations SET script_step_attributed=1
+             WHERE tool_id=?1 AND run_id=?2 AND created_at>=?3 AND status!='running'",
+            params![RUN_SCRIPT_WRAPPER_TOOL_ID, run_id, since],
+        )?;
+        prune_attributed_script_wrappers(&tx, retention)?;
         tx.commit()?;
         Ok(())
     }

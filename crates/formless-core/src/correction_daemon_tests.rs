@@ -344,6 +344,81 @@ async fn script_children_keep_step_tokens_under_low_wrapper_retention() {
     assert!(other_wrapper_exists);
 }
 
+#[test]
+fn attributed_wrappers_are_pruned_across_untracked_and_terminal_runs() {
+    let f = Fixture::new(config());
+    let record_wrapper = |run_id: &str, since: &str| {
+        let wrapper = uuid::Uuid::new_v4().to_string();
+        f.daemon
+            .with_store(|st| {
+                st.start_run_script_invocation(&wrapper, &f.session, run_id, None, "{}")?;
+                st.finish_run_script_invocation(&wrapper, "success", "", "", 0, 1)?;
+                st.attribute_step_tokens(run_id, since, 0, 1, 1)
+            })
+            .unwrap();
+        wrapper
+    };
+
+    for status in ["interrupted", "resumed", "abandoned"] {
+        let run = f.daemon.with_store(|st| st.create_run(&f.session)).unwrap();
+        let since = chrono::Utc::now().to_rfc3339();
+        record_wrapper(&run, &since);
+        f.daemon
+            .with_store(|st| st.set_run_status(&run, status))
+            .unwrap();
+    }
+    for run in ["direct-subagent-a", "direct-subagent-b"] {
+        let since = chrono::Utc::now().to_rfc3339();
+        record_wrapper(run, &since);
+    }
+
+    let paths = Paths::from_dirs(f.root.join("data"), f.root.join("config")).unwrap();
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    let wrapper_count = || {
+        db.query_row(
+            "SELECT COUNT(*) FROM invocations WHERE tool_id='builtin:run_script'",
+            [],
+            |row| row.get::<_, i64>(0),
+        )
+        .unwrap()
+    };
+    assert_eq!(wrapper_count(), 1);
+
+    let interrupted = f.daemon.with_store(|st| st.create_run(&f.session)).unwrap();
+    let since = chrono::Utc::now().to_rfc3339();
+    let un_attributed_wrapper = uuid::Uuid::new_v4().to_string();
+    f.daemon
+        .with_store(|st| {
+            st.start_run_script_invocation(
+                &un_attributed_wrapper,
+                &f.session,
+                &interrupted,
+                None,
+                "{}",
+            )?;
+            st.finish_run_script_invocation(&un_attributed_wrapper, "success", "", "", 0, 1)?;
+            st.set_run_status(&interrupted, "interrupted")
+        })
+        .unwrap();
+
+    let latest_since = chrono::Utc::now().to_rfc3339();
+    record_wrapper("direct-after-interruption", &latest_since);
+    let pending_exists: bool = db
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM invocations WHERE id=?1)",
+            [&un_attributed_wrapper],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(pending_exists);
+    assert_eq!(wrapper_count(), 2);
+
+    f.daemon
+        .with_store(|st| st.attribute_step_tokens(&interrupted, &since, 0, 1, 1))
+        .unwrap();
+    assert_eq!(wrapper_count(), 1);
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn subagent_script_wrapper_gets_the_main_step_share() {
     use axum::{response::IntoResponse, routing::post, Json, Router};
