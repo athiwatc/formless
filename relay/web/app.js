@@ -1386,6 +1386,12 @@
 
   // ------------------------------------------------------------ activity
   // "thinking… 12s", or "rate limited · retrying in 8s (2/5) · Esc to stop".
+  function subagentStepText(step) {
+    if (typeof step === "string") return step;
+    if (!step || typeof step !== "object") return "";
+    const detail = step.answering ? tr("answering") : step.toolCalls.join(", ");
+    return "step " + step.number + ": " + detail;
+  }
   function activityLabel(label, isAnswering = false) {
     if (label.startsWith("running ")) {
       return trFormat("running {}", [label.slice("running ".length)]);
@@ -5407,7 +5413,7 @@
     const status = running ? "Running" : t.status === "ok" ? "Done" : "Failed";
     const duration = t.elapsedMs != null ? recordedDuration(t.elapsedMs) : elapsed(t.started);
     updateText(row.status, status + " · " + duration);
-    const args = t.subagent ? t.step || "" : summarizeArgs(t.arguments || "");
+    const args = t.subagent ? subagentStepText(t.step) : summarizeArgs(t.arguments || "");
     updateText(row.args, args);
     updateText(row.detailLabelText, t.subagent ? ", progress: " : ", arguments: ");
     if (row.detailLabel.hidden !== !args) row.detailLabel.hidden = !args;
@@ -10488,8 +10494,12 @@
         if (here) {
           const isAnswering = ev.tool_calls.length === 0;
           const node = S.liveTools.find((t) => t.subagent === ev.subagent_id);
-          if (node) node.step = "step " + ev.step + ": " + (isAnswering ? tr("answering") : ev.tool_calls.join(", "));
-          if (isRunning()) setActivity("sub-agent " + (node ? node.step : "step " + ev.step), isAnswering);
+          const step = { number: ev.step, toolCalls: [...ev.tool_calls], answering: isAnswering };
+          if (node) node.step = step;
+          const stepLabel = node
+            ? "sub-agent step " + step.number + ": " + (step.answering ? "answering" : step.toolCalls.join(", "))
+            : "sub-agent step " + ev.step;
+          if (isRunning()) setActivity(stepLabel, isAnswering);
           scheduleEventRender({ live: true });
         }
         break;

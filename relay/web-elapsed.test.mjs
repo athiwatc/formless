@@ -10,10 +10,14 @@ function fn(name) {
 }
 function fixture(language) {
   const FixedDate = class extends Date { static now() { return 2000000000000; } };
-  const context = vm.createContext({ uiLang: () => language, Date: FixedDate });
+  const context = vm.createContext({
+    S: { settings: { tui: { language } } },
+    navigator: { language: 'en-US' },
+    Date: FixedDate,
+  });
   const catalog = source.slice(source.indexOf('  const I18N ='), source.indexOf('  function uiLang()'));
   vm.runInContext(catalog, context);
-  vm.runInContext(['tr', 'trFormat', 'uiLocale', 'uiFormat', 'elapsed', 'relTime', 'activityLabel', 'activityText'].map(fn).join('\n'), context);
+  vm.runInContext(['uiLang', 'tr', 'trFormat', 'uiLocale', 'uiFormat', 'elapsed', 'relTime', 'activityLabel', 'activityText', 'subagentStepText'].map(fn).join('\n'), context);
   return context;
 }
 
@@ -73,4 +77,19 @@ test('web language selection honors explicit regional settings before browser la
   ]) {
     assert.equal(languageFixture(language, browserLanguage).uiLang(), expected, `${language} / ${browserLanguage}`);
   }
+});
+
+test('subagent status translation follows the current language without translating tool names', () => {
+  const c = fixture('th');
+  const answering = { number: 2, toolCalls: [], answering: true };
+  const since = 2000000000000 - 12000;
+  const activity = { label: 'sub-agent step 2: answering', since, isAnswering: true };
+  assert.equal(c.subagentStepText(answering), 'step 2: กำลังตอบ');
+  assert.equal(c.activityText(activity), 'ตัวแทนย่อย ขั้นที่ 2: กำลังตอบ… 12s');
+  c.S.settings.tui.language = 'en';
+  assert.equal(c.subagentStepText(answering), 'step 2: answering');
+  assert.equal(c.activityText(activity), 'sub-agent step 2: answering… 12s');
+  c.S.settings.tui.language = 'th';
+  assert.equal(c.subagentStepText({ number: 2, toolCalls: ['answering'], answering: false }), 'step 2: answering');
+  assert.equal(c.activityText({ ...activity, isAnswering: false }), 'ตัวแทนย่อย ขั้นที่ 2: answering… 12s');
 });
