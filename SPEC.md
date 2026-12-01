@@ -3825,9 +3825,10 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
   `<data>/backups/formless-<UTC time>.db`, keeping `daemon.backups_keep`
   (7; 0 = none); the snapshot phase does not hold the writer Store mutex.
   Automatic backups are checked hourly when the newest is a day old. An
-  overdue backup is deferred until the next hourly check on startup; while a
-  Run, Invocation, or pending handle is active, automatic backup warns and
-  defers, and daemon-side manual backup returns `BUSY`. `formless backup` /
+  overdue startup backup gets a short grace bounded by the configured idle
+  timeout, then retries; a `BUSY` deferral retries shortly. While a Run,
+  Invocation, or pending handle is active, automatic backup warns and defers,
+  and daemon-side manual backup returns `BUSY`. `formless backup` /
   `Backup` / TUI `/backup` take one now. When the CLI operates offline under
   exclusive profile ownership, its direct backup continues to use `VACUUM
   INTO`. These are

@@ -500,10 +500,7 @@ mod request_failure_tests {
 
         let daily_error = daemon.create_backup_if_idle(1).unwrap_err();
         assert_eq!(
-            daily_error
-                .downcast_ref::<RequestFailure>()
-                .unwrap()
-                .code,
+            daily_error.downcast_ref::<RequestFailure>().unwrap().code,
             codes::BUSY
         );
         for request in [Request::Gc { dry_run: false }, Request::Backup] {
@@ -551,6 +548,66 @@ mod request_failure_tests {
         release_tx.send(()).unwrap();
         let error = worker.join().unwrap().unwrap_err();
         assert!(error.to_string().contains("test snapshot finished"));
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn overdue_startup_backup_retries_before_idle_grace() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-backup-startup-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 3;
+        cfg.daemon.backups_keep = 1;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let backup_daemon = Arc::clone(&daemon);
+        let backup = tokio::spawn(async move { backup_daemon.backup_loop().await });
+
+        let created = tokio::time::timeout(std::time::Duration::from_millis(2800), async {
+            loop {
+                if crate::housekeeping::last_backup(&paths).is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        backup.abort();
+        let _ = backup.await;
+        assert!(created, "overdue startup backup missed the idle grace");
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn idle_watcher_keeps_daemon_alive_during_maintenance_admission() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root =
+            std::env::temp_dir().join(format!("fl-idle-maintenance-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 0;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let watcher_daemon = Arc::clone(&daemon);
+        let watcher = tokio::spawn(async move { watcher_daemon.idle_watcher().await });
+        let admission = daemon.forecast_admission.locked();
+
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        assert!(!daemon.shutdown.is_cancelled());
+        drop(admission);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            daemon.shutdown.cancelled(),
+        )
+        .await
+        .expect("idle watcher should resume after maintenance admission ends");
+        watcher.abort();
 
         drop(daemon);
         let _ = std::fs::remove_dir_all(root);
@@ -699,6 +756,14 @@ impl EventFilter {
 type ExecFuture = std::pin::Pin<
     Box<dyn std::future::Future<Output = std::result::Result<(Value, String), String>> + Send>,
 >;
+
+const BACKUP_STARTUP_GRACE_SECS: u64 = 5;
+const BACKUP_BUSY_RETRY_SECS: u64 = 10;
+const BACKUP_CHECK_INTERVAL_SECS: u64 = 3600;
+
+fn backup_startup_retry_delay(idle_grace_secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(BACKUP_STARTUP_GRACE_SECS.min(idle_grace_secs.saturating_sub(1)))
+}
 
 pub(crate) struct PendingEntry {
     progress: Arc<crate::invocation_progress::InvocationProgress>,
@@ -17515,6 +17580,7 @@ impl Daemon {
     async fn backup_loop(self: Arc<Self>) {
         let mut initial_tick = true;
         loop {
+            let mut retry_busy = false;
             let paths = self.paths.clone();
             match tokio::task::spawn_blocking(move || {
                 crate::mcp_log::compact_logs(&paths, crate::mcp_log::MAX_BYTES, false)
@@ -17531,7 +17597,11 @@ impl Daemon {
                     at.elapsed().unwrap_or_default() >= std::time::Duration::from_secs(86_400)
                 });
                 if keep > 0 && due && initial_tick {
-                    tracing::info!("daily database backup deferred until next hourly check");
+                    initial_tick = false;
+                    let delay = backup_startup_retry_delay(cfg.daemon.idle_grace_secs);
+                    tracing::info!("daily database backup retrying after startup grace: {delay:?}");
+                    tokio::time::sleep(delay).await;
+                    continue;
                 } else if keep > 0 && due {
                     match self.create_backup_if_idle(keep) {
                         Ok(f) => {
@@ -17551,14 +17621,20 @@ impl Daemon {
                             if e.downcast_ref::<RequestFailure>()
                                 .is_some_and(|failure| failure.code == codes::BUSY) =>
                         {
-                            tracing::warn!("database backup deferred: {e:#}")
+                            tracing::warn!("database backup deferred: {e:#}");
+                            retry_busy = true;
                         }
                         Err(e) => tracing::warn!("database backup failed: {e:#}"),
                     }
                 }
             }
             initial_tick = false;
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            let delay = if retry_busy {
+                std::time::Duration::from_secs(BACKUP_BUSY_RETRY_SECS)
+            } else {
+                std::time::Duration::from_secs(BACKUP_CHECK_INTERVAL_SECS)
+            };
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -17714,9 +17790,14 @@ impl Daemon {
                 && self.with_store(|st| st.has_active_jobs()).unwrap_or(false);
             // `daemon serve --stay` (the login service) never idles out.
             let stay = std::env::var_os(STAY_ENV).is_some();
+            let maintenance_in_flight = matches!(
+                self.forecast_admission.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
             let busy = pending_running
                 || stay
                 || jobs_waiting
+                || maintenance_in_flight
                 || !self.runs.locked().is_empty()
                 || self.topic_work_in_flight()
                 || self.subscriber_count() > 0;
