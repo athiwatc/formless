@@ -145,6 +145,24 @@ impl fmt::Display for McpRequestFailure {
 
 impl std::error::Error for McpRequestFailure {}
 
+#[derive(Debug)]
+struct LegacySseFallback;
+
+impl fmt::Display for LegacySseFallback {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("server speaks the legacy HTTP+SSE transport")
+    }
+}
+
+impl std::error::Error for LegacySseFallback {}
+
+fn is_legacy_sse_fallback(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<LegacySseFallback>().is_some()
+        || error
+            .chain()
+            .any(|cause| cause.downcast_ref::<LegacySseFallback>().is_some())
+}
+
 fn refresh_request_failure(server: &str, status: u16, error: anyhow::Error) -> anyhow::Error {
     let auth_required = error
         .downcast_ref::<McpRequestFailure>()
@@ -337,7 +355,7 @@ impl Connection {
                 match conn.initialize().await {
                     Ok(()) => return Ok(conn),
                     // An older server: fall back to HTTP+SSE.
-                    Err(e) if e.to_string().contains("legacy") => Self::legacy_sse(cfg).await?,
+                    Err(error) if is_legacy_sse_fallback(&error) => Self::legacy_sse(cfg).await?,
                     Err(e) => {
                         return Err(e).with_context(|| format!("initialize MCP server '{name}'"))
                     }
@@ -635,7 +653,7 @@ impl Connection {
             }
             // Servers without Streamable HTTP reject the initialize POST.
             if msg["method"] == "initialize" && matches!(status, 404 | 405) {
-                return Err(anyhow!("server speaks the legacy HTTP+SSE transport"));
+                return Err(LegacySseFallback.into());
             }
             break resp.error_for_status()?;
         };
@@ -860,6 +878,7 @@ pub fn call_result(result: &Value) -> std::result::Result<Value, String> {
 #[derive(Default)]
 pub struct Manager {
     conns: Mutex<HashMap<String, Arc<Connection>>>,
+    running_connections: StdMutex<HashMap<String, std::sync::Weak<Connection>>>,
     configs: StdMutex<HashMap<String, McpServerCfg>>,
     config_changed: AtomicBool,
     config_changed_servers: StdMutex<HashMap<String, bool>>,
@@ -927,6 +946,9 @@ impl Manager {
             Ok(conn) => {
                 self.errors.locked().remove(server);
                 conns.insert(server.to_string(), conn.clone());
+                self.running_connections
+                    .locked()
+                    .insert(server.to_string(), Arc::downgrade(&conn));
                 Ok(conn)
             }
             Err(e) => {
@@ -994,11 +1016,13 @@ impl Manager {
         let mut conns = self.conns.lock().await;
         let mut errors = self.errors.locked();
         let mut changed_configs = self.config_changed_servers.locked();
+        let mut running_connections = self.running_connections.locked();
         for server in changed_servers {
             let was_running = conns.get(&server).is_some_and(|conn| conn.is_alive());
             if let Some(conn) = conns.remove(&server) {
                 conn.stop();
             }
+            running_connections.remove(&server);
             errors.remove(&server);
             changed_configs
                 .entry(server)
@@ -1014,6 +1038,10 @@ impl Manager {
 
     pub fn take_config_changed_servers(&self) -> HashMap<String, bool> {
         std::mem::take(&mut *self.config_changed_servers.locked())
+    }
+
+    pub fn pending_config_changed_servers(&self) -> HashMap<String, bool> {
+        self.config_changed_servers.locked().clone()
     }
 
     pub fn mark_config_synced(&self, server: &str, config: &McpServerCfg) {
@@ -1049,6 +1077,9 @@ impl Manager {
             changed |= !keep;
             keep
         });
+        self.running_connections
+            .locked()
+            .retain(|_, connection| connection.upgrade().is_some_and(|conn| conn.is_alive()));
         changed
     }
 
@@ -1058,6 +1089,14 @@ impl Manager {
             .await
             .get(server)
             .is_some_and(|c| c.is_alive())
+    }
+
+    pub fn is_running_cached(&self, server: &str) -> bool {
+        self.running_connections
+            .locked()
+            .get(server)
+            .and_then(|connection| connection.upgrade())
+            .is_some_and(|conn| conn.is_alive())
     }
 
     pub fn last_error(&self, server: &str) -> Option<String> {
@@ -1120,6 +1159,7 @@ impl Manager {
         if let Some(c) = self.conns.lock().await.remove(server) {
             c.stop();
         }
+        self.running_connections.locked().remove(server);
         self.errors.locked().remove(server);
     }
 
@@ -1138,6 +1178,7 @@ impl Manager {
         for (_, c) in self.conns.lock().await.drain() {
             c.stop();
         }
+        self.running_connections.locked().clear();
     }
 }
 
@@ -1402,6 +1443,37 @@ mod state_regression_tests {
             };
             assert_eq!(request_failure(&error.into()), (Some(status), true));
         }
+    }
+
+    #[test]
+    fn legacy_fallback_uses_typed_transport_signal() {
+        let old_server = McpRequestFailure {
+            message: "MCP server 'legacy-crm' needs authorization".into(),
+            http_status: Some(403),
+            auth_required: true,
+        };
+        assert!(!is_legacy_sse_fallback(&old_server.into()));
+        assert!(is_legacy_sse_fallback(&LegacySseFallback.into()));
+    }
+
+    #[tokio::test]
+    async fn cached_running_state_does_not_wait_for_connection_lock() {
+        let manager = Manager::default();
+        let connection = legacy_connection(true);
+        manager
+            .conns
+            .lock()
+            .await
+            .insert("server".into(), connection.clone());
+        manager
+            .running_connections
+            .locked()
+            .insert("server".into(), Arc::downgrade(&connection));
+
+        let _connections = manager.conns.lock().await;
+        assert!(manager.is_running_cached("server"));
+        connection.stop();
+        assert!(!manager.is_running_cached("server"));
     }
 
     #[tokio::test]
