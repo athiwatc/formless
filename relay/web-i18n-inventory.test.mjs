@@ -227,10 +227,13 @@ const tuiReferences = new Set([...rustReferences, ...tuiWrapped, ...tuiDynamicAc
 const webActivityKeys = new Set([...webCode.matchAll(/\bsetActivity\s*\(\s*("(?:\\.|[^"\\])*")/g)]
   .map(([, literal]) => decodeJavaScriptString(literal)));
 const webDynamicActivityKeys = new Set(['rate limited']);
+const webActivityTemplatePrefixes = new Set(['download progress unavailable for ', 'pulling ', 'running ']);
+const webActivityCatalogKeys = new Set([...webActivityKeys, ...webDynamicActivityKeys]
+  .filter(key => !webActivityTemplatePrefixes.has(key)));
 const webReferences = new Set([...javascriptStrings(webCode), ...webWrapped, ...webCommandKeys, ...webActivityKeys, ...webDynamicActivityKeys]);
 
 function assertInventory(inventory) {
-  const { onboardingCatalog, thCatalog, tuiCatalog, webCatalog, tuiWrapped, webWrapped, tuiReferences, webReferences } = inventory;
+  const { onboardingCatalog, thCatalog, tuiCatalog, webCatalog, tuiWrapped, webWrapped, tuiReferences, webReferences, webActivityCatalogKeys } = inventory;
   const sharedInventory = new Set([...tuiCatalog.keys(), ...webCatalog.keys()]);
   assert.ok(sharedInventory.size > 0);
   for (const [key, value] of onboardingCatalog) {
@@ -241,6 +244,9 @@ function assertInventory(inventory) {
   }
   for (const key of webWrapped) {
     assert.ok(sharedInventory.has(key) && webCatalog.has(key), `web wrapped key lacks a translation: ${key}`);
+  }
+  for (const key of webActivityCatalogKeys) {
+    assert.ok(webCatalog.has(key), `web activity key lacks a translation: ${key}`);
   }
   for (const [key, value] of tuiCatalog) {
     const discoveryTemplate = key.replaceAll('OLLAMA_HOST', '{env}').replaceAll('Ollama', '{app}');
@@ -268,7 +274,7 @@ function assertInventory(inventory) {
   }
 }
 
-const inventory = { onboardingCatalog, thCatalog, tuiCatalog, webCatalog, tuiWrapped, webWrapped, tuiReferences, webReferences };
+const inventory = { onboardingCatalog, thCatalog, tuiCatalog, webCatalog, tuiWrapped, webWrapped, tuiReferences, webReferences, webActivityCatalogKeys };
 test('shared translation inventory covers production wrappers and has no dead rows', () => assertInventory(inventory));
 test('production inventory excludes test-only translation literals', () => {
   const production = productionRust('#[cfg(test)] mod tests { fn test_only() { tr("test-only row"); } } #[cfg(test)] #[test] fn test_only_item() { tr("another test-only row"); }');
@@ -296,4 +302,9 @@ test('web references cannot mask a dead TUI catalog row', () => {
   const tuiCatalog = new Map([...inventory.tuiCatalog, [key, inventory.webCatalog.get(key)]]);
   const tuiReferences = new Set([...inventory.tuiReferences].filter(reference => reference !== key));
   assert.throws(() => assertInventory({ ...inventory, tuiCatalog, tuiReferences }), /unused TUI translation row/);
+});
+test('web activity sources require catalog translations', () => {
+  const webCatalog = new Map(inventory.webCatalog);
+  webCatalog.delete('provider stalled');
+  assert.throws(() => assertInventory({ ...inventory, webCatalog }), /web activity key lacks a translation: provider stalled/);
 });
