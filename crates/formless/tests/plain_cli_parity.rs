@@ -335,6 +335,9 @@ impl Fixture {
                             }
                         }
                         Request::SearchSessions { .. } => timestamp_search_hits(),
+                        Request::SearchSessionsWithScope { .. } => {
+                            json!({"hits": timestamp_search_hits()})
+                        }
                         Request::ListApprovals => timestamp_grants(),
                         Request::ListDenials => timestamp_denials(),
                         Request::ForgetDenial { capability } => {
@@ -2951,6 +2954,7 @@ fn shipped_tool_filters_keep_default_pipe_bytes_and_apply_the_same_json_selectio
                             .clone(),
                     )
                     .unwrap();
+                    let original: formless_protocol::ToolSummary = original.into();
                     assert_eq!(row, &serde_json::to_value(original).unwrap());
                 }
             } else {
