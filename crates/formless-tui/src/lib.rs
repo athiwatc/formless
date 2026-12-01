@@ -60,7 +60,7 @@ use crossterm::terminal::{
 };
 use crossterm::ExecutableCommand;
 use formless_core::auth::has_provider_credential;
-use formless_core::config::{save_api_key, Config};
+use formless_core::config::Config;
 use formless_core::daemon::ensure_daemon;
 use formless_core::onboarding::{load as load_seen, Seen};
 use formless_core::provider::{list_models_blocking, probe_blocking, ProbeResult};
@@ -236,6 +236,7 @@ impl View {
 
 #[derive(Clone, PartialEq)]
 enum Pending {
+    MainBackendSubscription,
     QuestionAnswer {
         question: OpenQuestion,
         index: usize,
@@ -358,6 +359,8 @@ enum Pending {
         generation: u64,
         open: bool,
     },
+    MainBackendCatalog,
+    MainBackendSaved,
     TopicList {
         generation: u64,
     },
@@ -474,6 +477,7 @@ enum Pending {
     ProposalDiff,
     /// Apply, reject or roll back a Proposal: the answer is a note (errors already are).
     ProposalDecision,
+    Remember,
     Usage,
     RunToolInput,
     RunTool,
@@ -556,7 +560,7 @@ struct ModelOverlay {
     picker: picker::ModelPicker,
     /// `ListModels` metadata per id (efforts, context, prices).
     meta: serde_json::Value,
-    effort_idx: usize,
+    selected_effort: Option<String>,
     /// Opened from Settings: Enter sets the global default.
     default_only: bool,
 }
@@ -564,38 +568,50 @@ struct ModelOverlay {
 impl ModelOverlay {
     /// The efforts the highlighted model accepts (SPEC §4.2): its listed
     /// ones, none when effort has no effect, else all of them.
-    fn efforts(&self) -> Vec<Option<&'static str>> {
+    fn efforts(&self) -> Vec<Option<String>> {
         let id = self.picker.choice().unwrap_or_default();
         let listed = &self.meta[&id]["efforts"];
         match listed.as_array() {
             Some(a) if a.is_empty() => vec![None],
-            Some(a) => {
-                let names: Vec<&str> = a.iter().filter_map(|v| v.as_str()).collect();
-                std::iter::once(None)
-                    .chain(
-                        ALL_EFFORTS
-                            .iter()
-                            .copied()
-                            .filter(|e| names.contains(e))
-                            .map(Some),
-                    )
-                    .collect()
-            }
-            None => EFFORTS.to_vec(),
+            Some(a) => std::iter::once(None)
+                .chain(
+                    a.iter()
+                        .filter_map(|value| value.as_str())
+                        .filter(|effort| !effort.is_empty())
+                        .map(|effort| Some(effort.to_string())),
+                )
+                .collect(),
+            None => EFFORTS
+                .iter()
+                .map(|effort| effort.map(str::to_string))
+                .collect(),
         }
     }
 
     /// The chosen effort, if the highlighted model accepts it.
-    fn effort(&self) -> Option<&'static str> {
+    fn effort(&self) -> Option<String> {
         let all = self.efforts();
-        all.get(self.effort_idx % all.len().max(1))
-            .copied()
-            .flatten()
+        let idx = all
+            .iter()
+            .position(|effort| effort == &self.selected_effort)
+            .unwrap_or(0);
+        all[idx].clone()
+    }
+
+    fn cycle_effort(&mut self, backwards: bool) {
+        let all = self.efforts();
+        let current = all
+            .iter()
+            .position(|effort| effort == &self.selected_effort)
+            .unwrap_or(0);
+        let next = if backwards {
+            (current + all.len() - 1) % all.len()
+        } else {
+            (current + 1) % all.len()
+        };
+        self.selected_effort = all[next].clone();
     }
 }
-
-/// Every effort level a model may accept, lowest first.
-const ALL_EFFORTS: [&str; 4] = ["minimal", "low", "medium", "high"];
 
 /// A Session's unsent input and attachments.
 #[derive(Default)]
@@ -1323,6 +1339,8 @@ struct PendingStep {
     step_id: String,
     tool_name: String,
     arguments: String,
+    /// The last edit sent, kept so a rejected edit can be fixed and resent.
+    draft: Option<String>,
     index: usize,
     count: usize,
 }
@@ -1645,7 +1663,12 @@ fn subagent_line(m: &serde_json::Value) -> String {
         ),
         None => m["content"].as_str().unwrap_or_default().replace('\n', " "),
     };
-    format!("  [{role}] {}", truncate_chars(&text, 120))
+    let served = m["meta"]["model"]["name"]
+        .as_str()
+        .zip(m["meta"]["model"]["via"].as_str())
+        .map(|(name, via)| format!(" · via {name} ({via})"))
+        .unwrap_or_default();
+    format!("  [{role}] {}{served}", truncate_chars(&text, 120))
 }
 
 /// Identifies a rendered streaming prefix without hashing all of it: the
@@ -1737,6 +1760,20 @@ fn memory_activity_note(memory: &formless_protocol::MemoryInfo) -> String {
         if memory.enabled { "" } else { ", off" },
         plain::display_text(&memory.text),
     )
+}
+
+fn memory_remember_notice(result: &serde_json::Value) -> String {
+    let text = result
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("memory");
+    if result.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) {
+        format!(
+            "already remembered (disabled): {text} — it remains off until you explicitly enable it"
+        )
+    } else {
+        format!("remembered: {text}")
+    }
 }
 
 /// Borrow this Session's user payloads; collecting the iterator copies only
@@ -1928,6 +1965,7 @@ struct App {
     /// (key, text), the key being saved and the last error by key.
     settings_sel: usize,
     settings_edit: Option<(String, input::InputLine)>,
+    settings_download_armed: bool,
     settings_saving: Option<String>,
     settings_error: Option<(String, String)>,
     settings_form: Option<settings::Form>,
@@ -2293,6 +2331,7 @@ impl App {
             palette_hidden: None,
             settings_sel: 0,
             settings_edit: None,
+            settings_download_armed: false,
             settings_saving: None,
             settings_error: None,
             settings_form: None,
@@ -2493,13 +2532,18 @@ impl App {
 
     /// Answer the call waiting in step mode.
     fn step_decide(&mut self, action: &str, arguments: Option<String>) {
-        let Some(step) = self.step.clone() else {
+        let Some(step_id) = self.step.as_mut().map(|step| {
+            if action == "edit" {
+                step.draft = arguments.clone();
+            }
+            step.step_id.clone()
+        }) else {
             return;
         };
         self.request(
             Pending::StepDecision,
             Request::StepDecision {
-                step_id: step.step_id,
+                step_id,
                 action: action.into(),
                 arguments,
             },
@@ -3434,7 +3478,9 @@ impl App {
                         self.notes
                             .push(format!("daemon: {}", error.clone().unwrap_or_default()));
                         if matches!(kind, Pending::MentionAttach) {
-                            self.mention_attached();
+                            self.interrupt_attachment_send(
+                                "Attachment failed; the message was not sent.",
+                            );
                         }
                         if matches!(kind, Pending::SaveSetting) {
                             if let Some(key) = self.settings_saving.take() {
@@ -3464,6 +3510,7 @@ impl App {
                         continue;
                     };
                     match kind {
+                        Pending::MainBackendSubscription => {}
                         Pending::ProviderRetry { .. } => {
                             unreachable!("retry acknowledgements handled above")
                         }
@@ -3471,6 +3518,8 @@ impl App {
                             unreachable!("approval acknowledgements handled above")
                         }
                         Pending::TopicCapability { .. }
+                        | Pending::MainBackendCatalog
+                        | Pending::MainBackendSaved
                         | Pending::TopicMain { .. }
                         | Pending::TopicList { .. }
                         | Pending::TopicGet { .. }
@@ -3644,10 +3693,14 @@ impl App {
                                 }
                             }
                         }
-                        Pending::SearchSessions { context, .. } => {
-                            if let Ok(v) = serde_json::from_value::<Vec<SearchHit>>(result) {
-                                self.notes.push(format!("{} search hit(s)", v.len()));
-                                self.search_hits = v;
+                        Pending::SearchSessions { mut context, .. } => {
+                            if let Ok(results) =
+                                serde_json::from_value::<formless_protocol::SearchResults>(result)
+                            {
+                                self.notes
+                                    .push(format!("{} search hit(s)", results.hits.len()));
+                                self.search_hits = results.hits;
+                                context.searched_latest = results.searched_latest;
                                 self.search_context = Some(context);
                                 self.search_idx = 0;
                                 self.open_view(View::Search);
@@ -3767,8 +3820,8 @@ impl App {
                             }
                         }
                         Pending::ListTools => {
-                            if let Ok(v) = serde_json::from_value::<Vec<ToolInfo>>(result) {
-                                self.tools = v;
+                            if let Ok(v) = serde_json::from_value::<Vec<ToolSummary>>(result) {
+                                self.tools = v.into_iter().map(ToolInfo::from).collect();
                             }
                         }
                         Pending::RunToolInput => {
@@ -5273,6 +5326,7 @@ impl App {
                                 None => format!("no step limit for {which}"),
                             });
                         }
+                        Pending::Remember => self.notes.push(memory_remember_notice(&result)),
                         Pending::RunControl => match result["abandoned"].as_bool() {
                             Some(true) => self.notes.push("abandoned the interrupted run".into()),
                             Some(false) => self.notes.push("nothing to abandon".into()),
@@ -6038,6 +6092,7 @@ impl App {
         if matches!(
             &ev,
             Event::SettingsChanged
+                | Event::MainChatBackendChanged { .. }
                 | Event::RegistryChanged { .. }
                 | Event::SessionUpdated { .. }
                 | Event::MessageAppended { .. }
@@ -6093,6 +6148,7 @@ impl App {
             ev @ (Event::HarnessPermissionRequested { .. }
             | Event::HarnessPermissionClosed { .. }) => self.topic_permission_event(ev),
             Event::TopicChanged { topic_id } => self.topic_changed(topic_id),
+            Event::MainChatBackendChanged { backend } => self.topic.main_backend_changed(backend),
             Event::MessageAppended {
                 session_id,
                 message,
@@ -6218,6 +6274,7 @@ impl App {
                         step_id,
                         tool_name,
                         arguments,
+                        draft: None,
                         index,
                         count,
                     });
@@ -6994,6 +7051,19 @@ impl App {
                         .iter_mut()
                         .find(|c| c.subagent.as_deref() == Some(&subagent.id))
                     {
+                        if !subagent.model.is_empty() || subagent.served_model.is_some() {
+                            let served = subagent
+                                .served_model
+                                .as_ref()
+                                .map_or_else(String::new, |served| {
+                                    format!(" · via {} ({})", served.name, served.via)
+                                });
+                            node.name = format!(
+                                "sub-agent ({}{served}): {}",
+                                subagent.model,
+                                truncate_chars(&subagent.task, 60)
+                            );
+                        }
                         node.status = if subagent.status == "completed" {
                             "ok".into()
                         } else {
@@ -7402,12 +7472,13 @@ impl App {
                     context: search_display::Context {
                         query: text.clone(),
                         limit: LIMIT,
+                        searched_latest: None,
                     },
                     serial: self.search_serial,
                     view: self.view,
                     session: self.current.clone(),
                 },
-                Request::SearchSessions {
+                Request::SearchSessionsWithScope {
                     query: text,
                     limit: Some(LIMIT),
                 },
@@ -7415,9 +7486,8 @@ impl App {
             return;
         }
         if self.editing_step {
-            let text = self.input.take();
             self.editing_step = false;
-            self.step_decide("edit", Some(text.trim().to_string()));
+            self.step_decide("edit", Some(text));
             return;
         }
         if let Some(message_id) = self.editing_id.take() {
@@ -7557,8 +7627,8 @@ impl App {
         }
     }
 
-    /// Whether the current model takes images (`provider.vision`, else a
-    /// guess from its name).
+    /// Whether the current model takes images (per-model setting, provider
+    /// default, else a guess from its name).
     fn vision_model(&self) -> bool {
         let Ok(cfg) = Config::load(&self.paths) else {
             return true;
@@ -7568,10 +7638,8 @@ impl App {
             .as_ref()
             .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
             .and_then(|s| s.model.clone())
-            .unwrap_or(cfg.provider.model);
-        cfg.provider
-            .vision
-            .unwrap_or_else(|| formless_core::provider::is_vision_model(&model))
+            .unwrap_or_else(|| cfg.provider.model.clone());
+        formless_core::provider::model_sends_images(&cfg.provider, &model)
     }
 
     /// `/compact [focus]`: summarise the Session now (SPEC §11).
@@ -7935,6 +8003,7 @@ impl App {
 
     /// Switch view and fetch what it shows.
     fn open_view(&mut self, view: View) {
+        self.settings_download_armed = false;
         self.search_serial = self.search_serial.wrapping_add(1);
         if view != View::Chat {
             self.cancel_rename();
@@ -7976,6 +8045,7 @@ impl App {
             ),
             "sessions" => self.open_view(View::Sessions),
             "main" | "topics" | "topic" => self.topic_slash(cmd, ""),
+            cmd if cmd.starts_with("main ") => self.topic_slash("main", &cmd[5..]),
             cmd if cmd.starts_with("topic ") => self.topic_slash("topic", &cmd[6..]),
             "fork" => {
                 if let Some(id) = self.current.clone() {
@@ -8266,15 +8336,14 @@ impl App {
                     self.notes.push("usage: /remember TEXT".into());
                 } else {
                     self.request(
-                        Pending::RunControl,
+                        Pending::Remember,
                         Request::UpsertMemory {
                             id: None,
-                            text: Some(text.clone()),
+                            text: Some(text),
                             scope: None,
                             enabled: None,
                         },
                     );
-                    self.notes.push(format!("remembered: {text}"));
                 }
             }
             // Find memories; the same command again deletes them.
@@ -9025,14 +9094,10 @@ impl App {
                 .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
                 .and_then(|s| s.reasoning_effort.clone())
         };
-        let effort_idx = EFFORTS
-            .iter()
-            .position(|e| e.map(str::to_string) == effort)
-            .unwrap_or(0);
         self.model_overlay = Some(ModelOverlay {
             picker: picker::ModelPicker::loading(),
             meta: serde_json::Value::Null,
-            effort_idx,
+            selected_effort: effort,
             default_only: self.view == View::Settings,
         });
         self.request(Pending::ListModels, Request::ListModels);
@@ -9067,7 +9132,7 @@ impl App {
             let Some(model) = o.picker.choice() else {
                 return;
             };
-            let effort = o.effort().map(str::to_string);
+            let effort = o.effort();
             self.model_overlay = None;
             if global {
                 // Settings go through the daemon (principle 6).
@@ -9090,11 +9155,8 @@ impl App {
         }
         match key.code {
             KeyCode::Esc => self.model_overlay = None,
-            KeyCode::Tab => o.effort_idx = (o.effort_idx + 1) % o.efforts().len().max(1),
-            KeyCode::BackTab => {
-                let n = o.efforts().len().max(1);
-                o.effort_idx = (o.effort_idx % n + n - 1) % n;
-            }
+            KeyCode::Tab => o.cycle_effort(false),
+            KeyCode::BackTab => o.cycle_effort(true),
             KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(model) = o.picker.choice() {
                     self.notes.push(format!("testing {model}…"));
@@ -9308,13 +9370,16 @@ impl App {
         w.apply_provider_endpoint(&mut cfg.provider);
         cfg.provider.model = w.model();
         cfg.provider.reasoning_effort = EFFORTS[w.effort_idx].map(str::to_string);
-        if w.prompt_fallback {
-            cfg.provider.tool_mode = "prompt".into();
-        }
-        cfg.save(&self.paths)?;
-        if let WizardKeyUpdate::Save(key) = key_update {
-            save_api_key(&self.paths, &key)?;
-        }
+        let save_key = match key_update {
+            WizardKeyUpdate::Save(key) => Some(key),
+            _ => None,
+        };
+        formless_core::profile_setup::save_verified_provider(
+            &self.paths,
+            &mut cfg,
+            w.prompt_fallback,
+            save_key.as_deref(),
+        )?;
         let w = self.wizard.take().expect("wizard");
         let _ = formless_core::setup_draft::discard(&self.paths);
         // A guided first task, offered once (#393).
@@ -9939,6 +10004,17 @@ impl App {
             }
             if let Some(editor) = &mut self.editor {
                 editor.vim.cancel_pending_argument();
+            }
+        }
+        if self.view == View::Settings && self.settings_download_armed {
+            if key.code == KeyCode::Char('c')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::SHIFT)
+            {
+                self.settings_download_armed = false;
+            } else {
+                self.settings_key(key);
+                return;
             }
         }
         if self.topic.has_permission()
@@ -11416,6 +11492,29 @@ impl App {
 
     /// Settings view keys (SPEC §10.4).
     fn settings_key(&mut self, key: KeyEvent) {
+        if self.settings_download_armed {
+            self.settings_download_armed = false;
+            if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
+                let rows = self.settings_rows();
+                let selected = self.settings_sel.min(rows.len().saturating_sub(1));
+                if let Some(row) = rows.get(selected) {
+                    if row.key == "naming.auto_download" && row.value != "on" {
+                        let model_supported = rows.iter().any(|candidate| {
+                            candidate.key == "naming.model_size" && candidate.value != "—"
+                        });
+                        if model_supported {
+                            self.save_setting(&row.key, serde_json::json!(true));
+                        } else {
+                            self.notes.push(
+                                "No supported session-naming model is configured; automatic model downloads are unavailable."
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+        }
         if let Some(form) = &mut self.settings_form {
             if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) && key.modifiers.is_empty() {
                 form.viewport.get_mut().page(key.code == KeyCode::PageDown);
@@ -11543,7 +11642,23 @@ impl App {
                     }
                 }
                 settings::Kind::Bool => {
-                    self.save_setting(&row.key, serde_json::json!(row.value != "on"))
+                    if row.key == "naming.auto_download" && row.value != "on" {
+                        let model_supported = rows.iter().any(|candidate| {
+                            candidate.key == "naming.model_size" && candidate.value != "—"
+                        });
+                        if !model_supported {
+                            self.settings_download_armed = false;
+                            self.notes.push(
+                                "No supported session-naming model is configured; automatic model downloads are unavailable."
+                                    .into(),
+                            );
+                            return;
+                        }
+                        self.settings_download_armed = true;
+                    } else {
+                        self.settings_download_armed = false;
+                        self.save_setting(&row.key, serde_json::json!(row.value != "on"));
+                    }
                 }
                 settings::Kind::Choice(choices) => {
                     self.save_setting(&row.key, settings::next_choice(choices, &row.value))
@@ -12186,7 +12301,7 @@ impl App {
                     let args = self
                         .step
                         .as_ref()
-                        .map(|s| pretty_json(&s.arguments))
+                        .map(|s| pretty_json(s.draft.as_deref().unwrap_or(&s.arguments)))
                         .unwrap_or_default();
                     self.input.set(&args);
                     self.editing_step = true;
@@ -13314,7 +13429,7 @@ fn draw_model_overlay(f: &mut Frame, o: &ModelOverlay, color: bool) {
     } else {
         Line::from(vec![
             Span::styled("Effort   ", ui::dim(color)),
-            Span::raw(o.effort().unwrap_or("default (provider)")),
+            Span::raw(o.effort().unwrap_or_else(|| "default (provider)".into())),
             Span::styled("  (Tab to change)", ui::dim(color)),
         ])
     };
@@ -14970,10 +15085,17 @@ fn wrap_rows(text: &str, width: usize) -> Vec<String> {
 /// columns side by side (stacked when the screen is narrow).
 fn compare_lines(results: &[formless_protocol::ComparisonResult], width: usize) -> Vec<String> {
     use unicode_width::UnicodeWidthStr;
+    let model_label = |r: &formless_protocol::ComparisonResult| {
+        r.served_model
+            .as_ref()
+            .filter(|served| served.name != r.model)
+            .map(|served| format!("{} → {} (via {})", r.model, served.name, served.via))
+            .unwrap_or_else(|| r.model.clone())
+    };
     let head = |r: &formless_protocol::ComparisonResult| {
         format!(
             "{} · {} · {:.1}s · {} tokens · {} steps{}",
-            r.model,
+            model_label(r),
             r.status,
             r.duration_ms as f64 / 1000.0,
             i18n::number(r.tokens),
@@ -14987,7 +15109,7 @@ fn compare_lines(results: &[formless_protocol::ComparisonResult], width: usize) 
     let col = (width.saturating_sub(3 * (n - 1)) / n).max(1);
     if col < 30 {
         for r in results {
-            out.push(format!("── {} ──", r.model));
+            out.push(format!("── {} ──", model_label(r)));
             out.extend(wrap_rows(&r.answer, width));
             out.push(String::new());
         }
@@ -14995,7 +15117,7 @@ fn compare_lines(results: &[formless_protocol::ComparisonResult], width: usize) 
         let cols: Vec<Vec<String>> = results
             .iter()
             .map(|r| {
-                let mut c = vec![format!("── {} ──", r.model)];
+                let mut c = vec![format!("── {} ──", model_label(r))];
                 c.extend(wrap_rows(&r.answer, col));
                 c
             })
@@ -16155,6 +16277,11 @@ impl App {
             lines.push("Output:".into());
             lines.extend(pretty(&c.output).lines().map(str::to_string));
         }
+        lines.extend(
+            c.served_models
+                .iter()
+                .map(|served| format!("Served model: via {} ({})", served.name, served.via)),
+        );
         if !c.error.is_empty() {
             lines.push(String::new());
             lines.push("Error:".into());
@@ -17925,8 +18052,11 @@ fn draw_settings(f: &mut Frame, area: Rect, app: &App) {
         lines.push(Line::from(vec![Span::styled(label, label_style), value]));
         if selected {
             let width = area.width.saturating_sub(6) as usize;
+            let confirmation = (row.key == "naming.auto_download" && app.settings_download_armed)
+                .then(|| "Type y to allow; Enter/Space cannot confirm.".to_string());
             for text in std::iter::once(format!("{} · ? full description", row.hint()))
                 .chain(row.help.clone())
+                .chain(confirmation)
             {
                 for line in wrap_rows(&text, width) {
                     lines.push(Line::styled(format!("    {line}"), ui::dim(app.color)));
@@ -18373,44 +18503,6 @@ fn tool_cells(t: &ToolInfo, color: bool) -> Vec<Cell<'static>> {
             .right_aligned(),
         ),
     ]
-}
-
-/// Success trend: the last 20 finished calls against the 20 before, when
-/// both have at least 5 (↑/↓ for a 10-point change or more).
-fn tool_trend(recent: &str) -> Option<char> {
-    let outcomes: Vec<bool> = recent.chars().map(|c| c == 's').collect();
-    let split = outcomes.len().saturating_sub(20);
-    let (before, now) = outcomes.split_at(split);
-    if before.len() < 5 || now.len() < 5 {
-        return None;
-    }
-    let rate = |w: &[bool]| w.iter().filter(|s| **s).count() as f64 / w.len() as f64;
-    match rate(now) - rate(before) {
-        d if d >= 0.1 => Some('↑'),
-        d if d <= -0.1 => Some('↓'),
-        _ => None,
-    }
-}
-
-/// The last 20 finished calls, one bar each (tall green success, short
-/// red failure), then the trend arrow.
-fn tool_spark(t: &ToolInfo, color: bool) -> Line<'static> {
-    let skip = t.recent.chars().count().saturating_sub(20);
-    let mut spans: Vec<Span> = t
-        .recent
-        .chars()
-        .skip(skip)
-        .map(|c| match c {
-            's' => Span::styled("▆", fg(color, Color::Green)),
-            _ => Span::styled("▂", bold_fg(color, Color::Red)),
-        })
-        .collect();
-    match tool_trend(&t.recent) {
-        Some('↑') => spans.push(Span::styled(" ↑", bold_fg(color, Color::Green))),
-        Some(_) => spans.push(Span::styled(" ↓", bold_fg(color, Color::Red))),
-        None => {}
-    }
-    Line::from(spans)
 }
 
 fn table_header(cols: &[&'static str], color: bool) -> Row<'static> {
@@ -19362,7 +19454,6 @@ fn draw_tools(f: &mut Frame, area: Rect, app: &App) {
                 let t = &app.tools[visible[*p]];
                 {
                     let mut cells = tool_cells(t, app.color);
-                    cells.push(Cell::from(tool_spark(t, app.color)));
                     cells.push(Cell::from(tool_status(t, app.color)));
                     cells.push(Cell::from(Span::styled(
                         if t.capabilities.is_empty() {
@@ -19384,21 +19475,12 @@ fn draw_tools(f: &mut Frame, area: Rect, app: &App) {
                     Constraint::Length(5),
                     Constraint::Length(7),
                     Constraint::Length(ui::rate_width(app.color)),
-                    Constraint::Length(22),
                     Constraint::Length(if theme::redundant(app.color) { 16 } else { 9 }),
                     Constraint::Min(10),
                 ],
             )
             .header(table_header(
-                &[
-                    "TOOL",
-                    "VER",
-                    "CALLS",
-                    "SUCCESS",
-                    "LAST 20 (▆ok ▂fail)",
-                    "STATUS",
-                    "CAPABILITIES",
-                ],
+                &["TOOL", "VER", "CALLS", "SUCCESS", "STATUS", "CAPABILITIES"],
                 app.color,
             ))
             .column_spacing(2)
@@ -20635,6 +20717,7 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
     if Config::load(&paths).is_ok_and(|c| c.tui.screen_reader) {
         return plain::run(paths);
     }
+    let _ = Config::persist_naming_download_migration(&paths);
     let mut app = App::new(paths)?;
     if let Some(s) = start {
         app.on_start = s.to_string();
@@ -20865,6 +20948,53 @@ mod tests {
             "memory fixture [project:test\\u{202e}, off] note\\r\\n\\u{1b}\\u{9b} · agent\\u{9b}"
         );
     }
+
+    #[test]
+    fn remembering_a_disabled_memory_reports_that_it_remains_off() {
+        let notice = memory_remember_notice(&serde_json::json!({
+            "text":"User prefers concise answers.", "enabled":false
+        }));
+        assert_eq!(
+            notice,
+            "already remembered (disabled): User prefers concise answers. — it remains off until you explicitly enable it"
+        );
+    }
+
+    #[test]
+    fn rejected_step_edit_preserves_draft_for_retry() {
+        let mut app = test_app();
+        app.step = Some(PendingStep {
+            step_id: "step-1".into(),
+            tool_name: "echo".into(),
+            arguments: r#"{"value":1}"#.into(),
+            draft: None,
+            index: 0,
+            count: 1,
+        });
+
+        let draft = r#"{"value":"invalid"}"#;
+        app.step_decide("edit", Some(draft.into()));
+        assert_eq!(
+            app.step.as_ref().unwrap().arguments,
+            r#"{"value":1}"#,
+            "the preview keeps the arguments Enter runs"
+        );
+
+        app.input.clear();
+        app.key(key(KeyCode::Char('e')));
+        assert_eq!(app.input.expanded(), pretty_json(draft));
+
+        let corrected = r#"{"value":2}"#;
+        app.input.set(corrected);
+        app.key(key(KeyCode::Enter));
+        assert!(!app.editing_step);
+        assert_eq!(
+            app.step.as_ref().unwrap().draft.as_deref(),
+            Some(corrected),
+            "Enter in the step editor sends the typed arguments"
+        );
+    }
+
     include!("hunk_tests.rs");
     include!("run_file_coverage_tests.rs");
     include!("invocation_progress_tests.rs");
@@ -20976,6 +21106,7 @@ mod tests {
             palette_hidden: None,
             settings_sel: 0,
             settings_edit: None,
+            settings_download_armed: false,
             settings_saving: None,
             settings_error: None,
             settings_form: None,
@@ -22798,8 +22929,9 @@ mod tests {
     #[test]
     fn compare_answers_sit_side_by_side_or_stack_when_narrow() {
         use formless_protocol::ComparisonResult;
-        let r = |m: &str, a: &str| ComparisonResult {
+        let r = |m: &str, a: &str, served_model| ComparisonResult {
             model: m.into(),
+            served_model,
             session_id: format!("s-{m}"),
             status: "completed".into(),
             answer: a.into(),
@@ -22808,9 +22940,20 @@ mod tests {
             cost: Some(0.0012),
             steps: 1,
         };
-        let results = vec![r("alpha", "short"), r("beta", "a longer answer here")];
+        let results = vec![
+            r(
+                "alpha",
+                "short",
+                Some(formless_protocol::ServedModelInfo {
+                    name: "alpha-fallback".into(),
+                    via: "fallback".into(),
+                    requested: "alpha".into(),
+                }),
+            ),
+            r("beta", "a longer answer here", None),
+        ];
         let wide = compare_lines(&results, 100);
-        assert!(wide[0].contains("alpha · completed · 1.5s · 42 tokens · 1 steps · $0.0012"));
+        assert!(wide[0].contains("alpha → alpha-fallback (via fallback) · completed · 1.5s · 42 tokens · 1 steps · $0.0012"));
         assert!(
             wide.iter()
                 .any(|l| l.contains("short") && l.contains("│ a longer answer here")),
@@ -22818,6 +22961,9 @@ mod tests {
         );
         let narrow = compare_lines(&results, 40);
         assert!(narrow.iter().any(|l| l == "── beta ──"));
+        assert!(narrow
+            .iter()
+            .any(|l| l == "── alpha → alpha-fallback (via fallback) ──"));
         assert!(!narrow.iter().any(|l| l.contains('│')));
     }
 
@@ -25567,6 +25713,164 @@ mod tests {
     }
 
     #[test]
+    fn naming_auto_download_requires_tui_confirmation() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut app = test_app();
+        app.open_view(View::Settings);
+        let row = app
+            .settings_rows()
+            .iter()
+            .position(|row| row.key == "naming.auto_download")
+            .unwrap();
+        app.settings_sel = row;
+        assert_eq!(app.settings_rows()[row].value, "off");
+
+        app.key(key(KeyCode::Enter));
+        assert!(app.settings_download_armed);
+        assert!(app.settings_saving.is_none());
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("409 MiB"), "{screen}");
+        assert!(screen.contains("heuristic"), "{screen}");
+        assert!(screen.contains("Type y to allow"), "{screen}");
+
+        for code in [KeyCode::Enter, KeyCode::Char(' ')] {
+            app.key(key(code));
+            assert!(app.settings_download_armed);
+            assert!(app.settings_saving.is_none());
+        }
+
+        app.key(key(KeyCode::Esc));
+        assert!(!app.settings_download_armed);
+        assert!(app.settings_saving.is_none());
+        assert_eq!(
+            app.settings_rows()
+                .iter()
+                .find(|row| row.key == "naming.auto_download")
+                .unwrap()
+                .value,
+            "off"
+        );
+
+        app.open_view(View::Settings);
+        assert_eq!(app.view, View::Settings);
+        assert!(!app.settings_download_armed);
+        let row = app
+            .settings_rows()
+            .iter()
+            .position(|row| row.key == "naming.auto_download")
+            .unwrap();
+        app.settings_sel = row;
+        app.key(key(KeyCode::Enter));
+        assert!(app.settings_download_armed);
+        app.open_view(View::Chat);
+        assert_eq!(app.view, View::Chat);
+        assert!(!app.settings_download_armed);
+        app.open_view(View::Settings);
+        assert_eq!(app.view, View::Settings);
+        assert!(!app.settings_download_armed);
+        app.settings_sel = row;
+        app.key(key(KeyCode::Enter));
+        assert!(app.settings_download_armed);
+        app.key(key(KeyCode::Char('y')));
+        assert_eq!(app.settings_saving.as_deref(), Some("naming.auto_download"));
+        assert!(!app.settings_download_armed);
+    }
+
+    #[test]
+    fn naming_auto_download_confirmation_precedes_pending_approval_decision() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut app = test_app();
+        app.open_view(View::Settings);
+        let row = app
+            .settings_rows()
+            .iter()
+            .position(|row| row.key == "naming.auto_download")
+            .unwrap();
+        app.settings_sel = row;
+        app.key(key(KeyCode::Enter));
+        assert!(app.settings_download_armed);
+
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.on_event(Event::ApprovalRequested {
+            context: None,
+            approval_id: "pending-approval".into(),
+            session_id: "s1".into(),
+            tool_name: "create_tool".into(),
+            version: 1,
+            capabilities: Vec::new(),
+            memory_mb: 256,
+            detail: None,
+            already_allowed: Vec::new(),
+            code_preview: None,
+            tool_id: Some("tool-1".into()),
+            batch: None,
+            path_options: Vec::new(),
+        });
+        assert_eq!(app.view, View::Settings);
+        assert!(app.settings_download_armed);
+        assert_eq!(app.approvals.len(), 1);
+
+        app.key(key(KeyCode::Char('y')));
+
+        assert_eq!(app.settings_saving.as_deref(), Some("naming.auto_download"));
+        assert!(!app.settings_download_armed);
+        assert_eq!(
+            app.approvals.front().unwrap().approval_id,
+            "pending-approval"
+        );
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::SetSetting { key, value }
+                if key == "naming.auto_download" && value == serde_json::json!(true)
+        ));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn naming_auto_download_cannot_be_enabled_without_a_supported_model() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut app = test_app();
+        let mut cfg = Config::default();
+        cfg.naming.model = "not-in-catalog".into();
+        cfg.save(&app.paths).unwrap();
+        app.open_view(View::Settings);
+
+        let rows = app.settings_rows();
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.key == "naming.model_size")
+                .unwrap()
+                .value,
+            "—"
+        );
+        let row = rows
+            .iter()
+            .position(|row| row.key == "naming.auto_download")
+            .unwrap();
+        app.settings_sel = row;
+        app.key(key(KeyCode::Enter));
+
+        assert!(!app.settings_download_armed);
+        assert!(app.settings_saving.is_none());
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("downloads are unavailable")));
+        app.key(key(KeyCode::Char('y')));
+        assert!(app.settings_saving.is_none());
+        assert_eq!(
+            app.settings_rows()
+                .iter()
+                .find(|row| row.key == "naming.auto_download")
+                .unwrap()
+                .value,
+            "off"
+        );
+    }
+
+    #[test]
     fn question_panel_answers_with_arrow_keys_and_goes_back() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let opt = |l: &str, d: Option<&str>| QuestionOption {
@@ -26171,6 +26475,57 @@ mod tests {
                     .iter()
                     .any(|note| note.contains("may not read images")),
                 !vision
+            );
+        }
+        for (model, resolved, per_model_vision, provider_vision, warns) in [
+            ("o3-alias", "o3-mini", true, Some(false), false),
+            ("gpt-5", "gpt-5", false, Some(true), true),
+        ] {
+            let mut cfg = Config::default();
+            cfg.provider.model = model.into();
+            cfg.provider.vision = provider_vision;
+            cfg.provider.model_meta.insert(
+                resolved.into(),
+                formless_core::config::ModelMetaCfg {
+                    vision: Some(per_model_vision),
+                    ..Default::default()
+                },
+            );
+            if model == "o3-alias" {
+                cfg.provider.aliases.insert(model.into(), resolved.into());
+            }
+            cfg.save(&app.paths).unwrap();
+            app.notes.clear();
+            app.add_attachment("fixture.png".into(), vec![1]);
+            assert_eq!(
+                app.notes
+                    .iter()
+                    .any(|note| note.contains("may not read images")),
+                warns,
+                "per-model vision override for {model}"
+            );
+        }
+        for (api_style, warns) in [("chat", true), ("anthropic", false)] {
+            let mut cfg = Config::default();
+            cfg.provider.model = "gpt-5".into();
+            cfg.provider.vision = Some(true);
+            cfg.provider.tool_mode = "prompt".into();
+            cfg.provider.api_style = api_style.into();
+            cfg.save(&app.paths).unwrap();
+            app.notes.clear();
+            app.attachments.clear();
+            app.add_attachment("fixture.png".into(), vec![1]);
+            assert_eq!(
+                formless_core::provider::model_sends_images(&cfg.provider, "gpt-5"),
+                !warns,
+                "provider image gate for {api_style} prompt tools"
+            );
+            assert_eq!(
+                app.notes
+                    .iter()
+                    .any(|note| note.contains("may not read images")),
+                warns,
+                "TUI attachment warning for {api_style} prompt tools"
             );
         }
     }
@@ -27200,7 +27555,7 @@ mod tests {
         app.model_overlay = Some(ModelOverlay {
             picker: picker::ModelPicker::new(Vec::new()),
             meta: serde_json::Value::Null,
-            effort_idx: 0,
+            selected_effort: None,
             default_only: false,
         });
         app.paste("literal\nmodel");
@@ -27241,7 +27596,7 @@ mod tests {
         app.model_overlay = Some(ModelOverlay {
             picker: picker::ModelPicker::new(Vec::new()),
             meta: serde_json::Value::Null,
-            effort_idx: 0,
+            selected_effort: None,
             default_only: false,
         });
         app.on_event(reconnect_approval("fixture", "s1"));
@@ -30024,7 +30379,7 @@ mod tests {
         let envelope: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(matches!(
             envelope.request,
-            Request::SearchSessions { query: text, limit: Some(50) } if text == query
+            Request::SearchSessionsWithScope { query: text, limit: Some(50) } if text == query
         ));
         envelope.id
     }
@@ -30050,14 +30405,26 @@ mod tests {
         app.inbox = Some(rx);
 
         let first = send_fixture_search(&mut app, &sent, "first query");
-        let second = send_fixture_search(&mut app, &sent, "second query");
-        branch_summary_reply(&tx, second, serde_json::json!([]));
-        branch_summary_reply(&tx, first, serde_json::json!([fixture_search_hit(93)]));
+        let second = send_fixture_search(&mut app, &sent, "??");
+        branch_summary_reply(
+            &tx,
+            second,
+            serde_json::json!({"hits":[],"searched_latest":10000}),
+        );
+        branch_summary_reply(
+            &tx,
+            first,
+            serde_json::json!({"hits":[fixture_search_hit(93)]}),
+        );
         app.drain_daemon();
         assert_eq!(app.view, View::Search);
         assert!(app.search_hits.is_empty());
         let screen = render(&mut app, 85, 18);
-        assert!(screen.contains("No hits for “second query”"), "{screen}");
+        assert!(screen.contains("No hits for “??”"), "{screen}");
+        assert!(
+            screen.contains("Searched latest 10000 messages"),
+            "{screen}"
+        );
         assert!(!screen.contains("first query"), "{screen}");
         assert!(!screen.contains("more may exist"), "{screen}");
 
@@ -30066,7 +30433,7 @@ mod tests {
             let current = send_fixture_search(&mut app, &sent, "capped fixture");
             assert_eq!(app.search_context.as_ref().unwrap().limit, 50);
             let hits: Vec<_> = (0..count).rev().map(fixture_search_hit).collect();
-            branch_summary_reply(&tx, current, serde_json::to_value(&hits).unwrap());
+            branch_summary_reply(&tx, current, serde_json::json!({"hits":hits}));
             app.drain_daemon();
             assert_eq!(app.view, View::Search);
             assert_eq!(app.search_hits, hits);
@@ -30112,7 +30479,7 @@ mod tests {
             Instant::now() - REQUEST_DEADLINE - Duration::from_secs(1),
         );
         let notes_before = app.notes.clone();
-        branch_summary_reply(&tx, requests[0], serde_json::json!([]));
+        branch_summary_reply(&tx, requests[0], serde_json::json!({"hits":[]}));
         tx.send(ServerMessage::Response {
             id: requests[1],
             ok: false,
@@ -30129,7 +30496,7 @@ mod tests {
         app.slash("rename auto");
         let suggest: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(matches!(suggest.request, Request::SuggestSessionName { id } if id == "s1"));
-        branch_summary_reply(&tx, before_suggestion, serde_json::json!([]));
+        branch_summary_reply(&tx, before_suggestion, serde_json::json!({"hits":[]}));
         branch_summary_reply(
             &tx,
             suggest.id,
@@ -30144,7 +30511,7 @@ mod tests {
         let before_switch = send_fixture_search(&mut app, &sent, "before switch");
         app.switch_session("other".into());
         app.switch_session("s1".into());
-        branch_summary_reply(&tx, before_switch, serde_json::json!([]));
+        branch_summary_reply(&tx, before_switch, serde_json::json!({"hits":[]}));
         app.drain_daemon();
         assert_eq!(app.view, View::Chat);
         assert!(app.search_context.is_none());
@@ -31206,12 +31573,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_show_recent_calls_and_their_trend() {
-        // 20 good, then 20 mostly failing: trending down.
-        let falling = format!("{}{}", "s".repeat(20), "sfff".repeat(5));
-        assert_eq!(tool_trend(&falling), Some('↓'));
-        assert_eq!(tool_trend(&"s".repeat(40)), None);
-        assert_eq!(tool_trend("ffffff"), None, "no earlier window");
+    fn tools_list_omits_recent_outcome_metrics() {
         let mut app = test_app();
         app.tools = vec![ToolInfo {
             id: "t".into(),
@@ -31231,14 +31593,14 @@ mod tests {
             created_at: String::new(),
             updated_at: String::new(),
             last_used_at: None,
-            recent: falling,
+            recent: "s".repeat(40),
             author: "agent".into(),
         }];
         app.view = View::Tools;
         let screen = render(&mut app, 140, 20);
-        assert!(screen.contains("LAST 20"), "{screen}");
-        assert!(screen.contains("▆▂▂▂▆▂▂▂"), "{screen}");
-        assert!(screen.contains("↓"), "{screen}");
+        assert!(screen.contains("SUCCESS"), "{screen}");
+        assert!(!screen.contains("LAST 20"), "{screen}");
+        assert!(!screen.contains("▆"), "{screen}");
     }
 
     #[test]
@@ -31834,6 +32196,7 @@ mod tests {
             error: error.into(),
             duration_ms: 120,
             created_at: at.into(),
+            served_models: vec![],
         };
         app.tool_detail = Some(ToolDetail {
             description_review: Default::default(),
@@ -31850,7 +32213,14 @@ mod tests {
             used_by: vec![],
             example: None,
             recent_calls: vec![
-                call("i2", "failure", "timeout after 30s", "2026-01-01T10:05:00Z"),
+                ToolCallInfo {
+                    served_models: vec![formless_protocol::ServedModelInfo {
+                        name: "actual-model".into(),
+                        via: "fallback".into(),
+                        requested: "auto".into(),
+                    }],
+                    ..call("i2", "failure", "timeout after 30s", "2026-01-01T10:05:00Z")
+                },
                 call("i1", "success", "", "2026-01-01T10:00:00Z"),
             ],
             attention: vec!["the last 3 calls failed: timeout after 30s".into()],
@@ -31866,6 +32236,10 @@ mod tests {
         assert_eq!(app.call_idx, Some(0));
         app.key(key(KeyCode::Enter));
         let pager = app.pager.take().expect("pager");
+        assert!(pager
+            .lines
+            .iter()
+            .any(|line| line == "Served model: via actual-model (fallback)"));
         assert!(pager.lines.iter().any(|l| l == "Error:"));
         assert!(pager
             .lines
@@ -32485,7 +32859,7 @@ mod tests {
         let overlay = ModelOverlay {
             picker,
             meta: serde_json::json!({}),
-            effort_idx: 0,
+            selected_effort: None,
             default_only: false,
         };
         let render_overlay = |width, height| {
@@ -32568,13 +32942,66 @@ mod tests {
             o.picker.choice().as_deref(),
             Some("anthropic/claude-sonnet-4")
         );
-        assert_eq!(EFFORTS[o.effort_idx], Some("low"));
+        assert_eq!(o.selected_effort.as_deref(), Some("low"));
         for (w, h) in [(1, 1), (12, 4), (80, 24)] {
             render(&mut app, w, h);
         }
         assert!(render(&mut app, 80, 24).contains("Effort"));
         app.key(key(KeyCode::Esc));
         assert!(app.model_overlay.is_none());
+    }
+
+    #[test]
+    fn model_overlay_keeps_custom_effort_options() {
+        let mut picker = picker::ModelPicker::loading();
+        picker.set_items(
+            vec![picker::ModelItem {
+                id: "custom-model".into(),
+                source: None,
+                recent: false,
+                detail: None,
+            }],
+            "custom-model",
+        );
+        let overlay = ModelOverlay {
+            picker,
+            meta: serde_json::json!({"custom-model":{"efforts":["ultra"]}}),
+            selected_effort: Some("ultra".into()),
+            default_only: false,
+        };
+
+        assert_eq!(overlay.efforts(), vec![None, Some("ultra".into())]);
+        assert_eq!(overlay.effort().as_deref(), Some("ultra"));
+    }
+
+    #[test]
+    fn model_overlay_preserves_saved_effort_by_value() {
+        for (saved, listed) in [
+            ("xhigh", vec!["low", "xhigh"]),
+            ("low", vec!["high", "low"]),
+        ] {
+            let mut app = test_app();
+            app.view = View::Settings;
+            let mut cfg = Config::default();
+            cfg.provider.reasoning_effort = Some(saved.into());
+            cfg.save(&app.paths).unwrap();
+            let (client, _) = DaemonClient::recording();
+            app.client = Some(client);
+            app.open_model_picker();
+
+            let overlay = app.model_overlay.as_mut().unwrap();
+            overlay.picker.set_items(
+                vec![picker::ModelItem {
+                    id: "custom-model".into(),
+                    source: None,
+                    recent: false,
+                    detail: None,
+                }],
+                "custom-model",
+            );
+            overlay.meta = serde_json::json!({"custom-model":{"efforts":listed}});
+            assert_eq!(overlay.effort().as_deref(), Some(saved));
+        }
     }
 
     #[test]
@@ -32756,6 +33183,20 @@ mod tests {
         f.confirmation_id = required.then(|| "preview-consent".into());
         f
     }
+    #[test]
+    fn backend_change_invalidates_the_draft_forecast() {
+        let mut app = test_app();
+        let generation = app.forecast_generation();
+        app.forecast.hint = Some(forecast_reply("previous backend", false));
+        app.forecast.approved = Some(generation.clone());
+        app.on_event(Event::MainChatBackendChanged {
+            backend: formless_protocol::MainChatBackend::Inherit,
+        });
+        assert_ne!(generation, app.forecast_generation());
+        assert!(app.forecast.hint.is_none());
+        assert!(app.forecast.approved.is_none());
+    }
+
     #[test]
     fn forecast_hint_debounces_and_rejects_stale_draft_model_session_and_files() {
         for change in 0..4 {
