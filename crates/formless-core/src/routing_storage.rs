@@ -35,6 +35,7 @@ fn eligible(record: &Record) -> Option<(&Identity, bool)> {
     }
 }
 const ROUTING_TASK_BATCH: usize = 64;
+const ROUTING_DECISION_RETENTION_MS: i64 = 90 * 24 * 60 * 60 * 1000;
 
 fn provider_error_class(attempt: &AttemptRecord) -> String {
     let class = match attempt.neutral {
@@ -291,7 +292,7 @@ impl Store {
         )?;
         self.ex(
             "DELETE FROM routing_decisions WHERE created_at_ms < ?1",
-            params![created_at_ms - 90 * 24 * 60 * 60 * 1000i64],
+            params![created_at_ms.saturating_sub(ROUTING_DECISION_RETENTION_MS)],
         )?;
         self.ex(
             "DELETE FROM routing_decisions WHERE id NOT IN
@@ -302,12 +303,16 @@ impl Store {
     }
 
     pub(crate) fn routing_decisions(&self, limit: usize) -> Result<Vec<serde_json::Value>> {
+        let cutoff = chrono::Utc::now()
+            .timestamp_millis()
+            .saturating_sub(ROUTING_DECISION_RETENTION_MS);
         let mut stmt = self.ps(
             "SELECT id,created_at_ms,payload,session_id,run_id,requested_model,picked,
                     served_model,failover,run_status,success,rating,error_class
-             FROM routing_decisions ORDER BY created_at_ms DESC,rowid DESC LIMIT ?1",
+             FROM routing_decisions WHERE created_at_ms >= ?1
+             ORDER BY created_at_ms DESC,rowid DESC LIMIT ?2",
         )?;
-        let rows = stmt.query_map(params![limit.min(2000) as i64], |row| {
+        let rows = stmt.query_map(params![cutoff, limit.min(2000) as i64], |row| {
             Ok((
                 row.get::<_, String>(0)?,
                 row.get::<_, String>(2)?,
@@ -1268,6 +1273,47 @@ mod tests {
                 .unwrap();
         }
         assert_eq!(store.routing_decisions(2001).unwrap().len(), 2000);
+    }
+
+    #[test]
+    fn expired_decisions_are_hidden_but_run_forecasts_keep_their_copy() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let run_id = store.create_run(&session.id).unwrap();
+        let cfg = crate::Config::default();
+        let mut forecast = crate::forecast::estimate_store(
+            &store,
+            &cfg,
+            &formless_protocol::ForecastInput {
+                session_id: Some(session.id.clone()),
+                draft: "retention".into(),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let decision = serde_json::json!({
+            "kind":"auto",
+            "requested":"auto",
+            "picked":"retained-model",
+            "reason":"retained with the Run",
+            "reason_kind":"explore",
+            "candidates":[]
+        });
+        forecast.routing_decision = Some(decision.clone());
+        store.record_forecast(&run_id, &forecast).unwrap();
+        let expired = chrono::Utc::now().timestamp_millis() - 91 * 24 * 60 * 60 * 1000i64;
+        store
+            .ex(
+                "UPDATE routing_decisions SET created_at_ms=?1 WHERE run_id=?2",
+                params![expired, run_id],
+            )
+            .unwrap();
+
+        assert!(store.routing_decisions(10).unwrap().is_empty());
+        let recorded = store.recorded_forecasts().unwrap();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(recorded[0].0, run_id);
+        assert_eq!(recorded[0].1.routing_decision, Some(decision));
     }
 
     #[test]
