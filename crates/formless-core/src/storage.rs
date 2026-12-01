@@ -2827,10 +2827,14 @@ impl Store {
                  last_failed_at=(SELECT MAX(event.created_at) FROM failure_signature_events event
                                  WHERE event.signature_id=target.signature_id AND event.tool_id=target.tool_id
                                    AND event.outcome='failure'),
-                 cleared_at=(SELECT CASE WHEN event.outcome='recovery' THEN event.created_at ELSE NULL END
-                             FROM failure_signature_events event
-                             WHERE event.signature_id=target.signature_id AND event.tool_id=target.tool_id
-                             ORDER BY event.created_at DESC,event.id DESC LIMIT 1)
+                 cleared_at=(SELECT recovery.created_at
+                             FROM failure_signature_events recovery
+                             WHERE recovery.signature_id=target.signature_id AND recovery.tool_id=target.tool_id
+                               AND recovery.outcome='recovery'
+                               AND recovery.id>(SELECT MAX(failure.id) FROM failure_signature_events failure
+                                               WHERE failure.signature_id=target.signature_id
+                                                 AND failure.tool_id=target.tool_id AND failure.outcome='failure')
+                             ORDER BY recovery.id LIMIT 1)
              WHERE EXISTS(SELECT 1 FROM failure_signature_events event
                           WHERE event.signature_id=target.signature_id AND event.tool_id=target.tool_id
                             AND event.outcome='failure')",

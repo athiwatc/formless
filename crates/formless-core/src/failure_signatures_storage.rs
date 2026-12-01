@@ -509,7 +509,7 @@ fn record_signature_recovery(
     occurred_at: &str,
 ) -> Result<()> {
     let changed = tx.execute(
-        "UPDATE failure_signature_targets SET cleared_at=?3
+        "UPDATE failure_signature_targets SET cleared_at=COALESCE(cleared_at,?3)
          WHERE signature_id=?1 AND tool_id=?2",
         params![signature_id, tool_id, occurred_at],
     )?;
@@ -805,12 +805,22 @@ mod tests {
     }
 
     #[test]
-    fn deleting_one_recovery_session_preserves_later_recovery_without_deleted_details() {
+    fn deleting_one_recovery_session_preserves_duration_from_earliest_surviving_recovery() {
         let store = Store::open_in_memory().unwrap();
         add_tool(&store, "tool-a", "reader", &["api.example.test"]);
         let failure_session = store.create_session(None).unwrap().id;
-        let first_recovery_session = store.create_session(None).unwrap().id;
-        let later_recovery_session = store.create_session(None).unwrap().id;
+        let prior_recovery_session = store.create_session(None).unwrap().id;
+        let last_failure_session = store.create_session(None).unwrap().id;
+        let deleted_recovery_session = store.create_session(None).unwrap().id;
+        let next_recovery_session = store.create_session(None).unwrap().id;
+        let latest_recovery_session = store.create_session(None).unwrap().id;
+        let base = chrono::Utc::now();
+        let failure_at = (base.clone() - chrono::Duration::seconds(60)).to_rfc3339();
+        let prior_recovery_at = (base.clone() - chrono::Duration::seconds(50)).to_rfc3339();
+        let last_failure_at = (base.clone() - chrono::Duration::seconds(40)).to_rfc3339();
+        let deleted_recovery_at = (base.clone() - chrono::Duration::seconds(30)).to_rfc3339();
+        let next_recovery_at = (base.clone() - chrono::Duration::seconds(20)).to_rfc3339();
+        let latest_recovery_at = (base - chrono::Duration::seconds(10)).to_rfc3339();
         record(
             &store,
             "tool-a",
@@ -819,25 +829,136 @@ mod tests {
             "{}",
             "HTTP 503 for https://api.example.test/items",
         );
+        let signature_id = store.list_failure_signatures().unwrap().pop().unwrap().id;
+        store
+            .conn
+            .execute(
+                "UPDATE failure_signature_events SET created_at=?1
+                 WHERE signature_id=?2 AND session_id=?3 AND outcome='failure'",
+                params![failure_at, signature_id, failure_session],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE failure_signature_targets SET first_seen=?1,last_failed_at=?1
+                 WHERE signature_id=?2 AND tool_id='tool-a'",
+                params![failure_at, signature_id],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE failure_signatures SET first_seen=?1,last_seen=?1 WHERE id=?2",
+                params![failure_at, signature_id],
+            )
+            .unwrap();
         let target = observed("host", "api.example.test");
-        record_success(&store, "tool-a", &first_recovery_session, &[target.clone()]);
-        record_success(&store, "tool-a", &later_recovery_session, &[target]);
+        record_success(&store, "tool-a", &prior_recovery_session, &[target.clone()]);
+        let set_recovery_time = |session_id: &str, created_at: &str| {
+            store
+                .conn
+                .execute(
+                    "UPDATE failure_signature_events SET created_at=?1
+                     WHERE signature_id=?2 AND session_id=?3 AND outcome='recovery'",
+                    params![created_at, signature_id, session_id],
+                )
+                .unwrap();
+        };
+        set_recovery_time(&prior_recovery_session, &prior_recovery_at);
+        store
+            .conn
+            .execute(
+                "UPDATE failure_signature_targets SET cleared_at=?1
+                 WHERE signature_id=?2 AND tool_id='tool-a'",
+                params![prior_recovery_at, signature_id],
+            )
+            .unwrap();
+        record(
+            &store,
+            "tool-a",
+            &last_failure_session,
+            "failure",
+            "{}",
+            "HTTP 503 for https://api.example.test/items",
+        );
+        store
+            .conn
+            .execute(
+                "UPDATE failure_signature_events SET created_at=?1
+                 WHERE signature_id=?2 AND session_id=?3 AND outcome='failure'",
+                params![last_failure_at, signature_id, last_failure_session],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE failure_signature_targets SET last_failed_at=?1
+                 WHERE signature_id=?2 AND tool_id='tool-a'",
+                params![last_failure_at, signature_id],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE failure_signatures SET last_seen=?1 WHERE id=?2",
+                params![last_failure_at, signature_id],
+            )
+            .unwrap();
+        record_success(
+            &store,
+            "tool-a",
+            &deleted_recovery_session,
+            &[target.clone()],
+        );
+        set_recovery_time(&deleted_recovery_session, &deleted_recovery_at);
+        store
+            .conn
+            .execute(
+                "UPDATE failure_signature_targets SET cleared_at=?1
+                 WHERE signature_id=?2 AND tool_id='tool-a'",
+                params![deleted_recovery_at, signature_id],
+            )
+            .unwrap();
+        record_success(&store, "tool-a", &next_recovery_session, &[target.clone()]);
+        set_recovery_time(&next_recovery_session, &next_recovery_at);
+        record_success(&store, "tool-a", &latest_recovery_session, &[target]);
+        set_recovery_time(&latest_recovery_session, &latest_recovery_at);
 
-        store.delete_session(&first_recovery_session).unwrap();
+        let before_delete = store.list_failure_signatures().unwrap().pop().unwrap();
+        assert_eq!(
+            before_delete.affected_tools[0].cleared_at.as_deref(),
+            Some(deleted_recovery_at.as_str())
+        );
+        assert_eq!(before_delete.duration_ms, Some(30_000));
+
+        store.delete_session(&deleted_recovery_session).unwrap();
 
         let signature = store.list_failure_signatures().unwrap().pop().unwrap();
         assert_eq!(signature.status, "cleared");
+        assert_eq!(signature.duration_ms, Some(40_000));
+        assert_eq!(
+            signature.affected_tools[0].cleared_at.as_deref(),
+            Some(next_recovery_at.as_str())
+        );
         let history = store
             .failure_signature_invocations(&signature.id, None)
             .unwrap();
         assert!(history.invocations.iter().any(|event| {
-            event.session_id.as_deref() == Some(later_recovery_session.as_str())
+            event.session_id.as_deref() == Some(next_recovery_session.as_str())
                 && event.outcome == "recovery"
         }));
-        assert!(!history
-            .invocations
-            .iter()
-            .any(|event| { event.session_id.as_deref() == Some(first_recovery_session.as_str()) }));
+        assert!(history.invocations.iter().any(|event| {
+            event.session_id.as_deref() == Some(latest_recovery_session.as_str())
+                && event.outcome == "recovery"
+        }));
+        assert!(history.invocations.iter().any(|event| {
+            event.session_id.as_deref() == Some(prior_recovery_session.as_str())
+                && event.outcome == "recovery"
+        }));
+        assert!(!history.invocations.iter().any(|event| {
+            event.session_id.as_deref() == Some(deleted_recovery_session.as_str())
+        }));
     }
 
     #[test]
