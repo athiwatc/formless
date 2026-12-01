@@ -17446,11 +17446,14 @@ impl Daemon {
             .with_context(|| format!("no enabled MCP server '{name}'"))?
             .clone();
         self.mcp.reconcile_config(&cfg.mcp).await;
-        let generation = self.mcp.connection_start_generation(name);
+        let startup_generation = self.mcp.connection_start_generation(name);
         let mut active_connection = None;
         let result: Result<Option<(Vec<crate::mcp::McpTool>, Vec<String>)>> = async {
-            let conn = self.mcp.connection(&self.paths, &cfg.mcp, name).await?;
-            active_connection = Some(conn.clone());
+            let (conn, generation) = self
+                .mcp
+                .connection_with_generation(&self.paths, &cfg.mcp, name)
+                .await?;
+            active_connection = Some((conn.clone(), generation));
             let tools = conn.list_tools().await?;
             let latest = self.config()?;
             self.mcp.reconcile_config(&latest.mcp).await;
@@ -17509,12 +17512,15 @@ impl Daemon {
                     self.mcp
                         .set_failure_with_message(name, Some(&error), Some(message.clone()))
                 };
-                if let Some(conn) = active_connection.as_ref() {
+                if let Some((conn, generation)) = active_connection.as_ref() {
                     self.mcp
-                        .with_current_connection(name, generation, conn, record_failure);
+                        .with_current_connection(name, *generation, conn, record_failure);
                 } else {
-                    self.mcp
-                        .with_current_start_generation(name, generation, record_failure);
+                    self.mcp.with_current_start_generation(
+                        name,
+                        startup_generation,
+                        record_failure,
+                    );
                 }
                 Err(anyhow!(message))
             }
@@ -18848,6 +18854,89 @@ mod mcp_state_tests {
         assert!(events.try_recv().is_err());
 
         daemon.mcp.stop("legacy-crm").await;
+        serving.abort();
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dead_cached_connection_reconnect_publishes_tools() {
+        fn reply(msg: serde_json::Value) -> axum::response::Response {
+            use axum::response::IntoResponse;
+
+            if msg.get("id").is_none() {
+                return axum::http::StatusCode::ACCEPTED.into_response();
+            }
+            let result = match msg["method"].as_str() {
+                Some("initialize") => serde_json::json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "test"}
+                }),
+                Some("tools/list") => serde_json::json!({
+                    "tools": [{
+                        "name": "search",
+                        "description": "Search",
+                        "inputSchema": {"type": "object"}
+                    }]
+                }),
+                _ => serde_json::json!({}),
+            };
+            axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": result
+            }))
+            .into_response()
+        }
+
+        use axum::{routing::post, Json, Router};
+
+        let app = Router::new().route(
+            "/mcp",
+            post(|Json(msg): Json<serde_json::Value>| async move { reply(msg) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let base = std::env::temp_dir().join(format!("fl-mcp-dead-cache-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = std::sync::Arc::new(Daemon::new(paths.clone()).unwrap());
+        let mut cfg = Config::default();
+        cfg.mcp.servers.insert(
+            "server".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url: format!("http://{address}/mcp"),
+                ..Default::default()
+            },
+        );
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+
+        let dead = daemon
+            .mcp
+            .connection(&paths, &cfg.mcp, "server")
+            .await
+            .unwrap();
+        dead.stop();
+
+        assert_eq!(daemon.sync_mcp_server(&cfg, "server").await.unwrap(), 1);
+        assert!(daemon.mcp.is_running_cached("server"));
+        assert!(daemon
+            .with_reader(|store| store.list_tools(false))
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == "mcp__server__search" && !tool.retired));
+
+        daemon.mcp.stop("server").await;
         serving.abort();
         drop(daemon);
         let _ = std::fs::remove_dir_all(base);

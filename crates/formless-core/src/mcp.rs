@@ -11,7 +11,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, watch, Mutex};
 
 use crate::auth::OAuthTokenFailure;
 use crate::config::{McpCfg, McpServerCfg};
@@ -280,6 +280,8 @@ enum Io {
 pub struct Connection {
     io: Io,
     pending: Pending,
+    background_readers: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
+    stop_signal: watch::Sender<bool>,
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
     last_used: AtomicU64,
@@ -348,25 +350,58 @@ fn with_headers(
 impl Connection {
     /// Connect to a configured server and complete the MCP handshake.
     pub async fn start(paths: &Paths, name: &str, cfg: &McpServerCfg) -> Result<Arc<Self>> {
-        let conn = match cfg.transport.as_str() {
-            "" | "stdio" => Self::spawn_stdio(paths, name, cfg)?,
+        Self::start_with_registration(paths, name, cfg, |_| true).await
+    }
+
+    async fn start_with_registration(
+        paths: &Paths,
+        name: &str,
+        cfg: &McpServerCfg,
+        mut register: impl FnMut(Arc<Self>) -> bool,
+    ) -> Result<Arc<Self>> {
+        match cfg.transport.as_str() {
+            "" | "stdio" => {
+                let conn = Self::spawn_stdio(paths, name, cfg)?;
+                if !register(conn.clone()) {
+                    conn.stop();
+                    return Err(anyhow!("MCP server '{name}' startup was invalidated"));
+                }
+                conn.initialize_cancellable(name)
+                    .await
+                    .with_context(|| format!("initialize MCP server '{name}'"))?;
+                Ok(conn)
+            }
             "http" => {
                 let conn = Self::http(paths, name, cfg)?;
-                match conn.initialize().await {
-                    Ok(()) => return Ok(conn),
+                if !register(conn.clone()) {
+                    conn.stop();
+                    return Err(anyhow!("MCP server '{name}' startup was invalidated"));
+                }
+                match conn.initialize_cancellable(name).await {
+                    Ok(()) => Ok(conn),
                     // An older server: fall back to HTTP+SSE.
-                    Err(error) if is_legacy_sse_fallback(&error) => Self::legacy_sse(cfg).await?,
-                    Err(e) => {
-                        return Err(e).with_context(|| format!("initialize MCP server '{name}'"))
+                    Err(error) if is_legacy_sse_fallback(&error) => {
+                        let legacy = tokio::select! {
+                            legacy = Self::legacy_sse(cfg) => legacy?,
+                            _ = conn.wait_for_stop() => {
+                                return Err(anyhow!("MCP server '{name}' startup was stopped"));
+                            }
+                        };
+                        if !register(legacy.clone()) {
+                            legacy.stop();
+                            return Err(anyhow!("MCP server '{name}' startup was invalidated"));
+                        }
+                        legacy
+                            .initialize_cancellable(name)
+                            .await
+                            .with_context(|| format!("initialize MCP server '{name}'"))?;
+                        Ok(legacy)
                     }
+                    Err(e) => Err(e).with_context(|| format!("initialize MCP server '{name}'")),
                 }
             }
-            other => return Err(anyhow!("unknown MCP transport '{other}'")),
-        };
-        conn.initialize()
-            .await
-            .with_context(|| format!("initialize MCP server '{name}'"))?;
-        Ok(conn)
+            other => Err(anyhow!("unknown MCP transport '{other}'")),
+        }
     }
 
     async fn initialize(self: &Arc<Self>) -> Result<()> {
@@ -382,15 +417,36 @@ impl Connection {
         self.notify("notifications/initialized", json!({})).await
     }
 
+    async fn initialize_cancellable(self: &Arc<Self>, name: &str) -> Result<()> {
+        let mut stopped = self.stop_signal.subscribe();
+        if *stopped.borrow() {
+            return Err(anyhow!("MCP server '{name}' startup was stopped"));
+        }
+        tokio::select! {
+            result = self.initialize() => result,
+            _ = stopped.changed() => Err(anyhow!("MCP server '{name}' startup was stopped")),
+        }
+    }
+
+    async fn wait_for_stop(&self) {
+        let mut stopped = self.stop_signal.subscribe();
+        if !*stopped.borrow() {
+            let _ = stopped.changed().await;
+        }
+    }
+
     fn new(
         io: Io,
         pending: Pending,
         alive: Arc<AtomicBool>,
         changed: Arc<AtomicBool>,
     ) -> Arc<Self> {
+        let (stop_signal, _) = watch::channel(false);
         Arc::new(Self {
             io,
             pending,
+            background_readers: Default::default(),
+            stop_signal,
             next_id: AtomicU64::new(1),
             alive,
             last_used: AtomicU64::new(now_secs()),
@@ -424,7 +480,7 @@ impl Connection {
         let stdin = child.stdin.take().context("server stdin")?;
         let stdout = child.stdout.take().context("server stdout")?;
         let stderr = child.stderr.take().context("server stderr")?;
-        tokio::spawn(async move {
+        let stderr_reader = tokio::spawn(async move {
             if let Err(error) = crate::mcp_log::capture(stderr, log).await {
                 tracing::warn!(path = %log_path.display(), %error, "capture MCP stderr");
             }
@@ -444,7 +500,7 @@ impl Connection {
             changed.clone(),
         );
         let weak = Arc::downgrade(&conn);
-        tokio::spawn(async move {
+        let stdout_reader = tokio::spawn(async move {
             let mut lines = BufReader::new(stdout).lines();
             while let Ok(Some(line)) = lines.next_line().await {
                 // Servers may print non-protocol lines; skip them.
@@ -461,6 +517,9 @@ impl Connection {
             // Fail whatever was waiting: the server is gone.
             pending.locked().clear();
         });
+        conn.background_readers
+            .locked()
+            .extend([stderr_reader, stdout_reader]);
         Ok(conn)
     }
 
@@ -751,7 +810,14 @@ impl Connection {
             }
         } else {
             let (tx, rx) = oneshot::channel();
-            self.pending.locked().insert(id, tx);
+            {
+                let mut pending = self.pending.locked();
+                if !self.is_alive() {
+                    guard.0 = None;
+                    return Err(anyhow!("MCP server stopped before answering"));
+                }
+                pending.insert(id, tx);
+            }
             if let Err(error) = self.write(&msg).await {
                 self.pending.locked().remove(&id);
                 guard.0 = None;
@@ -813,6 +879,7 @@ impl Connection {
     /// Stop the server: kill a stdio process group, close an event stream.
     pub fn stop(&self) {
         self.alive.store(false, Ordering::SeqCst);
+        self.stop_signal.send_replace(true);
         fail_pending(&self.pending, "MCP server stopped before answering");
         match &self.io {
             Io::Stdio { child, .. } => {
@@ -828,10 +895,18 @@ impl Connection {
                         }
                     }
                     let _ = child.start_kill();
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        runtime.spawn(async move {
+                            let _ = child.wait().await;
+                        });
+                    }
                 }
             }
             Io::LegacySse { reader, .. } => reader.abort(),
             Io::Http { .. } => {}
+        }
+        for reader in std::mem::take(&mut *self.background_readers.locked()) {
+            reader.abort();
         }
     }
 }
@@ -894,6 +969,27 @@ pub struct Manager {
 struct ConnectionStartState {
     generation: u64,
     lock: Arc<Mutex<()>>,
+    pending_connection: Option<Arc<Connection>>,
+}
+
+struct ConnectionStartGuard<'a> {
+    manager: &'a Manager,
+    server: String,
+    generation: u64,
+    armed: bool,
+}
+
+impl Drop for ConnectionStartGuard<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            if let Some(connection) =
+                self.manager
+                    .take_starting_connection(&self.server, self.generation, None)
+            {
+                connection.stop();
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -945,6 +1041,7 @@ impl Manager {
             .or_insert_with(|| ConnectionStartState {
                 generation: 0,
                 lock: Arc::new(Mutex::new(())),
+                pending_connection: None,
             });
         (state.generation, state.lock.clone())
     }
@@ -993,15 +1090,86 @@ impl Manager {
     }
 
     fn invalidate_connection_start(&self, server: &str) {
+        let pending = {
+            let mut states = self.connection_start_states.locked();
+            let state = states
+                .entry(server.to_string())
+                .or_insert_with(|| ConnectionStartState {
+                    generation: 0,
+                    lock: Arc::new(Mutex::new(())),
+                    pending_connection: None,
+                });
+            state.generation = state.generation.wrapping_add(1);
+            state.lock = Arc::new(Mutex::new(()));
+            state.pending_connection.take()
+        };
+        if let Some(connection) = pending {
+            connection.stop();
+        }
+    }
+
+    fn advance_connection_start_generation(
+        &self,
+        server: &str,
+        expected_generation: u64,
+        expected_connection: &Arc<Connection>,
+    ) -> Option<u64> {
         let mut states = self.connection_start_states.locked();
-        let state = states
-            .entry(server.to_string())
-            .or_insert_with(|| ConnectionStartState {
-                generation: 0,
-                lock: Arc::new(Mutex::new(())),
-            });
+        let state = states.get_mut(server)?;
+        if state.generation != expected_generation
+            || !state
+                .pending_connection
+                .as_ref()
+                .is_some_and(|pending| Arc::ptr_eq(pending, expected_connection))
+        {
+            return None;
+        }
         state.generation = state.generation.wrapping_add(1);
         state.lock = Arc::new(Mutex::new(()));
+        Some(state.generation)
+    }
+
+    fn register_starting_connection(
+        &self,
+        server: &str,
+        generation: u64,
+        connection: Arc<Connection>,
+    ) -> bool {
+        let previous = {
+            let mut states = self.connection_start_states.locked();
+            let Some(state) = states.get_mut(server) else {
+                return false;
+            };
+            if state.generation != generation {
+                return false;
+            }
+            state.pending_connection.replace(connection)
+        };
+        if let Some(previous) = previous {
+            previous.stop();
+        }
+        true
+    }
+
+    fn take_starting_connection(
+        &self,
+        server: &str,
+        generation: u64,
+        expected: Option<&Arc<Connection>>,
+    ) -> Option<Arc<Connection>> {
+        let mut states = self.connection_start_states.locked();
+        let state = states.get_mut(server)?;
+        if state.generation != generation
+            || expected.is_some_and(|expected| {
+                !state
+                    .pending_connection
+                    .as_ref()
+                    .is_some_and(|pending| Arc::ptr_eq(pending, expected))
+            })
+        {
+            return None;
+        }
+        state.pending_connection.take()
     }
 
     /// The server's live connection, (re)starting it if needed: a crashed
@@ -1012,6 +1180,17 @@ impl Manager {
         cfg: &McpCfg,
         server: &str,
     ) -> Result<Arc<Connection>> {
+        self.connection_with_generation(paths, cfg, server)
+            .await
+            .map(|(connection, _)| connection)
+    }
+
+    pub(crate) async fn connection_with_generation(
+        &self,
+        paths: &Paths,
+        cfg: &McpCfg,
+        server: &str,
+    ) -> Result<(Arc<Connection>, u64)> {
         self.reconcile_config(cfg).await;
         let scfg = cfg
             .servers
@@ -1033,10 +1212,20 @@ impl Manager {
             }
             let conns = self.conns.lock().await;
             if let Some(c) = conns.get(server).filter(|c| c.is_alive()) {
-                return Ok(c.clone());
+                return Ok((c.clone(), generation));
             }
         }
-        match Connection::start(paths, server, &scfg).await {
+        let mut start_guard = ConnectionStartGuard {
+            manager: self,
+            server: server.to_string(),
+            generation,
+            armed: true,
+        };
+        match Connection::start_with_registration(paths, server, &scfg, |connection| {
+            self.register_starting_connection(server, generation, connection)
+        })
+        .await
+        {
             Ok(conn) => {
                 let _reconcile = self.reconcile_lock.lock().await;
                 if self.connection_start_generation(server) != generation
@@ -1049,21 +1238,43 @@ impl Manager {
                 }
                 let mut conns = self.conns.lock().await;
                 if let Some(existing) = conns.get(server).filter(|existing| existing.is_alive()) {
+                    self.take_starting_connection(server, generation, Some(&conn));
+                    start_guard.armed = false;
                     conn.stop();
-                    return Ok(existing.clone());
+                    return Ok((existing.clone(), generation));
                 }
-                if let Some(previous) = conns.remove(server) {
-                    self.invalidate_connection_start(server);
+                let generation = if let Some(previous) = conns.remove(server) {
+                    let next_generation = self
+                        .advance_connection_start_generation(server, generation, &conn)
+                        .context("MCP startup generation changed while publishing connection")?;
+                    start_guard.generation = next_generation;
                     previous.stop();
+                    next_generation
+                } else {
+                    generation
+                };
+                if self
+                    .take_starting_connection(server, generation, Some(&conn))
+                    .is_none()
+                {
+                    conn.stop();
+                    return Err(anyhow!(
+                        "MCP server '{server}' startup was cancelled before publication"
+                    ));
                 }
                 self.errors.locked().remove(server);
                 conns.insert(server.to_string(), conn.clone());
                 self.running_connections
                     .locked()
                     .insert(server.to_string(), Arc::downgrade(&conn));
-                Ok(conn)
+                start_guard.armed = false;
+                Ok((conn, generation))
             }
             Err(e) => {
+                if let Some(connection) = self.take_starting_connection(server, generation, None) {
+                    connection.stop();
+                }
+                start_guard.armed = false;
                 let _reconcile = self.reconcile_lock.lock().await;
                 if self.connection_start_generation(server) == generation
                     && self.configs.locked().get(server) == Some(&identity)
@@ -1083,8 +1294,7 @@ impl Manager {
         tool: &str,
         arguments: Value,
     ) -> Result<Value> {
-        let conn = self.connection(paths, cfg, server).await?;
-        let generation = self.connection_start_generation(server);
+        let (conn, generation) = self.connection_with_generation(paths, cfg, server).await?;
         let result = conn
             .request("tools/call", json!({"name": tool, "arguments": arguments}))
             .await;
