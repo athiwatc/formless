@@ -125,7 +125,7 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     struct Fixture {
         daemon: Arc<Daemon>,
         session: String,
@@ -163,7 +163,14 @@ mod tests {
         fn start(
             &self,
             cancel: CancellationToken,
-        ) -> tokio::task::JoinHandle<Result<(Vec<ToolCall>, HashSet<String>)>> {
+        ) -> tokio::task::JoinHandle<
+            Result<(
+                Vec<ToolCall>,
+                HashSet<String>,
+                HashMap<String, String>,
+                bool,
+            )>,
+        > {
             self.daemon
                 .step_sessions
                 .locked()
@@ -176,10 +183,10 @@ mod tests {
                     name: "fixture-read".into(),
                     arguments: "{\"value\":1}".into(),
                 }];
-                let skipped = daemon
+                let (skipped, decisions, interrupted) = daemon
                     .step_gate(&session, "fixture-run", &mut calls, &cancel)
                     .await?;
-                Ok((calls, skipped))
+                Ok((calls, skipped, decisions, interrupted))
             })
         }
     }
@@ -407,9 +414,11 @@ mod tests {
             .pending_steps_snapshot(&f.session)
             .prompts
             .is_empty());
-        let (calls, skipped) = task.await.unwrap().unwrap();
+        let (calls, skipped, decisions, interrupted) = task.await.unwrap().unwrap();
         assert_eq!(calls[0].arguments, "{\"value\":2}");
         assert!(skipped.is_empty());
+        assert_eq!(decisions.get("call").map(String::as_str), Some("edit"));
+        assert!(!interrupted);
         assert!(f
             .daemon
             .handle(Request::StepDecision {
@@ -436,9 +445,11 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let (calls, skipped) = task.await.unwrap().unwrap();
+            let (calls, skipped, decisions, interrupted) = task.await.unwrap().unwrap();
             assert_eq!(calls[0].arguments, "{\"value\":1}");
             assert_eq!(skipped.contains("call"), action == "skip");
+            assert_eq!(decisions.get("call").map(String::as_str), Some(action));
+            assert!(!interrupted);
             assert_eq!(
                 f.daemon.step_sessions.locked().contains(&f.session),
                 action != "all"
