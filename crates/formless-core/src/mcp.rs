@@ -879,7 +879,7 @@ pub fn call_result(result: &Value) -> std::result::Result<Value, String> {
 pub struct Manager {
     reconcile_lock: Mutex<()>,
     conns: Mutex<HashMap<String, Arc<Connection>>>,
-    connection_start_locks: StdMutex<HashMap<String, Arc<Mutex<()>>>>,
+    connection_start_states: StdMutex<HashMap<String, ConnectionStartState>>,
     running_connections: StdMutex<HashMap<String, std::sync::Weak<Connection>>>,
     configs: StdMutex<HashMap<String, McpServerCfg>>,
     config_changed: AtomicBool,
@@ -889,6 +889,11 @@ pub struct Manager {
     last_synced_configs: StdMutex<HashMap<String, McpServerCfg>>,
     /// The last recorded failure per server, for status views.
     errors: StdMutex<HashMap<String, McpServerError>>,
+}
+
+struct ConnectionStartState {
+    generation: u64,
+    lock: Arc<Mutex<()>>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -933,6 +938,72 @@ pub(crate) fn same_connection_config(left: &McpServerCfg, right: &McpServerCfg) 
 }
 
 impl Manager {
+    fn connection_start_snapshot(&self, server: &str) -> (u64, Arc<Mutex<()>>) {
+        let mut states = self.connection_start_states.locked();
+        let state = states
+            .entry(server.to_string())
+            .or_insert_with(|| ConnectionStartState {
+                generation: 0,
+                lock: Arc::new(Mutex::new(())),
+            });
+        (state.generation, state.lock.clone())
+    }
+
+    pub(crate) fn connection_start_generation(&self, server: &str) -> u64 {
+        self.connection_start_states
+            .locked()
+            .get(server)
+            .map_or(0, |state| state.generation)
+    }
+
+    pub(crate) fn with_current_start_generation<T>(
+        &self,
+        server: &str,
+        generation: u64,
+        operation: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let states = self.connection_start_states.locked();
+        if states.get(server).map_or(0, |state| state.generation) != generation {
+            return None;
+        }
+        Some(operation())
+    }
+
+    pub(crate) fn with_current_connection<T>(
+        &self,
+        server: &str,
+        generation: u64,
+        connection: &Arc<Connection>,
+        operation: impl FnOnce() -> T,
+    ) -> Option<T> {
+        let states = self.connection_start_states.locked();
+        if states.get(server).map_or(0, |state| state.generation) != generation {
+            return None;
+        }
+        let is_current = self
+            .running_connections
+            .locked()
+            .get(server)
+            .and_then(std::sync::Weak::upgrade)
+            .is_some_and(|current| Arc::ptr_eq(&current, connection));
+        if !is_current {
+            return None;
+        }
+        Some(operation())
+    }
+
+    fn invalidate_connection_start(&self, server: &str) {
+        let mut states = self.connection_start_states.locked();
+        let state = states
+            .entry(server.to_string())
+            .or_insert_with(|| ConnectionStartState {
+                generation: 0,
+                lock: Arc::new(Mutex::new(())),
+            });
+        state.generation = state.generation.wrapping_add(1);
+        state.lock = Arc::new(Mutex::new(()));
+    }
+
     /// The server's live connection, (re)starting it if needed: a crashed
     /// server is simply started again on the next call.
     pub async fn connection(
@@ -949,22 +1020,17 @@ impl Manager {
             .with_context(|| format!("no enabled MCP server '{server}'"))?
             .clone();
         let identity = connection_config_identity(&scfg);
-        let start_lock = self
-            .connection_start_locks
-            .locked()
-            .entry(server.to_string())
-            .or_insert_with(|| Arc::new(Mutex::new(())))
-            .clone();
+        let (generation, start_lock) = self.connection_start_snapshot(server);
         let _start = start_lock.lock().await;
         {
             let _reconcile = self.reconcile_lock.lock().await;
-            if self.configs.locked().get(server) != Some(&identity) {
+            if self.connection_start_generation(server) != generation
+                || self.configs.locked().get(server) != Some(&identity)
+            {
                 return Err(anyhow!(
-                    "MCP server '{server}' configuration changed before startup"
+                    "MCP server '{server}' startup was invalidated before connecting"
                 ));
             }
-        }
-        {
             let conns = self.conns.lock().await;
             if let Some(c) = conns.get(server).filter(|c| c.is_alive()) {
                 return Ok(c.clone());
@@ -973,10 +1039,12 @@ impl Manager {
         match Connection::start(paths, server, &scfg).await {
             Ok(conn) => {
                 let _reconcile = self.reconcile_lock.lock().await;
-                if self.configs.locked().get(server) != Some(&identity) {
+                if self.connection_start_generation(server) != generation
+                    || self.configs.locked().get(server) != Some(&identity)
+                {
                     conn.stop();
                     return Err(anyhow!(
-                        "MCP server '{server}' configuration changed while connecting"
+                        "MCP server '{server}' startup was invalidated while connecting"
                     ));
                 }
                 let mut conns = self.conns.lock().await;
@@ -985,6 +1053,7 @@ impl Manager {
                     return Ok(existing.clone());
                 }
                 if let Some(previous) = conns.remove(server) {
+                    self.invalidate_connection_start(server);
                     previous.stop();
                 }
                 self.errors.locked().remove(server);
@@ -996,7 +1065,9 @@ impl Manager {
             }
             Err(e) => {
                 let _reconcile = self.reconcile_lock.lock().await;
-                if self.configs.locked().get(server) == Some(&identity) {
+                if self.connection_start_generation(server) == generation
+                    && self.configs.locked().get(server) == Some(&identity)
+                {
                     self.set_failure(server, Some(&e));
                 }
                 Err(e)
@@ -1013,19 +1084,30 @@ impl Manager {
         arguments: Value,
     ) -> Result<Value> {
         let conn = self.connection(paths, cfg, server).await?;
+        let generation = self.connection_start_generation(server);
         let result = conn
             .request("tools/call", json!({"name": tool, "arguments": arguments}))
             .await;
-        match &result {
-            Err(error) => self.set_failure(server, Some(error)),
-            Ok(response) if response["isError"].as_bool() == Some(true) => self.set_error(
-                server,
-                Some(format!(
-                    "MCP tool call failed: {}",
-                    call_result(response).unwrap_err()
-                )),
-            ),
-            Ok(_) => self.set_error(server, None),
+        let _reconcile = self.reconcile_lock.lock().await;
+        if self.connection_start_generation(server) == generation {
+            let conns = self.conns.lock().await;
+            let still_current = conns
+                .get(server)
+                .is_some_and(|current| Arc::ptr_eq(current, &conn));
+            drop(conns);
+            if still_current {
+                match &result {
+                    Err(error) => self.set_failure(server, Some(error)),
+                    Ok(response) if response["isError"].as_bool() == Some(true) => self.set_error(
+                        server,
+                        Some(format!(
+                            "MCP tool call failed: {}",
+                            call_result(response).unwrap_err()
+                        )),
+                    ),
+                    Ok(_) => self.set_error(server, None),
+                }
+            }
         }
         result
     }
@@ -1056,6 +1138,9 @@ impl Manager {
         };
         if changed_servers.is_empty() {
             return false;
+        }
+        for server in &changed_servers {
+            self.invalidate_connection_start(server);
         }
 
         let cached_liveness = changed_servers
@@ -1232,19 +1317,28 @@ impl Manager {
     }
 
     pub(crate) async fn reap_idle_changed(&self, idle_secs: u64) -> bool {
+        let _reconcile = self.reconcile_lock.lock().await;
         let now = now_secs();
         let mut changed = false;
         let mut conns = self.conns.lock().await;
-        let mut errors = self.errors.locked();
-        conns.retain(|_, c| {
-            let keep =
-                c.is_alive() && now.saturating_sub(c.last_used.load(Ordering::SeqCst)) < idle_secs;
-            if !keep {
-                c.stop();
+        let expired = conns
+            .iter()
+            .filter(|(_, connection)| {
+                !connection.is_alive()
+                    || now.saturating_sub(connection.last_used.load(Ordering::SeqCst)) >= idle_secs
+            })
+            .map(|(server, _)| server.clone())
+            .collect::<Vec<_>>();
+        for server in &expired {
+            self.invalidate_connection_start(server);
+        }
+        for server in expired {
+            if let Some(connection) = conns.remove(&server) {
+                connection.stop();
                 changed = true;
             }
-            keep
-        });
+        }
+        let mut errors = self.errors.locked();
         errors.retain(|server, error| {
             let keep = conns
                 .get(server)
@@ -1332,11 +1426,13 @@ impl Manager {
 
     /// Stop one server (it starts again on its next use).
     pub async fn stop(&self, server: &str) {
+        let _reconcile = self.reconcile_lock.lock().await;
+        self.invalidate_connection_start(server);
         if let Some(c) = self.conns.lock().await.remove(server) {
             c.stop();
         }
-        self.running_connections.locked().remove(server);
         self.errors.locked().remove(server);
+        self.running_connections.locked().remove(server);
     }
 
     /// Running servers that announced a changed tool list since asked.
@@ -1351,7 +1447,19 @@ impl Manager {
     }
 
     pub async fn stop_all(&self) {
-        for (_, c) in self.conns.lock().await.drain() {
+        let _reconcile = self.reconcile_lock.lock().await;
+        let mut conns = self.conns.lock().await;
+        let mut servers = self
+            .connection_start_states
+            .locked()
+            .keys()
+            .cloned()
+            .collect::<HashSet<_>>();
+        servers.extend(conns.keys().cloned());
+        for server in servers {
+            self.invalidate_connection_start(&server);
+        }
+        for (_, c) in conns.drain() {
             c.stop();
         }
         self.running_connections.locked().clear();
@@ -1897,6 +2005,285 @@ mod state_regression_tests {
         drop(manager);
         drop(paths);
         let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stop_during_start_allows_fresh_generation_without_waiting() {
+        let base = std::env::temp_dir().join(format!("fl-mcp-stop-start-{}", uuid::Uuid::new_v4()));
+        let paths =
+            Arc::new(crate::Paths::from_dirs(base.join("data"), base.join("config")).unwrap());
+        let old_started = Arc::new(tokio::sync::Notify::new());
+        let fresh_started = Arc::new(tokio::sync::Notify::new());
+        let release_old = Arc::new(tokio::sync::Notify::new());
+        let initializations = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post({
+                let old_started = old_started.clone();
+                let fresh_started = fresh_started.clone();
+                let release_old = release_old.clone();
+                let initializations = initializations.clone();
+                move |axum::Json(message): axum::Json<Value>| {
+                    let old_started = old_started.clone();
+                    let fresh_started = fresh_started.clone();
+                    let release_old = release_old.clone();
+                    let initializations = initializations.clone();
+                    async move {
+                        if message["method"] == "initialize" {
+                            if initializations.fetch_add(1, Ordering::SeqCst) == 0 {
+                                old_started.notify_one();
+                                release_old.notified().await;
+                            } else {
+                                fresh_started.notify_one();
+                            }
+                        }
+                        axum::Json(json!({
+                            "jsonrpc": "2.0",
+                            "id": message["id"],
+                            "result": {}
+                        }))
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let manager = Arc::new(Manager::default());
+        let mut cfg = McpCfg::default();
+        cfg.servers.insert(
+            "server".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        );
+        manager.reconcile_config(&cfg).await;
+
+        let old_manager = manager.clone();
+        let old_paths = paths.clone();
+        let old_cfg = cfg.clone();
+        let old_start =
+            tokio::spawn(
+                async move { old_manager.connection(&old_paths, &old_cfg, "server").await },
+            );
+        tokio::time::timeout(std::time::Duration::from_secs(1), old_started.notified())
+            .await
+            .expect("initial startup did not reach its handshake");
+
+        tokio::time::timeout(std::time::Duration::from_secs(1), manager.stop("server"))
+            .await
+            .expect("stop waited for the paused handshake");
+
+        let fresh_manager = manager.clone();
+        let fresh_paths = paths.clone();
+        let fresh_cfg = cfg.clone();
+        let fresh_start = tokio::spawn(async move {
+            fresh_manager
+                .connection(&fresh_paths, &fresh_cfg, "server")
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), fresh_started.notified())
+            .await
+            .expect("restart did not begin a fresh handshake");
+        let fresh_connection = tokio::time::timeout(std::time::Duration::from_secs(1), fresh_start)
+            .await
+            .expect("fresh startup did not finish")
+            .unwrap()
+            .unwrap();
+        assert_eq!(initializations.load(Ordering::SeqCst), 2);
+
+        release_old.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), old_start)
+                .await
+                .expect("stopped startup did not finish")
+                .unwrap()
+                .is_err(),
+            "stopped startup was published"
+        );
+        assert!(manager.is_running("server").await);
+        assert!(manager.last_error("server").is_none());
+        assert!(Arc::ptr_eq(
+            manager.conns.lock().await.get("server").unwrap(),
+            &fresh_connection
+        ));
+
+        server_task.abort();
+        drop(manager);
+        drop(paths);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stopped_startup_failure_does_not_publish_error() {
+        let base =
+            std::env::temp_dir().join(format!("fl-mcp-stop-failure-{}", uuid::Uuid::new_v4()));
+        let paths =
+            Arc::new(crate::Paths::from_dirs(base.join("data"), base.join("config")).unwrap());
+        let accepted = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let app = axum::Router::new().route(
+            "/mcp",
+            axum::routing::post({
+                let accepted = accepted.clone();
+                let release = release.clone();
+                move |axum::Json(message): axum::Json<Value>| {
+                    let accepted = accepted.clone();
+                    let release = release.clone();
+                    async move {
+                        accepted.notify_one();
+                        release.notified().await;
+                        axum::http::Response::builder()
+                            .status(axum::http::StatusCode::BAD_REQUEST)
+                            .body(axum::body::Body::from(format!(
+                                "failed {}",
+                                message["method"]
+                            )))
+                            .unwrap()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server_task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let manager = Arc::new(Manager::default());
+        let mut cfg = McpCfg::default();
+        cfg.servers.insert(
+            "server".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        );
+        manager.reconcile_config(&cfg).await;
+        let start_manager = manager.clone();
+        let start_paths = paths.clone();
+        let start_cfg = cfg.clone();
+        let start = tokio::spawn(async move {
+            start_manager
+                .connection(&start_paths, &start_cfg, "server")
+                .await
+        });
+        tokio::time::timeout(std::time::Duration::from_secs(1), accepted.notified())
+            .await
+            .expect("startup did not reach its handshake");
+        tokio::time::timeout(std::time::Duration::from_secs(1), manager.stop("server"))
+            .await
+            .expect("stop waited for the paused handshake");
+        release.notify_one();
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), start)
+                .await
+                .expect("stopped startup failure did not finish")
+                .unwrap()
+                .is_err()
+        );
+        assert!(manager.last_error("server").is_none());
+
+        server_task.abort();
+        drop(manager);
+        drop(paths);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn in_flight_call_failure_is_not_recorded_after_stop_or_config_change() {
+        async fn verify_stale_failure(config_change: bool) {
+            let base = std::env::temp_dir()
+                .join(format!("fl-mcp-call-invalidation-{}", uuid::Uuid::new_v4()));
+            let paths =
+                Arc::new(crate::Paths::from_dirs(base.join("data"), base.join("config")).unwrap());
+            let accepted = Arc::new(tokio::sync::Notify::new());
+            let app = axum::Router::new().route(
+                "/messages",
+                axum::routing::post({
+                    let accepted = accepted.clone();
+                    move || {
+                        let accepted = accepted.clone();
+                        async move {
+                            accepted.notify_one();
+                            axum::http::StatusCode::ACCEPTED
+                        }
+                    }
+                }),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let post_url = format!("http://{}/messages", listener.local_addr().unwrap());
+            let server_task =
+                tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+            let manager = Arc::new(Manager::default());
+            let mut cfg = McpCfg::default();
+            cfg.servers.insert(
+                "server".into(),
+                McpServerCfg {
+                    transport: "http".into(),
+                    url: post_url.clone(),
+                    ..Default::default()
+                },
+            );
+            manager.reconcile_config(&cfg).await;
+            let connection = Connection::new(
+                Io::LegacySse {
+                    client: reqwest::Client::new(),
+                    post_url,
+                    headers: Vec::new(),
+                    reader: tokio::spawn(std::future::pending::<()>()),
+                },
+                Default::default(),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(AtomicBool::new(false)),
+            );
+            manager
+                .conns
+                .lock()
+                .await
+                .insert("server".into(), connection.clone());
+            manager
+                .running_connections
+                .locked()
+                .insert("server".into(), Arc::downgrade(&connection));
+
+            let call_manager = manager.clone();
+            let call_paths = paths.clone();
+            let call_cfg = cfg.clone();
+            let call = tokio::spawn(async move {
+                call_manager
+                    .call(&call_paths, &call_cfg, "server", "tool", json!({}))
+                    .await
+            });
+            tokio::time::timeout(std::time::Duration::from_secs(1), accepted.notified())
+                .await
+                .expect("tool call was not accepted");
+
+            if config_change {
+                cfg.servers.get_mut("server").unwrap().url = "http://changed.example/mcp".into();
+                manager.reconcile_config(&cfg).await;
+            } else {
+                manager.stop("server").await;
+            }
+            assert!(
+                tokio::time::timeout(std::time::Duration::from_secs(1), call)
+                    .await
+                    .expect("stopped tool call did not finish")
+                    .unwrap()
+                    .is_err()
+            );
+            assert!(manager.last_error("server").is_none());
+
+            server_task.abort();
+            drop(manager);
+            drop(paths);
+            let _ = std::fs::remove_dir_all(base);
+        }
+
+        verify_stale_failure(false).await;
+        verify_stale_failure(true).await;
     }
 
     #[tokio::test]

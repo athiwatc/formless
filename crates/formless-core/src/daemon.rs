@@ -17445,25 +17445,39 @@ impl Daemon {
             .filter(|server| !server.disabled)
             .with_context(|| format!("no enabled MCP server '{name}'"))?
             .clone();
+        self.mcp.reconcile_config(&cfg.mcp).await;
+        let generation = self.mcp.connection_start_generation(name);
+        let mut active_connection = None;
         let result: Result<Option<(Vec<crate::mcp::McpTool>, Vec<String>)>> = async {
             let conn = self.mcp.connection(&self.paths, &cfg.mcp, name).await?;
+            active_connection = Some(conn.clone());
             let tools = conn.list_tools().await?;
             let latest = self.config()?;
             self.mcp.reconcile_config(&latest.mcp).await;
-            let published = self.publish_mcp_server_tools(
+            let Some(published) = self.mcp.with_current_connection(
                 name,
-                &expected_server,
-                &tools,
-                preserve_manual_retirement,
-            )?;
-            Ok(published.map(|disabled_tools| (tools, disabled_tools)))
+                generation,
+                &conn,
+                || -> Result<Option<Vec<String>>> {
+                    let published = self.publish_mcp_server_tools(
+                        name,
+                        &expected_server,
+                        &tools,
+                        preserve_manual_retirement,
+                    )?;
+                    if published.is_some() {
+                        self.mcp.set_error(name, None);
+                    }
+                    Ok(published)
+                },
+            ) else {
+                return Ok(None);
+            };
+            Ok(published?.map(|disabled_tools| (tools, disabled_tools)))
         }
         .await;
         match result {
-            Ok(Some((tools, disabled_tools))) => {
-                self.mcp.set_error(name, None);
-                Ok((tools, disabled_tools))
-            }
+            Ok(Some((tools, disabled_tools))) => Ok((tools, disabled_tools)),
             Ok(None) => {
                 let latest = self.config()?;
                 self.mcp.reconcile_config(&latest.mcp).await;
@@ -17491,8 +17505,17 @@ impl Daemon {
                     &cfg.mcp.servers[name],
                     &format!("{error:#}"),
                 );
-                self.mcp
-                    .set_failure_with_message(name, Some(&error), Some(message.clone()));
+                let record_failure = || {
+                    self.mcp
+                        .set_failure_with_message(name, Some(&error), Some(message.clone()))
+                };
+                if let Some(conn) = active_connection.as_ref() {
+                    self.mcp
+                        .with_current_connection(name, generation, conn, record_failure);
+                } else {
+                    self.mcp
+                        .with_current_start_generation(name, generation, record_failure);
+                }
                 Err(anyhow!(message))
             }
         }
