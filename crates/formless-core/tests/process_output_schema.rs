@@ -17,7 +17,9 @@ const HELPER_ARGS: &[&str] = &[
     "--ignored",
     "--nocapture",
 ];
-const TOOL_CODE: &str = "function run(i) { return process.run(i.cmd, i.args); }";
+const CHILD_MODE_ENV: &str = "FL_PROCESS_OUTPUT_CHILD_MODE";
+const CHILD_MODE_TOKEN: &str = "formless-process-output-schema-child-v1";
+const TOOL_CODE: &str = "function run(i) { return process.run(i.cmd, i.args, {env:i.env}); }";
 
 fn temp_paths() -> Paths {
     let base =
@@ -62,13 +64,25 @@ fn draft_args(name: &str, executable: &str, output_schema: Value) -> Value {
             "type": "object",
             "properties": {
                 "cmd": {"type": "string"},
-                "args": {"type": "array", "items": {"type": "string"}}
+                "args": {"type": "array", "items": {"type": "string"}},
+                "env": {
+                    "type": "object",
+                    "properties": {"FL_PROCESS_OUTPUT_CHILD_MODE": {"type": "string"}},
+                    "required": ["FL_PROCESS_OUTPUT_CHILD_MODE"]
+                }
             },
-            "required": ["cmd", "args"]
+            "required": ["cmd", "args", "env"]
         },
         "output_schema": output_schema,
-        "capabilities": [format!("process:{executable}")],
-        "input": {"cmd": executable, "args": HELPER_ARGS}
+        "capabilities": [
+            format!("process:{executable}"),
+            format!("env:{CHILD_MODE_ENV}")
+        ],
+        "input": {
+            "cmd": executable,
+            "args": HELPER_ARGS,
+            "env": {"FL_PROCESS_OUTPUT_CHILD_MODE": CHILD_MODE_TOKEN}
+        }
     })
 }
 
@@ -77,9 +91,21 @@ async fn test_tool(daemon: &Arc<Daemon>, session: &str, args: Value) -> Value {
     serde_json::from_str(&text).unwrap_or_else(|error| panic!("{error}: {text}"))
 }
 
+fn is_private_child() -> bool {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let expected = HELPER_ARGS
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect::<Vec<_>>();
+    args == expected && std::env::var(CHILD_MODE_ENV).ok().as_deref() == Some(CHILD_MODE_TOKEN)
+}
+
 #[test]
 #[ignore = "private child used by process output schema tests"]
 fn process_output_schema_fixture() {
+    if !is_private_child() {
+        return;
+    }
     let mut stdout = std::io::stdout().lock();
     stdout.write_all(b"schema-stdout").unwrap();
     stdout.flush().unwrap();
@@ -174,13 +200,14 @@ async fn daemon_validates_live_process_results_against_strict_schemas() {
         code: TOOL_CODE.into(),
         input: json!({
             "cmd": executable,
-            "args": HELPER_ARGS
+            "args": HELPER_ARGS,
+            "env": {"FL_PROCESS_OUTPUT_CHILD_MODE": CHILD_MODE_TOKEN}
         }),
         output_schema: Some(schema.clone()),
-        caps: Capabilities::parse(&[format!(
-            "process:{}",
-            std::env::current_exe().unwrap().display()
-        )])
+        caps: Capabilities::parse(&[
+            format!("process:{}", std::env::current_exe().unwrap().display()),
+            format!("env:{CHILD_MODE_ENV}"),
+        ])
         .unwrap(),
         memory_mb: 64,
         mode: HostMode::DryRun,

@@ -19,6 +19,8 @@ const STDOUT_HEX_ENV: &str = "FL_PROCESS_OUTPUT_STDOUT_HEX";
 const STDERR_HEX_ENV: &str = "FL_PROCESS_OUTPUT_STDERR_HEX";
 const STDOUT_MARKER_ENV: &str = "FL_PROCESS_OUTPUT_STDOUT_MARKER";
 const STDERR_MARKER_ENV: &str = "FL_PROCESS_OUTPUT_STDERR_MARKER";
+const CHILD_MODE_ENV: &str = "FL_PROCESS_OUTPUT_CHILD_MODE";
+const CHILD_MODE_TOKEN: &str = "formless-process-output-child-v1";
 
 fn hex(bytes: &[u8]) -> String {
     let mut value = String::with_capacity(bytes.len() * 2);
@@ -67,6 +69,7 @@ fn run_process(
                 "FL_PROCESS_OUTPUT_STDERR_HEX": hex(stderr),
                 "FL_PROCESS_OUTPUT_STDOUT_MARKER": if stdout_marker { "1" } else { "0" },
                 "FL_PROCESS_OUTPUT_STDERR_MARKER": if stderr_marker { "1" } else { "0" },
+                "FL_PROCESS_OUTPUT_CHILD_MODE": CHILD_MODE_TOKEN,
             }
         }),
         output_schema: None,
@@ -76,6 +79,7 @@ fn run_process(
             format!("env:{STDERR_HEX_ENV}"),
             format!("env:{STDOUT_MARKER_ENV}"),
             format!("env:{STDERR_MARKER_ENV}"),
+            format!("env:{CHILD_MODE_ENV}"),
         ])
         .unwrap(),
         memory_mb: 64,
@@ -93,9 +97,21 @@ fn prefix_before_marker(output: &Value, marker: &str) -> String {
     text[..text.find(marker).unwrap()].to_string()
 }
 
+fn is_private_child() -> bool {
+    let args = std::env::args().skip(1).collect::<Vec<_>>();
+    let expected = HELPER_ARGS
+        .iter()
+        .map(|arg| (*arg).to_string())
+        .collect::<Vec<_>>();
+    args == expected && std::env::var(CHILD_MODE_ENV).ok().as_deref() == Some(CHILD_MODE_TOKEN)
+}
+
 #[test]
 #[ignore = "private child used by process output cap tests"]
 fn process_output_fixture_helper() {
+    if !is_private_child() {
+        return;
+    }
     let stdout = decode_hex(&std::env::var(STDOUT_HEX_ENV).unwrap());
     let stderr = decode_hex(&std::env::var(STDERR_HEX_ENV).unwrap());
     if std::env::var(STDOUT_MARKER_ENV).unwrap() == "1" {
