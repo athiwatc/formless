@@ -483,6 +483,26 @@ mod request_failure_tests {
         }
     }
 
+    #[test]
+    fn busy_backup_retry_delay_is_nonzero_and_idle_grace_aware() {
+        assert_eq!(
+            backup_busy_retry_delay(0),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            backup_busy_retry_delay(1),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            backup_busy_retry_delay(3),
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(
+            backup_busy_retry_delay(60),
+            std::time::Duration::from_secs(10)
+        );
+    }
+
     #[tokio::test]
     async fn gc_and_manual_and_daily_backup_defer_while_a_run_is_active() {
         let _env = crate::credential_env::EnvGuard::isolated();
@@ -701,6 +721,65 @@ mod request_failure_tests {
         let _ = std::fs::remove_dir_all(root);
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn busy_backup_retry_completes_before_short_idle_shutdown() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-backup-busy-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 3;
+        cfg.daemon.backups_keep = 1;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let run = daemon
+            .with_store(|store| {
+                let session = store.create_session(None)?;
+                let run = store.create_run(&session.id)?;
+                store.set_run_status(&run, "running")?;
+                Ok(run)
+            })
+            .unwrap();
+        let backup_daemon = Arc::clone(&daemon);
+        let backup = tokio::spawn(async move { backup_daemon.backup_loop().await });
+
+        let deferred = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !daemon.backup_retry_pending.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(deferred, "active Run did not defer the overdue backup");
+        daemon
+            .with_store(|store| store.set_run_status(&run, "completed"))
+            .unwrap();
+
+        let watcher_daemon = Arc::clone(&daemon);
+        let watcher = tokio::spawn(async move { watcher_daemon.idle_watcher().await });
+        let created = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            loop {
+                if crate::housekeeping::last_backup(&paths).is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let idle_shutdown = daemon.shutdown.is_cancelled();
+        backup.abort();
+        watcher.abort();
+        let _ = backup.await;
+        let _ = watcher.await;
+        assert!(
+            created,
+            "BUSY backup retry missed the short idle grace (shutdown={idle_shutdown})"
+        );
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
     #[tokio::test]
     async fn idle_watcher_keeps_daemon_alive_during_maintenance_admission() {
         let _env = crate::credential_env::EnvGuard::isolated();
@@ -880,6 +959,14 @@ const BACKUP_CHECK_INTERVAL_SECS: u64 = 3600;
 
 fn backup_startup_retry_delay(idle_grace_secs: u64) -> std::time::Duration {
     std::time::Duration::from_secs(BACKUP_STARTUP_GRACE_SECS.min(idle_grace_secs.saturating_sub(1)))
+}
+
+fn backup_busy_retry_delay(idle_grace_secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        BACKUP_BUSY_RETRY_SECS
+            .min(idle_grace_secs.saturating_sub(1))
+            .max(1),
+    )
 }
 
 pub(crate) struct PendingEntry {
@@ -1193,6 +1280,7 @@ pub struct Daemon {
     budget_waived: Arc<StdMutex<std::collections::HashSet<String>>>,
     budget_admission: Arc<crate::budget::Admission>,
     forecast_admission: StdMutex<()>,
+    backup_retry_pending: AtomicBool,
     forecast_consents: StdMutex<HashMap<String, ForecastConsent>>,
     run_admissions: StdMutex<HashMap<String, Arc<RunAdmission>>>,
     pipeline_policies: Arc<StdMutex<crate::pipeline_policy::Registry>>,
@@ -1491,6 +1579,7 @@ impl Daemon {
             budget_waived: Arc::new(StdMutex::new(Default::default())),
             budget_admission: Arc::new(Default::default()),
             forecast_admission: StdMutex::new(()),
+            backup_retry_pending: AtomicBool::new(false),
             forecast_consents: StdMutex::new(Default::default()),
             run_admissions: StdMutex::new(Default::default()),
             pipeline_policies: Arc::new(StdMutex::new(Default::default())),
@@ -17701,7 +17790,7 @@ impl Daemon {
     async fn backup_loop(self: Arc<Self>) {
         let mut initial_tick = true;
         loop {
-            let mut retry_busy = false;
+            let mut retry_delay = None;
             let paths = self.paths.clone();
             match tokio::task::spawn_blocking(move || {
                 crate::mcp_log::compact_logs(&paths, crate::mcp_log::MAX_BYTES, false)
@@ -17726,6 +17815,7 @@ impl Daemon {
                 } else if keep > 0 && due {
                     match self.create_backup_if_idle(keep) {
                         Ok(f) => {
+                            self.backup_retry_pending.store(false, Ordering::SeqCst);
                             tracing::info!("database backed up to {}", f.display());
                             if cfg.daemon.backup_restore_drill {
                                 match crate::backup_verification::drill(&self.paths, &f).await {
@@ -17743,18 +17833,23 @@ impl Daemon {
                                 .is_some_and(|failure| failure.code == codes::BUSY) =>
                         {
                             tracing::warn!("database backup deferred: {e:#}");
-                            retry_busy = true;
+                            self.backup_retry_pending.store(true, Ordering::SeqCst);
+                            retry_delay = Some(backup_busy_retry_delay(cfg.daemon.idle_grace_secs));
                         }
-                        Err(e) => tracing::warn!("database backup failed: {e:#}"),
+                        Err(e) => {
+                            self.backup_retry_pending.store(false, Ordering::SeqCst);
+                            tracing::warn!("database backup failed: {e:#}");
+                        }
                     }
+                } else {
+                    self.backup_retry_pending.store(false, Ordering::SeqCst);
                 }
+            } else {
+                self.backup_retry_pending.store(false, Ordering::SeqCst);
             }
             initial_tick = false;
-            let delay = if retry_busy {
-                std::time::Duration::from_secs(BACKUP_BUSY_RETRY_SECS)
-            } else {
-                std::time::Duration::from_secs(BACKUP_CHECK_INTERVAL_SECS)
-            };
+            let delay = retry_delay
+                .unwrap_or_else(|| std::time::Duration::from_secs(BACKUP_CHECK_INTERVAL_SECS));
             tokio::time::sleep(delay).await;
         }
     }
@@ -17837,6 +17932,7 @@ impl Daemon {
             .values()
             .any(|e| e.result.locked().is_none());
         !held
+            && !self.backup_retry_pending.load(Ordering::SeqCst)
             && self.runs.locked().is_empty()
             && !self.topic_work_in_flight()
             && self.subscriber_count() == 0
@@ -17919,6 +18015,7 @@ impl Daemon {
                 || stay
                 || jobs_waiting
                 || maintenance_in_flight
+                || self.backup_retry_pending.load(Ordering::SeqCst)
                 || !self.runs.locked().is_empty()
                 || self.topic_work_in_flight()
                 || self.subscriber_count() > 0;
