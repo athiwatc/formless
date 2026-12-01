@@ -217,7 +217,7 @@ async fn scripts_ask_approval_for_their_uses_before_running() {
     let out = script(
         &daemon,
         &session,
-        json!({"code": "await tools.slow_double({n: 1});\nreturn await tools.pinger({});", "uses": ["slow_double", "pinger"]}),
+        json!({"code": "await tools.slow_double({n: 1});\nreturn await tools.pinger({});", "uses": ["slow_double", "pinger"], "input": {"api_token": "approval-secret-probe"}}),
     )
     .await;
     assert!(
@@ -243,6 +243,17 @@ async fn scripts_ask_approval_for_their_uses_before_running() {
         .query_row("SELECT count(*) FROM scripts", [], |r| r.get(0))
         .unwrap();
     assert_eq!(wrappers, 1);
+    let wrapper_input: String = db
+        .query_row(
+            "SELECT input FROM invocations WHERE tool_id='builtin:run_script' AND status='failure'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&wrapper_input).unwrap()["input"]["api_token"],
+        "[redacted]"
+    );
     assert_eq!(children, 0);
     assert_eq!(scripts, 0);
 }

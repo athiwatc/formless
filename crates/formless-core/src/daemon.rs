@@ -9759,12 +9759,13 @@ impl Daemon {
                 Err(e) => call_failed(format!("error: test_tool failed: {e}")),
             },
             toolreg::RUN_SCRIPT => {
+                let wrapper_input = toolreg::redact(&args).to_string();
                 match self.with_store(|st| {
                     st.start_run_script_invocation(
                         &builtin_call_id,
                         session_id,
                         run_id,
-                        &tc.arguments,
+                        &wrapper_input,
                     )
                 }) {
                     Ok(_) => {
