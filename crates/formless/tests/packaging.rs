@@ -624,6 +624,16 @@ fn install_script_is_atomic_and_preflights() {
         !String::from_utf8_lossy(&out.stdout).contains("installed:"),
         "{out:?}"
     );
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "#!/bin/sh\necho new\n",
+        "a failed upgrade preserves the existing executable"
+    );
+    assert_eq!(std::fs::read_dir(prefix.join("bin")).unwrap().count(), 1);
+    assert!(
+        !broken_prefix.join("bin/formless").exists(),
+        "a failed first install leaves no unusable executable"
+    );
 
     // No HOME and no PREFIX: a clear error, not an unbound variable.
     let out = std::process::Command::new(sh())

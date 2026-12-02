@@ -174,10 +174,11 @@ install_guidance() {
 # running daemon keeps its old file.
 install_file() {
   tmpfile="$(dirname "$2")/.$(basename "$2").new.$$"
-  cp "$1" "$tmpfile" && chmod "$3" "$tmpfile" && mv -f "$tmpfile" "$2" || {
-    rm -f "$tmpfile"
-    die "could not write $2"
-  }
+  if cp "$1" "$tmpfile" && chmod "$3" "$tmpfile" && mv -f "$tmpfile" "$2"; then
+    return 0
+  fi
+  rm -f "$tmpfile"
+  return 1
 }
 
 # A source install renders the manual; an archive install supplies its file.
@@ -295,9 +296,27 @@ fetch "$RELEASES/$version/$asset" "$tmp/$asset" || die "could not download $asse
 fetch "$RELEASES/$version/$asset.sha256" "$tmp/$asset.sha256" || die "could not download $asset.sha256"
 (cd "$tmp" && check_sum "$asset.sha256") || die "checksum mismatch for $asset; nothing was installed"
 tar -xzf "$tmp/$asset" -C "$tmp"
-install_file "$tmp/formless-$version-$target/formless" "$PREFIX/bin/formless" 755
-if ! "$PREFIX/bin/formless" --version >/dev/null 2>&1; then
+installed_binary="$PREFIX/bin/formless"
+previous_binary="$PREFIX/bin/.formless-previous.$$"
+had_previous=""
+if [ -e "$installed_binary" ] || [ -L "$installed_binary" ]; then
+  cp -Pp "$installed_binary" "$previous_binary" || die "could not preserve existing $installed_binary"
+  had_previous=1
+fi
+if ! install_file "$tmp/formless-$version-$target/formless" "$installed_binary" 755; then
+  [ -z "$had_previous" ] || rm -f "$previous_binary"
+  die "could not write $installed_binary"
+fi
+if ! "$installed_binary" --version >/dev/null 2>&1; then
+  if [ -n "$had_previous" ]; then
+    mv -f "$previous_binary" "$installed_binary" || die "could not restore previous $installed_binary from $previous_binary"
+  else
+    rm -f "$installed_binary" || die "could not remove failed executable $installed_binary"
+  fi
   die "installed binary could not run; the release may not match this system's architecture or libc (build from source with FORMLESS_FROM_SOURCE=1)"
+fi
+if [ -n "$had_previous" ]; then
+  rm -f "$previous_binary"
 fi
 if [ -f "$tmp/formless-$version-$target/formless.1" ]; then
   install_optional_man_page "$tmp/formless-$version-$target/formless.1"
