@@ -471,7 +471,7 @@ def run():
             session_trigger='#sessions .session.active .menu'
             message_trigger='#transcript .msg-menu'
             menu_check(page,session_trigger,'session menu')
-            check(page.evaluate('!__focus817.calls.includes("get_session")'),'session trigger Enter does not bubble into row navigation')
+            check(page.evaluate('!__focus817.calls.includes("get_session")&&!__focus817.calls.includes("get_session_page")'),'session trigger Enter does not bubble into row navigation')
             inactive_row='#sessions .session:not(.active)'
             inactive_trigger=inactive_row+' .menu'
             page.locator(inactive_row+' .mark').first.focus();page.keyboard.press('Tab');page.keyboard.press('Tab')
