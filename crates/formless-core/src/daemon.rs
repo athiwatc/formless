@@ -135,6 +135,92 @@ mod request_dispatch_tests {
     }
 
     #[tokio::test]
+    async fn paged_session_dispatch_resets_revision_after_tail_edit_without_truncation() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let (directory, daemon) = new_daemon();
+        let (session_id, tail_message_id) = daemon
+            .with_store(|store| {
+                let session = store.create_session(Some("tail edit dispatch".into()))?;
+                let mut tail_message_id = String::new();
+                for index in 1..=5 {
+                    tail_message_id = store
+                        .append_message(&session.id, "user", &format!("message {index}"))?
+                        .id;
+                }
+                Ok((session.id, tail_message_id))
+            })
+            .unwrap();
+
+        let initial = daemon
+            .handle(Request::GetSessionPage {
+                id: session_id.clone(),
+                after_seq: None,
+                known_revision: None,
+                before_seq: None,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(initial["history_revision"], 0);
+        assert_eq!(initial["history_has_older"], false);
+        assert_eq!(initial["messages"].as_array().unwrap().len(), 5);
+        let initial_revision = initial["history_revision"].as_i64().unwrap();
+        let initial_ids: Vec<_> = initial["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["id"].as_str().unwrap().to_owned())
+            .collect();
+
+        daemon
+            .with_store(|store| {
+                store.edit_message(&session_id, &tail_message_id, "edited message 5")
+            })
+            .unwrap();
+
+        let edited = daemon
+            .handle(Request::GetSessionPage {
+                id: session_id.clone(),
+                after_seq: None,
+                known_revision: None,
+                before_seq: None,
+                limit: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(edited["messages"].as_array().unwrap().len(), 5);
+        let edited_ids: Vec<_> = edited["messages"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|message| message["id"].as_str().unwrap().to_owned())
+            .collect();
+        assert_eq!(edited_ids, initial_ids);
+        assert_eq!(edited["messages"][4]["id"], tail_message_id);
+        assert_eq!(edited["messages"][4]["seq"], 5);
+        assert_eq!(edited["messages"][4]["content"], "edited message 5");
+
+        let reset = daemon
+            .handle(Request::GetSessionPage {
+                id: session_id,
+                after_seq: Some(5),
+                known_revision: Some(initial_revision),
+                before_seq: None,
+                limit: Some(2),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reset["history_reset"], true);
+        assert!(reset["history_revision"].as_i64().unwrap() > initial_revision);
+        assert_eq!(reset["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(reset["messages"][1]["id"], tail_message_id);
+        assert_eq!(reset["messages"][1]["seq"], 5);
+        assert_eq!(reset["messages"][1]["content"], "edited message 5");
+        drop(daemon);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
     async fn resource_snapshot_requests_dispatch_conditional_response_shapes() {
         let _env = crate::credential_env::EnvGuard::isolated();
         let (directory, daemon) = new_daemon();
