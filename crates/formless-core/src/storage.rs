@@ -2488,6 +2488,35 @@ impl Store {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn fail_run_status_update_with_full_pages_for_test(
+        &self,
+        run_id: &str,
+    ) -> Result<i64> {
+        let run_id = run_id.replace('\'', "''");
+        self.conn.execute_batch(&format!(
+            "CREATE TABLE storage_full_test_writes(payload BLOB);
+             CREATE TRIGGER storage_full_test_run_status
+             BEFORE UPDATE OF status ON runs WHEN NEW.id='{run_id}'
+             BEGIN
+                 INSERT INTO storage_full_test_writes(payload) VALUES(zeroblob(1048576));
+             END;"
+        ))?;
+        self.limit_to_current_page_count_for_test()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn restore_run_status_update_after_full_pages_for_test(
+        &self,
+        page_count: i64,
+    ) -> Result<()> {
+        self.conn.execute_batch(
+            "DROP TRIGGER storage_full_test_run_status;
+             DROP TABLE storage_full_test_writes;",
+        )?;
+        self.set_max_page_count_for_test(page_count + 32)
+    }
+
     /// Private snapshot reader; no SQLite connection ever opens the source.
     /// Busy/unsupported native locking fails closed instead of changing WAL/SHM.
     pub fn open_forecast_reader(file: &Path) -> Result<Self> {

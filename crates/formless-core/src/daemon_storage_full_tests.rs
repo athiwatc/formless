@@ -145,6 +145,104 @@ async fn sqlite_full_run_teardown_stays_gated_until_probe_succeeds() {
     assert_eq!(integrity, "ok");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn terminal_status_write_failure_finishes_run_as_paused() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let root = TestDirectory::new();
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    let db_file = paths.db_file();
+    let mut config = Config::default();
+    config.naming.enabled = false;
+    config.save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let (session_id, run_id) = daemon
+        .with_store(|store| {
+            let session = store.create_session(None)?;
+            let run_id = store.create_run(&session.id)?;
+            Ok((session.id, run_id))
+        })
+        .unwrap();
+    let page_count = daemon
+        .with_store(|store| store.fail_run_status_update_with_full_pages_for_test(&run_id))
+        .unwrap();
+
+    let (tx, mut events) = mpsc::channel(32);
+    daemon.subs.locked().push(Subscriber {
+        conn: 1,
+        tx: tx.into(),
+        filter: Arc::new(StdMutex::new(EventFilter::default())),
+        kick: CancellationToken::new(),
+        gaps: BTreeMap::new(),
+    });
+    let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    daemon.runs.locked().insert(
+        session_id.clone(),
+        RunCtl {
+            run_id: run_id.clone(),
+            cancel: cancel.clone(),
+            cancel_flag: cancel_flag.clone(),
+            steer_tx,
+            steering: Arc::new(Default::default()),
+            retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
+        },
+    );
+    *daemon.run_step_test.locked() = Some(Box::new(|_| Ok(())));
+
+    daemon
+        .clone()
+        .run_loop_inner(
+            session_id.clone(),
+            run_id.clone(),
+            cancel,
+            cancel_flag,
+            steer_rx,
+        )
+        .await;
+
+    let mut finished_status = None;
+    while let Ok(message) = events.try_recv() {
+        if let ServerMessage::Event(Event::RunFinished {
+            session_id: event_session,
+            run_id: event_run,
+            status,
+        }) = message
+        {
+            if event_session == session_id && event_run == run_id {
+                finished_status = Some(status);
+            }
+        }
+    }
+    assert_eq!(finished_status.as_deref(), Some("paused"));
+    assert!(daemon
+        .storage_full
+        .locked()
+        .as_ref()
+        .is_some_and(|state| state.affected_runs.contains_key(&run_id)));
+    daemon
+        .with_store(|store| store.restore_run_status_update_after_full_pages_for_test(page_count))
+        .unwrap();
+    assert!(daemon.ensure_storage_available().unwrap());
+    drop(daemon);
+
+    let reopened = Store::open(&db_file).unwrap();
+    assert_eq!(
+        reopened.run_status(&run_id).unwrap().as_deref(),
+        Some("paused")
+    );
+    let expected_reason = crate::storage::StorageFullError.to_string();
+    assert_eq!(
+        reopened.run_error(&run_id).unwrap().as_deref(),
+        Some(expected_reason.as_str())
+    );
+    let integrity_conn = rusqlite::Connection::open(&db_file).unwrap();
+    let integrity: String = integrity_conn
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+}
+
 #[cfg(unix)]
 #[test]
 fn artifact_io_storage_full_error_latches_the_active_run() {

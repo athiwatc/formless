@@ -8084,10 +8084,14 @@ impl Daemon {
     ) {
         let session_id = session_id.to_string();
         let run_id = run_id.to_string();
+        let mut final_status = final_status;
         let publication = self.begin_run_publication(&session_id, &run_id);
         self.finish_run_file_capture(&session_id, &run_id);
         if final_status != "paused" {
             self.record_run_status(&session_id, &run_id, final_status);
+            if self.storage_full_run_notified(&run_id) {
+                final_status = "paused";
+            }
         }
         let final_status = self.topic_orchestrator_ended(&session_id, &run_id, final_status);
         // Persist the exact terminal snapshot before a new Run or Resume can
