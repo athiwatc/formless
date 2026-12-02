@@ -342,6 +342,7 @@ pub struct CompletionResult {
     pub usage: Option<Usage>,
     pub output_limited: bool,
     pub model_used: String,
+    pub attempted_model: String,
     pub used_fallback: bool,
 }
 
@@ -971,6 +972,8 @@ pub struct ChatResult {
     pub dropped_reasoning_effort: bool,
     /// Model that actually served the request (failover routing).
     pub model_used: String,
+    /// Model name sent on the successful provider attempt.
+    pub attempted_model: String,
     pub used_fallback: bool,
     /// Output stopped at the token limit (`finish_reason: "length"`): the
     /// answer or the tool-call arguments are cut off.
@@ -2827,6 +2830,7 @@ impl Provider {
                 usage,
                 output_limited,
                 model_used: served,
+                attempted_model,
                 used_fallback,
             },
             terminal,
@@ -2873,6 +2877,32 @@ impl Provider {
         .flatten()
         .find_map(Self::reported_model_name)
         .filter(|model| !model.trim().is_empty())
+    }
+
+    fn update_stream_reported_model(reported: &mut Option<String>, response: &Value) {
+        let has_usage = response.get("usage").is_some()
+            || response.pointer("/response/usage").is_some()
+            || response.pointer("/message/usage").is_some();
+        let has_output = response
+            .get("choices")
+            .and_then(Value::as_array)
+            .is_some_and(|choices| !choices.is_empty())
+            || response
+                .pointer("/response/output")
+                .and_then(Value::as_array)
+                .is_some_and(|output| !output.is_empty())
+            || response
+                .pointer("/response/output_text")
+                .and_then(Value::as_str)
+                .is_some_and(|output| !output.is_empty())
+            || response.get("content").is_some()
+            || response.pointer("/message/content").is_some();
+        if reported.is_some() && has_usage && !has_output {
+            return;
+        }
+        if let Some(model) = Self::provider_reported_model(response) {
+            *reported = Some(model.to_string());
+        }
     }
 
     async fn post_provider(
@@ -3428,7 +3458,7 @@ impl Provider {
         let requested_model = body["model"].clone();
         let mut attempt = 0;
         let mut auth = AuthRecovery::default();
-        let (state, recovered, model_used, used_fallback) = 'request: loop {
+        let (state, recovered, model_used, attempted_model, used_fallback) = 'request: loop {
             body["model"] = requested_model.clone();
             // All stream assembly belongs to this attempt. Every retry path
             // drops it, including flags/finish reasons from a discarded stream.
@@ -3524,9 +3554,7 @@ impl Provider {
                                     continue;
                                 }
                                 SseDataLine::Json(v) => {
-                                    if let Some(model) = Self::provider_reported_model(&v) {
-                                        reported_model = Some(model.to_string());
-                                    }
+                                    Self::update_stream_reported_model(&mut reported_model, &v);
                                     self.observe_probe_model(&v);
                                     // Error/incomplete events can carry usage too. Observe
                                     // before branches that retry or return, not just success.
@@ -3752,6 +3780,7 @@ impl Provider {
                 chat_terminal.complete()
             })?;
             permit.success();
+            let model_used = reported_model.unwrap_or_else(|| attempted_model.clone());
             break (
                 StreamAttempt {
                     content,
@@ -3765,7 +3794,8 @@ impl Provider {
                     usage,
                 },
                 recovered,
-                reported_model.unwrap_or(attempted_model),
+                model_used,
+                attempted_model,
                 used_fallback,
             );
         };
@@ -3810,6 +3840,7 @@ impl Provider {
             thinking_blocks: Vec::new(),
             dropped_reasoning_effort: recovered.dropped_effort,
             model_used,
+            attempted_model,
             used_fallback,
             truncated,
             usage,
@@ -3874,9 +3905,7 @@ impl Provider {
                 let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
                     return;
                 };
-                if let Some(model) = Self::provider_reported_model(&v) {
-                    *reported_model = Some(model.to_string());
-                }
+                Self::update_stream_reported_model(reported_model, &v);
                 self.observe_probe_model(&v);
                 match f.event(&v) {
                     crate::anthropic::Delta::Text(t) => on_delta(DeltaKind::Content, t),
@@ -4001,13 +4030,15 @@ impl Provider {
                 routing.returned();
             }
             charged.finish(true)?;
+            let model_used = reported_model.unwrap_or_else(|| attempted_model.clone());
             return Ok(ChatResult {
                 content: f.text,
                 reasoning: f.thinking,
                 tool_calls,
                 thinking_blocks: f.thinking_blocks,
                 dropped_reasoning_effort: false,
-                model_used: reported_model.unwrap_or(attempted_model),
+                model_used,
+                attempted_model,
                 used_fallback,
                 truncated: f.truncated,
                 usage: Some(usage),
@@ -5688,6 +5719,10 @@ mod probe_tests;
 #[cfg(test)]
 #[path = "provider_breaker_tests.rs"]
 mod breaker_tests;
+
+#[cfg(test)]
+#[path = "provider_stream_identity_tests.rs"]
+mod stream_identity_tests;
 
 #[cfg(test)]
 mod tests {
