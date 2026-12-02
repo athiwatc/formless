@@ -1714,6 +1714,11 @@ impl Daemon {
                 return Err(format!("tool nesting deeper than {max_depth}: a cycle?"));
             }
             let caps = caps.bind(&input)?;
+            let ceiling = if mode == HostMode::ReplayLimited {
+                canonical_replay_fs_caps(&caps)?
+            } else {
+                caps.clone()
+            };
             let ops_daemon = this.clone();
             let ops = Arc::new(ReplayOps {
                 daemon: this,
@@ -1722,7 +1727,7 @@ impl Daemon {
                 cand_name,
                 override_cand,
                 mode,
-                ceiling: caps.clone(),
+                ceiling,
                 handle: tokio::runtime::Handle::current(),
             });
             let req = ExecRequest {
@@ -1887,6 +1892,21 @@ fn exact_net_scope_covers(grant: &str, requested: &str) -> bool {
         && grant_port.is_none_or(|port| Some(port) == requested_port)
 }
 
+fn canonical_replay_fs_caps(caps: &Capabilities) -> Result<Capabilities, String> {
+    let mut canonical = caps.clone();
+    for scope in &mut canonical.fs_read {
+        *scope = formless_runtime::caps::canonical_path(scope)?
+            .to_string_lossy()
+            .into_owned();
+    }
+    for scope in &mut canonical.fs_write {
+        *scope = formless_runtime::caps::canonical_path(scope)?
+            .to_string_lossy()
+            .into_owned();
+    }
+    Ok(canonical)
+}
+
 struct ReplayOps {
     daemon: Arc<Daemon>,
     depth: usize,
@@ -1953,14 +1973,16 @@ impl HostOps for ReplayOps {
                 _ => return Err(format!("no tool named '{name}'")),
             }
         };
-        let nested_caps = caps.bind(&input).map_err(|error| error.to_string())?;
-        if self.mode == HostMode::ReplayLimited
-            && (!self.ceiling.covers(&nested_caps)
-                || !nested_private_network_scopes_within_ceiling(&self.ceiling, &nested_caps))
-        {
-            return Err(format!(
-                "nested Tool '{name}' exceeds the approved ReplayLimited capability scope"
-            ));
+        let mut nested_caps = caps.bind(&input).map_err(|error| error.to_string())?;
+        if self.mode == HostMode::ReplayLimited {
+            nested_caps = canonical_replay_fs_caps(&nested_caps)?;
+            if !self.ceiling.covers(&nested_caps)
+                || !nested_private_network_scopes_within_ceiling(&self.ceiling, &nested_caps)
+            {
+                return Err(format!(
+                    "nested Tool '{name}' exceeds the approved ReplayLimited capability scope"
+                ));
+            }
         }
         let (depth, overlay, cand_name, cand) = (
             self.depth,
@@ -1974,7 +1996,7 @@ impl HostOps for ReplayOps {
                     &tool_name,
                     &code,
                     &output_schema,
-                    &caps,
+                    &nested_caps,
                     memory_mb,
                     input,
                     &cand_name,

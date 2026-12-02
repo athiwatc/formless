@@ -246,6 +246,109 @@ async fn narrowing_replay_baseline_keeps_removed_filesystem_grant() {
     assert_eq!(counts["candidate_only"], 0);
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn replay_limited_nested_symlink_cannot_escape_parent_filesystem_ceiling() {
+    use std::os::unix::fs::symlink;
+
+    let env = crate::credential_env::EnvGuard::isolated();
+    let root = std::env::temp_dir().join(format!("replay-parent-root-{}", uuid::Uuid::new_v4()));
+    let outside =
+        std::env::temp_dir().join(format!("replay-outside-root-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::create_dir_all(&outside).unwrap();
+    let secret = outside.join("private.txt");
+    std::fs::write(&secret, "synthetic-private-fixture").unwrap();
+    let inside = root.join("inside.txt");
+    std::fs::write(&inside, "approved-fixture").unwrap();
+    symlink(&outside, root.join("alias")).unwrap();
+
+    let parent_caps = Capabilities::parse(&[format!("fs:read:{}", root.display())]).unwrap();
+    let inside_caps = Capabilities::parse(&[format!("fs:read:{}", inside.display())]).unwrap();
+    let nested_caps =
+        Capabilities::parse(&[format!("fs:read:{}", root.join("alias").display())]).unwrap();
+    assert!(parent_caps.covers(&inside_caps));
+    assert!(parent_caps.covers(&nested_caps));
+
+    let parent_code = "async function run(){return {value:await tools.call('nested_reader',{})};}";
+    let inside_path = serde_json::to_string(&inside.to_string_lossy().to_string()).unwrap();
+    let inside_code = format!("function run(){{return {{text:fs.read({inside_path})}};}}");
+    let nested_path = serde_json::to_string(&secret.to_string_lossy().to_string()).unwrap();
+    let nested_code = format!("function run(){{return {{text:fs.read({nested_path})}};}}");
+    let f = Fixture::with_capabilities(&env, 1, parent_code, parent_code, &parent_caps, vec![]);
+    f.daemon
+        .with_store(|st| {
+            st.create_tool_version(
+                "nested_inside",
+                "approved nested replay fixture",
+                "{}",
+                r#"{"type":"object"}"#,
+                &inside_code,
+                &inside_caps,
+                64,
+                "test",
+            )?;
+            st.create_tool_version(
+                "nested_reader",
+                "symlink boundary fixture",
+                "{}",
+                r#"{"type":"object"}"#,
+                &nested_code,
+                &nested_caps,
+                64,
+                "test",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let inside_parent_code =
+        "async function run(){return {value:await tools.call('nested_inside',{})};}";
+    let result = f
+        .daemon
+        .replay_exec_with_mode(
+            &f.tool.name,
+            inside_parent_code,
+            r#"{"type":"object"}"#,
+            &parent_caps,
+            64,
+            json!({}),
+            &f.tool.name,
+            None,
+            0,
+            Overlay::default(),
+            HostMode::ReplayLimited,
+        )
+        .await
+        .unwrap();
+    assert_eq!(result["value"]["text"], "approved-fixture");
+
+    let error = f
+        .daemon
+        .replay_exec_with_mode(
+            &f.tool.name,
+            parent_code,
+            r#"{"type":"object"}"#,
+            &parent_caps,
+            64,
+            json!({}),
+            &f.tool.name,
+            None,
+            0,
+            Overlay::default(),
+            HostMode::ReplayLimited,
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        error.contains("exceeds the approved ReplayLimited capability scope"),
+        "{error}"
+    );
+    assert!(!error.contains("synthetic-private-fixture"), "{error}");
+    let _ = std::fs::remove_dir_all(root);
+    let _ = std::fs::remove_dir_all(outside);
+}
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.daemon.shutdown.cancel();
