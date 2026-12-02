@@ -2844,6 +2844,12 @@ Tools fill capability gaps; skills say how to use them well.
   built-in `load_skill(name)` (recorded as a load, for metrics), extra
   files with `read_skill_file(name, path)` (confined to the skill's
   folder); `find_tools` also lists matching skills.
+- **Revocation.** Disabling or removing a skill appends a revocation
+  system-note to each Session recorded in skill_loads at its next step
+  boundary. It tells the agent to stop following the skill, without
+  rewriting the cached prompt. The acting client confirms how many existing
+  Sessions received the notice; other Sessions pick up the change on their
+  next Session or compaction.
 - **Scripts never run on the host.** Bundled scripts are flagged at
   install and review, and `load_skill` lists them with a note: to use one,
   the agent reads it and ports it to a Tool with `create_tool` (sandboxed,
@@ -2915,6 +2921,12 @@ suite cannot measure preferences.
   it keeps the cache stable. A new note applies from the next Session, or
   from this one after compaction, which adds a note to the chat that the
   prompt changed. Disabled notes are left out.
+- **Revocation.** Disabling, editing, or deleting a memory appends a revocation
+  system-note to each existing Session whose snapshot contains its [id], at
+  that Session's next step boundary. It tells the agent to disregard the
+  disabled/deleted note or the old version of an edited note; the acting
+  client confirms how many existing Sessions received it. Other Sessions pick
+  up the change on their next Session or compaction.
 - **Visible and editable.** Every agent write shows live in the chat
   (`remembered: …`, `already remembered (disabled): …`, `forgot: …`). Management uses `ListMemories`,
   `UpsertMemory` (add with no `id`, author `user`; or edit the text,

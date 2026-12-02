@@ -777,7 +777,8 @@
   async function act(req, okText, timeoutMs, retry) {
     try {
       const r = await request(req, timeoutMs);
-      if (okText) toast(okText);
+      const confirmation = typeof r?.confirmation === "string" ? r.confirmation.trim() : "";
+      if (okText) toast(confirmation ? okText + " · " + confirmation : okText);
       return r;
     } catch (e) {
       toast(e.message, true, retry ? { label: "Retry", run: retry } : null);
@@ -8746,7 +8747,8 @@
       const notice = memory ? "Saved" : result.enabled === false
         ? "Already remembered (disabled); it remains off until you explicitly enable it."
         : "Added";
-      toast(notice);
+      const confirmation = typeof result.confirmation === "string" ? result.confirmation.trim() : "";
+      toast(confirmation ? notice + " · " + confirmation : notice);
       refreshSettings();
     }
   }

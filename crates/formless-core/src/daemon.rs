@@ -3620,6 +3620,7 @@ impl Daemon {
                 Ok(serde_json::to_value(info)?)
             }
             Request::RemoveSkill { name } => {
+                let sessions = self.with_reader(|st| st.sessions_that_loaded_skill(&name))?;
                 let dirs = self.with_store(|st| st.remove_skill(&name))?;
                 if dirs.is_empty() {
                     return Err(anyhow::Error::new(RequestFailure::not_found(format!(
@@ -3628,10 +3629,25 @@ impl Daemon {
                 }
                 let _ = std::fs::remove_dir_all(self.paths.data_dir.join("skills").join(&name));
                 let _ = self.with_store(|st| st.audit("user", "skill.remove", &name));
+                let sessions_notified = self.append_revocation_note(
+                    &sessions,
+                    &format!(
+                        "The user removed skill \"{name}\". Stop following its instructions; this revocation takes precedence over any earlier skill content."
+                    ),
+                )?;
                 self.broadcast(Event::SkillsChanged);
-                Ok(json!({"removed": name}))
+                Ok(json!({
+                    "removed": name,
+                    "sessions_notified": sessions_notified,
+                    "confirmation": Self::revocation_confirmation(sessions_notified),
+                }))
             }
             Request::SetSkillEnabled { name, enabled } => {
+                let sessions = if enabled {
+                    Vec::new()
+                } else {
+                    self.with_reader(|st| st.sessions_that_loaded_skill(&name))?
+                };
                 if !self.with_store(|st| st.set_skill_enabled(&name, enabled))? {
                     return Err(anyhow::Error::new(RequestFailure::not_found(format!(
                         "no skill named '{name}'"
@@ -3643,8 +3659,24 @@ impl Daemon {
                     "skill.disable"
                 };
                 let _ = self.with_store(|st| st.audit("user", action, &name));
+                let sessions_notified = if enabled {
+                    0
+                } else {
+                    self.append_revocation_note(
+                        &sessions,
+                        &format!(
+                            "The user disabled skill \"{name}\". Stop following its instructions; this revocation takes precedence over any earlier skill content."
+                        ),
+                    )?
+                };
                 self.broadcast(Event::SkillsChanged);
-                Ok(json!({"name": name, "enabled": enabled}))
+                let mut result = json!({"name": name, "enabled": enabled});
+                if !enabled {
+                    result["sessions_notified"] = json!(sessions_notified);
+                    result["confirmation"] =
+                        json!(Self::revocation_confirmation(sessions_notified));
+                }
+                Ok(result)
             }
             Request::GetSkill { name } => {
                 let info = self
@@ -4763,6 +4795,10 @@ impl Daemon {
                 scope,
                 enabled,
             } => {
+                let before = match id.as_deref() {
+                    Some(id) => self.with_reader(|st| st.get_memory(id))?,
+                    None => None,
+                };
                 let m = match id {
                     Some(id) => self
                         .with_store(|st| {
@@ -4782,19 +4818,58 @@ impl Daemon {
                         }
                     }
                 };
+                let mut sessions_notified = None;
+                if let Some(before) = before {
+                    let edited = before.text != m.text || before.scope != m.scope;
+                    let disabled = enabled == Some(false);
+                    if edited || disabled {
+                        let note = match (edited, disabled) {
+                            (true, true) => format!(
+                                "The user edited and disabled memory [{}]. Disregard the old version and stop following it.",
+                                m.id
+                            ),
+                            (true, false) => format!(
+                                "The user edited memory [{}]. Disregard the old version and stop following it.",
+                                m.id
+                            ),
+                            (false, true) => format!(
+                                "The user disabled memory [{}]. Disregard it and stop following it.",
+                                m.id
+                            ),
+                            (false, false) => unreachable!(),
+                        };
+                        let sessions =
+                            self.with_reader(|st| st.sessions_with_memory_snapshot(&m.id))?;
+                        sessions_notified = Some(self.append_revocation_note(&sessions, &note)?);
+                    }
+                }
                 let _ = self.with_store(|st| st.audit("user", "memory.upsert", &m.id));
                 self.broadcast(Event::MemoryUpdated);
-                Ok(serde_json::to_value(m)?)
+                let mut result = serde_json::to_value(m)?;
+                if let Some(count) = sessions_notified {
+                    result["sessions_notified"] = json!(count);
+                    result["confirmation"] = json!(Self::revocation_confirmation(count));
+                }
+                Ok(result)
             }
             Request::DeleteMemory { id } => {
+                let sessions = self.with_reader(|st| st.sessions_with_memory_snapshot(&id))?;
                 if !self.with_store(|st| st.delete_memory(&id))? {
                     return Err(anyhow::Error::new(RequestFailure::not_found(format!(
                         "no memory '{id}'"
                     ))));
                 }
+                let sessions_notified = self.append_revocation_note(
+                    &sessions,
+                    &format!("The user removed memory [{id}]. Disregard it and stop following it."),
+                )?;
                 let _ = self.with_store(|st| st.audit("user", "memory.delete", &id));
                 self.broadcast(Event::MemoryUpdated);
-                Ok(json!({"deleted": id}))
+                Ok(json!({
+                    "deleted": id,
+                    "sessions_notified": sessions_notified,
+                    "confirmation": Self::revocation_confirmation(sessions_notified),
+                }))
             }
             Request::ExportSkill { name } => {
                 self.with_reader(|st| crate::skills::export(st, &name))
@@ -14534,13 +14609,27 @@ impl Daemon {
             .with_store(|st| st.get_memory(id))?
             .with_context(|| RequestFailure::not_found(format!("no memory '{id}'")))?;
         self.with_store(|st| st.delete_memory(id))?;
+        let sessions = self.with_reader(|st| st.sessions_with_memory_snapshot(id))?;
+        let sessions_notified = self.append_revocation_note(
+            &sessions,
+            &format!("The user removed memory [{id}]. Disregard it and stop following it."),
+        )?;
         let _ = self.with_store(|st| st.audit("agent", "memory.forget", id));
         self.broadcast(Event::MemoryUpdated);
         self.broadcast(Event::Note {
             session_id: Some(session_id.to_string()),
-            text: format!("forgot: {} [{id}]", m.text),
+            text: format!(
+                "forgot: {} [{id}]. {}",
+                m.text,
+                Self::revocation_confirmation(sessions_notified)
+            ),
         });
-        Ok(json!({"forgotten": id}).to_string())
+        Ok(json!({
+            "forgotten": id,
+            "sessions_notified": sessions_notified,
+            "confirmation": Self::revocation_confirmation(sessions_notified),
+        })
+        .to_string())
     }
 
     fn load_skill_impl(&self, session_id: &str, run_id: &str, args: &Value) -> Result<String> {
@@ -16017,6 +16106,40 @@ impl Daemon {
         if !ids.is_empty() {
             let _ = self.with_store(|st| st.set_run_memories(run_id, &ids));
         }
+    }
+
+    fn append_revocation_note(&self, sessions: &[String], note: &str) -> Result<usize> {
+        if sessions.is_empty() {
+            return Ok(0);
+        }
+        let appended = self.with_store(|st| {
+            st.transaction(|st| {
+                sessions
+                    .iter()
+                    .map(|session_id| {
+                        Ok((
+                            session_id.clone(),
+                            st.append_message(session_id, "system-note", note)?,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()
+            })
+        })?;
+        let count = appended.len();
+        for (session_id, message) in appended {
+            self.broadcast(Event::MessageAppended {
+                session_id,
+                message,
+            });
+        }
+        Ok(count)
+    }
+
+    fn revocation_confirmation(count: usize) -> String {
+        format!(
+            "Revocation takes effect in {count} active Session{} now; other Sessions receive the change on their next Session/compaction.",
+            if count == 1 { "" } else { "s" }
+        )
     }
 
     /// Log arguments that arrived as JSON strings and were parsed (§7.3).

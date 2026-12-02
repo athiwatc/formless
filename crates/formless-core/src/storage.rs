@@ -6753,6 +6753,18 @@ impl Store {
             .flatten())
     }
 
+    /// Sessions whose frozen system prompt contains this memory's id.
+    pub fn sessions_with_memory_snapshot(&self, id: &str) -> Result<Vec<String>> {
+        let marker = format!("[{id}]");
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM sessions
+             WHERE instr(COALESCE(system_prompt, ''), ?1) > 0
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![marker], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn set_session_system_prompt(&self, session_id: &str, prompt: &str) -> Result<()> {
         self.ex(
             "UPDATE sessions SET system_prompt=?2 WHERE id=?1",
@@ -7596,6 +7608,18 @@ impl Store {
             params![name, session_id, run_id, now()],
         )?;
         Ok(())
+    }
+
+    /// Sessions that have loaded a skill and may still carry its instructions.
+    pub fn sessions_that_loaded_skill(&self, name: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT s.id FROM sessions s
+             JOIN skill_loads l ON l.session_id=s.id
+             JOIN skills k ON k.id=l.skill_id
+             WHERE k.name=?1 ORDER BY s.id",
+        )?;
+        let rows = stmt.query_map(params![name], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Retire auto-created skills that are unused (no load since `cutoff`,

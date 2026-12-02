@@ -280,6 +280,8 @@ enum Pending {
     },
     /// `/revoke TOOL [CAP]`: the reply says what config trust still allows.
     Revoked,
+    /// A skill or memory revocation: the reply confirms which Sessions were updated.
+    Revocation,
     /// `/test`, Ctrl+T in the picker: a model test (SPEC §4.3).
     TestModel,
     /// `/routing`: the latest routing decisions.
@@ -4608,6 +4610,11 @@ impl App {
                                 self.notes.push(format!("loaded skill {name}"));
                             }
                         }
+                        Pending::Revocation => {
+                            if let Some(confirmation) = result["confirmation"].as_str() {
+                                self.notes.push(confirmation.to_string());
+                            }
+                        }
                         Pending::SkillPreview => {
                             let name = result["skill"]["name"].as_str().unwrap_or_default();
                             let retired = result["skill"]["retired"] == true;
@@ -4696,7 +4703,10 @@ impl App {
                                     .push(format!("no memory mentions \"{}\"", self.forget_query));
                             } else if self.forget_confirm {
                                 for m in &hits {
-                                    self.fire(Request::DeleteMemory { id: m.id.clone() });
+                                    self.request(
+                                        Pending::Revocation,
+                                        Request::DeleteMemory { id: m.id.clone() },
+                                    );
                                 }
                                 self.notes.push(format!("forgot {} memories", hits.len()));
                             } else {
@@ -8296,10 +8306,18 @@ impl App {
                     .nth(2)
                     .unwrap_or_default()
                     .to_string();
-                self.fire(Request::SetSkillEnabled {
+                let request = Request::SetSkillEnabled {
                     name: name.clone(),
                     enabled,
-                });
+                };
+                if enabled {
+                    self.fire(request);
+                } else {
+                    self.request(
+                        Pending::Revocation,
+                        request,
+                    );
+                }
                 self.notes.push(format!(
                     "{} skill {name}",
                     if enabled { "enabling" } else { "disabling" }
@@ -8697,7 +8715,11 @@ impl App {
                 };
                 match req {
                     Some(req) if !id.is_empty() => {
-                        self.fire(req);
+                        if matches!(verb, "rm" | "delete" | "off" | "edit") {
+                            self.request(Pending::Revocation, req);
+                        } else {
+                            self.fire(req);
+                        }
                         self.notes.push(format!("memory {verb} {id}"));
                     }
                     _ => self
@@ -22924,6 +22946,34 @@ mod tests {
             );
             assert!(sent.try_recv().is_err(), "{command} must send one request");
         }
+    }
+
+    #[test]
+    fn skill_disable_displays_daemon_revocation_confirmation() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("skills disable foo");
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::SetSkillEnabled { ref name, enabled: false } if name == "foo"
+        ));
+        let confirmation = "Revocation takes effect in 1 active Session now; other Sessions receive the change on their next Session/compaction.";
+        reply
+            .send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                result: Some(serde_json::json!({"confirmation": confirmation})),
+                error: None,
+            })
+            .unwrap();
+        app.drain_daemon();
+
+        assert_eq!(app.notes.last().map(String::as_str), Some(confirmation));
     }
 
     #[test]
