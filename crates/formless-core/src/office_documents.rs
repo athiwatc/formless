@@ -65,6 +65,7 @@ fn extract_xml_text(xml: &str, format: Format) -> Result<String> {
     let mut root_seen = false;
     let mut declaration_seen = false;
     let mut word_text = false;
+    let mut word_run_depth = 0usize;
     let mut paragraph_depth = 0usize;
     let mut odt_ignored_depth = 0usize;
     let mut word_table_depth = 0usize;
@@ -148,6 +149,7 @@ fn extract_xml_text(xml: &str, format: Format) -> Result<String> {
             match format {
                 Format::Word => match local_name {
                     "tbl" => word_table_depth = word_table_depth.saturating_sub(1),
+                    "r" => word_run_depth = word_run_depth.saturating_sub(1),
                     "t" => word_text = false,
                     "p" => separate_paragraph(&mut output),
                     "tc" => separate_cell(&mut output),
@@ -183,8 +185,9 @@ fn extract_xml_text(xml: &str, format: Format) -> Result<String> {
             match format {
                 Format::Word => match local_name {
                     "tbl" if !self_closing => word_table_depth += 1,
+                    "r" if !self_closing => word_run_depth += 1,
                     "t" => word_text = !self_closing,
-                    "tab" => append_limited(&mut output, "\t")?,
+                    "tab" if word_run_depth > 0 => append_limited(&mut output, "\t")?,
                     "br" | "cr" => append_limited(&mut output, "\n")?,
                     _ => {}
                 },
@@ -510,6 +513,18 @@ mod tests {
         assert_eq!(
             extract("fixture.docx", &bytes).unwrap().as_deref(),
             Some("\tmiddle\t\tlast\t")
+        );
+    }
+
+    #[test]
+    fn word_tab_stop_settings_are_not_extracted_as_text() {
+        let bytes = package(
+            "word/document.xml",
+            "<w:document><w:body><w:p><w:pPr><w:tabs><w:tab w:val=\"left\" w:pos=\"720\"/></w:tabs></w:pPr><w:r><w:t>typed</w:t><w:tab/><w:t>tab</w:t></w:r></w:p></w:body></w:document>",
+        );
+        assert_eq!(
+            extract("fixture.docx", &bytes).unwrap().as_deref(),
+            Some("typed\ttab")
         );
     }
 
