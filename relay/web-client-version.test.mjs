@@ -42,7 +42,7 @@ test("notices occupy a safe, scrollable row above the app and pairing views", ()
   const viewRow = styles.match(/\.pair,\s*\.app\s*\{([^}]*)\}/)?.[1];
   assert.match(body, /display:\s*grid/);
   assert.match(body, /grid-template-rows:\s*auto\s+minmax\(0,\s*1fr\)/);
-  assert.match(stack, /width:\s*min\([^;]*var\(--safe-left\)[^;]*var\(--safe-right\)/);
+  assert.match(stack, /width:\s*min\([^;]*var\(--app-viewport-width,\s*100dvw\)[^;]*var\(--safe-left\)[^;]*var\(--safe-right\)/);
   assert.match(stack, /max-height:\s*min\(calc\(var\(--app-viewport-height,\s*100dvh\)\s*\*\s*\.35\),\s*calc\(var\(--app-viewport-height,/);
   assert.match(stack, /overflow-y:\s*auto/);
   assert.doesNotMatch(stack, /position:\s*(?:fixed|absolute)/);
