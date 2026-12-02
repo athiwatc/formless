@@ -668,6 +668,73 @@ async fn streamable_http_servers_work() {
 }
 
 #[tokio::test]
+async fn streamable_http_sse_answer_does_not_wait_for_stream_close() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        http::StatusCode,
+        response::{
+            sse::{Event, Sse},
+            IntoResponse,
+        },
+        routing::post,
+        Json, Router,
+    };
+    use futures_util::StreamExt;
+    use std::convert::Infallible;
+
+    let app = Router::new().route(
+        "/mcp",
+        post(|Json(msg): Json<Value>| async move {
+            if msg.get("id").is_none() {
+                return StatusCode::ACCEPTED.into_response();
+            }
+            if msg["method"] == "initialize" || msg["method"] == "tools/list" {
+                return Json(answer(
+                    &msg["id"],
+                    msg["method"].as_str().unwrap(),
+                    &msg["params"],
+                ))
+                .into_response();
+            }
+            let reply = json!({"jsonrpc": "2.0", "id": msg["id"], "result": {"received": true}});
+            let stream = futures_util::stream::once(async move {
+                Ok::<_, Infallible>(Event::default().event("message").data(reply.to_string()))
+            })
+            .chain(futures_util::stream::pending());
+            Sse::new(stream).into_response()
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = McpCfg {
+        servers: [(
+            "web".to_string(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        request_timeout_secs: 1,
+        ..Default::default()
+    };
+    let conn = Manager::default()
+        .connection(&temp_paths("mcphttp-sse-open"), &cfg, "web")
+        .await
+        .unwrap();
+    let reply = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        conn.request("ping", json!({})),
+    )
+    .await
+    .expect("MCP SSE answer is bounded")
+    .unwrap();
+    assert_eq!(reply, json!({"received": true}));
+}
+
+#[tokio::test]
 async fn streamable_http_request_timeout_sends_cancellation() {
     let _env = credential_env::EnvGuard::isolated();
     use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};

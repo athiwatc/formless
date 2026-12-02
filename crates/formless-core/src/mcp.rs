@@ -246,6 +246,35 @@ fn sse_messages(body: &str) -> Vec<Value> {
         .collect()
 }
 
+fn sse_event_end(body: &[u8]) -> Option<usize> {
+    let mut index = 0;
+    let mut line_breaks = 0;
+    while index < body.len() {
+        match body[index] {
+            b'\r' => {
+                line_breaks += 1;
+                index += if body.get(index + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'\n' => {
+                line_breaks += 1;
+                index += 1;
+            }
+            _ => {
+                line_breaks = 0;
+                index += 1;
+            }
+        }
+        if line_breaks == 2 {
+            return Some(index);
+        }
+    }
+    None
+}
+
 fn with_headers(
     mut req: reqwest::RequestBuilder,
     headers: &[(String, String)],
@@ -619,14 +648,32 @@ impl Connection {
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|c| c.contains("text/event-stream"));
-        let body = resp.text().await?;
-        let messages = if is_sse {
-            sse_messages(&body)
-        } else {
-            match serde_json::from_str::<Value>(&body)? {
-                Value::Array(batch) => batch,
-                one => vec![one],
+        if is_sse {
+            let mut response = resp;
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                body.extend_from_slice(&chunk);
+                while let Some(end) = sse_event_end(&body) {
+                    let event: Vec<_> = body.drain(..end).collect();
+                    let event = String::from_utf8_lossy(&event)
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n");
+                    for m in sse_messages(&event) {
+                        if m["id"].as_u64() == Some(want) && m.get("method").is_none() {
+                            return Ok(Some(m));
+                        }
+                        if let Some(reply) = route(&m, &self.pending, &self.tools_changed) {
+                            let _ = Box::pin(self.http_post(&reply, None)).await;
+                        }
+                    }
+                }
             }
+            return Ok(None);
+        }
+        let body = resp.text().await?;
+        let messages = match serde_json::from_str::<Value>(&body)? {
+            Value::Array(batch) => batch,
+            one => vec![one],
         };
         let mut answer = None;
         for m in messages {
