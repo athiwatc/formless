@@ -3,6 +3,8 @@ mod cli_attach;
 mod cli_commands;
 #[cfg(test)]
 mod cli_help_tests;
+#[cfg(test)]
+mod cli_jobs_confirmation_tests;
 mod cli_main_chat;
 mod cli_mcp_prompts;
 mod cli_mcp_test;
@@ -8005,7 +8007,9 @@ fn confirm_schedule_preview<R: BufRead, W: Write>(
     write!(output, "Store this schedule? [y/N] ")?;
     output.flush()?;
     let mut answer = String::new();
-    input.read_line(&mut answer)?;
+    if input.read_line(&mut answer)? == 0 {
+        bail!("schedule confirmation is required; use --yes for non-interactive use");
+    }
     Ok(matches!(
         answer.trim().to_ascii_lowercase().as_str(),
         "y" | "yes"
