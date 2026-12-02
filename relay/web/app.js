@@ -11397,6 +11397,20 @@
   $("notes-btn").onclick = () => setActivityDrawer($("notes-panel").classList.contains("hidden"));
   $("notes-close").onclick = () => setActivityDrawer(false);
   // Attachments (SPEC §5.6): stored by the daemon, sent with the next message.
+  function attachmentReadWarning(attachment) {
+    if (attachment?.reference || attachment?.imported) return "";
+    if (typeof attachment?.warning === "string" && attachment.warning) return attachment.warning;
+    const mime = String(attachment?.mime || "application/octet-stream").toLowerCase();
+    const extension = String(attachment?.name || "").split(".").pop().toLowerCase();
+    if (mime === "application/octet-stream" && ["docx", "odt"].includes(extension)) return "";
+    const hasReader = mime.startsWith("text/") || [
+      "application/json", "application/xml", "application/pdf",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "application/vnd.oasis.opendocument.text", "image/svg+xml",
+      "image/png", "image/jpeg", "image/gif", "image/webp",
+    ].includes(mime) || mime.startsWith("audio/");
+    return hasReader ? "" : "The agent can see only the attachment name and size; this binary type has no text extractor.";
+  }
   /** Upload `file` in pieces (#909): the daemon checks the size first, then
    * each piece is read, encoded and sent on its own, so neither side holds
    * the whole file several times over, and no relay message is near its
@@ -11434,6 +11448,7 @@
       const r = await uploadFile(sid, file);
       if (r) {
         (S.chips[sid] = S.chips[sid] || []).push(r);
+        if (r.warning) note(file.name + ": " + r.warning);
         if (S.current === sid) renderChips();
       } else failed.push(file);
     }
@@ -11448,7 +11463,7 @@
     if (!atts.length) return [];
     return [h("div", { class: "muted sent-from" }, ...atts.map((a) => h("span", { class: "tag attach-chip" },
       h("span", { class: "attach-icon" }, a.reference ? "↗" : (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
-      h("span", { class: "attach-name" }, a.name || "attachment", a.expired ? " · expired" : ""))))];
+      h("span", { class: "attach-name" }, a.name || "attachment", a.expired ? " · expired" : "", attachmentReadWarning(a) ? " · ⚠ name and size only" : ""))))];
   }
   /** The current Session's pending attachments, each removable (×). */
   function renderChips() {
@@ -11458,9 +11473,9 @@
     const focusKey = focusIndex >= 0 ? previous[focusIndex].dataset.attachmentKey : null;
     const list = S.chips[S.current] || [];
     box.classList.toggle("hidden", !list.length);
-    box.replaceChildren(...list.map((a) => h("span", { class: "tag attach-chip", title: (a.mime || "file") + " · " + Math.max(1, Math.round(a.bytes / 1024)) + " KB" },
+    box.replaceChildren(...list.map((a) => h("span", { class: "tag attach-chip", title: (a.mime || "file") + " · " + Math.max(1, Math.round(a.bytes / 1024)) + " KB" + (attachmentReadWarning(a) ? " · " + attachmentReadWarning(a) : "") },
       h("span", { class: "attach-icon" }, (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
-      h("span", { class: "attach-name" }, a.name),
+      h("span", { class: "attach-name" }, a.name, attachmentReadWarning(a) ? " · ⚠ name and size only" : ""),
       h("button", { class: "btn ghost small", type: "button", "data-attachment-key": a.id || a.path || a.name || "", "aria-label": "Remove " + a.name, onclick: async () => {
         const sid = S.current;
         // A referenced file (too big to attach) is named by its path.
