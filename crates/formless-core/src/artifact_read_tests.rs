@@ -1158,3 +1158,52 @@ async fn topic_fixture_scoped_mcp_results_conversations_files_and_cancellation()
         .with_store(|st| st.authenticate_topic_attempt(&second.id, &token))
         .is_err());
 }
+
+#[test]
+fn office_attachment_artifacts_read_as_document_text_and_binary_spreadsheets_warn() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    for (name, member, xml, expected) in [
+        (
+            "fixture.docx",
+            "word/document.xml",
+            r#"<w:document><w:body><w:p><w:r><w:t>Office &amp; text</w:t></w:r></w:p></w:body></w:document>"#,
+            "Office & text",
+        ),
+        (
+            "fixture.odt",
+            "content.xml",
+            r#"<office:document-content><text:p>OpenDocument text</text:p></office:document-content>"#,
+            "OpenDocument text",
+        ),
+    ] {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file(member, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut writer, xml.as_bytes()).unwrap();
+        let package = writer.finish().unwrap().into_inner();
+        let path = f.paths.data_dir.join("artifacts").join(name);
+        std::fs::write(&path, &package).unwrap();
+        let id = f.record(&path, package.len() as i64, Some(&f.session));
+        let result: Value = serde_json::from_str(
+            &f.daemon()
+                .read_artifact_impl(&f.session, &json!({"id":id}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["text"], expected);
+        assert_eq!(result["total_chars"], expected.chars().count());
+        assert!(!result["text"].as_str().unwrap().contains("PK"));
+    }
+
+    let path = f.paths.data_dir.join("artifacts/fixture.xlsx");
+    let package = b"PK\x03\x04synthetic spreadsheet";
+    std::fs::write(&path, package).unwrap();
+    let id = f.record(&path, package.len() as i64, Some(&f.session));
+    let error = f
+        .daemon()
+        .read_artifact_impl(&f.session, &json!({"id":id}))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("only the attachment name and size"));
+}
