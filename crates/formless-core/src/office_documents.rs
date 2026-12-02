@@ -150,7 +150,7 @@ fn extract_xml_text(xml: &str, format: Format) -> Result<String> {
                     "t" => word_text = false,
                     "p" => separate_paragraph(&mut output),
                     "tc" => separate_cell(&mut output),
-                    "tr" => separate_paragraph(&mut output),
+                    "tr" => separate_row(&mut output),
                     _ => {}
                 },
                 Format::OpenDocument => match local_name {
@@ -204,9 +204,7 @@ fn extract_xml_text(xml: &str, format: Format) -> Result<String> {
     if !stack.is_empty() {
         bail!("Office document XML contains an unclosed tag");
     }
-    Ok(output
-        .trim_matches(|ch| matches!(ch, '\n' | '\t' | ' '))
-        .to_string())
+    Ok(output.trim_matches('\n').to_string())
 }
 
 fn capture_text(format: Format, word_text: bool, paragraph_depth: usize) -> bool {
@@ -436,9 +434,14 @@ fn separate_cell(output: &mut String) {
     if output.ends_with('\n') {
         output.pop();
     }
-    if !output.is_empty() && !output.ends_with('\t') {
-        output.push('\t');
+    output.push('\t');
+}
+
+fn separate_row(output: &mut String) {
+    if output.ends_with('\t') {
+        output.pop();
     }
+    separate_paragraph(output);
 }
 
 #[cfg(test)]
@@ -483,6 +486,18 @@ mod tests {
         assert_eq!(
             extract("fixture.docx", &bytes).unwrap().as_deref(),
             Some("Heading & title\nLine\ttwo\nthree\nleft\tright")
+        );
+    }
+
+    #[test]
+    fn empty_word_table_cells_preserve_column_positions() {
+        let bytes = package(
+            "word/document.xml",
+            "<w:document><w:body><w:tbl><w:tr><w:tc><w:p></w:p></w:tc><w:tc><w:p><w:r><w:t>middle</w:t></w:r></w:p></w:tc><w:tc><w:p></w:p></w:tc><w:tc><w:p><w:r><w:t>last</w:t></w:r></w:p></w:tc><w:tc><w:p></w:p></w:tc></w:tr></w:tbl></w:body></w:document>",
+        );
+        assert_eq!(
+            extract("fixture.docx", &bytes).unwrap().as_deref(),
+            Some("\tmiddle\t\tlast\t")
         );
     }
 
