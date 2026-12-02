@@ -19,7 +19,7 @@ impl Identity {
         Self {
             provider: provider.into(),
             endpoint: crate::tokens::provider_key(provider, cfg),
-            model: model.into(),
+            model: cfg.resolve_alias(model),
         }
     }
 }

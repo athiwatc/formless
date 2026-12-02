@@ -783,11 +783,15 @@ The main auto-model quality gate requires `provider.routing_min_samples` (5)
 and `provider.routing_quality_bar` (0.8); roles retain their separate
 `tools.task_min_samples` and `tools.task_quality_bar` thresholds. Existing
 fast/strong subsets and configured-order ties remain effective.
-Model aliases resolve once at raw selection. A forecast/consent's resolved
-provider/role/model is immutable through admission, media projection and HTTP
-serialization; it is never treated as another alias. Scoped resolved dispatch
-clones retain all request/usage hooks and resolve configured fallback aliases
-independently once. Raw public Provider alias inputs keep their existing API.
+Model alias chains resolve to a fixed point at raw selection; cycles, `auto`,
+and collisions with known built-in IDs are rejected when saving and reported by
+doctor and `ListProviders`. A remote custom-ID collision is checked by
+`ListModels`, and by doctor when its existing provider probe returns a model
+listing; saving has no live remote catalog to consult. A forecast/consent's resolved provider/role/model is
+immutable through admission, media projection and HTTP serialization; it is
+never treated as another alias. Scoped resolved dispatch clones retain all
+request/usage hooks and resolve configured fallback aliases independently to a
+fixed point. Raw public Provider alias inputs keep their existing API.
 
 Among qualified models with a complete cost basis, choose the lowest observed
 USD per success. Provider-reported USD takes precedence; otherwise both token

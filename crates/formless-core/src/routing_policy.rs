@@ -6,6 +6,7 @@ use crate::{
 use anyhow::{bail, Context, Result};
 use chrono::{DateTime, Days, Utc};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 
 /// One model's eligible logical calls or unambiguous whole-role tasks.
 /// `usd` is the total across ALL their physical attempts, or unknown if any
@@ -98,16 +99,14 @@ pub fn usage_usd(cfg: &Config, provider: &str, model: &str, usage: &Usage) -> Op
         return None;
     }
     let convert = |n: u64| i64::try_from(n).ok();
-    cfg.cost_of_known(
-        provider,
-        model,
+    let provider_cfg = cfg.providers.get(provider).unwrap_or(&cfg.provider);
+    let price = provider_cfg.price_for_physical(model)?;
+    Some(price.cost(
         convert(usage.prompt_tokens)?,
         convert(usage.completion_tokens)?,
         convert(usage.cached_tokens)?,
         convert(usage.cache_write_tokens)?,
-        None,
-        false,
-    )
+    ))
     .filter(|v| v.is_finite() && *v >= 0.0)
 }
 fn resolved_models(cfg: &ProviderCfg, models: &[String]) -> Vec<String> {
@@ -119,6 +118,28 @@ fn resolved_models(cfg: &ProviderCfg, models: &[String]) -> Vec<String> {
         }
     }
     out
+}
+
+fn aggregate_stats(stats: &[Stat]) -> Vec<Stat> {
+    let mut by_model = BTreeMap::<String, Stat>::new();
+    for stat in stats {
+        let model = stat.model.clone();
+        let entry = by_model.entry(model.clone()).or_insert_with(|| Stat {
+            model,
+            total_tokens: Some(0.0),
+            usd: Some(0.0),
+            ..Default::default()
+        });
+        entry.samples += stat.samples;
+        entry.good += stat.good;
+        entry.total_ms += stat.total_ms;
+        entry.total_tokens = entry
+            .total_tokens
+            .zip(stat.total_tokens)
+            .map(|(a, b)| a + b);
+        entry.usd = entry.usd.zip(stat.usd).map(|(a, b)| a + b);
+    }
+    by_model.into_values().collect()
 }
 
 fn routing_subset(cfg: &ProviderCfg, complex: bool) -> (&'static str, &[String]) {
@@ -296,9 +317,10 @@ fn choose(
 }
 pub fn select_auto(cfg: &ProviderCfg, stats: &[Stat], complex: bool) -> Result<Option<Choice>> {
     let (candidates, subset_fallback) = candidates(cfg, complex);
+    let stats = aggregate_stats(stats);
     let mut choice = choose(
         &candidates,
-        stats,
+        &stats,
         cfg.routing_min_samples,
         cfg.routing_quality_bar,
         false,
@@ -313,13 +335,16 @@ pub fn select_auto(cfg: &ProviderCfg, stats: &[Stat], complex: bool) -> Result<O
     Ok(choice)
 }
 pub fn select_task(
+    cfg: &ProviderCfg,
     candidates: &[String],
     stats: &[Stat],
     min: i64,
     bar: f64,
     explore: bool,
 ) -> Result<Option<Choice>> {
-    choose(candidates, stats, min, bar, explore, false)
+    let candidates = resolved_models(cfg, candidates);
+    let stats = aggregate_stats(stats);
+    choose(&candidates, &stats, min, bar, explore, false)
 }
 
 #[cfg(test)]
@@ -349,7 +374,7 @@ mod tests {
             stat("cheap", Some(0.9), 100.0, 1000.0),
         ];
         let main = select_auto(&cfg, &stats, false).unwrap().unwrap();
-        let task = select_task(&cfg.routing_models, &stats, 5, 0.8, false)
+        let task = select_task(&cfg, &cfg.routing_models, &stats, 5, 0.8, false)
             .unwrap()
             .unwrap();
         for choice in [main, task] {
@@ -359,6 +384,39 @@ mod tests {
                 .as_str()
                 .unwrap()
                 .contains("USD"));
+        }
+    }
+    #[test]
+    fn historical_physical_routing_stats_are_not_recanonicalized() {
+        let mut cfg = config();
+        cfg.aliases.insert("fast".into(), "middle".into());
+        cfg.aliases.insert("middle".into(), "cheap".into());
+        cfg.routing_models = vec!["fast".into(), "cheap".into()];
+        let stats = [
+            stat("middle", Some(1.0), 10.0, 100.0),
+            stat("cheap", Some(1.0), 20.0, 200.0),
+        ];
+
+        let main = select_auto(&cfg, &stats, false).unwrap().unwrap();
+        let task = select_task(
+            &cfg,
+            &["fast".into(), "cheap".into()],
+            &stats,
+            5,
+            0.8,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+
+        for choice in [main, task] {
+            assert_eq!(choice.model, "cheap");
+            assert_eq!(
+                choice.explanation["candidates"].as_array().unwrap().len(),
+                1
+            );
+            assert_eq!(choice.explanation["candidates"][0]["model"], "cheap");
+            assert_eq!(choice.explanation["candidates"][0]["samples"], 10);
         }
     }
     #[test]
@@ -407,7 +465,7 @@ mod tests {
             select_auto(&cfg, &stats, false).unwrap().unwrap().model,
             "premium"
         );
-        let c = select_task(&cfg.routing_models, &[], 5, 0.8, true)
+        let c = select_task(&cfg, &cfg.routing_models, &[], 5, 0.8, true)
             .unwrap()
             .unwrap();
         assert_eq!(c.model, "premium");
@@ -501,6 +559,64 @@ mod tests {
         assert_eq!(usage_usd(&cfg, "named", "m", &usage), Some(5.0));
         assert_eq!(usage_usd(&cfg, "default", "m", &usage), None);
     }
+
+    #[test]
+    fn historical_physical_usage_keeps_its_price_after_alias_changes() {
+        let mut cfg = Config::default();
+        cfg.provider
+            .aliases
+            .insert("retired-model".into(), "current-model".into());
+        cfg.provider.prices.insert(
+            "retired-model".into(),
+            crate::config::ModelPrice {
+                input: 1.0,
+                ..Default::default()
+            },
+        );
+        cfg.provider.prices.insert(
+            "current-model".into(),
+            crate::config::ModelPrice {
+                input: 10.0,
+                ..Default::default()
+            },
+        );
+        let usage = Usage {
+            prompt_tokens: 1_000_000,
+            reported: 3,
+            ..Default::default()
+        };
+
+        assert_eq!(cfg.provider.price_for("retired-model").unwrap().input, 10.0);
+        assert_eq!(
+            usage_usd(&cfg, "default", "retired-model", &usage),
+            Some(1.0)
+        );
+
+        cfg.provider
+            .aliases
+            .insert("historical-price".into(), "legacy-model".into());
+        cfg.provider.prices.insert(
+            "historical-price".into(),
+            crate::config::ModelPrice {
+                input: 2.0,
+                ..Default::default()
+            },
+        );
+        assert_eq!(
+            usage_usd(
+                &cfg,
+                "default",
+                "legacy-model",
+                &Usage {
+                    prompt_tokens: 1_000_000,
+                    reported: 3,
+                    ..Default::default()
+                }
+            ),
+            Some(2.0)
+        );
+    }
+
     #[test]
     fn missing_token_counters_do_not_get_a_zero_token_discount() {
         let mut cfg = config();
@@ -541,7 +657,7 @@ mod tests {
             "2026-10-02T12:00:00+00:00"
         );
         assert!(window_start(now, 0).is_err());
-        assert!(select_task(&[], &[], 0, 0.8, false).is_err());
+        assert!(select_task(&config(), &[], &[], 0, 0.8, false).is_err());
     }
 
     #[test]
@@ -571,7 +687,7 @@ mod tests {
                 })
                 .collect::<Vec<_>>();
             let explore = next() % 2 == 0;
-            let task = select_task(&candidates, &stats, 8, 0.7, explore)
+            let task = select_task(&cfg, &candidates, &stats, 8, 0.7, explore)
                 .unwrap()
                 .unwrap();
             let qualified = stats

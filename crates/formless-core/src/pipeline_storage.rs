@@ -31,8 +31,9 @@ impl Store {
         let costs: Vec<_> = rows
             .iter()
             .map(|(provider, model, p, c, cache, write, usd, unknown)| {
-                let cost =
-                    cfg.cost_of_known(provider, model, *p, *c, *cache, *write, *usd, *unknown);
+                let cost = cfg.cost_of_known_physical(
+                    provider, model, *p, *c, *cache, *write, *usd, *unknown,
+                );
                 if cost.is_none() {
                     unpriced.push(format!("{provider}/{model}"));
                 }
@@ -104,6 +105,45 @@ mod tests {
         assert_eq!(partial["known_usd"].as_f64(), Some(0.2));
         assert!(partial["total_usd"].is_null());
     }
+
+    #[test]
+    fn pipeline_spend_prices_physical_rows_from_alias_keyed_prices() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let run = store.create_run(&session.id).unwrap();
+        let mut cfg = crate::Config::default();
+        cfg.provider
+            .aliases
+            .insert("price-alias".into(), "physical-model".into());
+        cfg.provider.prices.insert(
+            "price-alias".into(),
+            crate::config::ModelPrice {
+                input: 2.0,
+                ..Default::default()
+            },
+        );
+        store.record_forecast_request(&run, "run").unwrap();
+        store
+            .record_usage_full(
+                &session.id,
+                &run,
+                "default",
+                "physical-model",
+                &crate::provider::Usage {
+                    prompt_tokens: 1_000_000,
+                    reported: 3,
+                    ..Default::default()
+                },
+                "run",
+            )
+            .unwrap();
+
+        let spend = store.pipeline_spend(&run, &cfg).unwrap();
+        assert_eq!(spend["known_usd"], 2.0);
+        assert_eq!(spend["total_usd"], 2.0);
+        assert_eq!(spend["uses_local_prices"], true);
+    }
+
     #[test]
     fn marker_survives_owners_and_corrupt_marker_never_becomes_ordinary_defaults() {
         let st = Store::open_in_memory().unwrap();
