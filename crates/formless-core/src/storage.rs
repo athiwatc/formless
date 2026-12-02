@@ -2803,6 +2803,42 @@ impl Store {
         Ok(removed)
     }
 
+    pub fn rebase_artifact_paths(
+        &self,
+        source_root: &Path,
+        destination_root: &Path,
+    ) -> Result<usize> {
+        match std::fs::symlink_metadata(source_root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error).context("inspect source artifact directory"),
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                anyhow::bail!("source artifact path is not a real directory: {source_root:?}")
+            }
+            Ok(_) => {}
+        }
+        let root = crate::artifact_delete::Root::open(source_root)
+            .context("open source artifact directory")?;
+        let destination_root = std::path::absolute(destination_root)?;
+        let mut rebased = 0;
+        for (id, path, _, _) in self.list_artifacts()? {
+            let relative = match root.relative(Path::new(&path)) {
+                Ok(relative) => relative,
+                Err(error) if crate::artifact_delete::rejection(&error).is_some() => continue,
+                Err(error) => return Err(error).context("rebase cloned artifact path"),
+            };
+            let path = destination_root.join(relative);
+            let path = path
+                .to_str()
+                .context("cloned artifact path is not valid UTF-8")?;
+            self.conn.execute(
+                "UPDATE artifacts SET path=?2 WHERE id=?1",
+                params![id, path],
+            )?;
+            rebased += 1;
+        }
+        Ok(rebased)
+    }
+
     pub(crate) fn read_transaction<T>(&self, action: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         if !self.conn.is_autocommit() {
             return action(self);

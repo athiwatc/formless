@@ -490,12 +490,15 @@ automatically moved or deleted. Your ordinary `commands/*.md` templates remain
 part of the default profile, never a removable profile named `commands`.
 
 Clone a profile to experiment without hand-copying its state. The source daemon
-is stopped and allowed to release its profile before data is copied. The API
-key is saved under the new profile's keychain name, and the clone receives a
-new relay pairing secret. `--config-only` omits profile data; `--without-sessions`
-keeps profile data such as Tools but removes Sessions from the copied database.
-Renaming moves a profile's data and config and re-keys its stored API and relay
-credentials; the profile daemon must already be stopped.
+is stopped and allowed to release its profile before data is copied. Stored
+default and named-provider API keys and OAuth tokens are saved under the new
+profile's keychain name; environment-provided credentials are not copied. The
+clone receives a new relay pairing secret, and cloning the default profile does
+not include its nested `profiles/` tree. `--config-only` omits profile data;
+`--without-sessions` keeps profile data such as Tools but removes Sessions from
+the copied database. Renaming moves a profile's data and config and re-keys its
+stored API, named-provider, OAuth and relay credentials; the profile daemon must
+already be stopped.
 
 ```bash
 formless --profile sandbox

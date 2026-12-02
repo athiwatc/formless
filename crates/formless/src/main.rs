@@ -1978,19 +1978,16 @@ fn profile_maintenance_pair<T>(
         });
     }
 
-    let source_gate = formless_core::profile_lock::ProfileLock::maintenance(
-        source,
-        std::time::Duration::from_secs(30),
-    )?;
-    let destination_gate = formless_core::profile_lock::ProfileLock::maintenance(
-        destination,
-        std::time::Duration::from_secs(30),
-    )?;
+    let (source_gate, destination_gate) =
+        formless_core::profile_lock::ProfileLock::maintenance_pair(
+            source,
+            destination,
+            std::time::Duration::from_secs(30),
+        )?;
     prepare()?;
     stop()?;
-    let source_guard = source_gate.freeze()?;
-    let destination_guard = destination_gate.freeze()?;
-    if !source_guard.covers(source)? || !destination_guard.covers(destination)? {
+    let guard = source_gate.freeze_pair(destination_gate)?;
+    if !guard.covers(source)? || !guard.covers(destination)? {
         anyhow::bail!("profile namespace changed during maintenance; no profile data was changed");
     }
     if formless_core::daemon::endpoint_occupied(source)?
@@ -1998,185 +1995,7 @@ fn profile_maintenance_pair<T>(
     {
         anyhow::bail!("a profile daemon became reachable; profile data was not changed");
     }
-    change(&source_guard, &destination_guard)
-}
-
-fn create_private_profile_directory(path: &std::path::Path) -> Result<()> {
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)?;
-    Ok(())
-}
-
-fn copy_profile_directory(
-    source: &std::path::Path,
-    destination: &std::path::Path,
-    config_root: bool,
-) -> Result<()> {
-    fn copy_entries(
-        source: &std::path::Path,
-        destination: &std::path::Path,
-        relative: &std::path::Path,
-        config_root: bool,
-    ) -> Result<()> {
-        for entry in std::fs::read_dir(source)? {
-            let entry = entry?;
-            let name = entry.file_name();
-            let relative_path = relative.join(&name);
-            if relative.as_os_str().is_empty() {
-                if config_root && matches!(name.to_str(), Some("api_key" | "relay_secret")) {
-                    continue;
-                }
-                if matches!(
-                    name.to_str(),
-                    Some("daemon.sock" | "daemon.log" | "daemon.lock")
-                ) {
-                    continue;
-                }
-            }
-            let from = entry.path();
-            let to = destination.join(&name);
-            let metadata = std::fs::symlink_metadata(&from)?;
-            anyhow::ensure!(
-                !metadata.file_type().is_symlink(),
-                "profile clone refuses linked entry {from:?}; source files were preserved"
-            );
-            if metadata.is_dir() {
-                std::fs::create_dir(&to)?;
-                copy_entries(&from, &to, &relative_path, config_root)?;
-                std::fs::set_permissions(&to, metadata.permissions())?;
-            } else if metadata.is_file() {
-                std::fs::copy(&from, &to).with_context(|| format!("copy profile file {from:?}"))?;
-            } else {
-                anyhow::bail!("profile clone refuses unsupported entry {from:?}");
-            }
-        }
-        Ok(())
-    }
-
-    match std::fs::symlink_metadata(source) {
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(error).with_context(|| format!("inspect profile directory {source:?}"))
-        }
-        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-            anyhow::bail!("profile source {source:?} is not a real directory")
-        }
-        Ok(_) => (),
-    }
-    copy_entries(source, destination, std::path::Path::new(""), config_root)
-}
-
-fn remove_profile_directories(paths: &[std::path::PathBuf]) -> Result<()> {
-    let mut errors = Vec::new();
-    for path in paths.iter().rev() {
-        if let Err(error) = std::fs::remove_dir_all(path) {
-            if error.kind() != std::io::ErrorKind::NotFound {
-                errors.push(format!("{}: {error}", path.display()));
-            }
-        }
-    }
-    if errors.is_empty() {
-        Ok(())
-    } else {
-        anyhow::bail!(
-            "failed to remove profile directories: {}",
-            errors.join("; ")
-        )
-    }
-}
-
-fn copy_profile_trees(
-    source: &Paths,
-    destination: &Paths,
-    config_only: bool,
-) -> Result<Vec<std::path::PathBuf>> {
-    if config_only && source.data_dir == source.config_dir {
-        anyhow::bail!("--config-only requires separate data and config directories");
-    }
-    let pairs = if config_only {
-        vec![(&source.config_dir, &destination.config_dir, true)]
-    } else if source.data_dir == source.config_dir {
-        vec![(&source.data_dir, &destination.data_dir, true)]
-    } else {
-        vec![
-            (&source.data_dir, &destination.data_dir, false),
-            (&source.config_dir, &destination.config_dir, true),
-        ]
-    };
-    let mut stages = Vec::new();
-    let mut installed = Vec::new();
-    let operation = (|| -> Result<()> {
-        for (_, target, _) in &pairs {
-            let parent = target
-                .parent()
-                .context("profile destination has no parent directory")?;
-            let staging_root = tempfile::Builder::new()
-                .prefix(".formless-profile-stage-")
-                .tempdir_in(parent)?
-                .keep();
-            let content = staging_root.join("content");
-            create_private_profile_directory(&content)?;
-            stages.push((staging_root, content, (*target).clone()));
-        }
-        for ((from, _, config_root), (_, content, _)) in pairs.iter().zip(stages.iter()) {
-            copy_profile_directory(from, content, *config_root)?;
-        }
-        if let Some((_, content, _)) = stages
-            .iter()
-            .find(|(_, _, target)| *target == destination.config_dir)
-        {
-            let config_file = content.join("config.toml");
-            if !config_file.exists() {
-                std::fs::write(config_file, "")?;
-            }
-        }
-        for (_, content, target) in &stages {
-            std::fs::rename(content, target)
-                .with_context(|| format!("install cloned profile at {target:?}"))?;
-            installed.push(target.clone());
-        }
-        Ok(())
-    })();
-    if let Err(error) = operation {
-        let mut cleanup_errors = Vec::new();
-        if let Err(cleanup) = remove_profile_directories(&installed) {
-            cleanup_errors.push(format!("destination: {cleanup:#}"));
-        }
-        let stage_roots = stages
-            .iter()
-            .map(|(root, _, _)| root.clone())
-            .collect::<Vec<_>>();
-        if let Err(cleanup) = remove_profile_directories(&stage_roots) {
-            cleanup_errors.push(format!("staging: {cleanup:#}"));
-        }
-        if !cleanup_errors.is_empty() {
-            return Err(error.context(format!(
-                "profile clone cleanup was incomplete: {}",
-                cleanup_errors.join("; ")
-            )));
-        }
-        return Err(error);
-    }
-    let stage_roots = stages
-        .iter()
-        .map(|(root, _, _)| root.clone())
-        .collect::<Vec<_>>();
-    if let Err(error) = remove_profile_directories(&stage_roots) {
-        let destination_cleanup = remove_profile_directories(&installed);
-        return Err(error).context(format!(
-            "profile clone staging cleanup failed; destination cleanup: {}",
-            destination_cleanup
-                .err()
-                .map(|error| format!("incomplete: {error:#}"))
-                .unwrap_or_else(|| "complete".into())
-        ));
-    }
-    Ok(installed)
+    change(&guard, &guard)
 }
 
 fn clone_profile(
@@ -2202,95 +2021,18 @@ fn clone_profile(
         },
         || stop_daemon(&source),
         |source_guard, destination_guard| {
-            anyhow::ensure!(
-                source_guard.covers(&source)? && destination_guard.covers(&destination)?,
-                "profile paths changed during clone"
-            );
-            let stored_api_key = formless_core::config::stored_api_key(&source);
-            let installed = copy_profile_trees(&source, &destination, config_only)?;
-            let result = (|| -> Result<()> {
-                if without_sessions && destination.db_file().exists() {
-                    formless_core::Store::open(&destination.db_file())?.delete_all_sessions()?;
-                }
-                if let Some(key) = stored_api_key.as_deref() {
-                    formless_core::config::save_api_key(&destination, key)?;
-                }
-                let relay_secret = formless_core::config::generate_relay_secret();
-                formless_core::config::save_relay_secret(&destination, &relay_secret)?;
-                Ok(())
-            })();
-            if let Err(error) = result {
-                formless_core::config::delete_api_key(&destination);
-                formless_core::config::delete_relay_secret(&destination);
-                if let Err(cleanup) = remove_profile_directories(&installed) {
-                    return Err(error.context(format!(
-                        "profile clone failed and destination cleanup was incomplete: {cleanup:#}"
-                    )));
-                }
-                return Err(error);
-            }
-            Ok(())
+            formless_core::profile_transfer::clone_profile(
+                &source,
+                &destination,
+                formless_core::profile_transfer::CloneOptions {
+                    config_only,
+                    without_sessions,
+                },
+                source_guard,
+                destination_guard,
+            )
         },
     )
-}
-
-fn move_profile_directories(
-    source: &Paths,
-    destination: &Paths,
-) -> Result<Vec<(std::path::PathBuf, std::path::PathBuf)>> {
-    let mut moves = Vec::new();
-    let mut seen = std::collections::HashSet::new();
-    for (from, to) in [
-        (&source.data_dir, &destination.data_dir),
-        (&source.config_dir, &destination.config_dir),
-    ] {
-        if !seen.insert(from.clone()) {
-            continue;
-        }
-        match std::fs::symlink_metadata(from) {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => {
-                return Err(error).with_context(|| format!("inspect profile path {from:?}"))
-            }
-            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
-                anyhow::bail!("profile source {from:?} is not a real directory")
-            }
-            Ok(_) => moves.push((from.clone(), to.clone())),
-        }
-    }
-    anyhow::ensure!(
-        !moves.is_empty(),
-        "profile has no data or config directory to rename"
-    );
-    let mut moved = Vec::new();
-    for (from, to) in &moves {
-        if let Err(error) = std::fs::rename(from, to) {
-            if let Err(rollback) = rollback_profile_directories(&moved) {
-                return Err(error).context(format!(
-                    "profile rename rollback failed: {rollback:#}; inspect both profile directories before retrying"
-                ));
-            }
-            return Err(error).with_context(|| format!("rename profile directory {from:?}"));
-        }
-        moved.push((from.clone(), to.clone()));
-    }
-    Ok(moved)
-}
-
-fn rollback_profile_directories(moved: &[(std::path::PathBuf, std::path::PathBuf)]) -> Result<()> {
-    let mut errors = Vec::new();
-    for (from, to) in moved.iter().rev() {
-        if let Err(error) = std::fs::rename(to, from) {
-            errors.push(format!("{}: {error}", from.display()));
-        }
-    }
-    if !errors.is_empty() {
-        anyhow::bail!(
-            "failed to restore profile directories: {}",
-            errors.join("; ")
-        );
-    }
-    Ok(())
 }
 
 fn rename_profile(paths: &Paths, old_name: &str, new_name: &str) -> Result<()> {
@@ -2318,43 +2060,12 @@ fn rename_profile(paths: &Paths, old_name: &str, new_name: &str) -> Result<()> {
         },
         || Ok(()),
         |source_guard, destination_guard| {
-            anyhow::ensure!(
-                source_guard.covers(&source)? && destination_guard.covers(&destination)?,
-                "profile paths changed during rename"
-            );
-            let stored_api_key = formless_core::config::stored_api_key(&source);
-            let stored_relay_secret = formless_core::config::stored_relay_secret(&source);
-            let moved = move_profile_directories(&source, &destination)?;
-            let result = (|| -> Result<()> {
-                if let Some(key) = stored_api_key.as_deref() {
-                    formless_core::config::save_api_key(&destination, key)?;
-                }
-                if let Some(secret) = stored_relay_secret.as_deref() {
-                    formless_core::config::save_relay_secret(&destination, secret)?;
-                }
-                Ok(())
-            })();
-            if let Err(error) = result {
-                if let Err(rollback) = rollback_profile_directories(&moved) {
-                    return Err(error.context(format!(
-                        "profile data rollback failed: {rollback:#}; inspect both profile directories before retrying"
-                    )));
-                }
-                if stored_api_key.is_some() {
-                    formless_core::config::delete_api_key(&destination);
-                }
-                if stored_relay_secret.is_some() {
-                    formless_core::config::delete_relay_secret(&destination);
-                }
-                return Err(error);
-            }
-            if stored_api_key.is_some() {
-                formless_core::config::delete_api_key(&source);
-            }
-            if stored_relay_secret.is_some() {
-                formless_core::config::delete_relay_secret(&source);
-            }
-            Ok(())
+            formless_core::profile_transfer::rename_profile(
+                &source,
+                &destination,
+                source_guard,
+                destination_guard,
+            )
         },
     )
 }
@@ -10453,6 +10164,69 @@ mod cli_doctor_tests;
 
 #[cfg(test)]
 mod tests {
+    #[derive(Default)]
+    struct SharedMockBuilder(
+        std::sync::Mutex<
+            std::collections::HashMap<
+                (Option<String>, String, String),
+                std::sync::Arc<keyring::mock::MockCredential>,
+            >,
+        >,
+    );
+
+    struct SharedMockCredential(std::sync::Arc<keyring::mock::MockCredential>);
+
+    impl keyring::credential::CredentialApi for SharedMockCredential {
+        fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
+            keyring::credential::CredentialApi::set_secret(self.0.as_ref(), secret)
+        }
+
+        fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+            keyring::credential::CredentialApi::get_secret(self.0.as_ref())
+        }
+
+        fn delete_credential(&self) -> keyring::Result<()> {
+            keyring::credential::CredentialApi::delete_credential(self.0.as_ref())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl keyring::credential::CredentialBuilderApi for SharedMockBuilder {
+        fn build(
+            &self,
+            target: Option<&str>,
+            service: &str,
+            user: &str,
+        ) -> keyring::Result<Box<keyring::credential::Credential>> {
+            let credential = self
+                .0
+                .lock()
+                .unwrap()
+                .entry((target.map(str::to_string), service.into(), user.into()))
+                .or_default()
+                .clone();
+            Ok(Box::new(SharedMockCredential(credential)))
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn persistence(&self) -> keyring::credential::CredentialPersistence {
+            keyring::credential::CredentialPersistence::UntilDelete
+        }
+    }
+
+    fn install_profile_test_keyring() {
+        static MOCK: std::sync::Once = std::sync::Once::new();
+        MOCK.call_once(|| {
+            keyring::set_default_credential_builder(Box::<SharedMockBuilder>::default())
+        });
+    }
+
     #[test]
     fn automatic_auth_browser_failure_withholds_authorization_url() {
         let url = "https://provider.example/authorize?state=fixture-secret&client_id=fixture";
@@ -10804,7 +10578,7 @@ mod tests {
 
     #[test]
     fn profile_clone_copies_tools_and_sessions_and_rekeys_only_stored_credentials() {
-        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+        install_profile_test_keyring();
         let (_fixture, base) = MaintenanceFixture::new();
         let suffix = std::process::id().to_string();
         let source_name = format!("clone-source-{suffix}");
@@ -10879,7 +10653,7 @@ mod tests {
 
     #[test]
     fn profile_rename_refuses_owned_profiles_and_rekeys_stored_secrets() {
-        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+        install_profile_test_keyring();
         let (_fixture, base) = MaintenanceFixture::new();
         let suffix = std::process::id().to_string();
         let source_name = format!("rename-source-{suffix}");
@@ -11097,7 +10871,7 @@ mod tests {
         // Diagnostics still try the keyring before falling back to files.
         // This test binary uses only private in-memory entries; never restore
         // an OS backend after the serialized fixture has finished.
-        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+        install_profile_test_keyring();
         let (_fixture, mut paths) = MaintenanceFixture::new();
         paths.profile = format!("oauth-status-{}", std::process::id());
         std::fs::create_dir_all(&paths.config_dir).unwrap();

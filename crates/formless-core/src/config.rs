@@ -3009,6 +3009,41 @@ pub fn provider_key(paths: &Paths, name: &str) -> Option<String> {
         .and_then(|v| v.as_str().map(str::to_string))
 }
 
+/// Read a named provider's persisted key without consulting environment
+/// overrides. Profile transfer must not promote a process-wide override into
+/// a profile credential.
+pub fn stored_provider_key(paths: &Paths, name: &str) -> Option<String> {
+    if !provider_secret_name_is_safe(name) {
+        return None;
+    }
+    crate::auth::load_named_secret(paths, &format!("provider-key-{name}"))
+        .and_then(|value| value.as_str().map(str::to_string))
+}
+
+/// Stored named-provider keys declared by this profile's config, excluding
+/// environment and file-path overrides.
+pub fn stored_provider_keys(paths: &Paths) -> Result<Vec<(String, String)>> {
+    let config = Config::load_file_only(paths)?;
+    let mut keys = Vec::new();
+    for name in config.providers.keys() {
+        anyhow::ensure!(
+            provider_secret_name_is_safe(name),
+            "provider name cannot be safely transferred as a stored credential: {name:?}"
+        );
+        if let Some(key) = stored_provider_key(paths, name) {
+            keys.push((name.clone(), key));
+        }
+    }
+    Ok(keys)
+}
+
+fn provider_secret_name_is_safe(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|character| character.is_control() || "/\\:*?\"<>|".contains(character))
+}
+
 pub fn save_provider_key(paths: &Paths, name: &str, key: &str) -> Result<()> {
     crate::auth::save_named_secret(
         paths,

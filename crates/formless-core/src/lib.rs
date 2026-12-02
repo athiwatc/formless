@@ -49,6 +49,7 @@ pub mod presets;
 mod probe_policy;
 pub mod profile_lock;
 pub mod profile_setup;
+pub mod profile_transfer;
 pub mod provenance;
 pub mod provider;
 mod rate_limits;

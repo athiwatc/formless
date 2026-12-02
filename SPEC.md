@@ -3665,12 +3665,15 @@ such as `read_file`, `read_text_file` and `file_read`.
   outside Formless roots and recover them manually into a valid profile before
   retrying cleanup. No automatic migration or legacy cleanup occurs. Explicit
   `profiles clone SRC DST` stops and waits for the source daemon, copies the
-  profile data and config, saves a stored API key for the destination profile,
-  and generates a fresh relay pairing secret. `--config-only` omits profile
-  data; `--without-sessions` removes Sessions and their owned artifacts from
-  the copied database while retaining Tools. `profiles rename OLD NEW` refuses
-  the default profile and any running source daemon, moves its data and config,
-  and saves stored API and relay credentials for the new profile name.
+  profile data and config (but not the default profile's nested `profiles/`
+  tree), re-keys stored default and named-provider API keys and OAuth tokens,
+  and generates a fresh relay pairing secret. Environment-provided credentials
+  are not copied. `--config-only` omits profile data; `--without-sessions`
+  removes Sessions and their owned artifacts from the copied database while
+  retaining Tools. `profiles rename OLD NEW` refuses the default profile and
+  any running source daemon, moves its data and config, and re-keys stored API,
+  named-provider and OAuth credentials plus the relay secret for the new profile
+  name.
   Ownership is acquired before opening/migrating the store or performing startup
   recovery. It holds private per-user locks for both the configured absolute
   lexical path (without resolving symlinks) and the current canonical data
