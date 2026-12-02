@@ -7914,7 +7914,7 @@
           ["comfortable", "compact"].map((d) => h("button", { class: "btn small" + (S.density === d ? " primary" : ""), type: "button", "aria-pressed": String(S.density === d), onclick: () => setReading(null, d) }, d)))),
         h("dt", null, "encryption"), h("dd", null, "AES-256-GCM, key held only in this tab"),
         h("dt", null, "notifications"), h("dd", null, browserNotificationControl(),
-          S.local ? null : pushControl())),
+          S.local ? null : " ", S.local ? null : pushControl())),
       h("div", { class: "detail-actions" },
         h("button", { class: "btn danger small", type: "button", onclick: forget }, "Disconnect and forget this device"))));
     box.append(grid, h("p", { class: "muted" }, "Edits are validated and applied by the daemon; rows marked for TUI startup need a TUI restart. Credentials, endpoint and relay configuration use config.toml or their CLI. Manage MCP servers above."));
@@ -8206,6 +8206,7 @@
     const room = S.room;
     const wire = sub.toJSON();
     const replaceEndpoint = typeof previousEndpoint === "string" && previousEndpoint !== wire.endpoint ? previousEndpoint : null;
+    if (S.pushTestResult?.room === room) S.pushTestResult = null;
     let resolve;
     const settled = new Promise((done) => { resolve = done; });
     const finish = (socket, outcome) => {
@@ -8327,6 +8328,7 @@
   }
   function removePushSubscription(knownSub) {
     if (S.pushRemoval) return S.pushRemoval;
+    if (S.pushTestResult?.room === S.room) S.pushTestResult = null;
     S.pushOptOut = true;
     S.pushRemoval = (async () => {
       let sub = knownSub;

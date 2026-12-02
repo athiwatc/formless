@@ -3243,7 +3243,10 @@ test('turn off cancels service-worker recovery before removing every known relay
     clearTimeout() {},
     crypto: webcrypto,
   });
-  Object.assign(c.S, { ws, relayReady: true });
+  Object.assign(c.S, {
+    ws, room: 'room', relayReady: true,
+    pushTestResult: { room: 'room', message: 'The relay connection closed before the test result arrived.' },
+  });
   const removal = c.removePushSubscription(subscription);
   await waitForFrames(1);
   assert.deepEqual(order.slice(0, 1), ['cancel-rotation']);
@@ -3256,6 +3259,7 @@ test('turn off cancels service-worker recovery before removing every known relay
   }
   const warning = await removal;
   assert.equal(warning, '');
+  assert.equal(c.S.pushTestResult, null);
   assert.deepEqual(frames.map(frame => frame.endpoint), [currentEndpoint, relayEndpoint, sourceEndpoint]);
   assert.ok(order.indexOf('local-unsubscribe') > order.indexOf('cancel-rotation'));
   assert.ok(order.indexOf('clear-endpoints') > order.indexOf('local-unsubscribe'));
@@ -3421,6 +3425,24 @@ test('relay reconnect skips a refused endpoint and a successful manual retry cle
   assert.equal(c.S.pushAcknowledged.endpoint, endpoint);
   await c.restorePushSubscription(reconnect);
   assert.equal(frames.length, 3);
+});
+
+test('new subscription refusal clears a stale test disconnect result', () => {
+  const endpoint = 'https://fcm.googleapis.com/new-device';
+  const frames = [];
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  const c = setup(['registerRelayPush', 'pushRefused'], { toast() {}, renderView() {} });
+  Object.assign(c.S, {
+    ws, room: 'room', view: 'settings',
+    pushTestResult: { room: 'room', message: 'The relay connection closed before the test result arrived.' },
+  });
+
+  c.registerRelayPush(ws, { endpoint, toJSON: () => ({ endpoint }) });
+  assert.equal(c.S.pushTestResult, null);
+  c.pushRefused(ws, { operation: 'subscribe', reason: 'capacity' });
+  assert.equal(c.S.pushTestResult, null);
+  assert.match(c.S.pushRefusal.message, /device limit/);
+  assert.deepEqual(frames.map(frame => frame.sub.endpoint), [endpoint]);
 });
 
 test('Settings waits for relay acknowledgement and shows each test push result', async () => {
