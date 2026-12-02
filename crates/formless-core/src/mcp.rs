@@ -851,43 +851,50 @@ pub fn prompt_text(result: &Value) -> String {
 pub fn sync_registry(store: &Store, server: &str, tools: &[McpTool]) -> Result<usize> {
     let caps = formless_runtime::Capabilities::parse(&[format!("mcp:{server}")])
         .map_err(|e| anyhow!(e))?;
+    let prefix = registry_name(server, "");
     let mut seen = std::collections::HashSet::new();
     for t in tools {
         let name = registry_name(server, &t.name);
         let normalized_description = crate::descriptions::screen(&t.description).text;
-        seen.insert(name.clone());
         let schema = t.input_schema.to_string();
         // The server's own tool name rides in the version's code field (never
         // executed): registry names are sanitised, calls need the original.
         let code = format!("// MCP tool {}\n// annotations {}", t.name, t.annotations);
         match store.get_tool_by_name(&name)? {
-            Some((info, v))
+            Some((info, v)) => {
+                if !info.name.starts_with(&prefix) {
+                    return Err(anyhow!(
+                        "MCP registry name '{name}' resolves to existing tool '{}' outside server '{server}' namespace",
+                        info.name
+                    ));
+                }
+                seen.insert(info.name.clone());
                 if info.description == normalized_description
                     && v.input_schema == schema
-                    && v.code == code =>
-            {
-                if info.retired {
-                    store.set_tool_retired(&info.id, false)?;
+                    && v.code == code
+                {
+                    if info.retired {
+                        store.set_tool_retired(&info.id, false)?;
+                    }
+                } else {
+                    if info.retired {
+                        store.set_tool_retired(&info.id, false)?;
+                    }
+                    store.create_tool_version_with_schema_policy(
+                        &name,
+                        &t.description,
+                        &schema,
+                        "{}",
+                        &code,
+                        &caps,
+                        256,
+                        "mcp",
+                        crate::tool_compatibility::SchemaWritePolicy::ExternalDefinition,
+                    )?;
                 }
-            }
-            Some((info, _)) => {
-                if info.retired {
-                    store.set_tool_retired(&info.id, false)?;
-                }
-                store.create_tool_version_with_schema_policy(
-                    &name,
-                    &t.description,
-                    &schema,
-                    "{}",
-                    &code,
-                    &caps,
-                    256,
-                    "mcp",
-                    crate::tool_compatibility::SchemaWritePolicy::ExternalDefinition,
-                )?;
             }
             None => {
-                store.create_tool_version_with_schema_policy(
+                let (info, _) = store.create_tool_version_with_schema_policy(
                     &name,
                     &t.description,
                     &schema,
@@ -898,10 +905,16 @@ pub fn sync_registry(store: &Store, server: &str, tools: &[McpTool]) -> Result<u
                     "mcp",
                     crate::tool_compatibility::SchemaWritePolicy::ExternalDefinition,
                 )?;
+                if !info.name.starts_with(&prefix) {
+                    return Err(anyhow!(
+                        "MCP registry name '{name}' resolves to existing tool '{}' outside server '{server}' namespace",
+                        info.name
+                    ));
+                }
+                seen.insert(info.name);
             }
         }
     }
-    let prefix = registry_name(server, "");
     let mut retired = 0;
     for t in store.list_tools(false)? {
         if t.name.starts_with(&prefix) && !seen.contains(&t.name) {
