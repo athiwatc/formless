@@ -686,14 +686,11 @@ fn install_script_is_atomic_and_preflights() {
     );
     assert!(!musl_prefix.join("bin/formless").exists());
 
-    let broken_prefix = dir.join("prefix-broken");
-    let out = install(
-        &[
-            ("FORMLESS_TARGET", "broken-target"),
-            ("FORMLESS_VERSION", "v0.9.0"),
-        ],
-        Some(&broken_prefix),
-    );
+    let broken_env = [
+        ("FORMLESS_TARGET", "broken-target"),
+        ("FORMLESS_VERSION", "v0.9.0"),
+    ];
+    let out = install(&broken_env, Some(&prefix));
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert!(!out.status.success(), "{out:?}");
     assert!(stderr.contains("architecture or libc"), "{out:?}");
@@ -707,6 +704,16 @@ fn install_script_is_atomic_and_preflights() {
         "a failed upgrade preserves the existing executable"
     );
     assert_eq!(std::fs::read_dir(prefix.join("bin")).unwrap().count(), 1);
+
+    let broken_prefix = dir.join("prefix-broken");
+    let out = install(&broken_env, Some(&broken_prefix));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr.contains("architecture or libc"), "{out:?}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("installed:"),
+        "{out:?}"
+    );
     assert!(
         !broken_prefix.join("bin/formless").exists(),
         "a failed first install leaves no unusable executable"
