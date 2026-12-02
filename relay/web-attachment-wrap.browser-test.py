@@ -77,19 +77,28 @@ try:
                         assert sent.locator('.attach-icon').text_content() == '↗'
                 geometry=page.evaluate("""() => {
                   const checks=[];
+                  const transcript=document.querySelector('#transcript'), transcriptBounds=transcript.getBoundingClientRect();
                   for(const [selector,rowSelector] of [['#attach-chips','.attach-chip'],['#transcript .attachment-history','.attachment-history-row']]) {
                     const root=document.querySelector(selector), bounds=root.getBoundingClientRect();
                     checks.push([selector,root.clientWidth,root.scrollWidth]);
+                    if(selector === '#transcript .attachment-history') {
+                      const columnBounds=root.closest('.turn').getBoundingClientRect();
+                      for(const [name,limit] of [['message column',columnBounds],['transcript',transcriptBounds]]) {
+                        if(bounds.left < limit.left-1 || bounds.right > limit.right+1) throw new Error('attachment history outside '+name);
+                      }
+                    }
                     for(const row of root.querySelectorAll(rowSelector)) {
                       const r=row.getBoundingClientRect();
                       checks.push(['attachment row',row.clientWidth,row.scrollWidth]);
                       if(r.left < bounds.left-1 || r.right > bounds.right+1) throw new Error('attachment row outside column');
+                      if(selector === '#transcript .attachment-history' && (r.left < transcriptBounds.left-1 || r.right > transcriptBounds.right+1)) throw new Error('attachment row outside transcript');
                       for(const el of row.querySelectorAll('.attach-icon,button')) {
                         const c=el.getBoundingClientRect();
                         if(c.width<=0 || c.left<r.left || c.right>r.right) throw new Error('control outside attachment row');
                       }
                     }
                   }
+                  checks.push(['transcript',transcript.clientWidth,transcript.scrollWidth]);
                   checks.push(['page',document.documentElement.clientWidth,document.documentElement.scrollWidth]);
                   return checks;
                 }""")
