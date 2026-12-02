@@ -445,6 +445,7 @@ fn install_script_is_atomic_and_preflights() {
     let asset = make_asset("test-target");
     make_asset("aarch64-unknown-linux-gnu");
     make_asset("aarch64-apple-darwin");
+    make_asset("x86_64-unknown-linux-gnu");
     make_asset_with_binary(
         "broken-target",
         "#!/bin/sh\n[ \"$1\" = --version ] && exit 126\nexit 0\n",
@@ -455,9 +456,9 @@ fn install_script_is_atomic_and_preflights() {
     let target = prefix.join("bin/formless");
     std::fs::write(&target, "#!/bin/sh\necho old\n").unwrap();
     std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
-    let install = |envs: &[(&str, &str)], prefix: Option<&Path>| {
+    let install_with_script = |script: &Path, envs: &[(&str, &str)], prefix: Option<&Path>| {
         let mut c = std::process::Command::new(sh());
-        c.arg(root().join("scripts/install.sh"))
+        c.arg(script)
             .env_clear()
             .env("PATH", &bin)
             .env("HOME", dir.join("home"))
@@ -473,6 +474,9 @@ fn install_script_is_atomic_and_preflights() {
             c.env(k, v);
         }
         c.output().unwrap()
+    };
+    let install = |envs: &[(&str, &str)], prefix: Option<&Path>| {
+        install_with_script(&root().join("scripts/install.sh"), envs, prefix)
     };
 
     // A broken checksum: refused, the old binary untouched, nothing left.
@@ -559,6 +563,79 @@ fn install_script_is_atomic_and_preflights() {
     assert_eq!(
         std::fs::read_to_string(rosetta_prefix.join("bin/formless")).unwrap(),
         "#!/bin/sh\necho new\n"
+    );
+
+    let musl_loader_dir = dir.join("synthetic-musl");
+    std::fs::create_dir_all(&musl_loader_dir).unwrap();
+    std::fs::write(musl_loader_dir.join("ld-musl-x86_64.so.1"), "fixture").unwrap();
+    let installer_source = std::fs::read_to_string(root().join("scripts/install.sh")).unwrap();
+    let loader_globs =
+        "for loader in /lib/ld-musl-*.so.1 /lib64/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do";
+    assert!(installer_source.contains(loader_globs));
+    let fixture_glob = format!("for loader in {}/*.so.1; do", musl_loader_dir.display());
+    let fixture_installer = dir.join("install-with-fixture-loader.sh");
+    std::fs::write(
+        &fixture_installer,
+        installer_source.replace(loader_globs, &fixture_glob),
+    )
+    .unwrap();
+    std::fs::set_permissions(&fixture_installer, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let glibc_path = platform_path(
+        "glibc-path",
+        "#!/bin/sh\ncase \"$1\" in -s) echo Linux;; -m) echo x86_64;; esac\n",
+        &[(
+            "ldd",
+            "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho 'ldd (GNU libc) 2.38'\n",
+        )],
+    );
+    let glibc_prefix = dir.join("prefix-glibc-with-musl-loader");
+    let out = install_with_script(
+        &fixture_installer,
+        &[
+            ("FORMLESS_TARGET", ""),
+            ("FORMLESS_VERSION", "v0.9.0"),
+            ("PATH", glibc_path.to_str().unwrap()),
+        ],
+        Some(&glibc_prefix),
+    );
+    assert!(
+        out.status.success(),
+        "glibc must take precedence over an installed musl loader: {out:?}"
+    );
+    let fallback_curl_marker = dir.join("loader-fallback-curl-called");
+    let fallback_path = platform_path(
+        "loader-fallback-path",
+        "#!/bin/sh\ncase \"$1\" in -s) echo Linux;; -m) echo x86_64;; esac\n",
+        &[
+            (
+                "ldd",
+                "#!/bin/sh\necho 'ldd version unavailable' >&2\nexit 1\n",
+            ),
+            (
+                "curl",
+                "#!/bin/sh\necho called >> \"$CURL_MARKER\"\nexit 91\n",
+            ),
+        ],
+    );
+    let fallback_prefix = dir.join("prefix-loader-fallback");
+    let out = install_with_script(
+        &fixture_installer,
+        &[
+            ("FORMLESS_TARGET", ""),
+            ("FORMLESS_VERSION", "v0.9.0"),
+            ("PATH", fallback_path.to_str().unwrap()),
+            ("CURL_MARKER", fallback_curl_marker.to_str().unwrap()),
+        ],
+        Some(&fallback_prefix),
+    );
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("musl libc"),
+        "{out:?}"
+    );
+    assert!(
+        !fallback_curl_marker.exists(),
+        "the loader fallback must run before download"
     );
 
     for target in ["Linux/aarch64", "Linux/arm64"] {

@@ -236,20 +236,25 @@ if [ "$os" = Darwin ] && [ "$arch" = x86_64 ] && command -v sysctl >/dev/null 2>
   [ "$translated" != 1 ] || arch=arm64
 fi
 if [ "$os" = Linux ]; then
+  ldd_version=""
+  if command -v ldd >/dev/null 2>&1; then
+    ldd_version="$(ldd --version 2>&1 || true)"
+  fi
   musl_loader=""
-  for loader in /lib/ld-musl-*.so.1 /lib64/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do
-    if [ -e "$loader" ]; then
-      musl_loader="$loader"
-      break
-    fi
-  done
+  case "$ldd_version" in
+    *musl*) musl_loader=detected ;;
+    *GLIBC* | *glibc* | *GNU*) ;;
+    *)
+      for loader in /lib/ld-musl-*.so.1 /lib64/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do
+        if [ -e "$loader" ]; then
+          musl_loader="$loader"
+          break
+        fi
+      done
+      ;;
+  esac
   if [ -n "$musl_loader" ]; then
     die "musl libc is not supported by prebuilt releases; build from source with FORMLESS_FROM_SOURCE=1 (requires Rust/cargo and a C compiler/linker; see README.md source-build requirements)"
-  elif command -v ldd >/dev/null 2>&1; then
-    ldd_version="$(ldd --version 2>&1 || true)"
-    case "$ldd_version" in
-      *musl*) die "musl libc is not supported by prebuilt releases; build from source with FORMLESS_FROM_SOURCE=1 (requires Rust/cargo and a C compiler/linker; see README.md source-build requirements)" ;;
-    esac
   fi
 fi
 case "${FORMLESS_TARGET:-$os/$arch}" in
