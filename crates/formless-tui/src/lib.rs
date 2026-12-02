@@ -18337,6 +18337,34 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
     }
 }
 
+fn search_jump_line(
+    message_id: &str,
+    call_id: Option<&str>,
+    message_indices: &HashMap<String, usize>,
+    layouts: &[MessageLayout],
+    call_lines: &[(usize, String)],
+) -> (Option<usize>, bool) {
+    let call_line = call_id.and_then(|call| {
+        call_lines
+            .iter()
+            .find(|(_, id)| id == call)
+            .map(|(line, _)| *line)
+    });
+    if let Some(layout) = message_indices
+        .get(message_id)
+        .and_then(|&message| layouts.get(message))
+    {
+        if layout.end_line > layout.start_line {
+            return (Some(layout.start_line), false);
+        }
+        if call_line.is_some() {
+            return (call_line, true);
+        }
+        return (layout.start_line.checked_sub(1), true);
+    }
+    (call_line, call_line.is_some())
+}
+
 fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
     let (mut render, group) = {
         let mut index = app.chat_index.borrow_mut();
@@ -18347,26 +18375,13 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
             .as_ref()
             .filter(|target| target.ready && app.is_current(&target.session));
         if let Some(target) = target {
-            if let Some(&message) = index.message_indices.get(&target.message) {
-                if let Some(layout) = index.layouts.get(message) {
-                    if layout.end_line > layout.start_line {
-                        render.search_line = Some(layout.start_line);
-                    } else {
-                        render.search_line = layout.start_line.checked_sub(1);
-                        render.search_nearby = true;
-                    }
-                }
-            }
-            if render.search_line.is_none() {
-                if let Some(call) = target.call.as_ref() {
-                    render.search_line = render
-                        .call_lines
-                        .iter()
-                        .find(|(_, id)| id == call)
-                        .map(|(line, _)| *line);
-                    render.search_nearby = render.search_line.is_some();
-                }
-            }
+            (render.search_line, render.search_nearby) = search_jump_line(
+                &target.message,
+                target.call.as_deref(),
+                &index.message_indices,
+                &index.layouts,
+                &render.call_lines,
+            );
         }
         (render, index.group.clone())
     };
@@ -18692,27 +18707,13 @@ fn draw_chat_fast(
         .as_ref()
         .filter(|target| target.ready && app.is_current(&target.session))
     {
-        if let Some(&message) = index.message_indices.get(&target.message) {
-            if let Some(layout) = index.layouts.get(message) {
-                if layout.end_line > layout.start_line {
-                    search_line = Some(layout.start_line);
-                } else {
-                    search_line = layout.start_line.checked_sub(1);
-                    search_nearby = true;
-                }
-            }
-        }
-        if search_line.is_none() {
-            if let Some(call) = target.call.as_ref() {
-                search_line = index
-                    .render
-                    .call_lines
-                    .iter()
-                    .find(|(_, id)| id == call)
-                    .map(|(line, _)| *line);
-                search_nearby = search_line.is_some();
-            }
-        }
+        (search_line, search_nearby) = search_jump_line(
+            &target.message,
+            target.call.as_deref(),
+            &index.message_indices,
+            &index.layouts,
+            &index.render.call_lines,
+        );
     }
     let base_rows = index.total_rows;
     let base_line_count = index.render.lines.len();
