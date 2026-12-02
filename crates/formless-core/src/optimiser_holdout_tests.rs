@@ -185,6 +185,17 @@ impl Fixture {
             .unwrap()
             .status
     }
+    fn history_replay_total(&self, id: &str) -> i64 {
+        self.daemon
+            .with_store(|st| st.tool_detail(&self.tool.id))
+            .unwrap()
+            .unwrap()
+            .optimiser_attempts
+            .into_iter()
+            .find(|attempt| attempt.id == id)
+            .unwrap()
+            .replay_total
+    }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -403,6 +414,9 @@ async fn significant_but_small_holdout_waits_and_a_denial_never_changes_the_tool
     let f = Fixture::new(&env, 20);
     f.seed(12);
     let (id, _) = f.attempt();
+    let (unevaluated_id, _) = f.attempt();
+    assert_eq!(f.history_replay_total(&unevaluated_id), 0);
+    assert!(f.detail(&unevaluated_id)["holdout"].is_null());
     f.replay(&id).await;
     assert_eq!(f.version(), 1);
     assert_eq!(
@@ -410,11 +424,16 @@ async fn significant_but_small_holdout_waits_and_a_denial_never_changes_the_tool
         "insufficient_holdout"
     );
     assert_eq!(f.detail(&id)["holdout"]["paired"]["p_value"], 0.03125);
+    assert_eq!(f.history_replay_total(&id), 6);
+    assert_eq!(f.detail(&id)["holdout"]["paired"]["n"], 6);
     let ticket = f.ticket();
     f.daemon.clone().resume_promotion(ticket, false).await;
     assert_eq!(f.version(), 1);
     assert_eq!(f.status(&id), "discarded");
     assert_eq!(f.detail(&id)["holdout"]["holdout_count"], 6);
+    assert_eq!(f.detail(&id)["holdout"]["paired"]["n"], 6);
+    assert_eq!(f.history_replay_total(&id), 6);
+    assert_eq!(f.history_replay_total(&unevaluated_id), 0);
 }
 
 #[tokio::test]

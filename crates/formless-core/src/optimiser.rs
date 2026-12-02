@@ -889,15 +889,21 @@ impl Daemon {
             return;
         };
         if !approved {
+            let (cand_score, base_score, replay_total, regressions) = self
+                .with_store(|st| st.attempt_scores(&attempt_id))
+                .map(|(_, cand_score, base_score, replay_total, regressions)| {
+                    (cand_score, base_score, replay_total, regressions)
+                })
+                .unwrap_or((None, None, 0, 0));
             self.fail_attempt(
                 &info,
                 &attempt_id,
                 "discarded",
                 "user denied promotion approval",
-                None,
-                None,
-                0,
-                0,
+                cand_score,
+                base_score,
+                replay_total,
+                regressions,
                 &cfg,
             );
             return;
