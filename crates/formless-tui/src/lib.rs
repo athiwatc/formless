@@ -234,6 +234,43 @@ impl View {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct McpImportPick {
+    name: String,
+    copy_secrets: bool,
+    allow_unresolved: bool,
+    replace: bool,
+}
+
+fn parse_mcp_import_pick(input: &str) -> std::result::Result<McpImportPick, String> {
+    let mut args = input.split_whitespace();
+    let Some(name) = args.next().filter(|name| !name.starts_with('-')) else {
+        return Err(
+            "usage: /mcp import NAME [--copy-secrets] [--allow-unresolved] [--replace]".into(),
+        );
+    };
+    let mut pick = McpImportPick {
+        name: name.to_string(),
+        copy_secrets: false,
+        allow_unresolved: false,
+        replace: false,
+    };
+    for arg in args {
+        match arg {
+            "--copy-secrets" => pick.copy_secrets = true,
+            "--allow-unresolved" => pick.allow_unresolved = true,
+            "--replace" => pick.replace = true,
+            _ if arg.starts_with('-') => {
+                return Err(format!(
+                    "unknown MCP import flag '{arg}' (valid flags: --copy-secrets, --allow-unresolved, --replace)"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(pick)
+}
+
 #[derive(Clone, PartialEq)]
 enum Pending {
     MainBackendSubscription,
@@ -2144,8 +2181,8 @@ struct App {
     /// The agent's checklist (`update_plan`), pinned under the chat.
     plan: Vec<formless_protocol::PlanItem>,
     plan_state: Option<formless_protocol::PlanState>,
-    /// `/mcp import NAME`: the server to add once the candidates arrive.
-    mcp_import_pick: Option<String>,
+    /// Validated `/mcp import NAME` options to apply once candidates arrive.
+    mcp_import_pick: Option<McpImportPick>,
     /// An Ollama download in progress (`/pull`), for the status bar.
     pull_status: Option<String>,
     /// One-time onboarding moments, persisted.
@@ -5072,13 +5109,16 @@ impl App {
                                         .into(),
                                 ),
                                 Some(pick) => {
-                                    let mut words = pick.split_whitespace();
-                                    let name = words.next().unwrap_or_default();
-                                    let flags: Vec<_> = words.collect();
-                                    let copy_secrets = flags.contains(&"--copy-secrets");
-                                    let allow_unresolved = flags.contains(&"--allow-unresolved");
-                                    let replace = flags.contains(&"--replace");
-                                    match found.iter().find(|c| c["name"] == name) {
+                                    let McpImportPick {
+                                        name,
+                                        copy_secrets,
+                                        allow_unresolved,
+                                        replace,
+                                    } = pick;
+                                    match found
+                                        .iter()
+                                        .find(|c| c["name"].as_str() == Some(name.as_str()))
+                                    {
                                         Some(c) if !c["unresolved"].as_array().is_none_or(Vec::is_empty) && !allow_unresolved => {
                                             self.notes.push(format!(
                                                 "{name} has unresolved placeholders: {}; rerun with --allow-unresolved to explicitly add it",
@@ -9011,16 +9051,21 @@ impl App {
                 );
             }
             cmd if cmd.starts_with("mcp import ") => {
-                let name = cmd["mcp import ".len()..].trim().to_string();
-                let cwd = Some(self.work_dir().to_string_lossy().into_owned());
-                self.mcp_import_pick = Some(name);
-                self.request(
-                    Pending::McpImport,
-                    Request::McpImportCandidates {
-                        cwd,
-                        include_errors: true,
-                    },
-                );
+                let input = cmd["mcp import ".len()..].trim();
+                match parse_mcp_import_pick(input) {
+                    Ok(pick) => {
+                        let cwd = Some(self.work_dir().to_string_lossy().into_owned());
+                        self.mcp_import_pick = Some(pick);
+                        self.request(
+                            Pending::McpImport,
+                            Request::McpImportCandidates {
+                                cwd,
+                                include_errors: true,
+                            },
+                        );
+                    }
+                    Err(error) => self.notes.push(error),
+                }
             }
             cmd if cmd.starts_with("mcp restart ") => {
                 let name = cmd["mcp restart ".len()..].trim().to_string();
@@ -21007,6 +21052,19 @@ mod credential_env;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_import_parser_rejects_unknown_flags_and_preserves_known_flags() {
+        let error = parse_mcp_import_pick("docs --replcae").unwrap_err();
+        assert!(error.contains("--replcae"));
+
+        let pick =
+            parse_mcp_import_pick("docs --copy-secrets --allow-unresolved --replace").unwrap();
+        assert_eq!(pick.name, "docs");
+        assert!(pick.copy_secrets);
+        assert!(pick.allow_unresolved);
+        assert!(pick.replace);
+    }
 
     #[test]
     fn memory_activity_note_escapes_controls_in_stored_fields() {
