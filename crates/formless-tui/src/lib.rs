@@ -6547,7 +6547,11 @@ impl App {
                     self.vim_mode = cfg.tui.vim_mode;
                     self.show_timestamps = cfg.tui.timestamps;
                     self.animations = animations_enabled(cfg.tui.animations);
+                    let tool_id = self.selected_tool().map(|tool| tool.id.clone());
+                    let session_id = self.selected_session().map(|session| session.id.clone());
                     i18n::set(&cfg.tui.language);
+                    self.restore_tool_selection(tool_id.as_deref());
+                    self.restore_session_selection(session_id.as_deref());
                     self.hyperlinks = links::enabled(&cfg.tui.hyperlinks);
                     self.pane_widths = pane_widths(&cfg.tui.pane_widths);
                     // Rendered answers carry the old colours and options.
@@ -10981,6 +10985,13 @@ impl App {
 
     fn visible_tools(&self) -> Vec<usize> {
         lists::tools(&self.tools, &self.tool_filter)
+    }
+
+    fn restore_tool_selection(&mut self, selected: Option<&str>) {
+        let visible = self.visible_tools();
+        self.tool_idx = selected
+            .and_then(|id| visible.iter().position(|&i| self.tools[i].id == id))
+            .unwrap_or_else(|| self.tool_idx.min(visible.len().saturating_sub(1)));
     }
 
     fn session_rows(&self) -> Vec<session_ui::SessionRow> {
@@ -30783,6 +30794,69 @@ mod tests {
             app.drain_daemon();
             assert!(app.pager.is_none() && app.branch_summary.review.is_none());
             assert!(sent.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn live_language_change_preserves_selected_tool_and_session_action_targets() {
+        for view in [View::Tools, View::Sessions] {
+            i18n::with_lang(i18n::Lang::En, || {
+                let mut app = test_app();
+                app.view = view;
+                app.session_filter.sort = lists::SESSION_SORTS
+                    .iter()
+                    .position(|&sort| sort == "name")
+                    .unwrap();
+                for (id, name) in [("apple", "apple"), ("thai", "กขค")] {
+                    let mut tool = description_fixture_detail().tool;
+                    tool.id = format!("tool-{id}");
+                    tool.name = name.into();
+                    app.tools.push(tool);
+                    app.sessions.push(
+                        serde_json::from_value(serde_json::json!({
+                            "id": format!("session-{id}"), "name": name,
+                            "created_at": "", "updated_at": "",
+                        }))
+                        .unwrap(),
+                    );
+                }
+                let (client, sent) = DaemonClient::recording();
+                app.client = Some(client);
+                assert_eq!(app.visible_tools(), [0, 1]);
+                assert_eq!(app.visible_sessions(), [0, 1]);
+                assert_eq!(app.selected_tool().unwrap().id, "tool-apple");
+                assert_eq!(app.selected_session().unwrap().id, "session-apple");
+
+                let mut cfg = Config::default();
+                cfg.set_key("tui.language", serde_json::json!("th"))
+                    .unwrap();
+                cfg.save(&app.paths).unwrap();
+                app.on_event(Event::SettingsChanged);
+
+                assert_eq!(app.visible_tools(), [1, 0]);
+                assert_eq!(app.visible_sessions(), [1, 0]);
+                assert_eq!(app.selected_tool().unwrap().id, "tool-apple");
+                assert_eq!(app.selected_session().unwrap().id, "session-apple");
+                app.key(key(KeyCode::Enter));
+                let requests: Vec<_> = sent
+                    .try_iter()
+                    .map(|line| {
+                        serde_json::from_str::<RequestEnvelope>(&line)
+                            .unwrap()
+                            .request
+                    })
+                    .collect();
+                if view == View::Tools {
+                    assert!(
+                        matches!(requests.as_slice(), [Request::GetTool { id }] if id == "tool-apple")
+                    );
+                } else {
+                    assert_eq!(app.current.as_deref(), Some("session-apple"));
+                    assert!(
+                        matches!(requests.last(), Some(Request::GetSession { id }) if id == "session-apple")
+                    );
+                }
+            });
         }
     }
 

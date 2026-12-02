@@ -5417,7 +5417,9 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   grouping; narrow summaries can abbreviate them. Currency remains USD and
   uses locale-specific symbols and separators with precision shared across
   clients. Tools and Sessions use locale-aware collation when sorted by name;
-  recent Sessions still come first by default. The web document's `lang`
+  recent Sessions still come first by default. In the TUI, changing the
+  language preserves the selected Tool and Session as their lists reorder.
+  The web document's `lang`
   follows the text catalog, including live settings changes. Machine values
   (JSON, identifiers, form values and CSS coordinates) remain unlocalized.
 

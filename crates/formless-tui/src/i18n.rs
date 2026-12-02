@@ -11,6 +11,7 @@ use icu_decimal::{
 };
 use icu_locale_core::{locale, Locale};
 use std::cmp::Ordering;
+#[cfg(not(test))]
 use std::sync::atomic::{AtomicU8, Ordering as AtomicOrdering};
 use std::sync::LazyLock;
 
@@ -48,6 +49,7 @@ impl UiLocale {
 /// Languages with a catalog, as `tui.language` values.
 pub const LANGUAGES: &[&str] = &["auto", "en", "th"];
 
+#[cfg(not(test))]
 static CURRENT: AtomicU8 = AtomicU8::new(0);
 
 fn resolve_locale(setting: &str) -> UiLocale {
@@ -82,13 +84,17 @@ fn select_locale(setting: &str, system: impl FnOnce() -> String) -> UiLocale {
 }
 
 pub fn set(setting: &str) {
-    CURRENT.store(resolve_locale(setting) as u8, AtomicOrdering::Relaxed);
+    let locale = resolve_locale(setting);
+    #[cfg(test)]
+    CURRENT.set(locale);
+    #[cfg(not(test))]
+    CURRENT.store(locale as u8, AtomicOrdering::Relaxed);
 }
 
 thread_local! {
     static FORMATTERS: [Formatters; 3] = [UiLocale::En, UiLocale::Th, UiLocale::De].map(Formatters::new);
     #[cfg(test)]
-    static OVERRIDE: std::cell::Cell<Option<UiLocale>> = const { std::cell::Cell::new(None) };
+    static CURRENT: std::cell::Cell<UiLocale> = const { std::cell::Cell::new(UiLocale::En) };
 }
 
 /// Run `f` with `lang` on this thread only (tests).
@@ -105,10 +111,10 @@ pub fn with_lang<T>(lang: Lang, f: impl FnOnce() -> T) -> T {
 
 #[cfg(test)]
 fn with_locale<T>(locale: UiLocale, f: impl FnOnce() -> T) -> T {
-    OVERRIDE.with(|o| {
-        let old = o.replace(Some(locale));
+    CURRENT.with(|current| {
+        let old = current.replace(locale);
         let out = f();
-        o.set(old);
+        current.set(old);
         out
     })
 }
@@ -119,9 +125,10 @@ pub fn current() -> Lang {
 
 fn current_locale() -> UiLocale {
     #[cfg(test)]
-    if let Some(l) = OVERRIDE.with(|o| o.get()) {
-        return l;
+    {
+        CURRENT.get()
     }
+    #[cfg(not(test))]
     match CURRENT.load(AtomicOrdering::Relaxed) {
         1 => UiLocale::Th,
         2 => UiLocale::De,
