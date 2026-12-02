@@ -6255,12 +6255,35 @@ platform APIs leave the feature inactive and do not retry automatically.
   fragment, and the menu says so. Locally the login token is single-use,
   so the link is just `#s=…` and opens in a browser already signed in.
   The page is an installable app: a web manifest and icons, and a service
-  worker (`/sw.js`) that fetches the shell network-first and falls back to
-  the cached copy offline. It caches only the static shell (`/`, `app.js`,
-  `app.css`, the manifest and icons), never `/auth`, `/ws` or `/relay/`,
-  and URL fragments never reach it. Offline, the status pill says "offline
-  · daemon unreachable" and the transcript says the daemon is offline. The
-  CSP allows `manifest-src 'self'` and `worker-src 'self'` for this.
+  worker (`/sw.js`) with a content-derived build ID and a build-specific shell
+  cache. The index pins the app script, stylesheet, transport module, manifest
+  and icons to its content-derived build ID. Installation fetches the full
+  pinned shell, including Mermaid, and caches it only when every response's
+  `x-formless-build-id` matches the worker; a failed or mixed-build install is
+  rejected and its partial cache is discarded. Current-build shell assets are
+  served cache-first with background revalidation, and a response from another
+  build is neither cached nor returned on a cache miss. After a complete pinned
+  shell installs, activation calls `clients.claim()` for open clients, including
+  first-visit pages that otherwise remain uncontrolled. When an accepted update
+  calls `skipWaiting`, existing tabs can receive the new controller; their
+  build-pinned lazy/static requests resolve from the matching retained build
+  cache. Unversioned requests can use a retained hashed cache only when its
+  response build header matches the cache ID. Untagged entries are accepted only
+  from the known fixed `formless-shell-v1` and `formless-shell-v2` caches, and
+  only when one cache identity matches; unknown or ambiguous legacy caches fail
+  closed.
+  Only matching versioned asset URLs are immutable; legacy unversioned routes
+  remain `no-cache`, and mismatched versioned routes return 404 rather than
+  immutable wrong bytes. The worker caches only the static shell, never `/auth`,
+  `/ws` or `/relay/`, and URL fragments never reach it. A new worker waits for
+  user approval; the accepting/reloading tab loads the new shell, while other
+  tabs are offered reload and keep requesting their original pinned assets.
+  Prior build caches remain available for those tabs. Offline,
+  the status pill says "offline · daemon unreachable" and the transcript says
+  the daemon is offline. Settings shows the web client's build and protocol;
+  daemon or relay protocol mismatches show reload/update guidance before or
+  after connection. The CSP allows `manifest-src 'self'` and `worker-src
+  'self'` for this.
   Installed browsers that implement Web Share Target can share a title,
   text, URL, image, text file or PDF to Formless. The service worker stores
   the incoming content in the browser's IndexedDB until the client connects.

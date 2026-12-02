@@ -17,7 +17,7 @@
 // relay.url = "ws://127.0.0.1:8787".
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
+import { readFile, stat } from "node:fs/promises";
 import { extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -25,7 +25,7 @@ import { DevStorage } from "./dev-storage.mjs";
 import { httpBoundary, upgradeBoundary } from "./dev-errors.mjs";
 import { LIMITS } from "./web/transport.mjs";
 import { verifyDaemonClaim } from "./daemon-claim.mjs";
-import worker, { RelayRoom, SECURITY_HEADERS } from "./worker.js";
+import worker, { RelayRoom, SECURITY_HEADERS, WEB_ASSETS } from "./worker.js";
 
 // Plain ws:// to this machine is allowed here only: production pages may
 // connect to their own origin alone (#907).
@@ -53,11 +53,21 @@ const mock = options["mock-provider"];
 const webRoot = fileURLToPath(new URL("./web/", import.meta.url));
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".png": "image/png", ".webmanifest": "application/manifest+json" };
 
+export async function webAssetsRevision(root = webRoot) {
+  const stats = await Promise.all(WEB_ASSETS.map(async (path) => {
+    const file = join(root, path === "/" ? "index.html" : path.slice(1));
+    const info = await stat(file, { bigint: true });
+    return `${path}:${info.size}:${info.mtimeNs}:${info.ctimeNs}:${info.ino}`;
+  }));
+  return stats.join("\0");
+}
+
 // The Worker's environment: the process's (VAPID keys, PUSH_HOSTS), a
 // push service on 127.0.0.1 allowed for the tests, and the static assets.
 const env = {
   ...process.env,
   ALLOW_LOCAL_PUSH: "1",
+  WEB_ASSETS_REVISION: webAssetsRevision,
   ASSETS: {
     async fetch(request) {
       const path = new URL(request.url).pathname;
