@@ -4,6 +4,7 @@
 const BUILD_ID = "__FORMLESS_BUILD_ID__";
 const CACHE_PREFIX = "formless-shell-";
 const CACHE = CACHE_PREFIX + BUILD_ID;
+const HISTORICAL_CACHES = new Set(["formless-shell-v1", "formless-shell-v2"]);
 const VERSIONED_ASSETS = ["/app.js", "/transport.mjs", "/app.css", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/icon-maskable-192.png", "/icon-maskable-512.png", "/vendor/mermaid.min.js"];
 const LEGACY_ASSETS = VERSIONED_ASSETS.filter((path) => path !== "/vendor/mermaid.min.js");
 const MERMAID = "/vendor/mermaid.min.js?v=" + BUILD_ID;
@@ -28,7 +29,12 @@ async function cachedLegacyAsset(path) {
   for (const name of names) {
     const buildId = name.slice(CACHE_PREFIX.length);
     const response = await (await caches.open(name)).match(path);
-    if (response?.headers.get("x-formless-build-id") === buildId) matches.push({ buildId, response });
+    if (!response) continue;
+    if (HISTORICAL_CACHES.has(name)) {
+      if (!response.headers.has("x-formless-build-id")) matches.push({ buildId: name, response });
+      continue;
+    }
+    if (response.headers.get("x-formless-build-id") === buildId) matches.push({ buildId, response });
   }
   if (!matches.length) return null;
   if (new Set(matches.map(({ buildId }) => buildId)).size !== 1) return Response.error();

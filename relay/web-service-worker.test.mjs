@@ -328,6 +328,39 @@ test("legacy unversioned shell requests use the unique retained cache and fail c
   assert.equal((await ambiguous.event.response).type, "error");
 });
 
+test("known fixed legacy caches serve untagged assets without trusting unknown cache names", async () => {
+  const oldTransport = new Response("legacy v2 transport");
+  assert.equal(oldTransport.headers.has("x-formless-build-id"), false);
+  const caches = {
+    keys: async () => ["formless-shell-v2", "formless-shell-untrusted", "formless-shell-" + BUILD_ID],
+    open: async name => ({ match: async path => {
+      assert.equal(path, "/transport.mjs");
+      if (name === "formless-shell-v2") return oldTransport;
+      if (name === "formless-shell-untrusted") return new Response("untrusted cache");
+      return null;
+    } }),
+  };
+  const known = fetchEvent({ path: "/transport.mjs", caches, fetch: async () => { throw new Error("offline"); } });
+  assert.equal(await known.event.response, oldTransport);
+
+  const unknown = fetchEvent({ path: "/transport.mjs", caches: {
+    keys: async () => ["formless-shell-untrusted", "formless-shell-" + BUILD_ID],
+    open: async name => ({ match: async () => name === "formless-shell-untrusted" ? new Response("untrusted cache") : null }),
+  }, fetch: async () => { throw new Error("offline"); } });
+  assert.equal((await unknown.event.response).type, "error");
+});
+
+test("multiple fixed historical caches are ambiguous and fail closed", async () => {
+  const caches = {
+    keys: async () => ["formless-shell-v1", "formless-shell-v2", "formless-shell-" + BUILD_ID],
+    open: async name => ({ match: async path => path === "/app.js" && name !== "formless-shell-" + BUILD_ID
+      ? new Response(name)
+      : null }),
+  };
+  const { event } = fetchEvent({ path: "/app.js", caches, fetch: async () => { throw new Error("offline"); } });
+  assert.equal((await event.response).type, "error");
+});
+
 test("installed app shortcuts route to Main Chat and approvals", () => {
   assert.deepEqual(manifest.shortcuts.map(shortcut => [shortcut.name, shortcut.url, shortcut.description]), [
     ["Main Chat", "/?action=main-chat", "Open Main Chat in Formless."],

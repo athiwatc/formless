@@ -6267,8 +6267,11 @@ platform APIs leave the feature inactive and do not retry automatically.
   first-visit pages that otherwise remain uncontrolled. When an accepted update
   calls `skipWaiting`, existing tabs can receive the new controller; their
   build-pinned lazy/static requests resolve from the matching retained build
-  cache. The prior unversioned cache key is supported for an unambiguous legacy
-  request, while ambiguous legacy requests fail closed.
+  cache. Unversioned requests can use a retained hashed cache only when its
+  response build header matches the cache ID. Untagged entries are accepted only
+  from the known fixed `formless-shell-v1` and `formless-shell-v2` caches, and
+  only when one cache identity matches; unknown or ambiguous legacy caches fail
+  closed.
   Only matching versioned asset URLs are immutable; legacy unversioned routes
   remain `no-cache`, and mismatched versioned routes return 404 rather than
   immutable wrong bytes. The worker caches only the static shell, never `/auth`,
