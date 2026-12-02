@@ -53,6 +53,12 @@ function setup(names, extras = {}) {
     document: { activeElement: null }, popoverTrigger: null, focusBefore: {}, openDialog() {}, closeDialog() {}, activeDialog: () => null,
     renderChips() {}, renderOutbox() {}, renderComposer() {}, setView() {}, note() {}, ask: async () => null, autosize() {}, currentTopicAttempt: () => null,
     renderTopicNavigation() {}, topicSessionIds: () => new Set(),
+    isImageAttachment: file => (file.type || '').startsWith('image/'),
+    chooseAttachmentOptions: async () => ({ preserveOriginal: false }),
+    hasPendingAttachmentTransfers: () => false,
+    attachmentTransferSequence: 0,
+    addAttachmentTransfer() {},
+    removeAttachmentTransfer() {},
     ...extras,
     request: async req => req.type === 'ping'
       ? { features: extras.pingFeatures || ['durable_outbox_v1'] }
@@ -598,6 +604,7 @@ test('staged share attachments restore as chips after the inbox record is comple
     'refreshAttachmentInventory', 'saveAttachmentInventory', 'loadAttachmentInventory', 'attachmentStorageKey',
   ], {
     prefs, File, Blob,
+    chooseAttachmentOptions: async () => ({ preserveOriginal: true }),
     uploadFile: async (sessionId, file) => ({ ...attachment, name: file.name, session_id: sessionId }),
     request: async request => request.type === 'list_pending_attachments' ? { attachments: [attachment] } : {},
     storeIncomingShare: async () => {},

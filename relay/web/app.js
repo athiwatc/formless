@@ -340,8 +340,43 @@
     const value = scope && prefs.get(attachmentStorageKey(scope, sessionId), null);
     return Array.isArray(value) ? value : null;
   }
+  const attachmentPreviewUrls = new Map();
+  const attachmentTransfers = new Map();
+  let attachmentTransferSequence = 0;
+  function attachmentPreviewKey(sessionId, attachment) {
+    const id = attachment && (attachment.id || attachment.path || attachment.name);
+    return id ? sessionId + "\0" + id : null;
+  }
+  function revokeAttachmentPreview(key) {
+    const url = attachmentPreviewUrls.get(key);
+    if (!url) return;
+    attachmentPreviewUrls.delete(key);
+    URL.revokeObjectURL(url);
+  }
+  function cleanupAttachmentPreviews(sessionId, attachments) {
+    const prefix = sessionId + "\0";
+    const retained = new Set(attachments.map((attachment) => attachmentPreviewKey(sessionId, attachment)).filter(Boolean));
+    for (const key of attachmentPreviewUrls.keys()) {
+      if (key.startsWith(prefix) && !retained.has(key)) revokeAttachmentPreview(key);
+    }
+  }
+  function addAttachmentTransfer(sessionId, transfer) {
+    const transfers = attachmentTransfers.get(sessionId) || [];
+    transfers.push(transfer);
+    attachmentTransfers.set(sessionId, transfers);
+  }
+  function removeAttachmentTransfer(sessionId, transferId) {
+    const transfers = attachmentTransfers.get(sessionId) || [];
+    const remaining = transfers.filter((transfer) => transfer.id !== transferId);
+    if (remaining.length) attachmentTransfers.set(sessionId, remaining);
+    else attachmentTransfers.delete(sessionId);
+  }
+  function hasPendingAttachmentTransfers(sessionId) {
+    return (attachmentTransfers.get(sessionId) || []).some((transfer) => transfer.uploading && !transfer.error);
+  }
   function saveAttachmentInventory(scope, sessionId, attachments) {
     if (!scope || !sessionId || !Array.isArray(attachments)) return false;
+    if (typeof cleanupAttachmentPreviews === "function") cleanupAttachmentPreviews(sessionId, attachments);
     S.attachmentInventories[sessionId] = attachments;
     S.chips[sessionId] = attachments;
     return prefs.set(attachmentStorageKey(scope, sessionId), attachments);
@@ -9783,6 +9818,10 @@
   const attachmentDrafts = {};
   async function submit(queued) {
     if (currentTopicAttempt()) return;
+    if (hasPendingAttachmentTransfers(S.current)) {
+      note("Wait for attachments to finish uploading before sending.", true);
+      return;
+    }
     if (shareSendBlocked()) {
       note("Wait for shared files to finish attaching or resolve the failed files before sending.", true);
       return;
@@ -11364,45 +11403,184 @@
   $("notes-btn").onclick = () => setActivityDrawer($("notes-panel").classList.contains("hidden"));
   $("notes-close").onclick = () => setActivityDrawer(false);
   // Attachments (SPEC §5.6): stored by the daemon, sent with the next message.
-  /** Upload `file` in pieces (#909): the daemon checks the size first, then
-   * each piece is read, encoded and sent on its own, so neither side holds
-   * the whole file several times over, and no relay message is near its
-   * limit. A failure part-way attaches nothing. */
-  async function uploadFile(sessionId, file) {
-    const name = file.name || "pasted-image.png";
+  const ATTACHMENT_IMAGE_MAX_DIMENSION = 1568;
+  const ATTACHMENT_LARGE_FILE_BYTES = 10 * 1024 * 1024;
+  function isImageAttachment(file) {
+    return (file.type || "").toLowerCase().startsWith("image/")
+      || /\.(avif|bmp|gif|heic|heif|jpe?g|png|svg|tiff?|webp)$/i.test(file.name || "");
+  }
+  function attachmentImageFormat(file) {
+    const mime = (file.type || "").toLowerCase();
+    const name = file.name || "";
+    if (mime.includes("heic") || /\.heic$/i.test(name)) return "HEIC";
+    if (mime.includes("heif") || /\.heif$/i.test(name)) return "HEIF";
+    const type = mime.match(/^image\/([^;]+)/);
+    if (type) return type[1].replace(/[-_].*$/, "").toUpperCase();
+    return (name.match(/\.([^.]+)$/) || [null, "unknown"])[1].toUpperCase();
+  }
+  function attachmentSize(bytes) {
+    if (bytes >= 1024 * 1024) {
+      const tenths = Math.round(bytes / (1024 * 1024) * 10);
+      return Math.floor(tenths / 10) + "." + (tenths % 10) + " MiB";
+    }
+    return Math.max(1, Math.round(bytes / 1024)) + " KiB";
+  }
+  function namePastedAttachment(file, index) {
+    const mime = (file.type || "").toLowerCase().split(";")[0];
+    const extension = ({
+      "image/avif": "avif", "image/bmp": "bmp", "image/gif": "gif", "image/heic": "heic",
+      "image/heif": "heif", "image/jpeg": "jpg", "image/png": "png", "image/svg+xml": "svg",
+      "image/tiff": "tif", "image/webp": "webp", "application/pdf": "pdf", "application/json": "json",
+      "text/csv": "csv", "text/markdown": "md", "text/plain": "txt",
+    })[mime];
+    const fallback = mime.startsWith("image/") ? "pasted-image-" + (index + 1) : "pasted-file-" + (index + 1);
+    const original = file.name || fallback;
+    const name = extension ? (original.replace(/\.[^.]+$/, "") || fallback) + "." + extension : original;
+    return name === file.name ? file : new File([file], name, { type: file.type, lastModified: file.lastModified || Date.now() });
+  }
+  async function decodeAttachmentImage(file) {
+    if (typeof createImageBitmap === "function") {
+      try { return await createImageBitmap(file); } catch (_) {}
+    }
+    const url = URL.createObjectURL(file);
+    try {
+      return await new Promise((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => reject(new Error("image decoding failed"));
+        image.src = url;
+      });
+    } finally { URL.revokeObjectURL(url); }
+  }
+  async function prepareImageAttachment(file) {
+    let image;
+    try {
+      image = await decodeAttachmentImage(file);
+      const width = image.width || image.naturalWidth;
+      const height = image.height || image.naturalHeight;
+      if (!width || !height) throw new Error("image dimensions are unavailable");
+      const scale = Math.min(1, ATTACHMENT_IMAGE_MAX_DIMENSION / Math.max(width, height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("canvas is unavailable");
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
+      if (!blob || !blob.size) throw new Error("JPEG encoding failed");
+      const base = (file.name || "pasted-image").replace(/\.[^.]*$/, "") || "pasted-image";
+      return new File([blob], base + ".jpg", { type: "image/jpeg", lastModified: file.lastModified || Date.now() });
+    } catch (error) {
+      throw new Error("Could not convert " + attachmentImageFormat(file) + " to JPEG in this browser; choose “Keep original” to upload it unchanged.");
+    } finally {
+      if (image && typeof image.close === "function") image.close();
+    }
+  }
+  async function chooseAttachmentOptions(files) {
+    const images = files.filter(isImageAttachment);
+    const large = files.filter((file) => file.size > ATTACHMENT_LARGE_FILE_BYTES);
+    if (!images.length && !large.length) return { preserveOriginal: false };
+    let preserveOriginal = false;
+    const children = [];
+    if (large.length) {
+      children.push(h("p", null, "These files are over 10 MiB. Review their sizes before uploading."));
+      children.push(h("ul", null, ...large.map((file) => h("li", null, (file.name || "Untitled file") + " — " + attachmentSize(file.size)))));
+    }
+    if (images.length) {
+      const originalCheckbox = h("input", { type: "checkbox", onchange: (event) => {
+        preserveOriginal = event.target.checked;
+        $("ask-ok").textContent = preserveOriginal ? (images.length === 1 ? "Keep original" : "Keep originals")
+          : (images.length === 1 ? "Attach optimized image" : "Attach optimized images");
+      } });
+      children.push(h("p", null, "Images are converted to JPEG and resized to a maximum 1568 px longest side."));
+      children.push(h("label", { class: "attachment-original-choice" }, originalCheckbox,
+        " Upload original image bytes unchanged instead (some providers may not support them)."));
+    }
+    const accepted = await ask({
+      title: large.length ? "Review large attachments" : "Prepare images for chat",
+      text: large.length ? "Choose whether to continue uploading these files." : "Choose how to attach these images.",
+      body: h("div", { class: "attachment-options" }, ...children),
+      ok: images.length ? (images.length === 1 ? "Attach optimized image" : "Attach optimized images") : "Upload selected files",
+      cancelLabel: "Cancel",
+    });
+    return accepted ? { preserveOriginal } : null;
+  }
+  /** Upload `file` in pieces (#909), reporting acknowledged bytes after each chunk. */
+  async function uploadFile(sessionId, file, onProgress) {
+    const name = file.name || "attachment";
     let begun;
     try {
       begun = await request({ type: "attach_begin", session_id: sessionId, name, bytes: file.size, mime: file.type || null });
-    } catch (e) {
-      note(name + ": " + e.message, true);
-      return null;
-    }
-    const step = begun.chunk_bytes;
-    try {
+      const step = Number(begun && begun.chunk_bytes);
+      if (!Number.isFinite(step) || step < 1) throw new Error("the daemon returned an invalid upload chunk size");
+      if (onProgress) onProgress(0);
       for (let index = 0, at = 0; at < file.size; index++, at += step) {
         const piece = new Uint8Array(await file.slice(at, at + step).arrayBuffer());
         let bin = "";
         for (let i = 0; i < piece.length; i += 0x8000) bin += String.fromCharCode.apply(null, piece.subarray(i, i + 0x8000));
         await request({ type: "attach_chunk", upload_id: begun.upload_id, index, data_b64: btoa(bin) });
+        if (onProgress) onProgress(file.size ? Math.min(100, Math.round((at + piece.length) / file.size * 100)) : 100);
       }
-      return await request({ type: "attach_finish", upload_id: begun.upload_id });
-    } catch (e) {
-      request({ type: "attach_abort", upload_id: begun.upload_id }).catch(() => {});
-      note(name + " wasn't attached: " + e.message, true);
-      return null;
+      const attachment = await request({ type: "attach_finish", upload_id: begun.upload_id });
+      if (!attachment) throw new Error("the daemon did not confirm the upload");
+      if (onProgress) onProgress(100);
+      return attachment;
+    } catch (error) {
+      if (begun && begun.upload_id) request({ type: "attach_abort", upload_id: begun.upload_id }).catch(() => {});
+      throw new Error((name || "Attachment") + " wasn't attached: " + error.message);
     }
   }
   async function attachFiles(files, sessionId = S.current, storageScope = S.storageScope) {
     if (sessionId === S.current && currentTopicAttempt()) return files;
     const sid = sessionId;
     if (!sid) { note("Open a session first", true); return files; }
+    const options = await chooseAttachmentOptions(files);
+    if (!options) { note("Attachment upload canceled."); return files; }
     const failed = [];
     for (const file of files) {
-      const r = await uploadFile(sid, file);
-      if (r) {
-        (S.chips[sid] = S.chips[sid] || []).push(r);
+      let prepared = file;
+      if (isImageAttachment(file) && !options.preserveOriginal) {
+        try { prepared = await prepareImageAttachment(file); }
+        catch (error) {
+          const transfer = { id: "attachment-" + (++attachmentTransferSequence), name: file.name || "Untitled image", mime: file.type, bytes: file.size, progress: 0, error: error.message, uploading: true, previewUrl: null };
+          addAttachmentTransfer(sid, transfer);
+          if (S.current === sid) renderChips();
+          note(transfer.name + ": " + error.message, true);
+          failed.push(file);
+          continue;
+        }
+      }
+      let previewUrl = null;
+      if (isImageAttachment(prepared)) {
+        try { previewUrl = URL.createObjectURL(prepared); } catch (_) {}
+      }
+      const transfer = { id: "attachment-" + (++attachmentTransferSequence), name: prepared.name || "Attachment", mime: prepared.type, bytes: prepared.size, progress: 0, error: "", uploading: true, previewUrl };
+      addAttachmentTransfer(sid, transfer);
+      if (S.current === sid) renderChips();
+      try {
+        const attachment = await uploadFile(sid, prepared, (progress) => {
+          transfer.progress = progress;
+          if (S.current === sid) renderChips();
+        });
+        (S.chips[sid] = S.chips[sid] || []).push(attachment);
+        const previewKey = previewUrl && attachmentPreviewKey(sid, attachment);
+        if (previewKey) {
+          attachmentPreviewUrls.set(previewKey, previewUrl);
+          transfer.previewUrl = null;
+        } else if (previewUrl) {
+          URL.revokeObjectURL(previewUrl);
+          transfer.previewUrl = null;
+        }
+        removeAttachmentTransfer(sid, transfer.id);
         if (S.current === sid) renderChips();
-      } else failed.push(file);
+      } catch (error) {
+        transfer.error = error.message;
+        failed.push(file);
+        note(error.message, true);
+        if (S.current === sid) renderChips();
+      }
     }
     await refreshAttachmentInventory(sid, storageScope);
     return failed;
@@ -11423,20 +11601,35 @@
     const previous = [...box.querySelectorAll("button[data-attachment-key]")];
     const focusIndex = previous.indexOf(document.activeElement);
     const focusKey = focusIndex >= 0 ? previous[focusIndex].dataset.attachmentKey : null;
-    const list = S.chips[S.current] || [];
+    const list = [...(S.chips[S.current] || []), ...(attachmentTransfers.get(S.current) || [])];
     box.classList.toggle("hidden", !list.length);
-    box.replaceChildren(...list.map((a) => h("span", { class: "tag attach-chip", title: (a.mime || "file") + " · " + Math.max(1, Math.round(a.bytes / 1024)) + " KB" },
-      h("span", { class: "attach-icon" }, (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
-      h("span", { class: "attach-name" }, a.name),
-      h("button", { class: "btn ghost small", type: "button", "data-attachment-key": a.id || a.path || a.name || "", "aria-label": "Remove " + a.name, onclick: async () => {
-        const sid = S.current;
-        // A referenced file (too big to attach) is named by its path.
-        if (await act({ type: "detach_file", session_id: sid, id: a.id || a.path })) {
-          await refreshAttachmentInventory(sid);
-          // Its @path stays in the text but isn't attached again on send.
-          if (S.current === sid) renderChips();
-        }
-      } }, "×"))));
+    box.replaceChildren(...list.map((a) => {
+      const uploading = a.uploading === true;
+      const name = a.name || "attachment";
+      const previewUrl = uploading ? a.previewUrl : attachmentPreviewUrls.get(attachmentPreviewKey(S.current, a));
+      const key = uploading ? a.id : a.id || a.path || a.name || "";
+      const status = uploading ? (a.error ? "Failed: " + a.error : "Uploading " + a.progress + "%") : "";
+      return h("span", { class: "tag attach-chip" + (a.error ? " attach-chip-error" : ""), title: (a.mime || "file") + " · " + Math.max(1, Math.round(a.bytes / 1024)) + " KB" },
+        previewUrl ? h("img", { class: "attach-preview", src: previewUrl, alt: "", "aria-hidden": true })
+          : h("span", { class: "attach-icon" }, (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
+        h("span", { class: "attach-name" }, name),
+        uploading ? h("span", { class: "attach-progress" + (a.error ? " attach-error" : ""), role: a.error ? "alert" : "status" }, status) : null,
+        h("button", { class: "btn ghost small", type: "button", disabled: uploading && !a.error, "data-attachment-key": key, "aria-label": uploading && !a.error ? "Uploading " + name : "Remove " + name, onclick: async () => {
+          const sid = S.current;
+          if (uploading) {
+            removeAttachmentTransfer(sid, a.id);
+            if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+            if (S.current === sid) renderChips();
+            return;
+          }
+          // A referenced file (too big to attach) is named by its path.
+          if (await act({ type: "detach_file", session_id: sid, id: a.id || a.path })) {
+            await refreshAttachmentInventory(sid);
+            // Its @path stays in the text but isn't attached again on send.
+            if (S.current === sid) renderChips();
+          }
+        } }, "×"));
+    }));
     if (focusIndex >= 0) {
       const next = [...box.querySelectorAll("button[data-attachment-key]")];
       // Keep a deliberately focused remaining chip. Otherwise use the next
@@ -11467,7 +11660,7 @@
   $("attach-input").addEventListener("change", (e) => { attachFiles([...e.target.files]); e.target.value = ""; });
   $("input").addEventListener("paste", (e) => {
     const files = [...((e.clipboardData && e.clipboardData.files) || [])];
-    if (files.length) { e.preventDefault(); attachFiles(files); }
+    if (files.length) { e.preventDefault(); attachFiles(files.map((file, index) => namePastedAttachment(file, index))); }
   });
   $("composer").addEventListener("submit", (e) => { e.preventDefault(); submit(false); });
   $("input").addEventListener("input", () => { if (!S.editMessageId) { clearEditedSharedSlashDraft(S.storageScope, S.current, $("input").value); saveDraft(S.current, $("input").value); } palette.sel = 0; autosize(); updatePalette(); updateMentions(); scheduleForecast(); });
