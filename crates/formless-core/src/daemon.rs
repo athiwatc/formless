@@ -17436,11 +17436,16 @@ impl Daemon {
         self.mcp.stop(name).await;
         // Its login goes with it: a server added later under the same name
         // must not inherit it (#866).
-        let _ = crate::mcp_auth::logout(&self.paths, name);
+        let logout_warning = crate::mcp_auth::logout_async(&self.paths, name)
+            .await
+            .err()
+            .map(|e| {
+                format!("OAuth credentials were retained because logout could not complete: {e:#}")
+            });
         let retired = self.with_store(|st| crate::mcp::sync_registry(st, name, &[]))?;
         let _ = self.with_store(|st| st.audit(actor, "mcp.remove", name));
         self.broadcast(Event::McpServersChanged);
-        Ok(json!({"removed": name, "retired_tools": retired}))
+        Ok(json!({"removed": name, "retired_tools": retired, "logout_warning": logout_warning}))
     }
 
     /// Ask the user to approve something that is not a Tool call (SPEC

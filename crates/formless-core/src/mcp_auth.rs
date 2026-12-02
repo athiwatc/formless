@@ -87,11 +87,61 @@ pub fn has_login(paths: &Paths, server: &str) -> bool {
     load_named_secret(paths, &secret_name(server)).is_some()
 }
 
-/// Log out of a server: revoke at its authorization server when it named
-/// a revocation endpoint, then delete both local copies. Lines for the
-/// user (#866).
-pub fn logout(paths: &Paths, server: &str) -> Vec<String> {
+/// Synchronous logout for callers outside Tokio.
+pub fn logout(paths: &Paths, server: &str) -> Result<Vec<String>> {
+    if tokio::runtime::Handle::try_current().is_ok() {
+        bail!("use logout_async from within a Tokio runtime");
+    }
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    runtime.block_on(logout_inner(paths, server, true))
+}
+
+/// Log out without blocking a Tokio worker. The per-server lock coordinates
+/// deletion with any in-flight refresh in this or another process.
+pub async fn logout_async(paths: &Paths, server: &str) -> Result<Vec<String>> {
+    logout_inner(paths, server, false).await
+}
+
+async fn logout_inner(paths: &Paths, server: &str, revoke: bool) -> Result<Vec<String>> {
+    let lock = acquire_server_lock(paths, server, MCP_LOGOUT_LOCK_WAIT).await?;
+    let paths = paths.clone();
+    let server = server.to_string();
+    let delete_server = server.clone();
+    let (mut out, revocation) =
+        tokio::task::spawn_blocking(move || delete_login_under_lock(&paths, &delete_server, lock))
+            .await
+            .context("MCP OAuth logout task failed")??;
+
+    if let Some((url, client_id, token, hint)) = revocation {
+        if revoke {
+            out.push(
+                match crate::auth::revoke_token(&url, &client_id, &token, hint).await {
+                    Ok(()) => {
+                        format!("Revoked the login for '{server}' at its authorization server.")
+                    }
+                    Err(e) => format!(
+                        "Could not revoke the login for '{server}' ({e:#}); local copies deleted."
+                    ),
+                },
+            );
+        } else {
+            out.push(format!(
+                "Could not revoke the login for '{server}' (revocation skipped inside the daemon runtime); local copies deleted."
+            ));
+        }
+    }
+    Ok(out)
+}
+
+fn delete_login_under_lock(
+    paths: &Paths,
+    server: &str,
+    _lock: std::fs::File,
+) -> Result<(Vec<String>, Option<(String, String, String, &'static str)>)> {
     let mut out = Vec::new();
+    let mut revocation = None;
     if let Some(rec) = load_named_secret(paths, &secret_name(server)) {
         let about = about_from_record(&rec);
         let tokens: Option<OAuthTokens> = serde_json::from_value(rec["tokens"].clone()).ok();
@@ -102,23 +152,7 @@ pub fn logout(paths: &Paths, server: &str) -> Vec<String> {
                     None => (t.access_token.clone(), "access_token"),
                 };
                 let client_id = rec["client_id"].as_str().unwrap_or_default().to_string();
-                let revoke = crate::auth::revoke_token(url, &client_id, &token, hint);
-                let done = match tokio::runtime::Handle::try_current() {
-                    Ok(_) => Err(anyhow!("revocation skipped inside the daemon runtime")),
-                    Err(_) => tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                        .map_err(anyhow::Error::from)
-                        .and_then(|rt| rt.block_on(revoke)),
-                };
-                out.push(match done {
-                    Ok(()) => {
-                        format!("Revoked the login for '{server}' at its authorization server.")
-                    }
-                    Err(e) => format!(
-                        "Could not revoke the login for '{server}' ({e:#}); local copies deleted."
-                    ),
-                });
+                revocation = Some((url.to_string(), client_id, token, hint));
             }
             _ => out.push(format!(
                 "'{server}' named no revocation endpoint: only the local copies were deleted."
@@ -127,9 +161,12 @@ pub fn logout(paths: &Paths, server: &str) -> Vec<String> {
     }
     let left = delete_named_secret(paths, &secret_name(server));
     if !left.is_empty() {
-        out.push(format!("Could not delete: {}.", left.join(", ")));
+        bail!(
+            "could not delete MCP OAuth credentials for '{server}': {}",
+            left.join(", ")
+        );
     }
-    out
+    Ok((out, revocation))
 }
 
 /// A current access token for the server at `server_url`, refreshed (and

@@ -981,9 +981,10 @@ async fn legacy_sse_endpoint_discovery_times_out() {
 }
 
 /// MCP OAuth: discovery from the 401, dynamic registration, PKCE with the
-/// resource indicator, an authorized call, and refresh on expiry.
+/// resource indicator, an authorized call, cancellation-safe refresh, and
+/// logout racing an in-flight token rotation.
 #[tokio::test(flavor = "multi_thread")]
-async fn oauth_protected_servers_log_in_and_refresh() {
+async fn oauth_protected_servers_log_in_refresh_and_logout_race() {
     let _env = credential_env::EnvGuard::isolated();
     use axum::{
         extract::{Query, State},
@@ -1086,13 +1087,15 @@ async fn oauth_protected_servers_log_in_and_refresh() {
                         )
                             .into_response();
                     }
-                    let token = format!("at-{}", s.issued.len() + 1);
+                    let token_number = s.issued.len() + 1;
+                    let token = format!("at-{token_number}");
                     s.issued.push(token.clone());
                     if f["grant_type"] == "authorization_code" {
                         (token, s.refresh_token.clone(), false)
                     } else {
-                        s.refresh_token = "rt-2".into();
-                        (token, s.refresh_token.clone(), true)
+                        let refresh_token = format!("rt-{token_number}");
+                        s.refresh_token = refresh_token.clone();
+                        (token, refresh_token, true)
                     }
                 };
                 if delay_response {
@@ -1181,7 +1184,145 @@ async fn oauth_protected_servers_log_in_and_refresh() {
     .unwrap();
     assert!(refreshed["tools"].is_array());
     assert_eq!(state.lock().unwrap().issued, ["at-1", "at-2"]);
-    formless_core::mcp_auth::logout(&paths, "secure");
+    let mut stored = formless_core::auth::load_named_secret(&paths, "mcp-oauth-secure").unwrap();
+    stored["tokens"]["expires_at"] = json!(0);
+    formless_core::auth::save_named_secret(&paths, "mcp-oauth-secure", &stored).unwrap();
+    let timed_out = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        conn.request("tools/list", json!({})),
+    )
+    .await
+    .expect("second OAuth refresh request is bounded");
+    let error = timed_out.expect_err("second delayed OAuth refresh should time out");
+    assert!(
+        format!("{error:#}").contains("request timed out"),
+        "{error:#}"
+    );
+    assert_eq!(state.lock().unwrap().refresh_token, "rt-3");
+
+    tokio::time::timeout(
+        std::time::Duration::from_secs(4),
+        formless_core::mcp_auth::logout_async(&paths, "secure"),
+    )
+    .await
+    .expect("logout waits only for the bounded same-server refresh")
+    .unwrap();
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    assert!(!formless_core::mcp_auth::has_login(&paths, "secure"));
+    assert_eq!(state.lock().unwrap().issued, ["at-1", "at-2", "at-3"]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn oauth_refresh_for_one_server_does_not_block_another() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{extract::Form, response::IntoResponse, routing::post, Json, Router};
+    use std::{collections::HashMap, sync::Arc, time::Duration};
+    use tokio::sync::Notify;
+
+    let slow_started = Arc::new(Notify::new());
+    let app = Router::new().route(
+        "/token",
+        post({
+            let slow_started = slow_started.clone();
+            move |Form(f): Form<HashMap<String, String>>| {
+                let slow_started = slow_started.clone();
+                async move {
+                    let (access_token, refresh_token, delayed) = match f["refresh_token"].as_str() {
+                        "rt-slow" => ("slow-next", "rt-slow-next", true),
+                        "rt-healthy" => ("healthy-next", "rt-healthy-next", false),
+                        other => panic!("unexpected refresh token {other}"),
+                    };
+                    if delayed {
+                        slow_started.notify_one();
+                        tokio::time::sleep(Duration::from_secs(2)).await;
+                    }
+                    Json(json!({
+                        "access_token": access_token,
+                        "refresh_token": refresh_token,
+                        "token_type": "Bearer",
+                        "expires_in": 3600,
+                    }))
+                    .into_response()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+    let paths = temp_paths("mcp-refresh-isolation");
+    for (server, access_token, refresh_token) in [
+        ("slow", "slow-old", "rt-slow"),
+        ("healthy", "healthy-old", "rt-healthy"),
+    ] {
+        formless_core::auth::save_named_secret(
+            &paths,
+            &format!("mcp-oauth-{server}"),
+            &json!({
+                "tokens": {
+                    "access_token": access_token,
+                    "refresh_token": refresh_token,
+                    "token_type": "Bearer",
+                    "expires_at": 0,
+                },
+                "client_id": "synthetic-client",
+                "token_url": format!("{base}/token"),
+                "resource": format!("{base}/mcp"),
+                "server_url": format!("{base}/mcp"),
+                "revocation_url": null,
+                "redirect_port": null,
+            }),
+        )
+        .unwrap();
+    }
+
+    let slow_paths = paths.clone();
+    let slow_refresh =
+        tokio::spawn(async move { formless_core::mcp_auth::refresh(&slow_paths, "slow").await });
+    tokio::time::timeout(Duration::from_secs(1), slow_started.notified())
+        .await
+        .expect("slow server entered its token request");
+
+    let healthy_token = tokio::time::timeout(
+        Duration::from_secs(1),
+        formless_core::mcp_auth::refresh(&paths, "healthy"),
+    )
+    .await
+    .expect("healthy server refresh is independent")
+    .unwrap();
+    assert_eq!(healthy_token, "healthy-next");
+    let slow_token = tokio::time::timeout(Duration::from_secs(3), slow_refresh)
+        .await
+        .expect("slow server refresh is bounded")
+        .unwrap()
+        .unwrap();
+    assert_eq!(slow_token, "slow-next");
+}
+
+#[test]
+fn mcp_oauth_sync_logout_is_safe_outside_tokio() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcp-sync-logout");
+    formless_core::auth::save_named_secret(
+        &paths,
+        "mcp-oauth-secure",
+        &json!({
+            "tokens": {
+                "access_token": "access",
+                "refresh_token": "refresh",
+                "token_type": "Bearer",
+                "expires_at": 0,
+            },
+            "server_url": "http://127.0.0.1/mcp",
+        }),
+    )
+    .unwrap();
+
+    let messages = formless_core::mcp_auth::logout(&paths, "secure").unwrap();
+    assert!(messages
+        .iter()
+        .any(|message| message.contains("no revocation endpoint")));
     assert!(!formless_core::mcp_auth::has_login(&paths, "secure"));
 }
 
