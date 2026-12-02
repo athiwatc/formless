@@ -248,6 +248,99 @@ async fn purging_attachment_owner_marks_surviving_fork_metadata_expired() {
     assert!(f.get_attachment(&fork.id, &id, None, None).await.is_err());
 }
 
+#[tokio::test]
+async fn artifact_retention_refreshes_session_attachment_metadata() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let mut events = subscribe(f.daemon());
+    let file = f.paths.data_dir.join("artifacts/nested/retained.bin");
+    let bytes = b"retained attachment";
+    std::fs::write(&file, bytes).unwrap();
+    let id = f.record(&file, bytes.len() as i64, Some(&f.session));
+    f.reference_attachment(&f.session, &id, "retained.bin", bytes.len(), false);
+    rusqlite::Connection::open(f.paths.db_file())
+        .unwrap()
+        .execute(
+            "UPDATE artifacts SET created_at='2000-01-01T00:00:00Z' WHERE id=?1",
+            [&id],
+        )
+        .unwrap();
+
+    let mut cfg = Config::default().artifacts;
+    cfg.max_age_days = 1;
+    let collected = f.daemon().collect_retained_artifacts(&cfg).unwrap();
+
+    assert_eq!(collected.files, 1);
+    assert!(!file.exists());
+    let mut refreshed = false;
+    while let Ok(message) = events.try_recv() {
+        if matches!(
+            message,
+            ServerMessage::Event(Event::MessagesEdited {
+                session_id,
+                metadata_only: Some(true),
+            }) if session_id == f.session
+        ) {
+            refreshed = true;
+            break;
+        }
+    }
+    assert!(refreshed, "retention should refresh the affected Session");
+    let message = f
+        .daemon()
+        .with_reader(|st| Ok(st.list_messages(&f.session)?))
+        .unwrap()
+        .into_iter()
+        .find(|message| message.role == "user")
+        .unwrap();
+    let meta: Value = serde_json::from_str(message.meta.as_deref().unwrap()).unwrap();
+    assert_eq!(meta["attachments"][0]["expired"], true);
+
+    while events.try_recv().is_ok() {}
+    let manual_file = f.paths.data_dir.join("artifacts/nested/manual-gc.bin");
+    std::fs::write(&manual_file, bytes).unwrap();
+    let manual_id = f.record(&manual_file, bytes.len() as i64, Some(&f.session));
+    f.reference_attachment(&f.session, &manual_id, "manual-gc.bin", bytes.len(), false);
+    rusqlite::Connection::open(f.paths.db_file())
+        .unwrap()
+        .execute(
+            "UPDATE artifacts SET created_at='2000-01-01T00:00:00Z' WHERE id=?1",
+            [&manual_id],
+        )
+        .unwrap();
+
+    f.daemon()
+        .handle(Request::Gc { dry_run: false })
+        .await
+        .unwrap();
+
+    assert!(!manual_file.exists());
+    let mut refreshed = false;
+    while let Ok(message) = events.try_recv() {
+        if matches!(
+            message,
+            ServerMessage::Event(Event::MessagesEdited {
+                session_id,
+                metadata_only: Some(true),
+            }) if session_id == f.session
+        ) {
+            refreshed = true;
+            break;
+        }
+    }
+    assert!(refreshed, "manual GC should refresh the affected Session");
+    let message = f
+        .daemon()
+        .with_reader(|st| Ok(st.list_messages(&f.session)?))
+        .unwrap()
+        .into_iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .unwrap();
+    let meta: Value = serde_json::from_str(message.meta.as_deref().unwrap()).unwrap();
+    assert_eq!(meta["attachments"][0]["expired"], true);
+}
+
 #[test]
 fn topic_approval_preserves_source_fork_and_topic_attachment_access_without_foreign_grants() {
     let env = crate::credential_env::EnvGuard::isolated();

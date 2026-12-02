@@ -4634,8 +4634,15 @@ impl Daemon {
             }
             Request::Gc { dry_run } => {
                 let cfg = self.config()?;
-                let r =
-                    self.with_store(|st| crate::housekeeping::gc(&self.paths, st, &cfg, dry_run))?;
+                let r = self.with_store(|st| {
+                    crate::housekeeping::gc_with_expiry_notifications(
+                        &self.paths,
+                        st,
+                        &cfg,
+                        dry_run,
+                        |session_id| self.notify_attachment_metadata_expired(session_id),
+                    )
+                })?;
                 if !dry_run {
                     let _ = self.with_store(|st| {
                         st.audit("user", "gc", &format!("{} bytes", r["total_bytes"]))
@@ -17407,6 +17414,25 @@ impl Daemon {
         })
     }
 
+    fn notify_attachment_metadata_expired(&self, session_id: String) {
+        self.broadcast(Event::MessagesEdited {
+            session_id,
+            metadata_only: Some(true),
+        });
+    }
+
+    fn collect_retained_artifacts(
+        &self,
+        cfg: &crate::config::ArtifactsCfg,
+    ) -> Result<crate::artifacts::Collected> {
+        let (collected, sessions) =
+            self.with_store(|st| crate::artifacts::gc_with_expired_sessions(st, cfg))?;
+        for session_id in sessions {
+            self.notify_attachment_metadata_expired(session_id);
+        }
+        Ok(collected)
+    }
+
     /// Apply artifact retention at start and then hourly.
     async fn artifact_gc_loop(self: Arc<Self>) {
         loop {
@@ -17422,7 +17448,7 @@ impl Daemon {
                     Ok(_) => (),
                     Err(error) => tracing::warn!("Run snapshot retention: {error:#}"),
                 }
-                match self.with_store(|st| crate::artifacts::gc(st, &cfg.artifacts)) {
+                match self.collect_retained_artifacts(&cfg.artifacts) {
                     Ok(c) if c.files > 0 => {
                         tracing::info!("removed {} artifact(s), {} bytes", c.files, c.bytes)
                     }
