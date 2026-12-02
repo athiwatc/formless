@@ -10156,7 +10156,7 @@
     const target = e.target instanceof Element ? e.target : null;
     if (!target) return;
     const message = target.closest(".msg[data-message-id]");
-    if (!message?.currentMessage || target.closest("button, a[href], input, textarea, select, [role=button]")) return;
+    if (!message?.currentMessage || target.closest(".bubble, button, a[href], input, textarea, select, [role=button]")) return;
     const press = { pointerId: e.pointerId, node: message, x: e.clientX, y: e.clientY, elapsed: false, timer: 0 };
     press.timer = window.setTimeout(() => {
       if (messagePress === press && message.isConnected) press.elapsed = true;
