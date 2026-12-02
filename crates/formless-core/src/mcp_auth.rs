@@ -145,6 +145,14 @@ fn refresh_lock() -> &'static tokio::sync::Mutex<()> {
 /// this process and across processes; a token another caller already
 /// replaced is used as is (#865).
 pub async fn refresh(paths: &Paths, server: &str) -> Result<String> {
+    let paths = paths.clone();
+    let server = server.to_string();
+    tokio::spawn(async move { refresh_inner(&paths, &server).await })
+        .await
+        .context("MCP OAuth refresh task failed")?
+}
+
+async fn refresh_inner(paths: &Paths, server: &str) -> Result<String> {
     let before = load_named_secret(paths, &secret_name(server))
         .and_then(|r| r["tokens"]["access_token"].as_str().map(str::to_string));
     let _guard = refresh_lock().lock().await;

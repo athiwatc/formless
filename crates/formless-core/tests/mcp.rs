@@ -935,6 +935,7 @@ async fn oauth_protected_servers_log_in_and_refresh() {
         challenge: String,
         resource: String,
         issued: Vec<String>,
+        refresh_token: String,
     }
     type St = Arc<Mutex<As>>;
     let state: St = Default::default();
@@ -1002,21 +1003,35 @@ async fn oauth_protected_servers_log_in_and_refresh() {
         .route(
             "/token",
             post(|State(st): State<St>, Form(f): Form<HashMap<String, String>>| async move {
-                let mut s = st.lock().unwrap();
-                assert!(f["resource"].ends_with("/mcp"), "resource indicator on token requests");
-                if f["grant_type"] == "authorization_code" {
-                    let digest = Sha256::digest(f["code_verifier"].as_bytes());
-                    let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
-                    assert_eq!(challenge, s.challenge, "PKCE verifier matches");
-                    assert_eq!(s.resource, f["resource"]);
-                } else {
-                    assert_eq!(f["refresh_token"], "rt-1");
+                let (token, refresh_token, delay_response) = {
+                    let mut s = st.lock().unwrap();
+                    assert!(f["resource"].ends_with("/mcp"), "resource indicator on token requests");
+                    if f["grant_type"] == "authorization_code" {
+                        let digest = Sha256::digest(f["code_verifier"].as_bytes());
+                        let challenge = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(digest);
+                        assert_eq!(challenge, s.challenge, "PKCE verifier matches");
+                        assert_eq!(s.resource, f["resource"]);
+                        s.refresh_token = "rt-1".into();
+                    } else if f["refresh_token"] != s.refresh_token {
+                        return (
+                            StatusCode::BAD_REQUEST,
+                            Json(json!({"error": "invalid_grant"})),
+                        )
+                            .into_response();
+                    }
+                    let token = format!("at-{}", s.issued.len() + 1);
+                    s.issued.push(token.clone());
+                    if f["grant_type"] == "authorization_code" {
+                        (token, s.refresh_token.clone(), false)
+                    } else {
+                        s.refresh_token = "rt-2".into();
+                        (token, s.refresh_token.clone(), true)
+                    }
+                };
+                if delay_response {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
                 }
-                let token = format!("at-{}", s.issued.len() + 1);
-                s.issued.push(token.clone());
-                // The first token is already expired, to exercise refresh.
-                let expires_in = if s.issued.len() == 1 { 1 } else { 3600 };
-                Json(json!({"access_token": token, "refresh_token": "rt-1", "token_type": "Bearer", "expires_in": expires_in}))
+                Json(json!({"access_token": token, "refresh_token": refresh_token, "token_type": "Bearer", "expires_in": 3600})).into_response()
             }),
         )
         .with_state(state.clone());
@@ -1030,6 +1045,7 @@ async fn oauth_protected_servers_log_in_and_refresh() {
     };
     let cfg = McpCfg {
         servers: [("secure".to_string(), scfg.clone())].into(),
+        request_timeout_secs: 1,
         ..Default::default()
     };
     // Not logged in: a clear instruction instead of a hang.
@@ -1067,20 +1083,36 @@ async fn oauth_protected_servers_log_in_and_refresh() {
         .unwrap();
     assert!(formless_core::mcp_auth::has_login(&paths, "secure"));
 
-    // at-1 expires at once, so the first call refreshes to at-2.
-    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
     let mcp = Manager::default();
-    let r = mcp
-        .call(
-            &paths,
-            &cfg,
-            "secure",
-            "echo",
-            json!({"text": "authorized"}),
-        )
-        .await
-        .unwrap();
-    assert_eq!(call_result(&r).unwrap(), json!("authorized"));
+    let conn = mcp.connection(&paths, &cfg, "secure").await.unwrap();
+    let mut stored = formless_core::auth::load_named_secret(&paths, "mcp-oauth-secure").unwrap();
+    stored["tokens"]["expires_at"] = json!(0);
+    formless_core::auth::save_named_secret(&paths, "mcp-oauth-secure", &stored).unwrap();
+
+    // The authorization server rotates rt-1 before delaying its response
+    // beyond the request deadline. A later request must use the saved rt-2.
+    let timed_out = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        conn.request("tools/list", json!({})),
+    )
+    .await
+    .expect("OAuth refresh request is bounded");
+    let error = timed_out.expect_err("delayed OAuth refresh should time out");
+    assert!(
+        format!("{error:#}").contains("request timed out"),
+        "{error:#}"
+    );
+    assert_eq!(state.lock().unwrap().refresh_token, "rt-2");
+
+    tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+    let refreshed = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        conn.request("tools/list", json!({})),
+    )
+    .await
+    .expect("request after timeout is bounded")
+    .unwrap();
+    assert!(refreshed["tools"].is_array());
     assert_eq!(state.lock().unwrap().issued, ["at-1", "at-2"]);
     formless_core::mcp_auth::logout(&paths, "secure");
     assert!(!formless_core::mcp_auth::has_login(&paths, "secure"));
