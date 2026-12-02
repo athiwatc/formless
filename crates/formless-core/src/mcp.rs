@@ -479,7 +479,14 @@ impl Connection {
         self.alive.load(Ordering::SeqCst)
     }
 
-    fn begin_request(self: &Arc<Self>) -> Result<ActiveRequest> {
+    fn begin_request(self: &Arc<Self>) -> Result<Option<ActiveRequest>> {
+        if !matches!(&self.io, Io::Http { .. }) {
+            if !self.is_alive() {
+                return Err(anyhow!("MCP server is not running"));
+            }
+            self.last_used.store(now_secs(), Ordering::SeqCst);
+            return Ok(None);
+        }
         let mut active_requests = self.active_requests.locked();
         if !self.is_alive() {
             return Err(anyhow!("MCP server is not running"));
@@ -487,7 +494,7 @@ impl Connection {
         *active_requests += 1;
         self.last_used.store(now_secs(), Ordering::SeqCst);
         drop(active_requests);
-        Ok(ActiveRequest(self.clone()))
+        Ok(Some(ActiveRequest(self.clone())))
     }
 
     fn should_reap_idle(&self, now: u64, idle_secs: u64) -> bool {
@@ -1067,6 +1074,30 @@ mod http_cleanup_tests {
             delete_observed.load(Ordering::SeqCst),
             "session termination should use its cached request authorization"
         );
+    }
+}
+
+#[cfg(test)]
+mod request_activity_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn non_http_connections_remain_idle_reapable() {
+        let connection = Connection::new(
+            Io::LegacySse {
+                client: reqwest::Client::new(),
+                post_url: String::new(),
+                headers: Vec::new(),
+                reader: tokio::spawn(async {}),
+            },
+            Default::default(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let activity = connection.begin_request().unwrap();
+        assert!(activity.is_none());
+        connection.last_used.store(0, Ordering::SeqCst);
+        assert!(connection.should_reap_idle(now_secs() + 1, 1));
     }
 }
 
