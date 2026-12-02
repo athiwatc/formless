@@ -6255,12 +6255,26 @@ platform APIs leave the feature inactive and do not retry automatically.
   fragment, and the menu says so. Locally the login token is single-use,
   so the link is just `#s=…` and opens in a browser already signed in.
   The page is an installable app: a web manifest and icons, and a service
-  worker (`/sw.js`) that fetches the shell network-first and falls back to
-  the cached copy offline. It caches only the static shell (`/`, `app.js`,
-  `app.css`, the manifest and icons), never `/auth`, `/ws` or `/relay/`,
-  and URL fragments never reach it. Offline, the status pill says "offline
-  · daemon unreachable" and the transcript says the daemon is offline. The
-  CSP allows `manifest-src 'self'` and `worker-src 'self'` for this.
+  worker (`/sw.js`) with a content-derived build ID and a build-specific shell
+  cache. Installation fetches the full shell, including `/transport.mjs` and
+  `/vendor/mermaid.min.js?v=<build-id>`, and caches it only when every
+  response's `x-formless-build-id` matches the worker; a failed or mixed-build
+  install is rejected and its partial cache is discarded. Shell assets are
+  served cache-first with background revalidation, and a response from another
+  build is neither cached nor returned on a cache miss. Mermaid is precached;
+  only the matching versioned URL is immutable, while legacy unversioned
+  requests remain `no-cache` and mismatched versioned requests are not served
+  as immutable content. The worker caches only the static shell, never
+  `/auth`, `/ws` or `/relay/`, and URL fragments never reach it. A new worker
+  waits for existing pages unless a user accepts the visible Reload prompt.
+  Accepting reloads only that tab; other tabs keep their old worker and cache,
+  receive an update notice offering reload, and are not claimed or forced onto
+  the new build. Prior build caches remain available for those tabs. Offline,
+  the status pill says "offline · daemon unreachable" and the transcript says
+  the daemon is offline. Settings shows the web client's build and protocol;
+  daemon or relay protocol mismatches show reload/update guidance before or
+  after connection. The CSP allows `manifest-src 'self'` and `worker-src
+  'self'` for this.
   Installed browsers that implement Web Share Target can share a title,
   text, URL, image, text file or PDF to Formless. The service worker stores
   the incoming content in the browser's IndexedDB until the client connects.

@@ -1,21 +1,47 @@
-// Formless app shell (SPEC §12): network first, so updates arrive at once;
-// the cached shell only when the network fails, so the page still opens
-// offline and says the daemon is unreachable. Only the static shell is
-// cached: never /auth, /ws or /relay/ (and URL fragments, which carry the
-// key, never reach a service worker).
-const CACHE = "formless-shell-v2";
-const SHELL = ["/", "/app.js", "/transport.mjs", "/app.css", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/icon-maskable-192.png", "/icon-maskable-512.png"];
+// Serve cached assets immediately and refresh them in the background. A
+// worker caches only its own build, so deployment updates wait for approval;
+// the cached shell stays available offline. Never cache /auth, /ws or /relay/.
+const BUILD_ID = "__FORMLESS_BUILD_ID__";
+const CACHE = "formless-shell-" + BUILD_ID;
+const MERMAID = "/vendor/mermaid.min.js?v=" + BUILD_ID;
+const SHELL = ["/", "/app.js", "/transport.mjs", "/app.css", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/icon-maskable-192.png", "/icon-maskable-512.png", MERMAID];
+
+async function installShell() {
+  const cache = await caches.open(CACHE);
+  try {
+    const assets = await Promise.all(SHELL.map(async (path) => {
+      const response = await fetch(path, { cache: "reload" });
+      if (!response.ok || response.headers.get("x-formless-build-id") !== BUILD_ID) {
+        throw new Error("web asset build mismatch: " + path);
+      }
+      return [path, response];
+    }));
+    await Promise.all(assets.map(([path, response]) => cache.put(path, response)));
+  } catch (error) {
+    try { await caches.delete(CACHE); } catch (_) {}
+    throw error;
+  }
+}
 
 self.addEventListener("install", (e) => {
-  e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));
+  e.waitUntil(installShell());
 });
 
+async function announceUpdateToOpenClients() {
+  const keys = await caches.keys();
+  if (!keys.some((key) => key.startsWith("formless-shell-") && key !== CACHE)) return;
+  const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  for (const client of clients) {
+    try { client.postMessage({ type: "formless-update-activated", buildId: BUILD_ID }); } catch (_) {}
+  }
+}
+
 self.addEventListener("activate", (e) => {
-  e.waitUntil(
-    caches.keys()
-      .then((keys) => Promise.all(keys.filter((k) => k !== CACHE).map((k) => caches.delete(k))))
-      .then(() => self.clients.claim()),
-  );
+  e.waitUntil(announceUpdateToOpenClients());
+});
+
+self.addEventListener("message", (e) => {
+  if (e.data?.type === "formless-activate-update") self.skipWaiting();
 });
 
 function storeIncomingShare(share) {
@@ -81,23 +107,32 @@ async function receiveShare(request) {
 
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
-  const path = url.pathname === "/index.html" ? "/" : url.pathname;
+  const path = (url.pathname === "/index.html" ? "/" : url.pathname)
+    + (url.pathname === "/vendor/mermaid.min.js" ? url.search : "");
   if (e.request.method === "POST" && e.request.mode === "navigate" && url.origin === location.origin && url.pathname === "/share") {
     e.respondWith(receiveShare(e.request));
     return;
   }
   if (e.request.method !== "GET" || url.origin !== location.origin || !SHELL.includes(path)) return;
-  e.respondWith(
-    fetch(e.request)
-      .then((res) => {
-        if (res.ok) {
-          const copy = res.clone();
-          e.waitUntil(caches.open(CACHE).then((c) => c.put(path, copy)).catch(() => {}));
-        }
-        return res;
-      })
-      .catch(() => caches.match(path).then((hit) => hit || Response.error())),
-  );
+  const cached = caches.open(CACHE).then((cache) => cache.match(path));
+  if (path === MERMAID) {
+    e.respondWith(cached.catch(() => null).then((hit) => {
+      if (hit) return hit;
+      return fetch(e.request).then((res) => {
+        if (!res.ok) return res;
+        if (res.headers.get("x-formless-build-id") !== BUILD_ID) return Response.error();
+        return caches.open(CACHE).then((cache) => cache.put(path, res.clone())).then(() => res).catch(() => res);
+      }).catch(() => Response.error());
+    }));
+    return;
+  }
+  const refresh = fetch(e.request).then((res) => {
+    if (!res.ok) return res;
+    if (res.headers.get("x-formless-build-id") !== BUILD_ID) return null;
+    return caches.open(CACHE).then((cache) => cache.put(path, res.clone())).then(() => res).catch(() => res);
+  });
+  e.waitUntil(refresh.then(() => {}, () => {}));
+  e.respondWith(cached.catch(() => null).then((hit) => hit || refresh.catch(() => null).then((response) => response || Response.error())));
 });
 
 // Web Push (opt-in, SPEC §12): pushes carry no Session ID, so clicks can only

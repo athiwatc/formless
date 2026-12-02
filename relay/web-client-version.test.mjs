@@ -1,0 +1,130 @@
+import test from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import vm from "node:vm";
+
+const source = readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
+const page = readFileSync(new URL("./web/index.html", import.meta.url), "utf8");
+function fn(name) {
+  const start = source.search(new RegExp("  (?:async )?function " + name + "\\("));
+  assert.ok(start >= 0, name);
+  return source.slice(start, source.indexOf("\n  }", start) + 4);
+}
+
+test("Settings exposes the current web client build and protocol", () => {
+  const context = vm.createContext({
+    BUILD_ID: "0123456789abcdef",
+    PROTOCOL: 1,
+    h: (tag, attrs, ...kids) => ({ tag, attrs, kids }),
+  });
+  vm.runInContext(fn("clientVersionInfo"), context);
+  const output = JSON.stringify(context.clientVersionInfo());
+  assert.match(output, /Web client/);
+  assert.match(output, /0123456789ab/);
+  assert.match(output, /protocol/);
+  assert.match(output, /1/);
+  assert.match(source, /grid\.append\(clientVersionInfo\(\)\)/);
+});
+
+test("protocol mismatch response makes a reload/update error visible", () => {
+  const banner = { textContent: "", classList: { removed: false, remove() { this.removed = true; } } };
+  let rejected;
+  const context = vm.createContext({
+    PROTOCOL: 1,
+    $: id => { assert.equal(id, "protocol-mismatch"); return banner; },
+    S: { pending: new Map([[7, { resolve() {}, reject(error) { rejected = error; } }]]) },
+  });
+  vm.runInContext(["protocolMismatchMessage", "showProtocolMismatch", "onMessage"].map(fn).join("\n"), context);
+  context.onMessage({
+    kind: "response",
+    id: 7,
+    ok: false,
+    error: "protocol mismatch: client 1 daemon 2..=2",
+    result: { code: "protocol_mismatch" },
+  });
+  assert.equal(banner.classList.removed, true);
+  assert.match(banner.textContent, /web client uses protocol 1/);
+  assert.match(banner.textContent, /daemon 2\.\.=2/);
+  assert.match(banner.textContent, /Reload the page/);
+  assert.equal(rejected.code, "protocol_mismatch");
+});
+
+test("mismatched relay protocol frames show reload guidance before handshake", () => {
+  const banner = { textContent: "", classList: { removed: false, remove() { this.removed = true; } } };
+  const context = vm.createContext({
+    PROTOCOL: 1,
+    $: id => { assert.equal(id, "protocol-mismatch"); return banner; },
+  });
+  vm.runInContext(["protocolMismatchMessage", "showProtocolMismatch", "reportVersionMismatchFrame"].map(fn).join("\n"), context);
+  assert.equal(context.reportVersionMismatchFrame({ v: 3, hello: "daemon-hello" }, 2, "Relay handshake"), true);
+  assert.equal(banner.classList.removed, true);
+  assert.match(banner.textContent, /Relay handshake frame version 3 is incompatible/);
+  assert.match(banner.textContent, /requires version 2/);
+  assert.equal(context.reportVersionMismatchFrame({ v: 2, hello: "daemon-hello" }, 2, "Relay handshake"), false);
+  assert.equal(context.reportVersionMismatchFrame({ v: 2 }, 1, "Relay transport"), true);
+  assert.match(banner.textContent, /Relay transport frame version 2 is incompatible/);
+});
+
+test("a waiting service worker prompts before activation and reloads after control changes", () => {
+  let updateFound, stateChanged, reloads = 0, activated;
+  const banner = { classList: { hidden: true, remove() { this.hidden = false; } } };
+  const button = { onclick: null };
+  let installingState = "installing";
+  const installing = { addEventListener: (name, listener) => { assert.equal(name, "statechange"); stateChanged = listener; } };
+  const waiting = {
+    state: "installed",
+    addEventListener: (name, listener) => { assert.equal(name, "statechange"); stateChanged = listener; },
+    removeEventListener: (name, listener) => { assert.equal(name, "statechange"); assert.equal(listener, stateChanged); },
+    postMessage: message => { activated = message; },
+  };
+  const registration = {
+    installing,
+    waiting: null,
+    addEventListener: (name, listener) => { assert.equal(name, "updatefound"); updateFound = listener; },
+  };
+  const context = vm.createContext({
+    navigator: { serviceWorker: { controller: {} } },
+    window: { location: { reload: () => { reloads++; } } },
+    $: id => id === "update-banner" ? banner : button,
+  });
+  vm.runInContext("let activatedServiceWorkerBuild = null;\nlet reloadForServiceWorkerUpdate = false;\n" + ["showServiceWorkerUpdate", "watchServiceWorkerUpdates", "reloadAfterServiceWorkerUpdate"].map(fn).join("\n"), context);
+  context.watchServiceWorkerUpdates(registration);
+  assert.equal(banner.classList.hidden, true);
+  updateFound();
+  installing.state = "installed";
+  registration.waiting = waiting;
+  stateChanged();
+  assert.equal(banner.classList.hidden, false);
+  button.onclick();
+  assert.deepEqual(JSON.parse(JSON.stringify(activated)), { type: "formless-activate-update" });
+  waiting.state = "activated";
+  stateChanged();
+  assert.equal(reloads, 1);
+});
+
+test("an activated update stays visible in other tabs until they reload", () => {
+  let reloads = 0;
+  const banner = { classList: { hidden: true, remove() { this.hidden = false; } } };
+  const button = { onclick: null };
+  const registration = { waiting: null };
+  const context = vm.createContext({
+    BUILD_ID: "old-build",
+    registration,
+    navigator: { serviceWorker: { controller: {} } },
+    window: { location: { reload: () => { reloads++; } } },
+    $: id => id === "update-banner" ? banner : button,
+  });
+  vm.runInContext("let serviceWorkerRegistration = registration;\nlet activatedServiceWorkerBuild = null;\nlet reloadForServiceWorkerUpdate = false;\n" + ["showServiceWorkerUpdate", "handleServiceWorkerMessage"].map(fn).join("\n"), context);
+  context.handleServiceWorkerMessage({ data: { type: "formless-update-activated", buildId: "new-build" } });
+  assert.equal(banner.classList.hidden, false);
+  assert.equal(reloads, 0);
+  button.onclick();
+  assert.equal(reloads, 1);
+});
+
+test("update and protocol notices are outside the hidden app and pairing views", () => {
+  const notices = page.indexOf('<div class="notice-stack">');
+  assert.ok(notices >= 0);
+  assert.ok(notices < page.indexOf('id="pair"'));
+  assert.ok(notices < page.indexOf('id="app"'));
+});

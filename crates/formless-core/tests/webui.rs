@@ -50,11 +50,18 @@ async fn local_web_ui_is_locked_to_this_origin_and_a_one_time_token() {
         .to_str()
         .unwrap()
         .contains("default-src 'none'"));
-    assert!(page.text().await.unwrap().contains("formless-local"));
+    let build_id = page.headers()["x-formless-build-id"]
+        .to_str()
+        .unwrap()
+        .to_string();
+    let page_text = page.text().await.unwrap();
+    assert!(page_text.contains("formless-local"));
+    assert!(page_text.contains(&format!("name=\"formless-build\" content=\"{build_id}\"")));
     // The installable shell: manifest, service worker and icons.
     for (path, kind) in [
         ("/manifest.webmanifest", "application/manifest+json"),
         ("/sw.js", "text/javascript"),
+        ("/app.js", "text/javascript"),
         ("/transport.mjs", "text/javascript"),
         ("/icon-192.png", "image/png"),
         ("/icon-maskable-192.png", "image/png"),
@@ -63,14 +70,46 @@ async fn local_web_ui_is_locked_to_this_origin_and_a_one_time_token() {
         let r = http.get(format!("{origin}{path}")).send().await.unwrap();
         assert_eq!(r.status(), 200, "{path}");
         assert_eq!(r.headers()["content-type"], kind, "{path}");
-        if path == "/transport.mjs" {
-            assert!(r
-                .text()
-                .await
-                .unwrap()
-                .contains("export class WireEndpoint"));
+        assert_eq!(r.headers()["x-formless-build-id"], build_id, "{path}");
+        if path != "/vendor/mermaid.min.js" {
+            assert_eq!(r.headers()["cache-control"], "no-cache", "{path}");
+        }
+        if path == "/sw.js" || path == "/transport.mjs" {
+            let body = r.text().await.unwrap();
+            if path == "/sw.js" {
+                assert!(body.contains(&format!("const BUILD_ID = \"{build_id}\"")));
+                assert!(body.contains("const CACHE = \"formless-shell-\" + BUILD_ID"));
+            }
+            if path == "/transport.mjs" {
+                assert!(body.contains("export class WireEndpoint"));
+            }
         }
     }
+    let legacy_mermaid = http
+        .get(format!("{origin}/vendor/mermaid.min.js"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(legacy_mermaid.status(), 200);
+    assert_eq!(legacy_mermaid.headers()["cache-control"], "no-cache");
+    let mermaid = http
+        .get(format!("{origin}/vendor/mermaid.min.js?v={build_id}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(mermaid.status(), 200);
+    assert_eq!(mermaid.headers()["x-formless-build-id"], build_id);
+    assert_eq!(
+        mermaid.headers()["cache-control"],
+        "public, max-age=31536000, immutable"
+    );
+    let stale_mermaid = http
+        .get(format!("{origin}/vendor/mermaid.min.js?v=older-build"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(stale_mermaid.status(), 404);
+    assert_eq!(stale_mermaid.headers()["cache-control"], "no-cache");
     let manifest = http
         .get(format!("{origin}/manifest.webmanifest"))
         .send()
