@@ -278,6 +278,18 @@ impl Fixture {
                         }
                         Request::ProposalDiff { id } => proposal_comparison(id),
                         Request::ListSessions => sessions.lock().unwrap().clone(),
+                        Request::ListSessionsPage { limit, .. } => {
+                            let rows: Vec<formless_protocol::SessionInfo> =
+                                serde_json::from_value(sessions.lock().unwrap().clone())
+                                    .unwrap_or_default();
+                            let limit = limit.unwrap_or(200).clamp(1, 200);
+                            let total = rows.len() as i64;
+                            json!(formless_protocol::SessionListPage {
+                                sessions: rows.into_iter().take(limit).collect(),
+                                total,
+                                next_cursor: None,
+                            })
+                        }
                         Request::GetSession { id } => {
                             let rows = sessions.lock().unwrap();
                             let session = rows
@@ -848,7 +860,7 @@ fn shipped_sessions_explain_archive_emptiness_and_present_stored_metadata() {
         }
         assert!(matches!(
             &fixture.requests.lock().unwrap()[..],
-            [Request::ListSessions]
+            [Request::ListSessionsPage { .. }]
         ));
         args.push("--json");
         let out = fixture.run(&args);
@@ -3137,7 +3149,7 @@ fn shipped_mcp_prompt_commands_preserve_text_json_named_args_and_errors() {
 }
 
 #[test]
-fn session_list_selectors_preserve_order_and_use_only_the_existing_read_request() {
+fn session_list_selectors_preserve_order_and_use_the_paged_read_request() {
     let fixture = Fixture::new();
     let base = fixture.run(&["sessions", "list", "--json"]);
     assert!(base.status.success(), "{base:?}");
@@ -3208,7 +3220,7 @@ fn session_list_selectors_preserve_order_and_use_only_the_existing_read_request(
         .lock()
         .unwrap()
         .iter()
-        .all(|request| matches!(request, Request::ListSessions)));
+        .all(|request| matches!(request, Request::ListSessionsPage { .. })));
 }
 
 #[test]

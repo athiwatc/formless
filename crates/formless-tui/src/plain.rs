@@ -8,7 +8,7 @@ use crate::text::escape_approval_controls;
 use anyhow::Result;
 use formless_core::{Config, Paths};
 use formless_protocol::*;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{BufRead, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -942,6 +942,52 @@ pub enum ChatStart {
     Session(String),
 }
 
+fn list_sessions_bounded(
+    client: &DaemonClient,
+    wait: &impl Fn(u64) -> Result<serde_json::Value>,
+    max_rows: usize,
+) -> Result<Vec<SessionInfo>> {
+    if max_rows == 0 {
+        return Ok(Vec::new());
+    }
+    let mut sessions = Vec::new();
+    let mut cursor = None;
+    let mut seen = HashSet::new();
+    let limit = max_rows.clamp(1, 200);
+    loop {
+        let result = wait(client.send(Request::ListSessionsPage {
+            limit: Some(limit),
+            cursor: cursor.clone(),
+            query: None,
+            archived: None,
+        }));
+        let value = match result {
+            Ok(value) => value,
+            Err(error)
+                if sessions.is_empty()
+                    && cursor.is_none()
+                    && crate::client::has_code(&error, codes::UNSUPPORTED, "unsupported:") =>
+            {
+                let legacy: Vec<SessionInfo> =
+                    serde_json::from_value(wait(client.send(Request::ListSessions))?)?;
+                return Ok(legacy.into_iter().take(max_rows).collect());
+            }
+            Err(error) => return Err(error),
+        };
+        let page: SessionListPage = serde_json::from_value(value)?;
+        let remaining = max_rows.saturating_sub(sessions.len());
+        sessions.extend(page.sessions.into_iter().take(remaining));
+        let Some(next) = page.next_cursor.filter(|_| sessions.len() < max_rows) else {
+            break;
+        };
+        if !seen.insert(next.clone()) {
+            return Err(anyhow::anyhow!("daemon repeated a Session list cursor"));
+        }
+        cursor = Some(next);
+    }
+    Ok(sessions)
+}
+
 /// The line-oriented client: the TUI's `--plain`/screen-reader mode and
 /// `formless chat` (SPEC §10.5).
 pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
@@ -969,15 +1015,10 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
     };
     let mut session = match start {
         // Continue the most recent Session, or start one.
-        ChatStart::Recent => {
-            let sessions: Vec<SessionInfo> =
-                serde_json::from_value(wait(client.send(Request::ListSessions))?)
-                    .unwrap_or_default();
-            match sessions.into_iter().next() {
-                Some(s) => s,
-                None => create()?,
-            }
-        }
+        ChatStart::Recent => match list_sessions_bounded(&client, &wait, 1)?.into_iter().next() {
+            Some(s) => s,
+            None => create()?,
+        },
         ChatStart::New => create()?,
         ChatStart::Session(id) => {
             let v = wait(client.send(Request::GetSession { id: id.clone() }))
@@ -1326,24 +1367,23 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 say(&format!("New Session: {}.", session.name));
             }
             "/sessions" => {
-                let list: Vec<SessionInfo> =
-                    serde_json::from_value(wait(client.send(Request::ListSessions))?)
-                        .unwrap_or_default();
+                let list = list_sessions_bounded(&client, &wait, 20)?;
                 for (i, s) in list.iter().enumerate().take(20) {
                     say(&format!("{}. {}", i + 1, s.name));
                 }
                 say("Type /switch and a number to open one.");
             }
             cmd if cmd.starts_with("/switch ") => {
-                let list: Vec<SessionInfo> =
-                    serde_json::from_value(wait(client.send(Request::ListSessions))?)
-                        .unwrap_or_default();
-                match cmd["/switch ".len()..]
+                let requested = cmd["/switch ".len()..]
                     .trim()
                     .parse::<usize>()
                     .ok()
-                    .and_then(|n| list.get(n.wrapping_sub(1)))
-                {
+                    .filter(|n| *n > 0);
+                let list = match requested {
+                    Some(n) => list_sessions_bounded(&client, &wait, n)?,
+                    None => Vec::new(),
+                };
+                match requested.and_then(|n| list.get(n - 1)) {
                     Some(s) => {
                         session = s.clone();
                         run_state = RunState::default();
@@ -1880,5 +1920,96 @@ mod docs_topic_tests {
         }
         assert!(super::docs_lines("")[0].ends_with("docs/gallery.md"));
         assert!(super::docs_lines("spe")[0].ends_with("SPEC.md"));
+    }
+}
+
+#[cfg(test)]
+mod session_list_paging_tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+
+    fn session(n: usize) -> SessionInfo {
+        serde_json::from_value(serde_json::json!({
+            "id": format!("session-{n:03}"),
+            "name": format!("Session {n:03}"),
+            "created_at": "2026-01-01",
+            "updated_at": "2026-01-01"
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn plain_list_fetches_only_the_requested_bounded_prefix() {
+        let (client, sent) = DaemonClient::recording();
+        let sent = RefCell::new(sent);
+        let answers = RefCell::new(VecDeque::from([
+            Ok(serde_json::to_value(SessionListPage {
+                sessions: (0..200).map(session).collect(),
+                total: 250,
+                next_cursor: Some("cursor-1".into()),
+            })
+            .unwrap()),
+            Ok(serde_json::to_value(SessionListPage {
+                sessions: (200..250).map(session).collect(),
+                total: 250,
+                next_cursor: None,
+            })
+            .unwrap()),
+        ]));
+        let call = Cell::new(0);
+        let wait = |id| {
+            let request: RequestEnvelope =
+                serde_json::from_str(&sent.borrow().try_recv().unwrap()).unwrap();
+            assert_eq!(request.id, id);
+            match call.get() {
+                0 => assert!(matches!(
+                    request.request,
+                    Request::ListSessionsPage {
+                        limit: Some(200),
+                        cursor: None,
+                        ..
+                    }
+                )),
+                1 => assert!(matches!(
+                    request.request,
+                    Request::ListSessionsPage {
+                        limit: Some(200),
+                        cursor: Some(ref cursor),
+                        ..
+                    } if cursor == "cursor-1"
+                )),
+                _ => panic!("unexpected page request"),
+            }
+            call.set(call.get() + 1);
+            answers.borrow_mut().pop_front().unwrap()
+        };
+        let sessions = list_sessions_bounded(&client, &wait, 250).unwrap();
+        assert_eq!(sessions.len(), 250);
+        assert_eq!(sessions.last().unwrap().id, "session-249");
+    }
+
+    #[test]
+    fn plain_list_falls_back_only_for_unsupported_page_requests() {
+        let (client, sent) = DaemonClient::recording();
+        let sent = RefCell::new(sent);
+        let answers = RefCell::new(VecDeque::from([
+            Err(anyhow::anyhow!("unsupported: request")),
+            Ok(serde_json::json!([session(1), session(2)])),
+        ]));
+        let page_request = Cell::new(true);
+        let wait = |id| {
+            let request: RequestEnvelope =
+                serde_json::from_str(&sent.borrow().try_recv().unwrap()).unwrap();
+            assert_eq!(request.id, id);
+            if page_request.replace(false) {
+                assert!(matches!(request.request, Request::ListSessionsPage { .. }));
+            } else {
+                assert!(matches!(request.request, Request::ListSessions));
+            }
+            answers.borrow_mut().pop_front().unwrap()
+        };
+        let sessions = list_sessions_bounded(&client, &wait, 1).unwrap();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].id, "session-001");
     }
 }

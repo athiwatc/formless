@@ -351,6 +351,10 @@ enum Pending {
     GetModule,
     UpdateModule,
     ListSessions,
+    SessionListPage {
+        generation: u64,
+        append: bool,
+    },
     GetSession,
     TopicCapability {
         epoch: u64,
@@ -1848,6 +1852,11 @@ struct App {
     inbox: Option<mpsc::Receiver<ServerMessage>>,
     clipboard_write: clipboard_write::ClipboardWrite,
     sessions: Vec<SessionInfo>,
+    session_page_cursor: Option<String>,
+    session_page_total: i64,
+    session_page_generation: u64,
+    session_page_archived: Option<bool>,
+    session_page_loading: bool,
     topic: topic::State,
     topic_main_generation: u64,
     topic_list_generation: u64,
@@ -2250,6 +2259,11 @@ impl App {
             inbox: None,
             clipboard_write: Default::default(),
             sessions: Vec::new(),
+            session_page_cursor: None,
+            session_page_total: 0,
+            session_page_generation: 0,
+            session_page_archived: None,
+            session_page_loading: false,
             topic: topic::State::default(),
             topic_main_generation: 0,
             topic_list_generation: 0,
@@ -2499,7 +2513,7 @@ impl App {
         self.client = Some(client);
         self.inbox = Some(inbox);
         self.send_request(Pending::DaemonMode, Request::Status);
-        self.send_request(Pending::ListSessions, Request::ListSessions);
+        self.refresh_session_list();
         self.topic_connected();
         self.refresh_description_reviews(false);
         if self.offline.is_some() {
@@ -2611,7 +2625,7 @@ impl App {
                 if self.current.is_some() {
                     self.begin_reconnect_snapshot();
                 } else {
-                    self.send_request(Pending::ListSessions, Request::ListSessions);
+                    self.refresh_session_list();
                 }
             }
             return;
@@ -2721,12 +2735,16 @@ impl App {
         }
         // A list requested before the missing-Session reply can still contain
         // that Session. Only a fresh list may choose the replacement target.
-        self.pending
-            .retain(|_, kind| *kind != Pending::ListSessions);
+        self.pending.retain(|_, kind| {
+            !matches!(
+                kind,
+                Pending::ListSessions | Pending::SessionListPage { .. }
+            )
+        });
         let pending = &self.pending;
         self.pending_since
             .retain(|request, _| pending.contains_key(request));
-        self.send_request(Pending::ListSessions, Request::ListSessions);
+        self.refresh_session_list();
     }
 
     fn finish_reconnect(&mut self) {
@@ -3002,6 +3020,7 @@ impl App {
             && !matches!(
                 &req,
                 Request::ListSessions
+                    | Request::ListSessionsPage { .. }
                     | Request::Status
                     | Request::ListTools
                     | Request::ListModules
@@ -3046,6 +3065,49 @@ impl App {
             self.pending.insert(id, kind);
             self.pending_since.insert(id, Instant::now());
         }
+    }
+
+    fn refresh_session_list(&mut self) {
+        self.session_page_generation = self.session_page_generation.wrapping_add(1);
+        self.session_page_cursor = None;
+        self.session_page_total = 0;
+        self.session_page_archived =
+            (self.session_filter.quick % lists::SESSION_QUICK.len() == 2).then_some(true);
+        self.session_page_loading = true;
+        self.request(
+            Pending::SessionListPage {
+                generation: self.session_page_generation,
+                append: false,
+            },
+            Request::ListSessionsPage {
+                limit: None,
+                cursor: None,
+                query: None,
+                archived: self.session_page_archived,
+            },
+        );
+    }
+
+    fn request_more_session_pages(&mut self) {
+        if self.session_page_loading {
+            return;
+        }
+        let Some(cursor) = self.session_page_cursor.clone() else {
+            return;
+        };
+        self.session_page_loading = true;
+        self.request(
+            Pending::SessionListPage {
+                generation: self.session_page_generation,
+                append: true,
+            },
+            Request::ListSessionsPage {
+                limit: None,
+                cursor: Some(cursor),
+                query: None,
+                archived: self.session_page_archived,
+            },
+        );
     }
 
     fn stale_search(&self, pending: &Pending) -> bool {
@@ -3455,6 +3517,17 @@ impl App {
                         continue;
                     }
                     if !ok {
+                        if let Pending::SessionListPage { generation, .. } = &kind {
+                            if *generation == self.session_page_generation {
+                                self.session_page_loading = false;
+                                if result.as_ref().and_then(|result| result["code"].as_str())
+                                    == Some(codes::UNSUPPORTED)
+                                {
+                                    self.request(Pending::ListSessions, Request::ListSessions);
+                                    continue;
+                                }
+                            }
+                        }
                         if matches!(
                             kind,
                             Pending::InspectBranchSummary { .. }
@@ -3496,6 +3569,11 @@ impl App {
                         continue;
                     }
                     let Some(result) = result else {
+                        if let Pending::SessionListPage { generation, .. } = &kind {
+                            if *generation == self.session_page_generation {
+                                self.session_page_loading = false;
+                            }
+                        }
                         if matches!(
                             kind,
                             Pending::InspectBranchSummary { .. }
@@ -3578,38 +3656,31 @@ impl App {
                             }
                         }
                         Pending::ReconnectSession => self.apply_reconnect_snapshot(id, result),
-                        Pending::ListSessions => {
-                            if let Ok(v) = serde_json::from_value::<Vec<SessionInfo>>(result) {
-                                let selected = self.selected_session().map(|s| s.id.clone());
-                                self.sessions = v;
-                                self.restore_session_selection(selected.as_deref());
-                                if self.current.is_none() {
-                                    if self.offline.is_some() {
-                                        if let Some(first) = self.start_session() {
-                                            self.switch_session(first.id);
-                                            self.begin_reconnect_snapshot();
-                                        } else {
-                                            self.finish_reconnect();
-                                        }
-                                        continue;
+                        Pending::SessionListPage { generation, append } => {
+                            if generation == self.session_page_generation {
+                                match serde_json::from_value::<SessionListPage>(result) {
+                                    Ok(page) => {
+                                        self.session_page_loading = false;
+                                        self.session_page_total = page.total;
+                                        self.session_page_cursor = page.next_cursor;
+                                        self.apply_session_list(page.sessions, append);
                                     }
-                                    if self.on_start == "picker" {
-                                        self.cancel_rename();
-                                        self.view = View::Sessions;
-                                    }
-                                    if let Some(first) = self.start_session() {
-                                        self.switch_session(first.id.clone());
-                                        self.request(
-                                            Pending::GetSession,
-                                            Request::GetSession { id: first.id },
-                                        );
-                                    } else {
-                                        self.request(
-                                            Pending::CreateSession,
-                                            Request::CreateSession { name: None },
-                                        );
+                                    Err(error) => {
+                                        self.session_page_loading = false;
+                                        self.notes.push(format!(
+                                            "daemon returned an invalid Session list page: {error}"
+                                        ));
                                     }
                                 }
+                            }
+                        }
+                        Pending::ListSessions => {
+                            if let Ok(v) = serde_json::from_value::<Vec<SessionInfo>>(result) {
+                                self.session_page_loading = false;
+                                self.session_page_cursor = None;
+                                self.session_page_total = v.len() as i64;
+                                self.session_page_archived = None;
+                                self.apply_session_list(v, false);
                             }
                         }
                         Pending::CreateSession => {
@@ -5253,7 +5324,7 @@ impl App {
                                 "comparing {} in forked Sessions; the answers show here when both finish",
                                 models.join(" vs ")
                             ));
-                            self.request(Pending::ListSessions, Request::ListSessions);
+                            self.refresh_session_list();
                         }
                         Pending::RunFiles => {
                             let files: Vec<formless_protocol::RunFileInfo> =
@@ -5311,7 +5382,7 @@ impl App {
                                 ),
                                 None => format!("retrying{on}"),
                             });
-                            self.request(Pending::ListSessions, Request::ListSessions);
+                            self.refresh_session_list();
                         }
                         Pending::StepLimit => {
                             let which = if result["active_run"].as_bool() == Some(true) {
@@ -6470,7 +6541,7 @@ impl App {
                     self.request_session_runs(&session_id);
                 }
                 // Refresh names/order even when the Run was elsewhere.
-                self.request(Pending::ListSessions, Request::ListSessions);
+                self.refresh_session_list();
                 if !self.is_current(&session_id) {
                     return;
                 }
@@ -7449,7 +7520,7 @@ impl App {
                     });
                     self.notes.push("import sent".into());
                     self.request(Pending::ListTools, Request::ListTools);
-                    self.request(Pending::ListSessions, Request::ListSessions);
+                    self.refresh_session_list();
                 }
                 Err(e) => self.notes.push(format!("import failed: {e}")),
             }
@@ -8015,7 +8086,7 @@ impl App {
         }
         self.view = view;
         match view {
-            View::Sessions => self.request(Pending::ListSessions, Request::ListSessions),
+            View::Sessions => self.refresh_session_list(),
             View::Tools => {
                 self.request(Pending::ListTools, Request::ListTools);
                 self.request(Pending::ListModules, Request::ListModules);
@@ -8435,7 +8506,7 @@ impl App {
             "undo" => match self.last_deleted.take() {
                 Some((id, name)) => {
                     self.fire(Request::RestoreSession { id });
-                    self.request(Pending::ListSessions, Request::ListSessions);
+                    self.refresh_session_list();
                     self.notes.push(format!("restoring session {name}"));
                 }
                 None => self.notes.push("nothing to undo".into()),
@@ -9778,6 +9849,9 @@ impl App {
         } else {
             current.saturating_sub(3)
         };
+        if view == View::Sessions && down {
+            self.maybe_load_more_session_pages();
+        }
     }
 
     fn editor_key(&mut self, key: KeyEvent) {
@@ -10654,7 +10728,8 @@ impl App {
                 KeyCode::Up => self.session_idx = self.session_idx.saturating_sub(1),
                 KeyCode::Down => {
                     self.session_idx =
-                        (self.session_idx + 1).min(self.visible_sessions().len().saturating_sub(1))
+                        (self.session_idx + 1).min(self.visible_sessions().len().saturating_sub(1));
+                    self.maybe_load_more_session_pages();
                 }
                 KeyCode::Enter => {
                     if let Some(s) = self.selected_session().cloned() {
@@ -10727,7 +10802,7 @@ impl App {
                             ));
                             self.last_deleted = Some((s.id.clone(), s.name.clone()));
                             self.fire(Request::DeleteSession { id: s.id });
-                            self.request(Pending::ListSessions, Request::ListSessions);
+                            self.refresh_session_list();
                         } else {
                             self.notes.push(format!(
                                 "press d again to DELETE session {} and its transcript",
@@ -10990,11 +11065,70 @@ impl App {
             .collect()
     }
 
+    fn maybe_load_more_session_pages(&mut self) {
+        if self.view != View::Sessions || self.session_page_cursor.is_none() {
+            return;
+        }
+        let visible = self.visible_sessions().len();
+        if visible == 0 || self.session_idx.saturating_add(5) >= visible {
+            self.request_more_session_pages();
+        }
+    }
+
     fn restore_session_selection(&mut self, selected: Option<&str>) {
         let visible = self.visible_sessions();
         self.session_idx = selected
             .and_then(|id| visible.iter().position(|&i| self.sessions[i].id == id))
             .unwrap_or_else(|| self.session_idx.min(visible.len().saturating_sub(1)));
+    }
+
+    fn apply_session_list(&mut self, sessions: Vec<SessionInfo>, append: bool) {
+        let selected = self.selected_session().map(|session| session.id.clone());
+        if append {
+            let mut known: HashSet<String> = self
+                .sessions
+                .iter()
+                .map(|session| session.id.clone())
+                .collect();
+            self.sessions.extend(
+                sessions
+                    .into_iter()
+                    .filter(|session| known.insert(session.id.clone())),
+            );
+        } else {
+            self.sessions = sessions;
+        }
+        self.restore_session_selection(selected.as_deref());
+
+        if self.current.is_none() {
+            if self.offline.is_some() {
+                if let Some(first) = self.start_session() {
+                    self.switch_session(first.id);
+                    self.begin_reconnect_snapshot();
+                } else {
+                    self.finish_reconnect();
+                }
+                return;
+            }
+            if self.on_start == "picker" {
+                self.cancel_rename();
+                self.view = View::Sessions;
+            }
+            if let Some(first) = self.start_session() {
+                self.switch_session(first.id.clone());
+                self.request(Pending::GetSession, Request::GetSession { id: first.id });
+            } else {
+                self.request(
+                    Pending::CreateSession,
+                    Request::CreateSession { name: None },
+                );
+            }
+        } else if self.view == View::Sessions
+            && self.visible_sessions().is_empty()
+            && self.session_page_cursor.is_some()
+        {
+            self.request_more_session_pages();
+        }
     }
 
     fn branch_summary_review_is_visible(&self) -> bool {
@@ -11414,6 +11548,9 @@ impl App {
         if let Some(rows) = metrics {
             self.select_metrics_row(&rows, metrics_index);
         }
+        if self.view == View::Sessions {
+            self.maybe_load_more_session_pages();
+        }
         true
     }
 
@@ -11458,6 +11595,14 @@ impl App {
                 )
         {
             *idx = 0;
+        }
+        let quick_changed = used && before.2 != filter.quick;
+        if self.view == View::Sessions {
+            if quick_changed {
+                self.refresh_session_list();
+            } else if used {
+                self.maybe_load_more_session_pages();
+            }
         }
         used
     }
@@ -12587,6 +12732,9 @@ impl App {
             if filter.editing {
                 filter.query.push_str(&single_line_query_paste(text));
                 *selected = 0;
+                if self.view == View::Sessions {
+                    self.maybe_load_more_session_pages();
+                }
             }
             return;
         }
@@ -15831,7 +15979,7 @@ impl App {
                     self.fire(Request::DeleteSession { id: id.clone() });
                 }
                 self.notes.push(format!("deleted {} Sessions", ids.len()));
-                self.request(Pending::ListSessions, Request::ListSessions);
+                self.refresh_session_list();
             }
             BulkAction::Delete => self
                 .notes
@@ -17971,10 +18119,17 @@ fn draw_sessions(f: &mut Frame, area: Rect, app: &App) {
                     let mut t = app.session_filter.title(
                         "Sessions",
                         visible.len(),
-                        app.sessions.len(),
+                        usize::try_from(app.session_page_total.max(0))
+                            .unwrap_or(app.sessions.len())
+                            .max(app.sessions.len()),
                         lists::SESSION_SORTS,
                         lists::SESSION_QUICK,
                     );
+                    if app.session_page_loading {
+                        t.push_str(" · loading");
+                    } else if app.session_page_cursor.is_some() {
+                        t.push_str(" · ↓ more");
+                    }
                     if let Some(hidden) =
                         session_ui::archived_hidden_segment(filter_active, archived)
                     {
@@ -21030,6 +21185,11 @@ mod tests {
             inbox: None,
             clipboard_write: Default::default(),
             sessions: Vec::new(),
+            session_page_cursor: None,
+            session_page_total: 0,
+            session_page_generation: 0,
+            session_page_archived: None,
+            session_page_loading: false,
             topic: topic::State::default(),
             topic_main_generation: 0,
             topic_list_generation: 0,
@@ -22170,11 +22330,13 @@ mod tests {
         assert!(app.input.is_empty());
         assert_eq!(app.drafts["s1"].input.expanded(), "/backup");
         let list: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
-        assert!(matches!(list.request, Request::ListSessions));
+        assert!(matches!(list.request, Request::ListSessionsPage { .. }));
         tx.send(ServerMessage::Response {
             id: list.id,
             ok: true,
-            result: Some(serde_json::json!([])),
+            result: Some(serde_json::json!({
+                "sessions": [], "total": 0, "next_cursor": null
+            })),
             error: None,
         })
         .unwrap();
@@ -22287,7 +22449,7 @@ mod tests {
                 .collect();
             let old_list = initial
                 .iter()
-                .find(|request| matches!(request.request, Request::ListSessions))
+                .find(|request| matches!(request.request, Request::ListSessionsPage { .. }))
                 .unwrap()
                 .id;
             let (old_snapshot, _) = app.reconnect_request.clone().unwrap();
@@ -22307,9 +22469,13 @@ mod tests {
             tx.send(ServerMessage::Response {
                 id: old_list,
                 ok: true,
-                result: Some(serde_json::json!([{
-                    "id":"s1", "name":"stale", "created_at":"", "updated_at":""
-                }])),
+                result: Some(serde_json::json!({
+                    "sessions": [{
+                        "id":"s1", "name":"stale", "created_at":"", "updated_at":""
+                    }],
+                    "total": 1,
+                    "next_cursor": null
+                })),
                 error: None,
             })
             .unwrap();
@@ -22322,13 +22488,17 @@ mod tests {
             );
             assert_eq!(app.drafts["s1"].attachments, old_files);
             let fresh: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
-            assert!(matches!(fresh.request, Request::ListSessions));
+            assert!(matches!(fresh.request, Request::ListSessionsPage { .. }));
             tx.send(ServerMessage::Response {
                 id: fresh.id,
                 ok: true,
-                result: Some(serde_json::json!([{
-                    "id":"s2", "name":"replacement", "created_at":"", "updated_at":""
-                }])),
+                result: Some(serde_json::json!({
+                    "sessions": [{
+                        "id":"s2", "name":"replacement", "created_at":"", "updated_at":""
+                    }],
+                    "total": 1,
+                    "next_cursor": null
+                })),
                 error: None,
             })
             .unwrap();
@@ -30485,8 +30655,12 @@ mod tests {
             .collect();
         app.open_view(View::Sessions);
         let list: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
-        assert!(matches!(list.request, Request::ListSessions));
-        branch_summary_reply(&tx, list.id, serde_json::json!([]));
+        assert!(matches!(list.request, Request::ListSessionsPage { .. }));
+        branch_summary_reply(
+            &tx,
+            list.id,
+            serde_json::json!({"sessions": [], "total": 0, "next_cursor": null}),
+        );
         app.open_view(View::Chat);
         app.pending_since.insert(
             requests[2],
