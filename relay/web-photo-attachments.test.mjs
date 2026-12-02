@@ -37,7 +37,7 @@ function deferred() {
 test('the web file picker advertises images and common chat documents', () => {
   const input = html.match(/<input\b[^>]*\bid="attach-input"[^>]*>/)?.[0];
   assert.ok(input);
-  assert.match(input, /accept="image\/\*,\.pdf,\.txt,\.md,\.json,\.csv"/);
+  assert.match(input, /accept="image\/\*,\.pdf,\.txt,\.md,\.json,\.csv,audio\/wav,audio\/x-wav,audio\/mpeg,\.wav,\.mp3"/);
 });
 
 test('phone images are flattened to JPEG and capped at 1568 px without changing aspect ratio', async () => {
@@ -81,6 +81,8 @@ test('pasted filenames follow the clipboard MIME extension', () => {
   vm.runInContext(fn('namePastedAttachment'), c);
   assert.equal(c.namePastedAttachment(new File(['jpeg'], 'Screenshot.PNG', { type: 'image/jpeg' }), 0).name, 'Screenshot.jpg');
   assert.equal(c.namePastedAttachment(new File(['heic'], '', { type: 'image/heic' }), 0).name, 'pasted-image-1.heic');
+  assert.equal(c.namePastedAttachment(new File(['mp3'], 'voice.wav', { type: 'audio/mpeg' }), 0).name, 'voice.mp3');
+  assert.equal(c.namePastedAttachment(new File(['wav'], '', { type: 'audio/x-wav' }), 1).name, 'pasted-file-2.wav');
 });
 
 test('large-image review shows the size and explicit original choice before upload', async () => {

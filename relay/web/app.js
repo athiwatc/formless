@@ -11430,7 +11430,8 @@
     const extension = ({
       "image/avif": "avif", "image/bmp": "bmp", "image/gif": "gif", "image/heic": "heic",
       "image/heif": "heif", "image/jpeg": "jpg", "image/png": "png", "image/svg+xml": "svg",
-      "image/tiff": "tif", "image/webp": "webp", "application/pdf": "pdf", "application/json": "json",
+      "image/tiff": "tif", "image/webp": "webp", "audio/wav": "wav", "audio/wave": "wav", "audio/x-wav": "wav",
+      "audio/mpeg": "mp3", "audio/mp3": "mp3", "application/pdf": "pdf", "application/json": "json",
       "text/csv": "csv", "text/markdown": "md", "text/plain": "txt",
     })[mime];
     const fallback = mime.startsWith("image/") ? "pasted-image-" + (index + 1) : "pasted-file-" + (index + 1);

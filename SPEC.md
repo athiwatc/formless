@@ -1374,7 +1374,7 @@ pasting paths.
     (`provider.model_meta[model].vision`, `provider.vision`, else a guess
     from the name) warns that it will get a reference instead.
   The web composer has a 📎 file picker (`image/*`, PDF, plain text,
-  Markdown, JSON and CSV) and accepts pasted images. By default, web images
+  Markdown, JSON, CSV, WAV and MP3) and accepts pasted images. By default, web images
   are decoded and re-encoded as JPEG with a 1568 px longest side; an explicit
   checkbox can retain the original bytes instead. A format the browser cannot
   decode reports its format and can only be uploaded unchanged by explicit
