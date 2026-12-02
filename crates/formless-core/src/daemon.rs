@@ -2722,8 +2722,7 @@ impl Daemon {
         if let Err(error) = self.with_store(|store| {
             store.transaction(|store| {
                 for (run_id, _) in &snapshot.affected_runs {
-                    store.set_run_error(run_id, &snapshot.reason)?;
-                    store.set_run_status(run_id, "paused")?;
+                    store.pause_run_for_storage_full(run_id, &snapshot.reason)?;
                 }
                 Ok(())
             })

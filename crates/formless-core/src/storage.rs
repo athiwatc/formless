@@ -3946,6 +3946,21 @@ impl Store {
         duration_ms: i64,
     ) -> Result<()> {
         self.ex(
+    pub(crate) fn pause_run_for_storage_full(&self, run_id: &str, reason: &str) -> Result<()> {
+        let status: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT status FROM runs WHERE id=?1",
+                params![run_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if matches!(status.as_deref(), Some("running" | "paused")) {
+            self.set_run_error(run_id, reason)?;
+            self.set_run_status(run_id, "paused")?;
+        }
+        Ok(())
+    }
             "INSERT INTO builtin_calls(name,session_id,run_id,ok,kind,duration_ms,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7)",
             params![name, session_id, run_id, ok, kind, duration_ms, now()],
         )?;

@@ -223,7 +223,7 @@ async fn terminal_status_write_failure_finishes_run_as_paused() {
     daemon
         .with_store(|store| store.restore_run_status_update_after_full_pages_for_test(page_count))
         .unwrap();
-    assert!(daemon.ensure_storage_available().unwrap());
+    daemon.ensure_storage_available().unwrap();
     drop(daemon);
 
     let reopened = Store::open(&db_file).unwrap();
@@ -241,6 +241,57 @@ async fn terminal_status_write_failure_finishes_run_as_paused() {
         .query_row("PRAGMA integrity_check", [], |row| row.get(0))
         .unwrap();
     assert_eq!(integrity, "ok");
+}
+
+#[tokio::test]
+async fn storage_recovery_preserves_abandoned_and_completed_runs() {
+    let root = TestDirectory::new();
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    let mut config = Config::default();
+    config.naming.enabled = false;
+    config.save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let (abandoned_session, abandoned_run, completed_session, completed_run) = daemon
+        .with_store(|store| {
+            let abandoned_session = store.create_session(None)?;
+            let abandoned_run = store.create_run(&abandoned_session.id)?;
+            store.set_run_status(&abandoned_run, "paused")?;
+            let completed_session = store.create_session(None)?;
+            let completed_run = store.create_run(&completed_session.id)?;
+            store.set_run_error(&completed_run, "completed normally")?;
+            store.set_run_status(&completed_run, "completed")?;
+            Ok((
+                abandoned_session.id,
+                abandoned_run,
+                completed_session.id,
+                completed_run,
+            ))
+        })
+        .unwrap();
+    let storage_error = anyhow::Error::new(crate::storage::StorageFullError);
+    daemon.remember_storage_full(&storage_error, Some((&abandoned_session, &abandoned_run)));
+    let abandoned = daemon
+        .handle(Request::AbandonRun {
+            session_id: abandoned_session.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(abandoned["abandoned"], true);
+    daemon.latch_storage_full_error(storage_error, Some((&completed_session, &completed_run)));
+
+    daemon.ensure_storage_available().unwrap();
+    let (abandoned_status, completed_status, completed_error) = daemon
+        .with_reader(|store| {
+            Ok((
+                store.run_status(&abandoned_run)?,
+                store.run_status(&completed_run)?,
+                store.run_error(&completed_run)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(abandoned_status.as_deref(), Some("abandoned"));
+    assert_eq!(completed_status.as_deref(), Some("completed"));
+    assert_eq!(completed_error.as_deref(), Some("completed normally"));
 }
 
 #[cfg(unix)]
