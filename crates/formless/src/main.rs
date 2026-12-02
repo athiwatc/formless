@@ -4435,6 +4435,19 @@ fn doctor_auto_routing_ignores_all_time_counters_and_matches_the_live_selector()
     assert!(lines.contains("historical-fast: 0 samples"), "{lines}");
 }
 
+fn doctor_model_alias_problem(
+    name: &str,
+    provider: &formless_core::config::ProviderCfg,
+    listed_models: &[String],
+) -> Option<Problem> {
+    let error = provider.validate_aliases(listed_models).err()?;
+    Some(Problem {
+        what: format!("provider {name:?} has invalid model aliases: {error:#}"),
+        next: Some("edit provider.aliases in config.toml".into()),
+        fix: None,
+    })
+}
+
 fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
     // `quiet`: only the problems (for --json and bug reports).
     macro_rules! say {
@@ -4472,6 +4485,15 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
         say!("keychain:   unavailable: file-only fallback in use (0600 files in the config dir)");
     }
     let cfg = Config::load(&paths)?;
+    for (name, provider) in std::iter::once(("default", &cfg.provider)).chain(
+        cfg.providers
+            .iter()
+            .map(|(name, provider)| (name.as_str(), provider)),
+    ) {
+        if let Some(problem) = doctor_model_alias_problem(name, provider, &[]) {
+            problems.push(problem);
+        }
+    }
     for (name, role) in &cfg.roles {
         if cfg.provider_cfg(role.provider.as_deref()).is_err() {
             problems.push(Problem {
@@ -4799,6 +4821,15 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
             (Some(probe_model), Ok(credential)) => {
                 match probe_blocking(&cfg.provider, credential, &probe_model) {
                     Ok(r) => {
+                        if cfg.provider.validate_aliases(&[]).is_ok() {
+                            if let Some(problem) = doctor_model_alias_problem(
+                                formless_core::config::DEFAULT_PROVIDER,
+                                &cfg.provider,
+                                &r.models,
+                            ) {
+                                problems.push(problem);
+                            }
+                        }
                         say!(
                             "probe:      models={} streaming={} tool_calling={} prompt_fallback={}",
                             r.models.len(),
@@ -10500,6 +10531,10 @@ mod tests {
 
     #[test]
     fn uninstall_inventory_change_preserves_default_and_new_child_before_any_erase() {
+        isolated_maintenance_assertions("inventory");
+    }
+
+    fn uninstall_inventory_change_assertions() {
         let (_fixture, base) = MaintenanceFixture::new();
         std::fs::write(base.db_file(), "default sentinel").unwrap();
         let initial = base.list_profiles();
@@ -10520,10 +10555,11 @@ mod tests {
                 })
             },
         );
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("inventory changed"));
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("inventory changed"),
+            "expected an inventory-change refusal, got: {error:#}"
+        );
         assert!(!erased.get());
         assert_eq!(
             std::fs::read_to_string(base.db_file()).unwrap(),
@@ -10537,6 +10573,10 @@ mod tests {
 
     #[test]
     fn uninstall_never_erases_parent_after_child_failure_and_preparation_failure_erases_nothing() {
+        isolated_maintenance_assertions("failure");
+    }
+
+    fn uninstall_failure_assertions() {
         let (_fixture, base) = MaintenanceFixture::new();
         let named = base.named("child").unwrap();
         super::Paths::from_dirs(named.data_dir.clone(), named.config_dir.clone()).unwrap();
@@ -10555,8 +10595,12 @@ mod tests {
                 })
             },
         );
-        assert!(result.is_err());
-        assert_eq!(*erased.borrow(), ["child"]);
+        let error = result.unwrap_err();
+        assert_eq!(
+            *erased.borrow(),
+            ["child"],
+            "maintenance failed before the child erase attempt: {error:#}"
+        );
         assert_eq!(
             std::fs::read_to_string(base.db_file()).unwrap(),
             "default sentinel"
@@ -10571,8 +10615,18 @@ mod tests {
                 Ok(())
             },
         );
-        assert!(result.is_err());
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("private manager fixture rejected reject"),
+            "expected the injected preparation failure, got: {error:#}"
+        );
         assert!(erased.borrow().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(base.config_dir.join("operations")).unwrap(),
+            "reject\n"
+        );
         assert_eq!(
             std::fs::read_to_string(named.db_file()).unwrap(),
             "child sentinel"
@@ -10592,7 +10646,10 @@ mod tests {
     }
 
     fn isolated_maintenance_assertions(mode: &str) {
-        assert!(matches!(mode, "release" | "refusal"));
+        assert!(matches!(
+            mode,
+            "failure" | "inventory" | "release" | "refusal"
+        ));
         let mut child = IsolatedMaintenanceProcess(
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -10640,6 +10697,8 @@ mod tests {
     #[ignore = "private subprocess fixture for immediate maintenance lock assertions"]
     fn maintenance_isolation_child_fixture() {
         match std::env::var("FORMLESS_TEST_MAINTENANCE_ISOLATION").as_deref() {
+            Ok("failure") => uninstall_failure_assertions(),
+            Ok("inventory") => uninstall_inventory_change_assertions(),
             Ok("release") => maintenance_release_assertions(),
             Ok("refusal") => maintenance_refusal_assertions(),
             _ => panic!("invoke only through the isolated maintenance parent tests"),
