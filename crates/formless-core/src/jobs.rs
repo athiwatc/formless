@@ -345,14 +345,6 @@ fn natural_to_cron(s: &str) -> Option<Result<ParsedSchedule>> {
                 .is_some_and(|prefix| !prefix.is_empty())
     });
     if let Some(part) = daypart {
-        if let (Some(time), Some(part_time)) = (time, parse_time(part)) {
-            if time != part_time {
-                return Some(Err(anyhow!(
-                    "time: '{part}' conflicts with the explicit time '{:?}'",
-                    time
-                )));
-            }
-        }
         head = head.strip_suffix(part).unwrap_or(head).trim_end();
     }
     if head == "week on" {

@@ -157,6 +157,8 @@ fn natural_schedules_cover_intervals_ranges_dayparts_and_component_errors() {
         ("every Monday evening", "0 18 * * 1"),
         ("every weekday evening", "0 18 * * 1-5"),
         ("every night", "0 0 * * *"),
+        ("every night at 10pm", "0 22 * * *"),
+        ("every Monday morning at noon", "0 12 * * 1"),
     ] {
         assert_eq!(to_cron(phrase).unwrap(), expected, "{phrase}");
         assert!(Cron::parse(expected).is_ok(), "{phrase}");
@@ -168,9 +170,9 @@ fn natural_schedules_cover_intervals_ranges_dayparts_and_component_errors() {
         ("every 2 weeks", "interval"),
         ("2 weeks", "interval"),
         ("daily at 25:00", "time"),
+        ("every Monday morning at 25:00", "time"),
         ("every Monday to Blursday", "day"),
         ("every 60 minutes at noon", "interval"),
-        ("every Monday morning at noon", "time"),
     ] {
         let error = to_cron(phrase).unwrap_err().to_string();
         assert!(
@@ -233,6 +235,18 @@ fn natural_schedules_cover_intervals_ranges_dayparts_and_component_errors() {
 }
 
 #[test]
+fn explicit_clock_times_override_daypart_defaults() {
+    for (phrase, expected) in [
+        ("every night at 10pm", "0 22 * * *"),
+        ("every Monday morning at noon", "0 12 * * 1"),
+    ] {
+        let parsed = parse_schedule(phrase).unwrap();
+        assert_eq!(parsed.cron, expected, "{phrase}");
+        assert!(parsed.assumptions.is_empty(), "{phrase}: {:?}", parsed.assumptions);
+    }
+}
+
+#[test]
 fn natural_schedule_regressions_preserve_plural_days_and_daypart_recurrences() {
     for (phrase, expected) in [
         ("every Mondays", "0 0 * * 1"),
@@ -260,6 +274,7 @@ fn morning_combines_with_weekdays() {
         ("every monday at morning", "0 9 * * 1"),
         ("every weekday morning", "0 9 * * 1-5"),
         ("every weekend morning", "0 9 * * 0,6"),
+        ("every monday morning at noon", "0 12 * * 1"),
         ("Every Monday Morning.", "0 9 * * 1"),
         (
             "every friday, monday and wednesday morning",
@@ -273,7 +288,6 @@ fn morning_combines_with_weekdays() {
         assert!(Cron::parse(expected).is_ok());
     }
     for bad in [
-        "every monday morning at noon",
         "every 15 minutes morning",
         "every night morning",
         "every underday morning",
