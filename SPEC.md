@@ -3665,10 +3665,12 @@ such as `read_file`, `read_text_file` and `file_read`.
   outside Formless roots and recover them manually into a valid profile before
   retrying cleanup. No automatic migration or legacy cleanup occurs. Explicit
   `profiles clone SRC DST` stops and waits for the source daemon, copies the
-  profile data and config (but not the default profile's nested `profiles/`
-  tree), re-keys stored default and named-provider API keys and OAuth tokens,
+  profile data and config (but not discovered named profiles when the source is
+  default), re-keys stored default and named-provider API keys and OAuth tokens,
   and generates a fresh relay pairing secret. Environment-provided credentials
-  are not copied. `--config-only` omits profile data; `--without-sessions`
+  are not copied. Artifact and skill paths under profile data are rebased for
+  clone and rename; references to external files are preserved. `--config-only`
+  omits profile data; `--without-sessions`
   removes Sessions and their owned artifacts from the copied database while
   retaining Tools. `profiles rename OLD NEW` refuses the default profile and
   any running source daemon, moves its data and config, and re-keys stored API,
@@ -3701,8 +3703,9 @@ such as `read_file`, `read_text_file` and `file_read`.
   deletion and asks for a retry.
   `formless profiles list [--json]` shows
   each profile (default first), whether its daemon runs, when it was last
-  used, its data dir and total data/config size in bytes, and marks the current
-  one. JSON rows include `size_bytes`. `formless profiles rm
+  used, its data dir and owned data/config size in bytes, and marks the current
+  one. The default profile's size excludes discovered named-profile directories.
+  JSON rows include `size_bytes`. `formless profiles rm
   NAME [--yes]` asks for the name to be typed, stops that profile's daemon
   and deletes its data, config, API key, OAuth tokens and relay secret. The
   default profile cannot be removed this way (`formless reset`).

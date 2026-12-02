@@ -123,6 +123,7 @@ fn copy_profile_directory(
     destination: &Path,
     config_root: bool,
     default_source: bool,
+    excluded_profiles: &[String],
 ) -> Result<()> {
     fn copy_entries(
         source: &Path,
@@ -130,6 +131,7 @@ fn copy_profile_directory(
         relative: &Path,
         config_root: bool,
         default_source: bool,
+        excluded_profiles: &[String],
     ) -> Result<()> {
         for entry in std::fs::read_dir(source)? {
             let entry = entry?;
@@ -139,7 +141,11 @@ fn copy_profile_directory(
                 continue;
             }
             if relative.as_os_str().is_empty() {
-                if (default_source && name_text == "profiles")
+                if (default_source
+                    && (name_text == "profiles"
+                        || excluded_profiles
+                            .iter()
+                            .any(|profile| profile == name_text.as_ref())))
                     || (config_root
                         && (matches!(name_text.as_ref(), "api_key" | "relay_secret")
                             || name_text.starts_with("provider-key-")
@@ -167,6 +173,7 @@ fn copy_profile_directory(
                     &relative.join(&name),
                     config_root,
                     default_source,
+                    excluded_profiles,
                 )?;
                 std::fs::set_permissions(&to, metadata.permissions())?;
             } else if metadata.is_file() {
@@ -194,6 +201,7 @@ fn copy_profile_directory(
         Path::new(""),
         config_root,
         default_source,
+        excluded_profiles,
     )
 }
 
@@ -234,6 +242,16 @@ fn copy_profile_trees(
             (&source.config_dir, &destination.config_dir, true),
         ]
     };
+    let excluded_profiles = if source.profile == "default" {
+        source
+            .list_profiles()
+            .into_iter()
+            .filter(|profile| profile.profile != "default")
+            .map(|profile| profile.profile)
+            .collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
     let mut stages = Vec::new();
     let mut installed = Vec::new();
     let operation = (|| -> Result<()> {
@@ -250,7 +268,13 @@ fn copy_profile_trees(
             stages.push((staging_root, content, (*target).clone()));
         }
         for ((from, _, config_root), (_, content, _)) in pairs.iter().zip(stages.iter()) {
-            copy_profile_directory(from, content, *config_root, source.profile == "default")?;
+            copy_profile_directory(
+                from,
+                content,
+                *config_root,
+                source.profile == "default",
+                &excluded_profiles,
+            )?;
         }
         if let Some((_, content, _)) = stages
             .iter()
@@ -305,15 +329,30 @@ fn copy_profile_trees(
     Ok(installed)
 }
 
-fn rebase_copied_artifacts(source: &Paths, destination: &Paths) -> Result<()> {
+fn rebase_copied_profile_paths(source: &Paths, destination: &Paths) -> Result<()> {
     if !destination.db_file().exists() {
         return Ok(());
     }
-    Store::open(&destination.db_file())?.rebase_artifact_paths(
-        &source.data_dir.join("artifacts"),
-        &destination.data_dir.join("artifacts"),
-    )?;
+    let store = Store::open(&destination.db_file())?;
+    let rebases = store.plan_profile_path_rebases(&source.data_dir, &destination.data_dir)?;
+    store.apply_profile_path_rebases(&rebases)?;
     Ok(())
+}
+
+fn plan_renamed_profile_path_rebases(
+    source: &Paths,
+    destination: &Paths,
+) -> Result<Vec<crate::storage::ProfilePathRebase>> {
+    match std::fs::symlink_metadata(source.db_file()) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(error).context("inspect source profile database"),
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_file() => {
+            anyhow::bail!("source profile database is not a regular file")
+        }
+        Ok(_) => {}
+    }
+    let store = Store::open(&source.db_file())?;
+    store.plan_profile_path_rebases(&source.data_dir, &destination.data_dir)
 }
 
 fn write_credentials(
@@ -390,7 +429,7 @@ pub fn clone_profile(
     let credentials = stored_credentials(source)?;
     let installed = copy_profile_trees(source, destination, options.config_only)?;
     let result = (|| -> Result<()> {
-        rebase_copied_artifacts(source, destination)?;
+        rebase_copied_profile_paths(source, destination)?;
         if options.without_sessions && destination.db_file().exists() {
             Store::open(&destination.db_file())?.delete_all_sessions()?;
         }
@@ -515,8 +554,16 @@ pub fn rename_profile(
     validate_transfer(source, destination, source_guard, destination_guard)?;
     ensure_destination_absent(destination)?;
     let credentials = stored_credentials(source)?;
+    let path_rebases = plan_renamed_profile_path_rebases(source, destination)?;
     let moved = move_profile_directories(source, destination)?;
-    let result = write_credentials(destination, &credentials, false);
+    let result = (|| -> Result<()> {
+        write_credentials(destination, &credentials, false)?;
+        if !path_rebases.is_empty() {
+            let store = Store::open(&destination.db_file())?;
+            store.apply_profile_path_rebases(&path_rebases)?;
+        }
+        Ok(())
+    })();
     if let Err(error) = result {
         if let Err(rollback) = rollback_profile_directories(&moved) {
             return Err(error.context(format!(
@@ -640,6 +687,22 @@ mod tests {
         }
     }
 
+    fn record_test_skill(store: &Store, name: &str, path: &Path, contents: &str) {
+        std::fs::create_dir_all(path).unwrap();
+        std::fs::write(path.join("reference.md"), contents).unwrap();
+        store
+            .add_skill_version(
+                name,
+                "Synthetic profile-transfer skill",
+                1,
+                path.to_str().unwrap(),
+                "fixture",
+                "fixture",
+                false,
+            )
+            .unwrap();
+    }
+
     #[tokio::test]
     async fn default_clone_rekeys_stored_credentials_excludes_nested_profiles_and_runs() {
         let _env = crate::credential_env::EnvGuard::isolated();
@@ -651,9 +714,14 @@ mod tests {
         std::fs::create_dir_all(&source.data_dir).unwrap();
         std::fs::create_dir_all(&source.config_dir).unwrap();
         std::fs::write(source.data_dir.join("fixture.txt"), "default state").unwrap();
-        let nested = source.data_dir.join("profiles/existing");
-        std::fs::create_dir_all(&nested).unwrap();
-        std::fs::write(nested.join("config.toml"), "").unwrap();
+        let nested = source.named("existing").unwrap();
+        std::fs::create_dir_all(&nested.data_dir).unwrap();
+        std::fs::create_dir_all(&nested.config_dir).unwrap();
+        std::fs::write(nested.data_dir.join("profile-data.txt"), "nested data").unwrap();
+        std::fs::write(nested.config_file(), "").unwrap();
+        let legacy_profiles = source.data_dir.join("profiles/existing");
+        std::fs::create_dir_all(&legacy_profiles).unwrap();
+        std::fs::write(legacy_profiles.join("config.toml"), "").unwrap();
         std::fs::create_dir_all(source.config_dir.join("profiles/existing")).unwrap();
         std::fs::write(source.config_dir.join("profiles/existing/config.toml"), "").unwrap();
         let nested_stage = source
@@ -683,6 +751,40 @@ mod tests {
         };
         crate::auth::save_oauth_tokens(&source, &auth, &tokens).unwrap();
         config::save_relay_secret(&source, "synthetic-source-relay-secret").unwrap();
+        let source_store = Store::open(&source.db_file()).unwrap();
+        let source_skill = source.data_dir.join("skills/synthetic-skill/v1");
+        record_test_skill(
+            &source_store,
+            "synthetic-skill",
+            &source_skill,
+            "cloned skill",
+        );
+        let external_skill = fixture.0.join("external-skill/v1");
+        record_test_skill(
+            &source_store,
+            "external-skill",
+            &external_skill,
+            "external skill",
+        );
+        let source_artifact = source.data_dir.join("artifacts/cloned.txt");
+        std::fs::create_dir_all(source_artifact.parent().unwrap()).unwrap();
+        std::fs::write(&source_artifact, b"cloned attachment").unwrap();
+        let external_artifact = fixture.0.join("external-artifact.txt");
+        std::fs::write(&external_artifact, b"external attachment").unwrap();
+        let session = source_store
+            .create_session(Some("clone path fixture".into()))
+            .unwrap();
+        for artifact in [&source_artifact, &external_artifact] {
+            source_store
+                .save_artifact(
+                    Some(&session.id),
+                    artifact.to_str().unwrap(),
+                    "",
+                    std::fs::metadata(artifact).unwrap().len() as i64,
+                )
+                .unwrap();
+        }
+        drop(source_store);
         for path in [
             source.key_fallback_file(),
             source.config_dir.join("provider-key-synthetic.json"),
@@ -698,11 +800,13 @@ mod tests {
         );
         assert!(!destination.data_dir.join("profiles").exists());
         assert!(!destination.config_dir.join("profiles").exists());
+        assert!(!destination.data_dir.join("existing").exists());
+        assert!(!destination.config_dir.join("existing").exists());
         assert!(!destination
             .data_dir
             .join("fixture-data/.formless-profile-stage-stale")
             .exists());
-        assert!(nested.join("config.toml").exists());
+        assert!(nested.config_file().exists());
         assert!(std::fs::read_dir(source.data_dir.join("profiles"))
             .unwrap()
             .all(|entry| !entry
@@ -729,6 +833,46 @@ mod tests {
             config::stored_relay_secret(&destination),
             config::stored_relay_secret(&source)
         );
+        let cloned_store = Store::open(&destination.db_file()).unwrap();
+        let destination_skill = destination.data_dir.join("skills/synthetic-skill/v1");
+        assert_eq!(
+            cloned_store
+                .skill_path("synthetic-skill")
+                .unwrap()
+                .as_deref(),
+            destination_skill.to_str()
+        );
+        assert_eq!(
+            crate::skills::read_file(&cloned_store, "synthetic-skill", "reference.md").unwrap(),
+            "cloned skill"
+        );
+        assert_eq!(
+            cloned_store
+                .skill_path("external-skill")
+                .unwrap()
+                .as_deref(),
+            external_skill.to_str()
+        );
+        assert_eq!(
+            crate::skills::read_file(&cloned_store, "external-skill", "reference.md").unwrap(),
+            "external skill"
+        );
+        let cloned_artifact = destination.data_dir.join("artifacts/cloned.txt");
+        let cloned_artifacts = cloned_store.list_artifacts().unwrap();
+        let local = cloned_artifacts
+            .iter()
+            .find(|(_, path, _, _)| path == cloned_artifact.to_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            crate::attachment_access::read_artifact_record(&destination, &local.1, local.2)
+                .unwrap(),
+            b"cloned attachment".to_vec()
+        );
+        assert!(cloned_artifacts
+            .iter()
+            .any(|(_, path, _, _)| path == external_artifact.to_str().unwrap()));
+        assert!(external_artifact.exists());
+        drop(cloned_store);
 
         let daemon = Arc::new(crate::daemon::Daemon::new(destination.clone()).unwrap());
         let serve = tokio::spawn(daemon.clone().serve());
@@ -788,6 +932,168 @@ mod tests {
         let cloned = Store::open(&destination.db_file()).unwrap();
         assert!(cloned.list_sessions().unwrap().is_empty());
         assert!(cloned.list_artifacts().unwrap().is_empty());
+    }
+
+    #[test]
+    fn renamed_artifacts_are_rebased_for_read_and_session_deletion() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        install_mock_keyring();
+        let fixture = Fixture::new();
+        let base = fixture.base();
+        let source = base.named("artifact-rename-source").unwrap();
+        let destination = base.named("artifact-rename-target").unwrap();
+        std::fs::create_dir_all(&source.data_dir).unwrap();
+        std::fs::create_dir_all(&source.config_dir).unwrap();
+        Config::default().save(&source).unwrap();
+
+        let source_artifact = source.data_dir.join("artifacts/nested/recorded.txt");
+        let payload = b"artifact survives rename";
+        std::fs::create_dir_all(source_artifact.parent().unwrap()).unwrap();
+        std::fs::write(&source_artifact, payload).unwrap();
+        let store = Store::open(&source.db_file()).unwrap();
+        let session = store
+            .create_session(Some("renamed artifact fixture".into()))
+            .unwrap();
+        store
+            .save_artifact(
+                Some(&session.id),
+                source_artifact.to_str().unwrap(),
+                "",
+                payload.len() as i64,
+            )
+            .unwrap();
+        let external_artifact = fixture.0.join("external-rename-artifact.txt");
+        std::fs::write(&external_artifact, b"external artifact").unwrap();
+        store
+            .save_artifact(
+                Some(&session.id),
+                external_artifact.to_str().unwrap(),
+                "",
+                b"external artifact".len() as i64,
+            )
+            .unwrap();
+        let source_skill = source.data_dir.join("skills/renamed-skill/v1");
+        record_test_skill(&store, "renamed-skill", &source_skill, "renamed skill");
+        let external_skill = fixture.0.join("external-rename-skill/v1");
+        record_test_skill(
+            &store,
+            "external-rename-skill",
+            &external_skill,
+            "external rename skill",
+        );
+        drop(store);
+
+        let (source_gate, destination_gate) = crate::profile_lock::ProfileLock::maintenance_pair(
+            &source,
+            &destination,
+            Duration::from_secs(5),
+        )
+        .unwrap();
+        let guard = source_gate.freeze_pair(destination_gate).unwrap();
+        rename_profile(&source, &destination, &guard, &guard).unwrap();
+
+        let destination_artifact = destination.data_dir.join("artifacts/nested/recorded.txt");
+        let renamed_store = Store::open(&destination.db_file()).unwrap();
+        let artifacts = renamed_store.list_artifacts().unwrap();
+        assert_eq!(artifacts.len(), 2);
+        let (_, path, bytes, _) = artifacts
+            .iter()
+            .find(|(_, path, _, _)| path == destination_artifact.to_str().unwrap())
+            .unwrap();
+        assert_eq!(
+            crate::attachment_access::read_artifact_record(&destination, path, *bytes).unwrap(),
+            payload.to_vec()
+        );
+        assert!(artifacts
+            .iter()
+            .any(|(_, path, _, _)| path == external_artifact.to_str().unwrap()));
+        let destination_skill = destination.data_dir.join("skills/renamed-skill/v1");
+        assert_eq!(
+            renamed_store
+                .skill_path("renamed-skill")
+                .unwrap()
+                .as_deref(),
+            destination_skill.to_str()
+        );
+        assert_eq!(
+            crate::skills::read_file(&renamed_store, "renamed-skill", "reference.md").unwrap(),
+            "renamed skill"
+        );
+        assert_eq!(
+            renamed_store
+                .skill_path("external-rename-skill")
+                .unwrap()
+                .as_deref(),
+            external_skill.to_str()
+        );
+        assert_eq!(
+            crate::skills::read_file(&renamed_store, "external-rename-skill", "reference.md")
+                .unwrap(),
+            "external rename skill"
+        );
+        assert!(destination_artifact.exists());
+        assert_eq!(renamed_store.delete_all_sessions().unwrap(), 1);
+        assert!(!destination_artifact.exists());
+        assert!(external_artifact.exists());
+        assert!(renamed_store.list_artifacts().unwrap().is_empty());
+        assert!(renamed_store.list_sessions().unwrap().is_empty());
+    }
+
+    #[test]
+    fn renamed_profile_path_rebases_roll_back_partial_database_updates() {
+        let fixture = Fixture::new();
+        let source = fixture.base();
+        let destination = source.named("artifact-rebase-target").unwrap();
+        std::fs::create_dir_all(source.data_dir.join("artifacts")).unwrap();
+        let store = Store::open(&source.db_file()).unwrap();
+        let session = store
+            .create_session(Some("artifact rollback fixture".into()))
+            .unwrap();
+        let rollback_skill = source.data_dir.join("skills/rollback-skill/v1");
+        record_test_skill(&store, "rollback-skill", &rollback_skill, "rollback skill");
+        let original_skill_path = store.skill_path("rollback-skill").unwrap().unwrap();
+        for name in ["first.txt", "second.txt"] {
+            let path = source.data_dir.join("artifacts").join(name);
+            std::fs::write(&path, name).unwrap();
+            store
+                .save_artifact(
+                    Some(&session.id),
+                    path.to_str().unwrap(),
+                    "",
+                    name.len() as i64,
+                )
+                .unwrap();
+        }
+        let original_paths = store
+            .list_artifacts()
+            .unwrap()
+            .into_iter()
+            .map(|(_, path, _, _)| path)
+            .collect::<Vec<_>>();
+        let mut rebases = store
+            .plan_profile_path_rebases(&source.data_dir, &destination.data_dir)
+            .unwrap();
+        assert_eq!(rebases.len(), 3);
+        rebases.push(crate::storage::ProfilePathRebase::Artifact {
+            id: "missing-artifact-row".into(),
+            old_path: "/missing/source-artifact".into(),
+            new_path: "/missing/destination-artifact".into(),
+        });
+
+        assert!(store.apply_profile_path_rebases(&rebases).is_err());
+        assert_eq!(
+            store
+                .list_artifacts()
+                .unwrap()
+                .into_iter()
+                .map(|(_, path, _, _)| path)
+                .collect::<Vec<_>>(),
+            original_paths
+        );
+        assert_eq!(
+            store.skill_path("rollback-skill").unwrap().as_deref(),
+            Some(original_skill_path.as_str())
+        );
     }
 
     #[test]

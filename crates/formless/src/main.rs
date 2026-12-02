@@ -1781,12 +1781,51 @@ enum ProfilesAction {
     },
 }
 
+fn profile_owned_path_bytes(path: &std::path::Path, excluded_profiles: &[String]) -> u64 {
+    if excluded_profiles.is_empty() {
+        return formless_core::housekeeping::path_bytes(path);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => std::fs::read_dir(path)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        let excluded = entry.file_name().to_str().is_some_and(|name| {
+                            excluded_profiles.iter().any(|profile| profile == name)
+                        });
+                        !excluded || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    })
+                    .map(|entry| formless_core::housekeeping::path_bytes(&entry.path()))
+                    .sum()
+            })
+            .unwrap_or(0),
+        _ => formless_core::housekeeping::path_bytes(path),
+    }
+}
+
 fn profile_size_bytes(paths: &Paths) -> u64 {
-    let data = formless_core::housekeeping::path_bytes(&paths.data_dir);
+    let excluded_profiles = if paths.profile == "default" {
+        let mut excluded = vec!["profiles".to_owned()];
+        excluded.extend(
+            paths
+                .list_profiles()
+                .into_iter()
+                .filter(|profile| profile.profile != "default")
+                .map(|profile| profile.profile),
+        );
+        excluded
+    } else {
+        Vec::new()
+    };
+    let data = profile_owned_path_bytes(&paths.data_dir, &excluded_profiles);
     if paths.data_dir == paths.config_dir {
         data
     } else {
-        data.saturating_add(formless_core::housekeeping::path_bytes(&paths.config_dir))
+        data.saturating_add(profile_owned_path_bytes(
+            &paths.config_dir,
+            &excluded_profiles,
+        ))
     }
 }
 
@@ -10705,6 +10744,22 @@ mod tests {
             super::profile_list_row(&profile, "default")["size_bytes"],
             7
         );
+    }
+
+    #[test]
+    fn default_profile_size_excludes_nested_named_profile_bytes() {
+        let (_fixture, base) = MaintenanceFixture::new();
+        std::fs::write(base.data_dir.join("owned.bin"), b"data").unwrap();
+        std::fs::write(base.config_dir.join("config.toml"), b"cfg").unwrap();
+        let nested = base.named("nested-size").unwrap();
+        std::fs::create_dir_all(&nested.data_dir).unwrap();
+        std::fs::create_dir_all(&nested.config_dir).unwrap();
+        std::fs::write(nested.data_dir.join("data.bin"), b"nested data").unwrap();
+        std::fs::write(nested.config_dir.join("config.toml"), b"nested config").unwrap();
+
+        assert_eq!(super::profile_size_bytes(&base), 7);
+        assert_eq!(super::profile_list_row(&base, "default")["size_bytes"], 7);
+        assert_eq!(super::profile_size_bytes(&nested), 24);
     }
 
     #[test]
