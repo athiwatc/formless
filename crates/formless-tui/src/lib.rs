@@ -16713,7 +16713,7 @@ impl App {
                 }
                 match links::open_external(&url) {
                     Ok(()) => self.notes.push(format!("opening {url}")),
-                    Err(e) => self.notes.push(format!("couldn't open {url}: {e}")),
+                    Err(e) => self.notes.push(format!("couldn't open link: {e}")),
                 }
             }
             None => self

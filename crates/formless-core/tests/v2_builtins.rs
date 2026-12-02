@@ -882,6 +882,62 @@ async fn read_tool_and_test_tool() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn test_tool_preserves_first_emit_limit_errors_and_caught_fallbacks() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("emitcap");
+    let mut cfg = Config::default();
+    cfg.tools.max_emit_bytes = 0;
+    cfg.save(&paths).unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+    let draft = |implementation_js: &str| {
+        json!({
+            "name": "emit_cap_test",
+            "description": "Test emit size errors",
+            "input_schema": {"type": "object"},
+            "output_schema": {"type": "object"},
+            "implementation_js": implementation_js,
+            "capabilities": []
+        })
+    };
+
+    let caught: Value = serde_json::from_str(
+        &daemon
+            .call_tool_direct(
+                &session,
+                "test_tool",
+                draft("function run(){ try { emit('too large'); } catch (_) { return {fallback:true}; } }"),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(caught["ok"], true, "{caught}");
+    assert_eq!(caught["output"]["fallback"], true);
+
+    let uncaught: Value = serde_json::from_str(
+        &daemon
+            .call_tool_direct(
+                &session,
+                "test_tool",
+                draft("function run(){ emit('too large'); return {}; }"),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(uncaught["ok"], false, "{uncaught}");
+    assert!(uncaught["error"]
+        .as_str()
+        .unwrap()
+        .contains("tools.max_emit_bytes"));
+    assert!(!paths.data_dir.join("artifacts/emitting").exists());
+
+    drop(daemon);
+    drop(store);
+    let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn create_tool_accepts_generic_tools_and_rejects_real_bugs() {
     let _env = credential_env::EnvGuard::isolated();
     let paths = temp_paths("ct");
