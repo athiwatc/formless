@@ -109,8 +109,13 @@ impl Fixture {
         let fail_invocations = invocation_error.clone();
         let tool_run_reply = Arc::new(Mutex::new(None::<ToolRunReply>));
         let tool_result = tool_run_reply.clone();
+        let request_connection_ids = Arc::new(AtomicUsize::new(0));
+        let next_request_connection_id = request_connection_ids.clone();
+        let pending_pings = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let per_connection_pings = pending_pings.clone();
         let thread = std::thread::spawn(move || {
             let serve = |socket| {
+                let connection_id = next_request_connection_id.fetch_add(1, Ordering::SeqCst);
                 let mut socket = FixtureStream::new(
                     socket,
                     stopped.clone(),
@@ -123,6 +128,24 @@ impl Fixture {
                 let mut awaiting_tool_approval = None;
                 while reader.read_line(&mut line).unwrap_or(0) > 0 {
                     let envelope: RequestEnvelope = serde_json::from_str(&line).unwrap();
+                    {
+                        let mut pending = per_connection_pings.lock().unwrap();
+                        let mut requests = seen.lock().unwrap();
+                        if matches!(&envelope.request, Request::Ping) {
+                            let index = requests.len();
+                            requests.push(Request::Ping);
+                            pending.insert(connection_id, index);
+                        } else if let Some(index) = pending.remove(&connection_id) {
+                            if matches!(requests.get(index), Some(Request::Ping)) {
+                                requests.remove(index);
+                                for pending_index in pending.values_mut() {
+                                    if *pending_index > index {
+                                        *pending_index -= 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if fail_organization.load(Ordering::SeqCst)
                         && matches!(
                             &envelope.request,
@@ -384,6 +407,9 @@ impl Fixture {
                         Request::CancelRunId { run_id } => cancellation_reply(run_id),
                         Request::Ping => json!({
                             "pong":true,
+                            "protocol":formless_protocol::PROTOCOL_VERSION,
+                            "min_protocol":formless_protocol::MIN_PROTOCOL_VERSION,
+                            "max_protocol":formless_protocol::PROTOCOL_VERSION,
                             "features":[formless_protocol::USAGE_BY_DAY_UTC_OFFSET_FEATURE]
                         }),
                         Request::UsageByDay { .. } => grouped_usage(),
@@ -462,12 +488,15 @@ impl Fixture {
                     } else {
                         json!({"kind":"response", "id":envelope.id, "ok":true, "result":result})
                     };
-                    seen.lock().unwrap().push(envelope.request);
+                    if !matches!(&envelope.request, Request::Ping) {
+                        seen.lock().unwrap().push(envelope.request);
+                    }
                     if writeln!(socket, "{reply}").is_err() {
                         break;
                     }
                     line.clear();
                 }
+                per_connection_pings.lock().unwrap().remove(&connection_id);
             };
             plain_cli_fixture_workers::serve(&listener, &stopped, &connected, serve);
         });

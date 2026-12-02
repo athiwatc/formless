@@ -1,9 +1,11 @@
 use anyhow::Result;
 use formless_protocol::*;
+use std::collections::HashSet;
 #[cfg(any(unix, test))]
 use std::io::{BufReader, Read, Write};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::mpsc;
+use std::sync::RwLock;
 #[cfg(any(windows, test))]
 use std::time::Duration;
 use std::time::Instant;
@@ -16,6 +18,8 @@ mod windows_duplex;
 pub struct DaemonClient {
     write_tx: Outbox,
     next_id: AtomicU64,
+    protocol: AtomicU32,
+    features: RwLock<HashSet<String>>,
 }
 
 /// Where [`DaemonClient::send`] puts a line. Both queues are unbounded and
@@ -221,13 +225,7 @@ fn connect_windows(
     };
     let (duplex, events) = windows_duplex::connect(paths.pipe_name(), deadline)
         .map_err(|e| anyhow::anyhow!(formless_core::daemon::explain_connect_error(paths, &e)))?;
-    Ok((
-        DaemonClient {
-            write_tx: Outbox::Duplex(duplex),
-            next_id: AtomicU64::new(1),
-        },
-        events,
-    ))
+    Ok((DaemonClient::new(Outbox::Duplex(duplex)), events))
 }
 
 /// Counts `spawn_client` calls on this thread. Parallel tests do not share it.
@@ -270,13 +268,7 @@ fn spawn_client(
             let _ = writer.flush();
         }
     });
-    (
-        DaemonClient {
-            write_tx: Outbox::Thread(write_tx),
-            next_id: AtomicU64::new(1),
-        },
-        msg_rx,
-    )
+    (DaemonClient::new(Outbox::Thread(write_tx)), msg_rx)
 }
 
 /// Drop raw streams that outlived `deadline` before any client thread exists.
@@ -292,29 +284,68 @@ fn adopt_streams(
     Ok(spawn_client(streams.0, streams.1))
 }
 
+fn connect_client(
+    paths: &Paths,
+    deadline: Option<Instant>,
+) -> Result<(DaemonClient, mpsc::Receiver<ServerMessage>)> {
+    #[cfg(unix)]
+    {
+        let streams = connect_stream_before(paths, deadline)?;
+        adopt_streams(streams, deadline)
+            .map_err(|_| anyhow::anyhow!("the daemon did not answer within the request deadline"))
+    }
+    #[cfg(windows)]
+    {
+        connect_windows(paths, deadline)
+    }
+}
+
 impl DaemonClient {
+    fn new(write_tx: Outbox) -> Self {
+        Self {
+            write_tx,
+            next_id: AtomicU64::new(1),
+            protocol: AtomicU32::new(PROTOCOL_VERSION),
+            features: RwLock::new(HashSet::new()),
+        }
+    }
+
     #[cfg(test)]
     pub(crate) fn recording() -> (Self, mpsc::Receiver<String>) {
         let (write_tx, rx) = mpsc::channel();
-        (
-            Self {
-                write_tx: Outbox::Thread(write_tx),
-                next_id: AtomicU64::new(1),
-            },
-            rx,
-        )
+        let client = Self::new(Outbox::Thread(write_tx));
+        client.set_features(FEATURES.iter().map(|feature| (*feature).to_string()));
+        (client, rx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn recording_with_features(features: &[&str]) -> (Self, mpsc::Receiver<String>) {
+        let (write_tx, rx) = mpsc::channel();
+        let client = Self::new(Outbox::Thread(write_tx));
+        client.set_features(features.iter().map(|feature| (*feature).to_string()));
+        (client, rx)
+    }
+
+    fn set_features(&self, features: impl Iterator<Item = String>) {
+        *self.features.write().unwrap_or_else(|e| e.into_inner()) = features.collect();
+    }
+
+    pub fn supports_feature(&self, feature: &str) -> bool {
+        self.features
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(feature)
     }
 
     pub fn connect(paths: &Paths) -> Result<(Self, mpsc::Receiver<ServerMessage>)> {
-        #[cfg(unix)]
-        {
-            let streams = connect_stream_before(paths, None)?;
-            Ok(spawn_client(streams.0, streams.1))
-        }
-        #[cfg(windows)]
-        {
-            connect_windows(paths, None)
-        }
+        let (client, rx) = connect_client(paths, None)?;
+        negotiate_connection(
+            &client,
+            &rx,
+            Instant::now() + HANDSHAKE_TIMEOUT,
+            HANDSHAKE_TIMEOUT,
+        )?;
+        Ok((client, rx))
     }
 
     /// Fire-and-forget; responses arrive on the shared channel with this id.
@@ -322,7 +353,7 @@ impl DaemonClient {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let env = RequestEnvelope {
             id,
-            protocol: PROTOCOL_VERSION,
+            protocol: self.protocol.load(Ordering::SeqCst),
             request,
         };
         if let Ok(line) = serde_json::to_string(&env) {
@@ -362,21 +393,24 @@ pub fn has_code(e: &anyhow::Error, code: &str, fallback: &str) -> bool {
 /// before connect, then checked again before enqueue and before each
 /// receive. Not a hard stop for a blocking Unix connect.
 pub const REQUEST_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+const HANDSHAKE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// One-shot request against the daemon (CLI/doctor use). Blocks for the
-/// matching response, discarding interleaved events, up to
+/// One-shot request against the daemon (CLI/doctor use). Negotiates the
+/// protocol, then blocks for the matching response, discarding events, up to
 /// [`REQUEST_TIMEOUT`]. The deadline is taken before connect; see
 /// [`request_once_within`].
 pub fn request_once(paths: &Paths, request: Request) -> Result<serde_json::Value> {
     request_once_within(paths, request, REQUEST_TIMEOUT)
 }
 
-/// [`request_once`] with its own deadline.
+/// [`request_once`] with its own deadline, covering connection negotiation
+/// and the requested operation.
 ///
 /// The deadline is recorded before connect. Owned raw streams that have
 /// already expired are dropped before reader or writer threads are spawned.
-/// Expiry is checked before thread startup; the request is then enqueued
-/// at most once (no replay). Scheduling may pass the deadline between that
+/// Expiry is checked before thread startup; the compatibility Ping and
+/// requested operation are each enqueued at most once, and the operation is
+/// never replayed. Scheduling may pass the deadline between that
 /// check and enqueue. This check is not a hard wall-clock bound
 /// and does not promise that no bytes are written after the deadline: a
 /// blocking connect or busy sleep runs to completion, and a writer thread
@@ -401,30 +435,17 @@ pub fn request_once_within(
     if Instant::now() >= deadline {
         return Err(unanswered(timeout));
     }
-    #[cfg(unix)]
-    {
-        let streams = connect_stream_before(paths, Some(deadline))?;
-        let (client, rx) = match adopt_streams(streams, Some(deadline)) {
-            Ok(ready) => ready,
-            Err(StreamsExpired) => return Err(unanswered(timeout)),
-        };
-        // Adoption checks expiry before spawning threads. Do not add a second
-        // abandonment path after spawn: the request is queued once, never replayed.
-        let id = client.send(request);
-        recv_response(&rx, id, deadline, timeout)
+    let (client, rx) = connect_client(paths, Some(deadline))?;
+    if Instant::now() >= deadline {
+        drop(client);
+        return Err(unanswered(timeout));
     }
-    #[cfg(windows)]
-    {
-        let (client, rx) = connect_windows(paths, Some(deadline))?;
-        // Same rule as Unix adoption: expired before enqueue means the
-        // worker is stopped and nothing is sent. Enqueued at most once.
-        if Instant::now() >= deadline {
-            drop(client);
-            return Err(unanswered(timeout));
-        }
-        let id = client.send(request);
-        recv_response(&rx, id, deadline, timeout)
+    let ping = negotiate_connection(&client, &rx, deadline, timeout)?;
+    if matches!(&request, Request::Ping) {
+        return Ok(ping);
     }
+    let id = client.send(request);
+    recv_response(&rx, id, deadline, timeout)
 }
 
 fn recv_response(
@@ -464,14 +485,132 @@ fn recv_response(
     }
 }
 
+fn daemon_protocol_range(status: &serde_json::Value, fallback: u32) -> Result<(u32, u32)> {
+    let number = |key: &str| {
+        status[key]
+            .as_u64()
+            .and_then(|value| u32::try_from(value).ok())
+    };
+    let range = match (number("min_protocol"), number("max_protocol")) {
+        (Some(min), Some(max)) => (min, max),
+        _ => {
+            let version = number("protocol").unwrap_or(fallback);
+            (version, version)
+        }
+    };
+    anyhow::ensure!(
+        range.0 <= range.1,
+        "the daemon advertised an invalid protocol range {}..={}",
+        range.0,
+        range.1
+    );
+    Ok(range)
+}
+
+fn daemon_range_from_mismatch(error: &anyhow::Error) -> Option<(u32, u32)> {
+    let message = error.to_string();
+    let daemon = message.split_once("daemon ")?.1;
+    let range = daemon.split_whitespace().next()?;
+    if let Some((min, max)) = range.split_once("..=") {
+        Some((min.parse().ok()?, max.parse().ok()?))
+    } else {
+        let version = range.parse().ok()?;
+        Some((version, version))
+    }
+}
+
+fn protocol_mismatch_error(daemon: (u32, u32)) -> anyhow::Error {
+    anyhow::anyhow!(
+        "protocol mismatch: client supports {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION}, daemon supports {}..={}. Update the daemon or client so their protocol ranges overlap, then run `formless daemon restart`.",
+        daemon.0,
+        daemon.1
+    )
+}
+
+fn protocol_rejected_error(protocol: u32, daemon: (u32, u32)) -> anyhow::Error {
+    anyhow::anyhow!(
+        "the daemon rejected negotiated protocol {protocol} despite overlapping ranges: client supports {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION}, daemon supports {}..={}",
+        daemon.0,
+        daemon.1
+    )
+}
+
+fn ping_response(
+    client: &DaemonClient,
+    rx: &mpsc::Receiver<ServerMessage>,
+    deadline: Instant,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value> {
+    let id = client.send(Request::Ping);
+    recv_response(rx, id, deadline, timeout)
+}
+
+fn negotiate_connection(
+    client: &DaemonClient,
+    rx: &mpsc::Receiver<ServerMessage>,
+    deadline: Instant,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value> {
+    let attempted = PROTOCOL_VERSION;
+    let (first, daemon_range) = match ping_response(client, rx, deadline, timeout) {
+        Ok(response) => {
+            let range = daemon_protocol_range(&response, attempted)?;
+            (Some(response), range)
+        }
+        Err(error) if has_code(&error, codes::PROTOCOL_MISMATCH, "protocol mismatch") => {
+            let range = daemon_range_from_mismatch(&error).ok_or_else(|| {
+                anyhow::anyhow!(
+                    "{error}; client supports {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION}, but the daemon did not report its supported range"
+                )
+            })?;
+            (None, range)
+        }
+        Err(error) => return Err(error),
+    };
+    let Some(protocol) = negotiate(daemon_range.0, daemon_range.1) else {
+        return Err(protocol_mismatch_error(daemon_range));
+    };
+    if first.is_none() && protocol == attempted {
+        return Err(protocol_rejected_error(protocol, daemon_range));
+    }
+    client.protocol.store(protocol, Ordering::SeqCst);
+    let response = match first.filter(|_| protocol == attempted) {
+        Some(response) => response,
+        None => {
+            let response = match ping_response(client, rx, deadline, timeout) {
+                Ok(response) => response,
+                Err(error) if has_code(&error, codes::PROTOCOL_MISMATCH, "protocol mismatch") => {
+                    if let Some(range) = daemon_range_from_mismatch(&error) {
+                        return Err(protocol_rejected_error(protocol, range));
+                    }
+                    return Err(error);
+                }
+                Err(error) => return Err(error),
+            };
+            let confirmed_range = daemon_protocol_range(&response, protocol)?;
+            if negotiate(confirmed_range.0, confirmed_range.1) != Some(protocol) {
+                return Err(protocol_mismatch_error(confirmed_range));
+            }
+            response
+        }
+    };
+    let features = response["features"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(serde_json::Value::as_str)
+        .map(str::to_string);
+    client.set_features(features);
+    Ok(response)
+}
+
 fn unanswered(timeout: std::time::Duration) -> anyhow::Error {
     anyhow::anyhow!("the daemon did not answer within {}s", timeout.as_secs())
 }
 
 /// Compare this client with the running daemon (SPEC §9.1). `Ok(None)`
-/// when they match, `Ok(Some(warning))` when the versions differ but the
-/// protocol is the same, and an error (with the fix) when the daemon
-/// cannot be talked to at all.
+/// when no warning is needed, `Ok(Some(warning))` for a stale compatible
+/// build or insecure daemon, and an error when protocol ranges do not overlap.
 pub fn check_daemon_version(paths: &Paths) -> Result<Option<String>> {
     let status = match request_once(paths, Request::Status) {
         Ok(v) => v,
@@ -488,10 +627,8 @@ pub fn check_daemon_version(paths: &Paths) -> Result<Option<String>> {
     Ok((!warnings.is_empty()).then(|| warnings.join(" ")))
 }
 
-/// Everything about the running daemon that differs from what this
-/// client expects: another version, an older build of the same version
-/// (a rebuild since it started), or approvals off when this client asked
-/// for them (`--secure` / `FORMLESS_SECURE`) (SPEC §9.3, §10.3).
+/// Warnings for a stale compatible build or approvals off when this client
+/// asked for them (`--secure` / `FORMLESS_SECURE`) (SPEC §9.3, §10.3).
 ///
 /// An invalid `FORMLESS_SECURE` is an error here, never "didn't ask" (#846).
 pub fn status_warnings(status: &serde_json::Value) -> Result<Vec<String>> {
@@ -503,7 +640,14 @@ pub fn status_warnings(status: &serde_json::Value) -> Result<Vec<String>> {
 pub fn status_warnings_for(status: &serde_json::Value, wants_secure: Option<bool>) -> Vec<String> {
     let mut out = Vec::new();
     let ours = env!("CARGO_PKG_VERSION");
-    if let Some(w) = version_warning(ours, status["version"].as_str()) {
+    let protocol_overlaps = daemon_protocol_range(status, PROTOCOL_VERSION)
+        .ok()
+        .is_some_and(|(min, max)| negotiate(min, max).is_some());
+    if protocol_overlaps {
+        if let Some(w) = build_warning(&formless_core::daemon::build_id(), status) {
+            out.push(w);
+        }
+    } else if let Some(w) = version_warning(ours, status["version"].as_str()) {
         out.push(w);
     } else if let Some(w) = build_warning(&formless_core::daemon::build_id(), status) {
         out.push(w);
@@ -718,6 +862,18 @@ mod status_tests {
     }
 
     #[test]
+    fn a_compatible_protocol_does_not_demand_a_restart_for_version_skew() {
+        let status = json!({
+            "version": "older-daemon",
+            "min_protocol": MIN_PROTOCOL_VERSION,
+            "max_protocol": PROTOCOL_VERSION,
+            "secure": true
+        });
+        let warnings = status_warnings_for(&status, None);
+        assert!(warnings.is_empty(), "{warnings:?}");
+    }
+
+    #[test]
     fn a_stale_or_different_build_is_reported() {
         let ok = json!({"version": env!("CARGO_PKG_VERSION"), "build": "a", "stale": false});
         assert!(build_warning("a", &ok).is_none());
@@ -731,6 +887,84 @@ mod status_tests {
 #[cfg(test)]
 mod request_tests {
     use super::*;
+
+    #[test]
+    fn unknown_event_variants_are_skipped_without_stopping_the_reader() {
+        let input = concat!(
+            "{\"kind\":\"response\",\"id\":1,\"ok\":true,\"result\":{}}\n",
+            "{\"kind\":\"event\",\"type\":\"future_event\"}\n",
+            "{\"kind\":\"response\",\"id\":2,\"ok\":true,\"result\":{}}\n"
+        );
+        let (client, rx) = super::spawn_client(
+            Box::new(std::io::Cursor::new(input.as_bytes())),
+            Box::new(Vec::<u8>::new()),
+        );
+
+        for expected_id in [1, 2] {
+            match rx.recv_timeout(Duration::from_secs(1)).unwrap() {
+                ServerMessage::Response { id, ok: true, .. } => assert_eq!(id, expected_id),
+                other => panic!("unexpected message: {other:?}"),
+            }
+        }
+        drop(client);
+        assert!(matches!(
+            rx.recv_timeout(Duration::from_millis(50)),
+            Err(mpsc::RecvTimeoutError::Timeout | mpsc::RecvTimeoutError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn negotiation_loads_ping_features_and_rejects_nonoverlap_with_both_ranges() {
+        let (client, sent) = DaemonClient::recording_with_features(&[]);
+        let (tx, rx) = mpsc::channel();
+        tx.send(ServerMessage::ok(
+            1,
+            serde_json::json!({
+                "protocol": PROTOCOL_VERSION,
+                "min_protocol": MIN_PROTOCOL_VERSION,
+                "max_protocol": PROTOCOL_VERSION,
+                "features": [ASK_USER_FEATURE]
+            }),
+        ))
+        .unwrap();
+        let ping = negotiate_connection(
+            &client,
+            &rx,
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap();
+        assert!(client.supports_feature(ASK_USER_FEATURE));
+        assert_eq!(ping["max_protocol"], PROTOCOL_VERSION);
+        let envelope: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert_eq!(envelope.protocol, PROTOCOL_VERSION);
+
+        let (client, _) = DaemonClient::recording();
+        let (tx, rx) = mpsc::channel();
+        tx.send(ServerMessage::err_code(
+            1,
+            codes::PROTOCOL_MISMATCH,
+            format!("protocol mismatch: client {PROTOCOL_VERSION} daemon 2..=3"),
+        ))
+        .unwrap();
+        let error = negotiate_connection(
+            &client,
+            &rx,
+            Instant::now() + Duration::from_secs(1),
+            Duration::from_secs(1),
+        )
+        .unwrap_err();
+        assert!(
+            error.to_string().contains(&format!(
+                "client supports {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION}"
+            )),
+            "{error}"
+        );
+        assert!(
+            error.to_string().contains("daemon supports 2..=3"),
+            "{error}"
+        );
+    }
 
     /// A daemon that never answers can't hang a caller (#884), and errors
     /// are told apart by code, not wording (#885).
