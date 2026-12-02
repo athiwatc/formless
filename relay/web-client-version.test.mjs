@@ -26,7 +26,7 @@ test("notices occupy a safe, scrollable row above the app and pairing views", ()
   assert.match(body, /display:\s*grid/);
   assert.match(body, /grid-template-rows:\s*auto\s+minmax\(0,\s*1fr\)/);
   assert.match(stack, /width:\s*min\([^;]*var\(--safe-left\)[^;]*var\(--safe-right\)/);
-  assert.match(stack, /max-height:\s*min\(35dvh,/);
+  assert.match(stack, /max-height:\s*min\(calc\(var\(--app-viewport-height,\s*100dvh\)\s*\*\s*\.35\),\s*calc\(var\(--app-viewport-height,/);
   assert.match(stack, /overflow-y:\s*auto/);
   assert.doesNotMatch(stack, /position:\s*(?:fixed|absolute)/);
   assert.doesNotMatch(styles, /\.notice-stack\s*>\s*\*\s*\{[^}]*pointer-events/s);
@@ -36,6 +36,7 @@ test("notices occupy a safe, scrollable row above the app and pairing views", ()
   assert.match(pair, /place-items:\s*safe center/);
   assert.match(app, /height:\s*100%/);
   assert.match(styles, /:root\[data-visual-viewport\]\s+body\s*\{[^}]*position:\s*fixed/s);
+  assert.match(source, /viewportVariable\("--app-viewport-height",\s*zoomed \? viewport\.bottom : viewport\.height\)/);
   assert.doesNotMatch(styles, /:root\[data-visual-viewport\]\s+\.app\s*\{/);
   assert.match(styles, /body:has\(\.notice-stack > :not\(\.hidden\)\) \.topbar\s*\{[^}]*padding-top:\s*\.5rem/s);
   assert.match(styles, /body:has\(\.notice-stack > :not\(\.hidden\)\) \.pair\s*\{[^}]*padding-top:\s*1rem/s);
