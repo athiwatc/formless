@@ -4830,11 +4830,13 @@ impl App {
                             }
                         }
                         Pending::SendMcpPrompt => {
+                            if self.cancel_pending_bulk_for_mcp_prompt() {
+                                continue;
+                            }
                             let text = result["text"].as_str().unwrap_or_default().to_string();
                             if text.trim().is_empty() {
                                 self.notes.push("the prompt came back empty".into());
                             } else {
-                                self.cancel_pending_bulk_for_mcp_prompt();
                                 self.input.set(&text);
                                 self.input.set_literal(true);
                                 self.submit_chat(false);
@@ -5092,7 +5094,9 @@ impl App {
                             }
                         }
                         Pending::GetMcpPrompt => {
-                            self.cancel_pending_bulk_for_mcp_prompt();
+                            if self.cancel_pending_bulk_for_mcp_prompt() {
+                                continue;
+                            }
                             self.input.set(result["text"].as_str().unwrap_or_default());
                             self.notes
                                 .push("prompt loaded into the input; edit it, then Enter".into());
@@ -8083,10 +8087,13 @@ impl App {
         }
     }
 
-    fn cancel_pending_bulk_for_mcp_prompt(&mut self) {
+    fn cancel_pending_bulk_for_mcp_prompt(&mut self) -> bool {
         if self.bulk.take().is_some() {
             self.notes
-                .push("pending bulk action canceled because an MCP prompt response arrived".into());
+                .push("pending bulk action canceled; MCP prompt response discarded".into());
+            true
+        } else {
+            false
         }
     }
 
