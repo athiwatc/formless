@@ -151,14 +151,6 @@ fn refresh_requires_login(error: &anyhow::Error) -> bool {
 /// this process and across processes; a token another caller already
 /// replaced is used as is (#865).
 pub async fn refresh(paths: &Paths, server: &str) -> Result<String> {
-    let paths = paths.clone();
-    let server = server.to_string();
-    tokio::spawn(async move { refresh_inner(&paths, &server).await })
-        .await
-        .context("MCP OAuth refresh task failed")?
-}
-
-async fn refresh_inner(paths: &Paths, server: &str) -> Result<String> {
     let before = load_named_secret(paths, &secret_name(server))
         .and_then(|r| r["tokens"]["access_token"].as_str().map(str::to_string));
     let _guard = refresh_lock().lock().await;
@@ -191,18 +183,11 @@ async fn refresh_inner(paths: &Paths, server: &str) -> Result<String> {
             return Err(error).with_context(|| format!("refresh MCP login for '{server}'"));
         }
     };
-    let replacement = record(&fresh, &auth, &about_from_record(&rec));
-    if !crate::auth::compare_and_update_named_secret(
+    save_named_secret(
         paths,
         &secret_name(server),
-        &rec,
-        &replacement,
-    )? {
-        return Err(McpRequestFailure::authentication(format!(
-            "MCP server '{server}' login changed while refreshing"
-        ))
-        .into());
-    }
+        &record(&fresh, &auth, &about_from_record(&rec)),
+    )?;
     Ok(fresh.access_token)
 }
 

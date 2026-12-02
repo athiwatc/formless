@@ -455,51 +455,11 @@ pub fn provider_login_command(paths: &Paths, cfg: &ProviderCfg) -> String {
 fn named_store(paths: &Paths, name: &str) -> DualStore {
     DualStore {
         file: paths.config_dir.join(format!("{name}.json")),
-        user: named_secret_keyring_user(paths, name),
+        user: format!("{name}-{}", paths.profile),
     }
 }
 
-fn named_secret_keyring_user(paths: &Paths, name: &str) -> String {
-    format!("{name}-{}", paths.profile)
-}
-
-fn named_secret_lock_path(paths: &Paths, name: &str) -> Result<std::path::PathBuf> {
-    let cache_dir = directories::ProjectDirs::from("", "", "formless")
-        .context("could not resolve OS cache directory for named credentials")?
-        .cache_dir()
-        .to_path_buf();
-    let identity = format!(
-        "{KEYRING_SERVICE}\0{}",
-        named_secret_keyring_user(paths, name)
-    );
-    let digest = Sha256::digest(identity.as_bytes());
-    let suffix = digest
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect::<String>();
-    Ok(cache_dir
-        .join("credential-locks")
-        .join(format!("named-secret-{suffix}.lock")))
-}
-
-fn named_secret_lock(paths: &Paths, name: &str) -> Result<std::fs::File> {
-    let path = named_secret_lock_path(paths, name)?;
-    let parent = path.parent().expect("named credential lock has a parent");
-    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .read(true)
-        .write(true)
-        .open(&path)
-        .with_context(|| format!("open {}", path.display()))?;
-    file.lock()
-        .with_context(|| format!("lock {}", path.display()))?;
-    Ok(file)
-}
-
 pub fn save_named_secret(paths: &Paths, name: &str, value: &Value) -> Result<()> {
-    let _lock = named_secret_lock(paths, name)?;
     named_store(paths, name).save(&value.to_string())
 }
 
@@ -507,30 +467,8 @@ pub fn load_named_secret(paths: &Paths, name: &str) -> Option<Value> {
     serde_json::from_str(&named_store(paths, name).load()?).ok()
 }
 
-pub(crate) fn compare_and_update_named_secret(
-    paths: &Paths,
-    name: &str,
-    expected: &Value,
-    replacement: &Value,
-) -> Result<bool> {
-    let _lock = named_secret_lock(paths, name)?;
-    let store = named_store(paths, name);
-    let current = store
-        .load()
-        .and_then(|value| serde_json::from_str::<Value>(&value).ok());
-    if current.as_ref() != Some(expected) {
-        return Ok(false);
-    }
-    store.save(&replacement.to_string())?;
-    Ok(true)
-}
-
 /// Delete a named secret; what could not be removed (#868).
 pub fn delete_named_secret(paths: &Paths, name: &str) -> Vec<String> {
-    let _lock = match named_secret_lock(paths, name) {
-        Ok(lock) => lock,
-        Err(error) => return vec![format!("the credential lock ({error:#})")],
-    };
     named_store(paths, name).delete()
 }
 
