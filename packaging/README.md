@@ -25,6 +25,13 @@ platform app-dirs (SPEC §9.4).
      recognizes an existing directory and appends its metadata-derived package
      name, version, release and architecture filename; a missing directory path
      would instead be treated as a filename;
+   - extracts each native CLI archive and runs `formless --version`, `formless man`,
+     `formless completions zsh`, and `formless doctor --json` in isolated temporary
+     data/config directories before uploading it;
+   - verifies the channel's required platform assets and each SHA-256 sidecar
+     before creating a GitHub Release;
+   - generates a CycloneDX SBOM, attaches it to the release, and publishes
+     GitHub build-provenance attestations for the release assets;
    - generates Bash, Zsh and Fish completions from the just-built Linux binary
      with `sh scripts/generate-package-completions.sh target/release/formless target/completions`
      before packaging, refusing failed generators or empty output. Debian/RPM
@@ -74,8 +81,14 @@ Choose `job_family`: `all` (default), `native` (three macOS/Windows build rows),
 Family-specific concurrency does not cancel other in-progress runs. Rerun an
 unaffected family only when new evidence is needed; a Linux-only retry need not
 repeat expensive native/Docker work.
-Do not use the existing `release` dispatch for this: that workflow has publishing
-permissions, and selecting a version tag can reach its publishing jobs.
+Do not use the existing `release` dispatch for this: it has publishing
+permissions. Only `main` is supported for a manual release dry-run: it builds
+the full preview matrix and creates a draft release with generated notes and a
+unique dry-run tag. A dispatch on a version tag may run build and validation
+jobs, but creates no release and does not update Homebrew, AUR, winget or Docker
+registries. Dispatches on other refs are unsupported and publish nothing.
+Pushes to `main` still publish the normal prerelease; version-tag pushes still
+use the regular stable/prerelease pipeline.
 
 The baseline token has only `contents: read`; checkout does not persist its
 credentials. It never creates a tag/release, logs into or pushes a container or
@@ -166,8 +179,12 @@ Without a secret, that step is skipped and the release still completes.
 - Homebrew: `brew install athiwatc/tap/formless` (once the tap exists).
 - Winget: `winget install athiwatc.formless` (once submitted).
 - Windows manual ZIP: [verify and extract the matching release asset](../docs/windows-install.md); the PATH entry is the nested directory containing `formless.exe`.
-- Debian/Ubuntu: `sudo apt install ./formless_<version>_amd64.deb` from the
-  release; Fedora/RHEL: `sudo dnf install ./formless-<version>.x86_64.rpm`.
+- Debian/Ubuntu: stable-tag assets are named
+  `formless_<version>-1_amd64.deb`; prerelease-tag assets are named
+  `formless_<version>_amd64.deb`. Fedora/RHEL stable-tag assets are named
+  `formless-<version>-1.x86_64.rpm`; prerelease-tag assets are named
+  `formless-<version>.x86_64.rpm`. Install the matching asset with `apt` or
+  `dnf`.
 - Arch: `yay -S formless-bin` (AUR).
 - Docker: `docker run ghcr.io/athiwatc/formless` ([docs/docker.md](../docs/docker.md)).
 
