@@ -19585,10 +19585,35 @@ fn is_zip_container(bytes: &[u8]) -> bool {
 }
 
 fn is_text_content(bytes: &[u8]) -> bool {
-    std::str::from_utf8(bytes).is_ok_and(|text| {
-        text.chars()
-            .all(|ch| !ch.is_control() || matches!(ch, '\n' | '\r' | '\t'))
-    })
+    let Some(text) = std::str::from_utf8(bytes).ok() else {
+        return false;
+    };
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if !ch.is_control() {
+            continue;
+        }
+        if matches!(ch, '\n' | '\r' | '\t') {
+            continue;
+        }
+        if ch != '\u{1b}' || chars.next() != Some('[') {
+            return false;
+        }
+        let mut final_byte = false;
+        for parameter in chars.by_ref() {
+            if ('@'..='~').contains(&parameter) {
+                final_byte = true;
+                break;
+            }
+            if !('\u{20}'..='\u{3f}').contains(&parameter) {
+                return false;
+            }
+        }
+        if !final_byte {
+            return false;
+        }
+    }
+    true
 }
 
 pub fn attachment_read_warning(mime: &str) -> Option<&'static str> {

@@ -1224,3 +1224,20 @@ fn office_attachment_artifacts_read_as_document_text_and_binary_spreadsheets_war
         .unwrap_err();
     assert!(format!("{error:#}").contains("cannot extract binary MIME type"));
 }
+
+#[test]
+fn ansi_colored_model_text_artifacts_remain_readable() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let text = "\u{1b}[1;31mwarning\u{1b}[0m plain text\n";
+    let path = f.paths.data_dir.join("artifacts/nested/model_text.log");
+    std::fs::write(&path, text).unwrap();
+    let id = f.record(&path, text.len() as i64, Some(&f.session));
+    let result: Value = serde_json::from_str(
+        &f.daemon()
+            .read_artifact_impl(&f.session, &json!({"id":id}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["text"], text);
+}
