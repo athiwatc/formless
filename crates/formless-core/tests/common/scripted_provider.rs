@@ -1,10 +1,11 @@
 use axum::{
     body::Body,
-    http::{header::CONTENT_TYPE, HeaderValue, StatusCode},
+    http::{header::CONTENT_TYPE, StatusCode, Uri},
     response::Response,
-    routing::post,
+    routing::{get, post},
     Json, Router,
 };
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::{
     env,
@@ -17,6 +18,8 @@ use std::{
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
 
+pub const SCRIPTED_MODEL: &str = "offline-scripted";
+
 #[derive(Clone, Default)]
 struct Summary {
     steps: u64,
@@ -28,11 +31,13 @@ struct Summary {
 pub struct ScriptedProvider {
     base_url: String,
     calls: mpsc::UnboundedReceiver<ProviderCall>,
+    request_count: Arc<AtomicUsize>,
     summary: Arc<Mutex<Summary>>,
     server: tokio::task::JoinHandle<()>,
 }
 
 pub struct ProviderCall {
+    pub path: String,
     pub body: Value,
     request_id: usize,
     reply: oneshot::Sender<ScriptedReply>,
@@ -40,13 +45,8 @@ pub struct ProviderCall {
 
 #[derive(Debug)]
 enum ScriptedReply {
-    Completion(Value),
-    Truncated(Value),
-    Dropped {
-        delta: Value,
-        release: oneshot::Receiver<()>,
-    },
-    RateLimited,
+    Chat { delta: Value, truncated: bool },
+    Raw(Response<Body>),
 }
 
 impl ScriptedProvider {
@@ -54,84 +54,38 @@ impl ScriptedProvider {
         let (tx, calls) = mpsc::unbounded_channel();
         let summary = Arc::new(Mutex::new(Summary::default()));
         let request_count = Arc::new(AtomicUsize::new(0));
-        let app = Router::new().route(
-            "/chat/completions",
-            post({
+        let handler = post({
+            let summary = summary.clone();
+            let request_count = request_count.clone();
+            move |uri: Uri, Json(body): Json<Value>| {
+                let tx = tx.clone();
                 let summary = summary.clone();
-                let request_count = request_count.clone();
-                move |Json(body): Json<Value>| {
-                    let tx = tx.clone();
-                    let summary = summary.clone();
-                    let request_id = request_count.fetch_add(1, Ordering::SeqCst) + 1;
-                    async move {
-                        let (reply, response) = oneshot::channel();
-                        tx.send(ProviderCall {
-                            body: body.clone(),
-                            request_id,
-                            reply,
-                        })
-                        .expect("scripted provider receiver stopped");
-                        let reply = response.await.expect("scenario did not script a reply");
-                        match reply {
-                            ScriptedReply::Completion(delta) => {
-                                let prompt_tokens = estimate_tokens(&body);
-                                let completion_tokens = estimate_tokens(&delta);
-                                let tool_calls =
-                                    delta["tool_calls"].as_array().map_or(0, Vec::len) as u64;
-                                let mut stats = summary.lock().unwrap();
-                                stats.steps += 1;
-                                stats.tool_calls += tool_calls;
-                                stats.prompt_tokens += prompt_tokens;
-                                stats.completion_tokens += completion_tokens;
-                                drop(stats);
-                                let usage = json!({
-                                    "prompt_tokens": prompt_tokens,
-                                    "completion_tokens": completion_tokens
-                                });
-                                let finish_reason =
-                                    if tool_calls > 0 { "tool_calls" } else { "stop" };
-                                if body["stream"].as_bool() == Some(true) {
-                                    stream_response(delta, finish_reason, usage)
-                                } else {
-                                    completion_response(delta, finish_reason, usage)
-                                }
-                            }
-                            ScriptedReply::Truncated(delta) => {
-                                let prompt_tokens = estimate_tokens(&body);
-                                let completion_tokens = estimate_tokens(&delta);
-                                let mut stats = summary.lock().unwrap();
-                                stats.steps += 1;
-                                stats.tool_calls +=
-                                    delta["tool_calls"].as_array().map_or(0, Vec::len) as u64;
-                                stats.prompt_tokens += prompt_tokens;
-                                stats.completion_tokens += completion_tokens;
-                                drop(stats);
-                                let usage = json!({
-                                    "prompt_tokens": prompt_tokens,
-                                    "completion_tokens": completion_tokens
-                                });
-                                if body["stream"].as_bool() == Some(true) {
-                                    stream_response(delta, "length", usage)
-                                } else {
-                                    completion_response(delta, "length", usage)
-                                }
-                            }
-                            ScriptedReply::Dropped { delta, release } => {
-                                dropped_response(delta, release)
-                            }
-                            ScriptedReply::RateLimited => Response::builder()
-                                .status(StatusCode::TOO_MANY_REQUESTS)
-                                .header(CONTENT_TYPE, "application/json")
-                                .header("retry-after", HeaderValue::from_static("0"))
-                                .body(Body::from(
-                                    json!({"error":{"message":"scripted rate limit"}}).to_string(),
-                                ))
-                                .unwrap(),
+                let request_id = request_count.fetch_add(1, Ordering::SeqCst) + 1;
+                async move {
+                    let (reply, response) = oneshot::channel();
+                    tx.send(ProviderCall {
+                        path: uri.path().to_owned(),
+                        body: body.clone(),
+                        request_id,
+                        reply,
+                    })
+                    .expect("scripted provider receiver stopped");
+                    match response.await.expect("scenario did not script a reply") {
+                        ScriptedReply::Chat { delta, truncated } => {
+                            chat_response(delta, truncated, &body, &summary)
                         }
+                        ScriptedReply::Raw(response) => response,
                     }
                 }
-            }),
-        );
+            }
+        });
+        let app = Router::new()
+            .route("/chat/completions", handler.clone())
+            .route("/responses", handler)
+            .route(
+                "/models",
+                get(|| async { Json(json!({"data":[{"id": SCRIPTED_MODEL}]})) }),
+            );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let base_url = format!("http://{}", listener.local_addr().unwrap());
         let server = tokio::spawn(async move {
@@ -140,6 +94,7 @@ impl ScriptedProvider {
         Self {
             base_url,
             calls,
+            request_count,
             summary,
             server,
         }
@@ -147,6 +102,10 @@ impl ScriptedProvider {
 
     pub fn base_url(&self) -> &str {
         &self.base_url
+    }
+
+    pub fn request_count(&self) -> usize {
+        self.request_count.load(Ordering::SeqCst)
     }
 
     pub async fn next_call(&mut self) -> ProviderCall {
@@ -175,64 +134,89 @@ impl ProviderCall {
     }
 
     pub fn text(self, content: &str) {
-        self.reply
-            .send(ScriptedReply::Completion(json!({"content":content})))
-            .expect("provider request cancelled before its scripted response");
+        self.chat(json!({"content":content}), false);
     }
 
     pub fn tool_call(self, name: &str, arguments: Value) {
-        let tool_call_id = self.tool_call_id();
-        let delta = json!({"tool_calls":[{
-            "index":0,
-            "id":tool_call_id,
-            "type":"function",
-            "function":{"name":name,"arguments":arguments.to_string()}
-        }]});
-        self.reply
-            .send(ScriptedReply::Completion(delta))
-            .expect("provider request cancelled before its scripted response");
+        let delta = self.tool_delta(name, &arguments.to_string());
+        self.chat(delta, false);
     }
 
     pub fn malformed_tool_call(self, name: &str, arguments: &str) {
-        let tool_call_id = self.tool_call_id();
-        let delta = json!({"tool_calls":[{
-            "index":0,
-            "id":tool_call_id,
-            "type":"function",
-            "function":{"name":name,"arguments":arguments}
-        }]});
-        self.reply
-            .send(ScriptedReply::Completion(delta))
-            .expect("provider request cancelled before its scripted response");
+        let delta = self.tool_delta(name, arguments);
+        self.chat(delta, false);
     }
 
     pub fn truncated_tool_call(self, name: &str, arguments: &str) {
-        let tool_call_id = self.tool_call_id();
-        let delta = json!({"tool_calls":[{
+        let delta = self.tool_delta(name, arguments);
+        self.chat(delta, true);
+    }
+
+    fn tool_delta(&self, name: &str, arguments: &str) -> Value {
+        json!({"tool_calls":[{
             "index":0,
-            "id":tool_call_id,
+            "id":self.tool_call_id(),
             "type":"function",
             "function":{"name":name,"arguments":arguments}
-        }]});
-        self.reply
-            .send(ScriptedReply::Truncated(delta))
-            .expect("provider request cancelled before its scripted response");
+        }]})
     }
 
     pub fn drop_after(self, delta: Value) -> oneshot::Sender<()> {
+        self.drop_sse_after(vec![format!(
+            "data: {}\n\n",
+            json!({"choices":[{"delta":delta}]})
+        )])
+    }
+
+    pub fn drop_sse_after(self, chunks: Vec<String>) -> oneshot::Sender<()> {
         let (release, wait_for_release) = oneshot::channel();
-        self.reply
-            .send(ScriptedReply::Dropped {
-                delta,
-                release: wait_for_release,
-            })
-            .expect("provider request cancelled before its scripted response");
+        let prefix = futures_util::stream::iter(chunks.into_iter().map(Ok::<_, std::io::Error>));
+        let abort = futures_util::stream::once(async move {
+            let _ = wait_for_release.await;
+            Err(std::io::Error::other("scripted stream dropped"))
+        });
+        self.raw(sse_response(Body::from_stream(prefix.chain(abort))));
         release
     }
 
+    pub fn sse(self, chunks: Vec<String>) {
+        self.raw(sse_response(Body::from_stream(futures_util::stream::iter(
+            chunks.into_iter().map(Ok::<_, std::io::Error>),
+        ))));
+    }
+
     pub fn too_many_requests(self) {
+        self.http_error(StatusCode::TOO_MANY_REQUESTS, &[("retry-after", "0")]);
+    }
+
+    pub fn http_error(self, status: StatusCode, headers: &[(&str, &str)]) {
+        let mut response = Response::builder()
+            .status(status)
+            .header(CONTENT_TYPE, "application/json");
+        for &(name, value) in headers {
+            response = response.header(name, value);
+        }
+        self.raw(
+            response
+                .body(Body::from(
+                    json!({"error":{"message":"scripted provider failure"}}).to_string(),
+                ))
+                .unwrap(),
+        );
+    }
+
+    fn raw(self, response: Response<Body>) {
+        self.send(ScriptedReply::Raw(response));
+    }
+
+    fn chat(self, delta: Value, truncated: bool) {
+        assert_eq!(self.path, "/chat/completions");
+        self.send(ScriptedReply::Chat { delta, truncated });
+    }
+
+    fn send(self, reply: ScriptedReply) {
         self.reply
-            .send(ScriptedReply::RateLimited)
+            .send(reply)
             .expect("provider request cancelled before its scripted response");
     }
 }
@@ -243,15 +227,42 @@ impl Drop for ScriptedProvider {
     }
 }
 
+fn chat_response(
+    delta: Value,
+    truncated: bool,
+    body: &Value,
+    summary: &Mutex<Summary>,
+) -> Response<Body> {
+    let prompt_tokens = estimate_tokens(body);
+    let completion_tokens = estimate_tokens(&delta);
+    let tool_calls = delta["tool_calls"].as_array().map_or(0, Vec::len) as u64;
+    let mut stats = summary.lock().unwrap();
+    stats.steps += 1;
+    stats.tool_calls += tool_calls;
+    stats.prompt_tokens += prompt_tokens;
+    stats.completion_tokens += completion_tokens;
+    drop(stats);
+    let usage = json!({"prompt_tokens": prompt_tokens, "completion_tokens": completion_tokens});
+    let finish_reason = if truncated {
+        "length"
+    } else if tool_calls > 0 {
+        "tool_calls"
+    } else {
+        "stop"
+    };
+    if body["stream"].as_bool() == Some(true) {
+        stream_response(delta, finish_reason, usage)
+    } else {
+        completion_response(delta, finish_reason, usage)
+    }
+}
+
 fn stream_response(delta: Value, finish_reason: &str, usage: Value) -> Response<Body> {
     let event = json!({
         "choices":[{"delta":delta,"finish_reason":finish_reason}],
         "usage":usage
     });
-    Response::builder()
-        .header(CONTENT_TYPE, "text/event-stream")
-        .body(Body::from(format!("data: {event}\n\ndata: [DONE]\n\n")))
-        .unwrap()
+    sse_response(Body::from(format!("data: {event}\n\ndata: [DONE]\n\n")))
 }
 
 fn completion_response(delta: Value, finish_reason: &str, usage: Value) -> Response<Body> {
@@ -264,30 +275,10 @@ fn completion_response(delta: Value, finish_reason: &str, usage: Value) -> Respo
         .unwrap()
 }
 
-fn dropped_response(delta: Value, release: oneshot::Receiver<()>) -> Response<Body> {
-    let event = json!({"choices":[{"delta":delta}]});
-    let line = format!("data: {event}\n\n");
+fn sse_response(body: Body) -> Response<Body> {
     Response::builder()
         .header(CONTENT_TYPE, "text/event-stream")
-        .body(Body::from_stream(futures_util::stream::unfold(
-            (0, Some(line), Some(release)),
-            |(step, line, release)| async move {
-                match step {
-                    0 => {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                        Some((Ok::<_, std::io::Error>(line.unwrap()), (1, None, release)))
-                    }
-                    1 => {
-                        let _ = release.unwrap().await;
-                        Some((
-                            Err(std::io::Error::other("scripted stream dropped")),
-                            (2, None, None),
-                        ))
-                    }
-                    _ => None,
-                }
-            },
-        )))
+        .body(body)
         .unwrap()
 }
 
