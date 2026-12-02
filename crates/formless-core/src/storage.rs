@@ -1966,14 +1966,6 @@ const MIGRATIONS: [(i64, MigrationStep); 83] = [
         c.execute_batch(
             "CREATE TRIGGER IF NOT EXISTS messages_transcript_revision_update
                AFTER UPDATE ON messages
-               WHEN OLD.id IS NOT NEW.id
-                 OR OLD.session_id IS NOT NEW.session_id
-                 OR OLD.seq IS NOT NEW.seq
-                 OR OLD.role IS NOT NEW.role
-                 OR OLD.content IS NOT NEW.content
-                 OR OLD.created_at IS NOT NEW.created_at
-                 OR OLD.meta IS NOT NEW.meta
-                 OR OLD.generated_by IS NOT NEW.generated_by
                BEGIN
                  UPDATE sessions SET transcript_mutation_revision = transcript_mutation_revision + 1
                   WHERE id = OLD.session_id;
