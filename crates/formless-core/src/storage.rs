@@ -984,8 +984,13 @@ pub(crate) struct SkillSummary {
 /// Columns for [`Store::row_skill`]: the row plus usage metrics.
 const SKILL_COLS: &str = "s.*,
   (SELECT COUNT(*) FROM skill_loads l WHERE l.skill_id=s.id) AS loads,
-  (SELECT COUNT(*) - COUNT(DISTINCT l.run_id) FROM skill_loads l
-     WHERE l.skill_id=s.id AND l.run_id IS NOT NULL AND l.run_id<>'') AS repeated_loads,
+  (SELECT COUNT(*) FROM skill_loads l
+     WHERE l.skill_id=s.id AND l.run_id IS NOT NULL AND l.run_id<>'')
+    - (SELECT COUNT(*) FROM (
+         SELECT l.session_id,l.run_id FROM skill_loads l
+         WHERE l.skill_id=s.id AND l.run_id IS NOT NULL AND l.run_id<>''
+         GROUP BY l.session_id,l.run_id
+       )) AS repeated_loads,
   (SELECT COUNT(DISTINCT NULLIF(l.run_id,'')) FROM skill_loads l WHERE l.skill_id=s.id) AS runs,
   (SELECT COUNT(DISTINCT l.run_id) FROM skill_loads l JOIN runs r ON r.id=l.run_id
      WHERE l.skill_id=s.id AND r.status='completed' AND r.followup='') AS runs_completed";
@@ -7598,8 +7603,8 @@ impl Store {
             false
         } else {
             self.conn.query_row(
-                "SELECT EXISTS(SELECT 1 FROM skill_loads l JOIN skills s ON s.id=l.skill_id WHERE s.name=?1 AND l.run_id=?2)",
-                params![name, run_id],
+                "SELECT EXISTS(SELECT 1 FROM skill_loads l JOIN skills s ON s.id=l.skill_id WHERE s.name=?1 AND l.session_id=?2 AND l.run_id=?3)",
+                params![name, session_id, run_id],
                 |row| row.get(0),
             )?
         };

@@ -771,8 +771,39 @@ async fn oversized_skill_body_is_warned_capped_pageable_and_deduplicated_per_run
     assert_eq!(repeated["version"], 1);
     assert_eq!(repeated["files"], serde_json::json!(["reference.md"]));
     assert!(repeated.get("instructions").is_none());
+
+    let child_session = store.create_session(None).unwrap().id;
+    let child_first = daemon
+        .call_tool_direct(
+            &child_session,
+            "load_skill",
+            serde_json::json!({"name":"large-skill"}),
+        )
+        .await;
+    assert!(child_first.contains("stored as artifact"));
+    let child_artifact_id = child_first
+        .split_once("stored as artifact ")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap();
+    let child_artifact: serde_json::Value = serde_json::from_str(
+        &daemon
+            .call_tool_direct(
+                &child_session,
+                "read_artifact",
+                serde_json::json!({"id":child_artifact_id,"offset":0,"length":5000}),
+            )
+            .await,
+    )
+    .unwrap();
+    let child_payload: serde_json::Value =
+        serde_json::from_str(child_artifact["text"].as_str().unwrap()).unwrap();
+    assert_eq!(child_payload["instructions"], format!("{body}\n"));
+
     let metrics = store.get_skill("large-skill").unwrap().unwrap();
-    assert_eq!((metrics.loads, metrics.repeated_loads), (2, 1));
+    assert_eq!((metrics.loads, metrics.repeated_loads), (3, 1));
 
     let skill_file = daemon
         .call_tool_direct(
@@ -848,7 +879,7 @@ async fn oversized_skill_body_is_warned_capped_pageable_and_deduplicated_per_run
     assert!(note.content.contains("stored as artifact"));
     assert!(!note.content.contains(tail));
     let metrics = store.get_skill("large-skill").unwrap().unwrap();
-    assert_eq!((metrics.loads, metrics.repeated_loads), (3, 1));
+    assert_eq!((metrics.loads, metrics.repeated_loads), (4, 1));
 }
 
 #[test]
