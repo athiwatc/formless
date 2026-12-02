@@ -187,6 +187,60 @@ fn mcp_parent_death_helper() {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "subprocess fixture, invoked explicitly by MCP integration tests"]
+fn fake_mcp_wrapper() {
+    let wrapper_pid_file = std::env::var("FL_PARENT_WRAPPER_PID_FILE").unwrap();
+    std::fs::write(wrapper_pid_file, std::process::id().to_string()).unwrap();
+    let mut server = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "fake_mcp_server", "--nocapture"])
+        .stdin(std::process::Stdio::inherit())
+        .stdout(std::process::Stdio::inherit())
+        .stderr(std::process::Stdio::inherit())
+        .spawn()
+        .unwrap();
+    let status = server.wait().unwrap();
+    std::process::exit(status.code().unwrap_or(1));
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "subprocess fixture, invoked explicitly by MCP integration tests"]
+fn mcp_wrapped_parent_death_helper() {
+    let ready = std::env::var("FL_PARENT_READY_FILE").unwrap();
+    let server_pid_file = std::env::var("FL_PARENT_SERVER_PID_FILE").unwrap();
+    let wrapper_pid_file = std::env::var("FL_PARENT_WRAPPER_PID_FILE").unwrap();
+    let paths = temp_paths("mcp-wrapped-parent-death-helper");
+    let (mut cfg, _) = fake_server(&paths);
+    let server = cfg.servers.get_mut("fake").unwrap();
+    server.args = vec![
+        "--ignored".into(),
+        "--exact".into(),
+        "fake_mcp_wrapper".into(),
+        "--nocapture".into(),
+    ];
+    server
+        .env
+        .insert("FL_PARENT_WRAPPER_PID_FILE".into(), wrapper_pid_file);
+    server
+        .env
+        .insert("FL_FAKE_PID_FILE".into(), server_pid_file);
+    server.env.insert("FL_FAKE_IGNORE_EOF".into(), "1".into());
+    let manager = Manager::default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime
+        .block_on(manager.connection(&paths, &cfg, "fake"))
+        .unwrap();
+    std::fs::write(ready, "ready").unwrap();
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
 #[cfg(unix)]
 fn process_is_running(pid: u32) -> bool {
     #[cfg(target_os = "linux")]
@@ -686,6 +740,79 @@ async fn mcp_stdio_child_dies_with_its_parent() {
         let _ = wait_for_process_exit(server_pid).await;
     }
     assert!(died, "MCP stdio child {server_pid} survived its parent");
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn mcp_stdio_server_behind_wrapper_survives_its_parent() {
+    let paths = temp_paths("mcp-wrapper-parent-death");
+    let ready = paths.data_dir.join("ready");
+    let wrapper_pid_file = paths.data_dir.join("wrapper.pid");
+    let server_pid_file = paths.data_dir.join("server.pid");
+    let mut parent = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "mcp_wrapped_parent_death_helper",
+            "--nocapture",
+        ])
+        .env("FL_PARENT_READY_FILE", &ready)
+        .env("FL_PARENT_WRAPPER_PID_FILE", &wrapper_pid_file)
+        .env("FL_PARENT_SERVER_PID_FILE", &server_pid_file)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let ready_result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !ready.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    let wrapper_pid = std::fs::read_to_string(&wrapper_pid_file)
+        .ok()
+        .and_then(|pid| pid.parse().ok());
+    let server_pid = std::fs::read_to_string(&server_pid_file)
+        .ok()
+        .and_then(|pid| pid.parse().ok());
+    if ready_result.is_err() || wrapper_pid.is_none() || server_pid.is_none() {
+        let _ = parent.kill();
+        let _ = parent.wait();
+        for pid in [wrapper_pid, server_pid].into_iter().flatten() {
+            kill_process(pid);
+            let _ = wait_for_process_exit(pid).await;
+        }
+        panic!("wrapped MCP parent fixture did not start");
+    }
+    let wrapper_pid = wrapper_pid.unwrap();
+    let server_pid = server_pid.unwrap();
+    assert_ne!(wrapper_pid, server_pid);
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+
+    let wrapper_died = wait_for_process_exit(wrapper_pid).await;
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    let server_survived = process_is_running(server_pid);
+    if !wrapper_died {
+        kill_process(wrapper_pid);
+        let _ = wait_for_process_exit(wrapper_pid).await;
+    }
+    if process_is_running(server_pid) {
+        kill_process(server_pid);
+    }
+    let server_cleaned = wait_for_process_exit(server_pid).await;
+    assert!(
+        wrapper_died,
+        "owned MCP wrapper {wrapper_pid} survived its parent"
+    );
+    assert!(
+        server_survived,
+        "wrapped MCP server {server_pid} was unexpectedly killed with its parent"
+    );
+    assert!(
+        server_cleaned,
+        "wrapped MCP server {server_pid} was not cleaned up"
+    );
 }
 
 /// End to end: the daemon lists a configured server's tools into the
