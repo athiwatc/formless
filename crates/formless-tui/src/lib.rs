@@ -21077,7 +21077,7 @@ mod tests {
                     "index": 1,
                     "count": 3
                 }
-            ]}
+            ], "more": false}
         }));
 
         let step = app.step.as_ref().expect("restored selected step");
