@@ -7406,7 +7406,8 @@ impl App {
         }
         let text = self.input.expanded();
         let has_input = !text.trim().is_empty();
-        let is_slash_command = !self.input.is_literal() && text.trim().starts_with('/');
+        let is_slash_command =
+            !self.input.is_literal() && self.editing_id.is_none() && text.trim().starts_with('/');
         let is_forget_confirmation =
             matches!(self.bulk.as_ref(), Some((BulkAction::Forget { .. }, _)));
         if has_input && !is_slash_command && !is_forget_confirmation {
@@ -33964,6 +33965,52 @@ mod tests {
         app.editing_id = None;
         assert!(app.forecast_input().edit_message_id.is_none());
     }
+
+    #[test]
+    fn forecast_is_requested_for_leading_space_slash_message_edits() {
+        let mut app = test_app();
+        let mut config = Config::default();
+        config.limits.forecast_confirm_usd = Some(0.0);
+        config.save(&app.paths).unwrap();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.editing_id = Some("message-1".into());
+        app.input.set(" /memory");
+
+        app.submit_chat(false);
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let Request::ForecastRun {
+            input,
+            for_send: true,
+        } = request.request
+        else {
+            panic!("slash-prefixed edit should be forecast before dispatch");
+        };
+        assert_eq!(input.edit_message_id.as_deref(), Some("message-1"));
+        assert_eq!(input.draft, "/memory");
+        assert_eq!(app.input.expanded(), " /memory");
+        assert_eq!(app.editing_id.as_deref(), Some("message-1"));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn forecast_is_skipped_for_actual_leading_space_slash_commands() {
+        let mut app = test_app();
+        let mut config = Config::default();
+        config.limits.forecast_confirm_usd = Some(0.0);
+        config.save(&app.paths).unwrap();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.input.set(" /memory");
+
+        app.submit_chat(false);
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(request.request, Request::ListMemories));
+        assert!(sent.try_recv().is_err());
+    }
+
     #[test]
     fn later_control_preparation_rejects_old_response_with_unchanged_composer() {
         let mut app = test_app();
