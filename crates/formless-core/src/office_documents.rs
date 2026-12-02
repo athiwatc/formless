@@ -194,15 +194,19 @@ fn extract_xml_text(xml: &str, format: Format) -> Result<String> {
                 Format::OpenDocument => match local_name {
                     "p" | "h" if !self_closing => paragraph_depth += 1,
                     "annotation" | "deletion" if !self_closing => odt_ignored_depth += 1,
-                    "s" if paragraph_depth > 0 => {
+                    "s" if paragraph_depth > 0 && odt_ignored_depth == 0 => {
                         let count = attribute(raw_tag, "c")
                             .and_then(|value| value.parse::<usize>().ok())
                             .unwrap_or(1)
                             .clamp(1, 100);
                         append_limited(&mut output, &" ".repeat(count))?;
                     }
-                    "tab" if paragraph_depth > 0 => append_limited(&mut output, "\t")?,
-                    "line-break" if paragraph_depth > 0 => append_limited(&mut output, "\n")?,
+                    "tab" if paragraph_depth > 0 && odt_ignored_depth == 0 => {
+                        append_limited(&mut output, "\t")?
+                    }
+                    "line-break" if paragraph_depth > 0 && odt_ignored_depth == 0 => {
+                        append_limited(&mut output, "\n")?
+                    }
                     _ => {}
                 },
             }
@@ -544,7 +548,7 @@ mod tests {
     fn odt_annotations_and_tracked_deletions_are_not_main_text() {
         let bytes = package(
             "content.xml",
-            r#"<office:document-content><text:p>Keep <text:span>this</text:span></text:p><office:annotation><text:p>comment noise</text:p></office:annotation><text:tracked-changes><text:changed-region><text:deletion><text:p>deleted noise</text:p></text:deletion></text:changed-region></text:tracked-changes><text:p>and this</text:p></office:document-content>"#,
+            r#"<office:document-content><text:p>Keep <text:span>this</text:span><office:annotation><text:s text:c="2"/><text:tab/><text:line-break/><text:p>inline comment noise</text:p></office:annotation></text:p><office:annotation><text:p>sibling comment noise</text:p></office:annotation><text:tracked-changes><text:changed-region><text:deletion><text:p>deleted noise</text:p></text:deletion></text:changed-region></text:tracked-changes><text:p>and this</text:p></office:document-content>"#,
         );
         assert_eq!(
             extract("fixture.odt", &bytes).unwrap().as_deref(),
