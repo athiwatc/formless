@@ -10,7 +10,7 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{oneshot, Mutex};
+use tokio::sync::{oneshot, Mutex, RwLock};
 
 use crate::config::{McpCfg, McpServerCfg};
 use crate::{Paths, Store};
@@ -118,6 +118,38 @@ mod postgres_env_tests {
 
 type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>;
 
+#[derive(Default)]
+struct HttpSession {
+    id: Option<String>,
+    generation: u64,
+}
+
+#[derive(Debug)]
+struct HttpSessionExpired {
+    generation: u64,
+}
+
+impl std::fmt::Display for HttpSessionExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Streamable HTTP session expired")
+    }
+}
+
+impl std::error::Error for HttpSessionExpired {}
+
+struct SessionRecoveryGuard<'a> {
+    alive: &'a AtomicBool,
+    completed: bool,
+}
+
+impl Drop for SessionRecoveryGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.alive.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 /// How messages reach the server.
 enum Io {
     /// A child process: newline-delimited JSON-RPC on stdin/stdout.
@@ -131,7 +163,8 @@ enum Io {
         client: reqwest::Client,
         url: String,
         headers: Vec<(String, String)>,
-        session: StdMutex<Option<String>>,
+        session: StdMutex<HttpSession>,
+        session_gate: RwLock<()>,
         /// For OAuth tokens (`formless mcp login`): (paths, server name).
         auth: (Paths, String),
     },
@@ -154,6 +187,14 @@ pub struct Connection {
     last_used: AtomicU64,
     /// Set when the server announces `notifications/tools/list_changed`.
     pub tools_changed: Arc<AtomicBool>,
+}
+
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {"name": "formless", "version": env!("CARGO_PKG_VERSION")}
+    })
 }
 
 fn now_secs() -> u64 {
@@ -239,15 +280,7 @@ impl Connection {
     }
 
     async fn initialize(self: &Arc<Self>) -> Result<()> {
-        self.request(
-            "initialize",
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "formless", "version": env!("CARGO_PKG_VERSION")}
-            }),
-        )
-        .await?;
+        self.request("initialize", initialize_params()).await?;
         self.notify("notifications/initialized", json!({})).await
     }
 
@@ -342,7 +375,8 @@ impl Connection {
                 client: reqwest::Client::new(),
                 url: cfg.url.clone(),
                 headers: cfg.headers.clone().into_iter().collect(),
-                session: StdMutex::new(None),
+                session: StdMutex::new(HttpSession::default()),
+                session_gate: RwLock::new(()),
                 auth: (paths.clone(), name.to_string()),
             },
             Default::default(),
@@ -454,12 +488,24 @@ impl Connection {
     /// Streamable HTTP: POST one message; with `want`, read its answer
     /// from the JSON or SSE body. 429/5xx are retried with jittered backoff.
     async fn http_post(&self, msg: &Value, want: Option<u64>) -> Result<Option<Value>> {
+        let Io::Http { session_gate, .. } = &self.io else {
+            return Err(anyhow!("not an HTTP connection"));
+        };
+        let _session_gate = session_gate.read().await;
+        if !self.is_alive() {
+            return Err(anyhow!("MCP server is not running"));
+        }
+        self.http_post_inner(msg, want).await
+    }
+
+    async fn http_post_inner(&self, msg: &Value, want: Option<u64>) -> Result<Option<Value>> {
         let Io::Http {
             client,
             url,
             headers,
             session,
             auth: (paths, server),
+            ..
         } = &self.io
         else {
             return Err(anyhow!("not an HTTP connection"));
@@ -476,12 +522,16 @@ impl Connection {
         };
         let mut refreshed = false;
         let mut attempt = 0u32;
+        let (session_id, session_generation) = {
+            let session = session.locked();
+            (session.id.clone(), session.generation)
+        };
         let resp = loop {
             let mut req = with_headers(client.post(url), headers)
                 .header("accept", "application/json, text/event-stream")
                 .header("mcp-protocol-version", PROTOCOL_VERSION)
                 .json(msg);
-            if let Some(id) = session.locked().clone() {
+            if let Some(id) = &session_id {
                 req = req.header("mcp-session-id", id);
             }
             if let Some(token) = &bearer {
@@ -508,6 +558,12 @@ impl Connection {
                 attempt += 1;
                 continue;
             }
+            if status == 404 && session_id.is_some() {
+                return Err(HttpSessionExpired {
+                    generation: session_generation,
+                }
+                .into());
+            }
             // Servers without Streamable HTTP reject the initialize POST.
             if msg["method"] == "initialize" && matches!(status, 404 | 405) {
                 return Err(anyhow!("server speaks the legacy HTTP+SSE transport"));
@@ -519,7 +575,17 @@ impl Connection {
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
         {
-            *session.locked() = Some(id.to_string());
+            let mut session = session.locked();
+            if !self.is_alive() {
+                session.id = None;
+                session.generation = session.generation.wrapping_add(1);
+                drop(session);
+                self.schedule_http_session_delete(id.to_string());
+            } else if session.generation == session_generation && session.id.as_deref() != Some(id)
+            {
+                session.id = Some(id.to_string());
+                session.generation = session.generation.wrapping_add(1);
+            }
         }
         let Some(want) = want else {
             return Ok(None);
@@ -543,7 +609,7 @@ impl Connection {
             if m["id"].as_u64() == Some(want) && m.get("method").is_none() {
                 answer = Some(m);
             } else if let Some(reply) = route(&m, &self.pending, &self.tools_changed) {
-                let _ = Box::pin(self.http_post(&reply, None)).await;
+                let _ = Box::pin(self.http_post_inner(&reply, None)).await;
             }
         }
         Ok(answer)
@@ -552,6 +618,105 @@ impl Connection {
     async fn notify(&self, method: &str, params: Value) -> Result<()> {
         self.write(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
             .await
+    }
+
+    async fn recover_http_session(self: &Arc<Self>, expired_generation: u64) -> Result<()> {
+        let Io::Http {
+            session,
+            session_gate,
+            ..
+        } = &self.io
+        else {
+            return Err(anyhow!("not an HTTP connection"));
+        };
+        let _recovery = session_gate.write().await;
+        if !self.is_alive() {
+            return Err(anyhow!("MCP server is not running"));
+        }
+        let should_initialize = {
+            let mut session = session.locked();
+            if session.generation == expired_generation {
+                session.id = None;
+                session.generation = session.generation.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if should_initialize {
+            let mut recovery = SessionRecoveryGuard {
+                alive: &self.alive,
+                completed: false,
+            };
+            if let Err(error) = self.initialize_http_session_inner().await {
+                return Err(error).context("reinitialize expired Streamable HTTP session");
+            }
+            if !self.is_alive() {
+                self.stop_http_session();
+                return Err(anyhow!("MCP server is not running"));
+            }
+            recovery.completed = true;
+        }
+        Ok(())
+    }
+
+    async fn initialize_http_session_inner(&self) -> Result<()> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": initialize_params(),
+        });
+        let reply = self
+            .http_post_inner(&msg, Some(id))
+            .await?
+            .context("the server sent no answer")?;
+        if let Some(error) = reply.get("error") {
+            return Err(anyhow!(
+                "{}",
+                error["message"].as_str().unwrap_or("MCP error")
+            ));
+        }
+        self.http_post_inner(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+                "params": {},
+            }),
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn http_request(self: &Arc<Self>, msg: &Value, id: u64) -> Result<Option<Value>> {
+        match self.http_post(msg, Some(id)).await {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                let Some(expired) = error.downcast_ref::<HttpSessionExpired>() else {
+                    return Err(error);
+                };
+                self.recover_http_session(expired.generation).await?;
+                match self.http_post(msg, Some(id)).await {
+                    Err(error) => {
+                        if let Some(expired) = error.downcast_ref::<HttpSessionExpired>() {
+                            self.mark_expired_http_session_dead(expired.generation);
+                        }
+                        Err(error)
+                    }
+                    response => response,
+                }
+            }
+        }
+    }
+
+    fn mark_expired_http_session_dead(&self, generation: u64) {
+        if let Io::Http { session, .. } = &self.io {
+            if session.locked().generation == generation {
+                self.alive.store(false, Ordering::SeqCst);
+            }
+        }
     }
 
     /// Send a request and wait for its answer. Dropping the future (the
@@ -582,7 +747,7 @@ impl Connection {
         let mut guard = CancelOnDrop(Some((self.clone(), id)));
         let answer = if let Io::Http { .. } = self.io {
             let reply = self
-                .http_post(&msg, Some(id))
+                .http_request(&msg, id)
                 .await?
                 .context("the server sent no answer")?;
             match reply.get("error") {
@@ -645,7 +810,73 @@ impl Connection {
         }
     }
 
-    /// Stop the server: kill a stdio process group, close an event stream.
+    fn stop_http_session(&self) {
+        let session_id = if let Io::Http { session, .. } = &self.io {
+            let mut session = session.locked();
+            session.generation = session.generation.wrapping_add(1);
+            session.id.take()
+        } else {
+            None
+        };
+        let Some(session_id) = session_id else {
+            return;
+        };
+        self.schedule_http_session_delete(session_id);
+    }
+
+    fn schedule_http_session_delete(&self, session_id: String) {
+        let Io::Http {
+            client,
+            url,
+            headers,
+            auth: (paths, server),
+            ..
+        } = &self.io
+        else {
+            return;
+        };
+        let (client, url, headers, paths, server) = (
+            client.clone(),
+            url.clone(),
+            headers.clone(),
+            paths.clone(),
+            server.clone(),
+        );
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(async move {
+                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async move {
+                    let fixed_auth = headers
+                        .iter()
+                        .any(|(key, _)| key.eq_ignore_ascii_case("authorization"));
+                    let bearer = if fixed_auth {
+                        None
+                    } else {
+                        crate::mcp_auth::bearer(&paths, &server, &url)
+                            .await
+                            .ok()
+                            .flatten()
+                    };
+                    let mut request = with_headers(client.delete(&url), &headers)
+                        .header("mcp-session-id", session_id)
+                        .header("mcp-protocol-version", PROTOCOL_VERSION);
+                    if let Some(token) = bearer {
+                        request = request.bearer_auth(token);
+                    }
+                    match request.send().await {
+                        Ok(response)
+                            if response.status().is_success()
+                                || response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+                        }
+                        _ => {}
+                    }
+                })
+                .await;
+            });
+        }
+    }
+
+    /// Stop the server: kill a stdio process group, close an event stream,
+    /// or terminate an HTTP session best-effort.
     pub fn stop(&self) {
         self.alive.store(false, Ordering::SeqCst);
         match &self.io {
@@ -665,7 +896,7 @@ impl Connection {
                 }
             }
             Io::LegacySse { reader, .. } => reader.abort(),
-            Io::Http { .. } => {}
+            Io::Http { .. } => self.stop_http_session(),
         }
     }
 }

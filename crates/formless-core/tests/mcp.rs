@@ -543,6 +543,651 @@ async fn streamable_http_servers_work() {
     assert_eq!(call_result(&r).unwrap(), json!("over http"), "503 retried");
 }
 
+#[tokio::test]
+async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Json, Router,
+    };
+    use std::sync::{Arc, Mutex};
+    use tokio::time::{sleep, timeout, Duration};
+
+    #[derive(Default)]
+    struct Fixture {
+        initializations: usize,
+        initialized: usize,
+        calls: Vec<(String, String)>,
+        deleted: Vec<String>,
+    }
+
+    let fixture = Arc::new(Mutex::new(Fixture::default()));
+    let post_fixture = fixture.clone();
+    let delete_fixture = fixture.clone();
+    let app = Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap, Json(msg): Json<Value>| {
+            let fixture = post_fixture.clone();
+            async move {
+                let method = msg["method"].as_str().unwrap_or_default();
+                if method == "initialize" {
+                    assert!(headers.get("mcp-session-id").is_none());
+                    let mut state = fixture.lock().unwrap();
+                    state.initializations += 1;
+                    let session = format!("sess-{}", state.initializations);
+                    drop(state);
+                    let reply = answer(&msg["id"], method, &msg["params"]);
+                    return ([("mcp-session-id", session.as_str())], Json(reply)).into_response();
+                }
+                let session = headers
+                    .get("mcp-session-id")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                if method == "notifications/initialized" {
+                    let mut state = fixture.lock().unwrap();
+                    assert_eq!(session, format!("sess-{}", state.initializations));
+                    state.initialized += 1;
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                if method == "tools/call" {
+                    let text = msg["params"]["arguments"]["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    let expired = match text.as_str() {
+                        "recover" => session == "sess-1",
+                        "fail" => true,
+                        _ => false,
+                    };
+                    fixture
+                        .lock()
+                        .unwrap()
+                        .calls
+                        .push((text.clone(), session.clone()));
+                    if expired {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    let reply = answer(&msg["id"], method, &msg["params"]);
+                    return ([("mcp-session-id", session.as_str())], Json(reply)).into_response();
+                }
+                StatusCode::NOT_FOUND.into_response()
+            }
+        })
+        .delete(move |headers: HeaderMap| {
+            let fixture = delete_fixture.clone();
+            async move {
+                let session = headers
+                    .get("mcp-session-id")
+                    .unwrap()
+                    .to_str()
+                    .unwrap()
+                    .to_string();
+                fixture.lock().unwrap().deleted.push(session);
+                StatusCode::METHOD_NOT_ALLOWED
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = McpCfg {
+        servers: [(
+            "web".to_string(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let paths = temp_paths("mcp-http-session-recovery");
+    let mcp = Manager::default();
+
+    let recovered = mcp
+        .call(&paths, &cfg, "web", "echo", json!({"text": "recover"}))
+        .await
+        .unwrap();
+    assert_eq!(call_result(&recovered).unwrap(), json!("recover"));
+
+    let error = mcp
+        .call(&paths, &cfg, "web", "echo", json!({"text": "fail"}))
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("Streamable HTTP session expired"));
+    assert!(!mcp.is_running("web").await);
+
+    let restarted = mcp
+        .call(&paths, &cfg, "web", "echo", json!({"text": "after"}))
+        .await
+        .unwrap();
+    assert_eq!(call_result(&restarted).unwrap(), json!("after"));
+    {
+        let state = fixture.lock().unwrap();
+        assert_eq!(state.initializations, 4);
+        assert_eq!(state.initialized, 4);
+        assert_eq!(
+            state.calls,
+            [
+                ("recover".into(), "sess-1".into()),
+                ("recover".into(), "sess-2".into()),
+                ("fail".into(), "sess-2".into()),
+                ("fail".into(), "sess-3".into()),
+                ("after".into(), "sess-4".into()),
+            ]
+        );
+    }
+
+    mcp.stop("web").await;
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if fixture
+                .lock()
+                .unwrap()
+                .deleted
+                .iter()
+                .any(|id| id == "sess-4")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("stop sends DELETE with the active session id");
+
+    let dropped_manager = Manager::default();
+    dropped_manager
+        .connection(&paths, &cfg, "web")
+        .await
+        .unwrap();
+    drop(dropped_manager);
+    timeout(Duration::from_secs(1), async {
+        loop {
+            if fixture
+                .lock()
+                .unwrap()
+                .deleted
+                .iter()
+                .any(|id| id == "sess-5")
+            {
+                break;
+            }
+            sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("dropping a manager sends DELETE with its active session id");
+    server.abort();
+}
+
+#[tokio::test]
+async fn streamable_http_serializes_concurrent_expiry_recovery() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Json, Router,
+    };
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::{oneshot, Notify};
+    use tokio::time::{sleep, timeout, Duration};
+
+    #[derive(Default)]
+    struct Fixture {
+        initializations: usize,
+        initialized: usize,
+        expired_calls: usize,
+        calls: Vec<(String, Option<String>)>,
+        events: Vec<String>,
+    }
+
+    let fixture = Arc::new(Mutex::new(Fixture::default()));
+    let old_calls_seen = Arc::new(Notify::new());
+    let recovery_started = Arc::new(Notify::new());
+    let release_recovery = Arc::new(Notify::new());
+    let ordinary_seen = Arc::new(Notify::new());
+    let post_fixture = fixture.clone();
+    let post_old_calls_seen = old_calls_seen.clone();
+    let post_recovery_started = recovery_started.clone();
+    let post_release_recovery = release_recovery.clone();
+    let post_ordinary_seen = ordinary_seen.clone();
+    let app = Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap, Json(msg): Json<Value>| {
+            let fixture = post_fixture.clone();
+            let old_calls_seen = post_old_calls_seen.clone();
+            let recovery_started = post_recovery_started.clone();
+            let release_recovery = post_release_recovery.clone();
+            let ordinary_seen = post_ordinary_seen.clone();
+            async move {
+                let method = msg["method"].as_str().unwrap_or_default();
+                if method == "initialize" {
+                    let (session, should_wait) = {
+                        let mut state = fixture.lock().unwrap();
+                        state.initializations += 1;
+                        let session = format!("sess-{}", state.initializations);
+                        state.events.push(format!("initialize:{session}"));
+                        (session, state.initializations == 2)
+                    };
+                    if should_wait {
+                        recovery_started.notify_one();
+                        release_recovery.notified().await;
+                    }
+                    let reply = answer(&msg["id"], method, &msg["params"]);
+                    return ([("mcp-session-id", session.as_str())], Json(reply)).into_response();
+                }
+                let session = headers
+                    .get("mcp-session-id")
+                    .and_then(|value| value.to_str().ok())
+                    .map(str::to_string);
+                if method == "notifications/initialized" {
+                    let mut state = fixture.lock().unwrap();
+                    assert_eq!(
+                        session.as_deref(),
+                        Some(format!("sess-{}", state.initializations).as_str())
+                    );
+                    state.initialized += 1;
+                    state
+                        .events
+                        .push(format!("initialized:{}", session.as_deref().unwrap()));
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                if method == "tools/call" {
+                    let text = msg["params"]["arguments"]["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    if text == "ordinary" {
+                        ordinary_seen.notify_one();
+                    }
+                    let signal_old_calls = {
+                        let mut state = fixture.lock().unwrap();
+                        state.events.push(format!(
+                            "call:{text}:{}",
+                            session.as_deref().unwrap_or("<none>")
+                        ));
+                        state.calls.push((text.clone(), session.clone()));
+                        if matches!(text.as_str(), "first" | "second")
+                            && session.as_deref() == Some("sess-1")
+                        {
+                            state.expired_calls += 1;
+                            state.expired_calls == 2
+                        } else {
+                            false
+                        }
+                    };
+                    if signal_old_calls {
+                        old_calls_seen.notify_one();
+                    }
+                    if matches!(text.as_str(), "first" | "second")
+                        && session.as_deref() == Some("sess-1")
+                    {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    let reply = answer(&msg["id"], method, &msg["params"]);
+                    return match session {
+                        Some(session) => {
+                            ([("mcp-session-id", session.as_str())], Json(reply)).into_response()
+                        }
+                        None => Json(reply).into_response(),
+                    };
+                }
+                StatusCode::ACCEPTED.into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = McpCfg {
+        servers: [(
+            "web".to_string(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let paths = temp_paths("mcp-http-concurrent-recovery");
+    let manager = Manager::default();
+    let connection = manager.connection(&paths, &cfg, "web").await.unwrap();
+
+    let first_connection = connection.clone();
+    let first = tokio::spawn(async move {
+        first_connection
+            .request(
+                "tools/call",
+                json!({"name":"echo", "arguments":{"text":"first"}}),
+            )
+            .await
+    });
+    let second_connection = connection.clone();
+    let second = tokio::spawn(async move {
+        second_connection
+            .request(
+                "tools/call",
+                json!({"name":"echo", "arguments":{"text":"second"}}),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(2), old_calls_seen.notified())
+        .await
+        .expect("both old-session requests reached the fixture");
+    timeout(Duration::from_secs(2), recovery_started.notified())
+        .await
+        .expect("one request starts the shared recovery handshake");
+
+    let ordinary_connection = connection.clone();
+    let (ordinary_started_tx, ordinary_started_rx) = oneshot::channel();
+    let ordinary = tokio::spawn(async move {
+        let _ = ordinary_started_tx.send(());
+        ordinary_connection
+            .request(
+                "tools/call",
+                json!({"name":"echo", "arguments":{"text":"ordinary"}}),
+            )
+            .await
+    });
+    ordinary_started_rx.await.unwrap();
+    sleep(Duration::from_millis(50)).await;
+    assert!(timeout(Duration::from_millis(50), ordinary_seen.notified())
+        .await
+        .is_err());
+    {
+        let state = fixture.lock().unwrap();
+        assert_eq!(state.initializations, 2);
+        assert_eq!(state.initialized, 1);
+        assert_eq!(
+            state.calls.len(),
+            2,
+            "ordinary traffic waits for initialized"
+        );
+        assert!(state
+            .calls
+            .iter()
+            .all(|(_, session)| session.as_deref() == Some("sess-1")));
+    }
+
+    release_recovery.notify_one();
+    first.await.unwrap().unwrap();
+    second.await.unwrap().unwrap();
+    ordinary.await.unwrap().unwrap();
+    {
+        let state = fixture.lock().unwrap();
+        assert_eq!(
+            state.initializations, 2,
+            "concurrent 404s share one handshake"
+        );
+        assert_eq!(state.initialized, 2);
+        assert_eq!(state.calls.len(), 5);
+        assert_eq!(
+            state
+                .calls
+                .iter()
+                .filter(|(_, session)| session.as_deref() == Some("sess-1"))
+                .count(),
+            2
+        );
+        assert!(state
+            .calls
+            .iter()
+            .all(|(_, session)| matches!(session.as_deref(), Some("sess-1" | "sess-2"))));
+        let initialized = state
+            .events
+            .iter()
+            .position(|event| event == "initialized:sess-2")
+            .unwrap();
+        assert!(state
+            .events
+            .iter()
+            .skip(initialized + 1)
+            .all(|event| { !event.starts_with("call:") || event.ends_with(":sess-2") }));
+    }
+    manager.stop("web").await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn streamable_http_does_not_replay_ambiguous_transport_failures() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Json, Router,
+    };
+    use std::sync::{Arc, Mutex};
+
+    #[derive(Default)]
+    struct Fixture {
+        initializations: usize,
+        calls: Vec<String>,
+    }
+
+    let fixture = Arc::new(Mutex::new(Fixture::default()));
+    let post_fixture = fixture.clone();
+    let app = Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap, Json(msg): Json<Value>| {
+            let fixture = post_fixture.clone();
+            async move {
+                let method = msg["method"].as_str().unwrap_or_default();
+                if method == "initialize" {
+                    let session = {
+                        let mut state = fixture.lock().unwrap();
+                        state.initializations += 1;
+                        format!("sess-{}", state.initializations)
+                    };
+                    let reply = answer(&msg["id"], method, &msg["params"]);
+                    return ([("mcp-session-id", session.as_str())], Json(reply)).into_response();
+                }
+                if method == "notifications/initialized" || method == "notifications/cancelled" {
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                if method == "tools/call" {
+                    let session = headers
+                        .get("mcp-session-id")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default();
+                    let text = msg["params"]["arguments"]["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    fixture.lock().unwrap().calls.push(text.clone());
+                    if text == "ambiguous" && session == "sess-1" {
+                        let body = futures_util::stream::iter(vec![
+                            Ok::<_, std::io::Error>("{".to_string()),
+                            Err(std::io::Error::other("synthetic interrupted response body")),
+                        ]);
+                        return (
+                            [
+                                ("content-type", "application/json"),
+                                ("mcp-session-id", session),
+                            ],
+                            axum::body::Body::from_stream(body),
+                        )
+                            .into_response();
+                    }
+                    return Json(answer(&msg["id"], method, &msg["params"])).into_response();
+                }
+                StatusCode::ACCEPTED.into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = McpCfg {
+        servers: [(
+            "web".to_string(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let paths = temp_paths("mcp-http-ambiguous-failure");
+    let manager = Manager::default();
+    let connection = manager.connection(&paths, &cfg, "web").await.unwrap();
+    let error = connection
+        .request(
+            "tools/call",
+            json!({"name":"echo", "arguments":{"text":"ambiguous"}}),
+        )
+        .await
+        .unwrap_err();
+    assert!(!format!("{error:#}").contains("Streamable HTTP session expired"));
+    assert_eq!(fixture.lock().unwrap().calls, ["ambiguous"]);
+    manager.stop("web").await;
+    server.abort();
+}
+
+#[tokio::test]
+async fn streamable_http_failed_or_cancelled_recovery_marks_connection_dead() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Json, Router,
+    };
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+    use tokio::time::{timeout, Duration};
+
+    #[derive(Default)]
+    struct Fixture {
+        initializations: usize,
+        calls: Vec<(String, String)>,
+    }
+
+    let fixture = Arc::new(Mutex::new(Fixture::default()));
+    let recovery_started = Arc::new(Notify::new());
+    let hold_recovery = Arc::new(Notify::new());
+    let post_fixture = fixture.clone();
+    let post_recovery_started = recovery_started.clone();
+    let post_hold_recovery = hold_recovery.clone();
+    let app = Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap, Json(msg): Json<Value>| {
+            let fixture = post_fixture.clone();
+            let recovery_started = post_recovery_started.clone();
+            let hold_recovery = post_hold_recovery.clone();
+            async move {
+                let method = msg["method"].as_str().unwrap_or_default();
+                if method == "initialize" {
+                    let (count, session) = {
+                        let mut state = fixture.lock().unwrap();
+                        state.initializations += 1;
+                        let count = state.initializations;
+                        (count, format!("sess-{count}"))
+                    };
+                    if count == 2 {
+                        return StatusCode::BAD_REQUEST.into_response();
+                    }
+                    if count == 4 {
+                        recovery_started.notify_one();
+                        hold_recovery.notified().await;
+                    }
+                    let reply = answer(&msg["id"], method, &msg["params"]);
+                    return ([("mcp-session-id", session.as_str())], Json(reply)).into_response();
+                }
+                if method == "notifications/initialized" || method == "notifications/cancelled" {
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                if method == "tools/call" {
+                    let session = headers
+                        .get("mcp-session-id")
+                        .and_then(|value| value.to_str().ok())
+                        .unwrap_or_default()
+                        .to_string();
+                    let text = msg["params"]["arguments"]["text"]
+                        .as_str()
+                        .unwrap()
+                        .to_string();
+                    fixture
+                        .lock()
+                        .unwrap()
+                        .calls
+                        .push((text.clone(), session.clone()));
+                    if (text == "fail" && session == "sess-1")
+                        || (text == "cancel" && session == "sess-3")
+                    {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    return Json(answer(&msg["id"], method, &msg["params"])).into_response();
+                }
+                StatusCode::ACCEPTED.into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = McpCfg {
+        servers: [(
+            "web".to_string(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let paths = temp_paths("mcp-http-recovery-interruption");
+    let manager = Manager::default();
+    let failed = manager.connection(&paths, &cfg, "web").await.unwrap();
+    let error = failed
+        .request(
+            "tools/call",
+            json!({"name":"echo", "arguments":{"text":"fail"}}),
+        )
+        .await
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("reinitialize expired Streamable HTTP session"));
+    assert!(
+        !failed.is_alive(),
+        "failed initialization leaves a dead connection"
+    );
+
+    let cancelled = manager.connection(&paths, &cfg, "web").await.unwrap();
+    assert!(!Arc::ptr_eq(&failed, &cancelled));
+    let request_connection = cancelled.clone();
+    let request = tokio::spawn(async move {
+        request_connection
+            .request(
+                "tools/call",
+                json!({"name":"echo", "arguments":{"text":"cancel"}}),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(2), recovery_started.notified())
+        .await
+        .expect("cancel test reached the recovery initialize request");
+    request.abort();
+    assert!(request.await.unwrap_err().is_cancelled());
+    assert!(
+        !cancelled.is_alive(),
+        "cancelled initialization leaves a dead connection"
+    );
+    server.abort();
+}
+
 /// Legacy HTTP+SSE: answers arrive on the GET event stream after the
 /// `endpoint` event; messages are POSTed to the announced endpoint.
 #[tokio::test]

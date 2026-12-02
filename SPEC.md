@@ -2677,9 +2677,12 @@ None ship by default (principle 1).
 - **HTTP transport** (`transport = "http"`, `url`, static `headers`):
   Streamable HTTP (every message POSTed; the answer comes back as the JSON
   body or an SSE body; `Mcp-Session-Id` carried; 429/5xx retried with
-  jittered backoff), falling back to the legacy HTTP+SSE transport (GET
-  event stream announcing an `endpoint`) when the initialize POST is
-  refused with 404/405.
+  jittered backoff). A 404 for a request carrying a session ID causes one
+  fresh initialize/initialized handshake and one retry; ambiguous transport
+  failures are not replayed. Stopping or dropping a session sends a best-effort
+  DELETE with its session ID; 405 is accepted. The client falls back to the
+  legacy HTTP+SSE transport (GET event stream announcing an `endpoint`) when
+  the initialize POST is refused with 404/405.
 - **OAuth 2.1** for HTTP servers (`formless mcp login|logout <server>`):
   protected-resource metadata (from the 401's `WWW-Authenticate`, else the
   well-known URL) → authorization-server metadata → dynamic client
