@@ -2787,6 +2787,22 @@ impl Store {
         })
     }
 
+    /// Remove every Session and its owned artifacts from this stored profile.
+    pub fn delete_all_sessions(&self) -> Result<usize> {
+        let mut statement = self.conn.prepare("SELECT id FROM sessions ORDER BY id")?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut removed = 0;
+        for id in ids {
+            crate::artifacts::remove_for_session(self, &id)?;
+            if self.delete_session(&id)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
     pub(crate) fn read_transaction<T>(&self, action: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         if !self.conn.is_autocommit() {
             return action(self);

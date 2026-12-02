@@ -2965,6 +2965,22 @@ pub fn load_api_key(paths: &Paths) -> Option<String> {
     None
 }
 
+/// Read only credentials stored for this profile, without consulting process
+/// environment variables. Profile transfer operations must not copy an
+/// unrelated environment-provided key.
+pub fn stored_api_key(paths: &Paths) -> Option<String> {
+    read_secret_file(&paths.key_fallback_file())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            keyring::Entry::new(KEYRING_SERVICE, &keyring_user(paths))
+                .ok()
+                .and_then(|entry| entry.get_password().ok())
+                .map(|key| key.trim().to_string())
+                .filter(|key| !key.is_empty())
+        })
+}
+
 /// The API key of a named provider (SPEC §4.5): `FORMLESS_API_KEY_<NAME>`
 /// (upper-case, non-alphanumerics as `_`), else the file that
 /// `FORMLESS_API_KEY_<NAME>_FILE` names, else the keychain/0600 secret.
@@ -3381,6 +3397,21 @@ pub fn load_relay_secret(paths: &Paths) -> Option<String> {
         }
     }
     None
+}
+
+/// Read only this profile's persisted relay secret, without using the
+/// process-wide override.
+pub fn stored_relay_secret(paths: &Paths) -> Option<String> {
+    read_secret_file(&paths.relay_secret_file())
+        .map(|secret| secret.trim().to_string())
+        .filter(|secret| !secret.is_empty())
+        .or_else(|| {
+            keyring::Entry::new(KEYRING_SERVICE, &relay_keyring_user(paths))
+                .ok()
+                .and_then(|entry| entry.get_password().ok())
+                .map(|secret| secret.trim().to_string())
+                .filter(|secret| !secret.is_empty())
+        })
 }
 
 /// Load the pairing secret, generating and saving one on first use.
