@@ -2,6 +2,7 @@
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::main_topic_suggestions::{self, PROPOSE_TOPIC, READ_TOPIC_CONTEXT};
 use crate::storage::{RegistryToolSummary, Store};
@@ -905,10 +906,57 @@ fn tokens(s: &str) -> Vec<String> {
         .collect()
 }
 
+fn bm25_tokens(s: &str) -> Vec<String> {
+    fn append_script_bigrams(tokens: &mut Vec<String>, run: &mut Vec<&str>) {
+        tokens.extend(run.windows(2).map(|pair| format!("{}{}", pair[0], pair[1])));
+        run.clear();
+    }
+
+    fn is_spaceless_script(c: char) -> bool {
+        matches!(
+            c as u32,
+            0x0E00..=0x0E7F // Thai
+                | 0x0E80..=0x0EFF // Lao
+                | 0x1000..=0x109F // Myanmar
+                | 0x1780..=0x17FF // Khmer
+                | 0x1100..=0x11FF // Hangul Jamo
+                | 0x3040..=0x30FF // Hiragana and Katakana
+                | 0x31F0..=0x31FF // Katakana extensions
+                | 0x3130..=0x318F // Hangul compatibility Jamo
+                | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+                | 0x4E00..=0x9FFF // CJK Unified Ideographs
+                | 0xA960..=0xA97F // Hangul Jamo Extended-A
+                | 0xAC00..=0xD7FF // Hangul syllables and Extended-B
+                | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+                | 0xFF65..=0xFF9F // Halfwidth Katakana
+                | 0x20000..=0x323AF // CJK Unified Ideographs extensions
+        )
+    }
+
+    let mut out = Vec::new();
+    for token in tokens(s) {
+        out.push(token.clone());
+
+        let mut run = Vec::new();
+        for grapheme in UnicodeSegmentation::graphemes(token.as_str(), true) {
+            if grapheme.chars().any(is_spaceless_script) {
+                run.push(grapheme);
+            } else {
+                append_script_bigrams(&mut out, &mut run);
+            }
+        }
+        append_script_bigrams(&mut out, &mut run);
+    }
+    out
+}
+
 /// Loose word match: equal, or one is a prefix of the other (both at least
 /// 3 chars), so "files" finds "file" and "parse" finds "parser".
 fn word_match(a: &str, b: &str) -> bool {
-    a == b || (a.len() >= 3 && b.len() >= 3 && (a.starts_with(b) || b.starts_with(a)))
+    a == b
+        || (a.chars().count() >= 3
+            && b.chars().count() >= 3
+            && (a.starts_with(b) || b.starts_with(a)))
 }
 
 /// What a Tool's code depends on: the Tools it calls (`tools.call("x")`,
@@ -1053,11 +1101,11 @@ const SYNONYMS: &[&[&str]] = &[
 /// Lowercase, split, and strip common English suffixes so "files",
 /// "filed" and "filing" meet "file".
 fn stems(s: &str) -> Vec<String> {
-    tokens(s)
+    bm25_tokens(s)
         .into_iter()
         .map(|t| {
             for suffix in ["ing", "ies", "es", "ed", "s"] {
-                if t.len() > suffix.len() + 2 {
+                if t.chars().count() > suffix.chars().count() + 2 {
                     if let Some(stem) = t.strip_suffix(suffix) {
                         return if suffix == "ies" {
                             format!("{stem}y")
@@ -1782,6 +1830,49 @@ mod skeleton_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bm25_searches_thai_chinese_and_english_fixture_descriptions() {
+        let store = Store::open_in_memory().unwrap();
+        let capabilities = formless_runtime::Capabilities::default();
+        let add_tool = |name: &str, description: &str| {
+            store
+                .create_tool_version(
+                    name,
+                    description,
+                    "{}",
+                    "{}",
+                    "function run(input){}",
+                    &capabilities,
+                    64,
+                    "test",
+                )
+                .unwrap();
+        };
+        add_tool("thai_pdf_summary", "สรุปเนื้อหาจากไฟล์ PDF");
+        add_tool("chinese_page_summary", "读取并总结网页内容");
+        add_tool("english_report_downloader", "Download the latest report file");
+
+        for (query, expected_name) in [
+            ("สรุปไฟล์", "thai_pdf_summary"),
+            ("เนื้อหา", "thai_pdf_summary"),
+            ("总结网页", "chinese_page_summary"),
+            ("download report", "english_report_downloader"),
+        ] {
+            let results = search_tools_bm25(&store, query, 10).unwrap();
+            assert!(
+                results.iter().any(|tool| tool.name == expected_name),
+                "query {query:?} did not find {expected_name}: {results:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bm25_prefix_and_stemming_gates_count_characters() {
+        assert!(!word_match("ก", "กำลัง"));
+        assert!(word_match("file", "files"));
+        assert_eq!(stems("กs"), ["กs"]);
+    }
 
     #[test]
     fn ask_user_schema_accepts_plain_string_options() {
