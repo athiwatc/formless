@@ -123,34 +123,109 @@ function withPushRotations(mode, action) {
   });
 }
 
-function rememberPushRotation(previousEndpoint, endpoint) {
-  if (previousEndpoint && previousEndpoint === endpoint) return Promise.resolve();
-  return withPushRotations("readwrite", (store) => {
+let pushRotationMutationTail = Promise.resolve();
+function queuePushRotationMutation(action) {
+  const operation = pushRotationMutationTail.then(action, action);
+  pushRotationMutationTail = operation.catch(() => {});
+  return operation;
+}
+
+function newPushRotationRevision() { return crypto.randomUUID(); }
+
+function normalizePushRotation(record) {
+  if (!record) return null;
+  if (record.state && record.revision) return record;
+  if (typeof record.oldEndpoint !== "string") return null;
+  return {
+    state: record.newEndpoint ? "ready" : "pending",
+    relayEndpoint: record.oldEndpoint,
+    sourceEndpoint: record.oldEndpoint,
+    currentEndpoint: record.newEndpoint || null,
+    revision: newPushRotationRevision(),
+  };
+}
+
+function updatePushRotation(update) {
+  return withPushRotations("readwrite", (store, result) => {
     const request = store.get("pending");
     request.onsuccess = () => {
-      const pending = request.result;
-      const oldEndpoint = previousEndpoint
-        ? pending?.newEndpoint === previousEndpoint ? pending.oldEndpoint : previousEndpoint
-        : pending?.oldEndpoint;
-      if (oldEndpoint) store.put({ oldEndpoint, newEndpoint: endpoint || null }, "pending");
+      const current = normalizePushRotation(request.result);
+      const next = update(current);
+      if (next === undefined) { result(current); return; }
+      if (next === null) { store.delete("pending"); result(null); return; }
+      store.put(next, "pending");
+      result(next);
     };
   });
 }
 
 function readPushRotation() {
-  return withPushRotations("readonly", (store, result) => {
+  return withPushRotations("readwrite", (store, result) => {
     const request = store.get("pending");
-    request.onsuccess = () => result(request.result || null);
+    request.onsuccess = () => {
+      const record = normalizePushRotation(request.result);
+      if (record && !request.result?.state) store.put(record, "pending");
+      result(record);
+    };
+  });
+}
+
+function beginPushRotation(sourceEndpoint) {
+  if (typeof sourceEndpoint !== "string") return readPushRotation();
+  return updatePushRotation(current => {
+    if (current?.state === "disabled") return undefined;
+    const relayEndpoint = current && (
+      current.currentEndpoint === sourceEndpoint || current.sourceEndpoint === sourceEndpoint
+    ) ? current.relayEndpoint : sourceEndpoint;
+    return {
+      state: "pending",
+      relayEndpoint: relayEndpoint || sourceEndpoint,
+      sourceEndpoint,
+      currentEndpoint: null,
+      revision: newPushRotationRevision(),
+    };
+  });
+}
+
+function finishPushRotation(revision, endpoint) {
+  return updatePushRotation(current => {
+    if (current?.state !== "pending" || current.revision !== revision) return undefined;
+    return { ...current, state: "ready", currentEndpoint: endpoint };
+  });
+}
+
+function cancelPushRotation(endpoint) {
+  return updatePushRotation(current => ({
+    state: "disabled",
+    relayEndpoint: current?.relayEndpoint || endpoint || current?.sourceEndpoint || current?.currentEndpoint || null,
+    sourceEndpoint: current?.sourceEndpoint || endpoint || null,
+    currentEndpoint: current?.currentEndpoint || endpoint || null,
+    revision: newPushRotationRevision(),
+  }));
+}
+
+function completePushRotationCancellation() {
+  return updatePushRotation(current => current?.state === "disabled" ? {
+    state: "disabled",
+    relayEndpoint: null,
+    sourceEndpoint: null,
+    currentEndpoint: null,
+    revision: newPushRotationRevision(),
+  } : undefined);
+}
+
+function enablePushRotation(exceptClientId) {
+  return queuePushRotationMutation(async () => {
+    const current = await readPushRotation();
+    if (current?.state !== "disabled") return { enabled: true, record: current };
+    await updatePushRotation(record => record?.state === "disabled" && record.revision === current.revision ? null : undefined);
+    await notifyPushRotationEnabled(exceptClientId);
+    return { enabled: true, record: null };
   });
 }
 
 function clearPushRotation(endpoint) {
-  return withPushRotations("readwrite", store => {
-    const request = store.get("pending");
-    request.onsuccess = () => {
-      if (request.result?.newEndpoint === endpoint) store.delete("pending");
-    };
-  });
+  return updatePushRotation(current => current?.state === "ready" && current.currentEndpoint === endpoint ? null : undefined);
 }
 
 async function pushApplicationServerKey() {
@@ -161,71 +236,115 @@ async function pushApplicationServerKey() {
   return Uint8Array.from(decoded, character => character.charCodeAt(0));
 }
 
-async function notifyPushSubscriptionChanged(previousEndpoint) {
+async function notifyPushSubscriptionChanged() {
   const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   for (const client of clients) {
     if (client.type === "window" && new URL(client.url).origin === location.origin) {
-      client.postMessage({
-        type: "formless-push-subscription-changed",
-        ...(previousEndpoint ? { previousEndpoint } : {}),
-      });
+      client.postMessage({ type: "formless-push-subscription-changed" });
+    }
+  }
+}
+
+async function notifyPushRotationDisabled() {
+  const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  for (const client of clients) {
+    if (client.type === "window" && new URL(client.url).origin === location.origin) {
+      client.postMessage({ type: "formless-push-subscription-disabled" });
+    }
+  }
+}
+
+async function notifyPushRotationEnabled(exceptClientId) {
+  const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  for (const client of clients) {
+    if (client.type === "window" && client.id !== exceptClientId && new URL(client.url).origin === location.origin) {
+      client.postMessage({ type: "formless-push-subscription-enabled" });
     }
   }
 }
 
 async function restoreRotatedPushSubscription(event) {
-  let previousEndpoint = event.oldSubscription?.endpoint || null;
+  const oldEndpoint = event.oldSubscription?.endpoint || null;
+  let current = await self.registration.pushManager.getSubscription();
+  const record = await readPushRotation();
+  if (record?.state === "disabled") {
+    const optedOut = event.newSubscription || current;
+    if (optedOut) await optedOut.unsubscribe().catch(() => {});
+    return;
+  }
   let subscription = event.newSubscription;
-  if (!subscription) {
-    const current = await self.registration.pushManager.getSubscription();
-    if (current && (!event.oldSubscription || current.endpoint !== event.oldSubscription.endpoint)) {
-      subscription = current;
-    } else {
-      if (current) previousEndpoint ||= current.endpoint;
-      if (previousEndpoint) await rememberPushRotation(previousEndpoint, null);
-      let applicationServerKey;
-      try { applicationServerKey = await pushApplicationServerKey(); }
-      catch (_) {
-        await notifyPushSubscriptionChanged(previousEndpoint);
-        return;
-      }
-      if (!applicationServerKey) {
-        await notifyPushSubscriptionChanged(previousEndpoint);
-        return;
-      }
-      if (current) await current.unsubscribe();
-      subscription = await self.registration.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey,
-      });
+  if (!subscription && current && (!oldEndpoint || current.endpoint !== oldEndpoint)) subscription = current;
+  const sourceEndpoint = oldEndpoint || (subscription ? null : current?.endpoint) || null;
+  let rotation;
+  if (sourceEndpoint) {
+    rotation = await beginPushRotation(sourceEndpoint);
+    if (rotation?.state === "disabled") {
+      if (subscription) await subscription.unsubscribe().catch(() => {});
+      return;
     }
   }
+  if (!subscription) {
+    if (!sourceEndpoint) return;
+    let applicationServerKey;
+    try { applicationServerKey = await pushApplicationServerKey(); }
+    catch (_) { return; }
+    if (!applicationServerKey) return;
+    if (rotation?.revision && !await pushRotationIsPending(rotation.revision)) return;
+    if (current) await current.unsubscribe();
+    if (rotation?.revision && !await pushRotationIsPending(rotation.revision)) return;
+    subscription = await self.registration.pushManager.subscribe({
+      userVisibleOnly: true,
+      applicationServerKey,
+    });
+    if (!subscription) return;
+  }
   if (!subscription) return;
-  await rememberPushRotation(previousEndpoint, subscription.endpoint).catch(() => {});
-  await notifyPushSubscriptionChanged(previousEndpoint);
+  if (rotation?.revision) {
+    const completed = await finishPushRotation(rotation.revision, subscription.endpoint);
+    if (completed?.state !== "ready" || completed.currentEndpoint !== subscription.endpoint) {
+      await subscription.unsubscribe().catch(() => {});
+      return;
+    }
+  }
+  await notifyPushSubscriptionChanged();
+}
+
+async function pushRotationIsPending(revision) {
+  const record = await readPushRotation();
+  return record?.state === "pending" && record.revision === revision;
 }
 
 async function resumePendingPushRotation() {
   const pending = await readPushRotation();
-  if (!pending?.oldEndpoint) return pending;
+  if (pending?.state !== "pending") return pending;
   const current = await self.registration.pushManager.getSubscription();
-  if (current && current.endpoint !== pending.oldEndpoint) {
-    await rememberPushRotation(pending.oldEndpoint, current.endpoint);
+  if (current && current.endpoint !== pending.sourceEndpoint) {
+    const completed = await finishPushRotation(pending.revision, current.endpoint);
+    if (completed?.state === "ready" && completed.currentEndpoint === current.endpoint) await notifyPushSubscriptionChanged();
     return readPushRotation();
   }
-  const applicationServerKey = await pushApplicationServerKey();
-  if (!applicationServerKey) return pending;
+  let applicationServerKey;
+  try { applicationServerKey = await pushApplicationServerKey(); }
+  catch (_) { return readPushRotation(); }
+  if (!applicationServerKey) return readPushRotation();
+  if (!await pushRotationIsPending(pending.revision)) return readPushRotation();
   if (current) await current.unsubscribe();
+  if (!await pushRotationIsPending(pending.revision)) return readPushRotation();
   const subscription = await self.registration.pushManager.subscribe({
     userVisibleOnly: true,
     applicationServerKey,
   });
-  if (!subscription) return pending;
-  await rememberPushRotation(pending.oldEndpoint, subscription.endpoint);
-  return readPushRotation();
+  if (!subscription) return readPushRotation();
+  const completed = await finishPushRotation(pending.revision, subscription.endpoint);
+  if (completed?.state !== "ready" || completed.currentEndpoint !== subscription.endpoint) {
+    await subscription.unsubscribe().catch(() => {});
+    return readPushRotation();
+  }
+  await notifyPushSubscriptionChanged();
+  return completed;
 }
 self.addEventListener("pushsubscriptionchange", event => {
-  event.waitUntil(restoreRotatedPushSubscription(event).catch(() => {}));
+  event.waitUntil(queuePushRotationMutation(() => restoreRotatedPushSubscription(event)).catch(() => {}));
 });
 
 self.addEventListener("push", (e) => {
@@ -246,12 +365,39 @@ self.addEventListener("message", (e) => {
   if (message?.type === "formless-push-rotation-request") {
     const port = e.ports?.[0];
     if (!port) return;
-    e.waitUntil((async () => {
-      let record;
-      try { record = await resumePendingPushRotation(); }
-      catch (_) { record = await readPushRotation().catch(() => null); }
-      port.postMessage(record);
-    })());
+    e.waitUntil(queuePushRotationMutation(async () => {
+      try { return await resumePendingPushRotation(); }
+      catch (_) { return readPushRotation().catch(() => null); }
+    }).then(record => port.postMessage(record), () => port.postMessage(null)));
+    return;
+  }
+  if (message?.type === "formless-push-rotation-cancel") {
+    const port = e.ports?.[0];
+    if (!port) return;
+    e.waitUntil(cancelPushRotation(message.endpoint).then(
+      async record => {
+        await notifyPushRotationDisabled();
+        port.postMessage(record);
+      },
+      () => port.postMessage(null),
+    ));
+    return;
+  }
+  if (message?.type === "formless-push-rotation-cancel-complete") {
+    const port = e.ports?.[0];
+    e.waitUntil(completePushRotationCancellation().then(
+      record => port?.postMessage(record),
+      () => port?.postMessage(null),
+    ));
+    return;
+  }
+  if (message?.type === "formless-push-rotation-enable") {
+    const port = e.ports?.[0];
+    if (!port) return;
+    e.waitUntil(enablePushRotation(source.id).then(
+      result => port.postMessage(result),
+      () => port.postMessage({ enabled: false }),
+    ));
     return;
   }
   if (message?.type === "formless-push-rotation-ack") {
