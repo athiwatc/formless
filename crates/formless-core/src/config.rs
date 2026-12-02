@@ -2882,7 +2882,9 @@ impl Config {
         if self.daemon.log_keep > crate::logs::MAX_LOG_KEEP {
             anyhow::bail!("daemon.log_keep must be between 0 and 64");
         }
-        self.save_inner(paths, true)
+        let mut validated = self.clone();
+        validated.validate()?;
+        validated.save_inner(paths, true)
     }
 
     fn save_inner(&self, paths: &Paths, discard_setup_draft: bool) -> Result<()> {
