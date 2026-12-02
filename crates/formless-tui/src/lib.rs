@@ -7582,11 +7582,15 @@ impl App {
             self.notes.push(format!("{name} is larger than 20 MB"));
             return;
         }
+        let mime = formless_core::daemon::resolve_mime(None, &name, &bytes);
         let image = formless_core::daemon::guess_mime(&name).starts_with("image/");
         self.notes.push(format!(
             "attached {name} ({}); it goes with your next message · Backspace on an empty input removes it",
             size_text(bytes.len())
         ));
+        if let Some(warning) = formless_core::daemon::attachment_read_warning(&mime) {
+            self.notes.push(format!("{name}: {warning}"));
+        }
         if image && !self.vision_model() {
             self.notes.push(
                 "the current model may not read images (set provider.vision = true if it does); it will get a reference instead"
@@ -16593,7 +16597,7 @@ impl App {
                 }
                 match links::open_external(&url) {
                     Ok(()) => self.notes.push(format!("opening {url}")),
-                    Err(e) => self.notes.push(format!("couldn't open {url}: {e}")),
+                    Err(e) => self.notes.push(format!("couldn't open link: {e}")),
                 }
             }
             None => self
@@ -20935,6 +20939,10 @@ mod credential_env;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod render_snapshots {
+        include!("render_snapshots.rs");
+    }
 
     #[test]
     fn memory_activity_note_escapes_controls_in_stored_fields() {
@@ -26528,6 +26536,16 @@ mod tests {
                 "TUI attachment warning for {api_style} prompt tools"
             );
         }
+    }
+
+    #[test]
+    fn unsupported_binary_attachment_warns_that_only_name_and_size_are_available() {
+        let _env = credential_env::EnvGuard::isolated();
+        let mut app = test_app();
+        app.add_attachment("fixture.zip".into(), b"PK\x03\x04".to_vec());
+        assert!(app.notes.iter().any(|note| {
+            note.contains("fixture.zip") && note.contains("only the attachment name and size")
+        }));
     }
 
     #[test]

@@ -482,6 +482,363 @@ mod request_failure_tests {
             );
         }
     }
+
+    #[test]
+    fn busy_backup_retry_delay_is_nonzero_and_idle_grace_aware() {
+        assert_eq!(
+            backup_busy_retry_delay(0),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            backup_busy_retry_delay(1),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            backup_busy_retry_delay(3),
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(
+            backup_busy_retry_delay(60),
+            std::time::Duration::from_secs(10)
+        );
+    }
+
+    #[tokio::test]
+    async fn gc_and_manual_and_daily_backup_defer_while_a_run_is_active() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-maintenance-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        daemon
+            .with_store(|store| {
+                let session = store.create_session(None)?;
+                let run = store.create_run(&session.id)?;
+                store.set_run_status(&run, "running")
+            })
+            .unwrap();
+
+        let daily_error = daemon.create_backup_if_idle(1).unwrap_err();
+        assert_eq!(
+            daily_error.downcast_ref::<RequestFailure>().unwrap().code,
+            codes::BUSY
+        );
+        for request in [Request::Gc { dry_run: false }, Request::Backup] {
+            let error = daemon.handle(request).await.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<RequestFailure>().unwrap().code,
+                codes::BUSY
+            );
+        }
+        assert!(!crate::housekeeping::backup_dir(&paths).exists());
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn maintenance_ignores_completed_unconsumed_handles_but_blocks_live_ones() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root =
+            std::env::temp_dir().join(format!("fl-maintenance-handles-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let session = daemon
+            .with_store(|store| store.create_session(None))
+            .unwrap()
+            .id;
+        let add_handle = |completed: bool| {
+            let handle = uuid::Uuid::new_v4().to_string();
+            let run_id = uuid::Uuid::new_v4().to_string();
+            let entry = Arc::new(PendingEntry {
+                progress: Arc::new(Default::default()),
+                _pipeline: StdMutex::new(None),
+                routing_task: None,
+                taint_scope: daemon.taint_scope(&session, &run_id),
+                tool_name: "maintenance_fixture".into(),
+                run_id,
+                started_ms: epoch_ms(),
+                session_id: session.clone(),
+                result: StdMutex::new(completed.then(|| (true, "finished".into()))),
+                delivered: AtomicBool::new(false),
+                abandoned: AtomicBool::new(false),
+                stalled_noted: AtomicBool::new(false),
+                activity: Arc::new(std::sync::atomic::AtomicU64::new(epoch_ms())),
+                notify: tokio::sync::Notify::new(),
+                cancel: CancellationToken::new(),
+                order: 0,
+            });
+            daemon
+                .with_store(|store| store.add_pending_handle(&handle, &session, &entry.tool_name))
+                .unwrap();
+            daemon.pending.locked().insert(handle.clone(), entry);
+            handle
+        };
+
+        let completed = add_handle(true);
+        assert!(
+            daemon.ensure_maintenance_idle().is_ok(),
+            "a completed, unconsumed handle must not defer maintenance: {completed}"
+        );
+        add_handle(false);
+        let error = daemon.ensure_maintenance_idle().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<RequestFailure>().unwrap().code,
+            codes::BUSY
+        );
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_run_tool_waits_for_maintenance_admission() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root =
+            std::env::temp_dir().join(format!("fl-run-tool-admission-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let session_id = daemon
+            .with_store(|store| store.create_session(None))
+            .unwrap()
+            .id;
+        let (tool, _) = daemon
+            .with_store(|store| {
+                store.create_tool_version(
+                    "maintenance_run_tool",
+                    "",
+                    "{}",
+                    "{}",
+                    "function run(input) { return input; }",
+                    &formless_runtime::Capabilities::default(),
+                    64,
+                    "user",
+                )
+            })
+            .unwrap();
+        let admission = daemon.forecast_admission.locked();
+        let run_daemon = Arc::clone(&daemon);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let mut task = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            run_daemon
+                .handle_inner(Request::RunTool {
+                    id: tool.id,
+                    input: json!({"value": 1}),
+                    session_id,
+                })
+                .await
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut task)
+                .await
+                .is_err(),
+            "RunTool should wait until maintenance admission ends"
+        );
+        drop(admission);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), &mut task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response["ok"], true);
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn backup_snapshot_does_not_hold_writer_store_mutex() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-backup-lock-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_daemon = Arc::clone(&daemon);
+        let worker = std::thread::spawn(move || {
+            worker_daemon.create_backup_if_idle_with(1, |_paths, _source| {
+                started_tx.send(()).context("signal snapshot start")?;
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .context("wait for snapshot release")?;
+                Err(anyhow!("test snapshot finished"))
+            })
+        });
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let writer = daemon.store.try_lock();
+        assert!(
+            writer.is_ok(),
+            "snapshot work must not hold the writer Store mutex"
+        );
+        drop(writer);
+        release_tx.send(()).unwrap();
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("test snapshot finished"));
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn overdue_startup_backup_retries_before_idle_grace() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-backup-startup-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 3;
+        cfg.daemon.backups_keep = 1;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let backup_daemon = Arc::clone(&daemon);
+        let backup = tokio::spawn(async move { backup_daemon.backup_loop().await });
+
+        let created = tokio::time::timeout(std::time::Duration::from_millis(2800), async {
+            loop {
+                if crate::housekeeping::last_backup(&paths).is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        backup.abort();
+        let _ = backup.await;
+        assert!(created, "overdue startup backup missed the idle grace");
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn busy_backup_retry_completes_before_short_idle_shutdown() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-backup-busy-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 3;
+        cfg.daemon.backups_keep = 1;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let run = daemon
+            .with_store(|store| {
+                let session = store.create_session(None)?;
+                let run = store.create_run(&session.id)?;
+                store.set_run_status(&run, "running")?;
+                Ok(run)
+            })
+            .unwrap();
+        let backup_daemon = Arc::clone(&daemon);
+        let backup = tokio::spawn(async move { backup_daemon.backup_loop().await });
+
+        let deferred = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !daemon.backup_retry_pending.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(deferred, "active Run did not defer the overdue backup");
+        daemon
+            .with_store(|store| store.set_run_status(&run, "completed"))
+            .unwrap();
+
+        let watcher_daemon = Arc::clone(&daemon);
+        let watcher = tokio::spawn(async move { watcher_daemon.idle_watcher().await });
+        let created = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            loop {
+                if crate::housekeeping::last_backup(&paths).is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let idle_shutdown = daemon.shutdown.is_cancelled();
+        backup.abort();
+        watcher.abort();
+        let _ = backup.await;
+        let _ = watcher.await;
+        assert!(
+            created,
+            "BUSY backup retry missed the short idle grace (shutdown={idle_shutdown})"
+        );
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn idle_watcher_keeps_daemon_alive_during_maintenance_admission() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root =
+            std::env::temp_dir().join(format!("fl-idle-maintenance-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 0;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let watcher_daemon = Arc::clone(&daemon);
+        let watcher = tokio::spawn(async move { watcher_daemon.idle_watcher().await });
+        let admission = daemon.forecast_admission.locked();
+
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        assert!(!daemon.shutdown.is_cancelled());
+        drop(admission);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            daemon.shutdown.cancelled(),
+        )
+        .await
+        .expect("idle watcher should resume after maintenance admission ends");
+        watcher.abort();
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn idle_watcher_keeps_daemon_alive_for_pending_backup_retry() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-idle-backup-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 0;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        daemon.backup_retry_pending.store(true, Ordering::SeqCst);
+        let watcher_daemon = Arc::clone(&daemon);
+        let watcher = tokio::spawn(async move { watcher_daemon.idle_watcher().await });
+
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        assert!(
+            !daemon.shutdown.is_cancelled(),
+            "idle watcher must preserve a pending backup retry"
+        );
+        daemon.backup_retry_pending.store(false, Ordering::SeqCst);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            daemon.shutdown.cancelled(),
+        )
+        .await
+        .expect("idle watcher should resume after backup retry ends");
+        watcher.abort();
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 struct EventFilter {
@@ -552,6 +909,234 @@ fn add_served_model_meta(
 ) {
     if let Some(served) = served_model_info(requested, routing_pick, served, used_fallback) {
         meta["model"] = json!(served);
+    }
+}
+
+fn copy_alias_model_data(
+    provider: &ProviderCfg,
+    meta: &mut std::collections::HashMap<String, Value>,
+    tests: &mut serde_json::Map<String, Value>,
+) {
+    for alias in provider.aliases.keys() {
+        let resolved = provider.resolve_alias(alias);
+        let mut model_meta = meta
+            .get(&resolved)
+            .cloned()
+            .unwrap_or_else(|| crate::provider::known_model_meta(&resolved));
+        if let Some(override_cfg) = provider.model_setting(&provider.model_meta, alias) {
+            crate::provider::apply_model_meta_override(&mut model_meta, override_cfg);
+        }
+        meta.insert(alias.clone(), model_meta);
+        if let Some(test) = tests.get(&resolved).cloned() {
+            tests.insert(alias.clone(), test);
+        }
+    }
+}
+
+#[cfg(test)]
+mod model_alias_tests {
+    use super::*;
+
+    #[test]
+    fn aliases_receive_target_metadata_and_test_badges() {
+        let provider = ProviderCfg {
+            aliases: [
+                ("fast".into(), "middle".into()),
+                ("middle".into(), "model-x".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let target_meta = json!({"efforts": ["low", "high"]});
+        let target_tests = json!({"passed": true});
+        let mut meta = std::collections::HashMap::from([("model-x".into(), target_meta.clone())]);
+        let mut tests: serde_json::Map<String, Value> = [("model-x".into(), target_tests.clone())]
+            .into_iter()
+            .collect();
+
+        copy_alias_model_data(&provider, &mut meta, &mut tests);
+
+        assert_eq!(meta.get("fast"), Some(&target_meta));
+        assert_eq!(tests.get("fast"), Some(&target_tests));
+    }
+
+    #[tokio::test]
+    async fn list_models_copies_no_effort_metadata_and_test_badges_to_aliases() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("FORMLESS_API_KEY", "fixture-api-key");
+        let root =
+            std::env::temp_dir().join(format!("fl-daemon-list-models-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request).await.unwrap();
+            let body = r#"{"data":[{"id":"custom-real-id"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = Config::default();
+        cfg.provider.base_url = base_url.clone();
+        cfg.provider.model = "fast".into();
+        cfg.provider
+            .aliases
+            .insert("fast".into(), "custom-real-id".into());
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let mut tests = serde_json::Map::new();
+        tests.insert(
+            format!("{base_url} custom-real-id"),
+            json!({"model":"custom-real-id","ok":true}),
+        );
+        std::fs::write(
+            paths.data_dir.join("model_tests.json"),
+            serde_json::to_vec(&tests).unwrap(),
+        )
+        .unwrap();
+
+        let listed = daemon.handle(Request::ListModels).await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!(listed["models"], json!(["custom-real-id"]));
+        assert_eq!(listed["meta"]["fast"], listed["meta"]["custom-real-id"]);
+        assert!(listed["meta"]["fast"].get("efforts").is_none());
+        assert_eq!(listed["tests"]["fast"], listed["tests"]["custom-real-id"]);
+        assert_eq!(listed["tests"]["fast"]["ok"], true);
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn list_model_stats_preserves_global_physical_keys_without_provenance() {
+        let root =
+            std::env::temp_dir().join(format!("fl-daemon-global-stats-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.provider
+            .aliases
+            .insert("fast".into(), "real-model".into());
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        daemon
+            .with_store(|store| {
+                store.record_model_outcome("fast", true, 3)?;
+                store.record_model_outcome("real-model", false, 4)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .unwrap();
+
+        let listed = daemon
+            .handle(Request::ListModelStats { since: None })
+            .await
+            .unwrap();
+        let models = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["model"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(models, ["fast", "real-model"]);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn list_providers_rejects_alias_cycles() {
+        let root = std::env::temp_dir().join(format!("fl-daemon-alias-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.provider.aliases.insert("fast".into(), "middle".into());
+        cfg.provider.aliases.insert("middle".into(), "fast".into());
+        std::fs::write(&paths.config_file(), toml::to_string(&cfg).unwrap()).unwrap();
+
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let error = daemon
+            .handle(Request::ListProviders)
+            .await
+            .expect_err("ListProviders must reject an invalid alias cycle");
+        assert!(format!("{error:#}").contains("cycle"), "{error:#}");
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn session_base_and_endpoint_context_resolve_alias_chains() {
+        let root =
+            std::env::temp_dir().join(format!("fl-daemon-alias-context-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let mut cfg = Config::default();
+        cfg.provider.model = "fast".into();
+        cfg.provider.aliases.insert("fast".into(), "middle".into());
+        cfg.provider
+            .aliases
+            .insert("middle".into(), "real-model".into());
+        assert_eq!(
+            daemon.session_base_model("missing-session", &cfg),
+            "real-model"
+        );
+
+        let provider = crate::provider::Provider::with_key(
+            cfg.provider.clone(),
+            String::new(),
+            reqwest::Client::new(),
+        )
+        .with_name("default");
+        daemon.model_windows.lock().unwrap().insert(
+            windows_key(&provider),
+            Ok(std::collections::HashMap::from([(
+                "real-model".into(),
+                64_000,
+            )])),
+        );
+        assert_eq!(
+            daemon.context_window(&provider, "fast").await,
+            (64_000, "endpoint")
+        );
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn model_outcomes_record_alias_and_target_under_one_model_id() {
+        let root =
+            std::env::temp_dir().join(format!("fl-daemon-alias-stats-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let daemon = Daemon::new(paths).unwrap();
+        let mut cfg = Config::default();
+        cfg.provider.aliases.insert("fast".into(), "middle".into());
+        cfg.provider
+            .aliases
+            .insert("middle".into(), "real-model".into());
+
+        daemon.record_model_outcome(&cfg.provider, "fast", true, std::time::Instant::now());
+        daemon.record_model_outcome(
+            &cfg.provider,
+            "real-model",
+            false,
+            std::time::Instant::now(),
+        );
+        let stats = daemon
+            .with_reader(|store| store.list_model_stats())
+            .unwrap();
+
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].model, "real-model");
+        assert_eq!(stats[0].successes, 1);
+        assert_eq!(stats[0].failures, 1);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 
@@ -626,6 +1211,22 @@ impl EventFilter {
 type ExecFuture = std::pin::Pin<
     Box<dyn std::future::Future<Output = std::result::Result<(Value, String), String>> + Send>,
 >;
+
+const BACKUP_STARTUP_GRACE_SECS: u64 = 5;
+const BACKUP_BUSY_RETRY_SECS: u64 = 10;
+const BACKUP_CHECK_INTERVAL_SECS: u64 = 3600;
+
+fn backup_startup_retry_delay(idle_grace_secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(BACKUP_STARTUP_GRACE_SECS.min(idle_grace_secs.saturating_sub(1)))
+}
+
+fn backup_busy_retry_delay(idle_grace_secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        BACKUP_BUSY_RETRY_SECS
+            .min(idle_grace_secs.saturating_sub(1))
+            .max(1),
+    )
+}
 
 pub(crate) struct PendingEntry {
     progress: Arc<crate::invocation_progress::InvocationProgress>,
@@ -938,6 +1539,7 @@ pub struct Daemon {
     budget_waived: Arc<StdMutex<std::collections::HashSet<String>>>,
     budget_admission: Arc<crate::budget::Admission>,
     forecast_admission: StdMutex<()>,
+    backup_retry_pending: AtomicBool,
     forecast_consents: StdMutex<HashMap<String, ForecastConsent>>,
     run_admissions: StdMutex<HashMap<String, Arc<RunAdmission>>>,
     pipeline_policies: Arc<StdMutex<crate::pipeline_policy::Registry>>,
@@ -1236,6 +1838,7 @@ impl Daemon {
             budget_waived: Arc::new(StdMutex::new(Default::default())),
             budget_admission: Arc::new(Default::default()),
             forecast_admission: StdMutex::new(()),
+            backup_retry_pending: AtomicBool::new(false),
             forecast_consents: StdMutex::new(Default::default()),
             run_admissions: StdMutex::new(Default::default()),
             pipeline_policies: Arc::new(StdMutex::new(Default::default())),
@@ -1634,7 +2237,7 @@ impl Daemon {
                 let model = body["model"].as_str().unwrap_or_default();
                 if crate::tokens::has_native_media(body)
                     || cfg
-                        .cost_of_known(&provider_name, model, 1, 1, 0, 0, None, false)
+                        .cost_of_known_physical(&provider_name, model, 1, 1, 0, 0, None, false)
                         .is_none()
                 {
                     return Err(RequestFailure::budget("budget: actual physical model/media pricing is unknown under explicit --max-usd; request not sent").into());
@@ -1992,6 +2595,41 @@ impl Daemon {
             Err(error) => self.broadcast(Event::Note {session_id:None,text:format!("Description review notification failed; inspect the retained Description reviews: {error}")}),
         }
         result
+    }
+
+    fn ensure_maintenance_idle(&self) -> Result<()> {
+        let (pending_live, completed_handles) = self.review_pending_status(None);
+        if pending_live || !self.runs.locked().is_empty() {
+            return Err(RequestFailure::busy("maintenance deferred while a Run is active").into());
+        }
+        self.with_store(|store| {
+            if store.review_profile_busy(&completed_handles)? {
+                return Err(RequestFailure::busy(
+                    "maintenance deferred while Runs or tool invocations are active",
+                )
+                .into());
+            }
+            Ok(())
+        })
+    }
+
+    fn create_backup_if_idle(&self, keep: usize) -> Result<std::path::PathBuf> {
+        self.create_backup_if_idle_with(keep, |paths, source| {
+            crate::housekeeping::create_backup_snapshot(paths, source)
+        })
+    }
+
+    fn create_backup_if_idle_with(
+        &self,
+        keep: usize,
+        snapshot: impl FnOnce(&Paths, &Store) -> Result<std::path::PathBuf>,
+    ) -> Result<std::path::PathBuf> {
+        let _admission = self.forecast_admission.locked();
+        self.ensure_maintenance_idle()?;
+        let snapshot = self.with_reader(|source| snapshot(&self.paths, source))?;
+        self.with_store(|store| {
+            crate::housekeeping::finish_backup(&self.paths, store, keep, snapshot)
+        })
     }
 
     pub(crate) fn propose_topic_request(
@@ -4052,6 +4690,7 @@ impl Daemon {
             }
             Request::ListProviders => {
                 let cfg = self.config()?;
+                cfg.validate_model_aliases()?;
                 let mut providers = vec![json!({
                     "name": crate::config::DEFAULT_PROVIDER,
                     "base_url": cfg.provider.base_url,
@@ -4071,6 +4710,7 @@ impl Daemon {
             }
             Request::ListModels => {
                 let cfg = self.config()?;
+                cfg.validate_model_aliases()?;
                 let listed = async {
                     let provider = self.provider(&cfg).await?;
                     let (models, windows, meta) = tokio::time::timeout(
@@ -4086,13 +4726,20 @@ impl Daemon {
                         .insert(windows_key(&provider), Ok(windows));
                     Ok::<_, anyhow::Error>((models, meta))
                 };
-                let ((models, mut meta), error) = match listed.await {
+                let ((models, mut meta), mut error) = match listed.await {
                     Ok(m) => (m, None),
                     Err(e) => ((Vec::new(), HashMap::new()), Some(format!("{e:#}"))),
                 };
+                if error.is_none() {
+                    error = cfg
+                        .provider
+                        .validate_aliases(&models)
+                        .err()
+                        .map(|e| format!("{e:#}"));
+                }
                 // Remembered tests for this endpoint's models (SPEC §4.3).
                 let prefix = format!("{} ", cfg.provider.base_url);
-                let tests: serde_json::Map<String, Value> = self
+                let mut tests: serde_json::Map<String, Value> = self
                     .model_tests()
                     .into_iter()
                     .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|m| (m.to_string(), v)))
@@ -4120,11 +4767,14 @@ impl Daemon {
                         .or_else(|| meta.get(model))
                         .cloned()
                         .unwrap_or_else(|| crate::provider::known_model_meta(&resolved));
-                    if let Some(override_cfg) = cfg.provider.model_meta.get(&resolved) {
+                    if let Some(override_cfg) =
+                        cfg.provider.model_setting(&cfg.provider.model_meta, model)
+                    {
                         crate::provider::apply_model_meta_override(&mut model_meta, override_cfg);
                     }
                     meta.insert(model.clone(), model_meta);
                 }
+                copy_alias_model_data(&cfg.provider, &mut meta, &mut tests);
                 Ok(json!({
                     "models": models,
                     "meta": meta,
@@ -4446,8 +5096,9 @@ impl Daemon {
                 }
                 let mut out: Vec<UsageBucket> = Vec::new();
                 for ((key, provider, model, p, c, cached, cw, reported, unknown), label) in rows {
-                    let price =
-                        cfg.cost_of_known(&provider, &model, p, c, cached, cw, reported, unknown);
+                    let price = cfg.cost_of_known_physical(
+                        &provider, &model, p, c, cached, cw, reported, unknown,
+                    );
                     match out.last_mut().filter(|bucket| bucket.key == key) {
                         Some(bucket) => {
                             bucket.prompt += p;
@@ -4589,9 +5240,15 @@ impl Daemon {
                 self.with_reader(|st| crate::housekeeping::storage_usage(&self.paths, st))
             }
             Request::Gc { dry_run } => {
+                let _admission = self.forecast_admission.locked();
+                self.ensure_maintenance_idle()?;
                 let cfg = self.config()?;
-                let r =
-                    self.with_store(|st| crate::housekeeping::gc(&self.paths, st, &cfg, dry_run))?;
+                let (r, vacuum_needed) = self.with_store(|st| {
+                    crate::housekeeping::gc_deferred_vacuum(&self.paths, st, &cfg, dry_run)
+                })?;
+                if vacuum_needed {
+                    Store::vacuum_database(&self.paths.db_file())?;
+                }
                 if !dry_run {
                     let _ = self.with_store(|st| {
                         st.audit("user", "gc", &format!("{} bytes", r["total_bytes"]))
@@ -4601,7 +5258,7 @@ impl Daemon {
             }
             Request::Backup => {
                 let keep = self.config()?.daemon.backups_keep.max(1);
-                let f = self.with_store(|st| crate::housekeeping::backup(&self.paths, st, keep))?;
+                let f = self.create_backup_if_idle(keep)?;
                 Ok(
                     json!({"file": f.display().to_string(), "bytes": crate::housekeeping::path_bytes(&f)}),
                 )
@@ -5549,11 +6206,33 @@ impl Daemon {
                     };
                     Ok((stats, s.usage_by_model(since.as_deref())?))
                 })?;
-                let stats: Vec<ModelStatInfo> = stats
-                    .into_iter()
+                let mut stats_by_model = std::collections::BTreeMap::new();
+                for stat in stats {
+                    let model = stat.model.trim().to_string();
+                    let entry = stats_by_model.entry(model.clone()).or_insert_with(|| {
+                        crate::storage::ModelStat {
+                            model,
+                            ..Default::default()
+                        }
+                    });
+                    entry.successes += stat.successes;
+                    entry.failures += stat.failures;
+                    entry.total_ms += stat.total_ms;
+                }
+                let mut usage_by_model = std::collections::BTreeMap::new();
+                for (model, counts) in usage {
+                    let entry = usage_by_model
+                        .entry(model.trim().to_string())
+                        .or_insert((0, 0, 0));
+                    entry.0 += counts.0;
+                    entry.1 += counts.1;
+                    entry.2 += counts.2;
+                }
+                let stats: Vec<ModelStatInfo> = stats_by_model
+                    .into_values()
                     .map(|s| {
                         let (prompt, completion, cached) =
-                            usage.get(&s.model).copied().unwrap_or_default();
+                            usage_by_model.get(&s.model).copied().unwrap_or_default();
                         ModelStatInfo {
                             model: s.model,
                             successes: s.successes,
@@ -8168,10 +8847,20 @@ impl Daemon {
             // neutral for routing, but remain real failures in Metrics. Local
             // admission/accounting failures still do not blame a model.
             match &outcome {
-                Ok(result) => self.record_model_outcome(&result.model_used, true, started),
+                Ok(result) => self.record_model_outcome(
+                    provider.settings(),
+                    &result.model_used,
+                    true,
+                    started,
+                ),
                 Err(error) if !cancel.is_cancelled() && is_model_failure(error) => {
                     if let Some(identity) = routing_call.last_sent_identity() {
-                        self.record_model_outcome(&identity.model, false, started);
+                        self.record_model_outcome(
+                            provider.settings(),
+                            &identity.model,
+                            false,
+                            started,
+                        );
                     }
                 }
                 _ => {}
@@ -11442,9 +12131,16 @@ impl Daemon {
         }))
     }
 
-    pub(crate) fn record_model_outcome(&self, model: &str, ok: bool, started: std::time::Instant) {
+    pub(crate) fn record_model_outcome(
+        &self,
+        provider: &ProviderCfg,
+        model: &str,
+        ok: bool,
+        started: std::time::Instant,
+    ) {
         let ms = started.elapsed().as_millis() as i64;
-        let _ = self.with_store(|st| st.record_model_outcome(model, ok, ms));
+        let model = provider.resolve_alias(model);
+        let _ = self.with_store(|st| st.record_model_outcome(&model, ok, ms));
     }
 
     /// The system prompt a Session runs with: snapshotted on its first
@@ -11520,14 +12216,20 @@ impl Daemon {
     fn session_base_model(&self, session_id: &str, cfg: &Config) -> String {
         let (model, _) = self.session_model_effort(session_id, cfg);
         let Some(role) = model.strip_prefix("role:") else {
-            return model;
+            return cfg.provider.resolve_alias(&model);
         };
         match cfg.role(role) {
-            Ok(r) if !r.model.is_empty() => r.model.clone(),
-            Ok(r) => cfg
-                .provider_cfg(r.provider.as_deref())
-                .map(|p| p.model)
-                .unwrap_or_default(),
+            Ok(r) => {
+                let Ok(provider) = cfg.provider_cfg(r.provider.as_deref()) else {
+                    return String::new();
+                };
+                let model = if r.model.is_empty() {
+                    provider.model.clone()
+                } else {
+                    r.model.clone()
+                };
+                provider.resolve_alias(&model)
+            }
             Err(_) => String::new(),
         }
     }
@@ -11794,7 +12496,7 @@ impl Daemon {
                     if let Some(u) = &result.usage {
                         task_tokens += (u.prompt_tokens + u.completion_tokens) as i64;
                         task_cost = task_cost
-                            .zip(cfg.cost_of_known(
+                            .zip(cfg.cost_of_known_physical(
                                 provider.name(),
                                 &result.model_used,
                                 u.prompt_tokens as i64,
@@ -12833,8 +13535,9 @@ impl Daemon {
             let spend: crate::budget::Spend = rows
                 .iter()
                 .map(|(provider, model, p, c, cached, cw, reported, unknown)| {
-                    budget_cfg
-                        .cost_of_known(provider, model, *p, *c, *cached, *cw, *reported, *unknown)
+                    budget_cfg.cost_of_known_physical(
+                        provider, model, *p, *c, *cached, *cw, *reported, *unknown,
+                    )
                 })
                 .collect();
             let cost = spend.known;
@@ -12852,7 +13555,7 @@ impl Daemon {
                 .iter()
                 .map(
                     |(_, provider, model, p, c, cached, cw, reported, unknown)| {
-                        budget_cfg.cost_of_known(
+                        budget_cfg.cost_of_known_physical(
                             provider, model, *p, *c, *cached, *cw, *reported, *unknown,
                         )
                     },
@@ -12916,7 +13619,8 @@ impl Daemon {
             u.completion_tokens += c;
             u.cached_tokens += cached;
             u.cache_write_tokens += cw;
-            let one = cfg.cost_of_known(&provider, &model, p, c, cached, cw, reported, unknown);
+            let one =
+                cfg.cost_of_known_physical(&provider, &model, p, c, cached, cw, reported, unknown);
             if one.is_none() && !u.unpriced.contains(&model) {
                 u.unpriced.push(model.clone());
             }
@@ -13183,7 +13887,11 @@ impl Daemon {
         let name = cap_name(&full_name, 120);
         // What the bytes are, not what the client or the name claims (#855).
         let claimed = mime.filter(|m| !m.is_empty());
-        let mime = resolve_mime(claimed.as_deref(), &name, head);
+        let mime = if part.is_some() && head.len() < len {
+            resolve_mime_probe(claimed.as_deref(), &name, head)
+        } else {
+            resolve_mime(claimed.as_deref(), &name, head)
+        };
         let dir = self.paths.data_dir.join("artifacts");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}-{name}", uuid::Uuid::new_v4().simple()));
@@ -13202,11 +13910,20 @@ impl Daemon {
             )
         })?;
         let mut att = json!({"id": id, "name": name, "mime": mime, "bytes": len, "path": path_s});
+        let warning =
+            attachment_read_warning(&mime).or_else(|| attachment_read_warning_for(&name, &mime));
+        if let Some(warning) = warning {
+            att["warning"] = json!(warning);
+        }
         if full_name != name {
             att["full_name"] = json!(full_name);
         }
         self.with_store(|st| st.add_pending_attachment(session_id, &att))?;
-        Ok(json!({"id": id, "name": name, "mime": mime, "bytes": len}))
+        let mut result = json!({"id": id, "name": name, "mime": mime, "bytes": len});
+        if let Some(warning) = warning {
+            result["warning"] = json!(warning);
+        }
+        Ok(result)
     }
 
     /// Even process-created upload paths are removed through the same pinned
@@ -14474,7 +15191,40 @@ impl Daemon {
                 RequestFailure::not_found(format!("no artifact '{id}' in this session"))
             })?;
         let source = crate::attachment_access::read_artifact_record(&self.paths, &path, bytes)?;
-        let text = String::from_utf8_lossy(&source);
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("artifact");
+        let mime = resolve_mime(None, name, &source);
+        let text = match crate::office_documents::extract(name, &source)? {
+            Some(text) => text,
+            None => {
+                if !is_text_content(&source) {
+                    if let Some(warning) = attachment_read_warning(&mime) {
+                        return Err(anyhow!(
+                            "read_artifact cannot extract text from this attachment. {warning}"
+                        ));
+                    }
+                    return Err(anyhow!(
+                        "read_artifact cannot extract binary MIME type {mime} as text"
+                    ));
+                }
+                if mime == "application/pdf" || mime.starts_with("audio/") || is_raster_image(&mime)
+                {
+                    return Err(anyhow!(
+                        "read_artifact has no text extractor for provider-native binary type {mime}"
+                    ));
+                }
+                if let Some(warning) = attachment_read_warning(&mime) {
+                    return Err(anyhow!(
+                        "read_artifact cannot extract text from this attachment. {warning}"
+                    ));
+                }
+                String::from_utf8(source).map_err(|_| {
+                    anyhow!("read_artifact cannot extract text from this binary attachment")
+                })?
+            }
+        };
         if let Some(needle) = args["grep"].as_str().filter(|g| !g.is_empty()) {
             let needle = needle.to_lowercase();
             let hits: Vec<Value> = text
@@ -14998,13 +15748,16 @@ impl Daemon {
                 anyhow::Error::new(RequestFailure::internal(format!("test run panicked: {e}")))
             })?;
         let elapsed_ms = started.elapsed().as_millis() as i64;
-        let emitted = ops
-            .emitted
-            .lock()
-            .unwrap()
-            .take()
-            .map(|(p, b)| (crate::artifacts::settle_emit(&ops.artifact_dir, &p), b));
-        Ok(match outcome {
+        let emitted = if let Some(mut emitted) = ops.emitted.lock().unwrap().take() {
+            let path = emitted
+                .settle(&ops.artifact_dir)
+                .context("could not settle emitted artifact")?;
+            let bytes = emitted.bytes();
+            Some((emitted, path, bytes))
+        } else {
+            None
+        };
+        let response = match outcome {
             Ok(out) => {
                 let schema_error = toolreg::compile_schema(&d.output_schema)
                     .map_err(|e| e.to_string())
@@ -15021,7 +15774,7 @@ impl Daemon {
                     res["stage"] = json!("output_validation");
                     res["error"] = json!(e);
                 }
-                if let Some((path, bytes)) = emitted {
+                if let Some((_, path, bytes)) = &emitted {
                     res["emitted"] = json!({"path": path, "bytes": bytes});
                 }
                 self.model_text(session_id, &res, cfg)
@@ -15034,7 +15787,9 @@ impl Daemon {
                 "elapsed_ms": elapsed_ms,
             })
             .to_string(),
-        })
+        };
+        drop(emitted);
+        Ok(response)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -15562,7 +16317,8 @@ impl Daemon {
     /// (`provider.context_tokens`) (SPEC §11).
     async fn context_window(&self, provider: &Provider, model: &str) -> (u32, &'static str) {
         let cfg = provider.settings();
-        if let Some(n) = cfg.model_context_tokens.get(model) {
+        let model = cfg.resolve_alias(model);
+        if let Some(n) = cfg.model_setting(&cfg.model_context_tokens, &model) {
             return (*n, "configured");
         }
         let key = windows_key(provider);
@@ -15613,7 +16369,7 @@ impl Daemon {
             .unwrap()
             .get(&key)
             .and_then(|w| w.as_ref().ok())
-            .and_then(|w| w.get(model))
+            .and_then(|w| w.get(&model))
         {
             Some(n) => (*n, "endpoint"),
             None => (cfg.context_tokens, "default"),
@@ -16157,7 +16913,8 @@ impl Daemon {
                 self.record_data_origin(&session_id, &run_id, &name, "mcp", server)
                     .map_err(|e| e.to_string())?;
             }
-            let inv_id = match self.with_store(|st| {
+            let admission = self.forecast_admission.locked();
+            let invocation = self.with_store(|st| {
                 st.start_invocation_with_id(
                     &progress.id,
                     &info.id,
@@ -16167,7 +16924,9 @@ impl Daemon {
                     parent.as_deref(),
                     &input_text,
                 )
-            }) {
+            });
+            drop(admission);
+            let inv_id = match invocation {
                 Ok(id) => id,
                 Err(e) => return Err(e.to_string()),
             };
@@ -16280,8 +17039,20 @@ impl Daemon {
             match outcome {
                 Ok(Ok(mut out)) => {
                     // Emitted artifact reference (streamed output, §7.5).
-                    if let Some((path, bytes)) = ops.emitted.locked().take() {
-                        let path = crate::artifacts::settle_emit(&ops.artifact_dir, &path);
+                    if let Some(mut emitted) = ops.emitted.locked().take() {
+                        let path = match emitted.settle(&ops.artifact_dir) {
+                            Ok(path) => path,
+                            Err(error) => {
+                                let message =
+                                    format!("could not settle emitted artifact: {error:#}");
+                                self.finish_inv(
+                                    &inv_id, &info, "failure", "", "", &message, elapsed, &cfg,
+                                );
+                                finish(false, &self);
+                                return Err(message);
+                            }
+                        };
+                        let bytes = emitted.bytes();
                         let preview: String = out.output.to_string().chars().take(200).collect();
                         if let Ok(id) = self.with_store(|st| {
                             st.save_artifact(
@@ -17400,7 +18171,9 @@ impl Daemon {
     /// A database backup when the newest is a day old (checked hourly),
     /// keeping `daemon.backups_keep` (SPEC §9.6).
     async fn backup_loop(self: Arc<Self>) {
+        let mut initial_tick = true;
         loop {
+            let mut retry_delay = None;
             let paths = self.paths.clone();
             match tokio::task::spawn_blocking(move || {
                 crate::mcp_log::compact_logs(&paths, crate::mcp_log::MAX_BYTES, false)
@@ -17416,9 +18189,16 @@ impl Daemon {
                 let due = crate::housekeeping::last_backup(&self.paths).is_none_or(|(_, at)| {
                     at.elapsed().unwrap_or_default() >= std::time::Duration::from_secs(86_400)
                 });
-                if keep > 0 && due {
-                    match self.with_store(|st| crate::housekeeping::backup(&self.paths, st, keep)) {
+                if keep > 0 && due && initial_tick {
+                    initial_tick = false;
+                    let delay = backup_startup_retry_delay(cfg.daemon.idle_grace_secs);
+                    tracing::info!("daily database backup retrying after startup grace: {delay:?}");
+                    tokio::time::sleep(delay).await;
+                    continue;
+                } else if keep > 0 && due {
+                    match self.create_backup_if_idle(keep) {
                         Ok(f) => {
+                            self.backup_retry_pending.store(false, Ordering::SeqCst);
                             tracing::info!("database backed up to {}", f.display());
                             if cfg.daemon.backup_restore_drill {
                                 match crate::backup_verification::drill(&self.paths, &f).await {
@@ -17431,11 +18211,29 @@ impl Daemon {
                                 }
                             }
                         }
-                        Err(e) => tracing::warn!("database backup failed: {e:#}"),
+                        Err(e)
+                            if e.downcast_ref::<RequestFailure>()
+                                .is_some_and(|failure| failure.code == codes::BUSY) =>
+                        {
+                            tracing::warn!("database backup deferred: {e:#}");
+                            self.backup_retry_pending.store(true, Ordering::SeqCst);
+                            retry_delay = Some(backup_busy_retry_delay(cfg.daemon.idle_grace_secs));
+                        }
+                        Err(e) => {
+                            self.backup_retry_pending.store(false, Ordering::SeqCst);
+                            tracing::warn!("database backup failed: {e:#}");
+                        }
                     }
+                } else {
+                    self.backup_retry_pending.store(false, Ordering::SeqCst);
                 }
+            } else {
+                self.backup_retry_pending.store(false, Ordering::SeqCst);
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            initial_tick = false;
+            let delay = retry_delay
+                .unwrap_or_else(|| std::time::Duration::from_secs(BACKUP_CHECK_INTERVAL_SECS));
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -17517,6 +18315,7 @@ impl Daemon {
             .values()
             .any(|e| e.result.locked().is_none());
         !held
+            && !self.backup_retry_pending.load(Ordering::SeqCst)
             && self.runs.locked().is_empty()
             && !self.topic_work_in_flight()
             && self.subscriber_count() == 0
@@ -17591,9 +18390,15 @@ impl Daemon {
                 && self.with_store(|st| st.has_active_jobs()).unwrap_or(false);
             // `daemon serve --stay` (the login service) never idles out.
             let stay = std::env::var_os(STAY_ENV).is_some();
+            let maintenance_in_flight = matches!(
+                self.forecast_admission.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
             let busy = pending_running
                 || stay
                 || jobs_waiting
+                || maintenance_in_flight
+                || self.backup_retry_pending.load(Ordering::SeqCst)
                 || !self.runs.locked().is_empty()
                 || self.topic_work_in_flight()
                 || self.subscriber_count() > 0;
@@ -18389,7 +19194,7 @@ struct NestedOps {
     cancel: CancellationToken,
     cfg: Config,
     handle: tokio::runtime::Handle,
-    emitted: StdMutex<Option<(std::path::PathBuf, i64)>>,
+    emitted: StdMutex<Option<crate::artifacts::LiveEmitFile>>,
     artifact_dir: std::path::PathBuf,
 }
 
@@ -18824,7 +19629,7 @@ impl HostOps for NestedOps {
         // as its model use (§10.4).
         if let (Some(u), Some(inv)) = (usage, &self.parent_inv) {
             let tokens = (u.prompt_tokens + u.completion_tokens) as i64;
-            let cost = self.cfg.cost_of_known(
+            let cost = self.cfg.cost_of_known_physical(
                 provider.name(),
                 &result.model_used,
                 u.prompt_tokens as i64,
@@ -18928,33 +19733,13 @@ impl HostOps for NestedOps {
         ))
     }
     fn emit(&self, chunk: &str) -> std::result::Result<(), String> {
-        use std::io::Write;
-        // Written aside until registered, so reconcile never takes it (#1105).
-        let emitting = crate::artifacts::emitting_dir(&self.artifact_dir);
-        std::fs::create_dir_all(&emitting).map_err(|e| e.to_string())?;
         let mut guard = self.emitted.locked();
-        let (path, bytes) = guard.get_or_insert_with(|| {
-            (
-                emitting.join(format!("emit-{}.txt", uuid::Uuid::new_v4())),
-                0,
-            )
-        });
-        // One Invocation can't fill the disk (#604).
         let cap = self.cfg.tools.max_emit_bytes;
-        if (*bytes as u64).saturating_add(chunk.len() as u64) > cap {
-            return Err(format!(
-                "emit: over the {} MB resource limit (tools.max_emit_bytes)",
-                cap >> 20
-            ));
+        if guard.is_none() {
+            crate::artifacts::LiveEmitFile::check_limit(0, chunk, cap)?;
+            *guard = Some(crate::artifacts::LiveEmitFile::new(&self.artifact_dir)?);
         }
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&*path)
-            .map_err(|e| e.to_string())?;
-        f.write_all(chunk.as_bytes()).map_err(|e| e.to_string())?;
-        *bytes += chunk.len() as i64;
-        Ok(())
+        guard.as_mut().unwrap().emit(chunk, cap)
     }
 }
 
@@ -19193,18 +19978,175 @@ fn audio_format_claim(mime: &str) -> bool {
 }
 
 pub fn resolve_mime(claimed: Option<&str>, name: &str, bytes: &[u8]) -> String {
-    if let Some(real) = sniff_mime(bytes) {
-        return real.to_string();
-    }
-    let said = claimed.unwrap_or_else(|| guess_mime(name));
-    if is_raster_image(said) || said == "application/pdf" || audio_format_claim(said) {
-        return if std::str::from_utf8(bytes).is_ok() {
+    resolve_mime_inner(claimed, name, bytes, false)
+}
+
+fn resolve_mime_probe(claimed: Option<&str>, name: &str, bytes: &[u8]) -> String {
+    resolve_mime_inner(claimed, name, bytes, true)
+}
+
+fn resolve_mime_inner(
+    claimed: Option<&str>,
+    name: &str,
+    bytes: &[u8],
+    allow_truncated_text: bool,
+) -> String {
+    let text_content = |bytes: &[u8]| {
+        if allow_truncated_text {
+            is_text_content_prefix(bytes)
+        } else {
+            is_text_content(bytes)
+        }
+    };
+    let guessed = guess_mime(name);
+    let said = claimed.unwrap_or(guessed);
+    if office_document_mime(guessed) || office_document_mime(said) {
+        let office_mime = if office_document_mime(guessed) {
+            guessed
+        } else {
+            said
+        };
+        return if is_zip_container(bytes) {
+            office_mime.to_string()
+        } else if let Some(real) = sniff_mime(bytes) {
+            real.to_string()
+        } else if text_content(bytes) {
             "text/plain".into()
         } else {
             "application/octet-stream".into()
         };
     }
+    if is_zip_container(bytes) {
+        return "application/zip".into();
+    }
+    if let Some(real) = sniff_mime(bytes) {
+        return real.to_string();
+    }
+    if is_raster_image(said) || said == "application/pdf" || audio_format_claim(said) {
+        return if text_content(bytes) {
+            "text/plain".into()
+        } else {
+            "application/octet-stream".into()
+        };
+    }
+    if said == "application/octet-stream" {
+        return if text_content(bytes) {
+            "text/plain".into()
+        } else {
+            said.to_string()
+        };
+    }
+    if said.starts_with("text/") || matches!(said, "application/json" | "application/xml") {
+        return if text_content(bytes) {
+            said.to_string()
+        } else {
+            "application/octet-stream".into()
+        };
+    }
     said.to_string()
+}
+
+fn office_document_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.oasis.opendocument.text"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+}
+
+fn is_zip_container(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+}
+
+fn is_text_content(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| is_text_content_str(text, false))
+}
+
+fn is_text_content_prefix(bytes: &[u8]) -> bool {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) if error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap()
+        }
+        Err(_) => return false,
+    };
+    is_text_content_str(text, true)
+}
+
+fn is_text_content_str(text: &str, allow_truncated_escape: bool) -> bool {
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if !ch.is_control() {
+            continue;
+        }
+        if matches!(ch, '\n' | '\r' | '\t') {
+            continue;
+        }
+        if ch != '\u{1b}' {
+            return false;
+        }
+        match chars.next() {
+            Some('[') => {}
+            None if allow_truncated_escape => return true,
+            _ => return false,
+        }
+        let mut final_byte = false;
+        for parameter in chars.by_ref() {
+            if ('@'..='~').contains(&parameter) {
+                final_byte = true;
+                break;
+            }
+            if !('\u{20}'..='\u{3f}').contains(&parameter) {
+                return false;
+            }
+        }
+        if !final_byte && !allow_truncated_escape {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn attachment_read_warning(mime: &str) -> Option<&'static str> {
+    let has_reader = mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/xml"
+                | "application/pdf"
+                | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                | "application/vnd.oasis.opendocument.text"
+                | "image/svg+xml"
+        )
+        || mime.starts_with("audio/")
+        || is_raster_image(mime);
+    (!has_reader).then_some(NO_TEXT_READER_WARNING)
+}
+
+const NO_TEXT_READER_WARNING: &str =
+    "The agent can see only the attachment name and size; this binary type has no text extractor.";
+
+pub fn attachment_read_warning_for(name: &str, mime: &str) -> Option<&'static str> {
+    let ext = name
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let office_mime_mismatch = match mime {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => ext != "docx",
+        "application/vnd.oasis.opendocument.text" => ext != "odt",
+        _ => false,
+    };
+    if office_mime_mismatch {
+        Some(NO_TEXT_READER_WARNING)
+    } else if mime == "application/octet-stream" && matches!(ext.as_str(), "docx" | "odt") {
+        None
+    } else {
+        attachment_read_warning(mime)
+    }
 }
 
 /// Shared credential-directory policy for attachment guards and MCP exposure.
@@ -19326,6 +20268,9 @@ pub fn guess_mime(name: &str) -> &'static str {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "wav" => "audio/wav",
         "mp3" => "audio/mpeg",
         "json" => "application/json",

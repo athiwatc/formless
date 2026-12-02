@@ -37,6 +37,7 @@ mod mcp_log;
 pub mod memory;
 mod model_test_cache;
 pub mod namer;
+mod office_documents;
 pub mod onboarding;
 pub mod optimiser;
 mod optimiser_statistics;
@@ -82,6 +83,7 @@ pub mod tokens;
 pub mod tool_compatibility;
 pub mod tools;
 pub mod transcript;
+pub mod url_opener;
 pub mod user_commands;
 pub mod webui;
 #[cfg(windows)]
