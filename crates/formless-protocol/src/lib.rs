@@ -3147,7 +3147,7 @@ pub enum Request {
         deltas: bool,
         #[serde(default)]
         client: Option<String>,
-        #[serde(default)]
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         can_decide_steps: bool,
     },
     /// Opt in on this connection to correlated answer attempts for one Session.
