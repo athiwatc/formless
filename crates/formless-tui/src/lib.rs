@@ -1963,6 +1963,7 @@ struct App {
     /// Files and pasted images for the next message, shown as chips in
     /// the input and uploaded when it is sent (SPEC §5.6).
     attachments: Vec<(String, Vec<u8>)>,
+    attachment_temp_dir: Option<std::path::PathBuf>,
     /// Local prompt-template cache, bound to this Session's working directory.
     user_commands: std::cell::RefCell<user_commands_ui::State>,
     /// The `/` palette's selected row.
@@ -2185,6 +2186,14 @@ struct App {
     stream_cache: std::cell::RefCell<Option<(StreamKey, markdown::Rendered)>>,
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(dir) = self.attachment_temp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 impl App {
     /// Markdown for a settled message, rendered once per message and width
     /// (assistant messages never change; reloads clear the cache).
@@ -2334,6 +2343,7 @@ impl App {
             import_description_preview: None,
             import_description_requested: None,
             attachments: Vec::new(),
+            attachment_temp_dir: None,
             user_commands: Default::default(),
             palette_sel: 0,
             palette_hidden: None,
@@ -4473,15 +4483,30 @@ impl App {
                                     },
                                 );
                             } else {
-                                match write_attachment_file(&name, &data) {
+                                let saved = if let Some(dir) = self.attachment_temp_dir.as_deref() {
+                                    write_attachment_file(dir, &name, &data)
+                                } else {
+                                    create_attachment_temp_dir().and_then(|dir| {
+                                        self.attachment_temp_dir = Some(dir);
+                                        write_attachment_file(
+                                            self.attachment_temp_dir.as_deref().unwrap(),
+                                            &name,
+                                            &data,
+                                        )
+                                    })
+                                };
+                                match saved {
                                     Ok(path) => match links::open_external(&path.to_string_lossy())
                                     {
                                         Ok(()) => {
                                             self.notes.push(format!("opened attachment: {name}"))
                                         }
-                                        Err(error) => self
-                                            .notes
-                                            .push(format!("could not open attachment: {error}")),
+                                        Err(error) => {
+                                            let _ = std::fs::remove_file(path);
+                                            self.notes.push(format!(
+                                                "could not open attachment: {error}"
+                                            ));
+                                        }
                                     },
                                     Err(error) => self
                                         .notes
@@ -12210,8 +12235,7 @@ impl App {
                 let attachments = message_attachments(&m);
                 if attachments.len() != 1 {
                     self.notes.push(
-                        "use /open <attachment name> when a message has multiple attachments"
-                            .into(),
+                        "use /open <attachment name or ID prefix> when a message has multiple attachments".into(),
                     );
                 } else {
                     self.open_attachment(&m.session_id, &attachments[0]);
@@ -16976,7 +17000,24 @@ impl App {
     }
 }
 
-fn write_attachment_file(name: &str, data: &[u8]) -> std::io::Result<std::path::PathBuf> {
+fn create_attachment_temp_dir() -> std::io::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("formless-attachments-{}", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700).create(&dir)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+fn write_attachment_file(
+    dir: &std::path::Path,
+    name: &str,
+    data: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
     use std::io::Write;
     let leaf = std::path::Path::new(name)
         .file_name()
@@ -16993,7 +17034,7 @@ fn write_attachment_file(name: &str, data: &[u8]) -> std::io::Result<std::path::
             }
         })
         .collect();
-    let path = std::env::temp_dir().join(format!("formless-{}-{safe_name}", uuid::Uuid::new_v4()));
+    let path = dir.join(format!("formless-{}-{safe_name}", uuid::Uuid::new_v4()));
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create_new(true);
     #[cfg(unix)]
@@ -17472,6 +17513,12 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
                 for attachment in &attachments {
                     let name = attachment["name"].as_str().unwrap_or("attachment");
                     let mime = attachment["mime"].as_str().unwrap_or("unknown type");
+                    let id = attachment["id"]
+                        .as_str()
+                        .map(|id| id.chars().take(8).collect::<String>())
+                        .filter(|id| !id.is_empty())
+                        .map(|id| format!(" · id {id}"))
+                        .unwrap_or_default();
                     let size = attachment["bytes"]
                         .as_u64()
                         .map(|bytes| format!("{bytes} bytes"))
@@ -17486,7 +17533,7 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
                         ""
                     };
                     lines.push(Line::styled(
-                        format!("  📎 {name} · {mime} · {size}{status}"),
+                        format!("  📎 {name} · {mime} · {size}{status}{id}"),
                         ui::dim(app.color),
                     ));
                 }
@@ -21312,6 +21359,7 @@ mod tests {
             import_description_preview: None,
             import_description_requested: None,
             attachments: Vec::new(),
+            attachment_temp_dir: None,
             user_commands: Default::default(),
             palette_sel: 0,
             palette_hidden: None,
@@ -29530,7 +29578,8 @@ mod tests {
 
     #[test]
     fn attachment_open_file_is_private_and_keeps_a_safe_filename() {
-        let path = write_attachment_file("../fixture/report.pdf", b"local fixture").unwrap();
+        let dir = create_attachment_temp_dir().unwrap();
+        let path = write_attachment_file(&dir, "../fixture/report.pdf", b"local fixture").unwrap();
         assert!(path
             .file_name()
             .unwrap()
@@ -29546,6 +29595,80 @@ mod tests {
             );
         }
         std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn attachment_temp_files_are_removed_when_the_app_drops() {
+        let mut app = test_app();
+        let dir = create_attachment_temp_dir().unwrap();
+        let path = write_attachment_file(&dir, "report.pdf", b"local fixture").unwrap();
+        app.attachment_temp_dir = Some(dir.clone());
+        drop(app);
+        assert!(!path.exists());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn open_selects_attachment_names_with_spaces_and_keeps_tool_artifact_opening() {
+        let mut app = test_app();
+        let (client, requests) = DaemonClient::recording();
+        app.client = Some(client);
+        app.current = Some("s".into());
+        let mut user = msg("user", "sent files");
+        user.id = "u1".into();
+        user.session_id = "s".into();
+        user.meta = Some(
+            serde_json::json!({"attachments": [
+                {"id":"11111111-aaaa-4111-8111-111111111111", "name":"monthly report.pdf", "mime":"application/pdf", "bytes":12},
+                {"id":"22222222-bbbb-4222-8222-222222222222", "name":"monthly report.pdf", "mime":"application/pdf", "bytes":14},
+                {"id":"33333333-cccc-4333-8333-333333333333", "name":"archive report.pdf", "mime":"application/pdf", "bytes":24}
+            ]})
+            .to_string(),
+        );
+        let artifact_id = "10000000-0000-4000-8000-000000000001";
+        let tool = msg(
+            "tool",
+            &format!("full output (3 bytes) stored as artifact {artifact_id}; read it with read_artifact"),
+        );
+        app.messages = vec![user, tool];
+        let screen = render(&mut app, 100, 40);
+        assert!(
+            screen.contains("id 11111111") && screen.contains("id 22222222"),
+            "{screen}"
+        );
+
+        app.slash("open archive report.pdf");
+        let attachment = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .next()
+            .expect("filename with spaces selects the matching attachment");
+        assert!(
+            matches!(attachment.request, Request::GetAttachment { id, session_id, .. }
+            if id == "33333333-cccc-4333-8333-333333333333" && session_id == "s")
+        );
+
+        app.slash("open monthly report.pdf");
+        assert!(app.notes.last().unwrap().contains("ambiguous"));
+        assert_eq!(requests.try_iter().count(), 0);
+
+        app.slash("open 22222222");
+        let selected = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .next()
+            .expect("visible ID prefix selects a same-name attachment");
+        assert!(matches!(selected.request, Request::GetAttachment { id, .. }
+            if id == "22222222-bbbb-4222-8222-222222222222"));
+
+        app.slash("open");
+        let artifact = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .next()
+            .expect("bare /open still selects the latest stored tool artifact");
+        assert!(matches!(artifact.request, Request::GetArtifact { id, .. } if id == artifact_id));
     }
 
     #[test]
