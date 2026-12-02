@@ -192,6 +192,33 @@ fn claude_directory_and_jsonl_import_store_only_transcript_data() {
 }
 
 #[test]
+fn imported_terminal_controls_are_visible_without_losing_source_metadata() {
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let file = root.join("chats.jsonl");
+    let title = "Invented title\u{1b}\u{202e}";
+    fs::write(
+        &file,
+        serde_json::json!({
+            "title":title,
+            "messages":[{"role":"user","content":"Line one\r\n\tLine two\u{9b}."}],
+        })
+        .to_string(),
+    )
+    .unwrap();
+    success(import(root, "jsonl", &file, false));
+    let store = Store::open(&root.join("data/fixture/formless.db")).unwrap();
+    let session = &store.list_sessions().unwrap()[0];
+    assert_eq!(session.name, r"Invented title\u{1b}\u{202e}");
+    let rows = store.list_messages(&session.id).unwrap();
+    assert_eq!(rows[0].content, "Line one\n\tLine two\\u{9b}.");
+    let raw = rows[0].meta.as_deref().unwrap();
+    assert!(!raw.chars().any(|ch| matches!(ch, '\u{1b}' | '\u{202e}')));
+    let meta: Value = serde_json::from_str(raw).unwrap();
+    assert_eq!(meta["import"]["title"], title);
+}
+
+#[test]
 fn malformed_input_names_the_conversation_and_does_not_write() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();

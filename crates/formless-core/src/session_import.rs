@@ -4,6 +4,7 @@ use serde::de::{self, value::MapAccessDeserializer, MapAccess, SeqAccess, Visito
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{BufRead, BufReader};
 use std::path::{Path, PathBuf};
@@ -43,6 +44,12 @@ pub struct Preview {
     pub empty_messages: usize,
     pub abandoned_branches: usize,
     pub abandoned_messages: usize,
+}
+
+impl Preview {
+    pub fn message_count(&self) -> usize {
+        self.chats.iter().map(|chat| chat.messages.len()).sum()
+    }
 }
 
 pub fn read(path: &Path, source: Source) -> Result<Preview> {
@@ -181,15 +188,15 @@ fn conversion_error<E: de::Error>(error: anyhow::Error) -> E {
 impl Preview {
     fn push(&mut self, source: Source, conversation: Value) -> Result<()> {
         ensure!(conversation.is_object(), "expected a conversation object");
+        let name = title(source, &conversation)
+            .filter(|title| !title.trim().is_empty())
+            .unwrap_or(match source {
+                Source::Chatgpt => "Imported ChatGPT conversation",
+                Source::Claude => "Imported Claude conversation",
+                Source::Jsonl => "Imported JSONL conversation",
+            });
         let mut chat = ImportedChat {
-            name: title(source, &conversation)
-                .filter(|title| !title.trim().is_empty())
-                .unwrap_or(match source {
-                    Source::Chatgpt => "Imported ChatGPT conversation",
-                    Source::Claude => "Imported Claude conversation",
-                    Source::Jsonl => "Imported JSONL conversation",
-                })
-                .to_owned(),
+            name: escape_text(name, false),
             messages: Vec::new(),
         };
         let messages = match source {
@@ -389,9 +396,45 @@ fn convert_message(
     }});
     Ok(Some((
         role.into(),
-        format!("{prefix}{}", parts.join("\n")),
-        Some(meta.to_string()),
+        escape_text(&format!("{prefix}{}", parts.join("\n")), true),
+        Some(encode_metadata(&meta)),
     )))
+}
+
+fn terminal_control(c: char) -> bool {
+    c.is_control()
+        || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+}
+
+fn escape_text(text: &str, multiline: bool) -> String {
+    let mut visible = String::with_capacity(text.len());
+    let mut chars = text.chars().peekable();
+    while let Some(c) = chars.next() {
+        if multiline && c == '\r' && chars.peek() == Some(&'\n') {
+            continue;
+        }
+        if terminal_control(c) && !(multiline && matches!(c, '\n' | '\t')) {
+            visible.extend(c.escape_unicode());
+        } else {
+            visible.push(c);
+        }
+    }
+    visible
+}
+
+fn encode_metadata(meta: &Value) -> String {
+    let json = meta.to_string();
+    let mut encoded = String::with_capacity(json.len());
+    for c in json.chars() {
+        if terminal_control(c) {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                write!(encoded, "\\u{unit:04x}").expect("writing to a String");
+            }
+        } else {
+            encoded.push(c);
+        }
+    }
+    encoded
 }
 
 fn add_attachment_notes(fields: &Map<String, Value>, parts: &mut Vec<&str>) {

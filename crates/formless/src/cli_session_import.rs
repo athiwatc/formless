@@ -7,7 +7,7 @@ use std::path::Path;
 
 pub(crate) fn run(path: &Path, source: Source, dry_run: bool, profile: Option<&str>) -> Result<()> {
     let preview = session_import::read(path, source)?;
-    let messages: usize = preview.chats.iter().map(|chat| chat.messages.len()).sum();
+    let messages = preview.message_count();
     let sessions = if dry_run || preview.chats.is_empty() {
         Vec::new()
     } else {

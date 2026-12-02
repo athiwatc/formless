@@ -42,11 +42,11 @@ pub type GroupedUsage = (
     bool,
 );
 
-pub type ImportedChatMessage = (String, String, Option<String>);
+pub(crate) type ImportedChatMessage = (String, String, Option<String>);
 
 pub struct ImportedChat {
-    pub name: String,
-    pub messages: Vec<ImportedChatMessage>,
+    pub(crate) name: String,
+    pub(crate) messages: Vec<ImportedChatMessage>,
 }
 
 #[path = "storage_forecast.rs"]
@@ -3312,8 +3312,10 @@ impl Store {
             chats
                 .iter()
                 .map(|chat| {
-                    let session =
-                        store.import_session(&chat.name, None, None, &chat.messages, &[])?;
+                    let session = store.create_session(Some(chat.name.clone()))?;
+                    for (role, content, meta) in &chat.messages {
+                        store.append_message_meta(&session.id, role, content, meta.clone())?;
+                    }
                     store
                         .set_session_tags(&session.id, &tags)?
                         .context("imported Session vanished")

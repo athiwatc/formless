@@ -337,6 +337,7 @@ and available conversation/message timestamps in message `meta.import`
 tagged `import:chatgpt`, `import:claude` or `import:jsonl` and their text is
 immediately searchable. A later import creates new Sessions; it does not
 overwrite an earlier import.
+Terminal controls in imported text and visible titles are escaped, not run.
 
 Human/user and ordinary assistant turns stay conversational. System,
 developer, tool/function and unknown roles, and ChatGPT assistant tool
