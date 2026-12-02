@@ -676,11 +676,11 @@ mod tests {
         let messages = [msg("user", "See files", Some(&meta))];
         let markdown = markdown("fixture", &messages);
         assert!(
-            markdown.contains("report.pdf (application/pdf, 1024 bytes)"),
+            markdown.contains(r"report\.pdf \(application\/pdf\, 1024 bytes\)"),
             "{markdown}"
         );
         assert!(
-            markdown.contains("clip.mp4 (video/mp4, 2048 bytes) — expired"),
+            markdown.contains(r"clip\.mp4 \(video\/mp4\, 2048 bytes\) — expired"),
             "{markdown}"
         );
         let html = html("fixture", &messages);
