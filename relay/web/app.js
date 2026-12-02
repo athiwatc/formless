@@ -1495,7 +1495,13 @@
     } else if (event.data?.type === "formless-focus-pending") {
       focusPending();
     } else if (event.data?.type === "formless-push-subscription-changed") {
-      restorePushSubscription(S.ws, event.data.previousEndpoint);
+      return restorePushSubscription(S.ws);
+    } else if (event.data?.type === "formless-push-subscription-disabled") {
+      S.pushOptOut = true;
+      return;
+    } else if (event.data?.type === "formless-push-subscription-enabled") {
+      S.pushOptOut = false;
+      return restorePushSubscription(S.ws);
     }
   }
   if ("serviceWorker" in navigator && window.isSecureContext) {
@@ -8085,6 +8091,12 @@
     S.pushEnabling = true;
     try {
       if (existing) {
+        if ("serviceWorker" in navigator) {
+          const reg = await navigator.serviceWorker.getRegistration();
+          if (reg && !(await enablePushRotation(reg))?.enabled) throw new Error("Couldn't enable notification recovery in this browser.");
+        }
+        if (S.forgetting || S.pushRemoval) return;
+        S.pushOptOut = false;
         registerRelayPush(S.ws, existing, true);
         return;
       }
@@ -8098,6 +8110,9 @@
       const { key } = await r.json();
       const reg = await navigator.serviceWorker.ready;
       if (S.forgetting || S.pushRemoval) return;
+      if (!(await enablePushRotation(reg))?.enabled) throw new Error("Couldn't enable notification recovery in this browser.");
+      if (S.forgetting || S.pushRemoval) return;
+      S.pushOptOut = false;
       S.pushSubscribe = reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(key) });
       const sub = await S.pushSubscribe;
       if (S.forgetting || S.pushRemoval) return;
@@ -8113,9 +8128,10 @@
     }
   }
   const PUSH_ROTATION_REQUEST_MS = 1000;
-  function pendingPushRotation(reg) {
+  const PUSH_ROTATION_CANCEL_MS = 5000;
+  function requestPushRotation(reg, type, endpoint = null, timeoutMs = PUSH_ROTATION_REQUEST_MS) {
     const worker = reg?.active || navigator.serviceWorker.controller;
-    if (!worker || typeof MessageChannel !== "function") return Promise.resolve(null);
+    if (!worker || typeof MessageChannel !== "function") return Promise.resolve({ state: "unavailable" });
     return new Promise(resolve => {
       const channel = new MessageChannel();
       let settled = false;
@@ -8127,11 +8143,25 @@
         channel.port2.close?.();
         resolve(record);
       };
-      const timer = setTimeout(() => finish(null), PUSH_ROTATION_REQUEST_MS);
+      const timer = setTimeout(() => finish({ state: "unavailable" }), timeoutMs);
       channel.port1.onmessage = event => finish(event.data);
-      try { worker.postMessage({ type: "formless-push-rotation-request" }, [channel.port2]); }
-      catch (_) { finish(null); }
+      const message = { type };
+      if (typeof endpoint === "string") message.endpoint = endpoint;
+      try { worker.postMessage(message, [channel.port2]); }
+      catch (_) { finish({ state: "unavailable" }); }
     });
+  }
+  function pendingPushRotation(reg) {
+    return requestPushRotation(reg, "formless-push-rotation-request");
+  }
+  function cancelPendingPushRotation(reg, endpoint) {
+    return requestPushRotation(reg, "formless-push-rotation-cancel", endpoint, PUSH_ROTATION_CANCEL_MS);
+  }
+  function completePushRotationCancellation(reg) {
+    return requestPushRotation(reg, "formless-push-rotation-cancel-complete", null, PUSH_ROTATION_CANCEL_MS);
+  }
+  function enablePushRotation(reg) {
+    return requestPushRotation(reg, "formless-push-rotation-enable", null, PUSH_ROTATION_CANCEL_MS);
   }
   function acknowledgePushRotation(endpoint) {
     if (!("serviceWorker" in navigator)) return;
@@ -8142,20 +8172,22 @@
   }
   /** Re-register only an existing opt-in after an authenticated connection.
    * Room-v3 migration never copies subscriptions from an unverified old room. */
-  async function restorePushSubscription(ws, previousEndpoint = null) {
+  async function restorePushSubscription(ws) {
     const room = S.room;
     if (!("serviceWorker" in navigator)) return;
     try {
       const reg = await navigator.serviceWorker.getRegistration();
       if (!reg) return;
-      const canRestore = () => !S.forgetting && !S.pushRemoval && S.ws === ws && S.room === room && S.channel && S.daemonOnline && ws.readyState === 1;
+      const canRestore = () => !S.forgetting && !S.pushRemoval && !S.pushOptOut && S.ws === ws && S.room === room && S.channel && S.daemonOnline && ws.readyState === 1;
       if (!canRestore()) return;
       const rotationWorker = reg.active || navigator.serviceWorker.controller;
       const pendingRotation = rotationWorker ? await pendingPushRotation(reg) : null;
       if (!canRestore()) return;
+      if (pendingRotation?.state === "disabled") { S.pushOptOut = true; return; }
+      if (["pending", "unavailable"].includes(pendingRotation?.state)) return;
       const sub = await reg.pushManager.getSubscription();
       if (sub && canRestore()) {
-        const replaceEndpoint = typeof previousEndpoint === "string" ? previousEndpoint : pendingRotation?.oldEndpoint;
+        const replaceEndpoint = pendingRotation?.state === "ready" ? pendingRotation.relayEndpoint : null;
         if (S.pushRefusal?.room === room && S.pushRefusal?.endpoint === sub.endpoint && !replaceEndpoint) return;
         const pending = S.pushRegistration;
         if (pending?.socket === ws && pending.endpoint !== sub.endpoint) {
@@ -8295,25 +8327,53 @@
   }
   function removePushSubscription(knownSub) {
     if (S.pushRemoval) return S.pushRemoval;
+    S.pushOptOut = true;
     S.pushRemoval = (async () => {
       let sub = knownSub;
+      let reg = null;
+      let rotation = null;
+      let cancelWarning = "";
       try {
-        if (!sub) {
-          if (S.pushSubscribe) sub = await boundedPushCleanup(S.pushSubscribe.catch(() => null));
-          sub ||= await boundedPushCleanup(browserPushSubscription());
+        if ("serviceWorker" in navigator) {
+          reg = await navigator.serviceWorker.getRegistration();
+          if (reg) {
+            rotation = await cancelPendingPushRotation(reg, knownSub?.endpoint);
+            if (rotation?.state !== "disabled") cancelWarning = "Could not confirm cancellation of automatic notification recovery.";
+          }
         }
       } catch (_) {
-        return "Could not check this browser's notification subscription or confirm its removal.";
+        cancelWarning = "Could not confirm cancellation of automatic notification recovery.";
       }
-      if (!sub) return "";
+      try {
+        if (S.pushSubscribe) sub = await boundedPushCleanup(S.pushSubscribe.catch(() => null)) || sub;
+        const current = await boundedPushCleanup(browserPushSubscription());
+        if (current) sub = current;
+      } catch (_) {
+        return [cancelWarning, "Could not check this browser's notification subscription or confirm its removal."].filter(Boolean).join(" ");
+      }
+      const endpoints = [...new Set([
+        sub?.endpoint,
+        rotation?.relayEndpoint,
+        rotation?.sourceEndpoint,
+        rotation?.currentEndpoint,
+      ].filter(endpoint => typeof endpoint === "string"))];
+      if (!sub && !endpoints.length) return cancelWarning;
       const [remote, local] = await Promise.all([
-        removeRelayPush(sub.endpoint).catch(() => false),
-        boundedPushCleanup((async () => {
+        (async () => {
+          let confirmed = true;
+          for (const endpoint of endpoints) {
+            confirmed = await removeRelayPush(endpoint).catch(() => false) && confirmed;
+          }
+          return confirmed;
+        })(),
+        sub ? boundedPushCleanup((async () => {
           if (await sub.unsubscribe()) return true;
           return (await browserPushSubscription())?.endpoint !== sub.endpoint;
-        })()).catch(() => false),
+        })()).catch(() => false) : Promise.resolve(true),
       ]);
+      if (reg && rotation?.state === "disabled" && remote && local) await completePushRotationCancellation(reg);
       return [
+        cancelWarning,
         !local && "Could not confirm that notifications are off in this browser. Check this site's notification permissions.",
         !remote && "The relay did not confirm removal of the notification subscription.",
       ].filter(Boolean).join(" ");
