@@ -4685,6 +4685,7 @@
   // later messages arrive. Only an edited message's own body is rebuilt.
   const rendered = new Map();
   const historyRender = { session: undefined, turns: new Map(), live: null, welcome: null, banner: null };
+  const modelBlameRender = { key: null, node: null };
   function reconcileChildren(parent, wanted) {
     const wantedSet = new Set(wanted);
     let child = parent.firstChild;
@@ -4834,6 +4835,24 @@
         type: "dismiss_model_blame_signal", session_id: signal.session_id, signal_id: signal.signal_id,
       }, "Dismissed model-change signal") }, "Dismiss"));
   }
+  function renderModelBlameNotice() {
+    const container = $("model-blame-notice");
+    const signal = S.modelBlameSignal;
+    if (!signal || signal.session_id !== S.current) {
+      modelBlameRender.key = null;
+      modelBlameRender.node = null;
+      if (container.firstChild) container.replaceChildren();
+      container.classList.add("hidden");
+      return;
+    }
+    const key = signal.session_id + ":" + signal.signal_id;
+    if (modelBlameRender.key !== key) {
+      modelBlameRender.key = key;
+      modelBlameRender.node = modelBlameNotice();
+    }
+    container.classList.remove("hidden");
+    if (container.firstChild !== modelBlameRender.node) container.replaceChildren(modelBlameRender.node);
+  }
   function renderHistory({ newContent = false } = {}) {
     const box = $("transcript");
     withTranscriptLayout(() => {
@@ -4848,8 +4867,6 @@
       const wanted = [];
       const loadNotice = sessionLoadNotice();
       if (loadNotice) wanted.push(loadNotice);
-      const modelNotice = typeof modelBlameNotice === "function" ? modelBlameNotice() : null;
-      if (modelNotice) wanted.push(modelNotice);
       if (!S.current || (!S.messages.length && !isRunning() && !loadNotice)) {
         historyRender.turns.clear();
         rendered.clear();
@@ -4980,6 +4997,7 @@
       reconcileChildren(box, wanted);
     }, { newContent });
     renderLive();
+    renderModelBlameNotice();
   }
 
   // 👍/👎 on the last answer (SPEC §8.7), with an optional comment for 👎.
