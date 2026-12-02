@@ -5,7 +5,7 @@
 
 use crate::client::DaemonClient;
 use crate::text::escape_approval_controls;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use formless_core::{Config, Paths};
 use formless_protocol::*;
 use std::collections::{HashMap, VecDeque};
@@ -75,7 +75,13 @@ pub(super) fn progress_diagnostic(fraction: Option<f64>, label: Option<&str>) ->
     )
 }
 
-fn retry_announcement(reason: &str, wait_secs: u64, attempt: u32, max_attempts: u32) -> String {
+fn retry_announcement(
+    reason: &str,
+    wait_secs: u64,
+    attempt: u32,
+    max_attempts: u32,
+    interrupt_hint: &str,
+) -> String {
     let reason = display_text(reason.trim());
     let mut chars = reason.chars();
     let reason = if let Some(first) = chars.next() {
@@ -99,7 +105,7 @@ fn retry_announcement(reason: &str, wait_secs: u64, attempt: u32, max_attempts: 
     } else {
         format!("{wait_secs} seconds")
     };
-    format!("{reason} Retrying in {wait}, attempt {attempt} of {max_attempts}. /stop gives up.")
+    format!("{reason} Retrying in {wait}, attempt {attempt} of {max_attempts}. {interrupt_hint}")
 }
 
 fn queued_count_text(count: usize) -> String {
@@ -193,6 +199,7 @@ impl LiveFeedback {
                 *wait_secs,
                 *attempt,
                 *max_attempts,
+                "Ctrl-C interrupts.",
             )),
             Event::PlanUpdated {
                 items, plan_state, ..
@@ -942,7 +949,7 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
         } => format!(
             "{}{}",
             end_stream(streaming),
-            retry_announcement(reason, *wait_secs, *attempt, *max_attempts)
+            retry_announcement(reason, *wait_secs, *attempt, *max_attempts, "/stop gives up.")
         ),
         Event::QueueChanged { queued, .. } => format!(
             "{}Queue changed: {}.",
@@ -1027,6 +1034,124 @@ fn parse_plain_command(text: &str) -> Option<Result<PlainCommand, &'static str>>
         "/queue" => Some(Err("usage: /queue (lists queued messages in plain mode)")),
         _ => None,
     }
+}
+
+fn plain_command_request(command: PlainCommand, session_id: &str) -> Request {
+    match command {
+        PlainCommand::Retry { model } => Request::RetryRun {
+            session_id: session_id.to_string(),
+            expected_run_id: None,
+            model,
+            keep_original: true,
+        },
+        PlainCommand::Limit { max_steps } => Request::SetStepLimit {
+            session_id: session_id.to_string(),
+            max_steps,
+        },
+        PlainCommand::Rate { rating, comment } => Request::RateRun {
+            session_id: session_id.to_string(),
+            run_id: None,
+            rating,
+            comment,
+        },
+        PlainCommand::Queue => Request::GetSession {
+            id: session_id.to_string(),
+        },
+    }
+}
+
+enum ForecastControlOutcome {
+    Sent,
+    Cancelled,
+}
+
+fn forecast_control_input(request: &Request) -> Option<ForecastInput> {
+    match request {
+        Request::RetryRun {
+            session_id, model, ..
+        } => Some(ForecastInput {
+            session_id: Some(session_id.clone()),
+            model: model.clone(),
+            retry: true,
+            ..Default::default()
+        }),
+        Request::ResumeRun { session_id } => Some(ForecastInput {
+            session_id: Some(session_id.clone()),
+            resume: true,
+            ..Default::default()
+        }),
+        _ => None,
+    }
+}
+
+fn forecast_control_dispatch(
+    request: Request,
+    confirmation_enabled: bool,
+    mut send: impl FnMut(Request) -> Result<serde_json::Value>,
+    mut confirm: impl FnMut(&serde_json::Value) -> Result<bool>,
+) -> Result<ForecastControlOutcome> {
+    let Some(input) = forecast_control_input(&request) else {
+        send(request)?;
+        return Ok(ForecastControlOutcome::Sent);
+    };
+    if !confirmation_enabled {
+        send(request)?;
+        return Ok(ForecastControlOutcome::Sent);
+    }
+    let forecast = send(Request::ForecastRun {
+        input,
+        for_send: true,
+    })?;
+    if !forecast["confirmation_required"]
+        .as_bool()
+        .context("forecast response did not include confirmation_required")?
+    {
+        send(request)?;
+        return Ok(ForecastControlOutcome::Sent);
+    }
+    let id = forecast["confirmation_id"]
+        .as_str()
+        .context("forecast requires confirmation but has no consent id")?
+        .to_string();
+    if !confirm(&forecast)? {
+        return Ok(ForecastControlOutcome::Cancelled);
+    }
+    send(Request::ConfirmForecast { id })?;
+    send(request)?;
+    Ok(ForecastControlOutcome::Sent)
+}
+
+fn forecast_confirmation_prompt(forecast: &serde_json::Value) -> String {
+    let mut details = Vec::new();
+    if let (Some(p50), Some(p90)) = (
+        forecast["cost_usd"]["p50"].as_f64(),
+        forecast["cost_usd"]["p90"].as_f64(),
+    ) {
+        details.push(format!("estimated cost p50 ${p50:.4}, p90 ${p90:.4}"));
+    } else if forecast["unpriced"] == true {
+        details.push("cost estimate unavailable".into());
+    }
+    if let Some(p90) = forecast["steps"]["p90"].as_f64() {
+        details.push(format!("up to {p90:.0} steps at p90"));
+    }
+    if details.is_empty() {
+        details.push("estimate unavailable".into());
+    }
+    format!(
+        "This action requires forecast confirmation: {}. Continue? [y/N]",
+        details.join("; ")
+    )
+}
+
+fn ask_forecast_confirmation(
+    forecast: &serde_json::Value,
+    lines: &mpsc::Receiver<String>,
+    say: &impl Fn(&str),
+) -> Result<bool> {
+    say(&forecast_confirmation_prompt(forecast));
+    Ok(lines
+        .recv()
+        .is_ok_and(|answer| matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")))
 }
 
 fn queue_result_lines(result: &serde_json::Value) -> Result<Vec<String>> {
@@ -1395,21 +1520,28 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             match command {
                 Err(usage) => say(usage),
                 Ok(PlainCommand::Retry { model }) => {
-                    match wait(client.send(Request::RetryRun {
-                        session_id: session.id.clone(),
-                        expected_run_id: None,
-                        model,
-                        keep_original: true,
-                    })) {
-                        Ok(_) => say("Retry started."),
+                    let request = plain_command_request(PlainCommand::Retry { model }, &session.id);
+                    let outcome = Config::load(&paths).and_then(|config| {
+                        forecast_control_dispatch(
+                            request,
+                            config.limits.forecast_confirm_usd.is_some(),
+                            |request| wait(client.send(request)),
+                            |forecast| ask_forecast_confirmation(forecast, &lines, &say),
+                        )
+                    });
+                    match outcome {
+                        Ok(ForecastControlOutcome::Sent) => say("Retry started."),
+                        Ok(ForecastControlOutcome::Cancelled) => {
+                            say("Retry cancelled; no Run started.")
+                        }
                         Err(error) => say(&format!("Retry: {error}")),
                     }
                 }
                 Ok(PlainCommand::Limit { max_steps }) => {
-                    match wait(client.send(Request::SetStepLimit {
-                        session_id: session.id.clone(),
-                        max_steps,
-                    })) {
+                    match wait(client.send(plain_command_request(
+                        PlainCommand::Limit { max_steps },
+                        &session.id,
+                    ))) {
                         Ok(result) if result["max_steps"].is_number() => say(&format!(
                             "Step limit set to {} steps.",
                             result["max_steps"].as_u64().unwrap_or_default()
@@ -1436,10 +1568,8 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     }
                 }
                 Ok(PlainCommand::Queue) => {
-                    match wait(client.send(Request::GetSession {
-                        id: session.id.clone(),
-                    }))
-                    .and_then(|result| queue_result_lines(&result))
+                    match wait(client.send(plain_command_request(PlainCommand::Queue, &session.id)))
+                        .and_then(|result| queue_result_lines(&result))
                     {
                         Ok(lines) => lines.iter().for_each(|line| say(line)),
                         Err(error) => say(&format!("Queue: {error}")),
@@ -1453,7 +1583,21 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 if let Some(request) =
                     empty_line_resume(&session.id, running, run_state.unfinished.is_some())
                 {
-                    client.send(request);
+                    let outcome = Config::load(&paths).and_then(|config| {
+                        forecast_control_dispatch(
+                            request,
+                            config.limits.forecast_confirm_usd.is_some(),
+                            |request| wait(client.send(request)),
+                            |forecast| ask_forecast_confirmation(forecast, &lines, &say),
+                        )
+                    });
+                    match outcome {
+                        Ok(ForecastControlOutcome::Sent) => {}
+                        Ok(ForecastControlOutcome::Cancelled) => {
+                            say("Resume cancelled; no Run started.")
+                        }
+                        Err(error) => say(&format!("Resume: {error}")),
+                    }
                 }
             }
             "/quit" | "/exit" => break,
@@ -1625,13 +1769,15 @@ mod tests {
     fn retry_and_queue_events_are_announced_as_plain_sentences() {
         let retry = retrying_event();
         let expected = "Rate limited. Retrying in 8 seconds, attempt 2 of 5. /stop gives up.";
+        let headless_expected =
+            "Rate limited. Retrying in 8 seconds, attempt 2 of 5. Ctrl-C interrupts.";
         assert_eq!(
             format_event(&retry, &mut false, "").as_deref(),
             Some(expected)
         );
         assert_eq!(
             LiveFeedback::default().event(&retry).as_deref(),
-            Some(expected)
+            Some(headless_expected)
         );
 
         let mut streaming = true;
@@ -1699,6 +1845,265 @@ mod tests {
         for command in ["/retry", "/limit", "/good", "/bad", "/unrate", "/queue"] {
             assert!(PLAIN_CONTROL_HELP.contains(command), "{command}");
         }
+    }
+
+    #[test]
+    fn plain_command_dispatch_builds_daemon_requests() {
+        let dispatch = |input| {
+            plain_command_request(parse_plain_command(input).unwrap().unwrap(), "session-a")
+        };
+        assert!(matches!(
+            dispatch("/retry --model fixture/model"),
+            Request::RetryRun { session_id, expected_run_id: None, model: Some(model), keep_original: true }
+                if session_id == "session-a" && model == "fixture/model"
+        ));
+        assert!(matches!(
+            dispatch("/limit off"),
+            Request::SetStepLimit { session_id, max_steps: None }
+                if session_id == "session-a"
+        ));
+        assert!(matches!(
+            dispatch("/good clear prose"),
+            Request::RateRun { session_id, run_id: None, rating, comment: Some(comment) }
+                if session_id == "session-a" && rating == "good" && comment == "clear prose"
+        ));
+        assert!(matches!(
+            dispatch("/bad"),
+            Request::RateRun { rating, comment: None, .. } if rating == "bad"
+        ));
+        assert!(matches!(
+            dispatch("/unrate"),
+            Request::RateRun { rating, comment: None, .. } if rating.is_empty()
+        ));
+        assert!(matches!(
+            dispatch("/queue"),
+            Request::GetSession { id } if id == "session-a"
+        ));
+
+        let (client, sent) = crate::client::DaemonClient::recording();
+        client.send(dispatch("/retry"));
+        let envelope: formless_protocol::RequestEnvelope =
+            serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(envelope.request, Request::RetryRun { .. }));
+    }
+
+    #[test]
+    fn plain_retry_and_resume_confirm_forecasts_before_dispatch() {
+        for (request, retry) in [
+            (
+                Request::RetryRun {
+                    session_id: "s".into(),
+                    expected_run_id: None,
+                    model: Some("fixture".into()),
+                    keep_original: true,
+                },
+                true,
+            ),
+            (
+                Request::ResumeRun {
+                    session_id: "s".into(),
+                },
+                false,
+            ),
+        ] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let outcome = forecast_control_dispatch(
+                request,
+                true,
+                |request| match request {
+                    Request::ForecastRun { input, for_send } => {
+                        assert!(for_send);
+                        assert_eq!(input.session_id.as_deref(), Some("s"));
+                        assert_eq!(input.retry, retry);
+                        assert_eq!(input.resume, !retry);
+                        if retry {
+                            assert_eq!(input.model.as_deref(), Some("fixture"));
+                        }
+                        calls.borrow_mut().push("preview");
+                        Ok(serde_json::json!({
+                            "confirmation_required": true,
+                            "confirmation_id": "consent",
+                            "cost_usd": {"p50": 0.01, "p90": 0.02},
+                            "steps": {"p50": 1.0, "p90": 3.0},
+                            "unpriced": false
+                        }))
+                    }
+                    Request::ConfirmForecast { id } => {
+                        assert_eq!(id, "consent");
+                        calls.borrow_mut().push("confirm");
+                        Ok(serde_json::json!({"confirmed": true}))
+                    }
+                    Request::RetryRun { .. } => {
+                        calls.borrow_mut().push("retry");
+                        Ok(serde_json::json!({"started": true}))
+                    }
+                    Request::ResumeRun { .. } => {
+                        calls.borrow_mut().push("resume");
+                        Ok(serde_json::json!({"started": true}))
+                    }
+                    _ => panic!("unexpected request"),
+                },
+                |forecast| {
+                    assert!(forecast_confirmation_prompt(forecast).contains("p90 $0.0200"));
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert!(matches!(outcome, ForecastControlOutcome::Sent));
+            assert_eq!(
+                *calls.borrow(),
+                if retry {
+                    ["preview", "confirm", "retry"]
+                } else {
+                    ["preview", "confirm", "resume"]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn declining_plain_forecast_does_not_dispatch_retry_or_resume() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let outcome = forecast_control_dispatch(
+            Request::ResumeRun {
+                session_id: "s".into(),
+            },
+            true,
+            |request| match request {
+                Request::ForecastRun { .. } => {
+                    calls.borrow_mut().push("preview");
+                    Ok(serde_json::json!({
+                        "confirmation_required": true,
+                        "confirmation_id": "consent"
+                    }))
+                }
+                _ => panic!("declined forecast must not dispatch control"),
+            },
+            |_| Ok(false),
+        )
+        .unwrap();
+        assert!(matches!(outcome, ForecastControlOutcome::Cancelled));
+        assert_eq!(*calls.borrow(), ["preview"]);
+    }
+
+    #[tokio::test]
+    async fn simulated_provider_retry_reaches_plain_and_headless_announcements() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_request(stream: &mut tokio::net::TcpStream) {
+            let mut bytes = Vec::new();
+            let mut chunk = [0; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(n, 0, "provider closed before sending its request");
+                bytes.extend_from_slice(&chunk[..n]);
+                let Some(headers_end) = bytes
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map(|position| position + 4)
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&bytes[..headers_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or_default();
+                if bytes.len() >= headers_end + content_length {
+                    return;
+                }
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_request(&mut stream).await;
+                let (status, content_type, retry_after, body) = if attempt == 0 {
+                    (
+                        "429 Too Many Requests",
+                        "application/json",
+                        "Retry-After: 0\r\n",
+                        r#"{"error":{"message":"rate limited"}}"#,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "text/event-stream",
+                        "",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\n{retry_after}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let config = formless_core::config::ProviderCfg {
+            base_url: "http://simulated-provider.invalid/v1".into(),
+            api_style: "chat".into(),
+            model: "fixture-model".into(),
+            proxy,
+            max_retries: 1,
+            max_backoff_secs: 0,
+            fallback_models: Vec::new(),
+            ..Default::default()
+        };
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook_capture = captured.clone();
+        let provider = formless_core::provider::Provider::new(config, "fixture-key".into())
+            .unwrap()
+            .with_retry_hook(std::sync::Arc::new(move |notice| {
+                let event: Event = serde_json::from_value(serde_json::json!({
+                    "type":"provider_retrying",
+                    "session_id":"session-a",
+                    "run_id":"run-a",
+                    "reason":notice.reason,
+                    "wait_secs":notice.wait.as_secs_f64().ceil() as u64,
+                    "attempt":notice.attempt,
+                    "max_attempts":notice.max_attempts,
+                    "model":"fixture-model",
+                    "retry_at_ms":0
+                }))
+                .unwrap();
+                let mut streaming = false;
+                let plain = format_event(&event, &mut streaming, "").unwrap();
+                let mut feedback = LiveFeedback::default();
+                let headless = feedback.event(&event).unwrap();
+                hook_capture.lock().unwrap().push((plain, headless));
+            }));
+        let answer = provider
+            .chat_stream(
+                &[],
+                &[],
+                "fixture-model",
+                None,
+                &tokio_util::sync::CancellationToken::new(),
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(answer.content, "ok");
+        let (plain, headless) = captured.lock().unwrap().pop().unwrap();
+        assert!(plain.starts_with("Rate limited. Retrying in "), "{plain}");
+        assert!(plain.ends_with("/stop gives up."), "{plain}");
+        assert!(
+            headless.starts_with("Rate limited. Retrying in "),
+            "{headless}"
+        );
+        assert!(headless.ends_with("Ctrl-C interrupts."), "{headless}");
+        assert!(!headless.contains("/stop"), "{headless}");
     }
 
     #[test]

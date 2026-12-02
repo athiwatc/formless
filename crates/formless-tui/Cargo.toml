@@ -39,6 +39,7 @@ windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Securit
 
 [dev-dependencies]
 criterion = "0.5"
+tokio-util.workspace = true
 
 [[bench]]
 name = "markdown"

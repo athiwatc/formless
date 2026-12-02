@@ -5077,6 +5077,10 @@ fn check_last_run_session(paths: &Paths, id: String) -> Result<String, String> {
     }
 }
 
+fn headless_retry_progress_enabled(output: RunOutput, quiet: bool) -> bool {
+    !quiet && matches!(output, RunOutput::Text | RunOutput::Final)
+}
+
 fn prepare_existing_headless_session(
     session: SessionInfo,
     pick: &mut Option<ModelPick>,
@@ -5130,6 +5134,7 @@ fn run_headless(
     let mut event_output = Vec::new();
     let mut target = cli_run_identity::Target::default();
     let progress = headless_progress_enabled(output, quiet, std::io::stderr().is_terminal());
+    let retry_progress = headless_retry_progress_enabled(output, quiet);
     let interactive = matches!(output, RunOutput::Text | RunOutput::Final);
     let mut final_answer: Option<String> = None;
     let mut validated_result: Option<Value> = None;
@@ -5348,7 +5353,7 @@ fn run_headless(
                 if !target.accepts(&ev)? {
                     continue;
                 }
-                if progress {
+                if progress || (retry_progress && matches!(&ev, Event::ProviderRetrying { .. })) {
                     if let Some(text) = live_feedback.event(&ev) {
                         eprintln!("{text}");
                     }
@@ -10003,6 +10008,30 @@ mod tests {
             super::RunOutput::JsonlEvents,
             false,
             true
+        ));
+    }
+
+    #[test]
+    fn headless_retry_progress_includes_scripted_final_but_not_quiet_or_json() {
+        assert!(super::headless_retry_progress_enabled(
+            super::RunOutput::Text,
+            false
+        ));
+        assert!(super::headless_retry_progress_enabled(
+            super::RunOutput::Final,
+            false
+        ));
+        assert!(!super::headless_retry_progress_enabled(
+            super::RunOutput::Final,
+            true
+        ));
+        assert!(!super::headless_retry_progress_enabled(
+            super::RunOutput::Json,
+            false
+        ));
+        assert!(!super::headless_retry_progress_enabled(
+            super::RunOutput::JsonlEvents,
+            false
         ));
     }
 
