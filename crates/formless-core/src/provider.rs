@@ -2745,7 +2745,7 @@ impl Provider {
         effort: Option<&str>,
     ) -> Result<(CompletionResult, Option<StructuredOutputError>)> {
         let dispatch = self.native_dispatch(messages, model);
-        let (v, served, used_fallback, unknown_cost) = if self.cfg.anthropic() {
+        let (v, attempted_model, used_fallback, unknown_cost) = if self.cfg.anthropic() {
             let mut body = crate::anthropic::body(model, messages, &[], false, effort, false);
             let (resp, _, served, used_fallback, permit) =
                 dispatch.post_provider(&mut body, None, true).await?;
@@ -2765,6 +2765,9 @@ impl Provider {
             dispatch.post_chat_served(&mut body, effort).await?
         };
         self.observe_probe_model(&v);
+        let served = Self::provider_reported_model(&v)
+            .unwrap_or(&attempted_model)
+            .to_string();
         let mut usage = Usage::parse(&v["usage"]);
         if let Some(usage) = &mut usage {
             usage.cost_unknown = unknown_cost && usage.cost.is_none();
@@ -2848,6 +2851,28 @@ impl Provider {
             used_fallback,
             unknown,
         ))
+    }
+
+    fn reported_model_name(value: &Value) -> Option<&str> {
+        value
+            .as_str()
+            .or_else(|| value.get("name").and_then(Value::as_str))
+            .or_else(|| value.get("id").and_then(Value::as_str))
+    }
+
+    fn provider_reported_model(response: &Value) -> Option<&str> {
+        [
+            response.pointer("/meta/model"),
+            response.pointer("/response/meta/model"),
+            response.pointer("/message/meta/model"),
+            response.pointer("/response/model"),
+            response.pointer("/message/model"),
+            response.get("model"),
+        ]
+        .into_iter()
+        .flatten()
+        .find_map(Self::reported_model_name)
+        .filter(|model| !model.trim().is_empty())
     }
 
     async fn post_provider(
@@ -3421,11 +3446,12 @@ impl Provider {
             let mut response_terminal = false;
             // Waiting for the response headers is cancellable too (a slow or
             // stuck endpoint must not outlive an interrupt).
-            let (resp, recovered, model_used, used_fallback, permit) = tokio::select! {
+            let (resp, recovered, attempted_model, used_fallback, permit) = tokio::select! {
                 _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
                 r = dispatch.post_provider_with_auth(&mut body, effort, true, &mut auth) => r?,
             };
-            let mut charged = AttemptUsage::new(self, &model_used, &permit);
+            let mut reported_model = None;
+            let mut charged = AttemptUsage::new(self, &attempted_model, &permit);
             let mut chat_terminal = ChatTerminal::new(
                 permit
                     .accounting
@@ -3498,6 +3524,9 @@ impl Provider {
                                     continue;
                                 }
                                 SseDataLine::Json(v) => {
+                                    if let Some(model) = Self::provider_reported_model(&v) {
+                                        reported_model = Some(model.to_string());
+                                    }
                                     self.observe_probe_model(&v);
                                     // Error/incomplete events can carry usage too. Observe
                                     // before branches that retry or return, not just success.
@@ -3736,7 +3765,7 @@ impl Provider {
                     usage,
                 },
                 recovered,
-                model_used,
+                reported_model.unwrap_or(attempted_model),
                 used_fallback,
             );
         };
@@ -3817,10 +3846,11 @@ impl Provider {
         let mut shown = false;
         loop {
             body["model"] = requested_model.clone();
-            let (resp, recovered, model_used, used_fallback, permit) = tokio::select! {
+            let (resp, recovered, attempted_model, used_fallback, permit) = tokio::select! {
                 _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
                 r = dispatch.post_provider_with_auth(&mut body, None, true, &mut auth) => r?,
             };
+            let mut reported_model = None;
             for n in recovered.notes {
                 if !notes.contains(&n) {
                     notes.push(n);
@@ -3830,12 +3860,13 @@ impl Provider {
             let mut stream = resp.bytes_stream();
             let mut buf: Vec<u8> = Vec::new();
             let mut f = crate::anthropic::Folded::default();
-            let mut charged = AttemptUsage::new(self, &model_used, &permit);
+            let mut charged = AttemptUsage::new(self, &attempted_model, &permit);
             let mut failed: Option<String> = None;
             let fold = |f: &mut crate::anthropic::Folded,
                         raw: &[u8],
                         on_delta: &mut F,
-                        charged: &mut AttemptUsage<'_>| {
+                        charged: &mut AttemptUsage<'_>,
+                        reported_model: &mut Option<String>| {
                 let line = String::from_utf8_lossy(raw);
                 let Some(data) = line.trim().strip_prefix("data:") else {
                     return;
@@ -3843,6 +3874,9 @@ impl Provider {
                 let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
                     return;
                 };
+                if let Some(model) = Self::provider_reported_model(&v) {
+                    *reported_model = Some(model.to_string());
+                }
                 self.observe_probe_model(&v);
                 match f.event(&v) {
                     crate::anthropic::Delta::Text(t) => on_delta(DeltaKind::Content, t),
@@ -3869,7 +3903,7 @@ impl Provider {
                             // A last event without its newline still counts.
                             if !buf.is_empty() {
                                 let rest = std::mem::take(&mut buf);
-                                fold(&mut f, &rest, &mut on_delta, &mut charged);
+                                fold(&mut f, &rest, &mut on_delta, &mut charged, &mut reported_model);
                             }
                             break 'read;
                         };
@@ -3884,7 +3918,7 @@ impl Provider {
                         buf.extend_from_slice(&chunk);
                         while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
                             let raw: Vec<u8> = buf.drain(..=pos).collect();
-                            fold(&mut f, &raw, &mut on_delta, &mut charged);
+                            fold(&mut f, &raw, &mut on_delta, &mut charged, &mut reported_model);
                             if f.error.is_some() {
                                 break 'read;
                             }
@@ -3973,7 +4007,7 @@ impl Provider {
                 tool_calls,
                 thinking_blocks: f.thinking_blocks,
                 dropped_reasoning_effort: false,
-                model_used,
+                model_used: reported_model.unwrap_or(attempted_model),
                 used_fallback,
                 truncated: f.truncated,
                 usage: Some(usage),

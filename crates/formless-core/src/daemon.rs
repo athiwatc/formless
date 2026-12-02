@@ -889,15 +889,16 @@ fn served_model_info(
         "fallback".to_string()
     } else if let Some(routing_pick) = routing_pick {
         format!("routing:{routing_pick}")
+    } else if served != requested {
+        "provider".to_string()
     } else {
         return None;
     };
-    (!served.is_empty() && (served != requested || (!used_fallback && routing_pick.is_some())))
-        .then(|| ServedModelInfo {
-            name: served.to_string(),
-            via,
-            requested: requested.to_string(),
-        })
+    (!served.is_empty()).then(|| ServedModelInfo {
+        name: served.to_string(),
+        via,
+        requested: requested.to_string(),
+    })
 }
 
 fn add_served_model_meta(

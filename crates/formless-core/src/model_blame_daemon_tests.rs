@@ -4,7 +4,7 @@ use std::{
     path::PathBuf,
     sync::{
         atomic::{AtomicUsize, Ordering},
-        Arc,
+        Arc, Mutex,
     },
     time::Duration,
 };
@@ -27,6 +27,7 @@ struct MockProvider {
     calls: AtomicUsize,
     responses: AtomicUsize,
     phase: AtomicUsize,
+    requested_models: Mutex<Vec<String>>,
 }
 
 fn response(model: &str, calls: Option<Vec<Value>>) -> Value {
@@ -36,7 +37,7 @@ fn response(model: &str, calls: Option<Vec<Value>>) -> Value {
         }
         None => json!([{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]),
     };
-    json!({"model":model,"choices":choices,"usage":{"prompt_tokens":10,"completion_tokens":4}})
+    json!({"model":"requested-envelope","meta":{"model":model},"choices":choices,"usage":{"prompt_tokens":10,"completion_tokens":4}})
 }
 
 async fn run_phase(daemon: &Arc<Daemon>, session_id: &str, text: &str) {
@@ -306,6 +307,7 @@ async fn serving_model_attribution_creates_cross_tool_signal_and_suppresses_cand
         calls: AtomicUsize::new(0),
         responses: AtomicUsize::new(0),
         phase: AtomicUsize::new(0),
+        requested_models: Mutex::new(Vec::new()),
     });
     let handler = mock.clone();
     let app = axum::Router::new().route(
@@ -315,7 +317,12 @@ async fn serving_model_attribution_creates_cross_tool_signal_and_suppresses_cand
             async move {
                 mock.calls.fetch_add(1, Ordering::SeqCst);
                 let phase = mock.phase.load(Ordering::SeqCst);
-                if phase != 0 && body["model"] == "answer-model-a" {
+                let requested_model = body["model"].as_str().unwrap_or("unknown").to_string();
+                mock.requested_models
+                    .lock()
+                    .unwrap()
+                    .push(requested_model.clone());
+                if phase != 0 && requested_model == "answer-model-a" {
                     return (
                         axum::http::StatusCode::SERVICE_UNAVAILABLE,
                         "fixture primary unavailable",
@@ -326,8 +333,14 @@ async fn serving_model_attribution_creates_cross_tool_signal_and_suppresses_cand
                 if response_index % 2 == 1 {
                     tokio::time::sleep(std::time::Duration::from_millis(100)).await;
                 }
-                let model = body["model"].as_str().unwrap_or("unknown");
-                let value = if response_index % 2 == 0 {
+                let model = match requested_model.as_str() {
+                    "answer-model-a" | "stable-a <QA> & Co" => "stable-a <QA> & Co",
+                    "answer-model-b" => "fallback-b <QA> & Co",
+                    other => other,
+                };
+                let value = if phase == 2 {
+                    response(model, None)
+                } else if response_index % 2 == 0 {
                     let fail = phase != 0;
                     let calls = (0..9)
                         .map(|index| {
@@ -426,11 +439,11 @@ async fn serving_model_attribution_creates_cross_tool_signal_and_suppresses_cand
     for tool_slices in slices {
         let old = tool_slices
             .iter()
-            .find(|slice| slice.model_used.as_deref() == Some("answer-model-a"))
+            .find(|slice| slice.model_used.as_deref() == Some("stable-a <QA> & Co"))
             .unwrap();
         let new = tool_slices
             .iter()
-            .find(|slice| slice.model_used.as_deref() == Some("answer-model-b"))
+            .find(|slice| slice.model_used.as_deref() == Some("fallback-b <QA> & Co"))
             .unwrap_or_else(|| {
                 panic!(
                     "missing fallback model slice: {:?}",
@@ -451,6 +464,24 @@ async fn serving_model_attribution_creates_cross_tool_signal_and_suppresses_cand
         .unwrap()
         .expect("cross-Tool model-change signal");
     assert_eq!(signal.affected_tools.len(), 3);
+    assert_eq!(signal.previous.model, "stable-a <QA> & Co");
+    assert_eq!(signal.current.model, "fallback-b <QA> & Co");
+    let message_models = daemon
+        .with_reader(|store| Ok(store.list_messages(&session_id)?))
+        .unwrap()
+        .into_iter()
+        .filter_map(|message| message.meta)
+        .filter_map(|meta| serde_json::from_str::<Value>(&meta).ok())
+        .filter_map(|meta| {
+            let served = meta.get("model")?;
+            Some((
+                served["name"].as_str()?.to_string(),
+                served["via"].as_str()?.to_string(),
+            ))
+        })
+        .collect::<Vec<_>>();
+    assert!(message_models.contains(&("stable-a <QA> & Co".into(), "provider".into())));
+    assert!(message_models.contains(&("fallback-b <QA> & Co".into(), "fallback".into())));
     let metrics: Value = daemon
         .handle(Request::ListToolMetrics { since: None })
         .await
@@ -489,11 +520,28 @@ async fn serving_model_attribution_creates_cross_tool_signal_and_suppresses_cand
         .unwrap();
     assert_eq!(
         daemon
+            .with_reader(|store| store.get_session(&session_id))
+            .unwrap()
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("stable-a <QA> & Co")
+    );
+    assert_eq!(
+        daemon
             .with_reader(|store| store.session_model_provider(&session_id))
             .unwrap()
             .as_deref(),
         Some("default")
     );
+    mock.phase.store(2, Ordering::SeqCst);
+    run_phase(&daemon, &session_id, "after actual-model revert").await;
+    assert!(mock
+        .requested_models
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|model| model == "stable-a <QA> & Co"));
     daemon
         .handle(Request::SetSessionModel {
             id: session_id.clone(),
