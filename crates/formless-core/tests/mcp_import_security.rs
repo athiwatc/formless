@@ -12,6 +12,11 @@ fn fixture(_env: &credential_env::EnvGuard) -> (Paths, Arc<Daemon>, std::path::P
     let mut cfg = Config::default();
     cfg.naming.enabled = false;
     cfg.save(&paths).unwrap();
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    _env.set("HOME", &home);
+    _env.set("USERPROFILE", &home);
+    _env.set("APPDATA", home.join("AppData/Roaming"));
     let project = base.join("project");
     std::fs::create_dir_all(project.join(".cursor")).unwrap();
     let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());

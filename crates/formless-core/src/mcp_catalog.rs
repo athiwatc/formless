@@ -697,15 +697,12 @@ pub fn candidates(files: &[(String, PathBuf)], workspace_folder: Option<&Path>) 
     let mut candidates = Vec::new();
     let mut errors = Vec::new();
     for (source, file) in files {
-        let candidate_workspace = if source.ends_with("(project)") {
-            workspace_folder
-        } else {
-            None
-        };
+        let candidate_workspace = workspace_folder;
         let text = match std::fs::read_to_string(file) {
             Ok(text) => text,
             Err(_) => {
                 errors.push(SourceProblem {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                     source: source.clone(),
                     message: format!("could not read {}", file.display()),
                 });
@@ -1068,7 +1065,7 @@ mod tests {
             Some(&workspace),
         );
         assert_eq!(got.candidates.len(), 3);
-        assert_eq!(got.errors.len(), 1);
+        assert!(got.errors.is_empty());
         let files = got.candidates.iter().find(|c| c.name == "files").unwrap();
         assert_eq!(files.server.args, ["-y", "@x/fs", "/tmp"]);
         assert_eq!(files.server.env.get("A").map(String::as_str), Some("1"));
@@ -1166,6 +1163,28 @@ mod tests {
             let spec = entry.args.iter().find(|a| **a != "-y").unwrap();
             let version = if entry.command == "npx" {
                 spec.rsplit_once('@').map(|(_, v)| v)
+    #[test]
+    fn workspace_folder_uses_the_supplied_cwd_for_global_sources() {
+        let dir =
+            std::env::temp_dir().join(format!("fl-mcp-global-workspace-{}", uuid::Uuid::new_v4()));
+        let workspace = dir.join("workspace");
+        let config = dir.join("mcp.json");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            &config,
+            r#"{"mcpServers":{"global":{"command":"${workspaceFolder}/bin/server"}}}"#,
+        )
+        .unwrap();
+        let scan = candidates(&[("Cursor".into(), config)], Some(&workspace));
+        assert!(scan.errors.is_empty());
+        assert_eq!(
+            scan.candidates[0].server.command,
+            format!("{}/bin/server", workspace.display())
+        );
+        assert!(scan.candidates[0].unresolved.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
             } else {
                 spec.split_once("==").map(|(_, v)| v)
             }
@@ -1173,6 +1192,8 @@ mod tests {
             assert!(
                 version.split('.').count() >= 3
                     && version.chars().all(|c| c.is_ascii_digit() || c == '.'),
+        let unreadable = dir.join("unreadable.json");
+        std::fs::create_dir_all(&unreadable).unwrap();
                 "{spec}"
             );
         }
@@ -1183,6 +1204,7 @@ mod tests {
         let _env = crate::credential_env::EnvGuard::isolated();
         let cases: Vec<Value> =
             serde_json::from_str(include_str!("../tests/fixtures/postgres-env/cases.json"))
+        assert_eq!(scan.errors.len(), 2);
                 .unwrap();
         for case in cases {
             let params = Map::from_iter([("url".into(), case["input"].clone())]);
