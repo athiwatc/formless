@@ -1394,6 +1394,8 @@ pub struct ModelBlameSignalInfo {
     pub change_id: i64,
     pub changed_at_ms: i64,
     pub previous: ModelIdentityInfo,
+    #[serde(default)]
+    pub previous_selection_model: Option<String>,
     pub current: ModelIdentityInfo,
     pub affected_tools: Vec<ModelBlameAffectedTool>,
 }

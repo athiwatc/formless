@@ -8983,7 +8983,7 @@ impl Daemon {
                 Some(crate::storage::InvocationAttribution {
                     provider: Some(identity.provider),
                     role: identity.role,
-                    requested_model: Some(requested_model.clone()),
+                    requested_model: Some(model.clone()),
                     used_model: Some(identity.model),
                     model_change_id: Some(model_change_id),
                 })
@@ -12645,7 +12645,7 @@ impl Daemon {
                         crate::storage::InvocationAttribution {
                             provider: Some(provider.name().to_string()),
                             role: role.clone(),
-                            requested_model: Some(requested.clone()),
+                            requested_model: Some(model.clone()),
                             used_model: Some(result.model_used.clone()),
                             model_change_id: None,
                         }

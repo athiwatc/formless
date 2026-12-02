@@ -649,7 +649,7 @@ fn model_blame_holds_only_new_model_failures_and_reverts_a_correlated_session_ch
             let attribution = InvocationAttribution {
                 provider: Some("mock".into()),
                 role: Some("primary".into()),
-                requested_model: Some("model-a".into()),
+                requested_model: Some("azure-deployment-a".into()),
                 used_model: Some("model-a".into()),
                 model_change_id: Some(0),
             };
@@ -672,6 +672,9 @@ fn model_blame_holds_only_new_model_failures_and_reverts_a_correlated_session_ch
                 .unwrap();
         }
     }
+    store
+        .set_session_model(session_id, Some("azure-deployment-b".into()), None)
+        .unwrap();
     assert_eq!(
         store
             .record_session_model_identity(session_id, &model_b)
@@ -683,7 +686,7 @@ fn model_blame_holds_only_new_model_failures_and_reverts_a_correlated_session_ch
             let attribution = InvocationAttribution {
                 provider: Some("mock".into()),
                 role: Some("primary".into()),
-                requested_model: Some("model-b".into()),
+                requested_model: Some("azure-deployment-b".into()),
                 used_model: Some("model-b".into()),
                 model_change_id: Some(1),
             };
@@ -709,7 +712,7 @@ fn model_blame_holds_only_new_model_failures_and_reverts_a_correlated_session_ch
             let attribution = InvocationAttribution {
                 provider: Some("mock".into()),
                 role: Some("primary".into()),
-                requested_model: Some("model-b".into()),
+                requested_model: Some("azure-deployment-b".into()),
                 used_model: Some("model-b".into()),
                 model_change_id: Some(1),
             };
@@ -743,6 +746,11 @@ fn model_blame_holds_only_new_model_failures_and_reverts_a_correlated_session_ch
         && tool.recent_samples == 3
         && tool.baseline_success_rate == 1.0
         && tool.recent_success_rate == 0.0));
+    assert_eq!(signal.previous.model, "model-a");
+    assert_eq!(
+        signal.previous_selection_model.as_deref(),
+        Some("azure-deployment-a")
+    );
     assert!(store
         .model_blame_hold_for_tool(&tools[0].0.id, 3, 3, 0.9)
         .unwrap()
@@ -811,7 +819,7 @@ fn model_blame_holds_only_new_model_failures_and_reverts_a_correlated_session_ch
         .revert_model_blame_signal(session_id, &signal.signal_id)
         .unwrap()
         .unwrap();
-    assert_eq!(session.model.as_deref(), Some("model-a"));
+    assert_eq!(session.model.as_deref(), Some("azure-deployment-a"));
     assert_eq!(
         store.session_model_provider(session_id).unwrap().as_deref(),
         Some("mock")
@@ -3633,6 +3641,24 @@ impl Store {
         if affected_tools.len() < MIN_AFFECTED_TOOLS {
             return Ok(None);
         }
+        let previous_selection_model: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT model_requested FROM invocations
+                 WHERE session_id=?1 AND model_change_id=?2 AND model_provider=?3
+                   AND model_role IS ?4 AND model_used=?5
+                   AND model_requested IS NOT NULL AND trim(model_requested)<>''
+                 ORDER BY created_at DESC,rowid DESC LIMIT 1",
+                params![
+                    session_id,
+                    previous_change_id,
+                    old_provider,
+                    old_role,
+                    old_model
+                ],
+                |row| row.get(0),
+            )
+            .optional()?;
         let signal = formless_protocol::ModelBlameSignalInfo {
             signal_id: uuid::Uuid::new_v4().to_string(),
             session_id: session_id.to_owned(),
@@ -3643,6 +3669,7 @@ impl Store {
                 role: old_role,
                 model: old_model,
             },
+            previous_selection_model,
             current: formless_protocol::ModelIdentityInfo {
                 provider,
                 role,
@@ -3851,11 +3878,20 @@ impl Store {
             tx.commit()?;
             return Ok(None);
         }
+        let previous_selection_model = signal
+            .previous_selection_model
+            .as_deref()
+            .filter(|model| !model.trim().is_empty())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "model-blame signal has no stored dispatched target and cannot be reverted"
+                )
+            })?;
         tx.execute(
             "UPDATE sessions SET model=?2,model_provider=?3,updated_at=?4 WHERE id=?1",
             params![
                 session_id,
-                signal.previous.model,
+                previous_selection_model,
                 signal.previous.provider,
                 now()
             ],
