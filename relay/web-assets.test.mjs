@@ -38,15 +38,34 @@ test("relay stamps the page and worker from a content-derived frontend build id"
   const page = await worker.fetch(request("/"), env);
   const buildId = page.headers.get("x-formless-build-id");
   assert.match(buildId, /^[a-f0-9]{64}$/);
-  assert.match(await page.text(), new RegExp(`name="formless-build" content="${buildId}"`));
+  const html = await page.text();
+  assert.match(html, new RegExp(`name="formless-build" content="${buildId}"`));
+  for (const asset of ["manifest.webmanifest", "icon-192.png", "app.css", "app.js"]) {
+    assert.ok(html.includes(`${asset}?v=${buildId}`), `${asset} is pinned to the page build`);
+  }
   assert.equal(page.headers.get("cache-control"), "no-cache");
 
   const serviceWorker = await worker.fetch(request("/sw.js"), env);
   const serviceWorkerText = await serviceWorker.text();
   assert.match(serviceWorkerText, new RegExp(`const BUILD_ID = "${buildId}"`));
-  assert.match(serviceWorkerText, /const CACHE = "formless-shell-" \+ BUILD_ID/);
+  assert.match(serviceWorkerText, /const CACHE_PREFIX = "formless-shell-"/);
+  assert.match(serviceWorkerText, /const CACHE = CACHE_PREFIX \+ BUILD_ID/);
   assert.equal(serviceWorker.headers.get("x-formless-build-id"), buildId);
   assert.equal(serviceWorker.headers.get("cache-control"), "no-cache");
+
+  for (const path of ["/app.js", "/transport.mjs", "/app.css", "/manifest.webmanifest", "/icon-192.png"]) {
+    const asset = await worker.fetch(request(`${path}?v=${buildId}`), env);
+    assert.equal(asset.status, 200, path);
+    assert.equal(asset.headers.get("x-formless-build-id"), buildId);
+    assert.equal(asset.headers.get("cache-control"), "public, max-age=31536000, immutable", path);
+  }
+
+  const legacyApp = await worker.fetch(request("/app.js"), env);
+  assert.equal(legacyApp.status, 200);
+  assert.equal(legacyApp.headers.get("cache-control"), "no-cache");
+  const manifestResponse = await worker.fetch(request(`/manifest.webmanifest?v=${buildId}`), env);
+  const manifest = JSON.parse(await manifestResponse.text());
+  assert.equal(manifest.icons[0].src, `icon-192.png?v=${buildId}`);
 
   const legacyMermaid = await worker.fetch(request("/vendor/mermaid.min.js"), env);
   assert.equal(legacyMermaid.status, 200);
@@ -56,9 +75,11 @@ test("relay stamps the page and worker from a content-derived frontend build id"
   assert.equal(mermaid.status, 200);
   assert.equal(mermaid.headers.get("cache-control"), "public, max-age=31536000, immutable");
   assert.equal(mermaid.headers.get("x-formless-build-id"), buildId);
-  const staleMermaid = await worker.fetch(request("/vendor/mermaid.min.js?v=stale"), env);
-  assert.equal(staleMermaid.status, 404);
-  assert.equal(staleMermaid.headers.get("cache-control"), "no-cache");
+  for (const path of ["/app.js?v=stale", "/vendor/mermaid.min.js?v=stale"]) {
+    const stale = await worker.fetch(request(path), env);
+    assert.equal(stale.status, 404, path);
+    assert.equal(stale.headers.get("cache-control"), "no-cache", path);
+  }
 });
 
 test("frontend build identity changes when deployed asset contents change", async () => {

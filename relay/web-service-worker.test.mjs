@@ -20,7 +20,7 @@ function workerListeners({ self: worker = {}, ...globals } = {}) {
   });
   return listeners;
 }
-function fetchEvent({ fetch, caches, path = "/app.js", method = "GET", request, globals = {} }) {
+function fetchEvent({ fetch, caches, path = "/app.js?v=" + BUILD_ID, method = "GET", request, globals = {} }) {
   const listeners = {};
   runInNewContext(source, {
     self: { addEventListener: (type, handler) => { listeners[type] = handler; } },
@@ -77,7 +77,7 @@ test("cached shell returns immediately while waitUntil retains a same-build refr
     fetch: async () => response,
     caches: { open: async (name) => {
       assert.equal(name, "formless-shell-" + BUILD_ID);
-      return { match: async path => { assert.equal(path, "/app.js"); return cachedResponse; }, put: (path, copy) => {
+      return { match: async path => { assert.equal(path, "/app.js?v=" + BUILD_ID); return cachedResponse; }, put: (path, copy) => {
         storedPath = path; storedResponse = copy; releasePut(); return write;
       } };
     } },
@@ -87,7 +87,7 @@ test("cached shell returns immediately while waitUntil retains a same-build refr
   const lifetime = pending[0].then(() => { finished = true; });
   await putStarted;
   assert.equal(finished, false);
-  assert.equal(storedPath, "/app.js");
+  assert.equal(storedPath, "/app.js?v=" + BUILD_ID);
   assert.equal(await storedResponse.text(), "updated shell");
   assert.equal(await cachedResponse.text(), "cached shell");
   completeWrite();
@@ -129,10 +129,11 @@ test("unsuccessful responses and non-shell requests do not write to the cache", 
   const response = new Response("not found", { status: 404 });
   let writes = 0;
   const caches = { open: async () => ({ match: async () => null, put: async () => { writes++; } }) };
-  for (const path of ["/app.js", "/auth", "https://other.example/app.js"]) {
+  const shellAsset = "/app.js?v=" + BUILD_ID;
+  for (const path of [shellAsset, "/auth", "https://other.example/app.js"]) {
     const { event, pending } = fetchEvent({ path, fetch: async () => response, caches });
-    assert.equal(await event.response, path === "/app.js" ? response : undefined);
-    assert.equal(pending.length, path === "/app.js" ? 1 : 0);
+    assert.equal(await event.response, path === shellAsset ? response : undefined);
+    assert.equal(pending.length, path === shellAsset ? 1 : 0);
     await Promise.all(pending);
   }
   assert.equal(writes, 0);
@@ -152,6 +153,8 @@ test("install caches only assets whose build header matches the worker", async (
   listeners.install({ waitUntil: promise => { lifetime = promise; } });
   await lifetime;
   assert.equal(cacheName, "formless-shell-" + BUILD_ID);
+  assert.ok(files.some(([path]) => path === "/app.js?v=" + BUILD_ID));
+  assert.ok(files.some(([path]) => path === "/transport.mjs?v=" + BUILD_ID));
   assert.ok(files.some(([path]) => path === "/vendor/mermaid.min.js?v=" + BUILD_ID));
   assert.equal(skipped, 0);
 
@@ -185,7 +188,7 @@ test("install discards the cache when deployment changes during precache", async
   let writes = 0, deleted = false, lifetime;
   const listeners = workerListeners({
     fetch: async path => new Response(path, {
-      headers: { "x-formless-build-id": path === "/app.css" ? "new-build" : BUILD_ID },
+      headers: { "x-formless-build-id": path.startsWith("/app.css?") ? "new-build" : BUILD_ID },
     }),
     caches: {
       open: async () => ({ put: async () => { writes++; } }),
@@ -193,7 +196,7 @@ test("install discards the cache when deployment changes during precache", async
     },
   });
   listeners.install({ waitUntil: promise => { lifetime = promise; } });
-  await assert.rejects(lifetime, /web asset build mismatch: \/app.css/);
+  await assert.rejects(lifetime, /web asset build mismatch: \/app.css\?v=fixture-build/);
   assert.equal(writes, 0);
   assert.equal(deleted, true);
 });
@@ -248,6 +251,53 @@ test("a versioned Mermaid cache miss rejects bytes from another build", async ()
   assert.equal((await event.response).type, "error");
   assert.equal(pending.length, 0);
   assert.equal(writes, 0);
+});
+
+test("an activated worker serves old pinned assets from their retained build cache", async () => {
+  const oldMermaid = new Response("old Mermaid", { headers: { "x-formless-build-id": "older-build" } });
+  const oldTransport = new Response("old transport", { headers: { "x-formless-build-id": "older-build" } });
+  let fetches = 0;
+  const caches = {
+    keys: async () => ["formless-shell-older-build", "formless-shell-" + BUILD_ID],
+    open: async name => {
+      assert.equal(name, "formless-shell-older-build");
+      return {
+        match: async path => {
+          if (path === "/vendor/mermaid.min.js?v=older-build") return oldMermaid;
+          if (path === "/transport.mjs?v=older-build") return null;
+          if (path === "/transport.mjs") return oldTransport;
+          return null;
+        },
+      };
+    },
+  };
+  for (const [path, expected] of [
+    ["/vendor/mermaid.min.js?v=older-build", oldMermaid],
+    ["/transport.mjs?v=older-build", oldTransport],
+  ]) {
+    const { event } = fetchEvent({ path, caches, fetch: async () => { fetches++; throw new Error("offline"); } });
+    assert.equal(await event.response, expected);
+  }
+  assert.equal(fetches, 0);
+});
+
+test("legacy unversioned shell requests use the unique retained cache and fail closed when ambiguous", async () => {
+  const oldTransport = new Response("old transport", { headers: { "x-formless-build-id": "older-build" } });
+  const uniqueCaches = {
+    keys: async () => ["formless-shell-older-build", "formless-shell-" + BUILD_ID],
+    open: async name => ({ match: async path => name === "formless-shell-older-build" && path === "/transport.mjs" ? oldTransport : null }),
+  };
+  const unique = fetchEvent({ path: "/transport.mjs", caches: uniqueCaches, fetch: async () => { throw new Error("offline"); } });
+  assert.equal(await unique.event.response, oldTransport);
+
+  const ambiguousCaches = {
+    keys: async () => ["formless-shell-older-build", "formless-shell-previous-build", "formless-shell-" + BUILD_ID],
+    open: async name => ({ match: async path => path === "/transport.mjs" && name.startsWith("formless-shell-") && name !== "formless-shell-" + BUILD_ID
+      ? new Response(name, { headers: { "x-formless-build-id": name.slice("formless-shell-".length) } })
+      : null }),
+  };
+  const ambiguous = fetchEvent({ path: "/transport.mjs", caches: ambiguousCaches, fetch: async () => { throw new Error("offline"); } });
+  assert.equal((await ambiguous.event.response).type, "error");
 });
 
 test("installed app shortcuts route to Main Chat and approvals", () => {

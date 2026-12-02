@@ -1,10 +1,39 @@
-// Serve cached assets immediately and refresh them in the background. A
-// worker caches only its own build, so deployment updates wait for approval;
-// the cached shell stays available offline. Never cache /auth, /ws or /relay/.
+// Serve cached assets immediately and refresh them in the background. Shell
+// URLs pin a build so tabs keep loading their original assets after activation.
+// Never cache /auth, /ws or /relay/.
 const BUILD_ID = "__FORMLESS_BUILD_ID__";
-const CACHE = "formless-shell-" + BUILD_ID;
+const CACHE_PREFIX = "formless-shell-";
+const CACHE = CACHE_PREFIX + BUILD_ID;
+const VERSIONED_ASSETS = ["/app.js", "/transport.mjs", "/app.css", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/icon-maskable-192.png", "/icon-maskable-512.png", "/vendor/mermaid.min.js"];
+const LEGACY_ASSETS = VERSIONED_ASSETS.filter((path) => path !== "/vendor/mermaid.min.js");
 const MERMAID = "/vendor/mermaid.min.js?v=" + BUILD_ID;
-const SHELL = ["/", "/app.js", "/transport.mjs", "/app.css", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png", "/icon-maskable-192.png", "/icon-maskable-512.png", MERMAID];
+const SHELL = ["/", ...VERSIONED_ASSETS.map((path) => path + "?v=" + BUILD_ID)];
+
+async function cachedVersionedAsset(path, buildId) {
+  const cacheName = CACHE_PREFIX + buildId;
+  if (!(await caches.keys()).includes(cacheName)) return null;
+  const cache = await caches.open(cacheName);
+  const hit = await cache.match(path);
+  if (hit?.headers.get("x-formless-build-id") === buildId) return hit;
+  if (buildId !== BUILD_ID) {
+    const legacy = await cache.match(path.slice(0, path.indexOf("?")));
+    if (legacy?.headers.get("x-formless-build-id") === buildId) return legacy;
+  }
+  return null;
+}
+
+async function cachedLegacyAsset(path) {
+  const names = (await caches.keys()).filter((name) => name.startsWith(CACHE_PREFIX) && name !== CACHE);
+  const matches = [];
+  for (const name of names) {
+    const buildId = name.slice(CACHE_PREFIX.length);
+    const response = await (await caches.open(name)).match(path);
+    if (response?.headers.get("x-formless-build-id") === buildId) matches.push({ buildId, response });
+  }
+  if (!matches.length) return null;
+  if (new Set(matches.map(({ buildId }) => buildId)).size !== 1) return Response.error();
+  return matches[0].response;
+}
 
 async function installShell() {
   const cache = await caches.open(CACHE);
@@ -107,13 +136,34 @@ async function receiveShare(request) {
 
 self.addEventListener("fetch", (e) => {
   const url = new URL(e.request.url);
-  const path = (url.pathname === "/index.html" ? "/" : url.pathname)
-    + (url.pathname === "/vendor/mermaid.min.js" ? url.search : "");
   if (e.request.method === "POST" && e.request.mode === "navigate" && url.origin === location.origin && url.pathname === "/share") {
     e.respondWith(receiveShare(e.request));
     return;
   }
-  if (e.request.method !== "GET" || url.origin !== location.origin || !SHELL.includes(path)) return;
+  if (e.request.method !== "GET" || url.origin !== location.origin) return;
+  const pinnedAsset = VERSIONED_ASSETS.includes(url.pathname) && url.searchParams.has("v");
+  if (pinnedAsset) {
+    const version = url.searchParams.get("v");
+    const path = url.pathname + "?v=" + version;
+    if (version !== BUILD_ID) {
+      e.respondWith(cachedVersionedAsset(path, version).then((hit) => {
+        if (hit) return hit;
+        return fetch(e.request).then((response) => {
+          if (!response.ok) return response;
+          if (response.headers.get("x-formless-build-id") !== version) return Response.error();
+          return response;
+        }).catch(() => Response.error());
+      }));
+      return;
+    }
+  }
+  if (LEGACY_ASSETS.includes(url.pathname) && !url.searchParams.has("v")) {
+    e.respondWith(cachedLegacyAsset(url.pathname).then((hit) => hit || Response.error()));
+    return;
+  }
+  const path = (url.pathname === "/index.html" ? "/" : url.pathname)
+    + (VERSIONED_ASSETS.includes(url.pathname) && url.searchParams.has("v") ? "?v=" + url.searchParams.get("v") : "");
+  if (!SHELL.includes(path)) return;
   const cached = caches.open(CACHE).then((cache) => cache.match(path));
   if (path === MERMAID) {
     e.respondWith(cached.catch(() => null).then((hit) => {
@@ -140,7 +190,7 @@ self.addEventListener("fetch", (e) => {
 self.addEventListener("push", (e) => {
   e.waitUntil(self.registration.showNotification("Formless", {
     body: "An approval or a question is waiting for you.",
-    icon: "icon-192.png",
+    icon: "/icon-192.png?v=" + BUILD_ID,
     tag: "formless-waiting",
     renotify: true,
   }));
@@ -158,7 +208,7 @@ self.addEventListener("message", (e) => {
   const session = options.data?.session;
   e.waitUntil(self.registration.showNotification(title, {
     body: options.body,
-    icon: "icon-192.png",
+    icon: "/icon-192.png?v=" + BUILD_ID,
     tag: options.tag,
     renotify: true,
     data: { session: typeof session === "string" ? session : null, client: source.id },

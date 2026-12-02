@@ -3775,7 +3775,7 @@
   // Mermaid measures text in a live off-screen copy whose inline styles the
   // CSP blocks (console noise only); .mermaid-measure supplies the same font
   // from app.css so the measured boxes match the final image.
-  const MERMAID_SRC = "vendor/mermaid.min.js?v=" + BUILD_ID;
+  const MERMAID_SRC = "/vendor/mermaid.min.js?v=" + BUILD_ID;
   const MERMAID_FONT = "ui-sans-serif, system-ui, -apple-system, \"Segoe UI\", sans-serif"; // = .mermaid-measure
   const mermaidCache = new Map();
   let mermaidReady = null;
@@ -11025,7 +11025,7 @@
     S.local = false;
     activateStorageScope();
     keyBytes.fill(0);
-    S.relayModule = await import("./transport.mjs");
+    S.relayModule = await import("./transport.mjs?v=" + BUILD_ID);
     // This bound covers retained byte-backed transport copies; rendered
     // application data/DOM and platform-native buffers are separate owners.
     if (!S.relayMemory) S.relayMemory = new S.relayModule.MemoryBudget(512 * 1024 * 1024);

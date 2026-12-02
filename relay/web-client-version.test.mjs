@@ -11,6 +11,11 @@ function fn(name) {
   return source.slice(start, source.indexOf("\n  }", start) + 4);
 }
 
+test("lazy frontend imports are pinned to the page build", () => {
+  assert.match(source, /import\("\.\/transport\.mjs\?v="\s*\+\s*BUILD_ID\)/);
+  assert.match(source, /const MERMAID_SRC = "\/vendor\/mermaid\.min\.js\?v=" \+ BUILD_ID/);
+});
+
 test("Settings exposes the current web client build and protocol", () => {
   const context = vm.createContext({
     BUILD_ID: "0123456789abcdef",

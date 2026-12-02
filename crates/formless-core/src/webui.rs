@@ -165,28 +165,31 @@ pub async fn start(daemon: Arc<Daemon>, port: u16) -> Result<Arc<WebUi>> {
         .route("/index.html", get(index))
         .route(
             "/app.js",
-            get(|s, h| asset(s, h, "text/javascript", APP_JS)),
+            get(|s, h, u| asset(s, h, u, "text/javascript", APP_JS)),
         )
         .route(
             "/transport.mjs",
-            get(|s, h| asset(s, h, "text/javascript", TRANSPORT_JS)),
+            get(|s, h, u| asset(s, h, u, "text/javascript", TRANSPORT_JS)),
         )
-        .route("/app.css", get(|s, h| asset(s, h, "text/css", APP_CSS)))
+        .route(
+            "/app.css",
+            get(|s, h, u| asset(s, h, u, "text/css", APP_CSS)),
+        )
         .route("/vendor/mermaid.min.js", get(mermaid))
         .route("/sw.js", get(service_worker))
         .route(
             "/manifest.webmanifest",
-            get(|s, h| asset(s, h, "application/manifest+json", MANIFEST)),
+            get(|s, h, u| asset(s, h, u, "application/manifest+json", MANIFEST)),
         )
-        .route("/icon-192.png", get(|s, h| icon(s, h, ICON_192)))
-        .route("/icon-512.png", get(|s, h| icon(s, h, ICON_512)))
+        .route("/icon-192.png", get(|s, h, u| icon(s, h, u, ICON_192)))
+        .route("/icon-512.png", get(|s, h, u| icon(s, h, u, ICON_512)))
         .route(
             "/icon-maskable-192.png",
-            get(|s, h| icon(s, h, ICON_MASKABLE_192)),
+            get(|s, h, u| icon(s, h, u, ICON_MASKABLE_192)),
         )
         .route(
             "/icon-maskable-512.png",
-            get(|s, h| icon(s, h, ICON_MASKABLE_512)),
+            get(|s, h, u| icon(s, h, u, ICON_MASKABLE_512)),
         )
         .route("/auth", post(auth))
         .route("/ws", get(ws))
@@ -241,13 +244,26 @@ async fn index(State(st): State<AppState>, headers: HeaderMap) -> Response {
 async fn asset(
     State(st): State<AppState>,
     headers: HeaderMap,
+    uri: Uri,
     content_type: &'static str,
     body: &'static str,
 ) -> Response {
     if !st.ui.host_ok(&headers) {
         return forbidden();
     }
-    secured(StatusCode::OK, content_type, body.to_string())
+    if asset_version(&uri).is_some_and(|version| version != web_build_id()) {
+        return secured(
+            StatusCode::NOT_FOUND,
+            "text/plain",
+            "web asset version mismatch".into(),
+        );
+    }
+    let body = body.replace("__FORMLESS_BUILD_ID__", web_build_id());
+    let mut response = secured(StatusCode::OK, content_type, body);
+    if asset_version(&uri).is_some() {
+        set_immutable(&mut response);
+    }
+    response
 }
 
 async fn service_worker(State(st): State<AppState>, headers: HeaderMap) -> Response {
@@ -262,11 +278,7 @@ async fn mermaid(State(st): State<AppState>, headers: HeaderMap, uri: Uri) -> Re
     if !st.ui.host_ok(&headers) {
         return forbidden();
     }
-    let version = uri.query().and_then(|query| {
-        query
-            .split('&')
-            .find_map(|parameter| parameter.strip_prefix("v="))
-    });
+    let version = asset_version(&uri);
     if version.is_some_and(|version| version != web_build_id()) {
         return secured(
             StatusCode::NOT_FOUND,
@@ -276,19 +288,43 @@ async fn mermaid(State(st): State<AppState>, headers: HeaderMap, uri: Uri) -> Re
     }
     let mut response = secured(StatusCode::OK, "text/javascript", MERMAID.to_string());
     if version.is_some() {
-        response.headers_mut().insert(
-            header::CACHE_CONTROL,
-            "public, max-age=31536000, immutable".parse().unwrap(),
-        );
+        set_immutable(&mut response);
     }
     response
 }
 
-async fn icon(State(st): State<AppState>, headers: HeaderMap, body: &'static [u8]) -> Response {
+fn asset_version(uri: &Uri) -> Option<&str> {
+    uri.query().and_then(|query| {
+        query
+            .split('&')
+            .find_map(|parameter| parameter.strip_prefix("v="))
+    })
+}
+
+fn set_immutable(response: &mut Response) {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        "public, max-age=31536000, immutable".parse().unwrap(),
+    );
+}
+
+async fn icon(
+    State(st): State<AppState>,
+    headers: HeaderMap,
+    uri: Uri,
+    body: &'static [u8],
+) -> Response {
     if !st.ui.host_ok(&headers) {
         return forbidden();
     }
-    (
+    if asset_version(&uri).is_some_and(|version| version != web_build_id()) {
+        return secured(
+            StatusCode::NOT_FOUND,
+            "text/plain",
+            "web asset version mismatch".into(),
+        );
+    }
+    let mut response = (
         StatusCode::OK,
         [
             (header::CONTENT_TYPE, "image/png"),
@@ -301,7 +337,11 @@ async fn icon(State(st): State<AppState>, headers: HeaderMap, body: &'static [u8
         ],
         body,
     )
-        .into_response()
+        .into_response();
+    if asset_version(&uri).is_some() {
+        set_immutable(&mut response);
+    }
+    response
 }
 
 /// One-time token (from the URL fragment) for a session cookie.

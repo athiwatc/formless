@@ -354,11 +354,12 @@ export const SECURITY_HEADERS = {
   "cross-origin-opener-policy": "same-origin",
 };
 
-const WEB_ASSETS = [
+export const WEB_ASSETS = [
   "/", "/app.js", "/transport.mjs", "/app.css", "/vendor/mermaid.min.js",
   "/sw.js", "/manifest.webmanifest", "/icon-192.png", "/icon-512.png",
   "/icon-maskable-192.png", "/icon-maskable-512.png",
 ];
+const VERSIONED_WEB_ASSETS = new Set(WEB_ASSETS.filter((path) => path !== "/" && path !== "/sw.js"));
 const webBuildIds = new WeakMap();
 
 async function webBuildId(env, request) {
@@ -406,11 +407,12 @@ function withSecurityHeaders(response, protocol, { buildId, cacheControl } = {})
 
 async function frontendResponse(request, env, protocol, buildId) {
   const url = new URL(request.url);
-  const mermaidVersion = url.pathname === "/vendor/mermaid.min.js" ? url.searchParams.get("v") : null;
-  if (mermaidVersion !== null && mermaidVersion !== buildId) {
+  const hasVersion = url.searchParams.has("v");
+  const requestedVersion = url.searchParams.get("v");
+  if (VERSIONED_WEB_ASSETS.has(url.pathname) && hasVersion && requestedVersion !== buildId) {
     return withSecurityHeaders(new Response("web asset version mismatch", { status: 404 }), protocol, { buildId });
   }
-  const dynamic = ["/", "/index.html", "/sw.js"].includes(url.pathname);
+  const dynamic = ["/", "/index.html", "/sw.js", "/manifest.webmanifest"].includes(url.pathname);
   let assetRequest = request;
   if (dynamic) {
     const headers = new Headers(request.headers);
@@ -434,10 +436,10 @@ async function frontendResponse(request, env, protocol, buildId) {
       headers,
     });
   }
-  const immutableMermaid = url.pathname === "/vendor/mermaid.min.js" && response.ok && mermaidVersion === buildId;
+  const immutableAsset = VERSIONED_WEB_ASSETS.has(url.pathname) && response.ok && hasVersion && requestedVersion === buildId;
   return withSecurityHeaders(response, protocol, {
     buildId,
-    cacheControl: immutableMermaid ? "public, max-age=31536000, immutable" : undefined,
+    cacheControl: immutableAsset ? "public, max-age=31536000, immutable" : undefined,
   });
 }
 

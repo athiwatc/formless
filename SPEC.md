@@ -6256,20 +6256,24 @@ platform APIs leave the feature inactive and do not retry automatically.
   so the link is just `#s=…` and opens in a browser already signed in.
   The page is an installable app: a web manifest and icons, and a service
   worker (`/sw.js`) with a content-derived build ID and a build-specific shell
-  cache. Installation fetches the full shell, including `/transport.mjs` and
-  `/vendor/mermaid.min.js?v=<build-id>`, and caches it only when every
-  response's `x-formless-build-id` matches the worker; a failed or mixed-build
-  install is rejected and its partial cache is discarded. Shell assets are
+  cache. The index pins the app script, stylesheet, transport module, manifest
+  and icons to its content-derived build ID. Installation fetches the full
+  pinned shell, including Mermaid, and caches it only when every response's
+  `x-formless-build-id` matches the worker; a failed or mixed-build install is
+  rejected and its partial cache is discarded. Current-build shell assets are
   served cache-first with background revalidation, and a response from another
-  build is neither cached nor returned on a cache miss. Mermaid is precached;
-  only the matching versioned URL is immutable, while legacy unversioned
-  requests remain `no-cache` and mismatched versioned requests are not served
-  as immutable content. The worker caches only the static shell, never
-  `/auth`, `/ws` or `/relay/`, and URL fragments never reach it. A new worker
-  waits for existing pages unless a user accepts the visible Reload prompt.
-  Accepting reloads only that tab; other tabs keep their old worker and cache,
-  receive an update notice offering reload, and are not claimed or forced onto
-  the new build. Prior build caches remain available for those tabs. Offline,
+  build is neither cached nor returned on a cache miss. When an accepted update
+  calls `skipWaiting`, existing tabs can receive the new controller even without
+  `clients.claim()`. Their build-pinned lazy/static requests resolve from the
+  matching retained build cache; the prior unversioned cache key is supported
+  for an unambiguous legacy request, while ambiguous legacy requests fail closed.
+  Only matching versioned asset URLs are immutable; legacy unversioned routes
+  remain `no-cache`, and mismatched versioned routes return 404 rather than
+  immutable wrong bytes. The worker caches only the static shell, never `/auth`,
+  `/ws` or `/relay/`, and URL fragments never reach it. A new worker waits for
+  user approval; the accepting/reloading tab loads the new shell, while other
+  tabs are offered reload and keep requesting their original pinned assets.
+  Prior build caches remain available for those tabs. Offline,
   the status pill says "offline · daemon unreachable" and the transcript says
   the daemon is offline. Settings shows the web client's build and protocol;
   daemon or relay protocol mismatches show reload/update guidance before or
