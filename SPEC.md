@@ -3816,6 +3816,16 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
   pre-migration copies by their recorded timestamp (not schema version),
   and the database's free pages (VACUUM). Each row
   says how many items and bytes; a real run is audit-logged.
+  In the daemon, manual GC and backup return `BUSY` while a Run, Invocation,
+  or pending handle is active; maintenance serializes new Run admissions while
+  it runs. If the daemon is unreachable, the offline GC/backup fallback first
+  claims exclusive profile ownership and refuses to proceed if the daemon still
+  owns the profile. The database free-space row uses the freelist size measured
+  before cleanup in both dry-run and apply, so pages freed by deleting snapshot
+  payloads are not counted a second time on top of those payload bytes. Apply
+  checks the post-cleanup freelist separately to decide whether to VACUUM; the
+  daemon runs VACUUM on a secondary SQLite connection after releasing the
+  writer Store mutex.
 - **Backup verification and drills.** `formless backup list` lists daily,
   migration and pre-restore database snapshots with sizes and verification age;
   `backup list --json` returns stable machine-readable rows.
@@ -3840,10 +3850,24 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
   Pre-migration retention keeps two newest copies and any receipt-pinned recovery
   point, and prunes only after successfully verifying the newest copy; actual
   removals are logged and audited. Failed verification preserves older copies.
-- **Backups.** The daemon copies the database (`VACUUM INTO`, consistent
-  under WAL) to `<data>/backups/formless-<UTC time>.db` when the newest is
-  a day old (checked hourly), keeping `daemon.backups_keep` (7; 0 = none).
-  `formless backup` / `Backup` / TUI `/backup` take one now. These are
+- **Backups.** The daemon copies the database with SQLite's incremental online
+  backup API from a reader connection to
+  `<data>/backups/formless-<UTC time>.db`, keeping `daemon.backups_keep`
+  (7; 0 = none); the snapshot phase does not hold the writer Store mutex.
+  The destination is compacted off the live writer on a best-effort basis;
+  after compaction failure, the copy is retained only if normal verification
+  succeeds. Verification failure discards that candidate and preserves older
+  backups.
+  Automatic backups are checked hourly when the newest is a day old. An
+  overdue startup backup gets a short grace bounded by the configured idle
+  timeout, then retries; a `BUSY` deferral retries after the smaller of ten
+  seconds and one second less than the idle grace, with a one-second minimum.
+  The daemon stays active while that retry is pending. While a Run,
+  Invocation, or pending handle is active, automatic backup warns and defers,
+  and daemon-side manual backup returns `BUSY`. `formless backup` /
+  `Backup` / TUI `/backup` take one now. When the CLI operates offline under
+  exclusive profile ownership, its direct backup continues to use `VACUUM
+  INTO`. These are
   **database-only** snapshots: copy `artifacts/` and `skills/` separately if they
   are needed. `config.toml`, credential files and OS keyring entries are excluded.
   The database can still contain sensitive conversation and Tool data. A separate

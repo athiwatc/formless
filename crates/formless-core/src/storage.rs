@@ -4860,6 +4860,54 @@ impl Store {
         Ok(())
     }
 
+    pub(crate) fn backup_incrementally_into(
+        &self,
+        dest: &Path,
+        compact: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        if dest.exists() {
+            return Err(anyhow!(
+                "backup destination already exists: {}",
+                dest.display()
+            ));
+        }
+        let copied = (|| -> Result<()> {
+            {
+                let mut target = Connection::open(dest)
+                    .with_context(|| format!("open backup {}", dest.display()))?;
+                let backup = rusqlite::backup::Backup::new(&self.conn, &mut target)
+                    .context("start incremental database backup")?;
+                backup
+                    .run_to_completion(128, std::time::Duration::from_millis(10), None)
+                    .context("copy incremental database backup")?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = copied {
+            let _ = std::fs::remove_file(dest);
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let sidecar = PathBuf::from(format!("{}{suffix}", dest.display()));
+                let _ = std::fs::remove_file(sidecar);
+            }
+            return Err(error);
+        }
+        if let Err(error) = compact(dest).context("compact incremental database backup") {
+            tracing::warn!(
+                "could not compact incremental database backup {}; retaining copied snapshot: {error:#}",
+                dest.display()
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn vacuum_database(file: &Path) -> Result<()> {
+        let conn = Connection::open(file).with_context(|| format!("open db {}", file.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("VACUUM")
+            .with_context(|| format!("vacuum database {}", file.display()))?;
+        Ok(())
+    }
+
     /// Drop restoration authority after rewind, retaining the path as a tombstone.
     /// Internal compatibility wrapper; live routes validate ownership first.
     pub fn forget_run_file(&self, run_id: &str, path: &str) -> Result<()> {
