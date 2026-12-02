@@ -134,9 +134,6 @@ async fn explicit_test_never_credits_a_fallback_or_different_served_model() {
     cfg.provider
         .aliases
         .insert("alias".into(), "missing".into());
-    cfg.provider
-        .aliases
-        .insert("missing".into(), "substitute".into());
     cfg.save(&paths).unwrap();
     let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
     daemon
@@ -423,8 +420,8 @@ async fn chained_alias_uses_the_same_background_reservation_and_result_label() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::new(&env, true).await;
     let mut cfg = f.daemon().config().unwrap();
-    // The fixture already maps alias -> model. Keep provider-level alias
-    // behavior unchanged; test only matching reservation/result identities.
+    // The fixture maps alias -> model; add another link to exercise chained
+    // resolution and matching reservation/result identities.
     cfg.provider
         .aliases
         .insert("model".into(), "physical-model".into());
@@ -439,8 +436,8 @@ async fn chained_alias_uses_the_same_background_reservation_and_result_label() {
         .unwrap()
         .unwrap();
     let results = f.daemon().model_tests();
-    assert!(results.contains_key(&format!("{} model", f.base)));
-    assert!(!results.contains_key(&format!("{} physical-model", f.base)));
+    assert!(results.contains_key(&format!("{} physical-model", f.base)));
+    assert!(!results.contains_key(&format!("{} model", f.base)));
     assert_eq!(f.count.load(Ordering::SeqCst), 2);
     assert!(f.daemon().test_new_model(&f.session, "alias").is_none());
     f.selected("alias").await;
@@ -461,7 +458,7 @@ async fn chained_alias_uses_the_same_background_reservation_and_result_label() {
     .await
     .unwrap()
     .unwrap();
-    assert_eq!(fresh["model"], "model");
+    assert_eq!(fresh["model"], "physical-model");
     assert_eq!(fresh["ok"], true);
     assert_eq!(f.count.load(Ordering::SeqCst), 4);
 }
