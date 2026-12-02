@@ -106,7 +106,7 @@ fn forecasts_use_reverted_provider_override_but_explicit_main_chat_provider_wins
         &store,
         &cfg,
         &ForecastInput {
-            session_id: Some(session_id),
+            session_id: Some(session_id.clone()),
             draft: "task".into(),
             ..Default::default()
         },
@@ -115,6 +115,47 @@ fn forecasts_use_reverted_provider_override_but_explicit_main_chat_provider_wins
     assert_eq!(
         forecast.basis.provider_key,
         crate::tokens::provider_key("alternate", &alternate)
+    );
+
+    cfg.provider
+        .model_context_tokens
+        .insert("run-only-role-model".into(), 100_000);
+    cfg.provider.prices.insert(
+        "run-only-role-model".into(),
+        crate::config::ModelPrice {
+            input: 250.0,
+            output: 250.0,
+            ..Default::default()
+        },
+    );
+    cfg.roles.insert(
+        "run-only".into(),
+        crate::config::RoleCfg {
+            provider: Some("default".into()),
+            model: "run-only-role-model".into(),
+            ..Default::default()
+        },
+    );
+    let role_selection =
+        crate::forecast::model_selection(&store, &cfg, Some(&session), Some("role:run-only"))
+            .unwrap();
+    assert_eq!(role_selection.provider, "default");
+    assert_eq!(role_selection.model, "run-only-role-model");
+    assert_eq!(role_selection.role.as_deref(), Some("run-only"));
+    let role_forecast = crate::forecast::estimate_store(
+        &store,
+        &cfg,
+        &ForecastInput {
+            session_id: Some(session_id.clone()),
+            model: Some("role:run-only".into()),
+            draft: "task".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        role_forecast.basis.provider_key,
+        crate::tokens::provider_key("default", &cfg.provider)
     );
 
     let main_session = store.main_chat().unwrap();

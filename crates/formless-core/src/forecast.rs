@@ -264,7 +264,11 @@ pub(crate) fn model_selection(
             "model '{wanted}' does not use selected Main Chat provider '{selected}'"
         );
     }
-    let provider = selected_provider.unwrap_or_else(|| role_provider.to_owned());
+    let provider = if role_cfg.is_some() {
+        role_provider.to_owned()
+    } else {
+        selected_provider.unwrap_or_else(|| role_provider.to_owned())
+    };
     let pcfg = cfg.provider_cfg_ref(Some(&provider))?;
     let model = role_cfg.map_or(wanted, |r| {
         pcfg.resolve_alias(if r.model.is_empty() {
