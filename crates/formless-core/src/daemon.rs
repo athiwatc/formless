@@ -13887,7 +13887,11 @@ impl Daemon {
         let name = cap_name(&full_name, 120);
         // What the bytes are, not what the client or the name claims (#855).
         let claimed = mime.filter(|m| !m.is_empty());
-        let mime = resolve_mime(claimed.as_deref(), &name, head);
+        let mime = if part.is_some() && head.len() < len {
+            resolve_mime_probe(claimed.as_deref(), &name, head)
+        } else {
+            resolve_mime(claimed.as_deref(), &name, head)
+        };
         let dir = self.paths.data_dir.join("artifacts");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}-{name}", uuid::Uuid::new_v4().simple()));
@@ -13906,11 +13910,20 @@ impl Daemon {
             )
         })?;
         let mut att = json!({"id": id, "name": name, "mime": mime, "bytes": len, "path": path_s});
+        let warning =
+            attachment_read_warning(&mime).or_else(|| attachment_read_warning_for(&name, &mime));
+        if let Some(warning) = warning {
+            att["warning"] = json!(warning);
+        }
         if full_name != name {
             att["full_name"] = json!(full_name);
         }
         self.with_store(|st| st.add_pending_attachment(session_id, &att))?;
-        Ok(json!({"id": id, "name": name, "mime": mime, "bytes": len}))
+        let mut result = json!({"id": id, "name": name, "mime": mime, "bytes": len});
+        if let Some(warning) = warning {
+            result["warning"] = json!(warning);
+        }
+        Ok(result)
     }
 
     /// Even process-created upload paths are removed through the same pinned
@@ -15178,7 +15191,40 @@ impl Daemon {
                 RequestFailure::not_found(format!("no artifact '{id}' in this session"))
             })?;
         let source = crate::attachment_access::read_artifact_record(&self.paths, &path, bytes)?;
-        let text = String::from_utf8_lossy(&source);
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("artifact");
+        let mime = resolve_mime(None, name, &source);
+        let text = match crate::office_documents::extract(name, &source)? {
+            Some(text) => text,
+            None => {
+                if !is_text_content(&source) {
+                    if let Some(warning) = attachment_read_warning(&mime) {
+                        return Err(anyhow!(
+                            "read_artifact cannot extract text from this attachment. {warning}"
+                        ));
+                    }
+                    return Err(anyhow!(
+                        "read_artifact cannot extract binary MIME type {mime} as text"
+                    ));
+                }
+                if mime == "application/pdf" || mime.starts_with("audio/") || is_raster_image(&mime)
+                {
+                    return Err(anyhow!(
+                        "read_artifact has no text extractor for provider-native binary type {mime}"
+                    ));
+                }
+                if let Some(warning) = attachment_read_warning(&mime) {
+                    return Err(anyhow!(
+                        "read_artifact cannot extract text from this attachment. {warning}"
+                    ));
+                }
+                String::from_utf8(source).map_err(|_| {
+                    anyhow!("read_artifact cannot extract text from this binary attachment")
+                })?
+            }
+        };
         if let Some(needle) = args["grep"].as_str().filter(|g| !g.is_empty()) {
             let needle = needle.to_lowercase();
             let hits: Vec<Value> = text
@@ -19932,18 +19978,175 @@ fn audio_format_claim(mime: &str) -> bool {
 }
 
 pub fn resolve_mime(claimed: Option<&str>, name: &str, bytes: &[u8]) -> String {
-    if let Some(real) = sniff_mime(bytes) {
-        return real.to_string();
-    }
-    let said = claimed.unwrap_or_else(|| guess_mime(name));
-    if is_raster_image(said) || said == "application/pdf" || audio_format_claim(said) {
-        return if std::str::from_utf8(bytes).is_ok() {
+    resolve_mime_inner(claimed, name, bytes, false)
+}
+
+fn resolve_mime_probe(claimed: Option<&str>, name: &str, bytes: &[u8]) -> String {
+    resolve_mime_inner(claimed, name, bytes, true)
+}
+
+fn resolve_mime_inner(
+    claimed: Option<&str>,
+    name: &str,
+    bytes: &[u8],
+    allow_truncated_text: bool,
+) -> String {
+    let text_content = |bytes: &[u8]| {
+        if allow_truncated_text {
+            is_text_content_prefix(bytes)
+        } else {
+            is_text_content(bytes)
+        }
+    };
+    let guessed = guess_mime(name);
+    let said = claimed.unwrap_or(guessed);
+    if office_document_mime(guessed) || office_document_mime(said) {
+        let office_mime = if office_document_mime(guessed) {
+            guessed
+        } else {
+            said
+        };
+        return if is_zip_container(bytes) {
+            office_mime.to_string()
+        } else if let Some(real) = sniff_mime(bytes) {
+            real.to_string()
+        } else if text_content(bytes) {
             "text/plain".into()
         } else {
             "application/octet-stream".into()
         };
     }
+    if is_zip_container(bytes) {
+        return "application/zip".into();
+    }
+    if let Some(real) = sniff_mime(bytes) {
+        return real.to_string();
+    }
+    if is_raster_image(said) || said == "application/pdf" || audio_format_claim(said) {
+        return if text_content(bytes) {
+            "text/plain".into()
+        } else {
+            "application/octet-stream".into()
+        };
+    }
+    if said == "application/octet-stream" {
+        return if text_content(bytes) {
+            "text/plain".into()
+        } else {
+            said.to_string()
+        };
+    }
+    if said.starts_with("text/") || matches!(said, "application/json" | "application/xml") {
+        return if text_content(bytes) {
+            said.to_string()
+        } else {
+            "application/octet-stream".into()
+        };
+    }
     said.to_string()
+}
+
+fn office_document_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.oasis.opendocument.text"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+}
+
+fn is_zip_container(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+}
+
+fn is_text_content(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| is_text_content_str(text, false))
+}
+
+fn is_text_content_prefix(bytes: &[u8]) -> bool {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) if error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap()
+        }
+        Err(_) => return false,
+    };
+    is_text_content_str(text, true)
+}
+
+fn is_text_content_str(text: &str, allow_truncated_escape: bool) -> bool {
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if !ch.is_control() {
+            continue;
+        }
+        if matches!(ch, '\n' | '\r' | '\t') {
+            continue;
+        }
+        if ch != '\u{1b}' {
+            return false;
+        }
+        match chars.next() {
+            Some('[') => {}
+            None if allow_truncated_escape => return true,
+            _ => return false,
+        }
+        let mut final_byte = false;
+        for parameter in chars.by_ref() {
+            if ('@'..='~').contains(&parameter) {
+                final_byte = true;
+                break;
+            }
+            if !('\u{20}'..='\u{3f}').contains(&parameter) {
+                return false;
+            }
+        }
+        if !final_byte && !allow_truncated_escape {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn attachment_read_warning(mime: &str) -> Option<&'static str> {
+    let has_reader = mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/xml"
+                | "application/pdf"
+                | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                | "application/vnd.oasis.opendocument.text"
+                | "image/svg+xml"
+        )
+        || mime.starts_with("audio/")
+        || is_raster_image(mime);
+    (!has_reader).then_some(NO_TEXT_READER_WARNING)
+}
+
+const NO_TEXT_READER_WARNING: &str =
+    "The agent can see only the attachment name and size; this binary type has no text extractor.";
+
+pub fn attachment_read_warning_for(name: &str, mime: &str) -> Option<&'static str> {
+    let ext = name
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let office_mime_mismatch = match mime {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => ext != "docx",
+        "application/vnd.oasis.opendocument.text" => ext != "odt",
+        _ => false,
+    };
+    if office_mime_mismatch {
+        Some(NO_TEXT_READER_WARNING)
+    } else if mime == "application/octet-stream" && matches!(ext.as_str(), "docx" | "odt") {
+        None
+    } else {
+        attachment_read_warning(mime)
+    }
 }
 
 /// Shared credential-directory policy for attachment guards and MCP exposure.
@@ -20065,6 +20268,9 @@ pub fn guess_mime(name: &str) -> &'static str {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "wav" => "audio/wav",
         "mp3" => "audio/mpeg",
         "json" => "application/json",

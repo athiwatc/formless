@@ -9740,9 +9740,21 @@ pub fn provider_message(m: &MessageInfo) -> Value {
                     ));
                     continue;
                 }
+                let mime = a["mime"].as_str().unwrap_or("application/octet-stream");
+                let warning = a["warning"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| {
+                        crate::daemon::attachment_read_warning_for(
+                            a["name"].as_str().unwrap_or_default(),
+                            mime,
+                        )
+                        .map(str::to_string)
+                    })
+                    .map(|warning| format!(" {warning}"))
+                    .unwrap_or_default();
                 content.push_str(&format!(
-                    "\n[attached: {name} ({}, {} bytes), artifact {}; read it with read_artifact]",
-                    a["mime"].as_str().unwrap_or("application/octet-stream"),
+                    "\n[attached: {name} ({mime}, {} bytes), artifact {}; read it with read_artifact.{warning}]",
                     a["bytes"],
                     a["id"].as_str().unwrap_or_default()
                 ));

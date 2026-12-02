@@ -1423,7 +1423,10 @@ pasting paths.
   an artifact of that Session (20 MB max; the MIME type is guessed from
   the extension when not given). The file waits for the Session's next
   user message, whether sent, steered or queued, and is recorded in that
-  message's metadata.
+  message's metadata. `read_artifact` extracts bounded text from DOCX and
+  ODT document XML when read; it never executes package content. XLSX and
+  other binary formats without a text reader stay as artifacts and show an
+  intake warning that the agent can see only the file name and size.
 - **Chunked uploads** (#909): `AttachBegin {session_id, name, bytes,
   mime?}` checks the size against the limit before any byte is sent and
   returns `{upload_id, chunk_bytes, max_bytes}` (256 KB pieces, well under
@@ -1558,7 +1561,9 @@ pasting paths.
   even if its chip was removed.
 - **What the model sees:** each attachment adds a reference line to the
   message, `[attached: name (mime, bytes), artifact ID; read it with
-  read_artifact]`. Images also go inline as `image_url` parts (8 MB max)
+  read_artifact]`. DOCX and ODT reads return extracted document text rather
+  than ZIP bytes; unsupported binary types are called out in the reference
+  and `read_artifact` refuses to lossily decode them. Images also go inline as `image_url` parts (8 MB max)
   when the model accepts images: `provider.model_meta[model].vision`, then
   `provider.vision`, or a guess from the model name when unset. This works on
   Chat Completions with native tool calling; elsewhere the reference line
@@ -1989,8 +1994,10 @@ pattern (§4.4).
   - `read_module(name, version?)` — a module's source, description,
     version list and the Tools that require it.
   - `read_artifact(id, offset?, length?, grep?)` — a slice (or matching
-    lines) of an artifact this Session stored (§9.6); no approval, and
-    other Sessions' artifacts are refused.
+    lines) of an artifact this Session stored (§9.6); DOCX and ODT return
+    bounded text from their main document XML parts, while unsupported
+    binary artifacts return an explicit error instead of lossy bytes. No
+    approval is needed, and other Sessions' artifacts are refused.
   - `unload_tools(names)` — drop Tools from the Session's listing at its
     next compaction.
   - `read_tool(name, version?, diff_from?)` — the full definition (code,
