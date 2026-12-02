@@ -93,6 +93,9 @@ def expose_script(route):
         return {...S.sessions.find(s=>s.id===req.id),pinned:req.pinned};
       }
       if(req.type==='run_files') return {run_id:'fixture-run',files:[{path:'example.txt',status:'unchanged',revertible:false}],untracked_writes_possible:false};
+      if(req.type==='get_tools_snapshot') return req.known_version
+        ? {version:req.known_version,unchanged:true}
+        : {version:'focus-tools-v1',unchanged:false,value:[]};
       if(req.type==='list_tools'||req.type==='list_modules') return [];
       if(req.type==='list_harnesses') return ['claude','codex','pi','opencode','antigravity','acp','muse'].map(kind=>({
         kind,installed:true,signed_in:null,detail:'Long harness probe detail. '.repeat(12)}));
