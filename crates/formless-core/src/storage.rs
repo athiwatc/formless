@@ -627,6 +627,97 @@ fn symlinked_filesystem_grant_matches_canonical_runtime_evidence() {
     assert!(audit.suggested_narrowing.is_none());
 }
 
+#[cfg(unix)]
+#[test]
+fn process_alias_grant_matches_canonical_runtime_evidence() {
+    use std::os::unix::fs::PermissionsExt;
+
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let fixture =
+        TempDir(std::env::temp_dir().join(format!("fl-process-alias-{}", uuid::Uuid::new_v4())));
+    std::fs::create_dir_all(&fixture.0).unwrap();
+    let alias_name = format!("alias-{}", uuid::Uuid::new_v4());
+    let target = fixture.0.join(format!("target-{}", uuid::Uuid::new_v4()));
+    let alias = fixture.0.join(&alias_name);
+    std::fs::write(&target, "#!/bin/sh\nexit 0\n").unwrap();
+    std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::os::unix::fs::symlink(&target, &alias).unwrap();
+
+    let process_grant = format!("process:{alias_name}");
+    let caps = Capabilities::parse(&[process_grant.clone(), "env:PATH".into()]).unwrap();
+    let declarations = caps.to_specs();
+    let input = json!({
+        "command": alias_name,
+        "env": {"PATH": fixture.0.to_string_lossy()}
+    });
+    let effective =
+        formless_runtime::caps::effective_capability_bindings(&declarations, &input).unwrap();
+    let invocation_scope = format!("process:{}", alias.display());
+    let target_scope = format!("process:{}", target.canonicalize().unwrap().display());
+
+    let store = Store::open_in_memory().unwrap();
+    let (tool, version) = store
+        .create_tool_version(
+            "process_alias_audit_fixture",
+            "",
+            "{}",
+            "{}",
+            "",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let invocation = store
+        .start_invocation(&tool.id, version, None, None, None, "{}")
+        .unwrap();
+    let request = formless_runtime::ExecRequest {
+        code: "function run(i) { return process.run(i.command, [], {env: i.env}).code; }".into(),
+        input,
+        output_schema: None,
+        caps,
+        memory_mb: 64,
+        mode: formless_runtime::HostMode::Live,
+        cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        overlay: None,
+        activity: None,
+        modules: std::sync::Arc::new(Vec::new()),
+    };
+    let outcome =
+        formless_runtime::execute(&request, std::sync::Arc::new(formless_runtime::NoHostOps))
+            .unwrap();
+    assert_eq!(outcome.output, 0);
+    assert!(outcome.exercised_capabilities.contains(&invocation_scope));
+    assert!(outcome.exercised_capabilities.contains(&target_scope));
+    store
+        .set_invocation_capability_evidence(
+            &invocation,
+            &effective,
+            &outcome.exercised_capabilities,
+            outcome.capability_evidence_complete,
+        )
+        .unwrap();
+
+    let audit = store
+        .capability_audit(&tool.id, version, &tool.capabilities, 30)
+        .unwrap();
+    let entry = audit
+        .capabilities
+        .iter()
+        .find(|entry| entry.declared == process_grant)
+        .unwrap();
+    assert_eq!(entry.exercised, [invocation_scope]);
+    assert_eq!(entry.exercised_invocations, 1);
+    assert_eq!(entry.unused_invocations, 0);
+    assert_eq!(entry.unknown_invocations, 0);
+}
+
 #[cfg(test)]
 #[test]
 fn capability_audit_matches_declarations_and_reports_concrete_bound_roots() {

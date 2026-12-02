@@ -2770,6 +2770,13 @@ impl State {
             .map(|subcommand| format!("process:{binary}:{subcommand}"))
             .unwrap_or_else(|| format!("process:{binary}"));
         self.observe_capability(scope);
+        if !caps::same_path_spelling(&executable.raw, &executable.canonical) {
+            let alias = executable.raw.to_string_lossy();
+            let scope = observed_subcommand
+                .map(|subcommand| format!("process:{alias}:{subcommand}"))
+                .unwrap_or_else(|| format!("process:{alias}"));
+            self.observe_capability(scope);
+        }
         if let Some(env) = a["env"].as_object() {
             for key in env.keys() {
                 if steers_execution(key) && self.caps.env.iter().any(|grant| grant == key) {
