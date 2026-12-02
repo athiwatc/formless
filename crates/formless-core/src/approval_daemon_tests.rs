@@ -518,6 +518,7 @@ async fn late_pending_model_input_retains_failed_audit_evidence_until_handle_con
             &Arc::new(AtomicBool::new(false)),
             &cancel,
             0,
+            None,
         )
         .await;
     let answer: Value = serde_json::from_str(&answer).unwrap();

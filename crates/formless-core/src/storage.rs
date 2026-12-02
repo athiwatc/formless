@@ -178,12 +178,29 @@ pub struct AttemptRecord {
     pub candidate: CandidateData,
 }
 
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct InvocationAttribution {
+    pub provider: Option<String>,
+    pub role: Option<String>,
+    pub requested_model: Option<String>,
+    pub used_model: Option<String>,
+    pub model_change_id: Option<i64>,
+}
+
 /// Newest `*.run_unasked` audit records kept (approvals-off mode logs one
 /// per sensitive call).
 pub const UNASKED_KEEP: i64 = 2000;
+const MODEL_BLAME_WINDOW_MS: i64 = 15 * 60 * 1000;
 
 fn now() -> String {
     chrono::Utc::now().to_rfc3339()
+}
+
+fn now_ms() -> i64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as i64
 }
 
 #[cfg(test)]
@@ -327,7 +344,426 @@ fn invocation_served_models_are_exposed_in_tool_detail() {
 
 #[cfg(test)]
 #[test]
-fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
+fn model_quality_keeps_actual_and_unknown_legacy_slices_separate() {
+    let store = Store::open_in_memory().unwrap();
+    let caps = Capabilities::parse(&[]).unwrap();
+    let (tool, version) = store
+        .create_tool_version(
+            "model_quality_fixture",
+            "",
+            "{}",
+            "{}",
+            "",
+            &caps,
+            64,
+            "user",
+        )
+        .unwrap();
+    let actual = InvocationAttribution {
+        provider: Some("mock".into()),
+        role: Some("primary".into()),
+        requested_model: Some("alias".into()),
+        used_model: Some("model-a".into()),
+        model_change_id: Some(1),
+    };
+    for (status, tag, run_id) in [
+        ("success", "", "run-a"),
+        ("success", "", "run-b"),
+        ("failure", "validation", "run-b"),
+    ] {
+        store
+            .record_invocation_with_attribution(
+                &tool.id,
+                version,
+                Some("session"),
+                Some(run_id),
+                None,
+                status,
+                tag,
+                "{}",
+                "",
+                "",
+                1,
+                20,
+                Some(&actual),
+            )
+            .unwrap();
+    }
+    for (status, tag) in [
+        ("running", ""),
+        ("failure", "user-cancelled"),
+        ("failure", "resource"),
+        ("failure", "abandoned"),
+    ] {
+        store
+            .record_invocation_with_attribution(
+                &tool.id,
+                version,
+                Some("session"),
+                Some("run-b"),
+                None,
+                status,
+                tag,
+                "{}",
+                "",
+                "",
+                1,
+                20,
+                Some(&actual),
+            )
+            .unwrap();
+    }
+    store
+        .record_invocation(
+            &tool.id, version, None, None, None, "success", "", "{}", "", "", 1, 20,
+        )
+        .unwrap();
+
+    let slices = store.tool_model_quality(&tool.id, None, None).unwrap();
+    let known = slices
+        .iter()
+        .find(|slice| slice.model_used.as_deref() == Some("model-a"))
+        .unwrap();
+    assert_eq!(known.sample_count, 3);
+    assert_eq!(known.total, 3);
+    assert_eq!(known.success, 2);
+    assert_eq!(known.failure, 1);
+    assert_eq!(known.validation_failures, 1);
+    assert_eq!(known.validation_failure_rate, Some(1.0 / 3.0));
+    assert_eq!(known.retry_count, 1);
+    assert_eq!(known.success_rate, Some(2.0 / 3.0));
+    assert_eq!(known.retry_rate, Some(0.5));
+    let legacy = slices
+        .iter()
+        .find(|slice| slice.model_used.is_none())
+        .unwrap();
+    assert_eq!(legacy.sample_count, 1);
+    assert_eq!(legacy.success, 1);
+    assert_eq!(legacy.provider, None);
+}
+
+#[cfg(test)]
+#[test]
+fn session_model_identity_changes_on_provider_and_role_changes() {
+    let store = Store::open_in_memory().unwrap();
+    let session_id = "session-model-identity-change-test";
+    store
+        .conn
+        .execute(
+            "INSERT INTO sessions(id,name,created_at,updated_at) VALUES(?1,?1,?2,?2)",
+            params![session_id, now()],
+        )
+        .unwrap();
+    let identity = |provider: &str, role: &str| formless_protocol::ModelIdentityInfo {
+        provider: provider.into(),
+        role: Some(role.into()),
+        model: "same-model".into(),
+    };
+
+    assert_eq!(
+        store
+            .record_session_model_identity(session_id, &identity("mock", "primary"))
+            .unwrap(),
+        0
+    );
+    assert_eq!(
+        store
+            .record_session_model_identity(session_id, &identity("alternate", "primary"))
+            .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .record_session_model_identity(session_id, &identity("alternate", "fallback"))
+            .unwrap(),
+        2
+    );
+    assert_eq!(
+        store
+            .record_session_model_identity(session_id, &identity("alternate", "fallback"))
+            .unwrap(),
+        2
+    );
+}
+
+#[cfg(test)]
+#[test]
+fn model_blame_holds_only_new_model_failures_and_reverts_a_correlated_session_change() {
+    let store = Store::open_in_memory().unwrap();
+    let caps = Capabilities::parse(&[]).unwrap();
+    let mut tools = Vec::new();
+    for index in 0..3 {
+        let (tool, version) = store
+            .create_tool_version(
+                &format!("model_signal_fixture_{index}"),
+                "",
+                "{}",
+                "{}",
+                "",
+                &caps,
+                64,
+                "user",
+            )
+            .unwrap();
+        tools.push((tool, version));
+    }
+    let session_id = "model-blame-session";
+    store
+        .conn
+        .execute(
+            "INSERT INTO sessions(id,name,created_at,updated_at) VALUES(?1,?1,?2,?2)",
+            params![session_id, now()],
+        )
+        .unwrap();
+    let model_a = formless_protocol::ModelIdentityInfo {
+        provider: "mock".into(),
+        role: Some("primary".into()),
+        model: "model-a".into(),
+    };
+    let model_b = formless_protocol::ModelIdentityInfo {
+        provider: "mock".into(),
+        role: Some("primary".into()),
+        model: "model-b".into(),
+    };
+    assert_eq!(
+        store
+            .record_session_model_identity(session_id, &model_a)
+            .unwrap(),
+        0
+    );
+    for (tool, version) in &tools {
+        for _ in 0..3 {
+            let attribution = InvocationAttribution {
+                provider: Some("mock".into()),
+                role: Some("primary".into()),
+                requested_model: Some("model-a".into()),
+                used_model: Some("model-a".into()),
+                model_change_id: Some(0),
+            };
+            store
+                .record_invocation_with_attribution(
+                    &tool.id,
+                    *version,
+                    Some(session_id),
+                    None,
+                    None,
+                    "success",
+                    "",
+                    "{}",
+                    "",
+                    "",
+                    1,
+                    20,
+                    Some(&attribution),
+                )
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        store
+            .record_session_model_identity(session_id, &model_b)
+            .unwrap(),
+        1
+    );
+    for (tool, version) in &tools {
+        for _ in 0..3 {
+            let attribution = InvocationAttribution {
+                provider: Some("mock".into()),
+                role: Some("primary".into()),
+                requested_model: Some("model-b".into()),
+                used_model: Some("model-b".into()),
+                model_change_id: Some(1),
+            };
+            store
+                .record_invocation_with_attribution(
+                    &tool.id,
+                    *version,
+                    Some(session_id),
+                    None,
+                    None,
+                    "failure",
+                    "validation",
+                    "{}",
+                    "",
+                    "",
+                    1,
+                    20,
+                    Some(&attribution),
+                )
+                .unwrap();
+        }
+        for tag in ["user-cancelled", "resource", "abandoned"] {
+            let attribution = InvocationAttribution {
+                provider: Some("mock".into()),
+                role: Some("primary".into()),
+                requested_model: Some("model-b".into()),
+                used_model: Some("model-b".into()),
+                model_change_id: Some(1),
+            };
+            store
+                .record_invocation_with_attribution(
+                    &tool.id,
+                    *version,
+                    Some(session_id),
+                    None,
+                    None,
+                    "failure",
+                    tag,
+                    "{}",
+                    "",
+                    "",
+                    1,
+                    20,
+                    Some(&attribution),
+                )
+                .unwrap();
+        }
+    }
+    let signal = store
+        .maybe_create_model_blame_signal(session_id, 1)
+        .unwrap()
+        .unwrap();
+    assert_eq!(signal.change_id, 1);
+    assert_eq!(signal.affected_tools.len(), 3);
+    assert!(signal.affected_tools.iter().all(|tool| tool.version == 1
+        && tool.baseline_samples == 3
+        && tool.recent_samples == 3
+        && tool.baseline_success_rate == 1.0
+        && tool.recent_success_rate == 0.0));
+    assert!(store
+        .model_blame_hold_for_tool(&tools[0].0.id, 3, 3, 0.9)
+        .unwrap()
+        .is_some());
+
+    let (same_model_tool, same_model_version) = store
+        .create_tool_version(
+            "same_model_failure_fixture",
+            "",
+            "{}",
+            "{}",
+            "",
+            &caps,
+            64,
+            "user",
+        )
+        .unwrap();
+    for (status, tag) in [
+        ("success", ""),
+        ("success", ""),
+        ("success", ""),
+        ("failure", "validation"),
+        ("failure", "validation"),
+        ("failure", "validation"),
+    ] {
+        let attribution = InvocationAttribution {
+            provider: Some("mock".into()),
+            role: Some("primary".into()),
+            requested_model: Some("model-a".into()),
+            used_model: Some("model-a".into()),
+            model_change_id: Some(0),
+        };
+        store
+            .record_invocation_with_attribution(
+                &same_model_tool.id,
+                same_model_version,
+                Some(session_id),
+                None,
+                None,
+                status,
+                tag,
+                "{}",
+                "",
+                "",
+                1,
+                20,
+                Some(&attribution),
+            )
+            .unwrap();
+    }
+    assert!(store
+        .model_blame_hold_for_tool(&same_model_tool.id, 3, 3, 0.9)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store.windowed_success(&same_model_tool.id, 3).unwrap(),
+        (3, Some(0.0))
+    );
+    store.enqueue_optimise(&same_model_tool.id).unwrap();
+    assert_eq!(
+        store.optimise_queue().unwrap(),
+        vec![same_model_tool.id.clone()]
+    );
+
+    let session = store
+        .revert_model_blame_signal(session_id, &signal.signal_id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(session.model.as_deref(), Some("model-a"));
+    assert_eq!(
+        store.session_model_provider(session_id).unwrap().as_deref(),
+        Some("mock")
+    );
+    assert_eq!(store.model_blame_signal(session_id).unwrap(), None);
+    let local_hold = store
+        .model_blame_hold_for_tool(&tools[0].0.id, 3, 3, 0.9)
+        .unwrap()
+        .unwrap();
+    assert!(local_hold.reason.contains("100%"), "{}", local_hold.reason);
+    store
+        .conn
+        .execute(
+            "UPDATE invocations SET created_at=datetime('now','-20 minutes') WHERE tool_id=?1",
+            params![tools[0].0.id],
+        )
+        .unwrap();
+    assert!(store
+        .model_blame_hold_for_tool(&tools[0].0.id, 3, 3, 0.9)
+        .unwrap()
+        .is_none());
+    let hold_active: bool = store
+        .conn
+        .query_row(
+            "SELECT active FROM optimizer_model_holds WHERE tool_id=?1",
+            params![tools[0].0.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(!hold_active, "expired evidence releases the persisted hold");
+    let next_identity = formless_protocol::ModelIdentityInfo {
+        provider: "mock".into(),
+        role: Some("primary".into()),
+        model: "model-c".into(),
+    };
+    let next_change = store
+        .record_session_model_identity(session_id, &next_identity)
+        .unwrap();
+    let mut dismissed = signal.clone();
+    dismissed.signal_id = uuid::Uuid::new_v4().to_string();
+    dismissed.change_id = next_change;
+    dismissed.changed_at_ms = now_ms();
+    dismissed.previous = signal.current.clone();
+    dismissed.current = next_identity;
+    let payload = serde_json::to_string(&dismissed).unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO model_blame_signals(signal_id,session_id,change_id,status,payload,created_at_ms) VALUES(?1,?2,?3,'active',?4,?5)",
+            params![dismissed.signal_id, session_id, dismissed.change_id, payload, now_ms()],
+        )
+        .unwrap();
+    assert!(store
+        .dismiss_model_blame_signal(session_id, &dismissed.signal_id)
+        .unwrap());
+    assert_eq!(store.model_blame_signal(session_id).unwrap(), None);
+    store
+        .set_session_model(session_id, Some("user-selected".into()), None)
+        .unwrap();
+    assert_eq!(store.session_model_provider(session_id).unwrap(), None);
+}
+
+#[cfg(test)]
+#[test]
+fn upgrade_paths_from_v80_v81_and_v82_reach_v85_and_preserve_data() {
     let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     for start_version in [80i64, 81, 82] {
@@ -1276,7 +1712,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 85;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1584,7 +2020,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 83] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -1957,6 +2393,66 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, |c| {
+        add_column(c, "sessions", "model_provider TEXT")?;
+        add_column(c, "invocations", "model_provider TEXT")?;
+        add_column(c, "invocations", "model_role TEXT")?;
+        add_column(c, "invocations", "model_requested TEXT")?;
+        add_column(c, "invocations", "model_used TEXT")?;
+        add_column(c, "invocations", "model_change_id INTEGER")?;
+        c.execute_batch(
+            "CREATE TABLE session_model_state (
+               session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+               provider TEXT NOT NULL,
+               role TEXT,
+               model TEXT NOT NULL,
+               change_id INTEGER NOT NULL,
+               updated_at_ms INTEGER NOT NULL
+             );
+             CREATE TABLE session_model_changes (
+               session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+               change_id INTEGER NOT NULL,
+               previous_change_id INTEGER NOT NULL,
+               changed_at_ms INTEGER NOT NULL,
+               previous_provider TEXT NOT NULL,
+               previous_role TEXT,
+               previous_model TEXT NOT NULL,
+               provider TEXT NOT NULL,
+               role TEXT,
+               model TEXT NOT NULL,
+               PRIMARY KEY(session_id, change_id)
+             );
+             CREATE INDEX idx_session_model_changes_time
+               ON session_model_changes(session_id, changed_at_ms DESC);
+             CREATE TABLE model_blame_signals (
+               signal_id TEXT PRIMARY KEY,
+               session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+               change_id INTEGER NOT NULL,
+               status TEXT NOT NULL CHECK(status IN ('active','dismissed','reverted','superseded','expired')),
+               payload TEXT NOT NULL,
+               created_at_ms INTEGER NOT NULL,
+               UNIQUE(session_id, change_id),
+               FOREIGN KEY(session_id, change_id)
+                 REFERENCES session_model_changes(session_id, change_id) ON DELETE CASCADE
+             );
+             CREATE INDEX idx_model_blame_signals_session
+               ON model_blame_signals(session_id, created_at_ms DESC);
+             CREATE TABLE optimizer_model_holds (
+               tool_id TEXT PRIMARY KEY REFERENCES tools(id) ON DELETE CASCADE,
+               provider TEXT NOT NULL,
+               role TEXT,
+               model TEXT NOT NULL,
+               reason TEXT NOT NULL,
+               recent_samples INTEGER NOT NULL,
+               recent_success_rate REAL NOT NULL,
+               historical_samples INTEGER NOT NULL,
+               historical_success_rate REAL NOT NULL,
+               active INTEGER NOT NULL DEFAULT 1 CHECK(active IN (0,1)),
+               updated_at_ms INTEGER NOT NULL
+             );",
+        )?;
+        Ok(())
+    }),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -2514,6 +3010,19 @@ impl Store {
         }
     }
 
+    pub(crate) fn session_model_provider(&self, id: &str) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT model_provider FROM sessions WHERE id=?1",
+                params![id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .flatten())
+    }
+
     pub fn rename_session(&self, id: &str, name: &str) -> Result<Option<SessionInfo>> {
         self.ex(
             "UPDATE sessions SET name=?2, updated_at=?3, name_source=NULL WHERE id=?1",
@@ -2699,10 +3208,539 @@ impl Store {
         effort: Option<String>,
     ) -> Result<Option<SessionInfo>> {
         self.ex(
-            "UPDATE sessions SET model=?2, reasoning_effort=?3, updated_at=?4 WHERE id=?1",
+            "UPDATE sessions SET model=?2, model_provider=NULL, reasoning_effort=?3, updated_at=?4 WHERE id=?1",
             params![id, model, effort, now()],
         )?;
+        self.ex(
+            "UPDATE model_blame_signals SET status='superseded' WHERE session_id=?1 AND status='active'",
+            params![id],
+        )?;
         self.get_session(id)
+    }
+
+    pub(crate) fn record_session_model_identity(
+        &self,
+        session_id: &str,
+        identity: &formless_protocol::ModelIdentityInfo,
+    ) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let previous = tx
+            .query_row(
+                "SELECT provider,role,model,change_id FROM session_model_state WHERE session_id=?1",
+                params![session_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let changed_at_ms = now_ms();
+        let Some((provider, role, model, previous_change_id)) = previous else {
+            tx.execute(
+                "INSERT INTO session_model_state(session_id,provider,role,model,change_id,updated_at_ms)
+                 VALUES(?1,?2,?3,?4,0,?5)",
+                params![session_id, identity.provider, identity.role, identity.model, changed_at_ms],
+            )?;
+            tx.commit()?;
+            return Ok(0);
+        };
+        if provider == identity.provider && role == identity.role && model == identity.model {
+            tx.execute(
+                "UPDATE session_model_state SET updated_at_ms=?2 WHERE session_id=?1",
+                params![session_id, changed_at_ms],
+            )?;
+            tx.commit()?;
+            return Ok(previous_change_id);
+        }
+        let change_id = previous_change_id + 1;
+        tx.execute(
+            "INSERT INTO session_model_changes(
+               session_id,change_id,previous_change_id,changed_at_ms,
+               previous_provider,previous_role,previous_model,provider,role,model
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10)",
+            params![
+                session_id,
+                change_id,
+                previous_change_id,
+                changed_at_ms,
+                provider,
+                role,
+                model,
+                identity.provider,
+                identity.role,
+                identity.model,
+            ],
+        )?;
+        tx.execute(
+            "UPDATE model_blame_signals SET status='superseded'
+             WHERE session_id=?1 AND status='active'",
+            params![session_id],
+        )?;
+        tx.execute(
+            "UPDATE session_model_state SET provider=?2,role=?3,model=?4,change_id=?5,updated_at_ms=?6
+             WHERE session_id=?1",
+            params![session_id, identity.provider, identity.role, identity.model, change_id, changed_at_ms],
+        )?;
+        tx.execute(
+            "DELETE FROM session_model_changes WHERE session_id=?1 AND change_id<=?2",
+            params![session_id, change_id - 32],
+        )?;
+        tx.commit()?;
+        Ok(change_id)
+    }
+
+    pub(crate) fn invocation_attribution(
+        &self,
+        invocation_id: &str,
+    ) -> Result<Option<InvocationAttribution>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT model_provider,model_role,model_requested,model_used,model_change_id
+                 FROM invocations WHERE id=?1",
+                params![invocation_id],
+                |row| {
+                    Ok(InvocationAttribution {
+                        provider: row.get(0)?,
+                        role: row.get(1)?,
+                        requested_model: row.get(2)?,
+                        used_model: row.get(3)?,
+                        model_change_id: row.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn invocation_context(
+        &self,
+        invocation_id: &str,
+    ) -> Result<Option<(String, Option<i64>)>> {
+        use rusqlite::OptionalExtension;
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT session_id,model_change_id FROM invocations WHERE id=?1",
+                params![invocation_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn maybe_create_model_blame_signal(
+        &self,
+        session_id: &str,
+        change_id: i64,
+    ) -> Result<Option<formless_protocol::ModelBlameSignalInfo>> {
+        use rusqlite::OptionalExtension;
+        const MIN_SAMPLES: i64 = 3;
+        const MIN_AFFECTED_TOOLS: usize = 3;
+        let change = self
+            .conn
+            .query_row(
+                "SELECT changed_at_ms,previous_change_id,previous_provider,previous_role,
+                        previous_model,provider,role,model
+                 FROM session_model_changes WHERE session_id=?1 AND change_id=?2",
+                params![session_id, change_id],
+                |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, Option<String>>(3)?,
+                        row.get::<_, String>(4)?,
+                        row.get::<_, String>(5)?,
+                        row.get::<_, Option<String>>(6)?,
+                        row.get::<_, String>(7)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some((
+            changed_at_ms,
+            previous_change_id,
+            old_provider,
+            old_role,
+            old_model,
+            provider,
+            role,
+            model,
+        )) = change
+        else {
+            return Ok(None);
+        };
+        if now_ms() - changed_at_ms > MODEL_BLAME_WINDOW_MS || changed_at_ms > now_ms() {
+            return Ok(None);
+        }
+        let already_exists: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM model_blame_signals WHERE session_id=?1 AND change_id=?2)",
+            params![session_id, change_id],
+            |row| row.get(0),
+        )?;
+        if already_exists {
+            return Ok(None);
+        }
+        let julian_day = |timestamp_ms: i64| timestamp_ms as f64 / 86_400_000.0 + 2_440_587.5;
+        let before = julian_day(changed_at_ms - MODEL_BLAME_WINDOW_MS - 1000);
+        let changed_at = julian_day(changed_at_ms);
+        let baseline_end = julian_day(changed_at_ms + 1000);
+        let after = julian_day(changed_at_ms + MODEL_BLAME_WINDOW_MS);
+        let mut baseline = HashMap::<(String, i64), (String, i64, i64, i64)>::new();
+        {
+            let mut stmt = self.ps(
+                "SELECT i.tool_id,t.name,i.version,COUNT(*),SUM(i.status='success')
+                 FROM invocations i JOIN tools t ON t.id=i.tool_id
+                 WHERE i.session_id=?1 AND i.model_change_id=?2
+                   AND i.model_provider=?3 AND i.model_role IS ?4 AND i.model_used=?5
+                   AND julianday(i.created_at)>=?6 AND julianday(i.created_at)<=?7
+                   AND i.status IN ('success','failure') AND t.current_version=i.version
+                   AND COALESCE(i.tag,'') NOT IN ('user-cancelled','resource','abandoned')
+                 GROUP BY i.tool_id,t.name,i.version",
+            )?;
+            for row in stmt.query_map(
+                params![
+                    session_id,
+                    previous_change_id,
+                    old_provider,
+                    old_role,
+                    old_model,
+                    before,
+                    baseline_end
+                ],
+                |row| {
+                    let samples: i64 = row.get(3)?;
+                    let success: i64 = row.get(4)?;
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(1)?,
+                        samples,
+                        success,
+                    ))
+                },
+            )? {
+                let (tool_id, version, name, samples, success) = row?;
+                baseline.insert(
+                    (tool_id, version),
+                    (name, samples, success, samples - success),
+                );
+            }
+        }
+        let mut recent = HashMap::<(String, i64), (String, i64, i64, i64)>::new();
+        {
+            let mut stmt = self.ps(
+                "SELECT i.tool_id,t.name,i.version,COUNT(*),SUM(i.status='success')
+                 FROM invocations i JOIN tools t ON t.id=i.tool_id
+                 WHERE i.session_id=?1 AND i.model_change_id=?2
+                   AND i.model_provider=?3 AND i.model_role IS ?4 AND i.model_used=?5
+                   AND julianday(i.created_at)>=?6 AND julianday(i.created_at)<=?7
+                   AND i.status IN ('success','failure') AND t.current_version=i.version
+                   AND COALESCE(i.tag,'') NOT IN ('user-cancelled','resource','abandoned')
+                 GROUP BY i.tool_id,t.name,i.version",
+            )?;
+            for row in stmt.query_map(
+                params![
+                    session_id,
+                    change_id,
+                    provider,
+                    role,
+                    model,
+                    changed_at - 1.0 / 86_400.0,
+                    after
+                ],
+                |row| {
+                    let samples: i64 = row.get(3)?;
+                    let success: i64 = row.get(4)?;
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, String>(1)?,
+                        samples,
+                        success,
+                    ))
+                },
+            )? {
+                let (tool_id, version, name, samples, success) = row?;
+                recent.insert(
+                    (tool_id, version),
+                    (name, samples, success, samples - success),
+                );
+            }
+        }
+        let mut affected_tools = Vec::new();
+        for (key, (name, recent_samples, recent_success, _)) in recent {
+            let Some((_, baseline_samples, baseline_success, _)) = baseline.get(&key) else {
+                continue;
+            };
+            if recent_samples < MIN_SAMPLES || *baseline_samples < MIN_SAMPLES {
+                continue;
+            }
+            let recent_rate = recent_success as f64 / recent_samples as f64;
+            let baseline_rate = *baseline_success as f64 / *baseline_samples as f64;
+            if baseline_rate >= 0.8 && recent_rate <= 0.5 && baseline_rate - recent_rate >= 0.3 {
+                affected_tools.push(formless_protocol::ModelBlameAffectedTool {
+                    id: key.0,
+                    name,
+                    version: key.1,
+                    baseline_samples: *baseline_samples,
+                    recent_samples,
+                    baseline_success_rate: baseline_rate,
+                    recent_success_rate: recent_rate,
+                });
+            }
+        }
+        affected_tools.sort_by(|a, b| a.name.cmp(&b.name).then_with(|| a.id.cmp(&b.id)));
+        if affected_tools.len() < MIN_AFFECTED_TOOLS {
+            return Ok(None);
+        }
+        let signal = formless_protocol::ModelBlameSignalInfo {
+            signal_id: uuid::Uuid::new_v4().to_string(),
+            session_id: session_id.to_owned(),
+            change_id,
+            changed_at_ms,
+            previous: formless_protocol::ModelIdentityInfo {
+                provider: old_provider,
+                role: old_role,
+                model: old_model,
+            },
+            current: formless_protocol::ModelIdentityInfo {
+                provider,
+                role,
+                model,
+            },
+            affected_tools,
+        };
+        let payload = serde_json::to_string(&signal)?;
+        let tx = self.conn.unchecked_transaction()?;
+        let inserted = tx.execute(
+            "INSERT OR IGNORE INTO model_blame_signals(signal_id,session_id,change_id,status,payload,created_at_ms)
+             VALUES(?1,?2,?3,'active',?4,?5)",
+            params![signal.signal_id, session_id, change_id, payload, now_ms()],
+        )?;
+        if inserted == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO audit(id,actor,action,detail,created_at)
+             VALUES(?1,'model_blame','cross_tool_signal',?2,?3)",
+            params![uuid::Uuid::new_v4().to_string(), payload, now()],
+        )?;
+        tx.commit()?;
+        Ok(Some(signal))
+    }
+
+    pub(crate) fn model_blame_signal(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<formless_protocol::ModelBlameSignalInfo>> {
+        Ok(self
+            .active_model_blame_signals()?
+            .into_iter()
+            .filter(|signal| signal.session_id == session_id)
+            .max_by_key(|signal| signal.change_id))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn age_model_blame_signal_for_test(&self, signal_id: &str) -> Result<()> {
+        let payload: String = self.conn.query_row(
+            "SELECT payload FROM model_blame_signals WHERE signal_id=?1 AND status='active'",
+            params![signal_id],
+            |row| row.get(0),
+        )?;
+        let mut signal: formless_protocol::ModelBlameSignalInfo = serde_json::from_str(&payload)?;
+        signal.changed_at_ms = 1;
+        self.ex(
+            "UPDATE model_blame_signals SET payload=?2 WHERE signal_id=?1 AND status='active'",
+            params![signal_id, serde_json::to_string(&signal)?],
+        )?;
+        Ok(())
+    }
+
+    fn active_model_blame_signals(&self) -> Result<Vec<formless_protocol::ModelBlameSignalInfo>> {
+        let rows = {
+            let mut stmt =
+                self.ps("SELECT signal_id,payload FROM model_blame_signals WHERE status='active'")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let now = now_ms();
+        let mut active = Vec::new();
+        for (_signal_id, payload) in rows {
+            let signal: formless_protocol::ModelBlameSignalInfo = serde_json::from_str(&payload)?;
+            if signal.changed_at_ms <= now && now - signal.changed_at_ms <= MODEL_BLAME_WINDOW_MS {
+                active.push(signal);
+            }
+        }
+        Ok(active)
+    }
+
+    fn expire_model_blame_signals(&self) -> Result<()> {
+        let rows = {
+            let mut stmt =
+                self.ps("SELECT signal_id,payload FROM model_blame_signals WHERE status='active'")?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        let now = now_ms();
+        for (signal_id, payload) in rows {
+            let signal: formless_protocol::ModelBlameSignalInfo = serde_json::from_str(&payload)?;
+            if signal.changed_at_ms > now || now - signal.changed_at_ms > MODEL_BLAME_WINDOW_MS {
+                self.ex(
+                    "UPDATE model_blame_signals SET status='expired'
+                     WHERE signal_id=?1 AND status='active'",
+                    params![signal_id],
+                )?;
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn active_model_blame_signal_for_tool(
+        &self,
+        tool_id: &str,
+    ) -> Result<Option<formless_protocol::ModelBlameSignalInfo>> {
+        let Some(current_version) = self
+            .conn
+            .query_row(
+                "SELECT current_version FROM tools WHERE id=?1 AND retired=0",
+                params![tool_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        Ok(self
+            .active_model_blame_signals()?
+            .into_iter()
+            .find(|signal| {
+                signal
+                    .affected_tools
+                    .iter()
+                    .any(|tool| tool.id == tool_id && tool.version == current_version)
+            }))
+    }
+
+    fn cross_tool_signal_hold_for_tool(
+        &self,
+        tool_id: &str,
+    ) -> Result<Option<formless_protocol::ModelBlameHoldInfo>> {
+        let Some(signal) = self.active_model_blame_signal_for_tool(tool_id)? else {
+            return Ok(None);
+        };
+        let Some(tool) = signal.affected_tools.iter().find(|tool| tool.id == tool_id) else {
+            return Ok(None);
+        };
+        Ok(Some(formless_protocol::ModelBlameHoldInfo {
+            identity: signal.current.clone(),
+            recent_samples: tool.recent_samples,
+            recent_success_rate: tool.recent_success_rate,
+            historical_samples: tool.baseline_samples,
+            historical_success_rate: tool.baseline_success_rate,
+            reason: format!(
+                "Cross-Tool signal: {} Tools regressed after {} → {}; candidate generation is held for this affected window on unchanged Tool v{} ({} recent samples, {:.0}% success).",
+                signal.affected_tools.len(),
+                signal.previous.model,
+                signal.current.model,
+                tool.version,
+                tool.recent_samples,
+                tool.recent_success_rate * 100.0,
+            ),
+        }))
+    }
+
+    pub(crate) fn dismiss_model_blame_signal(
+        &self,
+        session_id: &str,
+        signal_id: &str,
+    ) -> Result<bool> {
+        self.expire_model_blame_signals()?;
+        let changed = self.ex(
+            "UPDATE model_blame_signals SET status='dismissed'
+             WHERE session_id=?1 AND signal_id=?2 AND status='active'",
+            params![session_id, signal_id],
+        )? > 0;
+        if changed {
+            self.audit("model_blame", "signal_dismissed", signal_id)?;
+        }
+        Ok(changed)
+    }
+
+    pub(crate) fn revert_model_blame_signal(
+        &self,
+        session_id: &str,
+        signal_id: &str,
+    ) -> Result<Option<SessionInfo>> {
+        use rusqlite::OptionalExtension;
+        self.expire_model_blame_signals()?;
+        let tx = self.conn.unchecked_transaction()?;
+        let payload = tx
+            .query_row(
+                "SELECT payload FROM model_blame_signals
+                 WHERE session_id=?1 AND signal_id=?2 AND status='active'",
+                params![session_id, signal_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(payload) = payload else {
+            tx.commit()?;
+            return Ok(None);
+        };
+        let signal: formless_protocol::ModelBlameSignalInfo = serde_json::from_str(&payload)?;
+        let current_change: Option<i64> = tx
+            .query_row(
+                "SELECT change_id FROM session_model_state WHERE session_id=?1",
+                params![session_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if current_change != Some(signal.change_id) {
+            tx.execute(
+                "UPDATE model_blame_signals SET status='superseded' WHERE session_id=?1 AND signal_id=?2 AND status='active'",
+                params![session_id, signal_id],
+            )?;
+            tx.commit()?;
+            return Ok(None);
+        }
+        tx.execute(
+            "UPDATE sessions SET model=?2,model_provider=?3,updated_at=?4 WHERE id=?1",
+            params![
+                session_id,
+                signal.previous.model,
+                signal.previous.provider,
+                now()
+            ],
+        )?;
+        let changed = tx.execute(
+            "UPDATE model_blame_signals SET status='reverted'
+             WHERE session_id=?1 AND signal_id=?2 AND status='active'",
+            params![session_id, signal_id],
+        )?;
+        if changed == 0 {
+            tx.commit()?;
+            return Ok(None);
+        }
+        tx.execute(
+            "INSERT INTO audit(id,actor,action,detail,created_at)
+             VALUES(?1,'model_blame','session_reverted',?2,?3)",
+            params![uuid::Uuid::new_v4().to_string(), payload, now()],
+        )?;
+        tx.commit()?;
+        self.get_session(session_id)
     }
 
     fn note_rewrite(&self) {
@@ -6499,6 +7537,309 @@ impl Store {
         Ok(rows)
     }
 
+    pub fn tool_model_quality(
+        &self,
+        tool_id: &str,
+        version: Option<i64>,
+        since: Option<&str>,
+    ) -> Result<Vec<formless_protocol::ToolModelQualityInfo>> {
+        let mut stmt = self.ps("SELECT model_provider,model_role,model_used,COUNT(*),
+                    SUM(status='success'),SUM(status='failure'),
+                    SUM(status='failure' AND tag='validation'),
+                    SUM(status='success' AND retried=1)
+             FROM invocations
+             WHERE tool_id=?1 AND (?2 IS NULL OR version=?2)
+               AND (?3 IS NULL OR created_at>=?3)
+               AND status IN ('success','failure')
+               AND COALESCE(tag,'') NOT IN ('user-cancelled','resource','abandoned')
+             GROUP BY model_provider,model_role,model_used
+             ORDER BY model_used IS NULL DESC,model_provider,model_role,model_used")?;
+        let rows = stmt
+            .query_map(params![tool_id, version, since], |row| {
+                let success: i64 = row.get(4)?;
+                let failure: i64 = row.get(5)?;
+                let sample_count = success + failure;
+                let validation_failures: i64 = row.get(6)?;
+                let retry_count: i64 = row.get(7)?;
+                Ok(formless_protocol::ToolModelQualityInfo {
+                    provider: row.get(0)?,
+                    role: row.get(1)?,
+                    model_used: row.get(2)?,
+                    total: row.get(3)?,
+                    sample_count,
+                    success,
+                    failure,
+                    validation_failures,
+                    retry_count,
+                    success_rate: (sample_count > 0).then(|| success as f64 / sample_count as f64),
+                    validation_failure_rate: (sample_count > 0)
+                        .then(|| validation_failures as f64 / sample_count as f64),
+                    retry_rate: (success > 0).then(|| retry_count as f64 / success as f64),
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    pub(crate) fn model_blame_hold_for_tool(
+        &self,
+        tool_id: &str,
+        window: usize,
+        min_samples: i64,
+        trigger_below: f64,
+    ) -> Result<Option<formless_protocol::ModelBlameHoldInfo>> {
+        self.expire_model_blame_signals()?;
+        if let Some(hold) = self.cross_tool_signal_hold_for_tool(tool_id)? {
+            self.store_model_blame_hold(tool_id, None)?;
+            return Ok(Some(hold));
+        }
+        let current_version: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT current_version FROM tools WHERE id=?1 AND retired=0",
+                params![tool_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current_version) = current_version else {
+            self.store_model_blame_hold(tool_id, None)?;
+            return Ok(None);
+        };
+        let mut stmt = self.ps(
+            "SELECT model_provider,model_role,model_used,version,COUNT(*),
+                    SUM(status='success'),SUM(status='failure'),(position<=?2)
+             FROM (
+               SELECT i.model_provider,i.model_role,i.model_used,i.version,i.status,
+                      ROW_NUMBER() OVER (ORDER BY i.rowid DESC) AS position
+               FROM invocations i
+               WHERE i.tool_id=?1 AND i.status IN ('success','failure')
+                 AND COALESCE(i.tag,'') NOT IN ('user-cancelled','resource','abandoned')
+                 AND julianday(i.created_at)>=julianday('now','-15 minutes')
+             )
+             GROUP BY model_provider,model_role,model_used,version,position<=?2",
+        )?;
+        let mut recent = Vec::new();
+        let mut history = Vec::new();
+        let mut recent_samples = 0i64;
+        let mut recent_success = 0i64;
+        let mut recent_failure = 0i64;
+        let rows = stmt.query_map(params![tool_id, window as i64], |row| {
+            Ok((
+                row.get::<_, Option<String>>(0)?,
+                row.get::<_, Option<String>>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, i64>(5)?,
+                row.get::<_, i64>(6)?,
+                row.get::<_, bool>(7)?,
+            ))
+        })?;
+        for row in rows {
+            let (provider, role, model, version, samples, success, failure, is_recent) = row?;
+            if is_recent {
+                recent_samples += samples;
+                recent_success += success;
+                recent_failure += failure;
+                recent.push((provider, role, model, version, samples, success, failure));
+            } else {
+                history.push((provider, role, model, version, samples, success, failure));
+            }
+        }
+        let overall_rate =
+            (recent_samples > 0).then(|| recent_success as f64 / recent_samples as f64);
+        let recent_versions = recent
+            .iter()
+            .map(|row| row.3)
+            .collect::<std::collections::HashSet<_>>();
+        if recent_samples < min_samples
+            || !overall_rate.is_some_and(|rate| rate < trigger_below)
+            || recent_versions.len() != 1
+            || !recent_versions.contains(&current_version)
+        {
+            self.store_model_blame_hold(tool_id, None)?;
+            return Ok(None);
+        }
+        let dominant = history
+            .iter()
+            .filter(|row| row.3 == current_version && row.0.is_some() && row.2.is_some())
+            .filter(|row| row.4 >= min_samples)
+            .max_by(|a, b| a.4.cmp(&b.4))
+            .cloned();
+        let Some((
+            Some(dominant_provider),
+            dominant_role,
+            Some(dominant_model),
+            _,
+            dominant_n,
+            dominant_ok,
+            _,
+        )) = dominant
+        else {
+            self.store_model_blame_hold(tool_id, None)?;
+            return Ok(None);
+        };
+        let historical_rate = dominant_ok as f64 / dominant_n as f64;
+        if historical_rate < trigger_below {
+            self.store_model_blame_hold(tool_id, None)?;
+            return Ok(None);
+        }
+        let failures = recent.iter().filter(|row| row.6 > 0).collect::<Vec<_>>();
+        if failures.len() != 1 {
+            self.store_model_blame_hold(tool_id, None)?;
+            return Ok(None);
+        }
+        let failing = failures[0];
+        if failing.0.is_none()
+            || failing.2.is_none()
+            || failing.4 < min_samples
+            || failing.5 as f64 / failing.4 as f64 >= trigger_below
+            || (failing.0.as_deref() == Some(&dominant_provider)
+                && failing.1 == dominant_role
+                && failing.2.as_deref() == Some(&dominant_model))
+            || failing.6 != recent_failure
+        {
+            self.store_model_blame_hold(tool_id, None)?;
+            return Ok(None);
+        }
+        let provider = failing.0.clone().unwrap();
+        let model = failing.2.clone().unwrap();
+        let recent_rate = failing.5 as f64 / failing.4 as f64;
+        let reason = format!(
+            "Recent failures are isolated to {model} ({}/{} successes); historically dominant {dominant_model} remains at {:.0}% ({dominant_ok}/{dominant_n}) on unchanged Tool v{current_version}.",
+            failing.5, failing.4, historical_rate * 100.0
+        );
+        let hold = formless_protocol::ModelBlameHoldInfo {
+            identity: formless_protocol::ModelIdentityInfo {
+                provider,
+                role: failing.1.clone(),
+                model,
+            },
+            recent_samples: failing.4,
+            recent_success_rate: recent_rate,
+            historical_samples: dominant_n,
+            historical_success_rate: historical_rate,
+            reason,
+        };
+        self.store_model_blame_hold(tool_id, Some(&hold))?;
+        Ok(Some(hold))
+    }
+
+    fn store_model_blame_hold(
+        &self,
+        tool_id: &str,
+        hold: Option<&formless_protocol::ModelBlameHoldInfo>,
+    ) -> Result<()> {
+        use rusqlite::OptionalExtension;
+        let previous = self
+            .conn
+            .query_row(
+                "SELECT provider,role,model,active FROM optimizer_model_holds WHERE tool_id=?1",
+                params![tool_id],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, Option<String>>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, bool>(3)?,
+                    ))
+                },
+            )
+            .optional()?;
+        let Some(hold) = hold else {
+            if previous.as_ref().is_some_and(|row| row.3) {
+                self.ex(
+                    "UPDATE optimizer_model_holds SET active=0,updated_at_ms=?2 WHERE tool_id=?1",
+                    params![tool_id, now_ms()],
+                )?;
+                self.audit("optimizer", "model_blame_hold_released", tool_id)?;
+            }
+            return Ok(());
+        };
+        let same_active = previous.as_ref().is_some_and(|row| {
+            row.3
+                && row.0 == hold.identity.provider
+                && row.1 == hold.identity.role
+                && row.2 == hold.identity.model
+        });
+        self.ex(
+            "INSERT INTO optimizer_model_holds(
+               tool_id,provider,role,model,reason,recent_samples,recent_success_rate,
+               historical_samples,historical_success_rate,active,updated_at_ms
+             ) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,1,?10)
+             ON CONFLICT(tool_id) DO UPDATE SET provider=excluded.provider,role=excluded.role,
+               model=excluded.model,reason=excluded.reason,recent_samples=excluded.recent_samples,
+               recent_success_rate=excluded.recent_success_rate,
+               historical_samples=excluded.historical_samples,
+               historical_success_rate=excluded.historical_success_rate,active=1,
+               updated_at_ms=excluded.updated_at_ms",
+            params![
+                tool_id,
+                hold.identity.provider,
+                hold.identity.role,
+                hold.identity.model,
+                hold.reason,
+                hold.recent_samples,
+                hold.recent_success_rate,
+                hold.historical_samples,
+                hold.historical_success_rate,
+                now_ms(),
+            ],
+        )?;
+        if !same_active {
+            self.audit(
+                "optimizer",
+                "model_blame_hold",
+                &serde_json::json!({"tool_id": tool_id, "hold": hold}).to_string(),
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn active_model_blame_hold(
+        &self,
+        tool_id: &str,
+    ) -> Result<Option<formless_protocol::ModelBlameHoldInfo>> {
+        if let Some(hold) = self.cross_tool_signal_hold_for_tool(tool_id)? {
+            return Ok(Some(hold));
+        }
+        let has_recent_evidence: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM invocations
+             WHERE tool_id=?1 AND status IN ('success','failure')
+               AND COALESCE(tag,'') NOT IN ('user-cancelled','resource','abandoned')
+               AND julianday(created_at)>=julianday('now','-15 minutes'))",
+            params![tool_id],
+            |row| row.get(0),
+        )?;
+        if !has_recent_evidence {
+            return Ok(None);
+        }
+        let row = self
+            .conn
+            .query_row(
+                "SELECT provider,role,model,recent_samples,recent_success_rate,
+                        historical_samples,historical_success_rate,reason
+                 FROM optimizer_model_holds WHERE tool_id=?1 AND active=1",
+                params![tool_id],
+                |row| {
+                    Ok(formless_protocol::ModelBlameHoldInfo {
+                        identity: formless_protocol::ModelIdentityInfo {
+                            provider: row.get(0)?,
+                            role: row.get(1)?,
+                            model: row.get(2)?,
+                        },
+                        recent_samples: row.get(3)?,
+                        recent_success_rate: row.get(4)?,
+                        historical_samples: row.get(5)?,
+                        historical_success_rate: row.get(6)?,
+                        reason: row.get(7)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(row)
+    }
+
     pub fn tool_detail(&self, id: &str) -> Result<Option<formless_protocol::ToolDetail>> {
         let Some(tool) = self.tool_info(id)? else {
             return Ok(None);
@@ -6525,6 +7866,8 @@ impl Store {
             rows
         };
         let metrics = self.tool_metrics(id, None)?;
+        let model_metrics = self.tool_model_quality(id, Some(tool.current_version), None)?;
+        let model_blame_hold = self.active_model_blame_hold(id)?;
         let optimiser_attempts = self.list_attempts(id, 20)?;
         let version_metrics = versions
             .iter()
@@ -6580,6 +7923,8 @@ impl Store {
             tool,
             versions,
             metrics,
+            model_metrics,
+            model_blame_hold,
             optimiser_attempts,
             version_metrics,
             approval,
@@ -7144,6 +8489,23 @@ impl Store {
         parent_id: Option<&str>,
         input: &str,
     ) -> Result<String> {
+        self.start_invocation_with_id_and_attribution(
+            id, tool_id, version, session_id, run_id, parent_id, input, None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn start_invocation_with_id_and_attribution(
+        &self,
+        id: &str,
+        tool_id: &str,
+        version: i64,
+        session_id: Option<&str>,
+        run_id: Option<&str>,
+        parent_id: Option<&str>,
+        input: &str,
+        attribution: Option<&InvocationAttribution>,
+    ) -> Result<String> {
         uuid::Uuid::parse_str(id)?;
         let tx = self.conn.unchecked_transaction()?;
         if let Some(run) = run_id {
@@ -7153,8 +8515,22 @@ impl Store {
             );
         }
         tx.execute(
-            "INSERT INTO invocations(id,tool_id,version,session_id,run_id,parent_id,status,tag,input,output,error,duration_ms,created_at) VALUES(?1,?2,?3,?4,?5,?6,'running','',?7,'','',0,?8)",
-            params![id, tool_id, version, session_id, run_id, parent_id, input, now()],
+            "INSERT INTO invocations(id,tool_id,version,session_id,run_id,parent_id,status,tag,input,output,error,duration_ms,created_at,model_provider,model_role,model_requested,model_used,model_change_id) VALUES(?1,?2,?3,?4,?5,?6,'running','',?7,'','',0,?8,?9,?10,?11,?12,?13)",
+            params![
+                id,
+                tool_id,
+                version,
+                session_id,
+                run_id,
+                parent_id,
+                input,
+                now(),
+                attribution.and_then(|a| a.provider.as_deref()),
+                attribution.and_then(|a| a.role.as_deref()),
+                attribution.and_then(|a| a.requested_model.as_deref()),
+                attribution.and_then(|a| a.used_model.as_deref()),
+                attribution.and_then(|a| a.model_change_id),
+            ],
         )?;
         tx.commit()?;
         Ok(id.to_owned())
@@ -7222,6 +8598,40 @@ impl Store {
         duration_ms: i64,
         retention: usize,
     ) -> Result<String> {
+        self.record_invocation_with_attribution(
+            tool_id,
+            version,
+            session_id,
+            run_id,
+            parent_id,
+            status,
+            tag,
+            input,
+            output,
+            error,
+            duration_ms,
+            retention,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_invocation_with_attribution(
+        &self,
+        tool_id: &str,
+        version: i64,
+        session_id: Option<&str>,
+        run_id: Option<&str>,
+        parent_id: Option<&str>,
+        status: &str,
+        tag: &str,
+        input: &str,
+        output: &str,
+        error: &str,
+        duration_ms: i64,
+        retention: usize,
+        attribution: Option<&InvocationAttribution>,
+    ) -> Result<String> {
         // Retry signal (SPEC §8.1): a new invocation of the same Tool in the
         // same Run immediately after a success marks that success retried.
         let tx = self.conn.unchecked_transaction()?;
@@ -7239,8 +8649,27 @@ impl Store {
             crate::secrets::redact(error).0,
         );
         tx.execute(
-            "INSERT INTO invocations(id,tool_id,version,session_id,run_id,parent_id,status,tag,input,output,error,duration_ms,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
-            params![id, tool_id, version, session_id, run_id, parent_id, status, tag, input, output, error, duration_ms, now()],
+            "INSERT INTO invocations(id,tool_id,version,session_id,run_id,parent_id,status,tag,input,output,error,duration_ms,created_at,model_provider,model_role,model_requested,model_used,model_change_id) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18)",
+            params![
+                id,
+                tool_id,
+                version,
+                session_id,
+                run_id,
+                parent_id,
+                status,
+                tag,
+                input,
+                output,
+                error,
+                duration_ms,
+                now(),
+                attribution.and_then(|a| a.provider.as_deref()),
+                attribution.and_then(|a| a.role.as_deref()),
+                attribution.and_then(|a| a.requested_model.as_deref()),
+                attribution.and_then(|a| a.used_model.as_deref()),
+                attribution.and_then(|a| a.model_change_id),
+            ],
         )?;
         prune_invocations(&tx, tool_id, retention)?;
         tx.commit()?;

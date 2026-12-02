@@ -594,6 +594,7 @@ async fn a_real_fork_cannot_steal_live_completed_or_restarted_pending_handles() 
             &Arc::new(AtomicBool::new(false)),
             &cancel,
             0,
+            None,
         )
         .await;
     let handle = serde_json::from_str::<Value>(&placeholder).unwrap()["invocation_id"]

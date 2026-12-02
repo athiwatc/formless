@@ -224,6 +224,7 @@
     topicRevision: 0,
     topicFocus: null,
     current: null,
+    modelBlameSignal: null,
     drafts: {},
     unpersistedDrafts: new Map(),
     unpersistedDraftSharedValues: new Map(),
@@ -4819,6 +4820,20 @@
     }
     return historyRender.loadNotice.node;
   }
+  function modelBlameNotice() {
+    const signal = S.modelBlameSignal;
+    if (!signal || signal.session_id !== S.current) return null;
+    const tools = (signal.affected_tools || []).map((tool) => tool.name).join(", ");
+    return h("div", { class: "banner", role: "alert" },
+      h("strong", null, "Model change linked to failures across Tools"),
+      h("p", null, signal.previous.model + " → " + signal.current.model + ": " + tools),
+      h("button", { class: "btn small primary", type: "button", onclick: () => act({
+        type: "revert_model_blame_signal", session_id: signal.session_id, signal_id: signal.signal_id,
+      }, "Reverted Session model") }, "Revert to " + signal.previous.model),
+      h("button", { class: "btn small", type: "button", onclick: () => act({
+        type: "dismiss_model_blame_signal", session_id: signal.session_id, signal_id: signal.signal_id,
+      }, "Dismissed model-change signal") }, "Dismiss"));
+  }
   function renderHistory({ newContent = false } = {}) {
     const box = $("transcript");
     withTranscriptLayout(() => {
@@ -4833,6 +4848,8 @@
       const wanted = [];
       const loadNotice = sessionLoadNotice();
       if (loadNotice) wanted.push(loadNotice);
+      const modelNotice = typeof modelBlameNotice === "function" ? modelBlameNotice() : null;
+      if (modelNotice) wanted.push(modelNotice);
       if (!S.current || (!S.messages.length && !isRunning() && !loadNotice)) {
         historyRender.turns.clear();
         rendered.clear();
@@ -7225,6 +7242,21 @@
         (m.model_cost_per_call == null ? " per call (unpriced)" : " · " + uiMoney(m.model_cost_per_call, 4) + " per call"))]);
   }
 
+  function modelQualityRows(slices) {
+    if (!Array.isArray(slices) || !slices.length) return null;
+    return h("section", { class: "model-quality" },
+      h("h3", null, "Quality by serving model"),
+      h("ul", null, slices.map((slice) => {
+        const identity = slice.model_used == null
+          ? "Unknown / legacy serving identity"
+          : [slice.provider || "unknown provider", slice.role || "unknown role", slice.model_used].join(" / ");
+        return h("li", null, h("strong", null, identity), " · n=" + slice.sample_count +
+          " · success " + pct(slice.success_rate) +
+          " · validation failures " + pct(slice.validation_failure_rate) +
+          " · retries " + pct(slice.retry_rate));
+      })));
+  }
+
   /** "Try it": a form from the Tool's input schema; runs it through the
    * usual approval path as part of the current Session (SPEC §10.4). */
   async function tryTool(t, version) {
@@ -7403,6 +7435,11 @@
         h("ul", null, d.attention.map((r) => h("li", null, r)))));
     }
     box.append(metricsBlock(d.metrics));
+    const quality = modelQualityRows(d.model_metrics);
+    if (quality) box.append(quality);
+    if (d.model_blame_hold) {
+      box.append(h("div", { class: "banner" }, "Automatic optimization held: " + d.model_blame_hold.reason));
+    }
     const servedModels = (d.recent_calls || []).flatMap((call) =>
       (call.served_models || []).map((served) => ({ call, served })));
     if (servedModels.length) {
@@ -7613,6 +7650,18 @@
     const d = S.toolDetail;
     if (d && d.tool.id === S.metricTool) {
       box.append(h("div", { class: "detail" }, h("h3", null, d.tool.name), metricsBlock(d.metrics)));
+      const quality = modelQualityRows(d.model_metrics);
+      if (quality) box.append(quality);
+      if (d.model_blame_hold) {
+        box.append(h("div", { class: "banner" }, "Automatic optimization held: " + d.model_blame_hold.reason));
+      }
+      const signal = S.modelBlameSignal;
+      const affected = signal?.affected_tools?.find((tool) => tool.id === S.metricTool);
+      if (signal && affected) {
+        box.append(h("div", { class: "banner" }, "Correlated model-change signal: ",
+          signal.previous.model, " → ", signal.current.model, " affected ", signal.affected_tools.length,
+          " Tools; this Tool has ", affected.recent_samples, " recent samples at ", pct(affected.recent_success_rate), " success."));
+      }
     } else {
       const failure = toolDetailFailure(S.metricTool);
       if (failure) box.append(failure);
@@ -9042,6 +9091,13 @@
     const seq = ++sessionSeq;
     closeSidebar();
     S.current = id;
+    S.modelBlameSignal = null;
+    request({ type: "get_model_blame_signal", session_id: id }).then((signal) => {
+      if (S.current === id && signal?.session_id === id) {
+        S.modelBlameSignal = signal;
+        renderHistory();
+      }
+    }).catch(() => {});
     S.sessionLoad = { id, status: "pending" };
     const snapshot = S.sessionSnapshot = { events: [] };
     if (!sameSession) {
@@ -10446,6 +10502,12 @@
         scheduleEventRender({ composer: true });
         break;
       }
+      case "model_blame_signal_updated":
+        if (S.current === ev.session_id) {
+          S.modelBlameSignal = ev.signal;
+          renderHistory();
+        }
+        break;
       case "session_deleted":
         S.sessions = S.sessions.filter((s) => s.id !== ev.id);
         if (S.current === ev.id) {

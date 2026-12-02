@@ -90,6 +90,60 @@ fn human(report: &Value, terminal: bool, color: bool, width: Option<usize>) -> R
             table.row(cells.into_iter().map(c).collect());
         }
         sections.push(format!("{title}\n{}", table.render(terminal, color, width)));
+        if key == "tools" {
+            let mut details = Vec::new();
+            for row in rows {
+                let tool_id = table::cell_text(&value(row, "tool_id"));
+                if let Some(slices) = row.get("model_metrics").and_then(Value::as_array) {
+                    for slice in slices {
+                        let model = table::cell_text(
+                            slice["model_used"].as_str().unwrap_or("unknown / legacy"),
+                        );
+                        let provider = table::cell_text(
+                            slice["provider"].as_str().unwrap_or("unknown provider"),
+                        );
+                        let role =
+                            table::cell_text(slice["role"].as_str().unwrap_or("unknown role"));
+                        let rate = |key| {
+                            slice[key]
+                                .as_f64()
+                                .map(formless_core::success_rate::label)
+                                .unwrap_or_else(|| "-".into())
+                        };
+                        details.push(format!(
+                            "{tool_id} · {provider} / {role} / {model} · n={} · success {} · validation {} · retries {}",
+                            value(slice, "sample_count"),
+                            rate("success_rate"),
+                            rate("validation_failure_rate"),
+                            rate("retry_rate"),
+                        ));
+                    }
+                }
+                if let Some(hold) = row.get("model_blame_hold").filter(|hold| !hold.is_null()) {
+                    details.push(format!(
+                        "{tool_id} · optimizer held: {}",
+                        table::cell_text(&value(hold, "reason"))
+                    ));
+                }
+                if let Some(signal) = row
+                    .get("model_blame_signal")
+                    .filter(|signal| !signal.is_null())
+                {
+                    details.push(format!(
+                        "{tool_id} · correlated model change {} → {} affected {} Tools",
+                        table::cell_text(&value(&signal["previous"], "model")),
+                        table::cell_text(&value(&signal["current"], "model")),
+                        signal["affected_tools"].as_array().map_or(0, Vec::len),
+                    ));
+                }
+            }
+            if !details.is_empty() {
+                sections.push(format!(
+                    "Serving-model quality and holds\n{}\n",
+                    details.join("\n")
+                ));
+            }
+        }
     }
     Ok(sections.join("\n"))
 }
@@ -192,6 +246,39 @@ mod tests {
             assert_eq!(row.split_whitespace().last(), Some(label), "{row}");
         }
         assert!(text.contains("1000") && text.contains("0.5") && text.contains("a=1 z=2"));
+    }
+
+    #[test]
+    fn human_metrics_show_serving_model_slices_and_optimizer_suppression() {
+        let report = json!({
+            "models": [],
+            "tools": [{
+                "tool_id": "model-tool",
+                "invocations": 4,
+                "success_rate": 0.5,
+                "model_metrics": [{
+                    "provider": "local-provider",
+                    "role": "main",
+                    "model_used": null,
+                    "sample_count": 2,
+                    "success_rate": 0.5,
+                    "validation_failure_rate": 0.5,
+                    "retry_rate": null
+                }],
+                "model_blame_hold": {"reason": "Cross-Tool signal holds this Tool"},
+                "model_blame_signal": {
+                    "previous": {"model": "model-a"},
+                    "current": {"model": "model-b"},
+                    "affected_tools": [{}, {}, {}]
+                }
+            }],
+            "builtins": []
+        });
+        let text = human(&report, false, false, None).unwrap();
+        assert!(text.contains("Serving-model quality and holds"));
+        assert!(text.contains("unknown / legacy · n=2"));
+        assert!(text.contains("Cross-Tool signal holds this Tool"));
+        assert!(text.contains("model-a → model-b affected 3 Tools"));
     }
 
     #[test]

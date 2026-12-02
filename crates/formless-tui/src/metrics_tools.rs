@@ -228,4 +228,75 @@ mod tests {
         assert!(!screen.contains("ok 123"));
         assert!(screen.contains("Enter loads detail for tool-02"));
     }
+
+    #[test]
+    fn metrics_detail_shows_serving_model_slices_hold_and_correlated_signal() {
+        let mut app = app();
+        let mut detail = crate::tests::description_fixture_detail();
+        detail.tool = app.tools[0].clone();
+        detail.model_metrics = vec![formless_protocol::ToolModelQualityInfo {
+            provider: None,
+            role: None,
+            model_used: None,
+            sample_count: 2,
+            total: 2,
+            success: 1,
+            failure: 1,
+            validation_failures: 1,
+            retry_count: 0,
+            success_rate: Some(0.5),
+            validation_failure_rate: Some(0.5),
+            retry_rate: None,
+        }];
+        detail.model_blame_hold = Some(formless_protocol::ModelBlameHoldInfo {
+            identity: formless_protocol::ModelIdentityInfo {
+                provider: "local".into(),
+                role: None,
+                model: "model-b".into(),
+            },
+            recent_samples: 3,
+            recent_success_rate: 0.0,
+            historical_samples: 3,
+            historical_success_rate: 1.0,
+            reason: "Cross-Tool signal holds this Tool".into(),
+        });
+        app.tool_detail = Some(detail);
+        app.model_blame_signal = Some(formless_protocol::ModelBlameSignalInfo {
+            signal_id: "signal".into(),
+            session_id: "s1".into(),
+            change_id: 1,
+            changed_at_ms: 1,
+            previous: formless_protocol::ModelIdentityInfo {
+                provider: "local".into(),
+                role: None,
+                model: "model-a".into(),
+            },
+            current: formless_protocol::ModelIdentityInfo {
+                provider: "local".into(),
+                role: None,
+                model: "model-b".into(),
+            },
+            affected_tools: vec![formless_protocol::ModelBlameAffectedTool {
+                id: "tool-00".into(),
+                name: "tool-00".into(),
+                version: 1,
+                baseline_samples: 3,
+                recent_samples: 3,
+                baseline_success_rate: 1.0,
+                recent_success_rate: 0.0,
+            }],
+        });
+
+        let screen = text(&render(&app, 40));
+        assert!(screen.contains("unknown / legacy"), "{screen}");
+        assert!(screen.contains("n=2"), "{screen}");
+        assert!(
+            screen.contains("Cross-Tool signal holds this Tool"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("correlated model change model-a → model-b"),
+            "{screen}"
+        );
+    }
 }

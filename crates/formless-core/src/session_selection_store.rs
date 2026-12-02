@@ -54,10 +54,14 @@ impl Store {
             // IMMEDIATE transaction serializes external SQLite writers as well
             // as daemon clients. Compare both nullable values in this same write
             // statement too; unrelated metadata changes are preserved.
-            let changed=st.ex("UPDATE sessions SET model=?2,reasoning_effort=?3,updated_at=?4 WHERE id=?1 AND deleted_at IS NULL AND model IS ?5 AND reasoning_effort IS ?6",params![id,desired.model,desired.reasoning_effort,now(),expected.model,expected.reasoning_effort])?;
+            let changed=st.ex("UPDATE sessions SET model=?2,model_provider=NULL,reasoning_effort=?3,updated_at=?4 WHERE id=?1 AND deleted_at IS NULL AND model IS ?5 AND reasoning_effort IS ?6",params![id,desired.model,desired.reasoning_effort,now(),expected.model,expected.reasoning_effort])?;
             if changed != 1 {
                 return Err(anyhow!("Session model/effort changed; nothing was saved"));
             }
+            st.ex(
+                "UPDATE model_blame_signals SET status='superseded' WHERE session_id=?1 AND status='active'",
+                params![id],
+            )?;
             st.get_session(id)?.context("Session is unavailable")
         })
     }

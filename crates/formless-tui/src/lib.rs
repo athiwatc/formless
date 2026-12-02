@@ -352,6 +352,12 @@ enum Pending {
     UpdateModule,
     ListSessions,
     GetSession,
+    GetModelBlameSignal {
+        session_id: String,
+    },
+    ModelBlameAction {
+        revert: bool,
+    },
     TopicCapability {
         epoch: u64,
     },
@@ -1876,6 +1882,7 @@ struct App {
     vim_help: bool,
     /// Configured model, shown in the status bar.
     model_label: String,
+    model_blame_signal: Option<formless_protocol::ModelBlameSignalInfo>,
     tick: u64,
     activity: Option<Activity>,
     live_tools: Vec<LiveToolCall>,
@@ -2275,6 +2282,7 @@ impl App {
             animations: animations_enabled(cfg.tui.animations),
             hyperlinks: links::enabled(&cfg.tui.hyperlinks),
             model_label: cfg.provider.model.clone(),
+            model_blame_signal: None,
             tick: 0,
             activity: None,
             live_tools: Vec::new(),
@@ -5356,6 +5364,20 @@ impl App {
                                 Err(e) => self.notes.push(format!("export failed: {e}")),
                             }
                         }
+                        Pending::GetModelBlameSignal { session_id } => {
+                            if self.current.as_deref() == Some(session_id.as_str()) {
+                                self.model_blame_signal =
+                                    serde_json::from_value(result).ok().flatten();
+                            }
+                        }
+                        Pending::ModelBlameAction { revert } => {
+                            self.model_blame_signal = None;
+                            self.notes.push(if revert {
+                                "reverted the Session to its previous model".into()
+                            } else {
+                                "dismissed the model-change signal".into()
+                            });
+                        }
                         Pending::GetSession => {
                             if state_read.as_ref().is_some_and(|(session, _)| {
                                 self.current.as_deref() != Some(session.as_str())
@@ -6019,7 +6041,15 @@ impl App {
             self.attachments = draft.attachments;
             self.target_flash = Some(Instant::now() + Duration::from_millis(700));
         }
+        let session_id = id.clone();
         self.current = Some(id);
+        self.model_blame_signal = None;
+        self.request(
+            Pending::GetModelBlameSignal {
+                session_id: session_id.clone(),
+            },
+            Request::GetModelBlameSignal { session_id },
+        );
         self.streaming.clear();
         self.thinking.clear();
         self.live_tools.clear();
@@ -6517,6 +6547,11 @@ impl App {
                 summary_preview, ..
             } => {
                 self.notes.push(format!("compacted: {summary_preview}"));
+            }
+            Event::ModelBlameSignalUpdated { session_id, signal } => {
+                if self.current.as_deref() == Some(session_id.as_str()) {
+                    self.model_blame_signal = signal;
+                }
             }
             Event::Note { text, .. } => self.notes.push(text),
             Event::McpServersChanged
@@ -9121,6 +9156,26 @@ impl App {
         }
     }
 
+    fn model_blame_action(&mut self, revert: bool) {
+        let (Some(session_id), Some(signal)) =
+            (self.current.clone(), self.model_blame_signal.as_ref())
+        else {
+            return;
+        };
+        let request = if revert {
+            Request::RevertModelBlameSignal {
+                session_id,
+                signal_id: signal.signal_id.clone(),
+            }
+        } else {
+            Request::DismissModelBlameSignal {
+                session_id,
+                signal_id: signal.signal_id.clone(),
+            }
+        };
+        self.request(Pending::ModelBlameAction { revert }, request);
+    }
+
     fn model_key(&mut self, key: KeyEvent) {
         let Some(o) = &mut self.model_overlay else {
             return;
@@ -9997,6 +10052,29 @@ impl App {
         // event types) would otherwise act on every key twice (#792).
         if key.kind == KeyEventKind::Release {
             return;
+        }
+        if self.view == View::Chat
+            && self.model_overlay.is_none()
+            && self.wizard.is_none()
+            && self.editor.is_none()
+            && self.pager.is_none()
+            && !self.hunk_review_is_visible()
+            && self.model_blame_signal.is_some()
+            && key
+                .modifiers
+                .contains(KeyModifiers::CONTROL | KeyModifiers::ALT)
+        {
+            match key.code {
+                KeyCode::Char('r') => {
+                    self.model_blame_action(true);
+                    return;
+                }
+                KeyCode::Char('d') => {
+                    self.model_blame_action(false);
+                    return;
+                }
+                _ => {}
+            }
         }
         if key
             .modifiers
@@ -17601,6 +17679,32 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
 }
 
 fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus> {
+    let mut area = area;
+    if let Some(signal) = app
+        .model_blame_signal
+        .as_ref()
+        .filter(|signal| app.current.as_deref() == Some(signal.session_id.as_str()))
+    {
+        let tools = signal
+            .affected_tools
+            .iter()
+            .map(|tool| tool.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        let banner = format!(
+            "Model switch {} → {} is linked to failures in {}: {} · Ctrl+Alt+R revert · Ctrl+Alt+D dismiss",
+            signal.previous.model,
+            signal.current.model,
+            signal.affected_tools.len(),
+            tools
+        );
+        f.render_widget(
+            Paragraph::new(banner).style(fg(app.color, Color::Yellow)),
+            Rect { height: 1, ..area },
+        );
+        area.y = area.y.saturating_add(1);
+        area.height = area.height.saturating_sub(1);
+    }
     app.chat_area = Some(area.inner(Margin {
         vertical: 1,
         horizontal: 1,
@@ -18573,7 +18677,23 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
         .tool_detail
         .as_ref()
         .filter(|detail| selected.is_some_and(|index| tools[index].id == detail.tool.id));
-    let detail_h = if tools.is_empty() { 0 } else { 5 };
+    let detail_h = detail.map_or_else(
+        || if tools.is_empty() { 0 } else { 5 },
+        |detail| {
+            let has_signal = app.model_blame_signal.as_ref().is_some_and(|signal| {
+                selected.is_some_and(|index| {
+                    signal
+                        .affected_tools
+                        .iter()
+                        .any(|tool| tool.id == tools[index].id)
+                })
+            });
+            5 + detail.model_metrics.len().min(4) as u16
+                + u16::from(detail.model_metrics.len() > 4)
+                + u16::from(detail.model_blame_hold.is_some())
+                + u16::from(has_signal)
+        },
+    );
     let builtins_h = if app.builtin_stats.is_empty() {
         0
     } else {
@@ -18757,7 +18877,7 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
                 .unwrap_or_else(|| "-".into())
         };
         let ms = |v: Option<f64>| v.map(|v| format!("{v:.0}ms")).unwrap_or_else(|| "-".into());
-        let lines = vec![
+        let mut lines = vec![
             Line::from(vec![
                 ui::status_span(app.color, SemanticTone::Good, format!("ok {}", m.success)),
                 Span::raw("  "),
@@ -18796,6 +18916,43 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
                 ),
             ]),
         ];
+        for slice in d.model_metrics.iter().take(4) {
+            let identity = slice.model_used.as_deref().unwrap_or("unknown / legacy");
+            lines.push(Line::from(format!(
+                "{} / {} / {} · n={} · success {} · validation {} · retries {}",
+                slice.provider.as_deref().unwrap_or("unknown provider"),
+                slice.role.as_deref().unwrap_or("unknown role"),
+                identity,
+                slice.sample_count,
+                pct(slice.success_rate),
+                pct(slice.validation_failure_rate),
+                pct(slice.retry_rate),
+            )));
+        }
+        if d.model_metrics.len() > 4 {
+            lines.push(Line::from(format!(
+                "{} additional serving-model slices omitted",
+                d.model_metrics.len() - 4
+            )));
+        }
+        if let Some(hold) = &d.model_blame_hold {
+            lines.push(Line::from(format!("optimizer held: {}", hold.reason)));
+        }
+        if let Some(signal) = app.model_blame_signal.as_ref().filter(|signal| {
+            selected.is_some_and(|index| {
+                signal
+                    .affected_tools
+                    .iter()
+                    .any(|tool| tool.id == tools[index].id)
+            })
+        }) {
+            lines.push(Line::from(format!(
+                "correlated model change {} → {} affected {} Tools",
+                signal.previous.model,
+                signal.current.model,
+                signal.affected_tools.len()
+            )));
+        }
         f.render_widget(
             Paragraph::new(lines).block(ui::panel(
                 if d.tool.title.is_empty() {
@@ -19096,6 +19253,34 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                 lines.push(Line::from(vec![
                     label("model use"),
                     Span::styled(model_use_text(m), fg(app.color, Color::Magenta)),
+                ]));
+            }
+            for slice in &d.model_metrics {
+                let identity = slice.model_used.as_deref().map_or_else(
+                    || "unknown / legacy".to_string(),
+                    |model| {
+                        format!(
+                            "{} / {} / {model}",
+                            slice.provider.as_deref().unwrap_or("unknown provider"),
+                            slice.role.as_deref().unwrap_or("unknown role")
+                        )
+                    },
+                );
+                lines.push(Line::from(vec![
+                    label("quality"),
+                    Span::raw(format!(
+                        "{identity} · n={} · success {} · validation {} · retries {}",
+                        slice.sample_count,
+                        ui::rate_display(app.color, slice.success_rate),
+                        ui::rate_display(app.color, slice.validation_failure_rate),
+                        ui::rate_display(app.color, slice.retry_rate)
+                    )),
+                ]));
+            }
+            if let Some(hold) = &d.model_blame_hold {
+                lines.push(Line::from(vec![
+                    label("hold"),
+                    Span::styled(hold.reason.clone(), fg(app.color, Color::Yellow)),
                 ]));
             }
             if !d.attention.is_empty() {
@@ -21042,6 +21227,7 @@ mod tests {
             hunk_review: hunk_ui::State::default(),
             editor_generation: 0,
             current: Some("s1".into()),
+            model_blame_signal: None,
             messages: Vec::new(),
             streaming: String::new(),
             thinking: String::new(),
@@ -31657,6 +31843,8 @@ mod tests {
                 code: String::new(),
             }],
             metrics: Default::default(),
+            model_metrics: Vec::new(),
+            model_blame_hold: None,
             optimiser_attempts: vec![],
             version_metrics: vec![],
             approval: None,
@@ -32218,6 +32406,8 @@ mod tests {
             tool,
             versions: vec![],
             metrics: Default::default(),
+            model_metrics: Vec::new(),
+            model_blame_hold: None,
             optimiser_attempts: vec![],
             version_metrics: vec![],
             approval: None,
@@ -33697,6 +33887,8 @@ mod tests {
             },
             versions: vec![],
             metrics: Default::default(),
+            model_metrics: Vec::new(),
+            model_blame_hold: None,
             optimiser_attempts: vec![],
             version_metrics: vec![],
             approval: None,
@@ -34617,7 +34809,7 @@ mod tests {
             .try_iter()
             .map(|line| serde_json::from_str(&line).unwrap())
             .collect();
-        assert_eq!(requests.len(), 4);
+        assert_eq!(requests.len(), 5);
         for request in requests {
             match request.request {
                 Request::Subscribe {
@@ -34629,6 +34821,7 @@ mod tests {
                     session_id: Some(id),
                     ..
                 } => assert_eq!(id, "source"),
+                Request::GetModelBlameSignal { session_id } => assert_eq!(session_id, "source"),
                 Request::PendingApprovals => {}
                 other => panic!("switching must not commit, send or generate: {other:?}"),
             }

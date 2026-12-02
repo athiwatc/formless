@@ -1,0 +1,513 @@
+use super::*;
+use axum::response::IntoResponse;
+use std::{
+    path::PathBuf,
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+
+struct Fixture(PathBuf);
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+struct Server(tokio::task::JoinHandle<()>);
+impl Drop for Server {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+struct MockProvider {
+    calls: AtomicUsize,
+    responses: AtomicUsize,
+    phase: AtomicUsize,
+}
+
+fn response(model: &str, calls: Option<Vec<Value>>) -> Value {
+    let choices = match calls {
+        Some(calls) => {
+            json!([{"index":0,"delta":{"tool_calls":calls},"finish_reason":"tool_calls"}])
+        }
+        None => json!([{"index":0,"delta":{"content":"done"},"finish_reason":"stop"}]),
+    };
+    json!({"model":model,"choices":choices,"usage":{"prompt_tokens":10,"completion_tokens":4}})
+}
+
+async fn run_phase(daemon: &Arc<Daemon>, session_id: &str, text: &str) {
+    let previous_run = daemon
+        .with_reader(|store| Ok(store.last_run(session_id)?.map(|(run, _)| run)))
+        .unwrap();
+    daemon
+        .handle(Request::SendMessage {
+            session_id: session_id.into(),
+            content: text.into(),
+            mode: formless_protocol::SendMode::Send,
+            client_msg_id: None,
+        })
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            let state = daemon
+                .with_reader(|store| store.last_run(session_id))
+                .unwrap();
+            if state.is_some_and(|(run, status)| {
+                previous_run.as_deref() != Some(run.as_str()) && status == "completed"
+            }) {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("mock-provider Run did not complete");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn frozen_run_provider_override_survives_explicit_session_model_selection() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    env.set("FORMLESS_API_KEY_ALTERNATE", "frozen-provider-fixture-key");
+    let root = Fixture(
+        std::env::temp_dir().join(format!("fl-frozen-model-provider-{}", uuid::Uuid::new_v4())),
+    );
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    let mut config = Config::default();
+    let mut alternate = config.provider.clone();
+    alternate.base_url = "http://127.0.0.1:41234".into();
+    config.providers.insert("alternate".into(), alternate);
+    config.save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let session_id = daemon
+        .with_store(|store| store.create_session(None))
+        .unwrap()
+        .id;
+    let run_provider_override = "alternate";
+    let before = daemon
+        .target_resolved(
+            &config,
+            &session_id,
+            Some("answer-model-a"),
+            Some("answer-model-a"),
+            Some(run_provider_override),
+        )
+        .await
+        .unwrap();
+    daemon
+        .handle(Request::SetSessionModel {
+            id: session_id.clone(),
+            model: Some("answer-model-b".into()),
+            reasoning_effort: None,
+        })
+        .await
+        .unwrap();
+    let after = daemon
+        .target_resolved(
+            &config,
+            &session_id,
+            Some("answer-model-a"),
+            Some("answer-model-a"),
+            Some(run_provider_override),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(before.provider.name(), "alternate");
+    assert_eq!(after.provider.name(), "alternate");
+    assert_eq!(before.model, "answer-model-a");
+    assert_eq!(after.model, "answer-model-a");
+    assert_eq!(
+        before.provider.settings().base_url,
+        after.provider.settings().base_url
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn model_blame_metrics_and_signal_rpcs_read_active_and_expired_state() {
+    let root =
+        Fixture(std::env::temp_dir().join(format!("fl-model-blame-read-{}", uuid::Uuid::new_v4())));
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    Config::default().save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let session_id = daemon
+        .with_store(|store| store.create_session(None))
+        .unwrap()
+        .id;
+    let mut tools = Vec::new();
+    for index in 0..3 {
+        let name = format!("model_blame_read_tool_{index}");
+        let (result, ok) = daemon
+            .call_tool_direct_outcome(
+                &session_id,
+                "create_tool",
+                json!({
+                    "name": name,
+                    "description": "local model-blame read-only regression fixture",
+                    "input_schema": {"type":"object"},
+                    "output_schema": {"type":"object","required":["ok"]},
+                    "implementation_js": "function run(args) { return {ok:true}; }",
+                    "capabilities": []
+                }),
+            )
+            .await;
+        assert!(ok && result.contains("created"), "{result}");
+        let tool = daemon
+            .with_reader(|store| {
+                Ok(store
+                    .get_tool_by_name(&name)?
+                    .map(|(tool, _)| (tool.id, tool.current_version)))
+            })
+            .unwrap()
+            .unwrap();
+        tools.push(tool);
+    }
+
+    let model_a = formless_protocol::ModelIdentityInfo {
+        provider: "mock".into(),
+        role: Some("primary".into()),
+        model: "model-a".into(),
+    };
+    let model_b = formless_protocol::ModelIdentityInfo {
+        provider: "mock".into(),
+        role: Some("primary".into()),
+        model: "model-b".into(),
+    };
+    let signal_id = daemon
+        .with_store(|store| {
+            assert_eq!(
+                store.record_session_model_identity(&session_id, &model_a)?,
+                0
+            );
+            for (tool_id, version) in &tools {
+                let attribution = crate::storage::InvocationAttribution {
+                    provider: Some("mock".into()),
+                    role: Some("primary".into()),
+                    requested_model: Some("model-a".into()),
+                    used_model: Some("model-a".into()),
+                    model_change_id: Some(0),
+                };
+                for _ in 0..3 {
+                    store.record_invocation_with_attribution(
+                        tool_id,
+                        *version,
+                        Some(&session_id),
+                        None,
+                        None,
+                        "success",
+                        "",
+                        "{}",
+                        "",
+                        "",
+                        1,
+                        20,
+                        Some(&attribution),
+                    )?;
+                }
+            }
+            assert_eq!(
+                store.record_session_model_identity(&session_id, &model_b)?,
+                1
+            );
+            for (tool_index, (tool_id, version)) in tools.iter().enumerate() {
+                let attribution = crate::storage::InvocationAttribution {
+                    provider: Some("mock".into()),
+                    role: Some("primary".into()),
+                    requested_model: Some("model-b".into()),
+                    used_model: Some("model-b".into()),
+                    model_change_id: Some(1),
+                };
+                for _ in 0..3 {
+                    store.record_invocation_with_attribution(
+                        tool_id,
+                        *version,
+                        Some(&session_id),
+                        None,
+                        None,
+                        "failure",
+                        "validation",
+                        "{}",
+                        "",
+                        "",
+                        1,
+                        20,
+                        Some(&attribution),
+                    )?;
+                }
+                if tool_index == 0 {
+                    assert!(store
+                        .model_blame_hold_for_tool(tool_id, 3, 3, 0.9)?
+                        .is_some());
+                }
+            }
+            Ok(store
+                .maybe_create_model_blame_signal(&session_id, 1)?
+                .expect("three-tool model-change signal")
+                .signal_id)
+        })
+        .unwrap();
+
+    let metrics: Value = daemon
+        .handle(Request::ListToolMetrics { since: None })
+        .await
+        .unwrap();
+    let held = metrics
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["tool_id"] == tools[0].0)
+        .unwrap();
+    assert!(held["model_blame_hold"]["reason"]
+        .as_str()
+        .unwrap()
+        .contains("Cross-Tool signal"));
+    assert_eq!(held["model_blame_signal"]["signal_id"], signal_id);
+    let active: Value = daemon
+        .handle(Request::GetModelBlameSignal {
+            session_id: session_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(active["signal_id"], signal_id);
+
+    daemon
+        .with_store(|store| store.age_model_blame_signal_for_test(&signal_id))
+        .unwrap();
+    let expired: Value = daemon
+        .handle(Request::GetModelBlameSignal {
+            session_id: session_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert!(expired.is_null());
+    let expired_metrics: Value = daemon
+        .handle(Request::ListToolMetrics { since: None })
+        .await
+        .unwrap();
+    let expired_row = expired_metrics
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["tool_id"] == tools[0].0)
+        .unwrap();
+    assert!(expired_row["model_blame_signal"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn serving_model_attribution_creates_cross_tool_signal_and_suppresses_candidates() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    env.set("FORMLESS_API_KEY", "model-blame-fixture-key");
+    env.set("NO_PROXY", "127.0.0.1,localhost");
+    let mock = Arc::new(MockProvider {
+        calls: AtomicUsize::new(0),
+        responses: AtomicUsize::new(0),
+        phase: AtomicUsize::new(0),
+    });
+    let handler = mock.clone();
+    let app = axum::Router::new().route(
+        "/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let mock = handler.clone();
+            async move {
+                mock.calls.fetch_add(1, Ordering::SeqCst);
+                let phase = mock.phase.load(Ordering::SeqCst);
+                if phase != 0 && body["model"] == "answer-model-a" {
+                    return (
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                        "fixture primary unavailable",
+                    )
+                        .into_response();
+                }
+                let response_index = mock.responses.fetch_add(1, Ordering::SeqCst);
+                if response_index % 2 == 1 {
+                    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                }
+                let model = body["model"].as_str().unwrap_or("unknown");
+                let value = if response_index % 2 == 0 {
+                    let fail = phase != 0;
+                    let calls = (0..9)
+                        .map(|index| {
+                            let tool_index = index % 3;
+                            json!({
+                                "index": index,
+                                "id": format!("model-blame-{phase}-{index}"),
+                                "type": "function",
+                                "function": {
+                                    "name": format!("model_blame_tool_{tool_index}"),
+                                    "arguments": if fail { "{\"fail\":true}" } else { "{}" },
+                                }
+                            })
+                        })
+                        .collect();
+                    response(model, Some(calls))
+                } else {
+                    response(model, None)
+                };
+                if body["stream"] == true {
+                    let events = [value.to_string(), "[DONE]".into()]
+                        .into_iter()
+                        .map(|data| {
+                            Ok::<_, std::convert::Infallible>(
+                                axum::response::sse::Event::default().data(data),
+                            )
+                        });
+                    axum::response::Sse::new(futures_util::stream::iter(events)).into_response()
+                } else {
+                    axum::Json(value).into_response()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let root =
+        Fixture(std::env::temp_dir().join(format!("fl-model-blame-{}", uuid::Uuid::new_v4())));
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    let mut config = Config::default();
+    config.provider.base_url = format!("http://{}", listener.local_addr().unwrap());
+    config.provider.model = "answer-model-a".into();
+    config.provider.fallback_models = vec!["answer-model-b".into()];
+    config.provider.max_retries = 0;
+    config.naming.enabled = false;
+    config.skills.auto_create = false;
+    config.tools.approval_summaries = false;
+    config.save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let session_id = daemon
+        .with_store(|store| store.create_session(None))
+        .unwrap()
+        .id;
+    let mut tool_ids = Vec::new();
+    for index in 0..3 {
+        let (result, ok) = daemon
+            .call_tool_direct_outcome(
+                &session_id,
+                "create_tool",
+                json!({
+                    "name": format!("model_blame_tool_{index}"),
+                    "description": "local model-blame regression fixture",
+                    "input_schema": {"type":"object"},
+                    "output_schema": {"type":"object","required":["ok"]},
+                    "implementation_js": "function run(args) { return args.fail ? {bad:true} : {ok:true}; }",
+                    "capabilities": []
+                }),
+            )
+            .await;
+        assert!(ok && result.contains("created"), "{result}");
+        let id = daemon
+            .with_reader(|store| {
+                Ok(store
+                    .get_tool_by_name(&format!("model_blame_tool_{index}"))?
+                    .map(|(tool, _)| tool.id))
+            })
+            .unwrap()
+            .unwrap();
+        tool_ids.push(id);
+    }
+    let server = Server(tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap()
+    }));
+
+    run_phase(&daemon, &session_id, "phase a").await;
+    mock.phase.store(1, Ordering::SeqCst);
+    run_phase(&daemon, &session_id, "phase b").await;
+
+    let slices = daemon
+        .with_reader(|store| {
+            tool_ids
+                .iter()
+                .map(|id| store.tool_model_quality(id, None, None))
+                .collect::<Result<Vec<_>>>()
+        })
+        .unwrap();
+    for tool_slices in slices {
+        let old = tool_slices
+            .iter()
+            .find(|slice| slice.model_used.as_deref() == Some("answer-model-a"))
+            .unwrap();
+        let new = tool_slices
+            .iter()
+            .find(|slice| slice.model_used.as_deref() == Some("answer-model-b"))
+            .unwrap_or_else(|| {
+                panic!(
+                    "missing fallback model slice: {:?}",
+                    tool_slices
+                        .iter()
+                        .map(|slice| slice.model_used.as_deref())
+                        .collect::<Vec<_>>()
+                )
+            });
+        assert_eq!((old.success, old.failure), (3, 0));
+        assert_eq!((new.success, new.failure), (0, 3));
+        assert!(old.provider.is_some());
+        assert_eq!(old.provider, new.provider);
+        assert_eq!(old.role, new.role);
+    }
+    let signal = daemon
+        .with_reader(|store| store.model_blame_signal(&session_id))
+        .unwrap()
+        .expect("cross-Tool model-change signal");
+    assert_eq!(signal.affected_tools.len(), 3);
+    let metrics: Value = daemon
+        .handle(Request::ListToolMetrics { since: None })
+        .await
+        .unwrap();
+    let metric_row = metrics
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|row| row["tool_id"] == tool_ids[0])
+        .unwrap();
+    assert_eq!(metric_row["model_metrics"].as_array().unwrap().len(), 2);
+    assert!(!metric_row["model_blame_signal"].is_null());
+    assert!(!metric_row["model_blame_hold"].is_null());
+    assert!(daemon
+        .with_reader(|store| store.model_blame_hold_for_tool(&tool_ids[0], 20, 20, 0.9))
+        .unwrap()
+        .unwrap()
+        .reason
+        .contains("Cross-Tool signal"));
+    assert_eq!(mock.calls.load(Ordering::SeqCst), 6);
+    daemon
+        .clone()
+        .run_optimiser_now(Some(tool_ids[0].clone()))
+        .await;
+    assert_eq!(
+        mock.calls.load(Ordering::SeqCst),
+        6,
+        "candidate generation was suppressed before provider contact"
+    );
+    daemon
+        .handle(Request::RevertModelBlameSignal {
+            session_id: session_id.clone(),
+            signal_id: signal.signal_id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        daemon
+            .with_reader(|store| store.session_model_provider(&session_id))
+            .unwrap()
+            .as_deref(),
+        Some("default")
+    );
+    daemon
+        .handle(Request::SetSessionModel {
+            id: session_id.clone(),
+            model: Some("answer-model-a".into()),
+            reasoning_effort: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        daemon
+            .with_reader(|store| store.session_model_provider(&session_id))
+            .unwrap(),
+        None,
+        "explicit selection clears the provider override restored by a real revert"
+    );
+    drop(server);
+}
