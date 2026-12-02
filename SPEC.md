@@ -2688,12 +2688,31 @@ None ship by default (principle 1).
   `test`, `login`, `logout`; TUI `/mcp` (and `/mcp restart NAME`); the web
   Settings view lists servers with Restart/Remove.
 - **State and logs.** `McpServerInfo.state` is `disabled`, `ready`
-  (running), `idle` (starts on first use), `failed` (the last start or
-  call failed) or `auth needed` (the error is a 401 / missing login).
+  (running without a recorded error), `idle` (starts on first use),
+  `failed` (the latest start, sync, or call failed) or `auth needed` (an
+  HTTP request or its local OAuth credential path has a structured
+  auth-required failure, such as a resource-server 401/403, a stored login
+  bound to a different URL, a missing refresh token, or structured
+  `invalid_grant`). A missing stored login alone does not make a server
+  `auth needed`. The separate `logged_in` flag reports whether OAuth
+  credentials are stored; it does not determine server state.
+  `last_error_at` is the Unix timestamp in seconds;
+  `last_error_http_status` records an HTTP response status when present and
+  `last_error_requires_auth` records the structured auth-required
+  classification, which can also come from local OAuth credential checks.
+  Connection-identity config changes or explicit stops clear the error.
+  Filter-only `disabled_tools` edits do not change connection identity or,
+  by themselves, clear an error; a successful re-sync clears it. On a
+  connection-identity change, old tool definitions are retired; a server
+  that was running is synced against the new config, while an idle server
+  stays unstarted. A dead connection is
+  reaped immediately, but its fresh error remains visible until the idle
+  interval expires; a successful sync/call also clears it. Error text does
+  not determine the state.
   `McpServerLog {name, lines?}` returns the end of the server's stderr
   log (`formless mcp log NAME`, TUI `/mcp log NAME` in the pager, web Log
-  button); the web shows Login (the `formless mcp login` command) for
-  `auth needed`.
+  button); the web shows Login (the `formless mcp login` command) only for
+  HTTP servers in `auth needed`.
 - **Turning tools off.** `ListMcpTools {name}` lists a server's tools with
   whether each is on and its approximate token cost in the tool list
   (definition JSON ÷ 4), plus the total for the enabled ones.

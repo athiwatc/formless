@@ -1053,6 +1053,7 @@ pub struct Daemon {
     modules: StdMutex<Option<(String, ModuleCode)>>,
     /// Running MCP servers ((SPEC §7.9)).
     pub(crate) mcp: crate::mcp::Manager,
+    mcp_registry_sync: StdMutex<()>,
     /// Parsed config.toml, re-read only when the file changes.
     config: StdMutex<Option<(ConfigStamp, Config)>>,
     /// Central configuration serialization, including edits/cache publication and immutable Run admission.
@@ -1306,6 +1307,7 @@ impl Daemon {
             sent_keys: StdMutex::new(HashMap::new()),
             reference_detaches: Default::default(),
             mcp: Default::default(),
+            mcp_registry_sync: StdMutex::new(()),
             modules: StdMutex::new(None),
             // `provider.proxy` applies from start-up (restart to change it).
             http,
@@ -4684,8 +4686,6 @@ impl Daemon {
                 let cfg = self.config()?;
                 self.mcp.stop(&name).await;
                 let tools = self.sync_mcp_server(&cfg, &name).await;
-                self.mcp
-                    .set_error(&name, tools.as_ref().err().map(|e| format!("{e:#}")));
                 self.broadcast(Event::McpServersChanged);
                 Ok(
                     json!({"restarted": name, "tools": tools.ok(), "error": self.mcp.last_error(&name)}),
@@ -4720,8 +4720,7 @@ impl Daemon {
                 if server.disabled {
                     return Err(anyhow!("MCP server '{name}' is disabled"));
                 }
-                let conn = self.mcp.connection(&self.paths, &cfg.mcp, &name).await?;
-                let tools = conn.list_tools().await?;
+                let (tools, disabled_tools) = self.sync_mcp_server_tools(&cfg, &name, true).await?;
                 let list: Vec<Value> = tools
                     .iter()
                     .map(|t| {
@@ -4731,7 +4730,7 @@ impl Daemon {
                             "name": t.name,
                             "description": crate::descriptions::screen(&t.description).text,
                             "description_review": crate::descriptions::screen(&t.description),
-                            "enabled": !server.disabled_tools.contains(&t.name),
+                            "enabled": !disabled_tools.contains(&t.name),
                             "tokens": def.to_string().len().div_ceil(4),
                         })
                     })
@@ -4765,9 +4764,7 @@ impl Daemon {
                     "mcp.tool_disable"
                 };
                 let _ = self.with_store(|st| st.audit("user", action, &format!("{name}: {tool}")));
-                let tools = self.sync_mcp_server(&cfg, &name).await;
-                self.mcp
-                    .set_error(&name, tools.as_ref().err().map(|e| format!("{e:#}")));
+                let _ = self.sync_mcp_server(&cfg, &name).await;
                 self.broadcast(Event::McpServersChanged);
                 Ok(json!({"name": name, "tool": tool, "enabled": enabled}))
             }
@@ -16189,6 +16186,8 @@ impl Daemon {
                 let tool = crate::mcp::server_tool_name(&ver.code)
                     .unwrap_or_default()
                     .to_string();
+                let previous_error = self.mcp.last_error_details(&server);
+                let previous_running = self.mcp.is_running_cached(&server);
                 let call = self
                     .mcp
                     .call(&self.paths, &cfg.mcp, &server, &tool, input.clone());
@@ -16204,6 +16203,7 @@ impl Daemon {
                             .map_err(|e| ("mcp-tool-error", e)),
                     },
                 };
+                self.notify_mcp_state_change(&server, previous_error, previous_running);
                 let elapsed = dur(&started);
                 let ok = outcome.is_ok();
                 let (status, tag, out, err) = match &outcome {
@@ -17064,23 +17064,36 @@ impl Daemon {
     /// it current (`tools/list_changed`) and stop idle servers.
     async fn mcp_loop(self: Arc<Self>) {
         if let Ok(cfg) = self.config() {
+            let changed_config = self.mcp.reconcile_config(&cfg.mcp).await;
+            let reconfigured = self.sync_reconfigured_mcp_servers(&cfg).await;
             for name in cfg.mcp.servers.keys() {
                 if let Err(e) = self.sync_mcp_server(&cfg, name).await {
                     tracing::warn!("MCP server '{name}': {e}");
                 }
             }
+            if changed_config || reconfigured || self.mcp.take_config_changed() {
+                self.broadcast(Event::McpServersChanged);
+            }
         }
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             let Ok(cfg) = self.config() else { continue };
+            let changed_config = self.mcp.reconcile_config(&cfg.mcp).await;
+            let reconfigured = self.sync_reconfigured_mcp_servers(&cfg).await;
+            let changed_config = self.mcp.take_config_changed() || changed_config || reconfigured;
             // Only running servers can announce changes; idle ones are
             // never started just to check.
-            for name in self.mcp.changed_servers().await {
+            let changed_servers = self.mcp.changed_servers().await;
+            let refreshed = !changed_servers.is_empty();
+            for name in changed_servers {
                 if let Err(e) = self.sync_mcp_server(&cfg, &name).await {
                     tracing::warn!("MCP server '{name}': {e}");
                 }
             }
-            self.mcp.reap_idle(cfg.mcp.idle_secs).await;
+            let reaped = self.mcp.reap_idle_changed(cfg.mcp.idle_secs).await;
+            if refreshed || reaped || changed_config {
+                self.broadcast(Event::McpServersChanged);
+            }
         }
     }
 
@@ -17108,15 +17121,13 @@ impl Daemon {
         let _ = self.with_store(|st| st.audit(actor, "mcp.add", name));
         self.mcp.stop(name).await;
         let tools = self.sync_mcp_server(&cfg, name).await;
-        self.mcp
-            .set_error(name, tools.as_ref().err().map(|e| format!("{e:#}")));
         self.broadcast(Event::McpServersChanged);
         Ok(json!({"added": name, "tools": tools.ok(), "error": self.mcp.last_error(name)}))
     }
 
     /// Remove an MCP server; its tools are retired (metrics kept).
     pub(crate) async fn remove_mcp_server(&self, name: &str, actor: &str) -> Result<Value> {
-        self.with_config_edit(|cfg| {
+        let cfg = self.with_config_edit(|cfg| {
             if cfg.mcp.servers.remove(name).is_none() {
                 return Err(anyhow::Error::new(RequestFailure::not_found(format!(
                     "no MCP server '{name}'"
@@ -17125,10 +17136,16 @@ impl Daemon {
             Ok(true)
         })?;
         self.mcp.stop(name).await;
+        self.mcp.reconcile_config(&cfg.mcp).await;
         // Its login goes with it: a server added later under the same name
         // must not inherit it (#866).
         let _ = crate::mcp_auth::logout(&self.paths, name);
-        let retired = self.with_store(|st| crate::mcp::sync_registry(st, name, &[]))?;
+        let retired = {
+            let _registry_sync = self.mcp_registry_sync.locked();
+            let retired = self.with_store(|st| crate::mcp::sync_registry(st, name, &[]))?;
+            self.mcp.clear_config_sync_state(name);
+            retired
+        };
         let _ = self.with_store(|st| st.audit(actor, "mcp.remove", name));
         self.broadcast(Event::McpServersChanged);
         Ok(json!({"removed": name, "retired_tools": retired}))
@@ -17293,25 +17310,44 @@ impl Daemon {
     /// Configured MCP servers with their live state.
     async fn mcp_servers(&self) -> Result<Vec<McpServerInfo>> {
         let cfg = self.config()?;
+        let mut changed_config = self.mcp.reconcile_config(&cfg.mcp).await;
+        let cfg = self.config()?;
+        changed_config |= self.mcp.reconcile_config(&cfg.mcp).await;
+        {
+            let _registry_sync = self.mcp_registry_sync.locked();
+            let _ = self.mcp.with_pending_registry_refresh(&cfg.mcp, |pending| {
+                self.retire_reconfigured_mcp_schemas(pending)
+            });
+        }
+        let config_changed = self.mcp.take_config_changed();
+        if changed_config || config_changed {
+            self.broadcast(Event::McpServersChanged);
+        }
         let tools = self.with_reader(|st| st.list_tools(false))?;
         let mut out = Vec::new();
         for (name, s) in &cfg.mcp.servers {
             let prefix = crate::mcp::registry_name(name, "").to_lowercase();
             let http = s.transport == "http";
+            let last_error = self.mcp.last_error_details(name);
             out.push(McpServerInfo {
                 name: name.clone(),
                 transport: if http { "http" } else { "stdio" }.into(),
                 target: crate::mcp_catalog::safe_target(s),
                 disabled: s.disabled,
-                running: self.mcp.is_running(name).await,
+                running: self.mcp.is_running_cached(name),
                 tool_count: tools
                     .iter()
                     .filter(|t| t.name.to_lowercase().starts_with(&prefix))
                     .count(),
-                last_error: self
-                    .mcp
-                    .last_error(name)
+                last_error: last_error
+                    .as_ref()
+                    .map(|error| error.message.clone())
                     .map(|e| crate::mcp_catalog::redact_server_text(s, &e)),
+                last_error_at: last_error.as_ref().map(|error| error.timestamp),
+                last_error_http_status: last_error.as_ref().and_then(|error| error.http_status),
+                last_error_requires_auth: last_error
+                    .as_ref()
+                    .is_some_and(|error| error.auth_required),
                 logged_in: http && crate::mcp_auth::has_login(&self.paths, name),
                 state: String::new(),
                 disabled_tools: s.disabled_tools.clone(),
@@ -17322,29 +17358,208 @@ impl Daemon {
         Ok(out)
     }
 
+    fn notify_mcp_state_change(
+        &self,
+        server: &str,
+        previous_error: Option<crate::mcp::McpServerError>,
+        previous_running: bool,
+    ) {
+        if previous_error != self.mcp.last_error_details(server)
+            || previous_running != self.mcp.is_running_cached(server)
+        {
+            self.broadcast(Event::McpServersChanged);
+        }
+    }
+
+    async fn sync_reconfigured_mcp_servers(&self, cfg: &Config) -> bool {
+        let cfg = self.config().unwrap_or_else(|_| cfg.clone());
+        self.mcp.reconcile_config(&cfg.mcp).await;
+        let (changed, pending_refresh, retired) = {
+            let _registry_sync = self.mcp_registry_sync.locked();
+            let changed = self.mcp.take_config_changed_servers();
+            let (pending, retired) = self.mcp.with_pending_registry_refresh(&cfg.mcp, |pending| {
+                self.retire_reconfigured_mcp_schemas(pending)
+            });
+            (changed, pending, retired)
+        };
+        let any_changed = !changed.is_empty();
+        for (name, was_running) in changed {
+            if pending_refresh.contains(&name) && !retired.contains(&name) {
+                continue;
+            }
+            let should_sync = was_running || self.mcp.is_running(&name).await;
+            if should_sync
+                && cfg
+                    .mcp
+                    .servers
+                    .get(&name)
+                    .is_some_and(|server| !server.disabled)
+            {
+                if let Err(error) = self.sync_mcp_server(&cfg, &name).await {
+                    tracing::warn!("MCP server '{name}': {error:#}");
+                }
+            }
+        }
+        any_changed
+    }
+
+    fn retire_reconfigured_mcp_schemas(
+        &self,
+        changed: &std::collections::HashSet<String>,
+    ) -> std::collections::HashSet<String> {
+        let mut retired = std::collections::HashSet::new();
+        for name in changed {
+            match self.with_store(|store| crate::mcp::sync_registry(store, name, &[])) {
+                Ok(_) => {
+                    retired.insert(name.to_string());
+                }
+                Err(error) => tracing::warn!("MCP server '{name}' registry cleanup: {error:#}"),
+            }
+        }
+        retired
+    }
+
     /// Fetch one server's tool list and mirror it into the registry
     /// (without the tools the user turned off).
     pub(crate) async fn sync_mcp_server(&self, cfg: &Config, name: &str) -> Result<usize> {
-        if cfg.mcp.servers.get(name).is_none_or(|s| s.disabled) {
+        let Some(_) = cfg.mcp.servers.get(name).filter(|server| !server.disabled) else {
             return Ok(0);
-        }
-        let result: Result<usize> = async {
-            let conn = self.mcp.connection(&self.paths, &cfg.mcp, name).await?;
-            let mut tools = conn.list_tools().await?;
-            // Tools the user turned off are left out (and so retired).
-            if let Some(s) = cfg.mcp.servers.get(name) {
-                tools.retain(|t| !s.disabled_tools.contains(&t.name));
-            }
-            self.with_store(|st| crate::mcp::sync_registry(st, name, &tools))?;
-            Ok(tools.len())
+        };
+        let (tools, disabled_tools) = self.sync_mcp_server_tools(cfg, name, false).await?;
+        Ok(tools
+            .iter()
+            .filter(|tool| !disabled_tools.contains(&tool.name))
+            .count())
+    }
+
+    async fn sync_mcp_server_tools(
+        &self,
+        cfg: &Config,
+        name: &str,
+        preserve_manual_retirement: bool,
+    ) -> Result<(Vec<crate::mcp::McpTool>, Vec<String>)> {
+        let expected_server = cfg
+            .mcp
+            .servers
+            .get(name)
+            .filter(|server| !server.disabled)
+            .with_context(|| format!("no enabled MCP server '{name}'"))?
+            .clone();
+        self.mcp.reconcile_config(&cfg.mcp).await;
+        let startup_generation = self.mcp.connection_start_generation(name);
+        let mut active_connection = None;
+        let result: Result<Option<(Vec<crate::mcp::McpTool>, Vec<String>)>> = async {
+            let (conn, generation) = self
+                .mcp
+                .connection_with_generation(&self.paths, &cfg.mcp, name)
+                .await?;
+            active_connection = Some((conn.clone(), generation));
+            let tools = conn.list_tools().await?;
+            let latest = self.config()?;
+            self.mcp.reconcile_config(&latest.mcp).await;
+            let Some(published) = self.mcp.with_current_connection(
+                name,
+                generation,
+                &conn,
+                || -> Result<Option<Vec<String>>> {
+                    let published = self.publish_mcp_server_tools(
+                        name,
+                        &expected_server,
+                        &tools,
+                        preserve_manual_retirement,
+                    )?;
+                    if published.is_some() {
+                        self.mcp.set_error(name, None);
+                    }
+                    Ok(published)
+                },
+            ) else {
+                return Ok(None);
+            };
+            Ok(published?.map(|disabled_tools| (tools, disabled_tools)))
         }
         .await;
-        result.map_err(|e| {
-            anyhow!(crate::mcp_catalog::redact_server_text(
-                &cfg.mcp.servers[name],
-                &format!("{e:#}")
-            ))
-        })
+        match result {
+            Ok(Some((tools, disabled_tools))) => Ok((tools, disabled_tools)),
+            Ok(None) => {
+                let latest = self.config()?;
+                self.mcp.reconcile_config(&latest.mcp).await;
+                Err(anyhow!(
+                    "MCP server '{name}' changed while listing tools; retry"
+                ))
+            }
+            Err(error) => {
+                let latest = self.config()?;
+                self.mcp.reconcile_config(&latest.mcp).await;
+                if !latest
+                    .mcp
+                    .servers
+                    .get(name)
+                    .filter(|server| !server.disabled)
+                    .is_some_and(|server| {
+                        crate::mcp::same_connection_config(&expected_server, server)
+                    })
+                {
+                    return Err(anyhow!(
+                        "MCP server '{name}' changed while listing tools; retry"
+                    ));
+                }
+                let message = crate::mcp_catalog::redact_server_text(
+                    &cfg.mcp.servers[name],
+                    &format!("{error:#}"),
+                );
+                let record_failure = || {
+                    self.mcp
+                        .set_failure_with_message(name, Some(&error), Some(message.clone()))
+                };
+                if let Some((conn, generation)) = active_connection.as_ref() {
+                    self.mcp
+                        .with_current_connection(name, *generation, conn, record_failure);
+                } else {
+                    self.mcp.with_current_start_generation(
+                        name,
+                        startup_generation,
+                        record_failure,
+                    );
+                }
+                Err(anyhow!(message))
+            }
+        }
+    }
+
+    fn publish_mcp_server_tools(
+        &self,
+        name: &str,
+        expected: &crate::config::McpServerCfg,
+        tools: &[crate::mcp::McpTool],
+        preserve_manual_retirement: bool,
+    ) -> Result<Option<Vec<String>>> {
+        let _config_edit = self.config_guard();
+        let cfg = self.config()?;
+        let Some(server) = cfg.mcp.servers.get(name).filter(|server| !server.disabled) else {
+            return Ok(None);
+        };
+        if !crate::mcp::same_connection_config(expected, server) {
+            return Ok(None);
+        }
+
+        let _registry_sync = self.mcp_registry_sync.locked();
+        let enabled: Vec<_> = tools
+            .iter()
+            .filter(|tool| !server.disabled_tools.contains(&tool.name))
+            .cloned()
+            .collect();
+        self.mcp
+            .with_config_synced(name, server, |restore_reconfigured| {
+                self.with_store(|store| {
+                    if preserve_manual_retirement && !restore_reconfigured {
+                        crate::mcp::sync_registry_preserving_retired(store, name, &enabled)
+                    } else {
+                        crate::mcp::sync_registry(store, name, &enabled)
+                    }
+                })?;
+                Ok(server.disabled_tools.clone())
+            })
     }
 
     /// Apply artifact retention at start and then hourly.
@@ -18338,23 +18553,860 @@ struct ScriptScope {
 
 /// A server's state for the MCP view (SPEC §7.9).
 fn mcp_state(s: &McpServerInfo) -> &'static str {
-    let auth = |e: &str| {
-        let e = e.to_lowercase();
-        e.contains("401")
-            || e.contains("unauthorized")
-            || e.contains("login")
-            || e.contains("oauth")
-    };
     if s.disabled {
         "disabled"
-    } else if s.running {
-        "ready"
-    } else if s.last_error.as_deref().is_some_and(auth) {
+    } else if s.transport == "http" && s.last_error_requires_auth {
         "auth needed"
     } else if s.last_error.is_some() {
         "failed"
+    } else if s.running {
+        "ready"
     } else {
         "idle"
+    }
+}
+
+#[cfg(test)]
+mod mcp_state_tests {
+    use super::{mcp_state, Config, Daemon, Event, EventFilter, Paths, ServerMessage, Subscriber};
+    use crate::config::McpServerCfg;
+    use anyhow::anyhow;
+    use formless_protocol::McpServerInfo;
+
+    fn server(transport: &str) -> McpServerInfo {
+        McpServerInfo {
+            name: "server".into(),
+            transport: transport.into(),
+            target: String::new(),
+            disabled: false,
+            running: false,
+            tool_count: 0,
+            last_error: None,
+            last_error_at: None,
+            last_error_http_status: None,
+            last_error_requires_auth: false,
+            logged_in: false,
+            state: String::new(),
+            disabled_tools: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn authentication_state_uses_http_facts_not_error_text() {
+        let mut remote = server("http");
+        remote.running = true;
+        remote.logged_in = true;
+        remote.last_error = Some("request failed".into());
+        remote.last_error_http_status = Some(403);
+        remote.last_error_requires_auth = true;
+        assert_eq!(mcp_state(&remote), "auth needed");
+
+        let mut token_endpoint_error = server("http");
+        token_endpoint_error.logged_in = true;
+        token_endpoint_error.last_error = Some("OAuth client rejected".into());
+        token_endpoint_error.last_error_http_status = Some(401);
+        assert_eq!(mcp_state(&token_endpoint_error), "failed");
+
+        let mut invalid_token = server("http");
+        invalid_token.logged_in = true;
+        invalid_token.last_error = Some("authorization rejected".into());
+        invalid_token.last_error_requires_auth = true;
+        assert_eq!(mcp_state(&invalid_token), "auth needed");
+
+        let mut stdio = server("stdio");
+        stdio.last_error = Some("oauth-helper failed: login required".into());
+        stdio.last_error_requires_auth = true;
+        assert_eq!(mcp_state(&stdio), "failed");
+
+        let mut disabled_auth = server("http");
+        disabled_auth.disabled = true;
+        disabled_auth.last_error = Some("authorization rejected".into());
+        disabled_auth.last_error_requires_auth = true;
+        assert_eq!(mcp_state(&disabled_auth), "disabled");
+
+        let mut remote_failure = server("http");
+        remote_failure.last_error = Some("server unavailable".into());
+        assert_eq!(mcp_state(&remote_failure), "failed");
+    }
+
+    #[test]
+    fn public_http_without_oauth_is_idle_when_fresh_and_after_reap() {
+        let mut public = server("http");
+        assert!(!public.logged_in);
+        assert_eq!(mcp_state(&public), "idle");
+
+        public.running = true;
+        assert_eq!(mcp_state(&public), "ready");
+        public.running = false;
+        assert_eq!(mcp_state(&public), "idle");
+
+        let mut with_login = server("http");
+        with_login.logged_in = true;
+        assert_eq!(mcp_state(&with_login), "idle");
+    }
+
+    #[tokio::test]
+    async fn tool_call_notifications_only_track_error_changes() {
+        let base = std::env::temp_dir().join(format!("fl-mcp-events-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        let daemon = Daemon::new(paths).unwrap();
+        let (tx, mut events) = tokio::sync::mpsc::channel(2);
+        daemon.subs.lock().unwrap().push(Subscriber {
+            conn: 1,
+            tx: tx.into(),
+            filter: std::sync::Arc::new(std::sync::Mutex::new(EventFilter::default())),
+            kick: tokio_util::sync::CancellationToken::new(),
+            gaps: Default::default(),
+        });
+
+        daemon.notify_mcp_state_change("server", None, false);
+        assert!(events.try_recv().is_err());
+
+        let error = anyhow!("server unavailable");
+        daemon.mcp.set_failure("server", Some(&error));
+        daemon.notify_mcp_state_change("server", None, false);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            ServerMessage::Event(Event::McpServersChanged)
+        ));
+
+        let unchanged = daemon.mcp.last_error_details("server");
+        daemon.notify_mcp_state_change("server", unchanged, false);
+        assert!(events.try_recv().is_err());
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn idle_endpoint_change_retires_stale_registry_without_starting_server() {
+        let base = std::env::temp_dir().join(format!("fl-mcp-config-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        let daemon = Daemon::new(paths).unwrap();
+        let mut cfg = Config::default();
+        cfg.mcp.servers.insert(
+            "server".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url: "https://old.example/mcp".into(),
+                ..Default::default()
+            },
+        );
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+        daemon.mcp.take_config_changed_servers();
+        daemon.mcp.take_config_changed();
+        daemon
+            .with_store(|store| {
+                crate::mcp::sync_registry(
+                    store,
+                    "server",
+                    &[crate::mcp::McpTool {
+                        name: "search".into(),
+                        description: "search".into(),
+                        input_schema: serde_json::json!({"type":"object"}),
+                        annotations: serde_json::Value::Null,
+                    }],
+                )
+            })
+            .unwrap();
+
+        cfg.mcp.servers.get_mut("server").unwrap().url = "https://new.example/mcp".into();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+        assert!(daemon.sync_reconfigured_mcp_servers(&cfg).await);
+        let tools = daemon.with_reader(|store| store.list_tools(false)).unwrap();
+
+        assert!(!daemon.mcp.is_running("server").await);
+        assert!(!tools.iter().any(|tool| tool.name == "mcp__server__search"));
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tool_list_restores_idle_reconfigured_registry_without_status_network_sync() {
+        fn reply(msg: serde_json::Value) -> axum::response::Response {
+            use axum::response::IntoResponse;
+
+            if msg.get("id").is_none() {
+                return axum::http::StatusCode::ACCEPTED.into_response();
+            }
+            let result = match msg["method"].as_str() {
+                Some("initialize") => serde_json::json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "test"}
+                }),
+                Some("tools/list") => serde_json::json!({
+                    "tools": [{
+                        "name": "search",
+                        "description": "Search",
+                        "inputSchema": {"type": "object"}
+                    }]
+                }),
+                _ => serde_json::json!({}),
+            };
+            axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": result
+            }))
+            .into_response()
+        }
+
+        use axum::{routing::post, Json, Router};
+        use formless_protocol::Request;
+        use std::sync::{
+            atomic::{AtomicUsize, Ordering},
+            Arc,
+        };
+
+        let new_endpoint_requests = Arc::new(AtomicUsize::new(0));
+        let new_endpoint_counter = new_endpoint_requests.clone();
+        let app = Router::new()
+            .route(
+                "/old",
+                post(|Json(msg): Json<serde_json::Value>| async move { reply(msg) }),
+            )
+            .route(
+                "/new",
+                post(move |Json(msg): Json<serde_json::Value>| {
+                    new_endpoint_counter.fetch_add(1, Ordering::SeqCst);
+                    async move { reply(msg) }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let base = std::env::temp_dir().join(format!("fl-mcp-reconnect-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let (tx, mut events) = tokio::sync::mpsc::channel(8);
+        daemon.subs.lock().unwrap().push(Subscriber {
+            conn: 1,
+            tx: tx.into(),
+            filter: std::sync::Arc::new(std::sync::Mutex::new(EventFilter::default())),
+            kick: tokio_util::sync::CancellationToken::new(),
+            gaps: Default::default(),
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        daemon
+            .handle(Request::AddMcpServer {
+                name: "legacy-crm".into(),
+                server: serde_json::json!({
+                    "transport": "http",
+                    "url": format!("http://{address}/old")
+                }),
+            })
+            .await
+            .unwrap();
+        daemon.mcp.stop("legacy-crm").await;
+
+        let new_url = format!("http://{address}/new");
+        daemon
+            .with_config_edit(|cfg| {
+                cfg.mcp.servers.get_mut("legacy-crm").unwrap().url = new_url;
+                Ok(true)
+            })
+            .unwrap();
+
+        let status = daemon.handle(Request::ListMcpServers).await.unwrap();
+        assert_eq!(status[0]["tool_count"], 0);
+        assert_eq!(status[0]["running"], false);
+        assert_eq!(new_endpoint_requests.load(Ordering::SeqCst), 0);
+
+        let tools = daemon
+            .handle(Request::ListMcpTools {
+                name: "legacy-crm".into(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(tools["tools"][0]["name"], "search");
+        let status = daemon.handle(Request::ListMcpServers).await.unwrap();
+        assert_eq!(status[0]["tool_count"], 1);
+        assert_eq!(status[0]["running"], true);
+        assert!(new_endpoint_requests.load(Ordering::SeqCst) > 0);
+
+        while events.try_recv().is_ok() {}
+        let tool_id = daemon
+            .with_reader(|store| {
+                store
+                    .list_tools(true)?
+                    .into_iter()
+                    .find(|tool| tool.name == "mcp__legacy-crm__search")
+                    .map(|tool| tool.id)
+                    .ok_or_else(|| anyhow!("MCP tool missing from registry"))
+            })
+            .unwrap();
+        daemon
+            .with_store(|store| store.set_tool_retired(&tool_id, true))
+            .unwrap();
+        daemon
+            .handle(Request::ListMcpTools {
+                name: "legacy-crm".into(),
+            })
+            .await
+            .unwrap();
+        let tool = daemon
+            .with_reader(|store| {
+                store
+                    .list_tools(true)?
+                    .into_iter()
+                    .find(|tool| tool.id == tool_id)
+                    .ok_or_else(|| anyhow!("MCP tool missing from registry"))
+            })
+            .unwrap();
+        assert!(tool.retired);
+
+        let unchanged_error = daemon.mcp.last_error_details("legacy-crm");
+        daemon.notify_mcp_state_change("legacy-crm", unchanged_error.clone(), false);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            ServerMessage::Event(Event::McpServersChanged)
+        ));
+        daemon.notify_mcp_state_change("legacy-crm", unchanged_error, true);
+        assert!(events.try_recv().is_err());
+
+        daemon.mcp.stop("legacy-crm").await;
+        serving.abort();
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn dead_cached_connection_reconnect_publishes_tools() {
+        fn reply(msg: serde_json::Value) -> axum::response::Response {
+            use axum::response::IntoResponse;
+
+            if msg.get("id").is_none() {
+                return axum::http::StatusCode::ACCEPTED.into_response();
+            }
+            let result = match msg["method"].as_str() {
+                Some("initialize") => serde_json::json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "test"}
+                }),
+                Some("tools/list") => serde_json::json!({
+                    "tools": [{
+                        "name": "search",
+                        "description": "Search",
+                        "inputSchema": {"type": "object"}
+                    }]
+                }),
+                _ => serde_json::json!({}),
+            };
+            axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": result
+            }))
+            .into_response()
+        }
+
+        use axum::{routing::post, Json, Router};
+
+        let app = Router::new().route(
+            "/mcp",
+            post(|Json(msg): Json<serde_json::Value>| async move { reply(msg) }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let base = std::env::temp_dir().join(format!("fl-mcp-dead-cache-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = std::sync::Arc::new(Daemon::new(paths.clone()).unwrap());
+        let mut cfg = Config::default();
+        cfg.mcp.servers.insert(
+            "server".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url: format!("http://{address}/mcp"),
+                ..Default::default()
+            },
+        );
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+
+        let dead = daemon
+            .mcp
+            .connection(&paths, &cfg.mcp, "server")
+            .await
+            .unwrap();
+        dead.stop();
+
+        assert_eq!(daemon.sync_mcp_server(&cfg, "server").await.unwrap(), 1);
+        assert!(daemon.mcp.is_running_cached("server"));
+        assert!(daemon
+            .with_reader(|store| store.list_tools(false))
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == "mcp__server__search" && !tool.retired));
+
+        daemon.mcp.stop("server").await;
+        serving.abort();
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn tool_list_validates_config_after_fetch() {
+        fn reply(msg: serde_json::Value, tool_name: &'static str) -> axum::response::Response {
+            use axum::response::IntoResponse;
+
+            if msg.get("id").is_none() {
+                return axum::http::StatusCode::ACCEPTED.into_response();
+            }
+            let result = match msg["method"].as_str() {
+                Some("initialize") => serde_json::json!({
+                    "protocolVersion": "2025-06-18",
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "test"}
+                }),
+                Some("tools/list") => serde_json::json!({
+                    "tools": [{
+                        "name": tool_name,
+                        "description": "Search",
+                        "inputSchema": {"type": "object"}
+                    }]
+                }),
+                _ => serde_json::json!({}),
+            };
+            axum::Json(serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": msg["id"],
+                "result": result
+            }))
+            .into_response()
+        }
+
+        use axum::{routing::post, Json, Router};
+        use formless_protocol::Request;
+        use std::sync::Arc;
+        use tokio::sync::Semaphore;
+
+        let old_entered = Arc::new(Semaphore::new(0));
+        let old_release = Arc::new(Semaphore::new(0));
+        let new_entered = Arc::new(Semaphore::new(0));
+        let new_release = Arc::new(Semaphore::new(0));
+        let old_app_entered = old_entered.clone();
+        let old_app_release = old_release.clone();
+        let new_app_entered = new_entered.clone();
+        let new_app_release = new_release.clone();
+        let app = Router::new()
+            .route(
+                "/old",
+                post(move |Json(msg): Json<serde_json::Value>| {
+                    let entered = old_app_entered.clone();
+                    let release = old_app_release.clone();
+                    async move {
+                        if msg["method"] == "tools/list" {
+                            entered.add_permits(1);
+                            release.acquire().await.unwrap().forget();
+                        }
+                        reply(msg, "old_search")
+                    }
+                }),
+            )
+            .route(
+                "/new",
+                post(move |Json(msg): Json<serde_json::Value>| {
+                    let entered = new_app_entered.clone();
+                    let release = new_app_release.clone();
+                    async move {
+                        if msg["method"] == "tools/list" {
+                            entered.add_permits(1);
+                            release.acquire().await.unwrap().forget();
+                        }
+                        reply(msg, "new_search")
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let serving = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let base = std::env::temp_dir().join(format!("fl-mcp-fetch-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = std::sync::Arc::new(Daemon::new(paths).unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        daemon
+            .with_config_edit(|cfg| {
+                cfg.mcp.servers.insert(
+                    "server".into(),
+                    McpServerCfg {
+                        transport: "http".into(),
+                        url: format!("http://{address}/old"),
+                        ..Default::default()
+                    },
+                );
+                Ok(true)
+            })
+            .unwrap();
+
+        let old_list = {
+            let daemon = daemon.clone();
+            tokio::spawn(async move {
+                daemon
+                    .handle(Request::ListMcpTools {
+                        name: "server".into(),
+                    })
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), old_entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        daemon
+            .with_config_edit(|cfg| {
+                cfg.mcp.servers.get_mut("server").unwrap().url = format!("http://{address}/new");
+                Ok(true)
+            })
+            .unwrap();
+        old_release.add_permits(1);
+        assert!(old_list.await.unwrap().is_err());
+        let registered = daemon.with_reader(|store| store.list_tools(false)).unwrap();
+        assert!(!registered
+            .iter()
+            .any(|tool| tool.name == "mcp__server__old_search"));
+
+        let new_list = {
+            let daemon = daemon.clone();
+            tokio::spawn(async move {
+                daemon
+                    .handle(Request::ListMcpTools {
+                        name: "server".into(),
+                    })
+                    .await
+            })
+        };
+        tokio::time::timeout(std::time::Duration::from_secs(5), new_entered.acquire())
+            .await
+            .unwrap()
+            .unwrap()
+            .forget();
+        daemon
+            .with_config_edit(|cfg| {
+                cfg.mcp
+                    .servers
+                    .get_mut("server")
+                    .unwrap()
+                    .disabled_tools
+                    .push("new_search".into());
+                Ok(true)
+            })
+            .unwrap();
+        new_release.add_permits(1);
+        let listed = new_list.await.unwrap().unwrap();
+        assert_eq!(listed["tools"][0]["name"], "new_search");
+        assert_eq!(listed["tools"][0]["enabled"], false);
+        let registered = daemon.with_reader(|store| store.list_tools(false)).unwrap();
+        assert!(!registered
+            .iter()
+            .any(|tool| tool.name == "mcp__server__new_search"));
+
+        serving.abort();
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pending_retirement_cannot_overwrite_registry_publication() {
+        use std::sync::{Arc, Barrier};
+
+        let base = std::env::temp_dir().join(format!("fl-mcp-race-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let mut cfg = Config::default();
+        let old_server = McpServerCfg {
+            transport: "http".into(),
+            url: "http://old.example/mcp".into(),
+            ..Default::default()
+        };
+        cfg.mcp.servers.insert("server".into(), old_server.clone());
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+        daemon
+            .with_store(|store| {
+                crate::mcp::sync_registry(
+                    store,
+                    "server",
+                    &[crate::mcp::McpTool {
+                        name: "search".into(),
+                        description: "old definition".into(),
+                        input_schema: serde_json::json!({"type":"object"}),
+                        annotations: serde_json::Value::Null,
+                    }],
+                )
+            })
+            .unwrap();
+        daemon.mcp.mark_config_synced("server", &old_server);
+
+        let mut new_server = old_server.clone();
+        new_server.url = "http://new.example/mcp".into();
+        cfg.mcp.servers.insert("server".into(), new_server.clone());
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+
+        let snapshot_taken = Arc::new(Barrier::new(2));
+        let release_retirement = Arc::new(Barrier::new(2));
+        let status_daemon = daemon.clone();
+        let status_config = cfg.mcp.clone();
+        let status_snapshot = snapshot_taken.clone();
+        let status_release = release_retirement.clone();
+        let status = std::thread::spawn(move || {
+            let _registry_sync = status_daemon.mcp_registry_sync.lock().unwrap();
+            let (_, retired) =
+                status_daemon
+                    .mcp
+                    .with_pending_registry_refresh(&status_config, |pending| {
+                        status_snapshot.wait();
+                        status_release.wait();
+                        status_daemon.retire_reconfigured_mcp_schemas(pending)
+                    });
+            retired
+        });
+        snapshot_taken.wait();
+
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let publish_daemon = daemon.clone();
+        let publisher = std::thread::spawn(move || {
+            started_tx.send(()).unwrap();
+            publish_daemon.publish_mcp_server_tools(
+                "server",
+                &new_server,
+                &[crate::mcp::McpTool {
+                    name: "search".into(),
+                    description: "new definition".into(),
+                    input_schema: serde_json::json!({"type":"object"}),
+                    annotations: serde_json::Value::Null,
+                }],
+                false,
+            )
+        });
+        started_rx.recv().unwrap();
+        release_retirement.wait();
+        assert!(status.join().unwrap().contains("server"));
+        assert!(publisher.join().unwrap().unwrap().is_some());
+
+        let tools = daemon.with_reader(|store| store.list_tools(false)).unwrap();
+        assert!(tools
+            .iter()
+            .any(|tool| tool.name == "mcp__server__search" && !tool.retired));
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_pending_retirement_snapshot_cannot_retire_published_tools() {
+        use std::sync::{Arc, Barrier};
+
+        let base = std::env::temp_dir().join(format!("fl-mcp-stale-race-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let mut cfg = Config::default();
+        let old_server = McpServerCfg {
+            transport: "http".into(),
+            url: "http://old.example/mcp".into(),
+            ..Default::default()
+        };
+        cfg.mcp.servers.insert("server".into(), old_server.clone());
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+        daemon
+            .with_store(|store| {
+                crate::mcp::sync_registry(
+                    store,
+                    "server",
+                    &[crate::mcp::McpTool {
+                        name: "search".into(),
+                        description: "old definition".into(),
+                        input_schema: serde_json::json!({"type":"object"}),
+                        annotations: serde_json::Value::Null,
+                    }],
+                )
+            })
+            .unwrap();
+        daemon.mcp.mark_config_synced("server", &old_server);
+
+        let mut new_server = old_server;
+        new_server.url = "http://new.example/mcp".into();
+        cfg.mcp.servers.insert("server".into(), new_server.clone());
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+        let stale_pending = daemon.mcp.pending_registry_refresh_servers_for(&cfg.mcp);
+        assert!(stale_pending.contains("server"));
+
+        let status_daemon = daemon.clone();
+        let status_config = cfg.mcp.clone();
+        let status_resume = Arc::new(Barrier::new(2));
+        let status_resume_thread = status_resume.clone();
+        let status = std::thread::spawn(move || {
+            assert!(stale_pending.contains("server"));
+            status_resume_thread.wait();
+            let _registry_sync = status_daemon.mcp_registry_sync.lock().unwrap();
+            status_daemon
+                .mcp
+                .with_pending_registry_refresh(&status_config, |pending| {
+                    status_daemon.retire_reconfigured_mcp_schemas(pending)
+                })
+        });
+
+        assert!(daemon
+            .publish_mcp_server_tools(
+                "server",
+                &new_server,
+                &[crate::mcp::McpTool {
+                    name: "search".into(),
+                    description: "new definition".into(),
+                    input_schema: serde_json::json!({"type":"object"}),
+                    annotations: serde_json::Value::Null,
+                }],
+                false,
+            )
+            .unwrap()
+            .is_some());
+        status_resume.wait();
+        let (pending, retired) = status.join().unwrap();
+        assert!(pending.is_empty());
+        assert!(retired.is_empty());
+
+        let tools = daemon.with_reader(|store| store.list_tools(false)).unwrap();
+        assert!(tools
+            .iter()
+            .any(|tool| tool.name == "mcp__server__search" && !tool.retired));
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn reverted_idle_endpoint_keeps_valid_registry_tools() {
+        let base = std::env::temp_dir().join(format!("fl-mcp-revert-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Daemon::new(paths).unwrap();
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+
+        let mut cfg = Config::default();
+        let server_a = McpServerCfg {
+            transport: "http".into(),
+            url: "http://a.example/mcp".into(),
+            ..Default::default()
+        };
+        cfg.mcp.servers.insert("server".into(), server_a.clone());
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+        daemon
+            .with_store(|store| {
+                crate::mcp::sync_registry(
+                    store,
+                    "server",
+                    &[crate::mcp::McpTool {
+                        name: "search".into(),
+                        description: "search".into(),
+                        input_schema: serde_json::json!({"type":"object"}),
+                        annotations: serde_json::Value::Null,
+                    }],
+                )
+            })
+            .unwrap();
+        daemon.mcp.mark_config_synced("server", &server_a);
+
+        let mut server_b = server_a.clone();
+        server_b.url = "http://b.example/mcp".into();
+        cfg.mcp.servers.insert("server".into(), server_b);
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+
+        cfg.mcp.servers.insert("server".into(), server_a.clone());
+        daemon
+            .with_config_edit(|current| {
+                current.mcp = cfg.mcp.clone();
+                Ok(true)
+            })
+            .unwrap();
+        daemon.mcp.reconcile_config(&cfg.mcp).await;
+
+        let status = daemon.mcp_servers().await.unwrap();
+        assert_eq!(status[0].tool_count, 1);
+        let tools = daemon.with_reader(|store| store.list_tools(false)).unwrap();
+        assert!(tools
+            .iter()
+            .any(|tool| tool.name == "mcp__server__search" && !tool.retired));
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn fixed_then_idle_server_has_no_stale_failure() {
+        let manager = crate::mcp::Manager::default();
+        let error = anyhow!("old configuration failed");
+        manager.set_failure("server", Some(&error));
+        assert!(manager.last_error_details("server").unwrap().timestamp > 0);
+        let mut failing = server("http");
+        failing.logged_in = true;
+        failing.last_error = manager.last_error("server");
+        assert_eq!(mcp_state(&failing), "failed");
+
+        assert!(manager.reap_idle_changed(0).await);
+        let mut server = server("http");
+        server.logged_in = true;
+        server.running = manager.is_running("server").await;
+        server.last_error = manager.last_error("server");
+        assert_eq!(mcp_state(&server), "idle");
+
+        manager.set_failure("server", Some(&error));
+        manager.stop("server").await;
+        assert!(manager.last_error("server").is_none());
     }
 }
 
