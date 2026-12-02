@@ -174,6 +174,85 @@ async fn natural_schedule_source_is_retained_and_can_be_edited() {
 }
 
 #[tokio::test]
+async fn export_all_preserves_original_job_schedule_text() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    f.daemon()
+        .handle(Request::AddJob {
+            prompt: "synthetic export fixture".into(),
+            session_id: None,
+            cron: Some("every weekday at 9am".into()),
+            at: None,
+            overlap: None,
+            deliver: None,
+        })
+        .await
+        .unwrap();
+
+    let bundle = f
+        .daemon()
+        .handle(Request::ExportAll { sessions: false })
+        .await
+        .unwrap();
+    assert_eq!(bundle["jobs"][0]["schedule_text"], "every weekday at 9am");
+}
+
+#[tokio::test]
+async fn import_all_round_trips_schedule_text_and_accepts_legacy_bundles() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let created = f
+        .daemon()
+        .handle(Request::AddJob {
+            prompt: "synthetic import fixture".into(),
+            session_id: None,
+            cron: Some("every weekday at 9am".into()),
+            at: None,
+            overlap: None,
+            deliver: None,
+        })
+        .await
+        .unwrap();
+    let id = created["id"].as_str().unwrap().to_string();
+    let mut bundle = f
+        .daemon()
+        .handle(Request::ExportAll { sessions: false })
+        .await
+        .unwrap();
+    bundle["jobs"][0]["schedule_text"] = serde_json::Value::String("every weekday at 9am".into());
+    f.daemon()
+        .handle(Request::DeleteJob { id })
+        .await
+        .unwrap();
+
+    f.daemon()
+        .handle(Request::ImportAll {
+            bundle: bundle.clone(),
+        })
+        .await
+        .unwrap();
+    let imported = f.daemon().with_store(|st| st.list_jobs()).unwrap();
+    assert_eq!(imported[0].schedule_text.as_deref(), Some("every weekday at 9am"));
+
+    f.daemon()
+        .handle(Request::DeleteJob {
+            id: imported[0].id.clone(),
+        })
+        .await
+        .unwrap();
+    bundle["jobs"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("schedule_text");
+    f.daemon()
+        .handle(Request::ImportAll { bundle })
+        .await
+        .unwrap();
+    let legacy = f.daemon().with_store(|st| st.list_jobs()).unwrap();
+    assert_eq!(legacy[0].schedule_text.as_deref(), Some("0 9 * * 1-5"));
+}
+
+#[tokio::test]
 async fn schedule_preview_and_rejected_edits_leave_jobs_unchanged() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::new(&env);

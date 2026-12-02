@@ -10973,7 +10973,7 @@ impl Daemon {
             .with_reader(|st| st.list_jobs())?
             .into_iter()
             .filter(|j| j.cron.is_some())
-            .map(|j| json!({"prompt": j.prompt, "session_id": j.source_session_id.as_ref().or(j.session_id.as_ref()), "cron": j.cron, "overlap": j.overlap, "deliver": j.deliver, "enabled": j.enabled}))
+            .map(|j| json!({"prompt": j.prompt, "session_id": j.source_session_id.as_ref().or(j.session_id.as_ref()), "cron": j.cron, "schedule_text": j.schedule_text, "overlap": j.overlap, "deliver": j.deliver, "enabled": j.enabled}))
             .collect();
         let (config, blanked) = self.config()?.portable();
         let mut out = json!({
@@ -11217,6 +11217,7 @@ impl Daemon {
                 continue;
             };
             let session_id = j["session_id"].as_str().map(str::to_string);
+            let schedule_text = j["schedule_text"].as_str().unwrap_or(cron);
             let overlap = j["overlap"].as_str().unwrap_or("skip").to_string();
             let delivery = delivery_identity(j.get("deliver"));
             let identity = (
@@ -11239,7 +11240,15 @@ impl Daemon {
             };
             let made = self.with_store(|st| {
                 st.transaction(|st| {
-                    let job = st.create_job(prompt, None, Some(cron), &next, true, "import")?;
+                    let job = st.create_job_with_schedule(
+                        prompt,
+                        None,
+                        Some(cron),
+                        &next,
+                        true,
+                        "import",
+                        Some(schedule_text),
+                    )?;
                     if let Some(source_session_id) = session_id.as_deref() {
                         st.set_job_source_session_id(&job.id, source_session_id)?;
                     }
