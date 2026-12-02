@@ -284,6 +284,7 @@ fn topic_generated_marker_migrates_v73_and_survives_reopen() {
         .execute_batch(
             "ALTER TABLE messages DROP COLUMN generated_by;
              DROP TABLE messages_unicode_fts;
+             DROP TABLE optimiser_replay_look_reservations;
              PRAGMA user_version=73;",
         )
         .unwrap();
