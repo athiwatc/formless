@@ -840,9 +840,8 @@ impl LoopbackGetServer {
             while !stop_server.load(Ordering::SeqCst) {
                 match listener.accept() {
                     Ok((mut stream, _)) => {
-                        let mut request = [0; 2048];
-                        let read = stream.read(&mut request).unwrap_or(0);
-                        if !String::from_utf8_lossy(&request[..read]).starts_with("GET ") {
+                        let mut method = [0; 4];
+                        if stream.read_exact(&mut method).is_err() || &method != b"GET " {
                             only_get_server.store(false, Ordering::SeqCst);
                         }
                         requests_server.fetch_add(1, Ordering::SeqCst);
@@ -1086,9 +1085,8 @@ async fn successful_network_replay_runs_only_after_replay_limited_consent() {
         while !stop_server.load(Ordering::SeqCst) {
             match listener.accept() {
                 Ok((mut stream, _)) => {
-                    let mut request = [0; 2048];
-                    let read = stream.read(&mut request).unwrap_or(0);
-                    if !String::from_utf8_lossy(&request[..read]).starts_with("GET ") {
+                    let mut method = [0; 4];
+                    if stream.read_exact(&mut method).is_err() || &method != b"GET " {
                         only_get_server.store(false, Ordering::SeqCst);
                     }
                     requests_server.fetch_add(1, Ordering::SeqCst);
