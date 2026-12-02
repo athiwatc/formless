@@ -5,6 +5,8 @@ mod cli_commands;
 mod cli_help_tests;
 #[cfg(test)]
 mod cli_jobs_confirmation_tests;
+#[cfg(test)]
+mod cli_jobs_receipt_tests;
 mod cli_main_chat;
 mod cli_mcp_prompts;
 mod cli_mcp_test;
@@ -7805,6 +7807,7 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
             webhook,
             yes,
         } => {
+            let one_shot = at.is_some();
             if let Some(schedule) = cron.as_deref() {
                 let preview = daemon(Request::PreviewSchedule {
                     schedule: schedule.to_string(),
@@ -7839,11 +7842,7 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                 overlap,
                 deliver: (!deliver.is_empty()).then(|| deliver.into()),
             })?;
-            println!(
-                "scheduled {} ({})",
-                j["id"].as_str().unwrap_or_default(),
-                j["cron"].as_str().unwrap_or("once")
-            );
+            println!("{}", job_add_receipt(&j, one_shot)?);
             if let Some(w) = j["warning"].as_str() {
                 eprintln!("warning: {w}");
             }
@@ -7976,6 +7975,21 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
         }
     }
     Ok(())
+}
+
+fn job_add_receipt(job: &Value, one_shot: bool) -> Result<String> {
+    let mut receipt = format!(
+        "scheduled {} ({})",
+        job["id"].as_str().unwrap_or_default(),
+        job["cron"].as_str().unwrap_or("once")
+    );
+    if one_shot {
+        let next_run = job["next_run"]
+            .as_str()
+            .context("job creation did not return a resolved next_run")?;
+        receipt.push_str(&format!("\nNext run: {next_run}"));
+    }
+    Ok(receipt)
 }
 
 fn confirm_schedule_preview<R: BufRead, W: Write>(
