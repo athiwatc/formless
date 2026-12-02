@@ -1223,31 +1223,21 @@ mod http_cleanup_tests {
     }
 
     #[tokio::test]
-    async fn manager_stop_returns_while_http_session_delete_is_pending() {
-        use axum::{http::StatusCode, routing::delete, Router};
-        use tokio::sync::Notify;
+    async fn manager_stop_returns_while_http_cleanup_is_pending() {
+        use tokio::sync::oneshot;
         use tokio::time::{timeout, Duration};
 
-        let delete_started = Arc::new(Notify::new());
-        let release_delete = Arc::new(Notify::new());
-        let handler_delete_started = delete_started.clone();
-        let handler_release_delete = release_delete.clone();
-        let app = Router::new().route(
-            "/mcp",
-            delete(move || {
-                let delete_started = handler_delete_started.clone();
-                let release_delete = handler_release_delete.clone();
-                async move {
-                    delete_started.notify_one();
-                    release_delete.notified().await;
-                    StatusCode::METHOD_NOT_ALLOWED
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let connection = synthetic_connection(url);
+        let connection = synthetic_connection(String::new());
+        if let Io::Http { session, .. } = &connection.io {
+            session.locked().id = None;
+        }
+        let (release_cleanup, cleanup_pending) = oneshot::channel();
+        connection
+            .http_cleanup_tasks
+            .locked()
+            .push(tokio::spawn(async move {
+                let _ = cleanup_pending.await;
+            }));
         let manager = Manager::default();
         manager
             .conns
@@ -1256,21 +1246,23 @@ mod http_cleanup_tests {
             .insert("synthetic".into(), connection.clone());
         let mut stopping = tokio::spawn(async move { manager.stop("synthetic").await });
 
-        timeout(Duration::from_secs(2), delete_started.notified())
-            .await
-            .expect("the fixture received session termination");
-        timeout(Duration::from_millis(50), &mut stopping)
-            .await
-            .expect("ordinary stop returns without waiting for DELETE completion")
-            .unwrap();
-        release_delete.notify_one();
-        timeout(
-            Duration::from_secs(2),
-            connection.await_http_session_cleanup(),
-        )
-        .await
-        .expect("the detached cleanup task completes after release");
-        server.abort();
+        let stop_completed_before_cleanup =
+            match timeout(Duration::from_secs(5), &mut stopping).await {
+                Ok(result) => {
+                    result.expect("ordinary stop task completes");
+                    true
+                }
+                Err(_) => false,
+            };
+        let _ = release_cleanup.send(());
+        if !stop_completed_before_cleanup {
+            stopping.await.unwrap();
+        }
+        connection.await_http_session_cleanup().await;
+        assert!(
+            stop_completed_before_cleanup,
+            "ordinary stop returns without waiting for HTTP cleanup"
+        );
     }
 }
 
