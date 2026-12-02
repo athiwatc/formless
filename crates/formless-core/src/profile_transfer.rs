@@ -763,7 +763,7 @@ mod tests {
     async fn default_clone_rekeys_stored_credentials_excludes_nested_profiles_and_runs() {
         let _env = crate::credential_env::EnvGuard::isolated();
         install_mock_keyring();
-        std::env::set_var("FORMLESS_API_KEY", "synthetic-environment-key");
+        _env.set("FORMLESS_API_KEY", "synthetic-environment-key");
         let fixture = Fixture::new();
         let source = fixture.base();
         let destination = source.named("scratch").unwrap();
