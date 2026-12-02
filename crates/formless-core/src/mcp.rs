@@ -9,6 +9,7 @@ use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{oneshot, Mutex};
 
@@ -51,6 +52,46 @@ pub struct McpTool {
     pub input_schema: Value,
     /// The server's hints (`readOnlyHint`, `destructiveHint`, …).
     pub annotations: Value,
+}
+
+#[derive(Debug)]
+pub struct RequestTimeout {
+    method: String,
+    timeout: Duration,
+}
+
+impl std::fmt::Display for RequestTimeout {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "MCP {} request timed out after {:?} (mcp.request_timeout_secs)",
+            self.method, self.timeout
+        )
+    }
+}
+
+impl std::error::Error for RequestTimeout {}
+
+fn request_timeout_error(method: &str, timeout: Duration) -> anyhow::Error {
+    anyhow::Error::new(RequestTimeout {
+        method: method.to_string(),
+        timeout,
+    })
+}
+
+fn is_reqwest_timeout(error: &anyhow::Error) -> bool {
+    error
+        .downcast_ref::<reqwest::Error>()
+        .is_some_and(reqwest::Error::is_timeout)
+}
+
+fn request_client(timeout: Duration) -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .connect_timeout(timeout)
+        .read_timeout(timeout)
+        .timeout(timeout)
+        .build()
+        .context("build MCP HTTP client")
 }
 
 /// Environment a stdio server starts with: a minimal base, its literal
@@ -152,6 +193,7 @@ pub struct Connection {
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
     last_used: AtomicU64,
+    request_timeout: Duration,
     /// Set when the server announces `notifications/tools/list_changed`.
     pub tools_changed: Arc<AtomicBool>,
 }
@@ -204,6 +246,35 @@ fn sse_messages(body: &str) -> Vec<Value> {
         .collect()
 }
 
+fn sse_event_end(body: &[u8]) -> Option<usize> {
+    let mut index = 0;
+    let mut line_breaks = 0;
+    while index < body.len() {
+        match body[index] {
+            b'\r' => {
+                line_breaks += 1;
+                index += if body.get(index + 1) == Some(&b'\n') {
+                    2
+                } else {
+                    1
+                };
+            }
+            b'\n' => {
+                line_breaks += 1;
+                index += 1;
+            }
+            _ => {
+                line_breaks = 0;
+                index += 1;
+            }
+        }
+        if line_breaks == 2 {
+            return Some(index);
+        }
+    }
+    None
+}
+
 fn with_headers(
     mut req: reqwest::RequestBuilder,
     headers: &[(String, String)],
@@ -216,15 +287,22 @@ fn with_headers(
 
 impl Connection {
     /// Connect to a configured server and complete the MCP handshake.
-    pub async fn start(paths: &Paths, name: &str, cfg: &McpServerCfg) -> Result<Arc<Self>> {
+    pub async fn start(
+        paths: &Paths,
+        name: &str,
+        cfg: &McpServerCfg,
+        request_timeout: Duration,
+    ) -> Result<Arc<Self>> {
         let conn = match cfg.transport.as_str() {
-            "" | "stdio" => Self::spawn_stdio(paths, name, cfg)?,
+            "" | "stdio" => Self::spawn_stdio(paths, name, cfg, request_timeout)?,
             "http" => {
-                let conn = Self::http(paths, name, cfg)?;
+                let conn = Self::http(paths, name, cfg, request_timeout)?;
                 match conn.initialize().await {
                     Ok(()) => return Ok(conn),
                     // An older server: fall back to HTTP+SSE.
-                    Err(e) if e.to_string().contains("legacy") => Self::legacy_sse(cfg).await?,
+                    Err(e) if e.to_string().contains("legacy") => {
+                        Self::legacy_sse(cfg, request_timeout).await?
+                    }
                     Err(e) => {
                         return Err(e).with_context(|| format!("initialize MCP server '{name}'"))
                     }
@@ -256,6 +334,7 @@ impl Connection {
         pending: Pending,
         alive: Arc<AtomicBool>,
         changed: Arc<AtomicBool>,
+        request_timeout: Duration,
     ) -> Arc<Self> {
         Arc::new(Self {
             io,
@@ -263,11 +342,17 @@ impl Connection {
             next_id: AtomicU64::new(1),
             alive,
             last_used: AtomicU64::new(now_secs()),
+            request_timeout,
             tools_changed: changed,
         })
     }
 
-    fn spawn_stdio(paths: &Paths, name: &str, cfg: &McpServerCfg) -> Result<Arc<Self>> {
+    fn spawn_stdio(
+        paths: &Paths,
+        name: &str,
+        cfg: &McpServerCfg,
+        request_timeout: Duration,
+    ) -> Result<Arc<Self>> {
         if cfg.command.is_empty() {
             return Err(anyhow!("MCP server '{name}' has no command"));
         }
@@ -311,6 +396,7 @@ impl Connection {
             pending.clone(),
             alive.clone(),
             changed.clone(),
+            request_timeout,
         );
         let weak = Arc::downgrade(&conn);
         tokio::spawn(async move {
@@ -333,13 +419,18 @@ impl Connection {
         Ok(conn)
     }
 
-    fn http(paths: &Paths, name: &str, cfg: &McpServerCfg) -> Result<Arc<Self>> {
+    fn http(
+        paths: &Paths,
+        name: &str,
+        cfg: &McpServerCfg,
+        request_timeout: Duration,
+    ) -> Result<Arc<Self>> {
         if cfg.url.is_empty() {
             return Err(anyhow!("an http MCP server needs a url"));
         }
         Ok(Self::new(
             Io::Http {
-                client: reqwest::Client::new(),
+                client: request_client(request_timeout)?,
                 url: cfg.url.clone(),
                 headers: cfg.headers.clone().into_iter().collect(),
                 session: StdMutex::new(None),
@@ -348,37 +439,64 @@ impl Connection {
             Default::default(),
             Arc::new(AtomicBool::new(true)),
             Default::default(),
+            request_timeout,
         ))
     }
 
     /// Legacy HTTP+SSE: open the event stream, wait for the `endpoint`
     /// event, then read answers from the stream in the background.
-    async fn legacy_sse(cfg: &McpServerCfg) -> Result<Arc<Self>> {
-        let client = reqwest::Client::new();
+    async fn legacy_sse(cfg: &McpServerCfg, request_timeout: Duration) -> Result<Arc<Self>> {
+        let client = request_client(request_timeout)?;
+        // The event-stream GET stays open after discovery, so it only has
+        // connect and discovery bounds, not read or total timeouts.
+        let stream_client = reqwest::Client::builder()
+            .connect_timeout(request_timeout)
+            .build()
+            .context("build MCP SSE stream client")?;
         let headers: Vec<(String, String)> = cfg.headers.clone().into_iter().collect();
-        let resp = with_headers(client.get(&cfg.url), &headers)
-            .header("accept", "text/event-stream")
-            .send()
-            .await?
-            .error_for_status()?;
-        let mut stream = resp.bytes_stream();
-        let mut buf = String::new();
-        let endpoint = loop {
-            let chunk = futures_util::StreamExt::next(&mut stream)
-                .await
-                .context("SSE stream ended before the endpoint event")??;
-            buf.push_str(&String::from_utf8_lossy(&chunk));
-            if let Some(end) = buf.find("\n\n") {
-                let event: String = buf.drain(..end + 2).collect();
-                if event.lines().any(|l| l.trim() == "event: endpoint") {
-                    let data = event
-                        .lines()
-                        .find_map(|l| l.strip_prefix("data:"))
-                        .context("endpoint event without data")?;
-                    break data.trim().to_string();
+        let discovery = async {
+            let resp = with_headers(stream_client.get(&cfg.url), &headers)
+                .header("accept", "text/event-stream")
+                .send()
+                .await?
+                .error_for_status()?;
+            let mut stream = resp.bytes_stream();
+            let mut buf = String::new();
+            let endpoint = loop {
+                let chunk = futures_util::StreamExt::next(&mut stream)
+                    .await
+                    .context("SSE stream ended before the endpoint event")??;
+                buf.push_str(&String::from_utf8_lossy(&chunk));
+                if let Some(end) = buf.find("\n\n") {
+                    let event: String = buf.drain(..end + 2).collect();
+                    if event.lines().any(|l| l.trim() == "event: endpoint") {
+                        let data = event
+                            .lines()
+                            .find_map(|l| l.strip_prefix("data:"))
+                            .context("endpoint event without data")?;
+                        break data.trim().to_string();
+                    }
                 }
-            }
+            };
+            Ok::<_, anyhow::Error>((endpoint, stream, buf))
         };
+        let (endpoint, mut stream, mut buf) =
+            match tokio::time::timeout(request_timeout, discovery).await {
+                Err(_) => {
+                    return Err(request_timeout_error(
+                        "legacy SSE endpoint discovery",
+                        request_timeout,
+                    ))
+                }
+                Ok(Err(error)) if is_reqwest_timeout(&error) => {
+                    return Err(request_timeout_error(
+                        "legacy SSE endpoint discovery",
+                        request_timeout,
+                    ))
+                }
+                Ok(Err(error)) => return Err(error),
+                Ok(Ok(discovery)) => discovery,
+            };
         let post_url = reqwest::Url::parse(&cfg.url)?.join(&endpoint)?.to_string();
         let (pending, alive, changed): (Pending, _, _) = (
             Default::default(),
@@ -417,6 +535,7 @@ impl Connection {
             pending,
             alive,
             changed,
+            request_timeout,
         ))
     }
 
@@ -529,14 +648,32 @@ impl Connection {
             .get("content-type")
             .and_then(|v| v.to_str().ok())
             .is_some_and(|c| c.contains("text/event-stream"));
-        let body = resp.text().await?;
-        let messages = if is_sse {
-            sse_messages(&body)
-        } else {
-            match serde_json::from_str::<Value>(&body)? {
-                Value::Array(batch) => batch,
-                one => vec![one],
+        if is_sse {
+            let mut response = resp;
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await? {
+                body.extend_from_slice(&chunk);
+                while let Some(end) = sse_event_end(&body) {
+                    let event: Vec<_> = body.drain(..end).collect();
+                    let event = String::from_utf8_lossy(&event)
+                        .replace("\r\n", "\n")
+                        .replace('\r', "\n");
+                    for m in sse_messages(&event) {
+                        if m["id"].as_u64() == Some(want) && m.get("method").is_none() {
+                            return Ok(Some(m));
+                        }
+                        if let Some(reply) = route(&m, &self.pending, &self.tools_changed) {
+                            let _ = Box::pin(self.http_post(&reply, None)).await;
+                        }
+                    }
+                }
             }
+            return Ok(None);
+        }
+        let body = resp.text().await?;
+        let messages = match serde_json::from_str::<Value>(&body)? {
+            Value::Array(batch) => batch,
+            one => vec![one],
         };
         let mut answer = None;
         for m in messages {
@@ -550,8 +687,12 @@ impl Connection {
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<()> {
-        self.write(&json!({"jsonrpc": "2.0", "method": method, "params": params}))
-            .await
+        tokio::time::timeout(
+            self.request_timeout,
+            self.write(&json!({"jsonrpc": "2.0", "method": method, "params": params})),
+        )
+        .await
+        .map_err(|_| request_timeout_error(method, self.request_timeout))?
     }
 
     /// Send a request and wait for its answer. Dropping the future (the
@@ -562,16 +703,23 @@ impl Connection {
         }
         self.last_used.store(now_secs(), Ordering::SeqCst);
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        struct CancelOnDrop(Option<(Arc<Connection>, u64)>);
+        struct CancelOnDrop {
+            connection: Arc<Connection>,
+            id: u64,
+            reason: &'static str,
+            active: bool,
+        }
         impl Drop for CancelOnDrop {
             fn drop(&mut self) {
-                if let Some((conn, id)) = self.0.take() {
-                    conn.pending.locked().remove(&id);
+                if self.active {
+                    self.connection.pending.locked().remove(&self.id);
+                    let (conn, id, reason) =
+                        (self.connection.clone(), self.id, self.reason.to_string());
                     tokio::spawn(async move {
                         let _ = conn
                             .notify(
                                 "notifications/cancelled",
-                                json!({"requestId": id, "reason": "cancelled by the user"}),
+                                json!({"requestId": id, "reason": reason}),
                             )
                             .await;
                     });
@@ -579,25 +727,51 @@ impl Connection {
             }
         }
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let mut guard = CancelOnDrop(Some((self.clone(), id)));
-        let answer = if let Io::Http { .. } = self.io {
-            let reply = self
-                .http_post(&msg, Some(id))
-                .await?
-                .context("the server sent no answer")?;
-            match reply.get("error") {
-                Some(e) => Err(e["message"].as_str().unwrap_or("MCP error").to_string()),
-                None => Ok(reply["result"].clone()),
-            }
-        } else {
-            let (tx, rx) = oneshot::channel();
-            self.pending.locked().insert(id, tx);
-            self.write(&msg).await?;
-            rx.await
-                .map_err(|_| anyhow!("MCP server stopped before answering"))?
+        let mut guard = CancelOnDrop {
+            connection: self.clone(),
+            id,
+            reason: "cancelled by the user",
+            active: true,
         };
-        guard.0 = None;
-        answer.map_err(|e| anyhow!("{e}"))
+        let response = tokio::time::timeout(self.request_timeout, async {
+            let answer = if let Io::Http { .. } = self.io {
+                let reply = self
+                    .http_post(&msg, Some(id))
+                    .await?
+                    .context("the server sent no answer")?;
+                match reply.get("error") {
+                    Some(e) => Err(e["message"].as_str().unwrap_or("MCP error").to_string()),
+                    None => Ok(reply["result"].clone()),
+                }
+            } else {
+                let (tx, rx) = oneshot::channel();
+                self.pending.locked().insert(id, tx);
+                self.write(&msg).await?;
+                rx.await
+                    .map_err(|_| anyhow!("MCP server stopped before answering"))?
+            };
+            Ok::<_, anyhow::Error>(answer)
+        })
+        .await;
+        match response {
+            Err(_) => {
+                guard.reason = "request timed out";
+                Err(request_timeout_error(method, self.request_timeout))
+            }
+            Ok(Err(error)) if is_reqwest_timeout(&error) => {
+                guard.reason = "request timed out";
+                Err(request_timeout_error(method, self.request_timeout))
+            }
+            Ok(Err(error)) => Err(error),
+            Ok(Ok(Err(error))) => {
+                guard.active = false;
+                Err(anyhow!("{error}"))
+            }
+            Ok(Ok(Ok(value))) => {
+                guard.active = false;
+                Ok(value)
+            }
+        }
     }
 
     /// Every item of a paginated list method (`resources/list`, …).
@@ -728,7 +902,14 @@ impl Manager {
         if let Some(c) = conns.get(server).filter(|c| c.is_alive()) {
             return Ok(c.clone());
         }
-        match Connection::start(paths, server, scfg).await {
+        match Connection::start(
+            paths,
+            server,
+            scfg,
+            Duration::from_secs(cfg.request_timeout_secs),
+        )
+        .await
+        {
             Ok(conn) => {
                 self.errors.locked().remove(server);
                 conns.insert(server.to_string(), conn.clone());

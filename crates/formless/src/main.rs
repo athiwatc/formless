@@ -8249,6 +8249,9 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
         McpAction::Remove { name } => {
             let r = daemon(Request::RemoveMcpServer { name: name.clone() })?;
             println!("removed: {name} ({} tool(s) retired)", r["retired_tools"]);
+            if let Some(warning) = r["logout_warning"].as_str() {
+                eprintln!("warning: {warning}");
+            }
         }
         McpAction::Prompts { json } => {
             cli_mcp_prompts::list(json, daemon, &mut std::io::stdout().lock())?;
@@ -8526,7 +8529,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             println!("Logged in to '{server}'.");
         }
         McpAction::Logout { server } => {
-            for line in formless_core::mcp_auth::logout(&paths, &server) {
+            for line in formless_core::mcp_auth::logout(&paths, &server)? {
                 println!("{line}");
             }
             println!("Deleted stored OAuth tokens for '{server}'.");

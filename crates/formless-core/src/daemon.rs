@@ -16951,12 +16951,15 @@ impl Daemon {
                 let call = self
                     .mcp
                     .call(&self.paths, &cfg.mcp, &server, &tool, input.clone());
-                // Error classes (SPEC §7.9): the server could not be reached
-                // or died (`mcp-transport`) vs the tool reported an error
+                // Error classes (SPEC §7.9): request deadlines (`mcp-timeout`),
+                // server failures (`mcp-transport`), and reported tool errors
                 // (`mcp-tool-error`).
                 let outcome: std::result::Result<Value, (&str, String)> = tokio::select! {
                     _ = cancel.cancelled() => Err(("user-cancelled", "interrupted".to_string())),
                     r = call => match r {
+                        Err(e) if e.is::<crate::mcp::RequestTimeout>() => {
+                            Err(("mcp-timeout", format!("{e:#}")))
+                        }
                         Err(e) => Err(("mcp-transport", format!("{e:#}"))),
                         Ok(v) => crate::mcp::call_result(&v)
                             .map(|v| crate::mcp::untrusted(&server, v))
@@ -17898,11 +17901,16 @@ impl Daemon {
         self.mcp.stop(name).await;
         // Its login goes with it: a server added later under the same name
         // must not inherit it (#866).
-        let _ = crate::mcp_auth::logout(&self.paths, name);
+        let logout_warning = crate::mcp_auth::logout_async(&self.paths, name)
+            .await
+            .err()
+            .map(|e| {
+                format!("OAuth credentials were retained because logout could not complete: {e:#}")
+            });
         let retired = self.with_store(|st| crate::mcp::sync_registry(st, name, &[]))?;
         let _ = self.with_store(|st| st.audit(actor, "mcp.remove", name));
         self.broadcast(Event::McpServersChanged);
-        Ok(json!({"removed": name, "retired_tools": retired}))
+        Ok(json!({"removed": name, "retired_tools": retired, "logout_warning": logout_warning}))
     }
 
     /// Ask the user to approve something that is not a Tool call (SPEC
