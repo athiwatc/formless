@@ -17690,6 +17690,29 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
     }
 }
 
+fn model_blame_notice_lines(
+    signal: &formless_protocol::ModelBlameSignalInfo,
+) -> Vec<Line<'static>> {
+    let tools = signal
+        .affected_tools
+        .iter()
+        .map(|tool| tool.name.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    vec![
+        Line::from(format!(
+            "Model switch {} → {}",
+            signal.previous.model, signal.current.model
+        )),
+        Line::from("Ctrl+Alt+R revert · Ctrl+Alt+D dismiss"),
+        Line::from(format!(
+            "Linked to failures in {} Tools: {}",
+            signal.affected_tools.len(),
+            tools
+        )),
+    ]
+}
+
 fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus> {
     let mut area = area;
     if let Some(signal) = app
@@ -17697,25 +17720,16 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus
         .as_ref()
         .filter(|signal| app.current.as_deref() == Some(signal.session_id.as_str()))
     {
-        let tools = signal
-            .affected_tools
-            .iter()
-            .map(|tool| tool.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", ");
-        let banner = format!(
-            "Model switch {} → {} is linked to failures in {}: {} · Ctrl+Alt+R revert · Ctrl+Alt+D dismiss",
-            signal.previous.model,
-            signal.current.model,
-            signal.affected_tools.len(),
-            tools
-        );
-        f.render_widget(
-            Paragraph::new(banner).style(fg(app.color, Color::Yellow)),
-            Rect { height: 1, ..area },
-        );
-        area.y = area.y.saturating_add(1);
-        area.height = area.height.saturating_sub(1);
+        let banner = Paragraph::new(model_blame_notice_lines(signal))
+            .style(fg(app.color, Color::Yellow))
+            .wrap(Wrap { trim: true });
+        let height = banner
+            .line_count(area.width.max(1))
+            .min(usize::from(area.height.saturating_sub(4).max(1)))
+            .max(1) as u16;
+        f.render_widget(banner, Rect { height, ..area });
+        area.y = area.y.saturating_add(height);
+        area.height = area.height.saturating_sub(height);
     }
     app.chat_area = Some(area.inner(Margin {
         vertical: 1,
@@ -18699,24 +18713,99 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
                 .unwrap_or(&[])
         }
     });
-    let model_metrics_len = model_metrics.map_or(0, |metrics| metrics.len());
-    let detail_h = detail.map_or_else(
-        || if tools.is_empty() { 0 } else { 5 },
-        |detail| {
-            let has_signal = app.model_blame_signal.as_ref().is_some_and(|signal| {
-                selected.is_some_and(|index| {
-                    signal
-                        .affected_tools
-                        .iter()
-                        .any(|tool| tool.id == tools[index].id)
-                })
-            });
-            5 + model_metrics_len.min(4) as u16
-                + u16::from(model_metrics_len > 4)
-                + u16::from(detail.model_blame_hold.is_some())
-                + u16::from(has_signal)
-        },
-    );
+    let range = METRIC_RANGES[app.metrics_range % METRIC_RANGES.len()].0;
+    let model_metrics = model_metrics.unwrap_or(&[]);
+    let pct = |r: Option<f64>| {
+        r.map(|r| format!("{:.1}%", r * 100.0))
+            .unwrap_or_else(|| "-".into())
+    };
+    let ms = |v: Option<f64>| v.map(|v| format!("{v:.0}ms")).unwrap_or_else(|| "-".into());
+    let detail_lines = detail.map(|detail| {
+        let m = &detail.metrics;
+        let mut lines = vec![
+            Line::from(vec![
+                ui::status_span(app.color, SemanticTone::Good, format!("ok {}", m.success)),
+                Span::raw("  "),
+                ui::status_span(
+                    app.color,
+                    SemanticTone::Bad,
+                    format!("failed {}", m.failure),
+                ),
+                Span::styled(
+                    format!(
+                        "  denied {}  cancelled {}  invalid {}  of {}",
+                        m.denied, m.cancelled, m.validation_failures, m.total
+                    ),
+                    ui::dim(app.color),
+                ),
+            ]),
+            Line::from(vec![
+                Span::styled("rate ", ui::dim(app.color)),
+                Span::styled(
+                    m.success_rate.map_or_else(
+                        || "-".into(),
+                        |rate| ui::status_text(app.color, ui::rate_tone(rate), pct(Some(rate))),
+                    ),
+                    ui::rate_style(app.color, m.success_rate),
+                ),
+                Span::styled(
+                    format!(
+                        "  retry {}  p50 {}  p95 {}  sessions {}  per success {}",
+                        pct(m.retry_rate),
+                        ms(m.p50_ms),
+                        ms(m.p95_ms),
+                        m.sessions,
+                        cost_per_success(m)
+                    ),
+                    ui::dim(app.color),
+                ),
+            ]),
+        ];
+        if !model_metrics.is_empty() {
+            lines.push(Line::styled(
+                format!("Serving-model slices · {range}"),
+                ui::dim(app.color),
+            ));
+        }
+        for slice in model_metrics.iter().take(4) {
+            let identity = slice.model_used.as_deref().unwrap_or("unknown / legacy");
+            lines.push(Line::from(format!(
+                "{} / {} / {} · n={} · success {} · validation {} · retries {}",
+                slice.provider.as_deref().unwrap_or("unknown provider"),
+                slice.role.as_deref().unwrap_or("unknown role"),
+                identity,
+                slice.sample_count,
+                pct(slice.success_rate),
+                pct(slice.validation_failure_rate),
+                pct(slice.retry_rate),
+            )));
+        }
+        if model_metrics.len() > 4 {
+            lines.push(Line::from(format!(
+                "{} additional serving-model slices omitted",
+                model_metrics.len() - 4
+            )));
+        }
+        if let Some(hold) = &detail.model_blame_hold {
+            lines.push(Line::from(format!("optimizer held: {}", hold.reason)));
+        }
+        if let Some(signal) = app.model_blame_signal.as_ref().filter(|signal| {
+            selected.is_some_and(|index| {
+                signal
+                    .affected_tools
+                    .iter()
+                    .any(|tool| tool.id == tools[index].id)
+            })
+        }) {
+            lines.push(Line::from(format!(
+                "correlated model change {} → {} affected {} Tools",
+                signal.previous.model,
+                signal.current.model,
+                signal.affected_tools.len()
+            )));
+        }
+        lines
+    });
     let builtins_h = if app.builtin_stats.is_empty() {
         0
     } else {
@@ -18729,6 +18818,20 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
         height: area.height.saturating_sub(hint_h),
         ..area
     };
+    let max_detail_h = content.height.saturating_sub(5 + usage_h + builtins_h);
+    let detail_h = detail_lines
+        .as_ref()
+        .map_or_else(
+            || if tools.is_empty() { 0 } else { 5 },
+            |lines| {
+                Paragraph::new(lines.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(content.width.saturating_sub(2).max(1))
+                    .saturating_add(2)
+                    .min(usize::from(u16::MAX)) as u16
+            },
+        )
+        .min(max_detail_h);
     let routing_h = model_preview_height(
         content.height,
         5 + detail_h + usage_h + builtins_h,
@@ -18827,7 +18930,6 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
             Row::new(row_cells)
         })
         .collect();
-    let range = METRIC_RANGES[app.metrics_range % METRIC_RANGES.len()].0;
     let forecast = format!(
         "forecast vs actual (f, {} records)",
         app.forecast.metrics.len()
@@ -18893,100 +18995,19 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
             );
         }
     }
-    if let Some(d) = detail {
-        let m = &d.metrics;
-        let pct = |r: Option<f64>| {
-            r.map(|r| format!("{:.1}%", r * 100.0))
-                .unwrap_or_else(|| "-".into())
-        };
-        let ms = |v: Option<f64>| v.map(|v| format!("{v:.0}ms")).unwrap_or_else(|| "-".into());
-        let mut lines = vec![
-            Line::from(vec![
-                ui::status_span(app.color, SemanticTone::Good, format!("ok {}", m.success)),
-                Span::raw("  "),
-                ui::status_span(
-                    app.color,
-                    SemanticTone::Bad,
-                    format!("failed {}", m.failure),
-                ),
-                Span::styled(
-                    format!(
-                        "  denied {}  cancelled {}  invalid {}  of {}",
-                        m.denied, m.cancelled, m.validation_failures, m.total
-                    ),
-                    ui::dim(app.color),
-                ),
-            ]),
-            Line::from(vec![
-                Span::styled("rate ", ui::dim(app.color)),
-                Span::styled(
-                    m.success_rate.map_or_else(
-                        || "-".into(),
-                        |rate| ui::status_text(app.color, ui::rate_tone(rate), pct(Some(rate))),
-                    ),
-                    ui::rate_style(app.color, m.success_rate),
-                ),
-                Span::styled(
-                    format!(
-                        "  retry {}  p50 {}  p95 {}  sessions {}  per success {}",
-                        pct(m.retry_rate),
-                        ms(m.p50_ms),
-                        ms(m.p95_ms),
-                        m.sessions,
-                        cost_per_success(m)
-                    ),
-                    ui::dim(app.color),
-                ),
-            ]),
-        ];
-        let model_metrics = model_metrics.unwrap_or(&[]);
-        for slice in model_metrics.iter().take(4) {
-            let identity = slice.model_used.as_deref().unwrap_or("unknown / legacy");
-            lines.push(Line::from(format!(
-                "{} / {} / {} · n={} · success {} · validation {} · retries {}",
-                slice.provider.as_deref().unwrap_or("unknown provider"),
-                slice.role.as_deref().unwrap_or("unknown role"),
-                identity,
-                slice.sample_count,
-                pct(slice.success_rate),
-                pct(slice.validation_failure_rate),
-                pct(slice.retry_rate),
-            )));
-        }
-        if model_metrics.len() > 4 {
-            lines.push(Line::from(format!(
-                "{} additional serving-model slices omitted",
-                model_metrics.len() - 4
-            )));
-        }
-        if let Some(hold) = &d.model_blame_hold {
-            lines.push(Line::from(format!("optimizer held: {}", hold.reason)));
-        }
-        if let Some(signal) = app.model_blame_signal.as_ref().filter(|signal| {
-            selected.is_some_and(|index| {
-                signal
-                    .affected_tools
-                    .iter()
-                    .any(|tool| tool.id == tools[index].id)
-            })
-        }) {
-            lines.push(Line::from(format!(
-                "correlated model change {} → {} affected {} Tools",
-                signal.previous.model,
-                signal.current.model,
-                signal.affected_tools.len()
-            )));
-        }
+    if let (Some(d), Some(lines)) = (detail, detail_lines) {
         f.render_widget(
-            Paragraph::new(lines).block(ui::panel(
-                if d.tool.title.is_empty() {
-                    format!(" {} · all time ", d.tool.name)
-                } else {
-                    format!(" {} · {} · all time ", d.tool.title, d.tool.name)
-                },
-                app.color,
-                Color::Yellow,
-            )),
+            Paragraph::new(lines)
+                .wrap(Wrap { trim: false })
+                .block(ui::panel(
+                    if d.tool.title.is_empty() {
+                        format!(" {} · all-time totals ", d.tool.name)
+                    } else {
+                        format!(" {} · {} · all-time totals ", d.tool.title, d.tool.name)
+                    },
+                    app.color,
+                    Color::Yellow,
+                )),
             parts[1],
         );
     } else if let Some(index) = selected {
@@ -23463,6 +23484,72 @@ mod tests {
         app.scroll_chat_up(5);
         app.follow_chat_bottom();
         assert_eq!(app.chat_scroll_top, None);
+    }
+
+    #[test]
+    fn model_blame_chat_banner_wraps_tools_and_shortcuts_at_standard_terminal_size() {
+        let mut app = test_app();
+        app.model_blame_signal = Some(formless_protocol::ModelBlameSignalInfo {
+            signal_id: "signal".into(),
+            session_id: "s1".into(),
+            change_id: 1,
+            changed_at_ms: 1,
+            previous: formless_protocol::ModelIdentityInfo {
+                provider: "local".into(),
+                role: None,
+                model: "stable-a <QA> & Co".into(),
+            },
+            previous_selection_model: Some("stable-a".into()),
+            current: formless_protocol::ModelIdentityInfo {
+                provider: "local".into(),
+                role: None,
+                model: "fallback-b <QA> & Co".into(),
+            },
+            affected_tools: ["invoice_check", "ledger_check", "receipt_check"]
+                .into_iter()
+                .map(|name| formless_protocol::ModelBlameAffectedTool {
+                    id: name.into(),
+                    name: name.into(),
+                    version: 1,
+                    baseline_samples: 3,
+                    recent_samples: 3,
+                    baseline_success_rate: 1.0,
+                    recent_success_rate: 0.0,
+                })
+                .collect(),
+        });
+
+        let screen = render(&mut app, 102, 40);
+        for expected in [
+            "stable-a <QA> & Co",
+            "fallback-b <QA> & Co",
+            "invoice_check",
+            "ledger_check",
+            "receipt_check",
+            "Ctrl+Alt+R revert",
+            "Ctrl+Alt+D dismiss",
+            "Ask Formless to do something",
+        ] {
+            assert!(screen.contains(expected), "missing {expected}:\n{screen}");
+        }
+        let banner_line = screen
+            .lines()
+            .position(|line| line.contains("Model switch"));
+        let controls_line = screen
+            .lines()
+            .position(|line| line.contains("Ctrl+Alt+R revert"));
+        let composer_line = screen
+            .lines()
+            .position(|line| line.contains("Ask Formless to do something"));
+        assert!(
+            banner_line
+                .zip(controls_line)
+                .zip(composer_line)
+                .is_some_and(
+                    |((banner, controls), composer)| banner < controls && controls < composer
+                ),
+            "banner controls and composer order changed:\n{screen}"
+        );
     }
 
     #[test]

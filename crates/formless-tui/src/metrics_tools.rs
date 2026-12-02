@@ -85,13 +85,16 @@ mod tests {
         app.tool_idx = 12;
         app
     }
-    fn render(app: &App, height: u16) -> ratatui::buffer::Buffer {
+    fn render_at(app: &App, width: u16, height: u16) -> ratatui::buffer::Buffer {
         app.click_targets.borrow_mut().clear();
-        let mut terminal = Terminal::new(TestBackend::new(120, height)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
             .draw(|frame| draw_metrics(frame, frame.area(), app))
             .unwrap();
         terminal.backend().buffer().clone()
+    }
+    fn render(app: &App, height: u16) -> ratatui::buffer::Buffer {
+        render_at(app, 120, height)
     }
     fn text(buffer: &ratatui::buffer::Buffer) -> String {
         (0..buffer.area.height)
@@ -226,7 +229,7 @@ mod tests {
         app.tool_detail = Some(detail);
         let screen = text(&render(&app, 20));
         assert!(
-            screen.contains("tool-01 · all time") && screen.contains("ok 123"),
+            screen.contains("tool-01 · all-time totals") && screen.contains("ok 123"),
             "{screen}"
         );
         key(&mut app, KeyCode::Down);
@@ -243,7 +246,7 @@ mod tests {
         detail.model_metrics = vec![formless_protocol::ToolModelQualityInfo {
             provider: None,
             role: None,
-            model_used: None,
+            model_used: Some("all-time-only".into()),
             sample_count: 2,
             total: 2,
             success: 1,
@@ -254,6 +257,7 @@ mod tests {
             validation_failure_rate: Some(0.5),
             retry_rate: None,
         }];
+        let hold_reason = "Cross-Tool signal holds this Tool: 3 Tools regressed after stable-a <QA> & Co → fallback-b <QA> & Co; candidate generation remains suppressed for this correlated window";
         detail.model_blame_hold = Some(formless_protocol::ModelBlameHoldInfo {
             identity: formless_protocol::ModelIdentityInfo {
                 provider: "local".into(),
@@ -264,8 +268,37 @@ mod tests {
             recent_success_rate: 0.0,
             historical_samples: 3,
             historical_success_rate: 1.0,
-            reason: "Cross-Tool signal holds this Tool".into(),
+            reason: hold_reason.into(),
         });
+        app.metrics_range = 1;
+        app.range_tools.insert(
+            detail.tool.id.clone(),
+            (
+                3,
+                Some(0.0),
+                vec![
+                    formless_protocol::ToolModelQualityInfo {
+                        model_used: None,
+                        sample_count: 2,
+                        total: 2,
+                        success: 1,
+                        failure: 1,
+                        validation_failures: 1,
+                        success_rate: Some(0.5),
+                        validation_failure_rate: Some(0.5),
+                        ..Default::default()
+                    },
+                    formless_protocol::ToolModelQualityInfo {
+                        model_used: Some("recent-model".into()),
+                        sample_count: 1,
+                        total: 1,
+                        success: 1,
+                        success_rate: Some(1.0),
+                        ..Default::default()
+                    },
+                ],
+            ),
+        );
         app.tool_detail = Some(detail);
         app.model_blame_signal = Some(formless_protocol::ModelBlameSignalInfo {
             signal_id: "signal".into(),
@@ -294,7 +327,19 @@ mod tests {
             }],
         });
 
-        let screen = text(&render(&app, 40));
+        let screen = text(&render_at(&app, 102, 40));
+        assert!(screen.contains("all-time totals"), "{screen}");
+        assert!(screen.contains("Serving-model slices · 24h"), "{screen}");
+        assert!(screen.contains("recent-model"), "{screen}");
+        assert!(!screen.contains("all-time-only"), "{screen}");
+        assert!(
+            screen.contains("Cross-Tool signal holds this Tool: 3 Tools regressed"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("candidate generation remains suppressed for this correlated window"),
+            "{screen}"
+        );
         assert!(screen.contains("unknown / legacy"), "{screen}");
         assert!(screen.contains("n=2"), "{screen}");
         assert!(
