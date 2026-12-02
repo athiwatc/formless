@@ -19067,6 +19067,9 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus
     }
     let rows = row;
     app.user_rows = user_lines.iter().map(|&i| line_rows[i]).collect();
+    if app.find.is_some() {
+        app.user_rows_generation = app.chat_index.borrow().generation.wrapping_add(1);
+    }
     let image_rows: Vec<(usize, String)> = image_lines
         .into_iter()
         .map(|(i, p)| (line_rows[i], p))
@@ -29186,6 +29189,52 @@ mod tests {
         app.key(key(KeyCode::Char('}')));
         app.key(key(KeyCode::Char('}')));
         assert_eq!(app.chat_scroll_top, None);
+    }
+
+    #[test]
+    fn find_draw_invalidates_user_rows_for_the_next_fast_frame() {
+        let mut app = test_app();
+        app.messages = vec![
+            msg("user", "first question"),
+            msg("assistant", "answer"),
+            msg("user", "second question"),
+        ];
+        render(&mut app, 80, 20);
+        let expected = app.user_rows.clone();
+
+        app.find = Some(FindBar::default());
+        render(&mut app, 80, 20);
+        let generation = app.chat_index.borrow().generation;
+        assert_ne!(app.user_rows_generation, generation);
+
+        app.user_rows = vec![usize::MAX];
+        app.find = None;
+        render(&mut app, 80, 20);
+        assert_eq!(app.user_rows, expected);
+    }
+
+    #[test]
+    fn grouped_result_search_prefers_owning_call_over_preceding_line() {
+        let message_indices = HashMap::from([("result".to_owned(), 0)]);
+        let layouts = vec![MessageLayout {
+            seq: 1,
+            width: 80,
+            start_line: 21,
+            end_line: 21,
+            group_after: None,
+            day_after: None,
+        }];
+        let call_lines = vec![(4, "first-call".to_owned()), (18, "later-call".to_owned())];
+        assert_eq!(
+            search_jump_line(
+                "result",
+                Some("first-call"),
+                &message_indices,
+                &layouts,
+                &call_lines
+            ),
+            (Some(4), true)
+        );
     }
 
     #[test]
