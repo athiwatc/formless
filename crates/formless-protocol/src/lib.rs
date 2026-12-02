@@ -1819,6 +1819,9 @@ pub struct JobInfo {
     pub source_session_id: Option<String>,
     /// Recurring schedule (5-field cron, local time); None is one-shot.
     pub cron: Option<String>,
+    /// The schedule text supplied when the job was created or last edited.
+    #[serde(default)]
+    pub schedule_text: Option<String>,
     pub next_run: Option<String>,
     pub last_run: Option<String>,
     pub last_status: String,
@@ -3666,6 +3669,11 @@ pub enum Request {
         overlap: Option<String>,
         #[serde(default)]
         deliver: Option<serde_json::Value>,
+    },
+    /// Replace a job's recurring schedule with cron or supported plain English.
+    UpdateJobSchedule {
+        id: String,
+        schedule: String,
     },
     /// Enabling also approves an agent-created recurring job.
     SetJobEnabled {

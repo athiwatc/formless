@@ -132,6 +132,48 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn natural_schedule_source_is_retained_and_can_be_edited() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let created = f
+        .daemon()
+        .handle(Request::AddJob {
+            prompt: "synthetic schedule fixture".into(),
+            session_id: None,
+            cron: Some("weekly".into()),
+            at: None,
+            overlap: None,
+            deliver: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(created["schedule_text"], "weekly");
+    assert_eq!(created["cron"], "0 0 * * 1");
+
+    let id = created["id"].as_str().unwrap().to_string();
+    let updated = f
+        .daemon()
+        .handle(Request::UpdateJobSchedule {
+            id: id.clone(),
+            schedule: "every weekday evening".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(updated["schedule_text"], "every weekday evening");
+    assert_eq!(updated["cron"], "0 18 * * 1-5");
+    let next = chrono::DateTime::parse_from_rfc3339(updated["next_run"].as_str().unwrap())
+        .unwrap()
+        .with_timezone(&chrono::Utc);
+    assert!(next > chrono::Utc::now());
+    let stored = f.job(&id);
+    assert_eq!(
+        stored.schedule_text.as_deref(),
+        Some("every weekday evening")
+    );
+    assert_eq!(stored.cron.as_deref(), Some("0 18 * * 1-5"));
+}
+
+#[tokio::test]
 async fn job_state_creation_checks_both_entry_points_and_current_target() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::new(&env);

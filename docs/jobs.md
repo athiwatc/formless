@@ -41,8 +41,34 @@ formless jobs add "Summarize this project's open work" --cron "0 9 * * 1-5"
 ```
 
 These are alternatives: create the one you want. Recurring schedules use
-the daemon host's local time. Check the next firings printed at creation
-before relying on the schedule.
+the daemon host's local time. Check the next firings printed before the
+schedule is stored.
+
+Plain-English defaults are explicit: `weekly` means Monday at 00:00,
+`monthly` means day 1 at 00:00, `yearly`/`annually` means January 1 at
+00:00, an omitted time means 00:00, `morning` means 09:00, `evening` means
+18:00, and `night` means 00:00. The cron alias `@weekly` remains Sunday at
+00:00. When a schedule uses a default, `jobs add` echoes the original phrase,
+the assumption, its cron expression and projected times before saving, then
+asks for confirmation. `--yes` confirms non-interactively while still
+printing that interpretation.
+
+Intervals of 60 minutes and 24 hours mean hourly and daily. Hourly schedules
+use minute 0, and other hour intervals are anchored at 00:00. Other minute and
+hour intervals must divide their respective clock cycles evenly. An interval
+such as every 2 days or every 2 weeks is rejected with an interval-specific
+error rather than silently changed into a calendar schedule. Invalid times
+and weekdays identify the failing component.
+
+The original schedule text is retained and shown alongside cron by
+`formless jobs list`. To change a recurring schedule:
+
+```sh
+formless jobs edit-schedule JOB_ID "every weekday at 9am"
+```
+
+If the replacement uses a default, the command shows the interpretation and
+asks before saving it. `--yes` confirms explicitly without prompting.
 
 CLI-created Jobs are approved by your explicit command. When the agent
 proposes a recurring Job, Formless asks for approval; if nobody is connected,

@@ -1276,7 +1276,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 85;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1584,7 +1584,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 83] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -1957,6 +1957,14 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, |c| {
+        add_column(c, "jobs", "schedule_text TEXT")?;
+        c.execute(
+            "UPDATE jobs SET schedule_text=cron WHERE schedule_text IS NULL AND cron IS NOT NULL",
+            [],
+        )?;
+        Ok(())
+    }),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -4000,6 +4008,7 @@ impl Store {
             session_id: r.get("session_id")?,
             source_session_id: r.get("source_session_id")?,
             cron: r.get("cron")?,
+            schedule_text: r.get("schedule_text")?,
             next_run: r.get("next_run")?,
             last_run: r.get("last_run")?,
             last_status: r.get("last_status")?,
@@ -4119,15 +4128,51 @@ impl Store {
         approved: bool,
         author: &str,
     ) -> Result<formless_protocol::JobInfo> {
+        self.create_job_with_schedule(prompt, session_id, cron, next_run, approved, author, cron)
+    }
+
+    pub fn create_job_with_schedule(
+        &self,
+        prompt: &str,
+        session_id: Option<&str>,
+        cron: Option<&str>,
+        next_run: &str,
+        approved: bool,
+        author: &str,
+        schedule_text: Option<&str>,
+    ) -> Result<formless_protocol::JobInfo> {
         let created = now();
         let id = insert_short_id('j', "job", uuid::Uuid::new_v4, |id| {
             self.ex(
-                "INSERT INTO jobs(id,prompt,session_id,cron,next_run,enabled,approved,author,created_at) VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8)
+                "INSERT INTO jobs(id,prompt,session_id,cron,schedule_text,next_run,enabled,approved,author,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7,?8,?9)
                  ON CONFLICT(id) DO NOTHING",
-                params![id, prompt, session_id, cron, next_run, approved, author, created],
+                params![
+                    id,
+                    prompt,
+                    session_id,
+                    cron,
+                    schedule_text.or(cron),
+                    next_run,
+                    approved,
+                    author,
+                    created
+                ],
             )
         })?;
         self.get_job(&id)?.context("job vanished")
+    }
+
+    pub fn update_job_schedule(
+        &self,
+        id: &str,
+        schedule_text: &str,
+        cron: &str,
+        next_run: &str,
+    ) -> Result<bool> {
+        Ok(self.ex(
+            "UPDATE jobs SET schedule_text=?2,cron=?3,next_run=?4 WHERE id=?1 AND cron IS NOT NULL",
+            params![id, schedule_text, cron, next_run],
+        )? > 0)
     }
 
     pub fn get_job(&self, id: &str) -> Result<Option<formless_protocol::JobInfo>> {
@@ -11582,3 +11627,37 @@ mod preview_schema_compat_tests;
 
 #[path = "session_selection_store.rs"]
 mod session_selection_store;
+
+#[cfg(test)]
+mod job_schedule_migration_tests {
+    use super::*;
+
+    #[test]
+    fn schedule_text_migration_backfills_existing_cron() {
+        let conn = schema_at(84).unwrap();
+        conn.execute(
+            "INSERT INTO jobs(id,prompt,cron,next_run,created_at) VALUES(?1,?2,?3,?4,?5)",
+            params![
+                "legacy-job",
+                "synthetic prompt",
+                "0 9 * * 1-5",
+                "2026-12-07T09:00:00Z",
+                "2026-12-01T00:00:00Z"
+            ],
+        )
+        .unwrap();
+        let (_, migration) = MIGRATIONS
+            .iter()
+            .find(|(version, _)| *version == 85)
+            .unwrap();
+        migration(&conn).unwrap();
+        let schedule_text: String = conn
+            .query_row(
+                "SELECT schedule_text FROM jobs WHERE id='legacy-job'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(schedule_text, "0 9 * * 1-5");
+    }
+}

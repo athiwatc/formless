@@ -4265,6 +4265,7 @@ impl Daemon {
                     bail!("prompt required");
                 }
                 // Plain English ("every weekday at 9am") is stored as cron.
+                let schedule_text = cron.as_deref().or(at.as_deref()).map(str::to_string);
                 let cron = cron.as_deref().map(crate::jobs::to_cron).transpose()?;
                 check_overlap(overlap.as_deref())?;
                 let next =
@@ -4272,13 +4273,14 @@ impl Daemon {
                 let job = self.with_store(|st| {
                     st.transaction(|st| {
                         Self::validate_job_target(st, session_id.as_deref())?;
-                        let job = st.create_job(
+                        let job = st.create_job_with_schedule(
                             &prompt,
                             session_id.as_deref(),
                             cron.as_deref(),
                             &next.to_rfc3339(),
                             true,
                             "user",
+                            schedule_text.as_deref(),
                         )?;
                         st.set_job_options(&job.id, overlap.as_deref(), deliver.as_ref())?;
                         Ok(st.get_job(&job.id)?.unwrap_or(job))
@@ -4293,12 +4295,18 @@ impl Daemon {
                 Ok(v)
             }
             Request::PreviewSchedule { schedule } => {
-                let cron = crate::jobs::to_cron(&schedule)?;
-                let next: Vec<String> = crate::jobs::next_runs(&cron, chrono::Local::now(), 3)?
-                    .iter()
-                    .map(|t| t.to_rfc3339())
-                    .collect();
-                Ok(json!({"cron": cron, "next": next}))
+                let parsed = crate::jobs::parse_schedule(&schedule)?;
+                let next: Vec<String> =
+                    crate::jobs::next_runs(&parsed.cron, chrono::Local::now(), 3)?
+                        .iter()
+                        .map(|t| t.to_rfc3339())
+                        .collect();
+                Ok(json!({
+                    "schedule": schedule,
+                    "cron": parsed.cron,
+                    "assumptions": parsed.assumptions,
+                    "next": next
+                }))
             }
             Request::RunJobNow { id } => {
                 let job = self
@@ -4334,6 +4342,22 @@ impl Daemon {
                     st.set_job_options(&id, overlap.as_deref(), deliver.as_ref())
                 })?;
                 let _ = self.with_store(|st| st.audit("user", "job.options", &id));
+                self.broadcast(Event::JobsChanged);
+                Ok(serde_json::to_value(
+                    self.with_store(|st| st.get_job(&id))?,
+                )?)
+            }
+            Request::UpdateJobSchedule { id, schedule } => {
+                let parsed = crate::jobs::parse_schedule(&schedule)?;
+                let next = crate::jobs::first_run(Some(&parsed.cron), None, chrono::Local::now())?;
+                if !self.with_store(|st| {
+                    st.update_job_schedule(&id, &schedule, &parsed.cron, &next.to_rfc3339())
+                })? {
+                    return Err(anyhow::Error::new(RequestFailure::not_found(format!(
+                        "no recurring job '{id}'"
+                    ))));
+                }
+                let _ = self.with_store(|st| st.audit("user", "job.schedule_update", &id));
                 self.broadcast(Event::JobsChanged);
                 Ok(serde_json::to_value(
                     self.with_store(|st| st.get_job(&id))?,
@@ -13667,13 +13691,14 @@ impl Daemon {
         let job = self.with_store(|st| {
             st.transaction(|st| {
                 Self::validate_job_target(st, target.as_deref())?;
-                st.create_job(
+                st.create_job_with_schedule(
                     prompt,
                     target.as_deref(),
                     cron,
                     &next.to_rfc3339(),
                     approved,
                     "agent",
+                    cron.or(at),
                 )
             })
         })?;

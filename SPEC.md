@@ -3897,15 +3897,28 @@ refresh a cache, nightly cleanup.
     "yearly"/"annually"/"every year at 9am" (January 1).
     Clock suffixes accept `am`/`pm`, `a.m.`/`p.m.` and `am.`/`pm.`,
     case-insensitively; a dotted minute separator such as `9.30am` remains
-    unsupported. Natural schedules are stored as cron. Minute and hour
-    intervals must divide 60 minutes or 24 hours evenly. Use explicit cron
-    to schedule uneven gaps at particular clock times.
-    `PreviewSchedule {schedule}` returns the cron and up to three projected
-    recurring times from the daemon's current local time. `jobs add` prints
-    them after creation. `formless jobs preview SCHEDULE [--json]` requests
-    the same preview without creating or updating a Job. An empty preview
-    means no upcoming times were returned. Adding a Job performs its own
-    validation.
+    unsupported. Natural schedules are stored as cron. Their defaults are
+    explicit: `weekly` means Monday at 00:00, `monthly` means day 1 at 00:00,
+    `yearly`/`annually` means January 1 at 00:00, an omitted time means
+    00:00, `morning` means 09:00, `evening` means 18:00, and `night` means
+    00:00. The cron alias `@weekly` retains its Cronie meaning of Sunday at
+    00:00. `jobs add` echoes the original schedule, any assumptions, the
+    resolved cron and projected times before storing a schedule that uses a
+    default; it asks for confirmation unless `--yes` was supplied. A weekly
+    or monthly job can be changed with `formless jobs edit-schedule ID
+    SCHEDULE`; the original schedule text remains on `JobInfo.schedule_text`
+    and is shown alongside cron in the CLI job list.
+    Minute and hour intervals must divide 60 minutes or 24 hours evenly;
+    every 60 minutes is hourly and every 24 hours is daily. Hourly schedules
+    use minute 0, and other hour intervals are anchored at 00:00. Intervals such as
+    every 2 days or every 2 weeks that cannot be represented faithfully by
+    local calendar cron return an interval-specific error. Invalid clocks and
+    weekdays return time- or day-specific errors.
+    `PreviewSchedule {schedule}` returns the resolved cron, assumptions and
+    up to three projected recurring times from the daemon's current local
+    time. `formless jobs preview SCHEDULE [--json]` requests the same preview
+    without creating or updating a Job. An empty preview means no upcoming
+    times were returned. Adding or editing a Job performs its own validation.
   - Both entry points require a nonblank prompt and a one-shot time strictly
     after now. Relative offsets use checked arithmetic and may be at most
     366 days; zero, past and overflowing times return errors without saving

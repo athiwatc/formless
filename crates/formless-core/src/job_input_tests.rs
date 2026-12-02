@@ -141,6 +141,65 @@ fn natural_dotted_times_and_yearly_phrases_are_parsed_before_cron_diagnostics() 
 }
 
 #[test]
+fn natural_schedules_cover_intervals_ranges_dayparts_and_component_errors() {
+    for (phrase, expected) in [
+        ("every 60 minutes", "0 * * * *"),
+        ("60 minutes", "0 * * * *"),
+        ("every 24 hours", "0 0 * * *"),
+        ("24 hours", "0 0 * * *"),
+        ("every 1 day", "0 0 * * *"),
+        ("every week on Monday", "0 0 * * 1"),
+        ("Monday to Friday", "0 0 * * 1-5"),
+        ("every Monday morning", "0 9 * * 1"),
+        ("every Monday evening", "0 18 * * 1"),
+        ("every weekday evening", "0 18 * * 1-5"),
+        ("every night", "0 0 * * *"),
+    ] {
+        assert_eq!(to_cron(phrase).unwrap(), expected, "{phrase}");
+        assert!(Cron::parse(expected).is_ok(), "{phrase}");
+    }
+
+    for (phrase, component) in [
+        ("every 2 days", "interval"),
+        ("2 days", "interval"),
+        ("every 2 weeks", "interval"),
+        ("2 weeks", "interval"),
+        ("daily at 25:00", "time"),
+        ("every Monday to Blursday", "day"),
+        ("every 60 minutes at noon", "interval"),
+        ("every Monday morning at noon", "time"),
+    ] {
+        let error = to_cron(phrase).unwrap_err().to_string();
+        assert!(
+            error.to_lowercase().contains(component),
+            "{phrase}: expected {component} diagnostic, got {error}"
+        );
+    }
+
+    for (phrase, expected_cron, assumption) in [
+        ("weekly", "0 0 * * 1", "weekly defaults to Monday"),
+        ("monthly", "0 0 1 * *", "monthly defaults to day 1"),
+        ("hourly", "0 * * * *", "hourly means minute 0 of every hour"),
+        (
+            "every 2 hours",
+            "0 */2 * * *",
+            "every 2 hours is anchored at 00:00",
+        ),
+        ("every morning", "0 9 * * *", "morning means 09:00"),
+        ("every evening", "0 18 * * *", "evening means 18:00"),
+        ("every night", "0 0 * * *", "night means 00:00"),
+    ] {
+        let parsed = parse_schedule(phrase).unwrap();
+        assert_eq!(parsed.cron, expected_cron, "{phrase}");
+        assert!(
+            parsed.assumptions.iter().any(|value| value == assumption),
+            "{phrase}: {:?}",
+            parsed.assumptions
+        );
+    }
+}
+
+#[test]
 fn morning_combines_with_weekdays() {
     for (phrase, expected) in [
         ("every morning", "0 9 * * *"),
