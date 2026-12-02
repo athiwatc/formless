@@ -3281,7 +3281,9 @@ All thresholds in this section are **configurable** (§13); defaults stated.
   An append-only reservation ledger is independent of attempt detail and
   survives attempt deletion, daemon restart, and rollback to an earlier
   version; replaying the same attempt reuses its reservation. A genuinely new
-  stored version starts a new budget. Later per-look statistics are descriptive
+  stored version starts a new budget. Permanent Tool purge removes its
+  reservations and paired evaluation history; individual attempt deletion does
+  not. Later per-look statistics are descriptive
   only, not another statistically validated pass; an otherwise promotable
   result requires explicit human approval. Provenance separates per-look
   statistical eligibility from overall automatic eligibility and records the

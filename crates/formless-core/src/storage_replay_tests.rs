@@ -2,8 +2,11 @@ use super::*;
 use std::collections::BTreeSet;
 
 fn fixture(st: &Store) -> String {
+    fixture_named(st, "replay_target")
+}
+fn fixture_named(st: &Store, name: &str) -> String {
     st.create_tool_version(
-        "replay_target",
+        name,
         "private replay fixture",
         "{}",
         "{}",
@@ -547,9 +550,95 @@ fn replay_look_reservation_survives_detail_overwrite_attempt_deletion_and_restar
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(retained_after_purge, 2);
+    assert_eq!(retained_after_purge, 0);
     drop(reopened);
     std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn whole_tool_purge_clears_its_replay_history_without_affecting_other_tools() {
+    let st = Store::open_in_memory().unwrap();
+    let tool = fixture(&st);
+    let other_tool = fixture_named(&st, "replay_other");
+    for index in 0..2 {
+        record(&st, &tool, &json!({"target":index}).to_string(), true);
+        record(&st, &other_tool, &json!({"other":index}).to_string(), true);
+    }
+
+    let target_snapshot = st.create_replay_snapshot(&tool, 1, 10, 50).unwrap();
+    let target_attempt = st
+        .create_attempt_with_replay_snapshot(&tool, 1, &candidate(), 0, &target_snapshot.id)
+        .unwrap();
+    st.set_attempt_holdout_detail(&target_attempt, &json!({"paired":{"n":6,"p_value":0.01}}))
+        .unwrap();
+    assert_eq!(st.reserve_replay_look(&target_attempt).unwrap(), 1);
+
+    let other_snapshot = st.create_replay_snapshot(&other_tool, 1, 10, 50).unwrap();
+    let other_attempt = st
+        .create_attempt_with_replay_snapshot(&other_tool, 1, &candidate(), 0, &other_snapshot.id)
+        .unwrap();
+    st.set_attempt_holdout_detail(&other_attempt, &json!({"paired":{"n":6,"p_value":0.01}}))
+        .unwrap();
+    assert_eq!(st.reserve_replay_look(&other_attempt).unwrap(), 1);
+
+    let target_detail: Value =
+        serde_json::from_str(&st.attempt_scores(&target_attempt).unwrap().0).unwrap();
+    assert_eq!(target_detail["holdout"]["paired"]["n"], 6);
+    assert!(st.purge_tool(&tool).unwrap());
+    assert!(st.get_tool_current(&tool).unwrap().is_none());
+
+    let target_history: (i64, i64, i64, i64) = st
+        .conn
+        .query_row(
+            "SELECT
+               (SELECT count(*) FROM optimiser_replay_look_reservations WHERE tool_id=?1),
+               (SELECT count(*) FROM optimiser_attempts WHERE tool_id=?1),
+               (SELECT count(*) FROM optimiser_replay_snapshots WHERE tool_id=?1),
+               (SELECT count(*) FROM optimiser_attempt_replay b
+                JOIN optimiser_attempts a ON a.id=b.attempt_id WHERE a.tool_id=?1)",
+            [&tool],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(target_history, (0, 0, 0, 0));
+    assert_eq!(
+        st.conn
+            .query_row(
+                "SELECT count(*) FROM optimiser_replay_look_reservations WHERE attempt_id=?1",
+                [&target_attempt],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0,
+        "the purged attempt ID and look count are not retained"
+    );
+    assert!(st.replay_snapshot(&target_snapshot.id).unwrap().is_none());
+
+    let other_history: (i64, i64, i64, i64) = st
+        .conn
+        .query_row(
+            "SELECT
+               (SELECT count(*) FROM optimiser_replay_look_reservations WHERE tool_id=?1),
+               (SELECT count(*) FROM optimiser_attempts WHERE tool_id=?1),
+               (SELECT count(*) FROM optimiser_replay_snapshots WHERE tool_id=?1),
+               (SELECT count(*) FROM optimiser_attempt_replay b
+                JOIN optimiser_attempts a ON a.id=b.attempt_id WHERE a.tool_id=?1)",
+            [&other_tool],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(other_history, (1, 1, 1, 1));
+    assert_eq!(st.reserve_replay_look(&other_attempt).unwrap(), 1);
+    assert_eq!(
+        st.attempt_replay_snapshot(&other_attempt)
+            .unwrap()
+            .unwrap()
+            .id,
+        other_snapshot.id
+    );
+    let other_detail: Value =
+        serde_json::from_str(&st.attempt_scores(&other_attempt).unwrap().0).unwrap();
+    assert_eq!(other_detail["holdout"]["paired"]["n"], 6);
 }
 
 #[test]
@@ -669,11 +758,13 @@ fn legacy_replay_evaluations_are_backfilled_and_new_base_starts_at_one() {
     };
 
     let migrated = Store::open(&file).unwrap();
-    assert_eq!(
-        migrated.reserve_replay_look(&legacy_replay_total).unwrap(),
-        1
-    );
-    assert_eq!(migrated.reserve_replay_look(&legacy_paired).unwrap(), 2);
+    let (first_legacy, second_legacy) = if legacy_replay_total.as_str() < legacy_paired.as_str() {
+        (&legacy_replay_total, &legacy_paired)
+    } else {
+        (&legacy_paired, &legacy_replay_total)
+    };
+    assert_eq!(migrated.reserve_replay_look(first_legacy).unwrap(), 1);
+    assert_eq!(migrated.reserve_replay_look(second_legacy).unwrap(), 2);
     let next_same_base = attempt(&migrated, &tool, base_one);
     assert_eq!(migrated.reserve_replay_look(&next_same_base).unwrap(), 3);
     let first_new_base = attempt(&migrated, &tool, base_two);

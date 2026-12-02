@@ -26,7 +26,7 @@ pub(super) fn migrate_v85(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE optimiser_replay_look_reservations (
            attempt_id TEXT PRIMARY KEY,
-           tool_id TEXT NOT NULL,
+           tool_id TEXT NOT NULL REFERENCES tools(id) ON DELETE CASCADE,
            base_version INTEGER NOT NULL,
            look_count INTEGER NOT NULL CHECK(look_count > 0),
            UNIQUE(tool_id, base_version, look_count)
@@ -36,6 +36,7 @@ pub(super) fn migrate_v85(conn: &Connection) -> Result<()> {
          BEGIN SELECT RAISE(ABORT,'Replay look reservations are immutable'); END;
          CREATE TRIGGER immutable_optimiser_replay_look_reservation_delete
          BEFORE DELETE ON optimiser_replay_look_reservations
+         WHEN EXISTS (SELECT 1 FROM tools WHERE id=OLD.tool_id)
          BEGIN SELECT RAISE(ABORT,'Replay look reservations are immutable'); END;",
     )?;
     let mut legacy = {
