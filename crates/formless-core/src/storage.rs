@@ -916,6 +916,112 @@ fn empty_input_bound_path_array_is_known_empty_and_keeps_template_in_proposal() 
 
 #[cfg(test)]
 #[test]
+fn capability_audit_requires_current_version_evidence_to_propose() {
+    let store = Store::open_in_memory().unwrap();
+    let caps = Capabilities::parse(&["fs:read:/tmp/root".into()]).unwrap();
+    let (tool, old_version) = store
+        .create_tool_version(
+            "current_evidence_fixture",
+            "",
+            "{}",
+            "{}",
+            "",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let grant = "fs:read:/tmp/root".to_string();
+    let exercised = "fs:read:/tmp/root/file".to_string();
+    for index in 0..12 {
+        let invocation = store
+            .start_invocation(
+                &tool.id,
+                old_version,
+                None,
+                None,
+                None,
+                &json!({"case": index}).to_string(),
+            )
+            .unwrap();
+        store
+            .set_invocation_capability_evidence(
+                &invocation,
+                &[(grant.clone(), grant.clone())],
+                std::slice::from_ref(&exercised),
+                true,
+            )
+            .unwrap();
+        store
+            .finish_invocation(&invocation, &tool.id, "success", "", "{}", "", 1, 100)
+            .unwrap();
+    }
+
+    let (current_tool, current_version) = store
+        .create_tool_version(
+            "current_evidence_fixture",
+            "",
+            "{}",
+            "{}",
+            "",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    assert_eq!(current_tool.id, tool.id);
+    let declarations = caps.to_specs();
+    let history_only = store
+        .capability_audit(&current_tool.id, current_version, &declarations, 30)
+        .unwrap();
+    assert_eq!(history_only.invocations, 12);
+    assert_eq!(history_only.capabilities[0].eligible_invocations, 12);
+    assert_eq!(history_only.capabilities[0].exercised_invocations, 12);
+    assert_eq!(
+        history_only.capabilities[0].declared_versions,
+        [old_version, current_version]
+    );
+    assert!(history_only.suggested_narrowing.is_none());
+
+    let invocation = store
+        .start_invocation(
+            &current_tool.id,
+            current_version,
+            None,
+            None,
+            None,
+            r#"{"current":true}"#,
+        )
+        .unwrap();
+    store
+        .set_invocation_capability_evidence(
+            &invocation,
+            &[(grant, "fs:read:/tmp/root".into())],
+            std::slice::from_ref(&exercised),
+            true,
+        )
+        .unwrap();
+    store
+        .finish_invocation(
+            &invocation,
+            &current_tool.id,
+            "success",
+            "",
+            "{}",
+            "",
+            1,
+            100,
+        )
+        .unwrap();
+    let current_history = store
+        .capability_audit(&current_tool.id, current_version, &declarations, 30)
+        .unwrap();
+    assert_eq!(current_history.invocations, 13);
+    assert_eq!(current_history.suggested_narrowing, Some(vec![exercised]));
+}
+
+#[cfg(test)]
+#[test]
 fn broad_network_narrowing_keeps_private_address_authority_unchanged() {
     let store = Store::open_in_memory().unwrap();
     for network in ["net", "net:*.example.com"] {
@@ -7541,6 +7647,7 @@ impl Store {
         let mut evidence_incomplete_invocations = 0usize;
         let mut evidence_excluded_invocations = 0usize;
         let mut evidence_unrecorded_invocations = 0usize;
+        let mut current_version_eligible_invocations = 0usize;
         let mut observed = BTreeMap::<String, BTreeSet<String>>::new();
         while let Some(row) = rows.next()? {
             let version: i64 = row.get(0)?;
@@ -7559,6 +7666,9 @@ impl Store {
                 && stored_complete == Some(1)
                 && scopes.is_some()
                 && effective.is_some();
+            if version == current_version && eligible == Some(1) {
+                current_version_eligible_invocations += 1;
+            }
             match eligible {
                 Some(1) => {
                     evidence_eligible_invocations += 1;
@@ -7639,7 +7749,8 @@ impl Store {
                 entry.eligible_invocations > 0 && entry.unknown_invocations == 0
             })
         });
-        let suggestion_ready = evidence_eligible_invocations > 0
+        let suggestion_ready = current_version_eligible_invocations > 0
+            && evidence_eligible_invocations > 0
             && evidence_incomplete_invocations == 0
             && evidence_unrecorded_invocations == 0
             && current_entries_have_complete_coverage;
