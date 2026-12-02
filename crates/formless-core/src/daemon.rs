@@ -12671,8 +12671,8 @@ impl Daemon {
                     step += 1;
                     if let Some(u) = &result.usage {
                         task_tokens += (u.prompt_tokens + u.completion_tokens) as i64;
-                        task_cost = task_cost
-                            .zip(cfg.cost_of_known_physical(
+                        let cost = cfg
+                            .cost_of_known_physical(
                                 provider.name(),
                                 &result.model_used,
                                 u.prompt_tokens as i64,
@@ -12681,7 +12681,21 @@ impl Daemon {
                                 u.cache_write_tokens as i64,
                                 u.cost,
                                 u.cost_unknown,
-                            ))
+                            )
+                            .or_else(|| {
+                                cfg.cost_of_known_physical(
+                                    provider.name(),
+                                    &result.attempted_model,
+                                    u.prompt_tokens as i64,
+                                    u.completion_tokens as i64,
+                                    u.cached_tokens as i64,
+                                    u.cache_write_tokens as i64,
+                                    None,
+                                    false,
+                                )
+                            });
+                        task_cost = task_cost
+                            .zip(cost)
                             .map(|(sum, c)| sum + c);
                     }
                     let _ = self.with_store(|st| st.set_subagent_steps(&sub_id, step));
@@ -19906,16 +19920,30 @@ impl HostOps for NestedOps {
         // as its model use (§10.4).
         if let (Some(u), Some(inv)) = (usage, &self.parent_inv) {
             let tokens = (u.prompt_tokens + u.completion_tokens) as i64;
-            let cost = self.cfg.cost_of_known_physical(
-                provider.name(),
-                &result.model_used,
-                u.prompt_tokens as i64,
-                u.completion_tokens as i64,
-                u.cached_tokens as i64,
-                u.cache_write_tokens as i64,
-                u.cost,
-                u.cost_unknown,
-            );
+            let cost = self
+                .cfg
+                .cost_of_known_physical(
+                    provider.name(),
+                    &result.model_used,
+                    u.prompt_tokens as i64,
+                    u.completion_tokens as i64,
+                    u.cached_tokens as i64,
+                    u.cache_write_tokens as i64,
+                    u.cost,
+                    u.cost_unknown,
+                )
+                .or_else(|| {
+                    self.cfg.cost_of_known_physical(
+                        provider.name(),
+                        &result.attempted_model,
+                        u.prompt_tokens as i64,
+                        u.completion_tokens as i64,
+                        u.cached_tokens as i64,
+                        u.cache_write_tokens as i64,
+                        None,
+                        false,
+                    )
+                });
             let _ = self.daemon.with_store(|st| {
                 st.add_invocation_tokens(inv, tokens)?;
                 st.add_invocation_model_use(inv, tokens, cost)
