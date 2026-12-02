@@ -17,6 +17,7 @@
 // relay.url = "ws://127.0.0.1:8787".
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
+import { DatabaseSync } from "node:sqlite";
 import { existsSync, readdirSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { basename, dirname, extname, join, normalize, resolve } from "node:path";
@@ -26,6 +27,7 @@ import { checkPersistentDatabase, PersistentStorage } from "./persistent-storage
 import { httpBoundary, upgradeBoundary } from "./dev-errors.mjs";
 import { LIMITS } from "./web/transport.mjs";
 import { verifyDaemonClaim } from "./daemon-claim.mjs";
+import { RoomBudget } from "./room-budget.mjs";
 import worker, { RelayRoom, SECURITY_HEADERS } from "./worker.js";
 
 // Plain ws:// to this machine is allowed here only: production pages may
@@ -193,8 +195,8 @@ function roomSocket(conn) {
 }
 
 const rooms = new Map(); // room id -> { state, room }
-function persistentRoomCount() {
-  if (database === ":memory:") return 0;
+function persistentRoomPaths() {
+  if (database === ":memory:") return [];
   const extension = extname(database) || ".sqlite";
   const stem = database.slice(0, database.length - extname(database).length);
   const prefix = basename(stem) + "-";
@@ -202,13 +204,58 @@ function persistentRoomCount() {
   try {
     names = readdirSync(dirname(database));
   } catch (error) {
-    if (error.code === "ENOENT") return 0;
+    if (error.code === "ENOENT") return [];
     throw error;
   }
   return names.filter(name => {
     if (!name.startsWith(prefix) || !name.endsWith(extension)) return false;
     return /^[a-f0-9]{64}$/.test(name.slice(prefix.length, -extension.length));
-  }).length;
+  }).map(name => join(dirname(database), name));
+}
+function persistentRoomCount() {
+  return persistentRoomPaths().length;
+}
+function tableExists(db, name) {
+  return Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?").get(name));
+}
+function canReclaimOrphanDatabase(path, now) {
+  let db;
+  let reclaimable = false;
+  try {
+    db = new DatabaseSync(path);
+    if (tableExists(db, "relay_persistent_kv") && db.prepare("SELECT 1 FROM relay_persistent_kv LIMIT 1").get()) return false;
+    if (tableExists(db, "relay_persistent_alarm")) {
+      const alarm = db.prepare("SELECT alarm_at FROM relay_persistent_alarm WHERE id=1").get();
+      if (alarm && (!Number.isSafeInteger(alarm.alarm_at) || alarm.alarm_at > now)) return false;
+    }
+    const budget = new RoomBudget({ exec: (query, ...bindings) => db.prepare(query).all(...bindings) });
+    if (budget.deadlines(now).next !== null) return false;
+    budget.reconcile(new Set(), now);
+    const ledger = budget.describe(now);
+    reclaimable = ledger.natives.length === 0 && ledger.peers.length === 0;
+  } catch (_) {
+    reclaimable = false;
+  } finally {
+    try {
+      db?.close();
+    } catch (_) {
+      reclaimable = false;
+    }
+  }
+  return reclaimable;
+}
+function deleteDatabaseFiles(path) {
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    rmSync(path + suffix, { force: true });
+  }
+}
+function reclaimOrphanRoomDatabases() {
+  const active = new Set([...rooms.keys()].map(id => resolve(roomDatabase(id))));
+  const now = Date.now();
+  for (const path of persistentRoomPaths()) {
+    if (active.has(resolve(path))) continue;
+    if (canReclaimOrphanDatabase(path, now)) deleteDatabaseFiles(path);
+  }
 }
 function roomHasState(room) {
   if (room.state.data.size) return true;
@@ -229,10 +276,7 @@ function newRoom(id) {
 }
 function deleteRoomDatabase(id) {
   if (database === ":memory:") return;
-  const path = roomDatabase(id);
-  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
-    rmSync(path + suffix, { force: true });
-  }
+  deleteDatabaseFiles(roomDatabase(id));
 }
 function releaseEmptyRoom(id, room) {
   if (room.closing || room.state.webSockets.length || roomHasState(room)) return;
@@ -261,8 +305,11 @@ function joinRoom(id, role, mux, ua, req, socket) {
     const path = roomDatabase(id);
     try {
       if (database !== ":memory:" && !existsSync(path) && persistentRoomCount() >= maxPersistentRooms) {
-        rejectUpgrade(socket, 429);
-        return;
+        reclaimOrphanRoomDatabases();
+        if (persistentRoomCount() >= maxPersistentRooms) {
+          rejectUpgrade(socket, 429);
+          return;
+        }
       }
     } catch (_) {
       rejectUpgrade(socket, 503);

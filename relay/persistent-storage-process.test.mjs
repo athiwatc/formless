@@ -7,7 +7,10 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { b64u } from "./push.mjs";
+import { RoomBudget } from "./room-budget.mjs";
+import { PersistentStorage } from "./persistent-storage.mjs";
 import { deadline, deferred, endpoints, EndpointPeer, server } from "./test-bounded-wire.mjs";
+import { LIMITS } from "./web/transport.mjs";
 
 const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
 const roomDatabase = (database, room) => {
@@ -20,8 +23,21 @@ async function waitForMissing(path) {
     while (existsSync(path) || existsSync(`${path}-wal`) || existsSync(`${path}-shm`)) await delay(10);
   })(), "empty room database cleanup", 5000);
 }
+async function createOrphanRoomDatabase(path, deadlineAt) {
+  const storage = new PersistentStorage(() => {}, path);
+  try {
+    const budget = new RoomBudget(storage.sql);
+    const now = deadlineAt - LIMITS.handshakeMs;
+    const sid = "1".repeat(32);
+    const generation = "2".repeat(32);
+    budget.addNative({ sid, g: generation, role: "client" }, now);
+    budget.addPeer(sid, null, { cid: "00000000-0000-4000-8000-000000000001", g: generation }, now);
+  } finally {
+    await storage.close();
+  }
+}
 
-test("persists valid subscriptions across Node restarts without sharing rooms", { timeout: 30000 }, async t => {
+test("preserves valid subscriptions across Node restarts and room-cap cleanup", { timeout: 30000 }, async t => {
   const directory = mkdtempSync(join(tmpdir(), "formless-relay-process-"));
   t.after(() => rmSync(directory, { recursive: true, force: true }));
   const database = join(directory, "relay.sqlite");
@@ -69,7 +85,7 @@ test("persists valid subscriptions across Node restarts without sharing rooms", 
   const one = Uint8Array.from({ length: 32 }, (_, i) => i);
   const two = Uint8Array.from({ length: 32 }, (_, i) => i + 1);
 
-  let relay = await server({ env, allowLocalPush: true, database, roomKey: one });
+  let relay = await server({ env, allowLocalPush: true, database, roomKey: one, maxPersistentRooms: 2 });
   try {
     await subscribe(relay, {
       endpoint: endpoint("/push/one"),
@@ -79,24 +95,25 @@ test("persists valid subscriptions across Node restarts without sharing rooms", 
     await relay.close();
   }
 
-  relay = await server({ env, allowLocalPush: true, database, roomKey: two });
+  relay = await server({ env, allowLocalPush: true, database, roomKey: two, maxPersistentRooms: 2 });
   try {
     await subscribe(relay, {
       endpoint: endpoint("/push/two"),
       keys: { p256dh: publicKey, auth: b64u(crypto.getRandomValues(new Uint8Array(16))) },
     });
+    await assert.rejects(relay.openRoom("e".repeat(32), "client"), /upgrade status 429/);
   } finally {
     await relay.close();
   }
 
-  relay = await server({ env, allowLocalPush: true, database, roomKey: one });
+  relay = await server({ env, allowLocalPush: true, database, roomKey: one, maxPersistentRooms: 2 });
   try {
     await pushOnce(relay, "/push/one");
   } finally {
     await relay.close();
   }
 
-  relay = await server({ env, allowLocalPush: true, database, roomKey: two });
+  relay = await server({ env, allowLocalPush: true, database, roomKey: two, maxPersistentRooms: 2 });
   try {
     await pushOnce(relay, "/push/two");
   } finally {
@@ -130,4 +147,35 @@ test("bounds persistent room admission and removes empty room databases", { time
   assert.ok(existsSync(secondDatabase));
   secondPeer.terminate();
   await waitForMissing(secondDatabase);
+});
+
+test("reclaims an expired orphan room at capacity after a Node restart", { timeout: 20000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), "formless-relay-orphan-room-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const database = join(directory, "relay.sqlite");
+  const orphanRoom = "c".repeat(32);
+  const freshRoom = "d".repeat(32);
+  const orphanDatabase = roomDatabase(database, orphanRoom);
+  const firstRelay = await server({ database, maxPersistentRooms: 1 });
+  const expiresAt = Date.now() + 5000;
+  try {
+    await createOrphanRoomDatabase(orphanDatabase, expiresAt);
+  } finally {
+    await firstRelay.close();
+  }
+  assert.ok(existsSync(orphanDatabase));
+
+  const relay = await server({ database, maxPersistentRooms: 1 });
+  t.after(() => relay.close());
+  assert.ok(existsSync(orphanDatabase));
+  await assert.rejects(relay.openRoom(freshRoom, "client"), /upgrade status 429/);
+  assert.ok(existsSync(orphanDatabase), "unexpired transport state keeps its room database");
+
+  await delay(Math.max(0, expiresAt - Date.now() + 50));
+  const freshPeer = await relay.openRoom(freshRoom, "client");
+  const freshBrowser = new EndpointPeer(freshPeer, "client");
+  await freshBrowser.waitFor(() => freshBrowser.cid);
+  await freshBrowser.settled();
+  assert.equal(existsSync(orphanDatabase), false);
+  assert.ok(existsSync(roomDatabase(database, freshRoom)));
 });
