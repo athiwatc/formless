@@ -62,7 +62,7 @@ def install_fixture(page, mobile):
         filler.style.height='1200px';filler.textContent='Long transcript content for vertical scrolling.';
         message.querySelector('.bubble').append(filler);
       }
-      const codeText="const fixture = 'copied'; "+"x".repeat(160);
+      const codeText=mobile?"const fixture = 'copied'; "+"x".repeat(160):"const fixture = 'copied';";
       window.__touchCode=codeText;
       const samples=document.createElement('div');samples.id='touch-controls';
       samples.innerHTML='<button class="btn small" id="touch-small" type="button">Small</button>'+
