@@ -320,6 +320,43 @@ fn parse_time(t: &str) -> Option<(u32, u32)> {
     (h < 24 && m < 60).then_some((h, m))
 }
 
+fn resolve_schedule_time(
+    daypart: Option<&str>,
+    time_text: Option<&str>,
+) -> Result<(u32, u32, Option<String>)> {
+    let time = time_text
+        .map(|text| parse_time(text).ok_or_else(|| anyhow!("time: invalid clock time '{text}'")))
+        .transpose()?;
+    match (daypart, time_text, time) {
+        (Some(head), Some(suffix), Some(_))
+            if matches!(suffix, "morning" | "evening" | "night") && head != suffix =>
+        {
+            bail!("time: conflicting dayparts '{head}' and '{suffix}'")
+        }
+        (_, Some(suffix), Some((hour, minute)))
+            if matches!(suffix, "morning" | "evening" | "night") =>
+        {
+            Ok((
+                hour,
+                minute,
+                Some(format!("{suffix} means {hour:02}:{minute:02}")),
+            ))
+        }
+        (_, Some(_), Some((hour, minute))) => Ok((hour, minute, None)),
+        (Some(part), None, None) => {
+            let (hour, minute) =
+                parse_time(part).ok_or_else(|| anyhow!("time: invalid daypart '{part}'"))?;
+            Ok((
+                hour,
+                minute,
+                Some(format!("{part} means {hour:02}:{minute:02}")),
+            ))
+        }
+        (None, None, None) => Ok((0, 0, Some("no time specified; using 00:00".to_string()))),
+        _ => unreachable!("parsed schedule time must match its source text"),
+    }
+}
+
 fn natural_to_cron(s: &str) -> Option<Result<ParsedSchedule>> {
     let lower = s.to_lowercase();
     let lower = lower.trim().trim_end_matches('.');
@@ -329,13 +366,6 @@ fn natural_to_cron(s: &str) -> Option<Result<ParsedSchedule>> {
     let (head, time_text) = match lower.rsplit_once(" at ") {
         Some((h, t)) => (h.trim(), Some(t.trim())),
         None => (lower, None),
-    };
-    let time = match time_text {
-        Some(t) => match parse_time(t) {
-            Some(time) => Some(time),
-            None => return Some(Err(anyhow!("time: invalid clock time '{t}'"))),
-        },
-        None => None,
     };
     let mut head = head.strip_prefix("every ").unwrap_or(head).trim();
     let daypart = ["morning", "evening", "night"].into_iter().find(|part| {
@@ -347,21 +377,13 @@ fn natural_to_cron(s: &str) -> Option<Result<ParsedSchedule>> {
     if let Some(part) = daypart {
         head = head.strip_suffix(part).unwrap_or(head).trim_end();
     }
+    let (h, m, time_assumption) = match resolve_schedule_time(daypart, time_text) {
+        Ok(time) => time,
+        Err(error) => return Some(Err(error)),
+    };
     if head == "week on" {
         return Some(Err(anyhow!("day: specify a weekday after 'week on'")));
     }
-    let (h, m) = time
-        .or_else(|| daypart.and_then(parse_time))
-        .unwrap_or((0, 0));
-    let time_assumption = if time_text.is_some() {
-        time_text
-            .filter(|t| matches!(*t, "morning" | "evening" | "night"))
-            .map(|t| format!("{t} means {:02}:{:02}", h, m))
-    } else if let Some(part) = daypart {
-        Some(format!("{part} means {:02}:{:02}", h, m))
-    } else {
-        Some("no time specified; using 00:00".to_string())
-    };
     if head.is_empty() && daypart.is_some() {
         return Some(Ok(ParsedSchedule {
             cron: format!("{m} {h} * * *"),

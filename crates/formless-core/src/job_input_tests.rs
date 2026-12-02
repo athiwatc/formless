@@ -171,6 +171,7 @@ fn natural_schedules_cover_intervals_ranges_dayparts_and_component_errors() {
         ("2 weeks", "interval"),
         ("daily at 25:00", "time"),
         ("every Monday morning at 25:00", "time"),
+        ("every Monday morning at evening", "time"),
         ("every Monday to Blursday", "day"),
         ("every 60 minutes at noon", "interval"),
     ] {
