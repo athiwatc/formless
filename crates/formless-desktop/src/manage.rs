@@ -10,7 +10,7 @@ pub struct JobSchedulePreview {
     pub prompt: String,
     pub schedule: String,
     pub cron: String,
-    pub assumptions: Vec<String>,
+    pub assumptions: Option<Vec<String>>,
     pub next: Vec<String>,
 }
 
@@ -36,11 +36,16 @@ impl JobSchedulePreview {
                 })
                 .collect()
         };
+        let assumptions = if value.get("assumptions").is_some() {
+            Some(strings("assumptions")?)
+        } else {
+            None
+        };
         Ok(Self {
             prompt,
             schedule,
             cron,
-            assumptions: strings("assumptions")?,
+            assumptions,
             next: strings("next")?,
         })
     }
@@ -54,10 +59,10 @@ impl JobSchedulePreview {
             "Original schedule: {}\nResolved cron: {}\nAssumptions: {}\nNext runs: {}",
             self.schedule,
             self.cron,
-            if self.assumptions.is_empty() {
-                "none".to_string()
-            } else {
-                self.assumptions.join("; ")
+            match self.assumptions.as_deref() {
+                None => "not reported by daemon".to_string(),
+                Some([]) => "none".to_string(),
+                Some(assumptions) => assumptions.join("; "),
             },
             if self.next.is_empty() {
                 "none projected".to_string()
@@ -480,5 +485,33 @@ mod tests {
             serde_json::json!({"assumptions":[],"next":[]})
         )
         .is_err());
+    }
+
+    #[test]
+    fn schedule_preview_accepts_missing_assumptions_as_unreported() {
+        let preview = JobSchedulePreview::from_response(
+            "task".into(),
+            "daily".into(),
+            serde_json::json!({
+                "cron":"0 0 * * *",
+                "next":[]
+            }),
+        )
+        .unwrap();
+        assert!(preview
+            .details()
+            .contains("Assumptions: not reported by daemon"));
+
+        let preview = JobSchedulePreview::from_response(
+            "task".into(),
+            "daily".into(),
+            serde_json::json!({
+                "cron":"0 0 * * *",
+                "assumptions":[],
+                "next":[]
+            }),
+        )
+        .unwrap();
+        assert!(preview.details().contains("Assumptions: none"));
     }
 }
