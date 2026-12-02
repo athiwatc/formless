@@ -544,6 +544,105 @@ async fn streamable_http_servers_work() {
 }
 
 #[tokio::test]
+async fn streamable_http_idle_reaping_preserves_a_long_running_call() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        body::Body,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Json, Router,
+    };
+    use tokio::sync::Notify;
+    use tokio::time::{sleep, timeout, Duration};
+
+    let body_started = std::sync::Arc::new(Notify::new());
+    let release_body = std::sync::Arc::new(Notify::new());
+    let post_body_started = body_started.clone();
+    let post_release_body = release_body.clone();
+    let app = Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap, Json(msg): Json<Value>| {
+            let body_started = post_body_started.clone();
+            let release_body = post_release_body.clone();
+            async move {
+                let method = msg["method"].as_str().unwrap_or_default();
+                if method == "initialize" {
+                    let reply = answer(&msg["id"], method, &msg["params"]);
+                    return ([("mcp-session-id", "sess-idle")], Json(reply)).into_response();
+                }
+                if method == "notifications/initialized" {
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                if method == "tools/call" {
+                    assert_eq!(
+                        headers.get("mcp-session-id").and_then(|v| v.to_str().ok()),
+                        Some("sess-idle")
+                    );
+                    body_started.notify_one();
+                    let reply = answer(&msg["id"], method, &msg["params"]).to_string();
+                    let body = futures_util::stream::once(async move {
+                        release_body.notified().await;
+                        Ok::<_, std::io::Error>(reply)
+                    });
+                    return (
+                        [
+                            ("content-type", "application/json"),
+                            ("mcp-session-id", "sess-idle"),
+                        ],
+                        Body::from_stream(body),
+                    )
+                        .into_response();
+                }
+                StatusCode::ACCEPTED.into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = McpCfg {
+        servers: [(
+            "web".to_string(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let paths = temp_paths("mcp-http-active-reap");
+    let manager = Manager::default();
+    let connection = manager.connection(&paths, &cfg, "web").await.unwrap();
+    let request_connection = connection.clone();
+    let request = tokio::spawn(async move {
+        request_connection
+            .request(
+                "tools/call",
+                json!({"name":"echo", "arguments":{"text":"slow"}}),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(2), body_started.notified())
+        .await
+        .expect("the server is holding the response body open");
+    sleep(Duration::from_millis(1200)).await;
+    manager.reap_idle(1).await;
+    release_body.notify_one();
+    request.await.unwrap().unwrap();
+    let remained_alive = connection.is_alive();
+    manager.stop("web").await;
+    server.abort();
+
+    assert!(
+        remained_alive,
+        "idle reaping must preserve an active request"
+    );
+}
+
+#[tokio::test]
 async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
     let _env = credential_env::EnvGuard::isolated();
     use axum::{

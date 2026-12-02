@@ -185,8 +185,20 @@ pub struct Connection {
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
     last_used: AtomicU64,
+    active_requests: StdMutex<usize>,
     /// Set when the server announces `notifications/tools/list_changed`.
     pub tools_changed: Arc<AtomicBool>,
+}
+
+struct ActiveRequest(Arc<Connection>);
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        let mut active_requests = self.0.active_requests.locked();
+        debug_assert!(*active_requests > 0);
+        *active_requests -= 1;
+        self.0.last_used.store(now_secs(), Ordering::SeqCst);
+    }
 }
 
 fn initialize_params() -> Value {
@@ -296,6 +308,7 @@ impl Connection {
             next_id: AtomicU64::new(1),
             alive,
             last_used: AtomicU64::new(now_secs()),
+            active_requests: StdMutex::new(0),
             tools_changed: changed,
         })
     }
@@ -456,6 +469,31 @@ impl Connection {
 
     pub fn is_alive(&self) -> bool {
         self.alive.load(Ordering::SeqCst)
+    }
+
+    fn begin_request(self: &Arc<Self>) -> Result<ActiveRequest> {
+        let mut active_requests = self.active_requests.locked();
+        if !self.is_alive() {
+            return Err(anyhow!("MCP server is not running"));
+        }
+        *active_requests += 1;
+        self.last_used.store(now_secs(), Ordering::SeqCst);
+        drop(active_requests);
+        Ok(ActiveRequest(self.clone()))
+    }
+
+    fn should_reap_idle(&self, now: u64, idle_secs: u64) -> bool {
+        let active_requests = self.active_requests.locked();
+        if !self.is_alive() {
+            return true;
+        }
+        if *active_requests > 0
+            || now.saturating_sub(self.last_used.load(Ordering::SeqCst)) < idle_secs
+        {
+            return false;
+        }
+        self.alive.store(false, Ordering::SeqCst);
+        true
     }
 
     /// Send a message whose answer (if any) arrives through `route`.
@@ -722,10 +760,7 @@ impl Connection {
     /// Send a request and wait for its answer. Dropping the future (the
     /// call was cancelled) tells the server with `notifications/cancelled`.
     pub async fn request(self: &Arc<Self>, method: &str, params: Value) -> Result<Value> {
-        if !self.is_alive() {
-            return Err(anyhow!("MCP server is not running"));
-        }
-        self.last_used.store(now_secs(), Ordering::SeqCst);
+        let _activity = self.begin_request()?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         struct CancelOnDrop(Option<(Arc<Connection>, u64)>);
         impl Drop for CancelOnDrop {
@@ -992,8 +1027,7 @@ impl Manager {
     pub async fn reap_idle(&self, idle_secs: u64) {
         let now = now_secs();
         self.conns.lock().await.retain(|_, c| {
-            let keep =
-                c.is_alive() && now.saturating_sub(c.last_used.load(Ordering::SeqCst)) < idle_secs;
+            let keep = !c.should_reap_idle(now, idle_secs);
             if !keep {
                 c.stop();
             }
