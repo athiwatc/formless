@@ -265,6 +265,69 @@ async fn replacing_or_removing_a_server_revokes_approval_and_disabled_replacemen
 }
 
 #[tokio::test]
+async fn importing_disabled_case_variant_preserves_other_servers_tools() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, daemon, project) = fixture(&env);
+    let file = project.join(".cursor/mcp.json");
+    std::fs::write(
+        &file,
+        json!({"mcpServers":{"foo":{"command":"disabled-fixture-command"}}}).to_string(),
+    )
+    .unwrap();
+
+    let mut config = Config::load_file_only(&paths).unwrap();
+    config.mcp.servers.insert(
+        "Foo".into(),
+        serde_json::from_value(json!({"command":"enabled-fixture-command"})).unwrap(),
+    );
+    config.save(&paths).unwrap();
+
+    let tool_name = formless_core::mcp::registry_name("Foo", "retained_tool");
+    let store = Store::open(&paths.db_file()).unwrap();
+    sync_registry(
+        &store,
+        "Foo",
+        &[McpTool {
+            name: "retained_tool".into(),
+            description: "synthetic enabled-server tool".into(),
+            input_schema: json!({"type":"object", "properties":{}}),
+            annotations: json!({}),
+        }],
+    )
+    .unwrap();
+    assert!(store
+        .list_tools(false)
+        .unwrap()
+        .iter()
+        .any(|tool| tool.name == tool_name));
+    drop(store);
+
+    let candidate = candidate(&daemon, &project, "foo").await;
+    let imported = daemon
+        .handle(Request::ImportMcpCandidate {
+            candidate_id: candidate["candidate_id"].as_str().unwrap().into(),
+            skip_secrets: true,
+            allow_unresolved: false,
+            replace: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(imported["added"], "foo");
+
+    let config = Config::load_file_only(&paths).unwrap();
+    assert!(!config.mcp.servers["Foo"].disabled);
+    assert!(config.mcp.servers["foo"].disabled);
+    let store = Store::open(&paths.db_file()).unwrap();
+    assert!(store
+        .list_tools(false)
+        .unwrap()
+        .iter()
+        .any(|tool| tool.name == tool_name && !tool.retired));
+    drop(store);
+    release(&env, &paths, daemon).await;
+}
+
+#[tokio::test]
 async fn unresolved_placeholders_require_an_explicit_import_confirmation() {
     let env = credential_env::EnvGuard::isolated();
     let (paths, daemon, project) = fixture(&env);
