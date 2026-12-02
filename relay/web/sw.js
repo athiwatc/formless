@@ -102,6 +102,37 @@ self.addEventListener("fetch", (e) => {
 
 // Web Push (opt-in, SPEC §12): pushes carry no Session ID, so clicks can only
 // focus a pending item already available in the app.
+async function restoreRotatedPushSubscription(event) {
+  let subscription = event.newSubscription;
+  if (!subscription) {
+    const current = await self.registration.pushManager.getSubscription();
+    if (current && (!event.oldSubscription || current.endpoint !== event.oldSubscription.endpoint)) {
+      subscription = current;
+    } else {
+      if (current) await current.unsubscribe();
+      const response = await fetch(new URL("push/key", self.registration.scope));
+      if (!response.ok) return;
+      const { key } = await response.json();
+      const decoded = atob(key.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((key.length + 3) % 4));
+      const applicationServerKey = Uint8Array.from(decoded, character => character.charCodeAt(0));
+      subscription = await self.registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey,
+      });
+    }
+  }
+  if (!subscription) return;
+  const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
+  for (const client of clients) {
+    if (client.type === "window" && new URL(client.url).origin === location.origin) {
+      client.postMessage({ type: "formless-push-subscription-changed" });
+    }
+  }
+}
+self.addEventListener("pushsubscriptionchange", event => {
+  event.waitUntil(restoreRotatedPushSubscription(event).catch(() => {}));
+});
+
 self.addEventListener("push", (e) => {
   e.waitUntil(self.registration.showNotification("Formless", {
     body: "An approval or a question is waiting for you.",

@@ -3049,7 +3049,7 @@ test('relay reconnect registers only existing push opt-in on the current authent
   const current=c.restorePushSubscription(ws);
   registration.resolve({pushManager:{getSubscription:async()=>subscription}});
   await current;
-  assert.deepEqual(frames,[{relay:'push_subscribe',sub:{endpoint:'https://push.example/private'}}]);
+  assert.deepEqual(frames,[{relay:'push_subscribe',sub:{endpoint:'https://push.example/private'},errorAck:'push_error'}]);
   c.S.pushRegistration.finish(ws);
   for(const change of ['socket','room','channel']){
     const held=deferred();c.navigator.serviceWorker.getRegistration=()=>held.promise;
@@ -3062,6 +3062,33 @@ test('relay reconnect registers only existing push opt-in on the current authent
   c.navigator.serviceWorker.getRegistration=async()=>({pushManager:{getSubscription:async()=>null}});
   Object.assign(c.S,{ws,room:'new-v3-room',channel:{},daemonOnline:true});
   await c.restorePushSubscription(ws);assert.equal(frames.length,1,'no existing opt-in creates no subscription');
+});
+
+test('a rotated subscription waits for and follows an outstanding relay acknowledgement', async () => {
+  const old = { endpoint: 'https://fcm.googleapis.com/old-token', toJSON: () => ({ endpoint: 'https://fcm.googleapis.com/old-token' }) };
+  const rotated = { endpoint: 'https://fcm.googleapis.com/new-token', toJSON: () => ({ endpoint: 'https://fcm.googleapis.com/new-token' }) };
+  let current = old;
+  const frames = [];
+  const c = setup(['restorePushSubscription', 'registerRelayPush', 'boundedPushCleanup'], {
+    navigator: { serviceWorker: { getRegistration: async () => ({ pushManager: { getSubscription: async () => current } }) } },
+  });
+  const ws = {
+    readyState: 1,
+    addEventListener() {},
+    removeEventListener() {},
+    send: frame => frames.push(JSON.parse(frame)),
+  };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+  await c.restorePushSubscription(ws);
+  const first = c.S.pushRegistration;
+  current = rotated;
+  const restore = c.restorePushSubscription(ws);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(frames.length, 1);
+  first.finish(ws, 'accepted');
+  await restore;
+  assert.deepEqual(frames.map(frame => frame.sub.endpoint), [old.endpoint, rotated.endpoint]);
 });
 
 test('relay reconnect skips a refused endpoint and a successful manual retry clears the refusal', async () => {
@@ -3094,8 +3121,90 @@ test('relay reconnect skips a refused endpoint and a successful manual retry cle
   assert.equal(frames.length, 2);
   c.S.pushRegistration.finish(reconnect, 'accepted');
   assert.equal(c.S.pushRefusal, null);
+  assert.equal(c.S.pushAcknowledged.room, 'room');
+  assert.equal(c.S.pushAcknowledged.endpoint, endpoint);
   await c.restorePushSubscription(reconnect);
   assert.equal(frames.length, 3);
+});
+
+test('Settings waits for relay acknowledgement and shows each test push result', async () => {
+  const endpoint = 'https://fcm.googleapis.com/private-token';
+  const subscription = { endpoint };
+  const h = (tag, attrs, ...children) => ({
+    tag, attrs, children,
+    replaceChildren(...next) { this.children = next; },
+  });
+  const c = setup(['pushControl', 'pushTestResultText'], {
+    navigator: { serviceWorker: { getRegistration: async () => ({ pushManager: { getSubscription: async () => subscription } }) } },
+    window: { PushManager: function PushManager() {}, Notification: function Notification() {} },
+    Notification: function Notification() {},
+    h,
+  });
+  Object.assign(c.S, {
+    room: 'room',
+    ws: { readyState: 1 },
+    pushTestResult: { room: 'room', response: { state: 'ok', subscriptions: [
+      { device: 1, service: 'fcm.googleapis.com', outcome: 'delivered', status: 201 },
+      { device: 2, service: 'updates.push.services.mozilla.com', outcome: 'rejected', status: 401 },
+    ] } },
+  });
+  const plain = node => typeof node === 'string' ? node : (node?.children || []).map(plain).join(' ');
+  const render = async () => {
+    const box = c.pushControl();
+    await new Promise(resolve => setImmediate(resolve));
+    return plain(box);
+  };
+
+  const waiting = await render();
+  assert.match(waiting, /not confirmed/);
+  assert.doesNotMatch(waiting, /Send test notification/);
+  c.S.pushAcknowledged = { room: 'room', endpoint };
+  const enabled = await render();
+  assert.match(enabled, /on/);
+  assert.match(enabled, /Send test notification/);
+  assert.match(enabled, /device 1: accepted \(HTTP 201\)/);
+  assert.match(enabled, /device 2: rejected \(HTTP 401\)/);
+});
+
+test('Settings test push requests require an acknowledged subscription and retain relay results', () => {
+  const frames = [], listeners = {};
+  const ws = {
+    readyState: 1,
+    addEventListener: (type, handler) => { listeners[type] = handler; },
+    removeEventListener: type => { delete listeners[type]; },
+    send: frame => frames.push(JSON.parse(frame)),
+  };
+  const toasts = [];
+  const c = setup(['pushTest', 'finishPushTest'], {
+    crypto: webcrypto,
+    PUSH_TEST_TIMEOUT_MS: 45000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    toast: message => toasts.push(message),
+  });
+  Object.assign(c.S, { ws, room: 'room', relayReady: true });
+  c.pushTest({ endpoint: 'https://fcm.googleapis.com/private-token' });
+  assert.equal(frames.length, 0);
+  assert.match(toasts[0], /Wait for the relay to confirm/);
+
+  c.S.pushAcknowledged = { room: 'room', endpoint: 'https://fcm.googleapis.com/private-token' };
+  c.pushTest({ endpoint: 'https://fcm.googleapis.com/private-token' });
+  assert.deepEqual(frames.map(frame => frame.relay), ['push_test']);
+  const id = frames[0].id;
+  c.finishPushTest(ws, id, { state: 'ok', subscriptions: [{ device: 1, service: 'fcm.googleapis.com', outcome: 'delivered', status: 201 }] });
+  assert.equal(c.S.pushTest, null);
+  assert.equal(c.S.pushTestResult.response.subscriptions[0].status, 201);
+  assert.equal(listeners.close, undefined);
+});
+
+test('service worker subscription rotation registers through the current relay session', () => {
+  const registered = [], ws = { readyState: 1 };
+  const c = setup(['handleServiceWorkerMessage'], {
+    restorePushSubscription: current => registered.push(current),
+  });
+  c.S.ws = ws;
+  c.handleServiceWorkerMessage({ data: { type: 'formless-push-subscription-changed' } });
+  assert.deepEqual(registered, [ws]);
 });
 
 test('Session selection pruning retains filter-hidden IDs and removes missing IDs', () => {

@@ -124,6 +124,40 @@ test("installed app shortcuts route to Main Chat and approvals", () => {
   ]);
 });
 
+test("subscription rotation restores the relay subscription and notifies open app tabs", async () => {
+  const messages = [], subscribed = [];
+  const old = { endpoint: "https://fcm.googleapis.com/old-token", unsubscribe: async () => true };
+  const registration = {
+    scope: "https://formless.example/",
+    pushManager: {
+      getSubscription: async () => old,
+      subscribe: async options => { subscribed.push(options); return { endpoint: "https://fcm.googleapis.com/new-token" }; },
+    },
+  };
+  const local = { type: "window", url: "https://formless.example/", postMessage: message => messages.push(message) };
+  const foreign = { type: "window", url: "https://other.example/", postMessage: () => assert.fail("foreign tabs must not receive relay state") };
+  const listeners = workerListeners({
+    self: { registration, clients: { matchAll: async () => [local, foreign] } },
+    fetch: async url => {
+      assert.equal(String(url), "https://formless.example/push/key");
+      return { ok: true, json: async () => ({ key: "AQID" }) };
+    },
+    atob,
+  });
+  let lifetime;
+  listeners.pushsubscriptionchange({
+    oldSubscription: old,
+    newSubscription: null,
+    waitUntil: promise => { lifetime = promise; },
+  });
+  await lifetime;
+  assert.equal(subscribed.length, 1);
+  assert.equal(subscribed[0].userVisibleOnly, true);
+  assert.deepEqual([...subscribed[0].applicationServerKey], [1, 2, 3]);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].type, "formless-push-subscription-changed");
+});
+
 test("generic waiting notifications focus the pending item or launch its focus route", async () => {
   const messages = [];
   let focused = 0, opened;
