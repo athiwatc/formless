@@ -11543,10 +11543,12 @@
       const i = list.findIndex((t) => t.id === S.selectedTool);
       selectTool(list[Math.max(0, Math.min(list.length - 1, (i < 0 ? 0 : i + delta)))].id);
     } else {
-      const list = S.sessions;
-      if (!list.length) return;
-      const i = list.findIndex((s) => s.id === S.current);
-      openSession(list[Math.max(0, Math.min(list.length - 1, (i < 0 ? 0 : i + delta)))].id);
+      const ids = S.sessionSortByName
+        ? Array.from($("sessions").querySelectorAll("[data-session-id]"), (row) => row.dataset.sessionId)
+        : S.sessions.map((s) => s.id);
+      if (!ids.length) return;
+      const i = ids.indexOf(S.current);
+      openSession(ids[Math.max(0, Math.min(ids.length - 1, (i < 0 ? 0 : i + delta)))]);
     }
   }
   const SHORTCUTS = [

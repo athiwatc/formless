@@ -40,7 +40,7 @@ def expose(route):
     hooks = r'''
     const fixture1040={S,h,renderAll,uiLang,uiLocale,uiFormat,uiFixed,uiMoney,clock,relTime,onEvent,viewportVariable,next:'auto',calls:[]};
     request=async req=>{
-      fixture1040.calls.push(req.type);
+      fixture1040.calls.push(req);
       if(req.type==='get_settings')return {tui:{language:fixture1040.next,animations:false},provider:{model:'fixture'},limits:{}};
       return null;
     };
@@ -125,6 +125,7 @@ def run_engine(p, engine, url, out):
             assert_locale(page, effective, f'{engine} {native}/{zone} setting={setting}')
         page.evaluate(r'''([stamp,names])=>{
           const d=__locale1040;
+          d.S.current='0';
           d.S.sessions=names.map((name,id)=>({name,id:String(id),updated_at:stamp}));
           d.renderAll();
         }''', [STAMP, LOCALE_FIXTURE['names']])
@@ -140,6 +141,14 @@ def run_engine(p, engine, url, out):
         assert_locale(page, changed, engine+' Auto languagechange')
         check(rows.evaluate_all('(nodes)=>nodes.map(node=>Number(node.dataset.sessionId))') ==
               LOCALE_FIXTURE['locales'][changed]['order'], engine+' live name order '+changed)
+        for key, target in [('k', '3'), ('j', '0')]:
+            page.keyboard.press(key)
+            opened = page.evaluate('()=>__locale1040.calls.filter(req=>req.type==="get_session").at(-1)?.id')
+            check(opened == target, f'{engine} {key} opens the adjacent Session in live name order')
+        sorter.click()
+        page.keyboard.press('j')
+        opened = page.evaluate('()=>__locale1040.calls.filter(req=>req.type==="get_session").at(-1)?.id')
+        check(opened == '1', engine+' j follows recent order when name sorting is off')
         out.mkdir(parents=True, exist_ok=True)
         page.screenshot(path=str(out / f'{native}.png'))
         check(not errors, engine+' no page errors '+repr(errors))
