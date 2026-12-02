@@ -1545,6 +1545,25 @@ impl State {
         self.observe_capability(format!("fs:{access}:{}", root.to_string_lossy()));
     }
 
+    fn observe_process_cwd(&self, path: &Path) {
+        if let Some((access, root)) = self
+            .caps
+            .fs_read
+            .iter()
+            .map(|root| ("read", root))
+            .chain(self.caps.fs_write.iter().map(|root| ("write", root)))
+            .filter_map(|(access, root)| {
+                caps::canonical_path(root)
+                    .ok()
+                    .map(|canonical| (access, canonical))
+            })
+            .filter(|(_, root)| path.starts_with(root))
+            .max_by_key(|(_, root)| root.components().count())
+        {
+            self.observe_capability(format!("fs:{access}:{}", root.to_string_lossy()));
+        }
+    }
+
     fn capability_evidence(&self) -> (Vec<String>, bool) {
         self.capability_evidence.snapshot()
     }
@@ -2872,6 +2891,7 @@ impl State {
             )));
         }
         self.guard_read(raw, &canonical, "process working directory")?;
+        self.observe_process_cwd(&canonical);
         Ok(canonical)
     }
 
@@ -5372,6 +5392,44 @@ mod tests {
             .exercised_capabilities
             .iter()
             .any(|scope| scope == "env:LANG"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn process_working_directory_records_the_grant_that_contains_it() {
+        struct TempDir(PathBuf);
+        impl Drop for TempDir {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        for access in ["read", "write"] {
+            let dir = TempDir(
+                std::env::temp_dir().join(format!("fl-process-cwd-{}", uuid::Uuid::new_v4())),
+            );
+            std::fs::create_dir_all(&dir.0).unwrap();
+            let root = dir.0.canonicalize().unwrap();
+            let expected = format!("fs:{access}:{}", root.display());
+            let mut request =
+                live("function run(i) { return process.run('true', [], {cwd: i.cwd}).code; }");
+            request.input = json!({"cwd": root.to_string_lossy()});
+            request.caps =
+                Capabilities::parse(&["process".into(), format!("fs:{access}:{}", root.display())])
+                    .unwrap();
+
+            let outcome = execute(&request, Arc::new(NoHostOps)).unwrap();
+            assert_eq!(outcome.output, 0);
+            assert!(outcome.exercised_capabilities.contains(&expected));
+            assert_eq!(
+                outcome
+                    .exercised_capabilities
+                    .iter()
+                    .filter(|scope| scope.starts_with("fs:"))
+                    .count(),
+                1
+            );
+        }
     }
 
     #[test]
