@@ -10468,7 +10468,9 @@ mod native_cost_basis_tests {
         let rows = store.usage_rows(None, Some("reported")).unwrap().0;
         assert_eq!(
             rows.iter()
-                .map(|(p, m, i, o, c, w, r, u)| cfg.cost_of_known(p, m, *i, *o, *c, *w, *r, *u))
+                .map(|(p, m, i, o, c, w, r, u)| {
+                    cfg.cost_of_known_physical(p, m, *i, *o, *c, *w, *r, *u)
+                })
                 .sum::<Option<f64>>(),
             Some(20.25),
             "mixed estimated/reported groups preserve actual USD"
