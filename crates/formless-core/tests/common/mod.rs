@@ -71,6 +71,7 @@ impl EventWatcher {
                 sessions: Some(vec![session.to_owned()]),
                 deltas: true,
                 client: Some("agent-scenarios".into()),
+                can_decide_steps: false,
             },
         };
         self.writer

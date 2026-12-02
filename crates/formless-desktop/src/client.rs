@@ -1545,6 +1545,7 @@ impl Engine {
                 sessions: Some(sessions),
                 deltas: self.live_available && !self.reader.requested,
                 client: Some("Desktop".into()),
+                can_decide_steps: true,
             },
             Pending::Subscribe,
         );

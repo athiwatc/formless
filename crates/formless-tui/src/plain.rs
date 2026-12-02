@@ -624,21 +624,35 @@ enum Prompt {
         questions: Vec<Question>,
         answers: Vec<QuestionAnswer>,
     },
+    Step {
+        session_id: String,
+        id: String,
+        tool_name: String,
+        arguments: String,
+        index: usize,
+        count: usize,
+    },
 }
 
 /// Submission and application are distinct: an open prompt may have been
 /// cancelled or answered by another client before this request is processed.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Clone, Copy)]
 enum PendingReply {
     Approval(bool),
     Promotion,
     Question,
+    Step,
 }
 #[derive(Default)]
 struct ReplyAcks(HashMap<u64, PendingReply>);
 impl ReplyAcks {
     fn has_room(&self) -> bool {
         self.0.len() < 128
+    }
+    fn has_step(&self) -> bool {
+        self.0
+            .values()
+            .any(|reply| matches!(reply, PendingReply::Step))
     }
     fn insert(&mut self, request: u64, reply: PendingReply) {
         self.0.insert(request, reply);
@@ -655,18 +669,25 @@ impl ReplyAcks {
             PendingReply::Approval(_) => ("Approval decision", "resolved"),
             PendingReply::Promotion => ("Promotion decision", "resolved"),
             PendingReply::Question => ("Answer", "answered"),
+            PendingReply::Step => ("Step decision", "action"),
+        };
+        let accepted = if matches!(reply, PendingReply::Step) {
+            result.and_then(|v| v[field].as_str()).is_some()
+        } else {
+            result.and_then(|v| v[field].as_bool()) == Some(true)
         };
         Some(if !ok {
             format!(
                 "{kind} was not applied: {}",
                 display_text(error.unwrap_or("request failed"))
             )
-        } else if result.and_then(|v| v[field].as_bool()) == Some(true) {
+        } else if accepted {
             match reply {
                 PendingReply::Approval(true) => "Approved.".into(),
                 PendingReply::Approval(false) => "Denied.".into(),
                 PendingReply::Promotion => "Promotion decision accepted.".into(),
                 PendingReply::Question => "Answered.".into(),
+                PendingReply::Step => "Step decision accepted.".into(),
             }
         } else {
             format!("{kind} was not applied: the prompt was already closed, cancelled, or resolved elsewhere.")
@@ -700,8 +721,105 @@ fn remove_resolved_prompt(prompts: &mut VecDeque<Prompt>, ev: &Event) {
         (Prompt::Question { id, .. }, Event::UserQuestionClosed { question_id, .. }) => {
             id == question_id
         }
+        (Prompt::Step { id, .. }, Event::StepResolved { step_id, .. }) => id == step_id,
         _ => false,
     });
+}
+
+fn queue_step_prompt(
+    prompts: &mut VecDeque<Prompt>,
+    session_id: String,
+    id: String,
+    tool_name: String,
+    arguments: String,
+    index: usize,
+    count: usize,
+) -> bool {
+    if prompts
+        .iter()
+        .any(|prompt| matches!(prompt, Prompt::Step { id: existing, .. } if existing == &id))
+    {
+        return false;
+    }
+    prompts.push_back(Prompt::Step {
+        session_id,
+        id,
+        tool_name,
+        arguments,
+        index,
+        count,
+    });
+    true
+}
+
+fn restored_step_text(tool_name: &str, arguments: &str, index: usize, count: usize) -> String {
+    format!(
+        "Restored step {} of {}: Tool {tool_name} arguments (bounded preview): {arguments}. Type Enter or c to continue, e <JSON> to edit, s to skip, or a to run the rest.",
+        index + 1,
+        count
+    )
+}
+
+fn restore_step_prompts(
+    prompts: &mut VecDeque<Prompt>,
+    session_id: &str,
+    result: &serde_json::Value,
+) -> Vec<String> {
+    prompts.retain(|prompt| {
+        !matches!(prompt, Prompt::Step { session_id: existing, .. } if existing == session_id)
+    });
+    let mut restored = Vec::new();
+    if let Some(steps) = result["pending_steps"]["prompts"].as_array() {
+        for step in steps {
+            if step["session_id"].as_str() != Some(session_id) {
+                continue;
+            }
+            let Some(step_id) = step["step_id"].as_str() else {
+                continue;
+            };
+            let tool_name = step["tool_name"].as_str().unwrap_or("Tool").to_string();
+            let arguments = step["arguments_preview"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let index = step["index"].as_u64().unwrap_or_default() as usize;
+            let count = step["count"].as_u64().unwrap_or_default() as usize;
+            if queue_step_prompt(
+                prompts,
+                session_id.to_string(),
+                step_id.to_string(),
+                tool_name.clone(),
+                arguments.clone(),
+                index,
+                count,
+            ) {
+                restored.push(restored_step_text(&tool_name, &arguments, index, count));
+            }
+        }
+    }
+    restored
+}
+
+fn parse_step_reply(text: &str) -> Option<(String, Option<String>)> {
+    let text = text.trim();
+    if text.is_empty() || matches!(text, "c" | "continue") {
+        return Some(("continue".into(), None));
+    }
+    let mut parts = text.splitn(2, char::is_whitespace);
+    let command = parts.next()?;
+    let argument = parts.next().unwrap_or_default().trim();
+    match command {
+        "c" | "continue" if argument.is_empty() => Some(("continue".into(), None)),
+        "s" | "skip" if argument.is_empty() => Some(("skip".into(), None)),
+        "a" | "all" if argument.is_empty() => Some(("all".into(), None)),
+        "e" | "edit" => {
+            let value: serde_json::Value = serde_json::from_str(argument).ok()?;
+            value
+                .is_object()
+                .then(|| ("edit".into(), Some(argument.into())))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -779,6 +897,9 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
         {
             format!("{}Formless: {}", end_stream(streaming), message.content)
         }
+        Event::MessageAppended { message, .. } if message.role == "system-note" => {
+            format!("{}Note: {}", end_stream(streaming), message.content)
+        }
         // Scripted output is never silently wrong (#1096).
         Event::DeltasDropped { .. } => {
             eprintln!("\n[display fell behind: live text, reasoning or progress updates were skipped; final answers remain in the transcript; recorded usage and tool activity are refreshed when affected]");
@@ -790,6 +911,18 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
         Event::ToolCallFinished { tool_name, ok, .. } => format!(
             "Tool {}: {tool_name}{}.",
             if *ok { "finished" } else { "failed" }, call_label
+        ),
+        Event::StepPending {
+            tool_name,
+            arguments,
+            index,
+            count,
+            ..
+        } => format!(
+            "{}Step {} of {}: approve Tool {tool_name} with arguments {arguments}. Type Enter or c to continue, e <JSON> to edit, s to skip, or a to run the rest.",
+            end_stream(streaming),
+            index + 1,
+            count
         ),
         // A paused Run was already reported by RunPaused.
         Event::RunFinished { status, .. } if status == "paused" => return None,
@@ -997,6 +1130,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
         sessions: Some(vec![session.id.clone()]),
         deltas: true,
         client: Some("TUI (plain)".into()),
+        can_decide_steps: true,
     });
 
     let (line_tx, lines) = mpsc::channel::<String>();
@@ -1051,6 +1185,9 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                                 if std::mem::take(&mut streaming) {
                                     println!();
                                 }
+                                say(&text);
+                            }
+                            for text in restore_step_prompts(&mut prompts, &session.id, result) {
                                 say(&text);
                             }
                         }
@@ -1136,6 +1273,25 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                         answers: Vec::new(),
                     });
                 }
+                Event::StepPending {
+                    session_id,
+                    step_id,
+                    tool_name,
+                    arguments,
+                    index,
+                    count,
+                    ..
+                } => {
+                    queue_step_prompt(
+                        &mut prompts,
+                        session_id,
+                        step_id,
+                        tool_name,
+                        arguments,
+                        index,
+                        count,
+                    );
+                }
                 _ => {}
             }
         }
@@ -1148,6 +1304,23 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
         // A waiting approval or question takes the next line.
         if let Some(p) = prompts.front_mut() {
             match p {
+                Prompt::Step { id, .. } => {
+                    if reply_acks.has_step() {
+                        say("A step decision is still awaiting daemon confirmation.");
+                        continue;
+                    }
+                    let Some((action, arguments)) = parse_step_reply(&text) else {
+                        say("For a step, press Enter or type c to continue, e <JSON> to edit, s to skip, or a to run the rest.");
+                        continue;
+                    };
+                    let request = client.send(Request::StepDecision {
+                        step_id: id.clone(),
+                        action,
+                        arguments,
+                    });
+                    reply_acks.insert(request, PendingReply::Step);
+                    say("Step decision sent; awaiting daemon confirmation.");
+                }
                 Prompt::Approval { id, promotion } => {
                     let choice = text.to_lowercase();
                     let (approved, scope) = match choice.as_str() {
@@ -1312,10 +1485,12 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 session = s;
                 run_state = RunState::default();
                 feedback = PlainFeedback::default();
+                prompts.retain(|prompt| !matches!(prompt, Prompt::Step { .. }));
                 client.send(Request::Subscribe {
                     sessions: Some(vec![session.id.clone()]),
                     deltas: true,
                     client: Some("TUI (plain)".into()),
+                    can_decide_steps: true,
                 });
                 snapshots.insert(
                     client.send(Request::GetSession {
@@ -1348,10 +1523,12 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                         session = s.clone();
                         run_state = RunState::default();
                         feedback = PlainFeedback::default();
+                        prompts.retain(|prompt| !matches!(prompt, Prompt::Step { .. }));
                         client.send(Request::Subscribe {
                             sessions: Some(vec![session.id.clone()]),
                             deltas: true,
                             client: Some("TUI (plain)".into()),
+                            can_decide_steps: true,
                         });
                         snapshots.insert(
                             client.send(Request::GetSession {
@@ -1840,6 +2017,62 @@ mod tests {
             question_text(&q, 1, 2),
             "Question 1 of 2: Which db?\n  1. Postgres, relational\nType an option number or your own answer."
         );
+    }
+
+    #[test]
+    fn pending_steps_restore_for_the_selected_session_and_accept_plain_replies() {
+        let mut prompts = VecDeque::from([Prompt::Approval {
+            id: "approval".into(),
+            promotion: false,
+        }]);
+        let result = serde_json::json!({
+            "pending_steps": {"prompts": [
+                {
+                    "session_id": "other",
+                    "step_id": "other-step",
+                    "tool_name": "ignored",
+                    "arguments_preview": "{}",
+                    "index": 0,
+                    "count": 1
+                },
+                {
+                    "session_id": "selected",
+                    "step_id": "step-1",
+                    "tool_name": "fetch",
+                    "arguments_preview": "{\"query\":",
+                    "index": 1,
+                    "count": 3
+                }
+            ]}
+        });
+
+        let notices = restore_step_prompts(&mut prompts, "selected", &result);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("bounded preview"));
+        assert!(matches!(prompts.front(), Some(Prompt::Approval { .. })));
+        assert!(matches!(
+            prompts.back(),
+            Some(Prompt::Step {
+                session_id,
+                id,
+                tool_name,
+                arguments,
+                index: 1,
+                count: 3
+            }) if session_id == "selected"
+                && id == "step-1"
+                && tool_name == "fetch"
+                && arguments == "{\"query\":"
+        ));
+        assert_eq!(parse_step_reply(""), Some(("continue".into(), None)));
+        assert_eq!(parse_step_reply("s"), Some(("skip".into(), None)));
+        assert_eq!(parse_step_reply("a"), Some(("all".into(), None)));
+        assert_eq!(
+            parse_step_reply("e {\"query\":\"full\"}"),
+            Some(("edit".into(), Some("{\"query\":\"full\"}".into())))
+        );
+        assert_eq!(parse_step_reply("e []"), None);
+        assert_eq!(parse_step_reply("unknown"), None);
     }
 }
 

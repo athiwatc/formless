@@ -1339,6 +1339,7 @@ struct PendingStep {
     step_id: String,
     tool_name: String,
     arguments: String,
+    editable: bool,
     /// The last edit sent, kept so a rejected edit can be fixed and resent.
     draft: Option<String>,
     index: usize,
@@ -2535,6 +2536,7 @@ impl App {
         let Some(step_id) = self.step.as_mut().map(|step| {
             if action == "edit" {
                 step.draft = arguments.clone();
+                step.editable = true;
             }
             step.step_id.clone()
         }) else {
@@ -2669,6 +2671,7 @@ impl App {
             sessions: Some(vec![session_id.clone()]),
             deltas: true,
             client: Some("TUI".into()),
+            can_decide_steps: true,
         });
         self.pending.insert(subscribe, Pending::Subscribed);
         self.pending_since.insert(subscribe, Instant::now());
@@ -5678,6 +5681,27 @@ impl App {
     }
 
     fn restore_run_state(&mut self, result: &serde_json::Value) {
+        if let Some(pending_steps) = result.get("pending_steps") {
+            let pending_steps =
+                serde_json::from_value::<formless_protocol::PendingSteps>(pending_steps.clone())
+                    .unwrap_or_default();
+            self.step = pending_steps
+                .prompts
+                .into_iter()
+                .find(|step| self.current.as_deref() == Some(step.session_id.as_str()))
+                .map(|step| PendingStep {
+                    step_id: step.step_id,
+                    tool_name: step.tool_name,
+                    arguments: step.arguments_preview,
+                    editable: false,
+                    draft: None,
+                    index: step.index,
+                    count: step.count,
+                });
+            if let Some(step) = &self.step {
+                self.set_activity(format!("step mode: waiting before {}", step.tool_name));
+            }
+        }
         self.plan_state = serde_json::from_value(result["plan_state"].clone()).ok();
         let record = serde_json::from_value::<Option<formless_protocol::RecordedRunRecap>>(
             result["last_recap"].clone(),
@@ -5983,6 +6007,7 @@ impl App {
                 sessions: Some(vec![id.clone()]),
                 deltas: true,
                 client: Some("TUI".into()),
+                can_decide_steps: true,
             },
         );
         if self.offline.is_none() {
@@ -6269,11 +6294,13 @@ impl App {
                 ..
             } => {
                 if self.is_current(&session_id) {
+                    self.run_state_revision = self.run_state_revision.wrapping_add(1);
                     self.set_activity(format!("step mode: waiting before {tool_name}"));
                     self.step = Some(PendingStep {
                         step_id,
                         tool_name,
                         arguments,
+                        editable: true,
                         draft: None,
                         index,
                         count,
@@ -6284,13 +6311,14 @@ impl App {
                 session_id,
                 step_id,
             } => {
-                if self.is_current(&session_id)
-                    && self.step.as_ref().is_some_and(|s| s.step_id == step_id)
-                {
-                    self.step = None;
-                    if self.editing_step {
-                        self.editing_step = false;
-                        self.input.clear();
+                if self.is_current(&session_id) {
+                    self.run_state_revision = self.run_state_revision.wrapping_add(1);
+                    if self.step.as_ref().is_some_and(|s| s.step_id == step_id) {
+                        self.step = None;
+                        if self.editing_step {
+                            self.editing_step = false;
+                            self.input.clear();
+                        }
                     }
                 }
             }
@@ -12298,15 +12326,20 @@ impl App {
                     return self.step_decide("all", None);
                 }
                 KeyCode::Char('e') => {
-                    let args = self
-                        .step
-                        .as_ref()
-                        .map(|s| pretty_json(s.draft.as_deref().unwrap_or(&s.arguments)))
-                        .unwrap_or_default();
+                    let args = self.step.as_ref().map_or_else(String::new, |step| {
+                        if step.editable || step.draft.is_some() {
+                            pretty_json(step.draft.as_deref().unwrap_or(&step.arguments))
+                        } else {
+                            String::new()
+                        }
+                    });
                     self.input.set(&args);
                     self.editing_step = true;
-                    self.notes
-                        .push("Edit the arguments (JSON), then Enter runs the call with them; Esc cancels.".into());
+                    self.notes.push(if args.is_empty() {
+                        "This restored prompt shows only a bounded argument preview; type the complete JSON arguments, then Enter runs the call with them; Esc cancels.".into()
+                    } else {
+                        "Edit the arguments (JSON), then Enter runs the call with them; Esc cancels.".into()
+                    });
                     return;
                 }
                 _ => {}
@@ -17533,15 +17566,25 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
         lines.push(Line::raw(""));
         lines.push(Line::styled(
             format!(
-                "  ⏸ {} {} ({} of {})",
+                "  ⏸ {} {} ({} of {}){}",
                 i18n::tr("Step mode · about to call"),
                 step.tool_name,
                 step.index + 1,
-                step.count
+                step.count,
+                if step.editable {
+                    ""
+                } else {
+                    " · bounded argument preview"
+                }
             ),
             bold_fg(app.color, Color::Magenta),
         ));
-        for l in pretty_json(&step.arguments).lines().take(12) {
+        let arguments = if step.editable {
+            pretty_json(&step.arguments)
+        } else {
+            step.arguments.clone()
+        };
+        for l in arguments.lines().take(12) {
             lines.push(Line::styled(
                 format!("    {}", run_file_safe_text(l)),
                 ui::dim(app.color),
@@ -20967,6 +21010,7 @@ mod tests {
             step_id: "step-1".into(),
             tool_name: "echo".into(),
             arguments: r#"{"value":1}"#.into(),
+            editable: true,
             draft: None,
             index: 0,
             count: 1,
@@ -20993,6 +21037,52 @@ mod tests {
             Some(corrected),
             "Enter in the step editor sends the typed arguments"
         );
+    }
+
+    #[test]
+    fn get_session_restores_step_inventory_as_a_noneditable_preview() {
+        let mut app = test_app();
+        app.current = Some("selected".into());
+        app.restore_run_state(&serde_json::json!({
+            "pending_steps": {"prompts": [
+                {
+                    "session_id": "other",
+                    "run_id": "other-run",
+                    "step_id": "other-step",
+                    "tool_name": "ignored",
+                    "arguments_preview": "{}",
+                    "arguments_bytes": 2,
+                    "index": 0,
+                    "count": 1
+                },
+                {
+                    "session_id": "selected",
+                    "run_id": "run",
+                    "step_id": "step",
+                    "tool_name": "fetch",
+                    "arguments_preview": "{\"query\":",
+                    "arguments_bytes": 4097,
+                    "index": 1,
+                    "count": 3
+                }
+            ]}
+        }));
+
+        let step = app.step.as_ref().expect("restored selected step");
+        assert_eq!(step.step_id, "step");
+        assert_eq!(step.arguments, "{\"query\":");
+        assert_eq!(step.index, 1);
+        assert_eq!(step.count, 3);
+        assert!(!step.editable);
+
+        app.key(key(KeyCode::Char('e')));
+        assert!(app.editing_step);
+        assert!(app.input.is_empty(), "a bounded preview is never prefilled");
+        assert!(app
+            .notes
+            .last()
+            .unwrap()
+            .contains("bounded argument preview"));
     }
 
     include!("hunk_tests.rs");

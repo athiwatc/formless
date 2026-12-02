@@ -109,6 +109,15 @@ impl Client {
             next: 0,
         }
     }
+    async fn subscribe_steps(&mut self, session_id: &str) {
+        self.rpc(formless_protocol::Request::Subscribe {
+            sessions: Some(vec![session_id.to_string()]),
+            deltas: true,
+            client: Some("m4-step".into()),
+            can_decide_steps: true,
+        })
+        .await;
+    }
     async fn rpc(&mut self, req: formless_protocol::Request) -> Value {
         use tokio::io::AsyncWriteExt;
         self.next += 1;
@@ -1735,6 +1744,7 @@ async fn subscriptions_scope_live_events_per_client() {
             sessions: Some(vec![one.clone()]),
             deltas: true,
             client: Some("test".into()),
+            can_decide_steps: false,
         })
         .await;
     all.send(Request::SendMessage {
@@ -1815,6 +1825,7 @@ async fn clients_on_a_session_see_each_other() {
         sessions: Some(vec![id.clone()]),
         deltas: true,
         client: Some(client.into()),
+        can_decide_steps: false,
     };
     let me = tui.rpc(sub("TUI")).await;
     assert!(me["conn"].as_u64().is_some());
@@ -3037,6 +3048,7 @@ async fn step_mode_pauses_edits_and_skips_calls() {
         .as_str()
         .unwrap()
         .to_string();
+    c.subscribe_steps(&id).await;
     c.rpc(Request::SetStepMode {
         session_id: id.clone(),
         on: true,
@@ -3152,6 +3164,7 @@ async fn invalid_step_edit_stays_pending_and_is_not_persisted_or_dispatched() {
         .as_str()
         .unwrap()
         .to_string();
+    c.subscribe_steps(&id).await;
     c.rpc(Request::SetStepMode {
         session_id: id.clone(),
         on: true,
@@ -3300,6 +3313,7 @@ async fn edited_relative_capability_requires_approval_and_denial_prevents_execut
         .as_str()
         .unwrap()
         .to_string();
+    c.subscribe_steps(&id).await;
     Store::open(&paths.db_file())
         .unwrap()
         .set_session_cwd(&id, Some(work.to_str().unwrap()))
@@ -3462,6 +3476,7 @@ async fn step_edits_fail_closed_for_missing_tools_and_malformed_schemas() {
         .as_str()
         .unwrap()
         .to_string();
+    c.subscribe_steps(&id).await;
     c.rpc(Request::SetStepMode {
         session_id: id.clone(),
         on: true,

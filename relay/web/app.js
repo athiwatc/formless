@@ -9076,7 +9076,7 @@
     // Live traffic only for the Session on screen: the relay then carries
     // (and bills) one Session's tokens, not every Session's.
     S.others = [];
-    request({ type: "subscribe", sessions: [id], deltas: true, client: CLIENT_LABEL })
+    request({ type: "subscribe", sessions: [id], deltas: true, client: CLIENT_LABEL, can_decide_steps: true })
       .then((r) => {
         // The client list can arrive before this reply: drop ourselves now.
         S.conn = r && r.conn;

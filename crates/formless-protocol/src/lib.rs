@@ -3138,6 +3138,8 @@ pub enum Request {
     /// `client` names this connection to the others on the same Session
     /// ("TUI", "web", "web (relay)"; SPEC §10.4). The reply carries this
     /// connection's id, `{subscribed, conn}`.
+    /// `can_decide_steps` is true only for interactive clients that present
+    /// and accept Step prompts.
     Subscribe {
         #[serde(default)]
         sessions: Option<Vec<String>>,
@@ -3145,6 +3147,8 @@ pub enum Request {
         deltas: bool,
         #[serde(default)]
         client: Option<String>,
+        #[serde(default)]
+        can_decide_steps: bool,
     },
     /// Opt in on this connection to correlated answer attempts for one Session.
     /// Suppresses legacy answer/reasoning chunks. Subscribe resets this mode.
@@ -5407,6 +5411,7 @@ mod tests {
             Request::Subscribe {
                 client: None,
                 deltas: true,
+                can_decide_steps: false,
                 ..
             }
         ));
