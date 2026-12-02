@@ -3253,10 +3253,10 @@ impl Engine {
                 let action = dispatch.action();
                 let valid=result.as_ref().is_ok_and(|value| {
                     value["session"]["id"].as_str()==Some(action.prompt.session_id.as_str()) &&
-                    matches!(crate::steps::Inventory::decode(&action.prompt.session_id,value.get("pending_steps")),crate::steps::Inventory::Snapshot(snapshot) if !snapshot.more && snapshot.prompts.len()==1 && snapshot.prompts.first()==Some(&action.prompt))
+                    matches!(crate::steps::Inventory::decode(&action.prompt.session_id,value.get("pending_steps")),crate::steps::Inventory::Snapshot(snapshot) if snapshot.prompts.first()==Some(&action.prompt))
                 });
                 if !self.step_current(&dispatch) || !dispatch.reserved() || !valid {
-                    dispatch.reject("The exact complete Step prompt could not be revalidated. No decision was sent; inspect Formless TUI or review again.");
+                    dispatch.reject("The exact Step prompt could not be revalidated. No decision was sent; inspect Formless TUI or review again.");
                 } else {
                     self.request(dispatch.action().request(), Pending::StepCommit(dispatch));
                 }

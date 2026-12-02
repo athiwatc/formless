@@ -1,4 +1,4 @@
-//! Bounded, read-only Step inventory. Never construct decisions from previews.
+//! Bounded, read-only Step inventory. Never use previews as edited arguments.
 use formless_protocol::{PendingSteps, MAX_PENDING_STEPS, STEP_PREVIEW_BYTES};
 use serde_json::Value;
 use std::collections::HashSet;
@@ -67,7 +67,7 @@ impl Inventory {
             Self::Unsupported => Some("Step inventory could not be read. Use Formless TUI to inspect pending Steps; no native decision was sent.".into()),
             Self::Snapshot(s) if s.prompts.is_empty() && !s.more => None,
             Self::Snapshot(s) => {
-                let mut text = "Step prompts at last canonical refresh · read only; may have changed. Review Step is available only for a complete supported prompt. Use Formless TUI for truncated or unsupported arguments.".to_string();
+                let mut text = "Step prompts at last canonical refresh · read only; may have changed. Continue, skip, or Step off is available for the shown prompt; editing requires complete arguments.".to_string();
                 for p in s.prompts.iter().take(3) {
                     use std::fmt::Write;
                     let preview: String = p.arguments_preview.chars().take(256).map(|c| if c.is_control() { '�' } else { c }).collect();
