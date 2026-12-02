@@ -4,6 +4,9 @@
 
 #[path = "support/env.rs"]
 mod credential_env;
+#[cfg(unix)]
+#[path = "support/unprivileged.rs"]
+mod unprivileged;
 
 use formless_core::daemon::Daemon;
 use formless_core::storage::Store;
@@ -979,8 +982,22 @@ async fn test_tool_preserves_first_emit_limit_errors_and_caught_fallbacks() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_tool_preserves_first_emit_open_errors_and_caught_fallbacks() {
+#[test]
+fn test_tool_preserves_first_emit_open_errors_and_caught_fallbacks() {
+    unprivileged::run(
+        "test_tool_preserves_first_emit_open_errors_and_caught_fallbacks",
+        || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(test_tool_preserves_first_emit_open_errors_and_caught_fallbacks_body());
+        },
+    );
+}
+
+#[cfg(unix)]
+async fn test_tool_preserves_first_emit_open_errors_and_caught_fallbacks_body() {
     let _env = credential_env::EnvGuard::isolated();
     let paths = temp_paths("emitopen");
     let mut cfg = Config::default();
@@ -993,14 +1010,12 @@ async fn test_tool_preserves_first_emit_open_errors_and_caught_fallbacks() {
     std::fs::create_dir_all(&emitting_dir).unwrap();
     let readonly = ReadOnlyPermissions::new(&emitting_dir);
     std::fs::create_dir_all(&emitting_dir).unwrap();
-    assert!(
-        std::fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(emitting_dir.join("permission-probe"))
-            .is_err(),
-        "read-only permission injection requires a non-root test user"
-    );
+    let probe_error = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(emitting_dir.join("permission-probe"))
+        .unwrap_err();
+    assert_eq!(probe_error.kind(), std::io::ErrorKind::PermissionDenied);
     let draft = |implementation_js: &str| {
         json!({
             "name": "emit_open_test",
@@ -1053,8 +1068,22 @@ async fn test_tool_preserves_first_emit_open_errors_and_caught_fallbacks() {
 }
 
 #[cfg(unix)]
-#[tokio::test(flavor = "multi_thread")]
-async fn test_tool_preserves_prior_output_after_later_emit_open_failure() {
+#[test]
+fn test_tool_preserves_prior_output_after_later_emit_open_failure() {
+    unprivileged::run(
+        "test_tool_preserves_prior_output_after_later_emit_open_failure",
+        || {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .unwrap()
+                .block_on(test_tool_preserves_prior_output_after_later_emit_open_failure_body());
+        },
+    );
+}
+
+#[cfg(unix)]
+async fn test_tool_preserves_prior_output_after_later_emit_open_failure_body() {
     let _env = credential_env::EnvGuard::isolated();
     let paths = temp_paths("emitlater");
     Config::default().save(&paths).unwrap();
@@ -1103,10 +1132,11 @@ async fn test_tool_preserves_prior_output_after_later_emit_open_failure() {
     };
     let first_output = std::fs::read_to_string(&emitted_file).unwrap();
     let readonly = ReadOnlyPermissions::new(&emitted_file);
-    let later_open_failed = std::fs::OpenOptions::new()
+    let append_error = std::fs::OpenOptions::new()
         .append(true)
         .open(&emitted_file)
-        .is_err();
+        .unwrap_err();
+    assert_eq!(append_error.kind(), std::io::ErrorKind::PermissionDenied);
     std::fs::write(&gate, "continue").unwrap();
 
     let result = tokio::time::timeout(std::time::Duration::from_secs(10), invocation)
@@ -1114,7 +1144,6 @@ async fn test_tool_preserves_prior_output_after_later_emit_open_failure() {
         .expect("test_tool invocation timed out")
         .expect("test_tool task panicked");
     let response: Value = serde_json::from_str(&result).unwrap();
-    assert!(later_open_failed, "test did not prevent append open");
     assert_eq!(first_output, "first");
     assert_eq!(response["ok"], true, "{response}");
     assert_eq!(response["output"]["fallback"], true, "{response}");
