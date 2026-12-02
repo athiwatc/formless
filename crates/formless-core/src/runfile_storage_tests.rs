@@ -778,3 +778,47 @@ fn existing_gc_and_storage_reports_match_retained_payload_and_paths() {
     drop(st);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn gc_totals_do_not_double_count_pages_freed_by_snapshot_retention() {
+    let root = std::env::temp_dir().join(format!("fl-runfiles-gc-total-{}", uuid::Uuid::new_v4()));
+    let paths = crate::Paths::from_dirs(root.join("d"), root.join("c")).unwrap();
+    std::fs::create_dir_all(&paths.data_dir).unwrap();
+    let (st, session, unused) = fixture();
+    st.set_run_status(&unused, "completed").unwrap();
+    completed(
+        &st,
+        &session,
+        "2000-01-01T00:00:00Z",
+        &vec![b'x'; 2_000_000],
+    );
+    completed(&st, &session, "2000-01-02T00:00:00Z", b"latest");
+    let mut cfg = crate::Config::default();
+    cfg.run_files = RunFilesCfg {
+        keep_runs_per_session: 0,
+        max_age_days: 0,
+        max_total_mb: 0,
+        ..Default::default()
+    };
+    let free_before = st.free_bytes().unwrap();
+
+    let preview = crate::housekeeping::gc(&paths, &st, &cfg, true).unwrap();
+    let (applied, vacuum_needed) =
+        crate::housekeeping::gc_deferred_vacuum(&paths, &st, &cfg, false).unwrap();
+
+    assert_eq!(preview["total_bytes"], applied["total_bytes"]);
+    assert_eq!(
+        preview["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "database free space")
+            .unwrap()["bytes"],
+        free_before
+    );
+    assert!(vacuum_needed);
+    assert!(st.free_bytes().unwrap() > free_before);
+
+    drop(st);
+    std::fs::remove_dir_all(root).unwrap();
+}

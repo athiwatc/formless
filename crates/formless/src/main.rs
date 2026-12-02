@@ -4260,14 +4260,24 @@ fn storage_cmd(paths: &Paths, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn with_offline_profile_owner<T>(
+    paths: &Paths,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let _owner = formless_core::profile_lock::ProfileLock::owner(paths)?;
+    operation()
+}
+
 /// `formless gc [--dry-run] [--json]`.
 fn gc_cmd(paths: &Paths, dry_run: bool, json: bool) -> Result<()> {
     use formless_core::housekeeping::human_bytes;
     let r = if daemon_reachable(paths) {
         formless_tui::client::request_once(paths, Request::Gc { dry_run })?
     } else {
-        let store = formless_core::Store::open(&paths.db_file())?;
-        formless_core::housekeeping::gc(paths, &store, &Config::load(paths)?, dry_run)?
+        with_offline_profile_owner(paths, || {
+            let store = formless_core::Store::open(&paths.db_file())?;
+            formless_core::housekeeping::gc(paths, &store, &Config::load(paths)?, dry_run)
+        })?
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&r)?);
@@ -4329,10 +4339,15 @@ fn backup_cmd(paths: &Paths) -> Result<()> {
     let r = if daemon_reachable(paths) {
         formless_tui::client::request_once(paths, Request::Backup)?
     } else {
-        let store = formless_core::Store::open(&paths.db_file())?;
-        let keep = Config::load(paths)?.daemon.backups_keep.max(1);
-        let f = formless_core::housekeeping::backup(paths, &store, keep)?;
-        serde_json::json!({"file": f.display().to_string(), "bytes": formless_core::housekeeping::path_bytes(&f)})
+        with_offline_profile_owner(paths, || {
+            let store = formless_core::Store::open(&paths.db_file())?;
+            let keep = Config::load(paths)?.daemon.backups_keep.max(1);
+            let f = formless_core::housekeeping::backup(paths, &store, keep)?;
+            Ok(serde_json::json!({
+                "file": f.display().to_string(),
+                "bytes": formless_core::housekeeping::path_bytes(&f)
+            }))
+        })?
     };
     println!(
         "backed up: {} ({})",
