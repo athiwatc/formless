@@ -186,7 +186,7 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   const rows = Object.values(rowsBySession).flat();
   const fixture = captureFixture([], bounds);
   const c = fixture.context, box = c.$("transcript"), rowById = new Map(rows.map(row => [row.id, row]));
-  const mutationRecords = [], pending = new Map(), trace = [], pageRequests = [];
+  const mutationRecords = [], pending = new Map(), trace = [], pageRequests = [], fullRequests = [], transcriptRequests = [];
   const fake = (tag, props = {}, ...kids) => {
     const node = { tag, props: props || {}, children: [], dataset: {}, hidden: false,
       open: !!props?.open, className: props?.class || "",
@@ -335,16 +335,22 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
     return new Promise(resolve => pending.set(request.id, resolve));
   };
   c.request = request => {
-    if (request.type !== "get_session_page") return Promise.resolve({ used_tokens: 0, context_tokens: 1, runs: 0, total: {} });
-    pageRequests.push({ ...request });
+    if (request.type === "get_session_page") pageRequests.push({ ...request });
+    else if (request.type === "get_session") fullRequests.push({ ...request });
+    else return Promise.resolve({ used_tokens: 0, context_tokens: 1, runs: 0, total: {} });
+    transcriptRequests.push({ ...request });
     record(`get_session:${request.id}`);
     return new Promise(resolve => pending.set(request.id, resolve));
   };
-  vm.runInContext([fn("sessionPageOptions"), fn("mergeMessagePage"), fn("mergeSessionPage"), asyncFn("loadSessionPage"), "const TRANSCRIPT_PAGE_SIZE=100;"].join("\n"), c);
+  vm.runInContext([fn("sessionPageOptions"), fn("mergeMessagePage"), fn("mergeSessionPage"),
+    fn("resumeReadingFollow"), fn("scrollToBottom"), asyncFn("loadSessionPage"), "const TRANSCRIPT_PAGE_SIZE=100;"].join("\n"), c);
   c.flushOutbox = () => Promise.resolve();
   c.isRunning = () => false;
   c.sessionSeq = 0;
   vm.runInContext([fn("sessionLoadNotice"), fn("renderHistory"), fn("renderAll"), asyncFn("openSession"), fn("onEvent")].join("\n"), c);
+  let eventCount = 0;
+  const onEvent = c.onEvent;
+  c.onEvent = (...args) => { eventCount++; return onEvent(...args); };
   const snapshotAnchor = anchor => anchor && ({ top: anchor.top,
     candidates: Array.from(anchor.candidates, ({ id, block, offset }) => ({ id, block, offset })) });
   function record(phase) {
@@ -363,7 +369,7 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
     renderAll = function(...args) { record("renderAll-before"); const result = rawRenderAll(...args); record("renderAll-after"); return result; };
   `, c);
   return {
-    c, fixture, trace, pageRequests,
+    c, fixture, trace, pageRequests, fullRequests, transcriptRequests,
     messages(id) { return rowsBySession[id].map((row, seq) => ({ id: row.id, seq,
       role: seq % 2 ? "assistant" : "user", content: row.id, meta: "{}",
       ...(id === "long" && seq === 234 ? { generated_by: "instructions" } : {}), created_at: "2026-11-24T19:00:00Z" })); },
@@ -376,7 +382,9 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
         rowById.set(row.id, { ...row, top, bottom, height: bottom - top });
       }
     },
-    resolve(id, messages = this.messages(id)) { pending.get(id)({ messages, session: { id }, queued_items: [] }); pending.delete(id); },
+    jumpToNewest() { c.scrollToBottom(true); box.scrollTop = Math.max(0, box.scrollHeight - box.clientHeight); c.reading.writeTop = box.scrollTop; },
+    get eventCount() { return eventCount; },
+    resolve(id, messages = this.messages(id), extra = {}) { pending.get(id)({ messages, session: { id }, queued_items: [], ...extra }); pending.delete(id); },
   };
 }
 
@@ -531,15 +539,16 @@ test("session navigation does not remeasure a paused bookmark without pending sc
   assert.equal(fixture.queries, queries);
 });
 
-test("real openSession and renderHistory preserve Long and Short bookmarks across async loads", async () => {
+test("bookmark restoration loads through latest and preserves access to latest without new events", async () => {
   const makeRows = (id, count, stride, target, offset) => Array.from({ length: count }, (_, index) => {
     const top = index * stride;
     return { ...rect(top, top + 80), id: `${id}-${String(index).padStart(3, "0")}`,
       blockOffset: index === target ? offset : 2 };
   });
-  const longRows = makeRows("long", 240, 100, 6, 24.34);
+  const longRows = makeRows("long", 5000, 100, 6, 24.34);
   const shortRows = makeRows("short", 84, 86, 65, 41.05);
-  const app = sessionLifecycleFixture({ long: longRows, short: shortRows }, { top: 40, bottom: 100 });
+  const freshRows = makeRows("fresh", 5000, 100, 0, 2);
+  const app = sessionLifecycleFixture({ long: longRows, short: shortRows, fresh: freshRows }, { top: 40, bottom: 100 });
   const { c, fixture, trace } = app;
   const assertBookmark = (candidate, id, offset) => {
     assert.equal(candidate.id, id);
@@ -553,11 +562,14 @@ test("real openSession and renderHistory preserve Long and Short bookmarks acros
   fixture.setScrollTop(600);
   fixture.saveAnchor();
   assertBookmark(fixture.capture().candidates[0], "long-006", 24.34);
-  assert.equal(c.reading.anchor.candidates[0].seq, 6);
+  assert.equal(c.reading.anchor.candidates[0].seq, undefined);
 
   const shortLoad = c.openSession("short");
   assert.equal(c.S.current, "short");
   assert.equal(c.S.messages.length, 0);
+  assert.deepEqual(app.pageRequests.findLast(request => request.id === "short"), {
+    type: "get_session_page", id: "short", limit: 100,
+  });
   assertBookmark(fixture.savedAnchor("long").candidates[0], "long-006", 24.34);
   app.resolve("short");
   await shortLoad;
@@ -572,9 +584,10 @@ test("real openSession and renderHistory preserve Long and Short bookmarks acros
   assert.equal(c.S.messages.length, 0);
   assert.equal(fixture.rootCount, 1);
   assertBookmark(fixture.savedAnchor("short").candidates[0], "short-065", 27.05);
-  assert.deepEqual(app.pageRequests.findLast(request => request.id === "long"), {
-    type: "get_session_page", id: "long", before_seq: 7, limit: 100,
+  assert.deepEqual(app.fullRequests.findLast(request => request.id === "long"), {
+    type: "get_session", id: "long",
   });
+  assert.equal(app.pageRequests.some(request => request.id === "long"), false);
   const pendingLong = trace.findLast(entry => entry.phase === "get_session:long");
   assert.equal(pendingLong.status, "pending");
   assert.equal(pendingLong.anchor.top, 600);
@@ -599,14 +612,28 @@ test("real openSession and renderHistory preserve Long and Short bookmarks acros
   assert.equal(c.S.follow, false);
   assert.equal(c.reading.intentUntil, 100);
   c.performance.now = () => 200;
-  app.resolve("long", app.messages("long").filter(message => message.seq < 7));
+  app.resolve("long");
   await longLoad;
-  assert.deepEqual(Array.from(c.S.messages, message => message.seq), [0, 1, 2, 3, 4, 5, 6]);
+  assert.equal(c.S.messages.length, 5000);
+  assert.equal(c.S.messages[0].seq, 0);
+  assert.equal(c.S.messages.at(-1).seq, 4999);
+  assert.equal(c.S.messages.at(-1).id, "long-4999");
   assert.equal(fixture.capture().top, 600, JSON.stringify({ anchor: { top: c.reading.anchor?.top,
     candidates: c.reading.anchor?.candidates.map(({ id, block, offset }) => ({ id, block, offset })) },
     inputFrame: c.reading.inputFrame, intentUntil: c.reading.intentUntil, follow: c.S.follow,
     trace: trace.slice(-6).map(({ phase, current, status, scrollTop, anchor }) => ({ phase, current, status, scrollTop, anchor })) }));
   assertBookmark(fixture.capture().candidates[0], "long-006", 24.34);
+
+  box.clientHeight = 300;
+  box.scrollHeight = 500170;
+  const requestsBeforeJump = app.transcriptRequests.length;
+  const eventsBeforeJump = app.eventCount;
+  app.jumpToNewest();
+  assert.equal(c.S.follow, true);
+  assert.equal(box.scrollTop, 499870);
+  assert.equal(fixture.capture({ top: 40, bottom: 100 }).candidates[0].id, "long-4999");
+  assert.equal(app.transcriptRequests.length, requestsBeforeJump);
+  assert.equal(app.eventCount, eventsBeforeJump);
 
   const returnShort = c.openSession("short");
   app.resolve("short");
@@ -615,6 +642,25 @@ test("real openSession and renderHistory preserve Long and Short bookmarks acros
   assertBookmark(fixture.capture().candidates[0], "short-065", 27.05);
   assert.ok(trace.some(entry => entry.phase === "renderAll-after" && entry.current === "long"
     && entry.status === "loaded" && entry.scrollTop === 600));
+
+  const firstLoad = c.openSession("fresh");
+  assert.deepEqual(app.pageRequests.findLast(request => request.id === "fresh"), {
+    type: "get_session_page", id: "fresh", limit: 100,
+  });
+  app.resolve("fresh", app.messages("fresh").slice(-100), { history_has_older: true, history_revision: 0 });
+  await firstLoad;
+  assert.equal(c.S.messages.length, 100);
+  assert.equal(c.S.messages[0].seq, 4900);
+  assert.equal(c.S.messages.at(-1).seq, 4999);
+  assert.equal(c.S.historyHasOlder, true);
+
+  const reconnect = c.openSession("fresh");
+  assert.deepEqual(app.pageRequests.findLast(request => request.id === "fresh"), {
+    type: "get_session_page", id: "fresh", after_seq: 4999, known_revision: 0,
+  });
+  app.resolve("fresh", [], { history_has_older: true, history_revision: 0 });
+  await reconnect;
+  assert.equal(c.S.messages.length, 100);
 });
 
 test("same-session reload preserves expanded Message details and anchor through async row reflow", async () => {

@@ -275,15 +275,8 @@
     proposals: { version: null, supported: null, scope: null, scopeLocal: null, scopeRoom: null, supportChannel: null, requestId: 0 },
   };
   const TRANSCRIPT_PAGE_SIZE = 100;
-  function sessionPageOptions(id, incremental, messages, knownRevision, bookmark = null) {
-    if (!incremental) {
-      const seq = bookmark?.candidates?.find(candidate => Number.isSafeInteger(candidate.seq))?.seq;
-      const options = Number.isSafeInteger(seq) && seq < Number.MAX_SAFE_INTEGER
-        ? { id, before_seq: seq + 1, limit: TRANSCRIPT_PAGE_SIZE }
-        : { id, limit: TRANSCRIPT_PAGE_SIZE };
-      if (Number.isSafeInteger(knownRevision)) options.known_revision = knownRevision;
-      return options;
-    }
+  function sessionPageOptions(id, incremental, messages, knownRevision) {
+    if (!incremental) return { id, limit: TRANSCRIPT_PAGE_SIZE };
     const options = { id, after_seq: messages.reduce((seq, message) => Math.max(seq, message.seq ?? -1), -1) };
     if (Number.isSafeInteger(knownRevision)) options.known_revision = knownRevision;
     return options;
@@ -5662,11 +5655,8 @@
         if (!block.contains(child)) break;
         block = child;
       }
-      const id = message.dataset.messageId || null;
-      const seq = id && S.messages.find(candidate => candidate.id === id)?.seq;
-      candidates.push({ node: block, id, live: message.hasAttribute("data-live-root"),
+      candidates.push({ node: block, id: message.dataset.messageId || null, live: message.hasAttribute("data-live-root"),
         block: blocks.indexOf(block), offset: block.getBoundingClientRect().top - origin,
-        ...(Number.isSafeInteger(seq) ? { seq } : {}),
         stream: readingStreamStamp(message, block) });
     }
     return { candidates, top: box.scrollTop };
@@ -5693,7 +5683,6 @@
   function remapReadingStream(candidate, message) {
     if (!candidate.live || !readingStreamMatches(message, candidate.stream)) return false;
     candidate.id = message.id;
-    if (Number.isSafeInteger(message.seq)) candidate.seq = message.seq;
     candidate.live = false;
     candidate.block = candidate.stream.block;
     candidate.node = null;
@@ -9162,6 +9151,7 @@
     if (S.current !== id) invalidateBranchSummary();
     cancelEventRender();
     resetReadingSession(id);
+    const restoreBookmark = !sameSession && !!reading.anchor;
     const seq = ++sessionSeq;
     closeSidebar();
     S.current = id;
@@ -9215,8 +9205,8 @@
     S.plan = []; S.planState = null; renderPlan();
     if (!sameSession) { S.step = null; renderStep(); }
     S.recap = null; S.recapRunId = null;
-    const sessionRequest = sessionPageOptions(id, incremental, S.messages, S.historyRevision, reading.anchor);
-    const r = await loadSessionPage(sessionRequest, { full });
+    const sessionRequest = sessionPageOptions(id, incremental, S.messages, S.historyRevision);
+    const r = await loadSessionPage(sessionRequest, { full: full || restoreBookmark });
     if (seq !== sessionSeq || S.current !== id) return;
     S.sessionSnapshot = null;
     S.sessionLoad = { id, status: r ? "loaded" : "failed" };
