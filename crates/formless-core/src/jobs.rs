@@ -471,45 +471,43 @@ fn natural_to_cron(s: &str) -> Option<Result<ParsedSchedule>> {
         }
     };
 
-    if daypart.is_none() {
-        match words.as_slice() {
-            ["hourly"] | ["hour"] => return Some(interval(1, "hour")),
-            ["minute"] => return Some(interval(1, "minute")),
-            [n, unit] if n.parse::<u32>().is_ok() => {
-                return Some(interval(n.parse().unwrap_or_default(), unit));
-            }
-            ["daily"] | ["day"] => {
-                return Some(Ok(ParsedSchedule {
-                    cron: format!("{m} {h} * * *"),
-                    assumptions: time_assumption.into_iter().collect(),
-                }));
-            }
-            ["week"] | ["weekly"] => {
-                let mut assumptions = vec!["weekly defaults to Monday".to_string()];
-                assumptions.extend(time_assumption);
-                return Some(Ok(ParsedSchedule {
-                    cron: format!("{m} {h} * * 1"),
-                    assumptions,
-                }));
-            }
-            ["month"] | ["monthly"] => {
-                let mut assumptions = vec!["monthly defaults to day 1".to_string()];
-                assumptions.extend(time_assumption);
-                return Some(Ok(ParsedSchedule {
-                    cron: format!("{m} {h} 1 * *"),
-                    assumptions,
-                }));
-            }
-            ["year"] | ["yearly"] | ["annually"] => {
-                let mut assumptions = vec!["yearly defaults to January 1".to_string()];
-                assumptions.extend(time_assumption);
-                return Some(Ok(ParsedSchedule {
-                    cron: format!("{m} {h} 1 1 *"),
-                    assumptions,
-                }));
-            }
-            _ => {}
+    match words.as_slice() {
+        ["hourly"] | ["hour"] => return Some(interval(1, "hour")),
+        ["minute"] => return Some(interval(1, "minute")),
+        [n, unit] if n.parse::<u32>().is_ok() => {
+            return Some(interval(n.parse().unwrap_or_default(), unit));
         }
+        ["daily"] | ["day"] => {
+            return Some(Ok(ParsedSchedule {
+                cron: format!("{m} {h} * * *"),
+                assumptions: time_assumption.into_iter().collect(),
+            }));
+        }
+        ["week"] | ["weekly"] => {
+            let mut assumptions = vec!["weekly defaults to Monday".to_string()];
+            assumptions.extend(time_assumption);
+            return Some(Ok(ParsedSchedule {
+                cron: format!("{m} {h} * * 1"),
+                assumptions,
+            }));
+        }
+        ["month"] | ["monthly"] => {
+            let mut assumptions = vec!["monthly defaults to day 1".to_string()];
+            assumptions.extend(time_assumption);
+            return Some(Ok(ParsedSchedule {
+                cron: format!("{m} {h} 1 * *"),
+                assumptions,
+            }));
+        }
+        ["year"] | ["yearly"] | ["annually"] => {
+            let mut assumptions = vec!["yearly defaults to January 1".to_string()];
+            assumptions.extend(time_assumption);
+            return Some(Ok(ParsedSchedule {
+                cron: format!("{m} {h} 1 1 *"),
+                assumptions,
+            }));
+        }
+        _ => {}
     }
 
     match head {
@@ -585,11 +583,12 @@ fn looks_like_natural_schedule(schedule: &str) -> bool {
 
 fn parse_day(token: &str) -> Option<u32> {
     let token = token.trim().to_ascii_lowercase();
+    let token = token.trim_end_matches('s');
     if token.len() < 3 {
         return None;
     }
     DAYS.iter()
-        .find(|(name, _)| name.starts_with(&token))
+        .find(|(name, _)| name.starts_with(token))
         .map(|(_, day)| *day)
 }
 

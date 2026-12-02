@@ -233,6 +233,26 @@ fn natural_schedules_cover_intervals_ranges_dayparts_and_component_errors() {
 }
 
 #[test]
+fn natural_schedule_regressions_preserve_plural_days_and_daypart_recurrences() {
+    for (phrase, expected) in [
+        ("every Mondays", "0 0 * * 1"),
+        ("daily morning", "0 9 * * *"),
+        ("weekly evening", "0 18 * * 1"),
+        ("every 24 hours evening", "0 18 * * *"),
+    ] {
+        assert_eq!(to_cron(phrase).unwrap(), expected, "{phrase}");
+    }
+
+    for phrase in ["every 2 hours evening", "every 2 minutes morning"] {
+        let error = to_cron(phrase).unwrap_err().to_string();
+        assert!(
+            error.to_lowercase().contains("interval"),
+            "{phrase}: expected interval diagnostic, got {error}"
+        );
+    }
+}
+
+#[test]
 fn morning_combines_with_weekdays() {
     for (phrase, expected) in [
         ("every morning", "0 9 * * *"),
