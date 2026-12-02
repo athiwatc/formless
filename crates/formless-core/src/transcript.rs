@@ -13,11 +13,77 @@ const MARKDOWN_OPTIONS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_S
 
 /// One turn of the transcript, ready to render.
 enum Part {
-    User(String),
+    User(String, Vec<TranscriptAttachment>),
     Assistant(String, Option<ServedModelInfo>),
     Note(String),
     /// A Tool call: name, arguments, and its result once it came back.
     Call(String, String, Option<CallResult>),
+}
+
+struct TranscriptAttachment {
+    name: String,
+    mime: Option<String>,
+    bytes: Option<u64>,
+    expired: bool,
+    reference: bool,
+}
+
+impl TranscriptAttachment {
+    fn label(&self) -> String {
+        let mime = self.mime.as_deref().unwrap_or("unknown type");
+        let size = self
+            .bytes
+            .map(|bytes| format!("{bytes} bytes"))
+            .unwrap_or_else(|| "size unknown".into());
+        let mut label = format!("{} ({mime}, {size})", self.name);
+        if self.expired {
+            label.push_str(" — expired");
+        } else if self.reference {
+            label.push_str(" — referenced, not stored");
+        }
+        label
+    }
+}
+
+fn transcript_attachments(meta: &Value) -> Vec<TranscriptAttachment> {
+    meta["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|attachment| TranscriptAttachment {
+            name: attachment["name"]
+                .as_str()
+                .unwrap_or("attachment")
+                .to_string(),
+            mime: attachment["mime"].as_str().map(str::to_string),
+            bytes: attachment["bytes"].as_u64(),
+            expired: attachment["expired"] == true,
+            reference: attachment["reference"] == true,
+        })
+        .collect()
+}
+
+fn markdown_attachments(out: &mut String, attachments: &[TranscriptAttachment]) {
+    if attachments.is_empty() {
+        return;
+    }
+    out.push_str("Attachments:\n");
+    for attachment in attachments {
+        out.push_str("- ");
+        out.push_str(&escape_markdown_inline(&attachment.label()));
+        out.push('\n');
+    }
+}
+
+fn html_attachments(attachments: &[TranscriptAttachment]) -> String {
+    if attachments.is_empty() {
+        return String::new();
+    }
+    let items = attachments
+        .iter()
+        .map(|attachment| format!("<li>{}</li>", escape(&attachment.label())))
+        .collect::<String>();
+    format!("<p>Attachments:</p><ul>{items}</ul>")
 }
 
 /// Text and the explicit stored failure marker always travel together.
@@ -37,7 +103,7 @@ fn parts(msgs: &[MessageInfo], arguments: impl Fn(&str) -> String) -> Vec<Part> 
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or(Value::Null);
         match m.role.as_str() {
-            "user" => out.push(Part::User(m.content.clone())),
+            "user" => out.push(Part::User(m.content.clone(), transcript_attachments(&meta))),
             "assistant" => {
                 let served_model = serde_json::from_value(meta["model"].clone()).ok();
                 if !m.content.trim().is_empty() || served_model.is_some() {
@@ -167,7 +233,10 @@ pub fn markdown(name: &str, msgs: &[MessageInfo]) -> String {
     for part in parts(msgs, clip) {
         out.push('\n');
         match part {
-            Part::User(t) => append_markdown_turn(&mut out, "## You\n\n", &t),
+            Part::User(t, attachments) => {
+                append_markdown_turn(&mut out, "## You\n\n", &t);
+                markdown_attachments(&mut out, &attachments);
+            }
             Part::Assistant(t, served) => {
                 append_markdown_turn(&mut out, "## Assistant\n\n", &t);
                 if let Some(served) = served {
@@ -278,9 +347,10 @@ pub fn html(name: &str, msgs: &[MessageInfo]) -> String {
     let mut body = String::new();
     for part in parts(msgs, html_arguments) {
         match part {
-            Part::User(t) => body.push_str(&format!(
-                "<section class=\"user\"><h2>You</h2>{}</section>\n",
-                md_html(&t)
+            Part::User(t, attachments) => body.push_str(&format!(
+                "<section class=\"user\"><h2>You</h2>{}{}</section>\n",
+                md_html(&t),
+                html_attachments(&attachments)
             )),
             Part::Assistant(t, served) => {
                 let served = served.map_or_else(String::new, |served| {
@@ -592,6 +662,36 @@ mod tests {
         let quote_end = html.find("</blockquote>").unwrap();
         let attribution = html.find("<em>via served (fallback)</em>").unwrap();
         assert!(attribution > quote_end, "{html}");
+    }
+
+    #[test]
+    fn exports_name_attachments_and_mark_expired_ones() {
+        let meta = serde_json::json!({
+            "attachments": [
+                {"id":"a1", "name":"report.pdf", "mime":"application/pdf", "bytes":1024},
+                {"name":"clip.mp4", "mime":"video/mp4", "bytes":2048, "expired":true}
+            ]
+        })
+        .to_string();
+        let messages = [msg("user", "See files", Some(&meta))];
+        let markdown = markdown("fixture", &messages);
+        assert!(
+            markdown.contains("report.pdf (application/pdf, 1024 bytes)"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("clip.mp4 (video/mp4, 2048 bytes) — expired"),
+            "{markdown}"
+        );
+        let html = html("fixture", &messages);
+        assert!(
+            html.contains("<li>report.pdf (application/pdf, 1024 bytes)</li>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("clip.mp4 (video/mp4, 2048 bytes) — expired"),
+            "{html}"
+        );
     }
 
     /// Tool output is attacker-controlled: an exported page must not fetch

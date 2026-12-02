@@ -3143,3 +3143,51 @@ test('Pulumi credentials get an approval warning only under the Pulumi directory
     assert.deepEqual(Array.from(c.pathNote('fs:read:' + path, '/work')), [false, 'inside the working folder']);
   }
 });
+
+test('sent history shows typed, sized attachment rows, players and expiration', () => {
+  const h = (tag, attrs, ...children) => ({
+    tag, attrs, children: children.filter(child => child != null && child !== false),
+    append(...nodes) { this.children.push(...nodes); },
+  });
+  const c = setup(['attachmentTags', 'humanBytes'], { h });
+  const tree = c.attachmentTags({ session_id: 'A', meta: JSON.stringify({ attachments: [
+    { id: 'a1', name: 'voice.mp3', mime: 'audio/mpeg', bytes: 1500 },
+    { id: 'v1', name: 'clip.mp4', mime: 'video/mp4', bytes: 2048 },
+    { id: 'd1', name: 'report.pdf', mime: 'application/pdf', bytes: 4096 },
+    { id: 'old', name: 'old.png', mime: 'image/png', bytes: 5, expired: true },
+  ] }) });
+  const nodes = [];
+  const visit = value => {
+    if (!value || typeof value !== 'object') return;
+    nodes.push(value);
+    for (const child of value.children || []) visit(child);
+  };
+  visit(tree[0]);
+  const text = nodes.flatMap(node => node.children || []).filter(child => typeof child === 'string').join(' ');
+  assert.match(text, /voice\.mp3/);
+  assert.match(text, /audio\/mpeg/);
+  assert.match(text, new RegExp(c.humanBytes(1500)));
+  assert.match(text, /video\/mp4/);
+  assert.match(text, /application\/pdf/);
+  assert.match(text, /expired/);
+  const buttons = nodes.filter(node => node.tag === 'button').map(node => node.children.join(''));
+  assert.deepEqual(buttons, ['Download', 'Play audio', 'Download', 'Play video', 'Download']);
+});
+
+test('attachment history downloads bytes in daemon-checked ranges', async () => {
+  const calls = [];
+  const c = setup(['attachmentBlob'], {
+    atob: globalThis.atob,
+    Blob: globalThis.Blob,
+    request: async request => {
+      calls.push(request);
+      return { id: 'a1', offset: request.offset, total_bytes: 6,
+        data_b64: request.offset === 0 ? 'YWJj' : 'ZGVm' };
+    },
+  });
+  const blob = await c.attachmentBlob('A', { id: 'a1', mime: 'application/octet-stream' });
+  assert.equal(blob.type, 'application/octet-stream');
+  assert.equal(Buffer.from(await blob.arrayBuffer()).toString(), 'abcdef');
+  assert.deepEqual(calls.map(call => call.offset), [0, 3]);
+  assert.ok(calls.every(call => call.type === 'get_attachment' && call.session_id === 'A'));
+});

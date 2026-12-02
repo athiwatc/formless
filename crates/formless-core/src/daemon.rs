@@ -4050,6 +4050,50 @@ impl Daemon {
                 Ok(json!({"id": id, "session_id": session, "bytes": bytes,
                           "total_chars": total, "offset": offset, "end": end, "text": slice}))
             }
+            Request::GetAttachment {
+                session_id,
+                id,
+                offset,
+                length,
+            } => {
+                let (path, bytes) = self
+                    .with_reader(|st| {
+                        let Some((owner, path, bytes)) = st.get_artifact(&id)? else {
+                            return Ok(None);
+                        };
+                        let allowed = if let Some(owner) = owner.as_deref() {
+                            st.session_references_artifact(&id, &session_id, owner)?
+                        } else {
+                            false
+                        };
+                        Ok(allowed.then_some((path, bytes)))
+                    })?
+                    .with_context(|| {
+                        RequestFailure::not_found("attachment not found in this session")
+                    })?;
+                anyhow::ensure!(
+                    usize::try_from(bytes)
+                        .ok()
+                        .is_some_and(|size| size <= MAX_ATTACHMENT_BYTES),
+                    "attachment exceeds the 20 MiB transfer limit"
+                );
+                let offset = offset.unwrap_or(0);
+                let length = length.unwrap_or(UPLOAD_CHUNK_BYTES).min(UPLOAD_CHUNK_BYTES);
+                let data = crate::attachment_access::read_artifact_record_range(
+                    &self.paths,
+                    &path,
+                    bytes,
+                    offset,
+                    length,
+                )?;
+                use base64::Engine;
+                Ok(json!({
+                    "id": id,
+                    "offset": offset,
+                    "total_bytes": bytes,
+                    "data_b64": base64::engine::general_purpose::STANDARD.encode(data),
+                }))
+            }
             Request::ListProviders => {
                 let cfg = self.config()?;
                 let mut providers = vec![json!({
