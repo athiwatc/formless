@@ -8053,7 +8053,7 @@
       const acknowledged = sub && S.pushAcknowledged?.room === S.room && S.pushAcknowledged?.endpoint === sub.endpoint;
       const pending = sub && S.pushRegistration?.socket === S.ws && S.pushRegistration?.endpoint === sub.endpoint;
       const setupProblem = S.pushSetupProblem?.room === S.room ? S.pushSetupProblem.message : null;
-      const test = S.pushTestResult?.room === S.room ? S.pushTestResult : null;
+      const test = sub && S.pushTestResult?.room === S.room && S.pushTestResult?.endpoint === sub.endpoint ? S.pushTestResult : null;
       box.replaceChildren(...[
         sub
           ? h("span", null,
@@ -8206,7 +8206,8 @@
     const room = S.room;
     const wire = sub.toJSON();
     const replaceEndpoint = typeof previousEndpoint === "string" && previousEndpoint !== wire.endpoint ? previousEndpoint : null;
-    if (S.pushTestResult?.room === room) S.pushTestResult = null;
+    if (S.pushTest?.room === room && S.pushTest.endpoint !== wire.endpoint) cancelPendingPushTest();
+    if (S.pushTestResult?.room === room && S.pushTestResult.endpoint !== wire.endpoint) S.pushTestResult = null;
     let resolve;
     const settled = new Promise((done) => { resolve = done; });
     const finish = (socket, outcome) => {
@@ -8241,6 +8242,13 @@
     catch (error) { finish(ws); throw error; }
   }
   const PUSH_TEST_TIMEOUT_MS = 45000;
+  function cancelPendingPushTest() {
+    const pending = S.pushTest;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pending.socket.removeEventListener("close", pending.closed);
+    S.pushTest = null;
+  }
   function finishPushTest(ws, id, response, message) {
     const pending = S.pushTest;
     if (!pending || pending.socket !== ws || pending.id !== id) return;
@@ -8248,7 +8256,7 @@
     ws.removeEventListener("close", pending.closed);
     S.pushTest = null;
     if (S.ws === ws && S.room === pending.room) {
-      S.pushTestResult = { room: pending.room, response, message };
+      S.pushTestResult = { room: pending.room, endpoint: pending.endpoint, response, message };
       if (!S.forgetting && S.view === "settings") renderView();
     }
   }
@@ -8262,9 +8270,9 @@
     if (S.pushTest) return;
     const id = crypto.randomUUID();
     const closed = () => finishPushTest(ws, id, null, "The relay connection closed before the test result arrived.");
-    const pending = { socket: ws, room, id, timer: null, closed };
+    const pending = { socket: ws, room, endpoint: sub.endpoint, id, timer: null, closed };
     S.pushTest = pending;
-    S.pushTestResult = { room, pending: true };
+    S.pushTestResult = { room, endpoint: sub.endpoint, pending: true };
     pending.timer = setTimeout(() => finishPushTest(ws, id, null, "The relay did not return a test notification result."), PUSH_TEST_TIMEOUT_MS);
     ws.addEventListener("close", closed, { once: true });
     try { ws.send(JSON.stringify({ relay: "push_test", id })); }
@@ -8328,6 +8336,7 @@
   }
   function removePushSubscription(knownSub) {
     if (S.pushRemoval) return S.pushRemoval;
+    cancelPendingPushTest();
     if (S.pushTestResult?.room === S.room) S.pushTestResult = null;
     S.pushOptOut = true;
     S.pushRemoval = (async () => {

@@ -3231,7 +3231,7 @@ test('turn off cancels service-worker recovery before removing every known relay
   };
   const timers = [];
   const c = setup([
-    'removePushSubscription', 'cancelPendingPushRotation', 'completePushRotationCancellation', 'requestPushRotation', 'browserPushSubscription',
+    'removePushSubscription', 'cancelPendingPushTest', 'cancelPendingPushRotation', 'completePushRotationCancellation', 'requestPushRotation', 'browserPushSubscription',
     'boundedPushCleanup', 'removeRelayPush',
   ], {
     navigator: { serviceWorker: { getRegistration: async () => registration } },
@@ -3245,7 +3245,7 @@ test('turn off cancels service-worker recovery before removing every known relay
   });
   Object.assign(c.S, {
     ws, room: 'room', relayReady: true,
-    pushTestResult: { room: 'room', message: 'The relay connection closed before the test result arrived.' },
+    pushTestResult: { room: 'room', endpoint: currentEndpoint, message: 'The relay connection closed before the test result arrived.' },
   });
   const removal = c.removePushSubscription(subscription);
   await waitForFrames(1);
@@ -3327,7 +3327,7 @@ test('failed relay cleanup keeps disabled endpoint lineage for a later retry', a
   };
   const ws = { readyState: 0, addEventListener() {}, removeEventListener() {} };
   const c = setup([
-    'removePushSubscription', 'cancelPendingPushRotation', 'completePushRotationCancellation', 'requestPushRotation', 'browserPushSubscription',
+    'removePushSubscription', 'cancelPendingPushTest', 'cancelPendingPushRotation', 'completePushRotationCancellation', 'requestPushRotation', 'browserPushSubscription',
     'boundedPushCleanup', 'removeRelayPush',
   ], {
     navigator: { serviceWorker: { getRegistration: async () => registration } },
@@ -3427,14 +3427,26 @@ test('relay reconnect skips a refused endpoint and a successful manual retry cle
   assert.equal(frames.length, 3);
 });
 
+test('same subscription re-registration preserves its completed test result', () => {
+  const endpoint = 'https://fcm.googleapis.com/current-device';
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send() {} };
+  const c = setup(['registerRelayPush']);
+  const result = { room: 'room', endpoint, message: 'The relay connection closed before the test result arrived.' };
+  Object.assign(c.S, { ws, room: 'room', pushTestResult: result });
+
+  c.registerRelayPush(ws, { endpoint, toJSON: () => ({ endpoint }) });
+  assert.equal(c.S.pushTestResult, result);
+});
+
 test('new subscription refusal clears a stale test disconnect result', () => {
   const endpoint = 'https://fcm.googleapis.com/new-device';
+  const oldEndpoint = 'https://fcm.googleapis.com/old-device';
   const frames = [];
   const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
   const c = setup(['registerRelayPush', 'pushRefused'], { toast() {}, renderView() {} });
   Object.assign(c.S, {
     ws, room: 'room', view: 'settings',
-    pushTestResult: { room: 'room', message: 'The relay connection closed before the test result arrived.' },
+    pushTestResult: { room: 'room', endpoint: oldEndpoint, message: 'The relay connection closed before the test result arrived.' },
   });
 
   c.registerRelayPush(ws, { endpoint, toJSON: () => ({ endpoint }) });
@@ -3461,7 +3473,7 @@ test('Settings waits for relay acknowledgement and shows each test push result',
   Object.assign(c.S, {
     room: 'room',
     ws: { readyState: 1 },
-    pushTestResult: { room: 'room', response: { state: 'ok', subscriptions: [
+    pushTestResult: { room: 'room', endpoint, response: { state: 'ok', subscriptions: [
       { device: 1, service: 'fcm.googleapis.com', outcome: 'delivered', status: 201 },
       { device: 2, service: 'updates.push.services.mozilla.com', outcome: 'rejected', status: 401 },
     ] } },
@@ -3511,8 +3523,44 @@ test('Settings test push requests require an acknowledged subscription and retai
   const id = frames[0].id;
   c.finishPushTest(ws, id, { state: 'ok', subscriptions: [{ device: 1, service: 'fcm.googleapis.com', outcome: 'delivered', status: 201 }] });
   assert.equal(c.S.pushTest, null);
+  assert.equal(c.S.pushTestResult.endpoint, 'https://fcm.googleapis.com/private-token');
   assert.equal(c.S.pushTestResult.response.subscriptions[0].status, 201);
   assert.equal(listeners.close, undefined);
+});
+
+test('opt-out cancels a pending test so late response, timeout or close cannot restore its result', async () => {
+  const endpoint = 'https://fcm.googleapis.com/test-device';
+  const frames = [], cleared = [];
+  const listeners = new Map();
+  let timeout;
+  const ws = {
+    readyState: 1,
+    addEventListener: (type, handler) => listeners.set(type, handler),
+    removeEventListener: (type, handler) => { if (listeners.get(type) === handler) listeners.delete(type); },
+    send: frame => frames.push(JSON.parse(frame)),
+  };
+  const c = setup([
+    'pushTest', 'finishPushTest', 'cancelPendingPushTest', 'removePushSubscription', 'browserPushSubscription',
+  ], {
+    crypto: { randomUUID: () => 'test-id' },
+    PUSH_TEST_TIMEOUT_MS: 45000,
+    setTimeout: callback => { timeout = callback; return 9; },
+    clearTimeout: id => cleared.push(id),
+  });
+  Object.assign(c.S, { ws, room: 'room', relayReady: true, pushAcknowledged: { room: 'room', endpoint } });
+  c.pushTest({ endpoint });
+  const pending = c.S.pushTest;
+  const removal = c.removePushSubscription();
+  assert.equal(c.S.pushTest, null);
+  assert.equal(c.S.pushTestResult, null);
+  assert.deepEqual(cleared, [9]);
+  assert.equal(listeners.has('close'), false);
+  await removal;
+
+  timeout();
+  pending.closed();
+  c.finishPushTest(ws, frames[0].id, { state: 'ok' });
+  assert.equal(c.S.pushTestResult, null);
 });
 
 test('service worker subscription rotation registers through the current relay session', () => {
