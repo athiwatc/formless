@@ -1546,6 +1546,7 @@ pub struct Daemon {
     forecast_admission: StdMutex<()>,
     backup_retry_pending: AtomicBool,
     storage_full: StdMutex<Option<StorageFullState>>,
+    queued_message_recovery_pending: AtomicBool,
     forecast_consents: StdMutex<HashMap<String, ForecastConsent>>,
     run_admissions: StdMutex<HashMap<String, Arc<RunAdmission>>>,
     pipeline_policies: Arc<StdMutex<crate::pipeline_policy::Registry>>,
@@ -1856,6 +1857,7 @@ impl Daemon {
             forecast_admission: StdMutex::new(()),
             backup_retry_pending: AtomicBool::new(false),
             storage_full: StdMutex::new(None),
+            queued_message_recovery_pending: AtomicBool::new(false),
             forecast_consents: StdMutex::new(Default::default()),
             run_admissions: StdMutex::new(Default::default()),
             pipeline_policies: Arc::new(StdMutex::new(Default::default())),
@@ -2707,10 +2709,10 @@ impl Daemon {
             .is_some_and(|state| state.notified_runs.contains(run_id))
     }
 
-    fn ensure_storage_available(&self) -> Result<()> {
+    fn ensure_storage_available(&self) -> Result<bool> {
         let snapshot = self.storage_full.locked().clone();
         let Some(snapshot) = snapshot else {
-            return Ok(());
+            return Ok(false);
         };
         if !self.runs.locked().is_empty() {
             return Err(self.storage_full_error());
@@ -2734,17 +2736,22 @@ impl Daemon {
             return Err(self.storage_full_error());
         }
         let mut state = self.storage_full.locked();
-        match state.as_ref() {
-            None => Ok(()),
+        let recovered = match state.as_ref() {
+            None => true,
             Some(current) if current.generation == snapshot.generation => {
                 *state = None;
-                Ok(())
+                true
             }
             Some(_) => {
                 drop(state);
-                Err(self.storage_full_error())
+                return Err(self.storage_full_error());
             }
+        };
+        if recovered {
+            self.queued_message_recovery_pending
+                .store(true, Ordering::SeqCst);
         }
+        Ok(recovered)
     }
 
     fn ensure_maintenance_idle(&self) -> Result<()> {
@@ -8030,6 +8037,10 @@ impl Daemon {
 
     async fn start_next_queued_message(self: &Arc<Self>, session_id: String) {
         if let Err(error) = self.ensure_storage_available() {
+            if crate::storage::is_storage_full_error(&error) {
+                self.queued_message_recovery_pending
+                    .store(true, Ordering::SeqCst);
+            }
             tracing::warn!("queued message remains until storage recovers: {error:#}");
             return;
         }
@@ -14707,9 +14718,33 @@ impl Daemon {
     }
 
     pub async fn run_due_jobs(self: &Arc<Self>) {
-        if let Err(error) = self.ensure_storage_available() {
-            tracing::warn!("scheduled jobs deferred until storage recovers: {error:#}");
-            return;
+        let recovered = match self.ensure_storage_available() {
+            Ok(recovered) => recovered,
+            Err(error) => {
+                if crate::storage::is_storage_full_error(&error) {
+                    self.queued_message_recovery_pending
+                        .store(true, Ordering::SeqCst);
+                }
+                tracing::warn!("scheduled jobs deferred until storage recovers: {error:#}");
+                return;
+            }
+        };
+        let retry_queued_messages = self
+            .queued_message_recovery_pending
+            .swap(false, Ordering::SeqCst);
+        if recovered || retry_queued_messages {
+            match self.with_reader(|store| store.queued_message_sessions()) {
+                Ok(sessions) => {
+                    for session_id in sessions {
+                        self.start_next_queued_message(session_id).await;
+                    }
+                }
+                Err(error) => {
+                    self.queued_message_recovery_pending
+                        .store(true, Ordering::SeqCst);
+                    tracing::warn!("queued messages remain until storage recovers: {error:#}")
+                }
+            }
         }
         let Ok(due) = self.with_store(|st| st.due_jobs(chrono::Utc::now())) else {
             return;

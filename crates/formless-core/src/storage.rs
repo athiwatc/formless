@@ -5532,6 +5532,18 @@ impl Store {
         Ok(rows)
     }
 
+    pub(crate) fn queued_message_sessions(&self) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT q.session_id FROM queued_messages q
+             JOIN sessions s ON s.id=q.session_id
+             WHERE s.deleted_at IS NULL ORDER BY q.session_id",
+        )?;
+        let sessions = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        Ok(sessions)
+    }
+
     /// The Session's queued messages with their ids, in send order.
     pub fn queued_items(&self, session_id: &str) -> Result<Vec<formless_protocol::QueuedMessage>> {
         let mut stmt =
