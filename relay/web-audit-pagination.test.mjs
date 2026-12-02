@@ -21,6 +21,7 @@ function fixture() {
       return new Promise((resolve, reject) => calls.push({ req, resolve, reject }));
     },
     act: async () => ({}),
+    fetchResourceSnapshot: async () => ({ unchanged: false, value: {} }),
     refreshDescriptionReviews: async () => {},
     applyMotion() {}, applyLanguage() {}, renderView() {}, renderStatus() {}, renderApproval() {},
   });

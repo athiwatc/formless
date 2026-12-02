@@ -327,7 +327,7 @@ fn invocation_served_models_are_exposed_in_tool_detail() {
 
 #[cfg(test)]
 #[test]
-fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
+fn upgrade_paths_from_v80_v81_and_v82_reach_v85_and_preserve_data() {
     let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     for start_version in [80i64, 81, 82] {
@@ -1276,7 +1276,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 85;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1584,7 +1584,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 83] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -1957,6 +1957,38 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, |c| {
+        add_column(
+            c,
+            "sessions",
+            "transcript_mutation_revision INTEGER NOT NULL DEFAULT 0",
+        )?;
+        c.execute_batch(
+            "CREATE TRIGGER IF NOT EXISTS messages_transcript_revision_update
+               AFTER UPDATE ON messages
+               WHEN OLD.id IS NOT NEW.id
+                 OR OLD.session_id IS NOT NEW.session_id
+                 OR OLD.seq IS NOT NEW.seq
+                 OR OLD.role IS NOT NEW.role
+                 OR OLD.content IS NOT NEW.content
+                 OR OLD.created_at IS NOT NEW.created_at
+                 OR OLD.meta IS NOT NEW.meta
+                 OR OLD.generated_by IS NOT NEW.generated_by
+               BEGIN
+                 UPDATE sessions SET transcript_mutation_revision = transcript_mutation_revision + 1
+                  WHERE id = OLD.session_id;
+                 UPDATE sessions SET transcript_mutation_revision = transcript_mutation_revision + 1
+                  WHERE id = NEW.session_id AND NEW.session_id != OLD.session_id;
+               END;
+             CREATE TRIGGER IF NOT EXISTS messages_transcript_revision_delete
+               AFTER DELETE ON messages
+               BEGIN
+                 UPDATE sessions SET transcript_mutation_revision = transcript_mutation_revision + 1
+                  WHERE id = OLD.session_id;
+               END;",
+        )?;
+        Ok(())
+    }),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -3213,6 +3245,53 @@ impl Store {
             .query_map(params![session_id, after], Self::row_msg)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub(crate) fn transcript_mutation_revision(&self, session_id: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT transcript_mutation_revision FROM sessions WHERE id=?1",
+            [session_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// A bounded page immediately before `before`, returned in transcript order.
+    pub(crate) fn list_messages_before_page(
+        &self,
+        session_id: &str,
+        before: i64,
+        limit: usize,
+    ) -> Result<(Vec<MessageInfo>, bool)> {
+        let limit = limit.max(1).min(i64::MAX as usize - 1) as i64;
+        let mut stmt = self.conn.prepare(
+            "SELECT * FROM messages WHERE session_id=?1 AND seq<?2 ORDER BY seq DESC LIMIT ?3",
+        )?;
+        let mut rows = stmt
+            .query_map(params![session_id, before, limit + 1], Self::row_msg)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_older = rows.len() as i64 > limit;
+        rows.truncate(limit as usize);
+        rows.reverse();
+        Ok((rows, has_older))
+    }
+
+    /// The newest bounded transcript page, returned in transcript order.
+    pub(crate) fn list_messages_tail_page(
+        &self,
+        session_id: &str,
+        limit: usize,
+    ) -> Result<(Vec<MessageInfo>, bool)> {
+        let limit = limit.max(1).min(i64::MAX as usize - 1) as i64;
+        let mut stmt = self
+            .conn
+            .prepare("SELECT * FROM messages WHERE session_id=?1 ORDER BY seq DESC LIMIT ?2")?;
+        let mut rows = stmt
+            .query_map(params![session_id, limit + 1], Self::row_msg)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_older = rows.len() as i64 > limit;
+        rows.truncate(limit as usize);
+        rows.reverse();
+        Ok((rows, has_older))
     }
 
     /// Total characters of a Session's message contents, without loading
@@ -11582,3 +11661,123 @@ mod preview_schema_compat_tests;
 
 #[path = "session_selection_store.rs"]
 mod session_selection_store;
+
+#[cfg(test)]
+mod transcript_page_tests {
+    use super::*;
+
+    #[test]
+    fn tail_and_older_pages_are_bounded_and_ordered() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store
+            .create_session(Some("synthetic transcript fixture".into()))
+            .unwrap();
+        for index in 1..=5 {
+            store
+                .append_message(&session.id, "assistant", &format!("message {index}"))
+                .unwrap();
+        }
+
+        let (tail, has_older) = store.list_messages_tail_page(&session.id, 2).unwrap();
+        assert_eq!(
+            tail.iter().map(|message| message.seq).collect::<Vec<_>>(),
+            [4, 5]
+        );
+        assert!(has_older);
+
+        let (older, has_older) = store
+            .list_messages_before_page(&session.id, tail[0].seq, 2)
+            .unwrap();
+        assert_eq!(
+            older.iter().map(|message| message.seq).collect::<Vec<_>>(),
+            [2, 3]
+        );
+        assert!(has_older);
+
+        let (oldest, has_older) = store
+            .list_messages_before_page(&session.id, older[0].seq, 2)
+            .unwrap();
+        assert_eq!(
+            oldest.iter().map(|message| message.seq).collect::<Vec<_>>(),
+            [1]
+        );
+        assert!(!has_older);
+        assert_eq!(
+            store
+                .list_messages_after(&session.id, tail[0].seq)
+                .unwrap()
+                .iter()
+                .map(|message| message.seq)
+                .collect::<Vec<_>>(),
+            [5]
+        );
+    }
+
+    #[test]
+    fn five_thousand_message_cursor_distinguishes_appends_from_history_mutations() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store
+            .create_session(Some("synthetic reconnect fixture".into()))
+            .unwrap();
+        let mut edited_id = None;
+        for index in 1..=5000 {
+            let message = store
+                .append_message(
+                    &session.id,
+                    if index % 2 == 0 { "user" } else { "assistant" },
+                    &format!("message {index}"),
+                )
+                .unwrap();
+            if index == 2500 {
+                edited_id = Some(message.id);
+            }
+        }
+
+        let initial_revision = store.transcript_mutation_revision(&session.id).unwrap();
+        let (tail, has_older) = store.list_messages_tail_page(&session.id, 100).unwrap();
+        assert_eq!(tail.len(), 100);
+        assert_eq!(tail.first().unwrap().seq, 4901);
+        assert_eq!(tail.last().unwrap().seq, 5000);
+        assert!(has_older);
+        assert!(store
+            .list_messages_after(&session.id, 5000)
+            .unwrap()
+            .is_empty());
+
+        let appended = store
+            .append_message(&session.id, "assistant", "message 5001")
+            .unwrap();
+        assert_eq!(
+            store.transcript_mutation_revision(&session.id).unwrap(),
+            initial_revision
+        );
+        assert_eq!(
+            store
+                .list_messages_after(&session.id, 5000)
+                .unwrap()
+                .iter()
+                .map(|message| message.seq)
+                .collect::<Vec<_>>(),
+            [5001]
+        );
+
+        store
+            .conn
+            .execute(
+                "UPDATE messages SET meta=?1 WHERE id=?2",
+                params![r#"{"tag":"metadata-only"}"#, appended.id],
+            )
+            .unwrap();
+        let metadata_revision = store.transcript_mutation_revision(&session.id).unwrap();
+        assert!(metadata_revision > initial_revision);
+
+        store
+            .edit_message(&session.id, edited_id.as_deref().unwrap(), "rewritten 2500")
+            .unwrap();
+        let changed_revision = store.transcript_mutation_revision(&session.id).unwrap();
+        assert!(changed_revision > metadata_revision);
+        let (reset_tail, has_older) = store.list_messages_tail_page(&session.id, 100).unwrap();
+        assert_eq!(reset_tail.last().unwrap().seq, 2500);
+        assert!(has_older);
+    }
+}

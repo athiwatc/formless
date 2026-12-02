@@ -19,6 +19,35 @@ use crate::tools as toolreg;
 use crate::Paths;
 use correction_loop::{CorrectionBatch, CorrectionClass, CorrectionStreak};
 
+fn versioned_snapshot(value: Value, known_version: Option<String>) -> Result<Value> {
+    let version = format!("{:x}", Sha256::digest(serde_json::to_vec(&value)?));
+    if known_version.as_deref() == Some(version.as_str()) {
+        Ok(json!({ "version": version, "unchanged": true }))
+    } else {
+        Ok(json!({ "version": version, "unchanged": false, "value": value }))
+    }
+}
+
+#[cfg(test)]
+mod resource_snapshot_tests {
+    use super::*;
+
+    #[test]
+    fn identical_data_returns_opaque_version_without_payload() {
+        let first = versioned_snapshot(json!({"tools": ["a", "b"]}), None).unwrap();
+        let version = first["version"].as_str().unwrap().to_owned();
+        assert_eq!(first["unchanged"], false);
+        assert_eq!(first["value"], json!({"tools": ["a", "b"]}));
+
+        let same = versioned_snapshot(json!({"tools": ["a", "b"]}), Some(version.clone())).unwrap();
+        assert_eq!(same, json!({"version": version, "unchanged": true}));
+
+        let changed = versioned_snapshot(json!({"tools": ["a", "c"]}), Some(version)).unwrap();
+        assert_eq!(changed["unchanged"], false);
+        assert_eq!(changed["value"]["tools"], json!(["a", "c"]));
+    }
+}
+
 #[path = "topic_orchestrator.rs"]
 mod topic_orchestrator;
 
@@ -2187,6 +2216,11 @@ impl Daemon {
                 v["jobs_warning"] = json!(self.jobs_keep_alive_warning());
                 Ok(v)
             }
+            Request::GetSettingsSnapshot { known_version } => {
+                let mut value = self.config()?.settings_summary(&self.paths);
+                value["jobs_warning"] = json!(self.jobs_keep_alive_warning());
+                versioned_snapshot(value, known_version)
+            }
             Request::Shutdown => {
                 let token = self.shutdown.clone();
                 tokio::spawn(async move {
@@ -2611,11 +2645,18 @@ impl Daemon {
             Request::GetTranscriptBarrier { id } => {
                 // No store lock is held while taking the producer clock. A
                 // start after this sample cannot precede the completed read.
-                let snapshot = self.transcript_snapshot(id)?;
+                let snapshot = self.transcript_snapshot(id, None, None, None, None)?;
                 let barrier = self.transcript_attempts.barrier();
                 Ok(json!({"snapshot":snapshot,"barrier":barrier,"mode":"future_attempts_only_v1"}))
             }
-            Request::GetSession { id } => self.transcript_snapshot(id),
+            Request::GetSession { id } => self.transcript_snapshot(id, None, None, None, None),
+            Request::GetSessionPage {
+                id,
+                after_seq,
+                known_revision,
+                before_seq,
+                limit,
+            } => self.transcript_snapshot(id, after_seq, known_revision, before_seq, limit),
             Request::ForkSession {
                 id,
                 name,
@@ -5038,6 +5079,10 @@ impl Daemon {
             Request::ListTools => Ok(serde_json::to_value(
                 self.with_reader(|s| s.list_tool_summaries(true))?,
             )?),
+            Request::GetToolsSnapshot { known_version } => versioned_snapshot(
+                serde_json::to_value(self.with_reader(|s| s.list_tool_summaries(true))?)?,
+                known_version,
+            ),
             Request::ListModules => Ok(serde_json::to_value(
                 self.with_reader(|s| s.list_modules())?,
             )?),
@@ -5541,6 +5586,10 @@ impl Daemon {
             Request::ListProposals => Ok(serde_json::to_value(
                 self.with_reader(|s| s.list_proposals())?,
             )?),
+            Request::GetProposalsSnapshot { known_version } => versioned_snapshot(
+                serde_json::to_value(self.with_reader(|s| s.list_proposals())?)?,
+                known_version,
+            ),
             Request::ListModelStats { since } => {
                 let (stats, usage) = self.with_reader(|s| {
                     let stats = match since.as_deref() {

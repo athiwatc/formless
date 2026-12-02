@@ -26,7 +26,7 @@ function setup(names, extra = {}) {
     toast() {}, note() {}, renderSessions() {}, renderComposer() {}, renderTopicContext() {}, renderTopicNavigation() {},
     refreshSessions: async () => {}, refreshTopics: async () => {}, openSession: async id => { c.S.current = id; },
     setView() {}, closeSidebar() {}, ...extra });
-  vm.runInContext(names.map(fn).join('\n'), c);
+  vm.runInContext([fn('sessionPageOptions'), fn('mergeMessagePage'), fn('loadSessionPage'), "const TRANSCRIPT_PAGE_SIZE=100;", ...names.map(fn)].join('\n'), c);
   return c;
 }
 const json = value => JSON.parse(JSON.stringify(value));
@@ -510,7 +510,7 @@ test('attempt snapshot polling refreshes only the open transcript and rejects la
   vm.runInContext('let attemptRefresh = null; let sessionSeq = 1;', c);
   c.S.current = 'build-transcript'; c.S.sessionLoad = { id: c.S.current, status: 'loaded' };
   const first = c.refreshAttemptTranscript(), duplicate = c.refreshAttemptTranscript();
-  assert.deepEqual(replies.map(item => item.req), [{ type: 'get_session', id: 'build-transcript' }]);
+  assert.deepEqual(replies.map(item => item.req), [{ type: 'get_session_page', id: 'build-transcript', after_seq: -1 }]);
   replies[0].wait.resolve({ messages: [{ id: 'm', content: 'Claude progress' }] });
   await Promise.all([first, duplicate]);
   assert.equal(c.S.messages[0].content, 'Claude progress');

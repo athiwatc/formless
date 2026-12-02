@@ -334,6 +334,12 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
     record(`get_session:${request.id}`);
     return new Promise(resolve => pending.set(request.id, resolve));
   };
+  c.request = request => {
+    if (request.type !== "get_session_page") return Promise.resolve({ used_tokens: 0, context_tokens: 1, runs: 0, total: {} });
+    record(`get_session:${request.id}`);
+    return new Promise(resolve => pending.set(request.id, resolve));
+  };
+  vm.runInContext([fn("sessionPageOptions"), fn("mergeMessagePage"), fn("mergeSessionPage"), asyncFn("loadSessionPage"), "const TRANSCRIPT_PAGE_SIZE=100;"].join("\n"), c);
   c.flushOutbox = () => Promise.resolve();
   c.isRunning = () => false;
   c.sessionSeq = 0;
