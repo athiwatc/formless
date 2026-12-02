@@ -66,7 +66,7 @@ function setup(names, extras = {}) {
     vm.runInContext(['currentRunTarget', 'ensureRunTarget'].map(fn).join('\n'), context);
   }
   const storageFunctions = ['outboxStorageKey','draftStorageKey','attachmentStorageKey','sessionCacheKey','outboxLockName','sessionStorageKey','loadDraft','normalizeTextareaValue','sharedSlashDraftKey','sharedSlashDraftValue','rememberSharedSlashDraft','clearSharedSlashDraft','clearEditedSharedSlashDraft','isSharedSlashDraft','shareSendBlocked','clearShareAttachmentFailure','resolveFailedSharedFiles','clearSubmittedDraft','loadOutbox','saveDraft','restoreDraft','persistOutbox','hasOutboxLock','withOutboxLock','refreshOutbox','activateStorageScope','loadAttachmentInventory','saveAttachmentInventory','refreshAttachmentInventory','fetchFreshAttachmentInventory','enqueueOutbox','canFlushOutbox','discardOutbox','flushOutbox','onStorage'];
-  const dependencies = [...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
+  const dependencies = [...(names.some(name => ['messageBody', 'renderHistory'].includes(name)) ? ['releaseAttachmentObjectUrls'] : []), ...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
   if (names.includes('showNextAsk')) vm.runInContext(source.slice(source.indexOf('  let askResolve'), source.indexOf('  /** Promise-based prompt')), context);
   if (names.includes('renderApproval') || names.includes('branchSummaryReviewText')) {
     const start = source.indexOf('  const BIDI =');
@@ -3190,4 +3190,72 @@ test('attachment history downloads bytes in daemon-checked ranges', async () => 
   assert.equal(Buffer.from(await blob.arrayBuffer()).toString(), 'abcdef');
   assert.deepEqual(calls.map(call => call.offset), [0, 3]);
   assert.ok(calls.every(call => call.type === 'get_attachment' && call.session_id === 'A'));
+});
+
+test('history keeps playback URLs while retained and revokes them on rebuild or removal', () => {
+  const revoked = [];
+  const h = (tag, attrs, ...children) => ({
+    tag, attrs, children,
+    querySelectorAll() { return []; },
+    replaceChildren(...nodes) { this.children = nodes; },
+    append(...nodes) { this.children.push(...nodes); },
+  });
+  const c = setup(['messageBody', 'releaseAttachmentObjectUrls', 'reconcileChildren'], {
+    h,
+    refreshDiagrams() {},
+    URL: { revokeObjectURL: url => revoked.push(url) },
+  });
+  vm.runInContext('const rendered = new Map();', c);
+  const media = {
+    url: 'blob:playing',
+    getAttribute(name) { return name === 'data-attachment-object-url' ? this.url : null; },
+    removeAttribute() { this.url = null; },
+  };
+  const row = {
+    matches: () => false,
+    querySelectorAll: () => [media],
+    remove() { parent.firstChild = null; },
+    get nextSibling() { return null; },
+  };
+  const parent = {
+    firstChild: row,
+    insertBefore() { throw new Error('retained history row should not move'); },
+  };
+  c.reconcileChildren(parent, [row]);
+  assert.deepEqual(revoked, [], 'retained playback remains active');
+  c.reconcileChildren(parent, []);
+  assert.deepEqual(revoked, ['blob:playing'], 'removed playback is revoked');
+
+  media.url = 'blob:rebuilt';
+  const body = c.messageBody({ id: 'message', role: 'system-note', content: 'before' }, () => {});
+  const querySelectorAll = body.querySelectorAll.bind(body);
+  body.querySelectorAll = selector => selector === '[data-attachment-object-url]' ? [media] : querySelectorAll(selector);
+  c.messageBody({ id: 'message', role: 'system-note', content: 'after' }, () => {});
+  assert.deepEqual(revoked, ['blob:playing', 'blob:rebuilt'], 'rebuilt message media is revoked');
+});
+
+test('removed attachment rows do not allocate late playback object URLs', async () => {
+  const loading = deferred();
+  const created = [];
+  const h = (tag, attrs, ...children) => ({
+    tag, attrs: attrs || {}, children: children.filter(child => child != null && child !== false),
+    append(...nodes) { this.children.push(...nodes); },
+  });
+  const c = setup(['attachmentTags', 'humanBytes'], {
+    h,
+    attachmentBlob: () => loading.promise,
+    URL: { createObjectURL: blob => { created.push(blob); return 'blob:late'; } },
+  });
+  const [list] = c.attachmentTags({ session_id: 'A', meta: JSON.stringify({ attachments: [
+    { id: 'a1', name: 'voice.mp3', mime: 'audio/mpeg', bytes: 3 },
+  ] }) });
+  const row = list.children[0];
+  row.isConnected = true;
+  const play = row.children.find(child => child.tag === 'button' && child.children[0] === 'Play audio');
+  const playback = play.attrs.onclick({ currentTarget: play });
+  row.isConnected = false;
+  loading.resolve({});
+  await playback;
+  assert.deepEqual(created, []);
+  assert.equal(row.children.some(child => child.tag === 'audio'), false);
 });
