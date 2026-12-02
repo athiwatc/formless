@@ -20940,6 +20940,10 @@ mod credential_env;
 mod tests {
     use super::*;
 
+    mod render_snapshots {
+        include!("render_snapshots.rs");
+    }
+
     #[test]
     fn memory_activity_note_escapes_controls_in_stored_fields() {
         let memory = serde_json::from_value(serde_json::json!({
