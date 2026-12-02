@@ -3288,10 +3288,17 @@ All thresholds in this section are **configurable** (§13); defaults stated.
   with the same redacted input; anything else fails that replay item with
   `unrecorded MCP call in replay`.
 - A Tool that genuinely requires live network to replay is marked
-  **replay-limited**; its Candidate can only be promoted with explicit user
-  approval in the TUI, never automatically. A Candidate with an `mcp:`
-  Capability is replay-limited too: what it sends a server can't be
-  checked offline.
+  **replay-limited**; explicit user approval is requested before replay begins,
+  never after a blocked fetch has already counted as a regression. In this mode
+  only bodyless `GET` requests within the Candidate's declared network scopes
+  are sent; the normal per-hop scope, DNS and private-address checks remain in
+  force. The baseline is replayed with the same narrowed network scopes. File
+  writes remain in the throwaway overlay, and processes, environment secrets,
+  clipboard, notifications, model calls and other external effects remain
+  unavailable. A Candidate with an `mcp:` Capability is replay-limited too:
+  nested MCP calls still use only recorded output and never reach a server.
+  Replay-limited approval is not automatic-promotion evidence; all holdout and
+  promotion gates still apply.
 
 ### 8.5 Promotion
 

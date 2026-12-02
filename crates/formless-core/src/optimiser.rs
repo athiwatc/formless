@@ -810,7 +810,7 @@ impl Daemon {
                     format!("{verdict}: {impact}. Review this Tool's optimiser attempt detail for the old/new contract changes and affected Tools/scripts/jobs before approving.")
                 })
                 .unwrap_or_else(|_| "Schema compatibility could not be verified; inspect the attempt detail".into()),
-            PromotionGate::ReplayLimited => "replay_limited".to_owned(),
+            PromotionGate::ReplayLimited => "ReplayLimited consent is required before replay: the baseline and Candidate may issue only bodyless GET requests within the Candidate's declared network scopes; address checks remain active, and process and other external effects stay denied.".to_owned(),
             PromotionGate::Holdout(_) => "Held-out improvement is not yet statistically established (small sample or insignificant paired result). Review the attempt's held-out scores, 95% Wilson intervals, discordant pairs, exact p-value and frozen provenance before manually approving.".into(),
         };
         let kind = if matches!(&ticket.gate, PromotionGate::Widening) {
@@ -897,7 +897,12 @@ impl Daemon {
             }
             PromotionGate::ReplayLimited => {
                 approvals.replay_limited = true;
-                self.promote_attempt(&info, &attempt_id, &cfg, approvals);
+                if approvals.capability_narrowing && approvals.evaluation.is_none() {
+                    self.replay_and_maybe_promote(attempt_id, &cfg, approvals)
+                        .await;
+                } else {
+                    self.promote_attempt(&info, &attempt_id, &cfg, approvals);
+                }
             }
             PromotionGate::Holdout(context) => {
                 approvals.holdout_context = Some(context);
@@ -1051,6 +1056,35 @@ impl Daemon {
         };
         let cand_caps = Capabilities::parse(&cand.capabilities).unwrap_or_default();
         let cur_caps = Capabilities::parse(&ver.capabilities).unwrap_or_default();
+        if approvals.capability_narrowing
+            && (cand_caps.net.is_some() || !cand_caps.mcp.is_empty())
+            && !approvals.replay_limited
+        {
+            let detail = "ReplayLimited consent is required before held-out network replay; no replay has run yet.";
+            let _ = self.with_store(|st| {
+                st.update_attempt(&attempt_id, "awaiting_approval", detail, None, None, 0, 0)
+            });
+            self.request_promotion_ticket(
+                &info,
+                PromotionTicket {
+                    attempt_id,
+                    gate: PromotionGate::ReplayLimited,
+                    approvals,
+                },
+                cand,
+            );
+            return;
+        }
+        let replay_mode = if approvals.capability_narrowing && approvals.replay_limited {
+            HostMode::ReplayLimited
+        } else {
+            HostMode::Replay
+        };
+        let baseline_caps = if approvals.capability_narrowing && approvals.replay_limited {
+            &cand_caps
+        } else {
+            &cur_caps
+        };
         let input_schemas = (|| -> Result<_> {
             use formless_runtime::structured_output::JsonOutputSchema;
             Ok((
@@ -1108,7 +1142,7 @@ impl Daemon {
                 };
                 let cand_ok = candidate_accepts
                     && self
-                        .replay_one(
+                        .replay_one_with_mode(
                             &info.name,
                             &cand.code,
                             &cand_caps,
@@ -1118,20 +1152,22 @@ impl Daemon {
                             Some(cand),
                             0,
                             new_overlay(),
+                            replay_mode,
                         )
                         .await;
                 let base_ok = baseline_accepts
                     && self
-                        .replay_one(
+                        .replay_one_with_mode(
                             &info.name,
                             &ver.code,
-                            &cur_caps,
+                            baseline_caps,
                             ver.memory_mb,
                             &ver.output_schema,
                             input,
                             None,
                             0,
                             new_overlay(),
+                            replay_mode,
                         )
                         .await;
                 match (cand_ok, base_ok) {
@@ -1227,7 +1263,10 @@ impl Daemon {
                 );
                 return;
             }
-            if (cand_caps.net.is_some() || !cand_caps.mcp.is_empty()) && !approvals.replay_limited {
+            if !approvals.capability_narrowing
+                && (cand_caps.net.is_some() || !cand_caps.mcp.is_empty())
+                && !approvals.replay_limited
+            {
                 // Replay-limited (§8.4): net and MCP tools can only promote
                 // by hand (what a Candidate sends a server isn't checked).
                 let _ = self.with_store(|st| {
@@ -1547,6 +1586,37 @@ impl Daemon {
     #[allow(clippy::too_many_arguments)]
     pub fn replay_exec(
         self: &Arc<Self>,
+        tool_name: &str,
+        code: &str,
+        output_schema: &str,
+        caps: &Capabilities,
+        memory_mb: u32,
+        input: Value,
+        cand_name: &str,
+        override_cand: Option<&CandidateData>,
+        depth: usize,
+        overlay: Overlay,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<Value, String>> + Send>,
+    > {
+        self.replay_exec_with_mode(
+            tool_name,
+            code,
+            output_schema,
+            caps,
+            memory_mb,
+            input,
+            cand_name,
+            override_cand,
+            depth,
+            overlay,
+            HostMode::Replay,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_exec_with_mode(
+        self: &Arc<Self>,
         _tool_name: &str,
         code: &str,
         output_schema: &str,
@@ -1557,6 +1627,7 @@ impl Daemon {
         override_cand: Option<&CandidateData>,
         depth: usize,
         overlay: Overlay,
+        mode: HostMode,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = std::result::Result<Value, String>> + Send>,
     > {
@@ -1589,7 +1660,7 @@ impl Daemon {
                 input,
                 caps,
                 memory_mb,
-                mode: HostMode::Replay,
+                mode,
                 overlay: Some(overlay),
                 activity: None,
                 modules: ops_daemon.module_code(),
@@ -1629,6 +1700,34 @@ impl Daemon {
         depth: usize,
         overlay: Overlay,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+        self.replay_one_with_mode(
+            tool_name,
+            code,
+            caps,
+            memory_mb,
+            output_schema,
+            input,
+            override_cand,
+            depth,
+            overlay,
+            HostMode::Replay,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_one_with_mode(
+        self: &Arc<Self>,
+        tool_name: &str,
+        code: &str,
+        caps: &Capabilities,
+        memory_mb: u32,
+        output_schema: &str,
+        input: Value,
+        override_cand: Option<&CandidateData>,
+        depth: usize,
+        overlay: Overlay,
+        mode: HostMode,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
         let this = self.clone();
         let (tool_name, code, output_schema) = (
             tool_name.to_string(),
@@ -1648,7 +1747,7 @@ impl Daemon {
                     None => return false,
                 };
             match this
-                .replay_exec(
+                .replay_exec_with_mode(
                     &tool_name,
                     &code,
                     &output_schema,
@@ -1659,6 +1758,7 @@ impl Daemon {
                     override_cand.as_ref(),
                     depth,
                     overlay,
+                    mode,
                 )
                 .await
             {
@@ -1742,7 +1842,7 @@ impl HostOps for ReplayOps {
         );
         self.handle.block_on(async move {
             daemon
-                .replay_exec(
+                .replay_exec_with_mode(
                     &tool_name,
                     &code,
                     &output_schema,
@@ -1753,6 +1853,7 @@ impl HostOps for ReplayOps {
                     cand.as_ref(),
                     depth,
                     overlay,
+                    HostMode::Replay,
                 )
                 .await
         })

@@ -481,6 +481,54 @@ fn seed_narrowing_history(f: &Fixture, grant: &str, exercised: &str) -> (i64, Ve
         .unwrap()
 }
 
+fn seed_network_narrowing_history(
+    f: &Fixture,
+    grant: &str,
+    exercised: &str,
+    url: &str,
+) -> (i64, Vec<String>) {
+    let capabilities = Capabilities::parse(&[grant.to_string()]).unwrap();
+    f.daemon
+        .with_store(|st| {
+            let (tool, version) = st.create_tool_version(
+                "held_target",
+                "paired fixture",
+                &f.candidate.input_schema,
+                &f.candidate.output_schema,
+                &f.candidate.code,
+                &capabilities,
+                64,
+                "user",
+            )?;
+            for index in 0..12 {
+                let input = json!({
+                    "case": format!("network-narrowing-{index}"),
+                    "optional": 1,
+                    "url": url,
+                })
+                .to_string();
+                let invocation =
+                    st.start_invocation(&tool.id, version, None, None, None, &input)?;
+                st.set_invocation_capability_evidence(
+                    &invocation,
+                    &[(grant.to_string(), grant.to_string())],
+                    &[exercised.to_string()],
+                    true,
+                )?;
+                st.finish_invocation(&invocation, &tool.id, "success", "", "{}", "", 1, 100)?;
+            }
+            let current_declarations = capabilities.to_specs();
+            let audit = st.capability_audit(&tool.id, version, &current_declarations, 30)?;
+            Ok((
+                version,
+                audit
+                    .suggested_narrowing
+                    .ok_or_else(|| anyhow!("fixture should support narrowing"))?,
+            ))
+        })
+        .unwrap()
+}
+
 async fn wait_for_attempt(f: &Fixture, id: &str, status: &str) {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
@@ -544,7 +592,7 @@ async fn user_accepted_narrowing_replays_equal_candidate_and_keeps_rollback_vers
 }
 
 #[tokio::test]
-async fn narrowing_with_network_requires_replay_limited_consent_after_zero_regressions() {
+async fn narrowing_with_network_requests_replay_limited_consent_before_replay() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::with_codes(
         &env,
@@ -562,9 +610,72 @@ async fn narrowing_with_network_requires_replay_limited_consent_after_zero_regre
     assert_eq!(f.version(), base_version);
     let ticket = f.ticket();
     assert!(matches!(ticket.gate, PromotionGate::ReplayLimited));
+    assert!(ticket.approvals.evaluation.is_none());
     f.daemon.clone().resume_promotion(ticket, true).await;
     assert_eq!(f.version(), base_version + 1);
     assert_eq!(f.status(&attempt), "promoted");
+}
+
+#[tokio::test]
+async fn successful_network_replay_runs_only_after_replay_limited_consent() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    let env = crate::credential_env::EnvGuard::isolated();
+    let code = "function run(i) { return fetch(i.url); }";
+    let f = Fixture::with_codes(&env, 2, code, code);
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let url = format!("http://127.0.0.1:{}/fixture", addr.port());
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_server = stop.clone();
+    let requests = Arc::new(AtomicUsize::new(0));
+    let requests_server = requests.clone();
+    let only_get = Arc::new(AtomicBool::new(true));
+    let only_get_server = only_get.clone();
+    let server = std::thread::spawn(move || {
+        while !stop_server.load(Ordering::SeqCst) {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    let mut request = [0; 2048];
+                    let read = stream.read(&mut request).unwrap_or(0);
+                    if !String::from_utf8_lossy(&request[..read]).starts_with("GET ") {
+                        only_get_server.store(false, Ordering::SeqCst);
+                    }
+                    requests_server.fetch_add(1, Ordering::SeqCst);
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                    );
+                }
+                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                }
+                Err(error) => panic!("local replay fixture failed: {error}"),
+            }
+        }
+    });
+    let grant = "net:127.0.0.1".to_string();
+    let exercised = format!("net:127.0.0.1:{}", addr.port());
+    let (base_version, proposal) = seed_network_narrowing_history(&f, &grant, &exercised, &url);
+    let attempt = f
+        .daemon
+        .begin_capability_narrowing(&f.tool.id, base_version, &proposal)
+        .unwrap();
+    wait_for_attempt(&f, &attempt, "awaiting_approval").await;
+    assert_eq!(requests.load(Ordering::SeqCst), 0);
+    let ticket = f.ticket();
+    assert!(matches!(&ticket.gate, PromotionGate::ReplayLimited));
+    assert!(ticket.approvals.evaluation.is_none());
+    f.daemon.clone().resume_promotion(ticket, true).await;
+    stop.store(true, Ordering::SeqCst);
+    server.join().unwrap();
+
+    assert!(requests.load(Ordering::SeqCst) > 0);
+    assert!(only_get.load(Ordering::SeqCst));
+    let detail = f.detail(&attempt);
+    assert_eq!(detail["holdout"]["recorded_success_regressions"], 0);
+    assert_eq!(f.version(), base_version + 1);
 }
 
 #[tokio::test]

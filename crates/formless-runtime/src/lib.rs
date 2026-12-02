@@ -38,6 +38,9 @@ pub enum HostMode {
     /// Optimiser replay (SPEC §8.4): fs-writes to a throwaway overlay,
     /// network and process denied outright, env empty (no real secrets).
     Replay,
+    /// Explicitly approved replay may issue scoped, bodyless GET requests;
+    /// all other replay side effects remain isolated or denied.
+    ReplayLimited,
     /// A user's dry run (SPEC §10.4): reads are real; fs and store writes
     /// go to a throwaway overlay; processes, non-GET requests, clipboard
     /// writes, notifications, harness changes, sub-agents and nested Tool
@@ -48,7 +51,10 @@ pub enum HostMode {
 
 impl HostMode {
     pub fn is_overlay(self) -> bool {
-        matches!(self, HostMode::Smoke | HostMode::Replay | HostMode::DryRun)
+        matches!(
+            self,
+            HostMode::Smoke | HostMode::Replay | HostMode::ReplayLimited | HostMode::DryRun
+        )
     }
 }
 
@@ -1620,7 +1626,9 @@ impl State {
                 }
                 match self.mode {
                     HostMode::Smoke => Ok(self.stub(json!(""))),
-                    HostMode::Replay => Err(denied("clipboard denied in replay")),
+                    HostMode::Replay | HostMode::ReplayLimited => {
+                        Err(denied("clipboard denied in replay"))
+                    }
                     HostMode::Live | HostMode::DryRun => {
                         let content = clipboard_read()?;
                         self.ops.data_observed("clipboard", "clipboard")?;
@@ -1635,7 +1643,9 @@ impl State {
                 }
                 match self.mode {
                     HostMode::Smoke => Ok(Value::Null),
-                    HostMode::Replay => Err(denied("clipboard denied in replay")),
+                    HostMode::Replay | HostMode::ReplayLimited => {
+                        Err(denied("clipboard denied in replay"))
+                    }
                     HostMode::DryRun => {
                         let n = a["text"].as_str().unwrap_or_default().chars().count();
                         self.would(format!("copy {n} characters to the clipboard"));
@@ -1654,7 +1664,9 @@ impl State {
                 }
                 match self.mode {
                     HostMode::Smoke => Ok(Value::Null),
-                    HostMode::Replay => Err(denied("notify denied in replay")),
+                    HostMode::Replay | HostMode::ReplayLimited => {
+                        Err(denied("notify denied in replay"))
+                    }
                     HostMode::DryRun => {
                         self.would(format!(
                             "show the notification \"{}\"",
@@ -1680,7 +1692,9 @@ impl State {
                 }
                 match self.mode {
                     HostMode::Smoke => Ok(self.stub(json!({"stubbed": true}))),
-                    HostMode::Replay => Err(denied("harness denied in replay")),
+                    HostMode::Replay | HostMode::ReplayLimited => {
+                        Err(denied("harness denied in replay"))
+                    }
                     // Reading the setup is harmless; changing it is not done.
                     HostMode::DryRun if scope == "read" => {
                         self.ops
@@ -1772,7 +1786,9 @@ impl State {
                     } else {
                         json!("")
                     })),
-                    HostMode::Replay => Err(denied("llm denied in replay")),
+                    HostMode::Replay | HostMode::ReplayLimited => {
+                        Err(denied("llm denied in replay"))
+                    }
                     // A model call changes nothing: made for real.
                     HostMode::Live | HostMode::DryRun => {
                         self.observe_capability(
@@ -1794,7 +1810,9 @@ impl State {
                 let model = scoped_model(&self.caps.agent, a["model"].as_str(), "agent")?;
                 match self.mode {
                     HostMode::Smoke => Ok(self.stub(json!(""))),
-                    HostMode::Replay => Err(denied("agent denied in replay")),
+                    HostMode::Replay | HostMode::ReplayLimited => {
+                        Err(denied("agent denied in replay"))
+                    }
                     HostMode::DryRun => {
                         self.would(format!(
                             "start a sub-agent on: {}",
@@ -1840,7 +1858,7 @@ impl State {
                 }
                 match self.mode {
                     HostMode::Smoke => Ok(self.stub(json!(""))),
-                    HostMode::Replay => Ok(json!("")),
+                    HostMode::Replay | HostMode::ReplayLimited => Ok(json!("")),
                     HostMode::Live | HostMode::DryRun => {
                         self.observe_capability(format!("env:{key}"));
                         Ok(json!(std::env::var(key).unwrap_or_default()))
@@ -2389,6 +2407,13 @@ impl State {
             Some(b) => Some(decode(b, enc_of(&a["body_encoding"])?)?),
             None => None,
         };
+        if self.mode == HostMode::ReplayLimited
+            && (method != reqwest::Method::GET || body.is_some())
+        {
+            return Err(denied(
+                "replay-limited network requests must be bodyless GETs",
+            ));
+        }
         Ok(FetchRequest {
             method,
             url,
@@ -2578,7 +2603,7 @@ impl State {
             .as_str()
             .map(|raw| self.process_cwd(raw))
             .transpose()?;
-        if self.mode == HostMode::Replay {
+        if matches!(self.mode, HostMode::Replay | HostMode::ReplayLimited) {
             return Err(denied("process denied in replay"));
         }
         if self.mode == HostMode::Smoke {
@@ -2976,7 +3001,10 @@ impl State {
             sensitive_paths::PathDecision::Forbidden => self.protected_path(raw, canonical)?,
             sensitive_paths::PathDecision::Ordinary => {}
             sensitive_paths::PathDecision::Sensitive(reason) => {
-                if matches!(self.mode, HostMode::Smoke | HostMode::Replay) {
+                if matches!(
+                    self.mode,
+                    HostMode::Smoke | HostMode::Replay | HostMode::ReplayLimited
+                ) {
                     let error = denied(format!(
                         "credential read unavailable in noninteractive mode: {}",
                         canonical.display()
@@ -5405,7 +5433,12 @@ mod tests {
         });
         request.caps = Capabilities::parse(&["net:127.0.0.1".into()]).unwrap();
 
-        for mode in [HostMode::Smoke, HostMode::DryRun, HostMode::Replay] {
+        for mode in [
+            HostMode::Smoke,
+            HostMode::DryRun,
+            HostMode::Replay,
+            HostMode::ReplayLimited,
+        ] {
             request.mode = mode;
             let exercised = match execute(&request, Arc::new(NoHostOps)) {
                 Ok(outcome) => outcome.exercised_capabilities,
@@ -5413,6 +5446,50 @@ mod tests {
             };
             assert!(exercised.is_empty(), "{mode:?} recorded {exercised:?}");
         }
+    }
+
+    #[test]
+    fn replay_limited_allows_only_scoped_bodyless_get_and_denies_processes() {
+        use std::io::{Read, Write};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut request = [0; 1024];
+            let _ = stream.read(&mut request).unwrap();
+            stream
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok")
+                .unwrap();
+        });
+        let url = format!("http://127.0.0.1:{}/fixture", addr.port());
+        let mut request = live("function run(i) { return fetch(i.url); }");
+        request.mode = HostMode::ReplayLimited;
+        request.input = json!({"url": url});
+        request.caps = Capabilities::parse(&[format!("net:127.0.0.1:{}", addr.port())]).unwrap();
+        let outcome = execute(&request, Arc::new(NoHostOps)).unwrap();
+        assert_eq!(outcome.output["status"], 200);
+        assert_eq!(outcome.output["body"], "ok");
+        assert!(outcome.exercised_capabilities.is_empty());
+        server.join().unwrap();
+
+        let mut request =
+            live("function run(i) { return fetch(i.url, {method:'POST', body:'x'}); }");
+        request.mode = HostMode::ReplayLimited;
+        request.input = json!({"url": url});
+        request.caps = Capabilities::parse(&[format!("net:127.0.0.1:{}", addr.port())]).unwrap();
+        let error = execute(&request, Arc::new(NoHostOps)).unwrap_err();
+        assert!(error.message.contains("bodyless GETs"), "{}", error.message);
+
+        let mut request = live("function run() { return process.run('echo', []); }");
+        request.mode = HostMode::ReplayLimited;
+        request.caps = Capabilities::parse(&["process".into()]).unwrap();
+        let error = execute(&request, Arc::new(NoHostOps)).unwrap_err();
+        assert!(
+            error.message.contains("process denied in replay"),
+            "{}",
+            error.message
+        );
     }
 
     #[test]
