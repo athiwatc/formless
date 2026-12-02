@@ -644,7 +644,7 @@ enum BulkAction {
     /// The user must type `delete` to confirm.
     Delete,
     /// The user must type `delete` to confirm memory deletion.
-    Forget,
+    Forget { expires_at: Instant },
     /// The input is tags to add.
     Tag,
 }
@@ -7407,7 +7407,7 @@ impl App {
         let text = self.input.expanded();
         if !text.trim().is_empty()
             && (!text.starts_with('/') || self.input.is_literal())
-            && !matches!(self.bulk.as_ref(), Some((BulkAction::Forget, _)))
+            && !matches!(self.bulk.as_ref(), Some((BulkAction::Forget { .. }, _)))
         {
             self.invalidate_forget();
         }
@@ -8073,7 +8073,7 @@ impl App {
     fn invalidate_forget(&mut self) {
         self.forget_generation = self.forget_generation.wrapping_add(1);
         self.forget_arm = None;
-        if matches!(self.bulk.as_ref(), Some((BulkAction::Forget, _))) {
+        if matches!(self.bulk.as_ref(), Some((BulkAction::Forget { .. }, _))) {
             self.bulk = None;
         }
     }
@@ -13722,7 +13722,7 @@ fn composer_prompt(app: &App) -> (&'static str, Color) {
             match action {
                 BulkAction::Delete if ids.len() == 1 => "type delete to delete 1 Session › ",
                 BulkAction::Delete => "type delete to delete these Sessions › ",
-                BulkAction::Forget => "type delete to delete these memories › ",
+                BulkAction::Forget { .. } => "type delete to delete these memories › ",
                 BulkAction::Tag => "tags to add › ",
             },
             Color::Red,
@@ -15885,11 +15885,16 @@ impl App {
     fn confirm_forget(&mut self, arm: ForgetArm) {
         let count = arm.memory_ids.len();
         if count > FORGET_TYPED_CONFIRM_THRESHOLD {
-            self.bulk = Some((BulkAction::Forget, arm.memory_ids));
+            self.bulk = Some((
+                BulkAction::Forget {
+                    expires_at: arm.expires_at,
+                },
+                arm.memory_ids,
+            ));
             self.view = View::Chat;
             self.input.clear();
             self.notes.push(format!(
-                "Type delete and Enter to delete {count} memories (Esc cancels)."
+                "Type delete and Enter to delete {count} memories before this confirmation expires (Esc cancels)."
             ));
         } else {
             for id in &arm.memory_ids {
@@ -15901,6 +15906,10 @@ impl App {
 
     /// The typed half of a bulk action.
     fn finish_bulk(&mut self, action: BulkAction, ids: Vec<String>, text: &str) {
+        self.finish_bulk_at(action, ids, text, Instant::now());
+    }
+
+    fn finish_bulk_at(&mut self, action: BulkAction, ids: Vec<String>, text: &str, now: Instant) {
         match action {
             BulkAction::Delete if text.trim() == "delete" => {
                 for id in &ids {
@@ -15912,13 +15921,16 @@ impl App {
             BulkAction::Delete => self
                 .notes
                 .push("not deleted (type delete to confirm)".into()),
-            BulkAction::Forget if text.trim() == "delete" => {
+            BulkAction::Forget { expires_at } if now >= expires_at => self
+                .notes
+                .push("not deleted (forget confirmation expired; run /forget again)".into()),
+            BulkAction::Forget { .. } if text.trim() == "delete" => {
                 for id in &ids {
                     self.fire(Request::DeleteMemory { id: id.clone() });
                 }
                 self.notes.push(format!("forgot {} memories", ids.len()));
             }
-            BulkAction::Forget => self
+            BulkAction::Forget { .. } => self
                 .notes
                 .push("not deleted (type delete to confirm)".into()),
             BulkAction::Tag => {
@@ -21298,7 +21310,10 @@ mod tests {
         app.slash("forget marker");
         reply_with_memories(&mut app, &sent, &reply, memories);
         app.slash("forget marker");
-        assert!(matches!(app.bulk.as_ref(), Some((BulkAction::Forget, _))));
+        assert!(matches!(
+            app.bulk.as_ref(),
+            Some((BulkAction::Forget { .. }, _))
+        ));
 
         app.switch_session("s2".into());
 
@@ -21320,7 +21335,7 @@ mod tests {
         reply_with_memories(&mut app, &sent, &reply, memories);
         app.slash("forget marker");
 
-        let Some((BulkAction::Forget, ids)) = app.bulk.as_ref() else {
+        let Some((BulkAction::Forget { .. }, ids)) = app.bulk.as_ref() else {
             panic!("larger deletions must use the typed-confirmation path");
         };
         assert_eq!(ids.len(), 6);
@@ -21342,6 +21357,44 @@ mod tests {
             deleted,
             (0..6).map(|i| format!("memory-{i}")).collect::<Vec<_>>()
         );
+    }
+
+    #[test]
+    fn typed_forget_confirmation_expires_at_the_original_deadline() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let memories = (0..6)
+            .map(|index| memory_fixture(&format!("memory-{index}"), "marker note"))
+            .collect();
+
+        app.slash("forget marker");
+        reply_with_memories(&mut app, &sent, &reply, memories);
+        let original_deadline = app.forget_arm.as_ref().unwrap().expires_at;
+        assert!(Instant::now() < original_deadline);
+        app.slash("forget marker");
+
+        let Some((BulkAction::Forget { expires_at }, ids)) = app.bulk.take() else {
+            panic!("larger deletions must use the typed-confirmation path");
+        };
+        assert_eq!(expires_at, original_deadline);
+        app.finish_bulk_at(
+            BulkAction::Forget { expires_at },
+            ids,
+            "delete",
+            original_deadline + Duration::from_nanos(1),
+        );
+
+        assert!(
+            sent.try_recv().is_err(),
+            "expired confirmation must not delete"
+        );
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("forget confirmation expired")));
     }
 
     #[test]
