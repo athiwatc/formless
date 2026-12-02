@@ -1,13 +1,29 @@
 import { DatabaseSync } from "node:sqlite";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { basename, dirname, isAbsolute, join, parse, sep } from "node:path";
 import { DevStorage } from "./dev-storage.mjs";
 
+function canonicalDirectory(directory) {
+  const absolute = isAbsolute(directory) ? directory : process.cwd() + sep + directory;
+  const { root } = parse(absolute);
+  const components = absolute.slice(root.length).split(sep === "\\" ? /[\\/]+/ : /\/+/);
+  let canonical = root;
+  for (const component of components) {
+    if (!component || component === ".") continue;
+    canonical = component === ".."
+      ? dirname(canonical)
+      : realpathSync(join(canonical, component));
+  }
+  return canonical;
+}
+
 export function checkPersistentDatabase(database) {
-  if (database === ":memory:") return;
+  if (database === ":memory:") return database;
   const parent = dirname(database);
   mkdirSync(parent, { recursive: true });
-  const probeDirectory = mkdtempSync(join(parent, ".formless-relay-storage-"));
+  const canonicalParent = canonicalDirectory(parent);
+  const canonicalDatabase = join(canonicalParent, basename(database));
+  const probeDirectory = mkdtempSync(join(canonicalParent, ".formless-relay-storage-"));
   let probe;
   try {
     probe = new DatabaseSync(join(probeDirectory, "probe.sqlite"));
@@ -20,6 +36,7 @@ export function checkPersistentDatabase(database) {
       rmSync(probeDirectory, { recursive: true, force: true });
     }
   }
+  return canonicalDatabase;
 }
 
 function prepareDatabase(database) {

@@ -69,7 +69,7 @@ try {
 }
 const port = Number(options.port);
 const host = options.host.replace(/^\[|\]$/g, "");
-const database = options.database;
+let database = options.database;
 const maxPersistentRooms = Number(options["max-persistent-rooms"]);
 const mock = options["mock-provider"];
 const allowLocalPush = options["allow-local-push"];
@@ -463,7 +463,7 @@ export const server = createServer((req, res) => { void httpBoundary(req, res, h
 server.on("upgrade", (req, socket) => { void upgradeBoundary(req, socket, handleUpgrade); });
 if (main) {
   try {
-    checkPersistentDatabase(database);
+    database = checkPersistentDatabase(database);
   } catch (error) {
     console.error("formless dev relay: persistent storage unavailable: " + error.message);
     process.exit(1);
