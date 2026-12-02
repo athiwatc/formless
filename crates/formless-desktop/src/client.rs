@@ -1523,9 +1523,6 @@ impl Engine {
     }
 
     fn subscribe(&mut self) {
-        if self.stream_subscribe() {
-            return;
-        }
         let sessions = self
             .active
             .iter()
@@ -1549,6 +1546,7 @@ impl Engine {
             },
             Pending::Subscribe,
         );
+        self.stream_subscribe();
     }
 
     fn select(&mut self, session_id: Option<String>, generation: u64) {
@@ -2974,25 +2972,27 @@ impl Engine {
             Pending::MainBackendSubscription => {}
             Pending::Subscribe => {
                 result?;
-                self.ready = true;
-                self.recover_run_actions();
-                self.dirty_list = true;
-                self.dirty_session = true;
-                self.updates.push(Update::Connection {
-                    ready: true,
-                    notice: if self.live_available && !self.reader.requested {
-                        "Connected · provisional live text · canonical history on refresh"
-                    } else {
-                        "Connected · canonical messages · live token streaming unavailable"
+                if !self.stream_subscription_pending() {
+                    self.ready = true;
+                    self.recover_run_actions();
+                    self.dirty_list = true;
+                    self.dirty_session = true;
+                    self.updates.push(Update::Connection {
+                        ready: true,
+                        notice: if self.live_available && !self.reader.requested {
+                            "Connected · provisional live text · canonical history on refresh"
+                        } else {
+                            "Connected · canonical messages · live token streaming unavailable"
+                        }
+                        .into(),
+                    });
+                    self.emit_questions();
+                    if self.topics_available {
+                        self.topic_command(None, crate::topics::Action::Main);
                     }
-                    .into(),
-                });
-                self.emit_questions();
-                if self.topics_available {
-                    self.topic_command(None, crate::topics::Action::Main);
-                }
-                if let Some(page) = self.page {
-                    self.load_page(page);
+                    if let Some(page) = self.page {
+                        self.load_page(page);
+                    }
                 }
             }
             Pending::Sessions => match result
