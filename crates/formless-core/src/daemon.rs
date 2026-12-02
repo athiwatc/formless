@@ -31,6 +31,9 @@ pub(crate) mod main_chat_backend;
 #[path = "transcript_attempts.rs"]
 mod transcript_attempts;
 
+#[path = "goal_daemon.rs"]
+mod goal_daemon;
+
 // A std mutex (never held across .await) so broadcast() sends synchronously
 // and every subscriber sees events in emission order.
 type Subs = Arc<StdMutex<Vec<Subscriber>>>;
@@ -4903,6 +4906,50 @@ impl Daemon {
             Request::ListJobs => Ok(serde_json::to_value(
                 self.with_reader(|st| st.list_jobs())?,
             )?),
+            Request::ListGoals {
+                session_id,
+                include_closed,
+            } => Ok(serde_json::to_value(self.with_reader(|st| {
+                st.list_goals(session_id.as_deref(), include_closed)
+            })?)?),
+            Request::ManageGoal {
+                action,
+                session_id,
+                target_session_id,
+                goal_id,
+                subtask_id,
+                job_id,
+                title,
+                acceptance_criteria,
+                status,
+                dependencies,
+                due_at,
+                run_id,
+                invocation_id,
+                artifact_id,
+            } => {
+                let args = json!({
+                    "action": action,
+                    "goal_id": goal_id,
+                    "subtask_id": subtask_id,
+                    "target_session_id": target_session_id,
+                    "job_id": job_id,
+                    "title": title,
+                    "acceptance_criteria": acceptance_criteria,
+                    "status": status,
+                    "dependencies": dependencies,
+                    "due_at": due_at,
+                    "run_id": run_id,
+                    "invocation_id": invocation_id,
+                    "artifact_id": artifact_id,
+                });
+                let result = self
+                    .with_store(|st| goal_daemon::manage_goal(st, session_id.as_deref(), &args))?;
+                if action != "list" {
+                    self.broadcast(Event::GoalsChanged);
+                }
+                Ok(result)
+            }
             Request::AddJob {
                 prompt,
                 session_id,
@@ -10342,6 +10389,17 @@ impl Daemon {
                 match self.update_plan_impl(session_id, run_id, agent_depth, &args) {
                     Ok(text) => text,
                     Err(e) => call_failed(format!("error: update_plan failed: {e}")),
+                }
+            }
+            toolreg::MANAGE_GOAL => {
+                match self.with_store(|st| goal_daemon::manage_goal(st, Some(session_id), &args)) {
+                    Ok(value) => {
+                        if args["action"].as_str() != Some("list") {
+                            self.broadcast(Event::GoalsChanged);
+                        }
+                        value.to_string()
+                    }
+                    Err(error) => call_failed(format!("error: manage_goal failed: {error:#}")),
                 }
             }
             toolreg::FORGET => match self.forget_impl(session_id, &args) {
@@ -21746,7 +21804,9 @@ fn windows_key(provider: &Provider) -> String {
 /// What compaction summarises: each message with its role, and for the
 /// agent's tool calls and their results the Tool's name, arguments and
 /// (capped) result, which the plain message text leaves out (#619).
-fn compaction_text<'a>(msgs: impl Iterator<Item = &'a formless_protocol::MessageInfo>) -> String {
+pub(crate) fn compaction_text<'a>(
+    msgs: impl Iterator<Item = &'a formless_protocol::MessageInfo>,
+) -> String {
     const CAP: usize = 2000;
     let cap = |s: &str| -> String {
         if s.chars().count() > CAP {

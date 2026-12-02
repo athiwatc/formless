@@ -2591,6 +2591,7 @@ impl Engine {
                             | (Destination::Skills, Event::SkillsChanged)
                             | (Destination::Memory, Event::MemoryUpdated)
                             | (Destination::Jobs, Event::JobsChanged)
+                            | (Destination::Goals, Event::GoalsChanged)
                     );
                     if refresh {
                         self.invalidate_page(destination);

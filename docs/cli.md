@@ -26,6 +26,7 @@ covers every visible root command, including `help`. Use `formless COMMAND --hel
 | `formless gc` | `--dry-run`, `--json` | Free reclaimable storage or preview what would be freed. |
 | `formless help` | Optional command path, such as `sessions show` | Print help for the CLI or a nested command. |
 | `formless import-all` | `FILE` | Add a portable setup bundle without overwriting existing entries. |
+| `formless goals` | `list`, `create`, `update`, `close`, `link-session`, `link-job`, `add-subtask`, `update-subtask` | Inspect and manage durable shared Goals and their dependency-aware subtasks. |
 | `formless jobs` | `list`, `add`, `run`, `history`, `enable`, `disable`, `rm` | Manage scheduled prompts and inspect their history. |
 | `formless logs` | `--follow`, `--level`, `--since`, `--lines`, `--jsonl` | Read or follow the daemon log and rotated files. |
 | `formless main` | `backend [show [--json]\|set inherit\|set provider NAME [--model ID] [--effort LEVEL]\|set harness KIND [--acp-agent NAME]]` | Show or save the active profile's Main Chat backend. The bare `backend` command shows the saved choice and daemon inventory. |
@@ -141,6 +142,28 @@ retain ordinary exit behavior without a partial report.
 ```sh
 formless memory used --session SESSION --json
 formless memory used --run exact-run-id
+```
+
+`formless goals list [--session SESSION] [--include-closed] [--json]` lists
+open Goals globally by default, or only those explicitly linked to the named
+Session. Closed Goals are included only on request. `goals create` requires the
+creating Session and a title; `goals update` edits the title, acceptance
+criteria, or open/closed status. `goals close` archives a Goal out of prompts.
+Use `goals link-session` or `goals link-job` to make a Goal visible to another
+Session or to a scheduled Job; links crossing Topic scopes are refused.
+
+`goals add-subtask GOAL_ID TITLE` accepts comma-separated `--dependencies`
+(subtask IDs) and `--due-at` (YYYY-MM-DD or RFC 3339). `goals update-subtask
+SUBTASK_ID` can change its `--status` (`todo`, `doing`, `blocked`, or `done`),
+title, dependencies, due date, and satisfying `--run-id`, `--invocation-id`,
+or `--artifact-id`. Dependencies must refer to other subtasks in the same Goal
+and cannot form a cycle.
+
+```sh
+formless goals list --session SESSION
+formless goals create --session SESSION "Prepare the release" --acceptance-criteria "All checks pass"
+formless goals add-subtask GOAL_ID "Verify upgrade" --due-at 2026-12-31
+formless goals update-subtask SUBTASK_ID --status blocked --dependencies OTHER_SUBTASK_ID
 ```
 
 `formless sessions subagents SESSION [--json]` inventories stored sub-agents

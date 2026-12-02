@@ -79,6 +79,7 @@ base64 = "0.22"
 image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg", "bmp", "tiff", "gif", "webp", "ico", "pnm"] }
 tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "time", "macros"] }
 uuid = { version = "1", features = ["v4"] }
+chrono = { version = "0.4", default-features = false, features = ["clock"] }
 # Grapheme boundaries, so a restored selection never lands inside a
 # character the user sees as one. Already in the graph through the kit.
 unicode-segmentation = "1"

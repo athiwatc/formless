@@ -150,6 +150,7 @@ pub enum Destination {
     Skills,
     Memory,
     Jobs,
+    Goals,
     Metrics,
     Proposals,
     Settings,
@@ -163,7 +164,7 @@ pub enum Destination {
 
 impl Destination {
     /// Persistent navigation order, matching the TUI's view order.
-    pub const NAVIGATION: [Destination; 10] = [
+    pub const NAVIGATION: [Destination; 11] = [
         Destination::Chat,
         Destination::Sessions,
         Destination::Settings,
@@ -172,6 +173,7 @@ impl Destination {
         Destination::Skills,
         Destination::Memory,
         Destination::Jobs,
+        Destination::Goals,
         Destination::Metrics,
         Destination::Proposals,
     ];
@@ -185,6 +187,7 @@ impl Destination {
             Destination::Skills => "Skills",
             Destination::Memory => "Memory",
             Destination::Jobs => "Jobs",
+            Destination::Goals => "Goals",
             Destination::Metrics => "Metrics",
             Destination::Proposals => "Proposals",
             Destination::Settings => "Settings",

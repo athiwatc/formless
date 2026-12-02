@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent
 BACKGROUND = ["get_settings", "status", "list_description_reviews"]
 LISTS = [
     "list_mcp_servers", "list_providers", "list_harness_changes", "list_relay_clients",
-    "list_skills", "list_memories", "list_jobs",
+    "list_skills", "list_memories", "list_jobs", "list_goals",
 ]
 HOOK = """
   let calls = [], held = [], active = new Map(), maximum = 0, holdType = null, connection = 0;
@@ -131,6 +131,15 @@ def exercise(page, url, app):
     assert result["calls"].count("list_memories") == 2
     assert result["calls"].count("list_providers") == 1
     assert "list_audit" not in result["calls"]
+
+    page.evaluate("""() => {
+      const f = __settingsRefreshFixture;
+      f.reset();
+      f.events('goals_changed');
+    }""")
+    result = after_requests(page)
+    assert result["calls"] == BACKGROUND + ["list_goals"]
+    assert result["maximum"] == 1
 
     # Leaving the view stops the remaining Settings-only lists from dispatching.
     page.evaluate("""() => {

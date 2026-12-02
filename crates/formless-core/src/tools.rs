@@ -47,10 +47,11 @@ pub const SCHEDULE_RUN: &str = "schedule_run";
 pub const READ_METRICS: &str = "read_metrics";
 pub const RUN_SCRIPT: &str = "run_script";
 pub const UPDATE_PLAN: &str = "update_plan";
+pub const MANAGE_GOAL: &str = "manage_goal";
 /// Most steps a plan may have, and longest step text.
 pub const MAX_PLAN_ITEMS: usize = 20;
 pub const MAX_PLAN_TEXT: usize = 200;
-pub const RESERVED: [&str; 37] = [
+pub const RESERVED: [&str; 38] = [
     TOPIC_REQUEST_HARNESS_SUBSTITUTE,
     TOPIC_WAIT,
     TOPIC_LIST_CONVERSATIONS,
@@ -82,6 +83,7 @@ pub const RESERVED: [&str; 37] = [
     READ_METRICS,
     RUN_SCRIPT,
     UPDATE_PLAN,
+    MANAGE_GOAL,
     READ_TOPIC_CONTEXT,
     PROPOSE_TOPIC,
     TOPIC_RUN_STEP,
@@ -655,6 +657,36 @@ fn update_plan_definition() -> Value {
                     }
                 },
                 "required": ["items"]
+            }
+        }
+    })
+}
+
+fn manage_goal_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": MANAGE_GOAL,
+            "description": "Read or update a durable Goal explicitly linked to this Session. Goals are shared across linked Sessions and scheduled jobs, independent of any user-defined workflow. Use action list/create/update/close/link_session/link_job/add_subtask/update_subtask; close archives a Goal out of prompts.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {"type":"string", "enum":["list","create","update","close","link_session","link_job","add_subtask","update_subtask"]},
+                    "goal_id": {"type":"string"},
+                    "target_session_id": {"type":"string"},
+                    "subtask_id": {"type":"string"},
+                    "job_id": {"type":"string"},
+                    "title": {"type":"string"},
+                    "acceptance_criteria": {"type":"string"},
+                    "status": {"type":"string", "enum":["open","closed","todo","doing","blocked","done"]},
+                    "dependencies": {"type":"array", "items":{"type":"string"}},
+                    "due_at": {"type":"string"},
+                    "run_id": {"type":"string"},
+                    "invocation_id": {"type":"string"},
+                    "artifact_id": {"type":"string"}
+                },
+                "required": ["action"],
+                "additionalProperties": false
             }
         }
     })
@@ -1306,6 +1338,7 @@ pub fn builtin_definitions() -> Vec<Value> {
         test_tool_definition(),
         run_script_definition(),
         update_plan_definition(),
+        manage_goal_definition(),
         pending_definition(AWAIT_INVOCATION, "Wait (unbounded) for a Pending Invocation handle and return its final result."),
         pending_definition(CHECK_INVOCATION, "Check a Pending Invocation handle: returns status pending, or its final result if complete."),
         pending_definition(ABANDON_INVOCATION, "Abandon a Pending Invocation handle: it still finishes and is recorded, but its result will not be delivered."),

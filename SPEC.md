@@ -1857,6 +1857,36 @@ pasting paths.
   work. Once every step is done and no Run is active it folds to
   "✓ Plan done (n/n)".
 
+### 5.8.1 Persistent shared Goals
+
+- A Goal is a durable user task ledger, not a Run plan, topic workflow, or
+  memory note. It has a title, acceptance criteria, `open`/`closed` status,
+  and ordered subtasks with `todo`/`doing`/`blocked`/`done` status, optional
+  due dates, and dependencies on other subtasks in the same Goal. A satisfied
+  subtask may link to its Run, Invocation, and artifact.
+- Creating a Goal explicitly links its creating Session. Other Sessions and
+  scheduled Jobs are linked explicitly; a Job link makes the Goal visible to
+  its configured Session and to Sessions recorded for its Runs. No Goal is
+  inherited from a shared Topic or copied into an unrelated Session. Links
+  across Topic scopes are refused, including for Job Sessions. Topic and
+  harness workflows remain user-defined and independent of Goal subtasks.
+- Open linked Goals are projected as framed data into the Session's system
+  context and refreshed after edits. Projection never changes stored Goal
+  bytes or transcript messages. Goal content is not included in compaction
+  summarizer input or checkpoints; after compaction and daemon restart, the
+  same stored content is projected again. Closed Goals remain archived and
+  are excluded from prompts unless explicitly requested by a management
+  client.
+- `manage_goal` creates, edits, links, closes, and lists Goals and subtasks;
+  the protocol also exposes `ListGoals` and `ManageGoal`. The CLI supports
+  `formless goals`; the TUI `/goals` lists the current Session's Goals and
+  `/goals all` lists them globally; desktop and web Settings show global open
+  Goals, with blocked and overdue subtasks distinguished. Goal status does
+  not replace `update_plan` or impose a workflow on a Topic.
+- Schema v85 adds the Goal ledger after merged schema v84. The ordered
+  migration is enabled only with disposable combined-upgrade coverage and
+  keeps Goal tables scoped to explicit links.
+
 ### 5.9 Step mode
 
 - `/step` (`SetStepMode {session_id, on}`; `GetSession.step_mode`) makes

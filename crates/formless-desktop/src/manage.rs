@@ -33,6 +33,10 @@ pub fn list_request(destination: Destination) -> Option<Request> {
         Destination::Skills => Request::ListSkills,
         Destination::Memory => Request::ListMemories,
         Destination::Jobs => Request::ListJobs,
+        Destination::Goals => Request::ListGoals {
+            session_id: None,
+            include_closed: false,
+        },
         _ => return None,
     })
 }
@@ -265,6 +269,59 @@ pub(crate) fn projection(
                 },
             )
         }
+        Destination::Goals => {
+            let subtasks = value
+                .get("subtasks")
+                .and_then(Value::as_array)
+                .cloned()
+                .unwrap_or_default();
+            let blocked = subtasks
+                .iter()
+                .any(|subtask| subtask.get("status").and_then(Value::as_str) == Some("blocked"));
+            let now = chrono::Utc::now();
+            let overdue = subtasks.iter().any(|subtask| {
+                subtask
+                    .get("due_at")
+                    .and_then(Value::as_str)
+                    .is_some_and(|due| {
+                        chrono::DateTime::parse_from_rfc3339(due)
+                            .map(|date| date.with_timezone(&chrono::Utc) < now)
+                            .unwrap_or_else(|_| {
+                                chrono::NaiveDate::parse_from_str(due, "%Y-%m-%d")
+                                    .is_ok_and(|date| date < now.date_naive())
+                            })
+                    })
+            });
+            actions.push(action(
+                "Close",
+                true,
+                Request::ManageGoal {
+                    action: "close".into(),
+                    session_id: None,
+                    target_session_id: None,
+                    goal_id: Some(id.clone()),
+                    subtask_id: None,
+                    job_id: None,
+                    title: None,
+                    acceptance_criteria: None,
+                    status: None,
+                    dependencies: None,
+                    due_at: None,
+                    run_id: None,
+                    invocation_id: None,
+                    artifact_id: None,
+                },
+            ));
+            (
+                text("title"),
+                match (blocked, overdue) {
+                    (true, true) => "blocked · overdue".into(),
+                    (true, false) => "blocked".into(),
+                    (false, true) => "overdue".into(),
+                    (false, false) => "open".into(),
+                },
+            )
+        }
         _ => return Err("Not a manageable destination".into()),
     };
     Ok((
@@ -370,6 +427,31 @@ mod tests {
         );
         assert!(page_actions(Destination::Memory).is_empty());
         assert!(list_request(Destination::Chat).is_none());
+    }
+
+    #[test]
+    fn goals_show_blocked_overdue_status_and_can_be_closed() {
+        let value = json!({
+            "id":"goal-1",
+            "title":"Release",
+            "subtasks":[{"status":"blocked","due_at":"2000-01-01"}]
+        });
+        let (label, status, actions) = projection(Destination::Goals, &value).unwrap();
+        assert_eq!(label, "Release");
+        assert_eq!(status.as_deref(), Some("blocked · overdue"));
+        assert_eq!(
+            actions
+                .iter()
+                .map(|action| action.label)
+                .collect::<Vec<_>>(),
+            ["Close"]
+        );
+        assert!(actions[0].confirm);
+        assert!(matches!(
+            actions[0].request(),
+            Request::ManageGoal { action, goal_id: Some(id), .. }
+                if action == "close" && id == "goal-1"
+        ));
     }
 
     #[test]

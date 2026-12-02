@@ -193,6 +193,8 @@ Type `/` in the TUI or the web composer; the same commands work in both (a few a
 | `/memory on ID` | use a memory again |
 | `/memory off ID` | stop using a memory |
 | `/memory used` | memories reportedly carried by the latest Run |
+| `/goals` | list open Goals linked to this Session (or globally when none is selected) |
+| `/goals all` | list all open Goals globally |
 | `/jobs [enable\|disable\|run\|history\|rm ID]` | list scheduled jobs, or act on one |
 | `/jobs enable ID` | enable (approve) a job |
 | `/jobs disable ID` | pause a job |

@@ -432,6 +432,7 @@ enum Pending {
     RunMetrics,
     ListBuiltinStats,
     ListJobs,
+    ListGoals,
     JobRuns,
     SkillPreview,
     Forget,
@@ -4715,6 +4716,50 @@ impl App {
                                 self.forget_arm = Some(self.forget_query.clone());
                             }
                         }
+                        Pending::ListGoals => {
+                            let list: Vec<formless_protocol::GoalInfo> =
+                                serde_json::from_value(result).unwrap_or_default();
+                            if list.is_empty() {
+                                self.notes.push("no open Goals".into());
+                            }
+                            let today = chrono::Utc::now().date_naive();
+                            for goal in list {
+                                self.notes.push(format!(
+                                    "goal {} [{}] {}",
+                                    goal.id, goal.status, goal.title
+                                ));
+                                if !goal.acceptance_criteria.is_empty() {
+                                    self.notes.push(format!(
+                                        "  acceptance: {}",
+                                        goal.acceptance_criteria
+                                    ));
+                                }
+                                for subtask in goal.subtasks {
+                                    let overdue = subtask.due_at.as_deref().is_some_and(|due| {
+                                        chrono::DateTime::parse_from_rfc3339(due)
+                                            .map(|date| {
+                                                date.with_timezone(&chrono::Utc)
+                                                    < chrono::Utc::now()
+                                            })
+                                            .unwrap_or_else(|_| {
+                                                chrono::NaiveDate::parse_from_str(due, "%Y-%m-%d")
+                                                    .is_ok_and(|date| date < today)
+                                            })
+                                    });
+                                    self.notes.push(format!(
+                                        "  - [{}{}] {}{}",
+                                        subtask.status,
+                                        if overdue { "; overdue" } else { "" },
+                                        subtask.title,
+                                        subtask
+                                            .due_at
+                                            .as_deref()
+                                            .map(|due| format!(" · due {due}"))
+                                            .unwrap_or_default()
+                                    ));
+                                }
+                            }
+                        }
                         Pending::JobRuns => {
                             let runs: Vec<formless_protocol::JobRunInfo> =
                                 serde_json::from_value(result).unwrap_or_default();
@@ -6522,7 +6567,8 @@ impl App {
             Event::McpServersChanged
             | Event::SkillsChanged
             | Event::MemoryUpdated
-            | Event::JobsChanged => {}
+            | Event::JobsChanged
+            | Event::GoalsChanged => {}
             Event::SettingsChanged => {
                 self.forecast.generation.clear();
                 self.forecast.hint = None;
@@ -8364,6 +8410,20 @@ impl App {
             }
             "memory" => self.request(Pending::ListMemories, Request::ListMemories),
             "jobs" => self.request(Pending::ListJobs, Request::ListJobs),
+            "goals" => self.request(
+                Pending::ListGoals,
+                Request::ListGoals {
+                    session_id: self.current.clone(),
+                    include_closed: false,
+                },
+            ),
+            "goals all" => self.request(
+                Pending::ListGoals,
+                Request::ListGoals {
+                    session_id: None,
+                    include_closed: false,
+                },
+            ),
             "roles" | "providers" => self.request(Pending::ListProviders, Request::ListProviders),
             "harness" => self.request(Pending::HarnessChanges, Request::ListHarnessChanges),
             cmd if cmd.starts_with("harness undo") => {

@@ -248,6 +248,14 @@ enum Cmd {
         #[command(subcommand)]
         action: JobsAction,
     },
+    /// Read and manage durable shared Goals
+    #[command(
+        after_help = "Examples:\n  formless goals list\n  formless goals list --session SESSION_ID\n  formless goals create --session SESSION_ID \"Prepare the release\""
+    )]
+    Goals {
+        #[command(subcommand)]
+        action: GoalsAction,
+    },
     /// Show the daemon log (daemon.log and its rotated files)
     Logs {
         /// Keep printing new lines as they're written
@@ -1203,6 +1211,70 @@ enum JobsAction {
     Rm {
         /// Scheduled job ID
         id: String,
+    },
+}
+
+#[derive(Subcommand)]
+enum GoalsAction {
+    /// List open Goals globally or for one explicitly linked Session
+    List {
+        #[arg(long)]
+        session: Option<String>,
+        #[arg(long)]
+        include_closed: bool,
+        #[arg(long)]
+        json: bool,
+    },
+    /// Create a Goal and link its creating Session
+    Create {
+        #[arg(long)]
+        session: String,
+        title: String,
+        #[arg(long, default_value = "")]
+        acceptance_criteria: String,
+    },
+    /// Edit Goal fields
+    Update {
+        id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long)]
+        acceptance_criteria: Option<String>,
+        #[arg(long, value_parser = ["open", "closed"])]
+        status: Option<String>,
+    },
+    /// Archive a Goal from prompts
+    Close { id: String },
+    /// Explicitly link a Goal to another Session in the same Topic scope
+    LinkSession { id: String, session: String },
+    /// Explicitly link a Goal to a scheduled Job
+    LinkJob { id: String, job: String },
+    /// Add a dependency-aware subtask
+    AddSubtask {
+        id: String,
+        title: String,
+        #[arg(long, value_delimiter = ',')]
+        dependencies: Vec<String>,
+        #[arg(long)]
+        due_at: Option<String>,
+    },
+    /// Edit a subtask, including its satisfying Run, Invocation, and artifact
+    UpdateSubtask {
+        subtask_id: String,
+        #[arg(long)]
+        title: Option<String>,
+        #[arg(long, value_parser = ["todo", "doing", "blocked", "done"])]
+        status: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        dependencies: Option<Vec<String>>,
+        #[arg(long)]
+        due_at: Option<String>,
+        #[arg(long)]
+        run_id: Option<String>,
+        #[arg(long)]
+        invocation_id: Option<String>,
+        #[arg(long)]
+        artifact_id: Option<String>,
     },
 }
 
@@ -2599,6 +2671,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             None => runs_cmd(paths, limit.unwrap_or(20), json, session, since),
         },
         Some(Cmd::Jobs { action }) => jobs_cmd(paths, action),
+        Some(Cmd::Goals { action }) => goals_cmd(paths, action),
         Some(Cmd::Metrics { since, json }) => {
             formless_core::daemon::ensure_daemon(&paths)?;
             cli_metrics::write_report(&mut std::io::stdout().lock(), since, json, |request| {
@@ -7975,6 +8048,218 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
         JobsAction::Rm { id } => {
             daemon(Request::DeleteJob { id: id.clone() })?;
             println!("deleted {id}");
+        }
+    }
+    Ok(())
+}
+
+fn goal_subtask_overdue(due_at: &str) -> bool {
+    let now = chrono::Utc::now();
+    chrono::DateTime::parse_from_rfc3339(due_at)
+        .map(|date| date.with_timezone(&chrono::Utc) < now)
+        .unwrap_or_else(|_| {
+            chrono::NaiveDate::parse_from_str(due_at, "%Y-%m-%d")
+                .is_ok_and(|date| date < now.date_naive())
+        })
+}
+
+fn goals_cmd(paths: Paths, action: GoalsAction) -> Result<()> {
+    formless_core::daemon::ensure_daemon(&paths)?;
+    let daemon = |request| formless_tui::client::request_once(&paths, request);
+    match action {
+        GoalsAction::List {
+            session,
+            include_closed,
+            json,
+        } => {
+            let value = daemon(Request::ListGoals {
+                session_id: session,
+                include_closed,
+            })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&value)?);
+                return Ok(());
+            }
+            let goals: Vec<formless_protocol::GoalInfo> = serde_json::from_value(value)?;
+            if goals.is_empty() {
+                println!("no open Goals");
+            }
+            for goal in goals {
+                println!("goal {} [{}] {}", goal.id, goal.status, goal.title);
+                if !goal.acceptance_criteria.is_empty() {
+                    println!("  acceptance: {}", goal.acceptance_criteria);
+                }
+                for subtask in goal.subtasks {
+                    let overdue = subtask.due_at.as_deref().is_some_and(goal_subtask_overdue);
+                    println!(
+                        "  - [{}{}] {}{}",
+                        subtask.status,
+                        if overdue { "; overdue" } else { "" },
+                        subtask.title,
+                        subtask
+                            .due_at
+                            .as_deref()
+                            .map(|due| format!(" · due {due}"))
+                            .unwrap_or_default()
+                    );
+                }
+            }
+        }
+        GoalsAction::Create {
+            session,
+            title,
+            acceptance_criteria,
+        } => {
+            let goal = daemon(Request::ManageGoal {
+                action: "create".into(),
+                session_id: Some(session),
+                target_session_id: None,
+                goal_id: None,
+                subtask_id: None,
+                job_id: None,
+                title: Some(title),
+                acceptance_criteria: Some(acceptance_criteria),
+                status: None,
+                dependencies: None,
+                due_at: None,
+                run_id: None,
+                invocation_id: None,
+                artifact_id: None,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&goal)?);
+        }
+        GoalsAction::Update {
+            id,
+            title,
+            acceptance_criteria,
+            status,
+        } => {
+            let goal = daemon(Request::ManageGoal {
+                action: "update".into(),
+                session_id: None,
+                target_session_id: None,
+                goal_id: Some(id),
+                subtask_id: None,
+                job_id: None,
+                title,
+                acceptance_criteria,
+                status,
+                dependencies: None,
+                due_at: None,
+                run_id: None,
+                invocation_id: None,
+                artifact_id: None,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&goal)?);
+        }
+        GoalsAction::Close { id } => {
+            daemon(Request::ManageGoal {
+                action: "close".into(),
+                session_id: None,
+                target_session_id: None,
+                goal_id: Some(id),
+                subtask_id: None,
+                job_id: None,
+                title: None,
+                acceptance_criteria: None,
+                status: None,
+                dependencies: None,
+                due_at: None,
+                run_id: None,
+                invocation_id: None,
+                artifact_id: None,
+            })?;
+            println!("Goal closed.");
+        }
+        GoalsAction::LinkSession { id, session } => {
+            let goal = daemon(Request::ManageGoal {
+                action: "link_session".into(),
+                session_id: None,
+                target_session_id: Some(session),
+                goal_id: Some(id),
+                subtask_id: None,
+                job_id: None,
+                title: None,
+                acceptance_criteria: None,
+                status: None,
+                dependencies: None,
+                due_at: None,
+                run_id: None,
+                invocation_id: None,
+                artifact_id: None,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&goal)?);
+        }
+        GoalsAction::LinkJob { id, job } => {
+            let goal = daemon(Request::ManageGoal {
+                action: "link_job".into(),
+                session_id: None,
+                target_session_id: None,
+                goal_id: Some(id),
+                subtask_id: None,
+                job_id: Some(job),
+                title: None,
+                acceptance_criteria: None,
+                status: None,
+                dependencies: None,
+                due_at: None,
+                run_id: None,
+                invocation_id: None,
+                artifact_id: None,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&goal)?);
+        }
+        GoalsAction::AddSubtask {
+            id,
+            title,
+            dependencies,
+            due_at,
+        } => {
+            let goal = daemon(Request::ManageGoal {
+                action: "add_subtask".into(),
+                session_id: None,
+                target_session_id: None,
+                goal_id: Some(id),
+                subtask_id: None,
+                job_id: None,
+                title: Some(title),
+                acceptance_criteria: None,
+                status: None,
+                dependencies: Some(dependencies),
+                due_at,
+                run_id: None,
+                invocation_id: None,
+                artifact_id: None,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&goal)?);
+        }
+        GoalsAction::UpdateSubtask {
+            subtask_id,
+            title,
+            status,
+            dependencies,
+            due_at,
+            run_id,
+            invocation_id,
+            artifact_id,
+        } => {
+            let goal = daemon(Request::ManageGoal {
+                action: "update_subtask".into(),
+                session_id: None,
+                target_session_id: None,
+                goal_id: None,
+                subtask_id: Some(subtask_id),
+                job_id: None,
+                title,
+                acceptance_criteria: None,
+                status,
+                dependencies,
+                due_at,
+                run_id,
+                invocation_id,
+                artifact_id,
+            })?;
+            println!("{}", serde_json::to_string_pretty(&goal)?);
         }
     }
     Ok(())
