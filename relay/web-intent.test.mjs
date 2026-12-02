@@ -3185,6 +3185,10 @@ test('attachment history downloads bytes in daemon-checked ranges', async () => 
         data_b64: request.offset === 0 ? 'YWJj' : 'ZGVm' };
     },
   });
+  const constantsStart = source.indexOf('  const ATTACHMENT_CHUNK_BYTES');
+  const functionStart = source.indexOf('\n  async function attachmentBlob', constantsStart);
+  assert.ok(constantsStart >= 0 && functionStart > constantsStart, 'attachment transfer constants');
+  vm.runInContext(source.slice(constantsStart, functionStart), c);
   const blob = await c.attachmentBlob('A', { id: 'a1', mime: 'application/octet-stream' });
   assert.equal(blob.type, 'application/octet-stream');
   assert.equal(Buffer.from(await blob.arrayBuffer()).toString(), 'abcdef');
