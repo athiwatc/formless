@@ -531,7 +531,11 @@ fn natural_to_cron(s: &str) -> Option<Result<ParsedSchedule>> {
 }
 
 fn looks_like_natural_schedule(schedule: &str) -> bool {
-    let first = schedule.split_whitespace().next().unwrap_or_default();
+    let first = schedule
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(',');
     let words: Vec<_> = schedule.split_whitespace().collect();
     let interval = matches!(
         words.as_slice(),

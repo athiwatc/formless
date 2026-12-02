@@ -247,6 +247,12 @@ fn explicit_clock_times_override_daypart_defaults() {
 }
 
 #[test]
+fn comma_separated_weekday_abbreviations_are_classified_as_natural() {
+    assert_eq!(to_cron("Mon, Fri").unwrap(), "0 0 * * 1,5");
+    assert_eq!(to_cron("Mon, Fri at 9am").unwrap(), "0 9 * * 1,5");
+}
+
+#[test]
 fn natural_schedule_regressions_preserve_plural_days_and_daypart_recurrences() {
     for (phrase, expected) in [
         ("every Mondays", "0 0 * * 1"),
