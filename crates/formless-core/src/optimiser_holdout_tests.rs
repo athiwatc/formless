@@ -205,6 +205,72 @@ impl Fixture {
 }
 
 #[tokio::test]
+async fn promotion_approval_reports_next_stored_version_after_rollback() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let fixture = Fixture::new(&env, 1);
+    fixture
+        .daemon
+        .with_store(|st| {
+            assert_eq!(st.next_tool_version_number(&fixture.tool.id)?, 2);
+            let (_, version) = st.create_tool_version(
+                "held_target",
+                "historical second version",
+                &fixture.candidate.input_schema,
+                &fixture.candidate.output_schema,
+                "function run(){return {version:2};}",
+                &Capabilities::default(),
+                64,
+                "test",
+            )?;
+            assert_eq!(version, 2);
+            assert_eq!(
+                st.rollback_tool(&fixture.tool.id, 1)?
+                    .unwrap()
+                    .current_version,
+                1
+            );
+            Ok(())
+        })
+        .unwrap();
+
+    let session = fixture
+        .daemon
+        .handle(Request::CreateSession { name: None })
+        .await
+        .unwrap();
+    let session_id = session["id"].as_str().unwrap().to_owned();
+    let (attempt_id, _) = fixture.attempt();
+    fixture.daemon.request_promotion_ticket(
+        &fixture.tool,
+        PromotionTicket::widening(attempt_id),
+        &fixture.candidate,
+    );
+
+    let snapshot = fixture
+        .daemon
+        .handle(Request::GetSession { id: session_id })
+        .await
+        .unwrap();
+    let event: Event = serde_json::from_value(
+        snapshot["pending_events"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|event| event["type"] == "promotion_approval_requested")
+            .unwrap()
+            .clone(),
+    )
+    .unwrap();
+    assert!(matches!(
+        event,
+        Event::PromotionApprovalRequested {
+            version: Some(3),
+            ..
+        }
+    ));
+}
+
+#[tokio::test]
 async fn narrowing_replay_baseline_keeps_removed_filesystem_grant() {
     let env = crate::credential_env::EnvGuard::isolated();
     let root = std::env::temp_dir().join(format!("baseline-capability-{}", uuid::Uuid::new_v4()));

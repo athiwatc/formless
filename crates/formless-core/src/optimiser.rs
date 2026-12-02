@@ -824,6 +824,9 @@ impl Daemon {
         ticket: PromotionTicket,
         cand: &CandidateData,
     ) {
+        let version = self
+            .with_store(|st| st.next_tool_version_number(&info.id))
+            .ok();
         let replay_scope_reason = || {
             if !ticket.approvals.capability_narrowing {
                 return replay_limited_approval_reason(false, "none", "none");
@@ -891,6 +894,7 @@ impl Daemon {
         self.broadcast(Event::PromotionApprovalRequested {
             promotion_id,
             tool_name: info.name.clone(),
+            version,
             reason: kind.to_string(),
             capabilities: cand.capabilities.clone(),
             memory_mb: cand.memory_mb,

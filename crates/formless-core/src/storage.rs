@@ -6816,6 +6816,14 @@ impl Store {
         })
     }
 
+    pub(crate) fn next_tool_version_number(&self, tool_id: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(MAX(version),0)+1 FROM tool_versions WHERE tool_id=?1",
+            params![tool_id],
+            |r| r.get(0),
+        )?)
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn create_tool_version(
         &self,

@@ -4564,6 +4564,8 @@ pub enum Event {
     PromotionApprovalRequested {
         promotion_id: String,
         tool_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<i64>,
         reason: String,
         capabilities: Vec<String>,
         memory_mb: u32,

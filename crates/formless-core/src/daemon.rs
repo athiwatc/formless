@@ -21946,6 +21946,7 @@ mod live_snapshot_tests {
         daemon.broadcast(Event::PromotionApprovalRequested {
             promotion_id: "promo".into(),
             tool_name: "reader".into(),
+            version: None,
             reason: "widening".into(),
             capabilities: vec![],
             memory_mb: 64,

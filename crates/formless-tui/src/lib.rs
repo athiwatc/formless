@@ -820,11 +820,20 @@ struct ApprovalReq {
     session_id: Option<String>,
 }
 
-fn approval_inspection_lines(req: &ApprovalReq, summary: Option<&str>) -> Vec<String> {
+fn approval_inspection_lines(
+    req: &ApprovalReq,
+    summary: Option<&str>,
+    promotion: bool,
+) -> Vec<String> {
     use text::escape_approval_controls as approval_text;
 
+    let version = if promotion && req.version == 0 {
+        String::new()
+    } else {
+        format!(" v{}", req.version)
+    };
     let mut lines = vec![
-        format!("Tool {} v{}", approval_text(&req.tool_name), req.version),
+        format!("Tool {}{version}", approval_text(&req.tool_name)),
         format!("Memory: {} MB", req.memory_mb),
         "Capabilities requested:".into(),
     ];
@@ -6957,6 +6966,7 @@ impl App {
             Event::PromotionApprovalRequested {
                 promotion_id,
                 tool_name,
+                version,
                 reason,
                 capabilities,
                 memory_mb,
@@ -6966,7 +6976,7 @@ impl App {
                     context: None,
                     approval_id: promotion_id,
                     tool_name: format!("{tool_name} (promotion: {reason})"),
-                    version: 0,
+                    version: version.unwrap_or(0),
                     capabilities,
                     memory_mb,
                     detail: None,
@@ -10263,17 +10273,24 @@ impl App {
                 return;
             }
             if c == 'i' {
+                let promotion = self.approvals.is_empty();
                 if let Some(req) = self.approvals.front().or(self.promotions.front()) {
                     let lines = approval_inspection_lines(
                         req,
                         self.approval_summaries
                             .get(&req.approval_id)
                             .map(String::as_str),
+                        promotion,
                     );
+                    let version = if promotion && req.version == 0 {
+                        String::new()
+                    } else {
+                        format!(" v{}", req.version)
+                    };
                     self.pager = Some(Pager {
                         title: text::escape_approval_controls(&format!(
-                            "{} v{} full approval",
-                            req.tool_name, req.version
+                            "{}{version} full approval",
+                            req.tool_name
                         ))
                         .into_owned(),
                         lines,
@@ -19752,8 +19769,12 @@ fn draw_approval(
                     fg(color, Color::DarkGray),
                 ),
                 Span::raw(format!(
-                    " v{} {}",
-                    req.version,
+                    "{} {}",
+                    if promotion && req.version == 0 {
+                        String::new()
+                    } else {
+                        format!(" v{}", req.version)
+                    },
                     if promotion {
                         "is ready to be promoted with:"
                     } else {
@@ -22030,6 +22051,7 @@ mod tests {
         app.on_event(Event::PromotionApprovalRequested {
             promotion_id: "old-promotion".into(),
             tool_name: "tool".into(),
+            version: None,
             reason: "review".into(),
             capabilities: vec![],
             memory_mb: 64,
@@ -22161,6 +22183,7 @@ mod tests {
                 Event::PromotionApprovalRequested {
                     promotion_id: "current-promotion".into(),
                     tool_name: "tool".into(),
+                    version: None,
                     reason: "review".into(),
                     capabilities: vec![],
                     memory_mb: 64,
@@ -22262,6 +22285,7 @@ mod tests {
                 Event::PromotionApprovalRequested {
                     promotion_id: "resolved-promotion".into(),
                     tool_name: "tool".into(),
+                    version: None,
                     reason: "review".into(),
                     capabilities: vec![],
                     memory_mb: 64,
@@ -23673,6 +23697,7 @@ mod tests {
         app.on_event(Event::PromotionApprovalRequested {
             promotion_id: "synthetic-choice".into(),
             tool_name: "fixture".into(),
+            version: None,
             reason: "Pending promotion".into(),
             capabilities: vec![],
             memory_mb: 64,
@@ -24893,6 +24918,7 @@ mod tests {
         app.on_event(Event::PromotionApprovalRequested {
             promotion_id: "background-approval".into(),
             tool_name: "fixture".into(),
+            version: None,
             reason: "fixture".into(),
             capabilities: vec![],
             memory_mb: 64,
@@ -24978,6 +25004,54 @@ mod tests {
         );
         assert!(screen.contains("broad access"), "{screen}");
         assert!(screen.contains("1 awaiting approval"), "{screen}");
+    }
+
+    #[test]
+    fn promotion_approval_shows_pending_version_and_hides_unknown_version() {
+        let mut app = test_app();
+        app.on_event(Event::PromotionApprovalRequested {
+            promotion_id: "versioned-promotion".into(),
+            tool_name: "fixture".into(),
+            version: Some(2),
+            reason: "local candidate".into(),
+            capabilities: vec![],
+            memory_mb: 64,
+        });
+        let screen = render(&mut app, 120, 30);
+        if std::env::var_os("FORMLESS_TUI_PROMOTION_SCREEN").is_some() {
+            println!("{screen}");
+        }
+        assert!(screen.contains("v2 is ready to be promoted"), "{screen}");
+        app.input_focus = false;
+        app.key(key(KeyCode::Char('i')));
+        let pager = app.pager.as_ref().unwrap();
+        assert!(pager.title.contains("v2 full approval"), "{}", pager.title);
+        assert!(
+            pager.lines.join("\n").contains("v2"),
+            "{}",
+            pager.lines.join("\n")
+        );
+
+        let mut legacy = test_app();
+        legacy.on_event(Event::PromotionApprovalRequested {
+            promotion_id: "unknown-version-promotion".into(),
+            tool_name: "fixture".into(),
+            version: None,
+            reason: "legacy event".into(),
+            capabilities: vec![],
+            memory_mb: 64,
+        });
+        let screen = render(&mut legacy, 120, 30);
+        assert!(!screen.contains("v0 is ready"), "{screen}");
+        legacy.input_focus = false;
+        legacy.key(key(KeyCode::Char('i')));
+        let pager = legacy.pager.as_ref().unwrap();
+        assert!(!pager.title.contains("v0"), "{}", pager.title);
+        assert!(
+            !pager.lines.join("\n").contains("v0"),
+            "{}",
+            pager.lines.join("\n")
+        );
     }
 
     #[test]
@@ -31716,6 +31790,7 @@ mod tests {
             app.on_event(Event::PromotionApprovalRequested {
                 promotion_id: id.into(),
                 tool_name: "reader".into(),
+                version: None,
                 reason: "widening".into(),
                 capabilities: vec![],
                 memory_mb: 64,
@@ -34612,7 +34687,7 @@ mod tests {
         for marker in ["⟨U+00AD⟩", "⟨U+200B⟩", "⟨U+2060⟩", "⟨U+E007F⟩"] {
             assert!(screen.contains(marker), "missing {marker}: {screen}");
         }
-        let evidence = approval_inspection_lines(&app.approvals[0], Some(prose)).join("\n");
+        let evidence = approval_inspection_lines(&app.approvals[0], Some(prose), false).join("\n");
         assert!(evidence.contains(prose));
         assert!(evidence.contains("⟨U+E0061⟩"));
         assert_eq!(app.approvals[0].tool_name, req.tool_name);
