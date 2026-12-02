@@ -17914,11 +17914,12 @@ impl Daemon {
         self.broadcast(Event::McpServersChanged);
         Ok(json!({"added": name, "tools": tools.ok(), "error": self.mcp.last_error(name)}))
     }
+            self.with_store(|st| st.revoke_mcp_server(name))?;
 
     /// Remove an MCP server; its tools are retired (metrics kept).
     pub(crate) async fn remove_mcp_server(&self, name: &str, actor: &str) -> Result<Value> {
         self.with_config_edit(|cfg| {
-            if cfg.mcp.servers.remove(name).is_none() {
+            if !cfg.mcp.servers.contains_key(name) {
                 return Err(anyhow::Error::new(RequestFailure::not_found(format!(
                     "no MCP server '{name}'"
                 ))));
@@ -17934,6 +17935,8 @@ impl Daemon {
         self.broadcast(Event::McpServersChanged);
         Ok(json!({"removed": name, "retired_tools": retired}))
     }
+            self.with_store(|st| st.revoke_mcp_server(name))?;
+            cfg.mcp.servers.remove(name);
 
     /// Ask the user to approve something that is not a Tool call (SPEC
     /// §10.3): same modal and fail-closed rule, with `detail` spelling out
@@ -18138,6 +18141,9 @@ impl Daemon {
             }
             self.with_store(|st| crate::mcp::sync_registry(st, name, &tools))?;
             Ok(tools.len())
+            self.mcp.stop(name).await;
+            self.mcp.set_error(name, None);
+            self.with_store(|st| crate::mcp::sync_registry(st, name, &[]))?;
         }
         .await;
         result.map_err(|e| {

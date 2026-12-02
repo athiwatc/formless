@@ -1,7 +1,11 @@
 //! MCP review replies expose names, never credential values or executable imports.
 #[path = "support/env.rs"]
 mod credential_env;
-use formless_core::{daemon::Daemon, Config, Paths};
+use formless_core::{
+    daemon::Daemon,
+    mcp::{sync_registry, McpTool},
+    Config, Paths, Store,
+};
 use formless_protocol::Request;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -129,6 +133,71 @@ async fn candidates_omit_values_and_import_uses_a_revalidated_reference() {
         Config::load_file_only(&paths).unwrap().mcp.servers["reference-server"].command,
         "replacement-review-server"
     );
+    release(&env, &paths, daemon).await;
+}
+
+#[tokio::test]
+async fn replacing_or_removing_a_server_revokes_approval_and_disabled_replacements_retire_tools() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, daemon, _) = fixture(&env);
+    daemon
+        .handle(Request::AddMcpServer {
+            name: "replacement".into(),
+            server: json!({"command":"old-unexecuted-fixture-command", "disabled":true}),
+        })
+        .await
+        .unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    store.approve_mcp_server("replacement").unwrap();
+    sync_registry(
+        &store,
+        "replacement",
+        &[McpTool {
+            name: "old_tool".into(),
+            description: "synthetic old tool".into(),
+            input_schema: json!({"type":"object", "properties":{}}),
+            annotations: json!({}),
+        }],
+    )
+    .unwrap();
+    assert!(store
+        .list_tools(false)
+        .unwrap()
+        .iter()
+        .any(|tool| tool.name == "mcp__replacement__old_tool"));
+    drop(store);
+
+    daemon
+        .handle(Request::AddMcpServer {
+            name: "replacement".into(),
+            server: json!({"command":"new-unexecuted-fixture-command", "disabled":true}),
+        })
+        .await
+        .unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    assert!(!store.mcp_server_approved("replacement").unwrap());
+    assert!(!store
+        .list_tools(false)
+        .unwrap()
+        .iter()
+        .any(|tool| tool.name == "mcp__replacement__old_tool"));
+    assert!(store
+        .list_tools(true)
+        .unwrap()
+        .iter()
+        .any(|tool| tool.name == "mcp__replacement__old_tool" && tool.retired));
+    store.approve_mcp_server("replacement").unwrap();
+    drop(store);
+
+    daemon
+        .handle(Request::RemoveMcpServer {
+            name: "replacement".into(),
+        })
+        .await
+        .unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    assert!(!store.mcp_server_approved("replacement").unwrap());
+    drop(store);
     release(&env, &paths, daemon).await;
 }
 
