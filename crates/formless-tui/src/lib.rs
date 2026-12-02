@@ -1717,7 +1717,7 @@ impl MarkdownCache {
 
     fn insert(&mut self, key: MarkdownKey, rendered: markdown::Rendered) {
         let bytes = rendered_size(&rendered);
-        if bytes > MARKDOWN_CACHE_BYTES {
+        if bytes == 0 || bytes > MARKDOWN_CACHE_BYTES {
             return;
         }
         if let Some(old) = self.entries.remove(&key) {
@@ -25928,6 +25928,28 @@ mod tests {
                 indexed_start.elapsed()
             );
         }
+    }
+
+    #[test]
+    fn empty_markdown_renders_do_not_accumulate_cache_keys() {
+        let empty = markdown::render_with_links("", false, "  ", 80);
+        assert_eq!(rendered_size(&empty), 0);
+        let mut cache = MarkdownCache::default();
+        for width in 1..=64 {
+            for message in 0..32 {
+                cache.insert(
+                    MarkdownKey {
+                        id: format!("empty-{message}"),
+                        content_len: 0,
+                        width,
+                    },
+                    empty.clone(),
+                );
+            }
+        }
+        assert!(cache.entries.is_empty());
+        assert!(cache.lru.is_empty());
+        assert_eq!(cache.bytes, 0);
     }
 
     #[test]
