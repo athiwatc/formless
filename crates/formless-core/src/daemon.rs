@@ -13984,11 +13984,19 @@ impl Daemon {
         let cache_limit = self.config()?.daemon.file_index_cache_entries;
         {
             let mut cache = self.file_index.locked();
-            if let Some((last_access, (indexed_at, index))) = cache.get_mut(root) {
-                if indexed_at.elapsed() < std::time::Duration::from_secs(FILE_INDEX_SECS) {
-                    *last_access = std::time::Instant::now();
-                    return Ok(index.clone());
-                }
+            let cached = cache
+                .get_mut(root)
+                .and_then(|(last_access, (indexed_at, index))| {
+                    if indexed_at.elapsed() < std::time::Duration::from_secs(FILE_INDEX_SECS) {
+                        *last_access = std::time::Instant::now();
+                        Some(index.clone())
+                    } else {
+                        None
+                    }
+                });
+            if let Some(index) = cached {
+                evict_lru(&mut cache, cache_limit);
+                return Ok(index);
             }
         }
         let walk_root = root.to_path_buf();
