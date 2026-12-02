@@ -4235,8 +4235,9 @@ run_tool = "network_policy"     # a registry Tool, or…
 - **Attachment history (TUI).** Every sent attachment has a history row with
   its name, type, byte size, and expired/reference/imported state, even when
   the terminal cannot display images. A short ID prefix is shown so files
-  with the same name remain selectable. Focus a row and press `o` to open it;
-  `/open NAME` or `/open ID-prefix` selects a particular attachment.
+  with the same name remain selectable. Focus a user message and press `o`
+  to open its single attachment; use `/open NAME` or `/open ID-prefix` to
+  select one when the message has multiple attachments.
 - **Mermaid diagrams (TUI).** Flowcharts, state, sequence and pie
   diagrams are drawn in the chat; anything the renderer can't draw
   faithfully shows its source instead of a wrong picture: other diagram
