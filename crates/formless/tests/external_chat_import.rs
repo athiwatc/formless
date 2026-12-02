@@ -204,6 +204,17 @@ fn malformed_input_names_the_conversation_and_does_not_write() {
     let error = failed(import(root, "chatgpt", &chatgpt, false));
     assert!(error.contains("bad-graph.json: conversation 2") && error.contains("cycle"));
     no_profile(root);
+    fs::write(
+        &chatgpt,
+        r#"[{"mapping":{}},{"current_node":"a","mapping":{"root":{"message":null,"parent":null},"a":{"message":{"author":{"role":"user"},"content":"Synthetic suffix"}}}}]"#,
+    )
+    .unwrap();
+    let error = failed(import(root, "chatgpt", &chatgpt, false));
+    assert!(
+        error.contains("bad-graph.json: conversation 2")
+            && error.contains("missing its parent field")
+    );
+    no_profile(root);
 
     let claude = root.join("bad-syntax.json");
     fs::write(&claude, r#"[{"chat_messages":[]}, {"name": ]"#).unwrap();

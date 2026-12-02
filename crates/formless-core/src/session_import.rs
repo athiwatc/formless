@@ -270,9 +270,10 @@ impl Preview {
 
 fn node_parent(node: &Value) -> Result<Option<&str>> {
     ensure!(node.is_object(), "expected a mapping node object");
-    match &node["parent"] {
-        Value::Null => Ok(None),
-        Value::String(id) => Ok(Some(id)),
+    match node.get("parent") {
+        Some(Value::Null) => Ok(None),
+        Some(Value::String(id)) => Ok(Some(id)),
+        None => bail!("mapping node is missing its parent field"),
         _ => bail!("mapping node parent must be an ID or null"),
     }
 }
