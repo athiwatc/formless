@@ -242,7 +242,7 @@ enum Cmd {
     },
     /// Scheduled jobs: prompts that run later or on a cron (SPEC §9.7)
     #[command(
-        after_help = "Examples:\n  formless jobs list\n  formless jobs preview \"every weekday at 9am\"\n  formless jobs history JOB_ID --limit 50 --json"
+        after_help = "Examples:\n  formless jobs list\n  formless jobs preview \"every weekday at 9am\"\n  formless jobs options JOB_ID --overlap queue\n  formless jobs history JOB_ID --limit 50 --json"
     )]
     Jobs {
         #[command(subcommand)]
@@ -1161,6 +1161,9 @@ enum JobsAction {
         /// POST the answer (JSON) to this URL
         #[arg(long)]
         webhook: Option<String>,
+        /// Print the created Job (including options and warning) as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Preview projected times for a recurring schedule
     #[command(
@@ -1174,9 +1177,47 @@ enum JobsAction {
         json: bool,
     },
     /// Fire a job now (its schedule is unchanged)
+    #[command(
+        long_about = "Fire a job now without changing its schedule. A firing skipped by overlap or queue limits is still reported, and exits with status 1. --json prints one JSON object ({id, status}) before that exit."
+    )]
     Run {
         /// Scheduled job ID
         id: String,
+        /// Print the result as one JSON object
+        #[arg(long)]
+        json: bool,
+    },
+    /// View or change a job's overlap policy and delivery targets
+    Options {
+        /// Scheduled job ID
+        id: String,
+        /// When a firing overlaps: skip or queue
+        #[arg(long, value_parser = ["skip", "queue"])]
+        overlap: Option<String>,
+        /// Enable desktop notification delivery
+        #[arg(long, conflicts_with = "no_notify")]
+        notify: bool,
+        /// Disable desktop notification delivery
+        #[arg(long)]
+        no_notify: bool,
+        /// Set or replace the file delivery target
+        #[arg(long, conflicts_with = "clear_file")]
+        to_file: Option<String>,
+        /// Remove the file delivery target
+        #[arg(long)]
+        clear_file: bool,
+        /// Set or replace the webhook delivery target
+        #[arg(long, conflicts_with = "clear_webhook")]
+        webhook: Option<String>,
+        /// Remove the webhook delivery target
+        #[arg(long)]
+        clear_webhook: bool,
+        /// Remove all delivery targets
+        #[arg(long, conflicts_with_all = ["notify", "no_notify", "to_file", "clear_file", "webhook", "clear_webhook"])]
+        clear_delivery: bool,
+        /// Print the complete Job, including exact delivery targets, as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// A job's recent firings: time, trigger, outcome, cost, Session
     History {
@@ -3726,7 +3767,7 @@ fn doctor_local_problems(paths: &Paths) -> Vec<Problem> {
     }
     // Jobs that will not fire on schedule (SPEC §9.7).
     if let (Ok(cfg), true) = (Config::load(paths), paths.db_file().exists()) {
-        let active = formless_core::Store::open(&paths.db_file())
+        let active = formless_core::Store::open_reader(&paths.db_file())
             .and_then(|s| s.has_active_jobs())
             .unwrap_or(false);
         if active && !cfg.daemon.keep_alive_for_jobs {
@@ -4501,7 +4542,7 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
             });
         }
     }
-    match Store::open(&paths.db_file()) {
+    match Store::open_reader(&paths.db_file()) {
         Ok(store) => {
             if let Ok((n, bytes)) = formless_core::artifacts::usage(&store) {
                 say!(
@@ -4712,7 +4753,9 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
         cfg.provider.fallback_models.join(", ")
     );
     if !quiet && formless_core::config::ProviderCfg::is_auto_model(&cfg.provider.model) {
-        match Store::open(&paths.db_file()).and_then(|store| doctor_auto_routing(&store, &cfg)) {
+        match Store::open_reader(&paths.db_file())
+            .and_then(|store| doctor_auto_routing(&store, &cfg))
+        {
             Ok(lines) => {
                 for line in lines {
                     println!("{line}");
@@ -7775,6 +7818,72 @@ fn format_job_history_duration(started_at: &str, finished_at: Option<&str>) -> S
     }
 }
 
+fn job_delivery_after_edit(
+    current: &serde_json::Value,
+    clear: bool,
+    notify: Option<bool>,
+    file: Option<Option<String>>,
+    webhook: Option<Option<String>>,
+) -> serde_json::Value {
+    let mut delivery = if clear {
+        serde_json::Map::new()
+    } else {
+        current.as_object().cloned().unwrap_or_default()
+    };
+    if let Some(enabled) = notify {
+        if enabled {
+            delivery.insert("notify".into(), true.into());
+        } else {
+            delivery.remove("notify");
+        }
+    }
+    if let Some(file) = file {
+        match file {
+            Some(file) => {
+                delivery.insert("file".into(), file.into());
+            }
+            None => {
+                delivery.remove("file");
+            }
+        }
+    }
+    if let Some(webhook) = webhook {
+        match webhook {
+            Some(webhook) => {
+                delivery.insert("webhook".into(), webhook.into());
+            }
+            None => {
+                delivery.remove("webhook");
+            }
+        }
+    }
+    serde_json::Value::Object(delivery)
+}
+
+fn job_delivery_summary(delivery: &serde_json::Value) -> String {
+    let mut targets = Vec::new();
+    if delivery["notify"] == true {
+        targets.push("notification".to_string());
+    }
+    if delivery["file"].as_str().is_some() {
+        targets.push("file configured".to_string());
+    }
+    if delivery["webhook"].as_str().is_some() {
+        targets.push("webhook configured".to_string());
+    }
+    if targets.is_empty() {
+        "none".into()
+    } else {
+        targets.join(", ")
+    }
+}
+
+fn job_run_was_skipped(result: &serde_json::Value) -> bool {
+    result["status"]
+        .as_str()
+        .is_some_and(|status| status.starts_with("skipped:"))
+}
+
 fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
     formless_core::daemon::ensure_daemon(&paths)?;
     let daemon = |req: Request| formless_tui::client::request_once(&paths, req);
@@ -7836,6 +7945,7 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
             notify,
             to_file,
             webhook,
+            json,
         } => {
             let mut deliver = serde_json::Map::new();
             if notify {
@@ -7856,6 +7966,10 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                 overlap,
                 deliver: (!deliver.is_empty()).then(|| deliver.into()),
             })?;
+            if json {
+                println!("{}", serde_json::to_string_pretty(&j)?);
+                return Ok(());
+            }
             println!(
                 "scheduled {} ({})",
                 j["id"].as_str().unwrap_or_default(),
@@ -7901,9 +8015,90 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                 }
             }
         }
-        JobsAction::Run { id } => {
+        JobsAction::Run { id, json } => {
             let r = daemon(Request::RunJobNow { id: id.clone() })?;
-            println!("{id}: {}", r["status"].as_str().unwrap_or_default());
+            if json {
+                println!("{}", serde_json::to_string_pretty(&r)?);
+            } else {
+                println!("{id}: {}", r["status"].as_str().unwrap_or_default());
+            }
+            if job_run_was_skipped(&r) {
+                std::io::stdout().flush()?;
+                exit_cli(1);
+            }
+        }
+        JobsAction::Options {
+            id,
+            overlap,
+            notify,
+            no_notify,
+            to_file,
+            clear_file,
+            webhook,
+            clear_webhook,
+            clear_delivery,
+            json,
+        } => {
+            let jobs = daemon(Request::ListJobs)?;
+            let job = jobs
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|job| job["id"] == id)
+                .cloned()
+                .with_context(|| format!("no job '{id}'"))?;
+            let update_delivery = notify
+                || no_notify
+                || to_file.is_some()
+                || clear_file
+                || webhook.is_some()
+                || clear_webhook
+                || clear_delivery;
+            let file = to_file
+                .map(|file| {
+                    Some(
+                        std::path::absolute(&file)
+                            .unwrap_or_else(|_| file.into())
+                            .display()
+                            .to_string(),
+                    )
+                })
+                .or_else(|| clear_file.then_some(None));
+            let webhook = webhook.map(Some).or_else(|| clear_webhook.then_some(None));
+            let updated = if overlap.is_some() || update_delivery {
+                let deliver = update_delivery.then(|| {
+                    job_delivery_after_edit(
+                        &job["deliver"],
+                        clear_delivery,
+                        if notify {
+                            Some(true)
+                        } else if no_notify {
+                            Some(false)
+                        } else {
+                            None
+                        },
+                        file,
+                        webhook,
+                    )
+                });
+                daemon(Request::SetJobOptions {
+                    id: id.clone(),
+                    overlap,
+                    deliver,
+                })?
+            } else {
+                job
+            };
+            if json {
+                println!("{}", serde_json::to_string_pretty(&updated)?);
+            } else {
+                println!("{}", id);
+                println!(
+                    "  overlap: {}",
+                    updated["overlap"].as_str().unwrap_or("skip")
+                );
+                println!("  delivery: {}", job_delivery_summary(&updated["deliver"]));
+            }
         }
         JobsAction::History { id, limit, json } => {
             let limit = usize::from(limit);
@@ -10385,6 +10580,23 @@ mod tests {
     }
 
     #[test]
+    fn doctor_does_not_migrate_an_existing_database() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            formless_core::Paths::from_dirs(root.path().join("data"), root.path().join("config"))
+                .unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::write(paths.db_file(), []).unwrap();
+
+        let before = std::fs::read(paths.db_file()).unwrap();
+        let _ = super::doctor_json(&paths).unwrap();
+
+        assert_eq!(std::fs::read(paths.db_file()).unwrap(), before);
+        assert!(!paths.db_file().with_extension("db-wal").exists());
+        assert!(!paths.db_file().with_extension("db-shm").exists());
+    }
+
+    #[test]
     fn run_file_coverage_stays_on_stderr_in_shipped_cli_fixture() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
@@ -11427,6 +11639,81 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
             format_job_history_duration("not a timestamp", Some(started_at)),
             "-"
         );
+    }
+
+    #[test]
+    fn job_options_edit_preserves_unspecified_targets_and_clears_requested_ones() {
+        let current = serde_json::json!({
+            "notify": true,
+            "file": "/tmp/results.md",
+            "webhook": "https://example.invalid/hook",
+            "future": "preserved"
+        });
+        let edited = super::job_delivery_after_edit(&current, false, Some(false), Some(None), None);
+        assert_eq!(
+            edited,
+            serde_json::json!({
+                "webhook": "https://example.invalid/hook",
+                "future": "preserved"
+            })
+        );
+        assert_eq!(
+            super::job_delivery_after_edit(&edited, true, None, None, None),
+            serde_json::json!({})
+        );
+        assert_eq!(super::job_delivery_summary(&edited), "webhook configured");
+    }
+
+    #[test]
+    fn skipped_manual_job_runs_have_a_failure_exit_outcome() {
+        assert!(super::job_run_was_skipped(&serde_json::json!({
+            "status": "skipped: the previous firing is still running"
+        })));
+        assert!(!super::job_run_was_skipped(&serde_json::json!({
+            "status": "started in session s"
+        })));
+        assert!(!super::job_run_was_skipped(&serde_json::json!({})));
+    }
+
+    #[test]
+    fn jobs_cli_accepts_json_and_post_creation_option_edits() {
+        use clap::Parser;
+
+        for args in [
+            &[
+                "formless",
+                "jobs",
+                "add",
+                "check build",
+                "--at",
+                "in 30m",
+                "--json",
+            ][..],
+            &["formless", "jobs", "run", "job-id", "--json"],
+            &[
+                "formless",
+                "jobs",
+                "options",
+                "job-id",
+                "--overlap",
+                "queue",
+                "--no-notify",
+                "--clear-file",
+                "--json",
+            ],
+            &["formless", "jobs", "options", "job-id", "--clear-delivery"],
+        ] {
+            assert!(super::Cli::try_parse_from(args).is_ok(), "{args:?}");
+        }
+        assert!(super::Cli::try_parse_from([
+            "formless",
+            "jobs",
+            "options",
+            "job-id",
+            "--overlap",
+            "parallel",
+        ])
+        .is_err());
     }
 
     #[test]
