@@ -98,6 +98,14 @@ pub struct Store {
     description_notifications: std::sync::Mutex<(Vec<formless_protocol::DescriptionReview>, bool)>,
 }
 
+pub(crate) struct DatabaseMaintenanceStats {
+    pub checkpointed_pages: i64,
+    pub page_size: i64,
+    pub freelist_pages: i64,
+    pub truncate_attempted: bool,
+    pub truncate_busy: bool,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct ReplayItem {
     pub input: String,
@@ -3752,6 +3760,16 @@ impl Store {
             )
             .ok())
     }
+
+    pub(crate) fn running_run_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM runs WHERE status='running'")?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
     /// Record a built-in call: outcome and a short kind, never its input
     /// or output.
     pub fn record_builtin_call(
@@ -4696,6 +4714,51 @@ impl Store {
             .query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
         let size: i64 = self.conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
         Ok((free * size).max(0) as u64)
+    }
+
+    pub(crate) fn maintenance_checkpoint(
+        &self,
+        truncate_when_idle: bool,
+    ) -> Result<DatabaseMaintenanceStats> {
+        let (_, _, checkpointed) =
+            self.conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                })?;
+        let mut checkpointed_pages = checkpointed.max(0);
+        let mut truncate_busy = false;
+        if truncate_when_idle {
+            let optimize = self.conn.execute_batch("PRAGMA optimize;");
+            let (busy, _, truncated) =
+                self.conn
+                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                        Ok((
+                            row.get::<_, i64>(0)?,
+                            row.get::<_, i64>(1)?,
+                            row.get::<_, i64>(2)?,
+                        ))
+                    })?;
+            truncate_busy = busy != 0;
+            checkpointed_pages += truncated.max(0);
+            optimize?;
+        }
+        let page_size = self
+            .conn
+            .query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        let freelist_pages = self
+            .conn
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
+        Ok(DatabaseMaintenanceStats {
+            checkpointed_pages,
+            page_size,
+            freelist_pages,
+            truncate_attempted: truncate_when_idle,
+            truncate_busy,
+        })
     }
 
     pub fn vacuum(&self) -> Result<()> {
