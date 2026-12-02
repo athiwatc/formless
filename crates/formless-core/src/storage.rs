@@ -11667,4 +11667,101 @@ mod job_schedule_migration_tests {
             .unwrap();
         assert_eq!(schedule_text, "0 9 * * 1-5");
     }
+
+    #[test]
+    fn v84_upgrade_preserves_sessions_messages_jobs_and_options() {
+        let dir = std::env::temp_dir().join(format!("fl-v84-upgrade-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("v84.db");
+        {
+            let conn = Connection::open(&path).unwrap();
+            for (target, step) in MIGRATIONS {
+                if target <= 84 {
+                    step(&conn).unwrap();
+                }
+            }
+            conn.execute_batch("PRAGMA user_version=84;").unwrap();
+            conn.execute(
+                "INSERT INTO sessions(id,name,model,reasoning_effort,created_at,updated_at) VALUES('s1','kept session','synthetic-model','high','2026-12-01T00:00:00Z','2026-12-01T00:00:00Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO messages(id,session_id,seq,role,content,created_at) VALUES('m1','s1',1,'user','kept message','2026-12-01T00:00:01Z')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO jobs(id,prompt,session_id,cron,next_run,enabled,approved,author,created_at,overlap,deliver) VALUES('j1','kept job','s1','0 9 * * 1-5','2026-12-07T09:00:00Z',1,1,'user','2026-12-01T00:00:00Z','queue','{\"notify\":true}')",
+                [],
+            )
+            .unwrap();
+        }
+
+        let store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 85);
+
+        let session: (String, Option<String>, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT name,model,reasoning_effort FROM sessions WHERE id='s1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            session,
+            (
+                "kept session".into(),
+                Some("synthetic-model".into()),
+                Some("high".into())
+            )
+        );
+
+        let message: (String, i64, String) = store
+            .conn
+            .query_row(
+                "SELECT session_id,seq,content FROM messages WHERE id='m1'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .unwrap();
+        assert_eq!(message, ("s1".into(), 1, "kept message".into()));
+
+        let job: (String, String, String, String, String, Option<String>) = store
+            .conn
+            .query_row(
+                "SELECT prompt,cron,schedule_text,next_run,overlap,deliver FROM jobs WHERE id='j1'",
+                [],
+                |row| {
+                    Ok((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                    ))
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            job,
+            (
+                "kept job".into(),
+                "0 9 * * 1-5".into(),
+                "0 9 * * 1-5".into(),
+                "2026-12-07T09:00:00Z".into(),
+                "queue".into(),
+                Some("{\"notify\":true}".into())
+            )
+        );
+
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 }
