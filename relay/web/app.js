@@ -374,6 +374,16 @@
   function hasPendingAttachmentTransfers(sessionId) {
     return (attachmentTransfers.get(sessionId) || []).some((transfer) => transfer.uploading && !transfer.error);
   }
+  function discardAttachmentTransfers(sessionId, files) {
+    const discarded = new Set(files);
+    const remaining = [];
+    for (const transfer of attachmentTransfers.get(sessionId) || []) {
+      if (!discarded.has(transfer.sourceFile)) { remaining.push(transfer); continue; }
+      if (transfer.previewUrl) URL.revokeObjectURL(transfer.previewUrl);
+    }
+    if (remaining.length) attachmentTransfers.set(sessionId, remaining);
+    else attachmentTransfers.delete(sessionId);
+  }
   function saveAttachmentInventory(scope, sessionId, attachments) {
     if (!scope || !sessionId || !Array.isArray(attachments)) return false;
     if (typeof cleanupAttachmentPreviews === "function") cleanupAttachmentPreviews(sessionId, attachments);
@@ -6278,6 +6288,8 @@
     }
     record.files = [];
     await storeIncomingShare(record);
+    discardAttachmentTransfers(destination.sessionId, failedFiles);
+    if (S.current === destination.sessionId) renderChips();
     clearShareAttachmentFailure(token, destination.scope, destination.sessionId);
     note("Discarded failed shared files. The caption remains a draft; nothing was sent.");
     return true;
