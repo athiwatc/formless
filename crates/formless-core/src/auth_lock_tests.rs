@@ -127,24 +127,40 @@ fn cancelled_refresh_lock_wait_has_no_detached_blocker_or_runtime_shutdown_wait(
 fn named_secret_compare_and_save_share_stable_lock() {
     use std::io::BufRead;
 
-    let _env = crate::credential_env::EnvGuard::isolated();
+    let env = crate::credential_env::EnvGuard::isolated();
     let root = std::env::temp_dir().join(format!("fl-named-secret-lock-{}", uuid::Uuid::new_v4()));
     let fixture = Fixture(root.clone());
+    #[cfg(target_os = "linux")]
+    env.set("XDG_CACHE_HOME", root.join("os-cache"));
     let paths = Paths::from_dirs(root.join("d"), root.join("c")).unwrap();
-    let name = "mcp-oauth-srv";
+    let name = format!("mcp-oauth-test-{}", uuid::Uuid::new_v4());
     let current = serde_json::json!({"token": "current"});
     let rotated = serde_json::json!({"token": "rotated"});
     let replacement = serde_json::json!({"token": "replacement"});
-    save_named_secret(&paths, name, &current).unwrap();
+    save_named_secret(&paths, &name, &current).unwrap();
 
-    let lock_path = named_secret_lock_path(&paths, name);
-    assert!(lock_path.starts_with(&paths.data_dir));
-    let other_config = Paths {
-        data_dir: paths.data_dir.clone(),
+    let lock_path = named_secret_lock_path(&paths, &name).unwrap();
+    let cache_dir = directories::ProjectDirs::from("", "", "formless")
+        .unwrap()
+        .cache_dir()
+        .to_path_buf();
+    assert!(lock_path.starts_with(cache_dir));
+    assert!(!lock_path.starts_with(&paths.data_dir));
+    assert!(!lock_path.starts_with(&paths.config_dir));
+    let other_paths = Paths {
+        data_dir: root.join("other-data"),
         config_dir: root.join("other-config"),
         profile: paths.profile.clone(),
     };
-    assert_eq!(named_secret_lock_path(&other_config, name), lock_path);
+    assert_eq!(
+        named_secret_lock_path(&other_paths, &name).unwrap(),
+        lock_path
+    );
+    let colliding_profile = paths.named("Credential-Locks").unwrap();
+    assert_ne!(
+        named_secret_lock_path(&colliding_profile, &name).unwrap(),
+        lock_path
+    );
 
     #[cfg(unix)]
     {
@@ -153,12 +169,14 @@ fn named_secret_compare_and_save_share_stable_lock() {
         let mut read_only = config_permissions.clone();
         read_only.set_mode(read_only.mode() & !0o222);
         std::fs::set_permissions(&paths.config_dir, read_only).unwrap();
-        let lock = named_secret_lock(&paths, name);
+        let lock = named_secret_lock(&paths, &name);
         std::fs::set_permissions(&paths.config_dir, config_permissions).unwrap();
         drop(lock.unwrap());
     }
 
-    drop(named_secret_lock(&paths, name).unwrap());
+    drop(named_secret_lock(&paths, &name).unwrap());
+    assert!(paths.named("Credential-Locks").is_ok());
+    assert!(!paths.data_dir.join("credential-locks").exists());
     let mut child = OwnedChild(
         Command::new(std::env::current_exe().unwrap())
             .args([
@@ -187,6 +205,7 @@ fn named_secret_compare_and_save_share_stable_lock() {
     ready_rx.recv_timeout(Duration::from_secs(5)).unwrap();
 
     let compare_paths = paths.clone();
+    let compare_name = name.clone();
     let compare_current = current.clone();
     let compare_rotated = rotated.clone();
     let (compare_started_tx, compare_started_rx) = std::sync::mpsc::channel();
@@ -196,7 +215,7 @@ fn named_secret_compare_and_save_share_stable_lock() {
         compare_done_tx
             .send(compare_and_update_named_secret(
                 &compare_paths,
-                name,
+                &compare_name,
                 &compare_current,
                 &compare_rotated,
             ))
@@ -210,13 +229,18 @@ fn named_secret_compare_and_save_share_stable_lock() {
         .is_err());
 
     let save_paths = paths.clone();
+    let save_name = name.clone();
     let save_replacement = replacement.clone();
     let (save_started_tx, save_started_rx) = std::sync::mpsc::channel();
     let (save_done_tx, save_done_rx) = std::sync::mpsc::channel();
     let save = std::thread::spawn(move || {
         save_started_tx.send(()).unwrap();
         save_done_tx
-            .send(save_named_secret(&save_paths, name, &save_replacement))
+            .send(save_named_secret(
+                &save_paths,
+                &save_name,
+                &save_replacement,
+            ))
             .unwrap();
     });
     save_started_rx
@@ -247,7 +271,8 @@ fn named_secret_compare_and_save_share_stable_lock() {
         .unwrap();
     compare.join().unwrap();
     save.join().unwrap();
-    assert_eq!(load_named_secret(&paths, name), Some(replacement));
+    assert_eq!(load_named_secret(&paths, &name), Some(replacement));
+    assert!(delete_named_secret(&paths, &name).is_empty());
     drop(child);
     drop(fixture);
 }

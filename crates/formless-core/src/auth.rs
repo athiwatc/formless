@@ -455,25 +455,35 @@ pub fn provider_login_command(paths: &Paths, cfg: &ProviderCfg) -> String {
 fn named_store(paths: &Paths, name: &str) -> DualStore {
     DualStore {
         file: paths.config_dir.join(format!("{name}.json")),
-        user: format!("{name}-{}", paths.profile),
+        user: named_secret_keyring_user(paths, name),
     }
 }
 
-fn named_secret_lock_path(paths: &Paths, name: &str) -> std::path::PathBuf {
-    let identity = format!("{KEYRING_SERVICE}\0{name}-{}", paths.profile);
+fn named_secret_keyring_user(paths: &Paths, name: &str) -> String {
+    format!("{name}-{}", paths.profile)
+}
+
+fn named_secret_lock_path(paths: &Paths, name: &str) -> Result<std::path::PathBuf> {
+    let cache_dir = directories::ProjectDirs::from("", "", "formless")
+        .context("could not resolve OS cache directory for named credentials")?
+        .cache_dir()
+        .to_path_buf();
+    let identity = format!(
+        "{KEYRING_SERVICE}\0{}",
+        named_secret_keyring_user(paths, name)
+    );
     let digest = Sha256::digest(identity.as_bytes());
     let suffix = digest
         .iter()
         .map(|byte| format!("{byte:02x}"))
         .collect::<String>();
-    paths
-        .data_dir
+    Ok(cache_dir
         .join("credential-locks")
-        .join(format!("named-secret-{suffix}.lock"))
+        .join(format!("named-secret-{suffix}.lock")))
 }
 
 fn named_secret_lock(paths: &Paths, name: &str) -> Result<std::fs::File> {
-    let path = named_secret_lock_path(paths, name);
+    let path = named_secret_lock_path(paths, name)?;
     let parent = path.parent().expect("named credential lock has a parent");
     std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     let file = std::fs::OpenOptions::new()
