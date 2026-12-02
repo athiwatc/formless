@@ -241,6 +241,24 @@ try:
         check(desktop.get_by_role("menu", name="Message actions").is_visible(), "mouse still opens message actions")
         desktop.keyboard.press("Escape")
         check(not desktop_errors, "desktop controls produce no page errors: " + repr(desktop_errors))
+
+        desktop.evaluate("""()=>{
+          document.documentElement.style.setProperty('--read-scale','2');
+          const probe=document.createElement('button');
+          probe.id='scrim-underlay-probe';probe.type='button';probe.textContent='Underlay';
+          Object.assign(probe.style,{position:'absolute',zIndex:'1',right:'1rem',top:'1rem',width:'4rem',height:'3rem'});
+          probe.addEventListener('click',()=>probe.dataset.clicked='true');
+          document.querySelector('.body').append(probe);
+          __touch814.openSidebar();
+        }""")
+        check(desktop.evaluate("!matchMedia('(max-width: 51.25rem)').matches && parseFloat(getComputedStyle(document.documentElement).fontSize) >= 30 && getComputedStyle(document.querySelector('#sidebar')).position === 'absolute'),
+              "200% reading size selects the container-query drawer outside the viewport breakpoint")
+        check(desktop.locator("#sidebar-scrim").is_visible(), "enlarged-text drawer displays its scrim")
+        probe = desktop.locator("#scrim-underlay-probe").bounding_box()
+        desktop.mouse.click(probe["x"] + probe["width"] / 2, probe["y"] + probe["height"] / 2)
+        check(desktop.evaluate("document.querySelector('#menu-btn').getAttribute('aria-expanded') === 'false' && !document.querySelector('#scrim-underlay-probe').dataset.clicked"),
+              "enlarged-text scrim closes drawer without clicks reaching content behind it")
+        check(not desktop_errors, "enlarged-text drawer produces no page errors: " + repr(desktop_errors))
         desktop_context.close()
         browser.close()
 finally:

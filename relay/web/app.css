@@ -845,6 +845,7 @@ mark.find { background: var(--accent-soft); color: inherit; border-radius: 0.187
   .only-mobile { display: inline-block; }
   .topbar { gap: .5rem; }
   .topbar .brand, #disconnect { display: none; }
+  .sidebar-scrim:not([hidden]) { position: absolute; z-index: 19; inset: 0; display: block; border: 0; padding: 0; background: rgb(0 0 0 / .32); cursor: pointer; }
   .sidebar {
     position: absolute; z-index: 20;
     inset: 0 auto 0 var(--safe-left);
