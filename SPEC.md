@@ -1449,6 +1449,13 @@ pasting paths.
   messages (an earlier one drops the turns after it, and says so), Fork
   from here (`ForkSession` up to that message), and copying a Tool call's
   input or a result's output.
+- **Touch controls (web).** Coarse-pointer interactive targets are at least
+  44 CSS pixels in each axis without changing fine-pointer sizing. The Sessions
+  drawer opens with a horizontal edge swipe and closes with a leftward swipe
+  in the drawer or a tap on its scrim. Vertical movement remains native scroll.
+  Long-pressing a message opens its action menu unless native text selection is
+  active; code Copy and other hover-revealed controls remain visible without
+  hover.
 - **Accessible dialogs (web).** Every modal (including output viewers,
   model pickers, Session switchers, help and detail dialogs) uses shared
   focus management: Tab and Shift+Tab stay in the top dialog and its feedback

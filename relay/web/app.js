@@ -10124,12 +10124,27 @@
       if (e.cancelable) e.preventDefault();
     }
   }
+  function finishDrawerGesture(gesture, x, y) {
+    const dx = x - gesture.x, dy = y - gesture.y;
+    if (Math.abs(dx) < 56 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+    if ((gesture.mode === "open" && dx > 0) || (gesture.mode === "close" && dx < 0)) {
+      suppressGestureClick = true;
+      window.setTimeout(() => { suppressGestureClick = false; }, 0);
+      if (gesture.mode === "open") openSidebar({ focus: true });
+      else closeSidebar();
+    }
+  }
+  function messageHasTextSelection(message) {
+    const selection = document.getSelection();
+    return !!selection && !selection.isCollapsed
+      && (message.contains(selection.anchorNode) || message.contains(selection.focusNode));
+  }
   function endTouchGesture(e) {
     if (messagePress && e.pointerId === messagePress.pointerId) {
       const press = messagePress;
       window.clearTimeout(press.timer);
       messagePress = null;
-      if (press.elapsed && press.node.isConnected) {
+      if (press.elapsed && press.node.isConnected && !messageHasTextSelection(press.node)) {
         longPressContextNode = press.node;
         window.setTimeout(() => { if (longPressContextNode === press.node) longPressContextNode = null; }, 1200);
         const button = press.node.querySelector(":scope > .msg-menu");
@@ -10139,21 +10154,18 @@
     if (!drawerGesture || e.pointerId !== drawerGesture.pointerId) return;
     const gesture = drawerGesture;
     drawerGesture = null;
-    const dx = e.clientX - gesture.x, dy = e.clientY - gesture.y;
-    if (Math.abs(dx) < 56 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
-    if ((gesture.mode === "open" && dx > 0) || (gesture.mode === "close" && dx < 0)) {
-      suppressGestureClick = true;
-      window.setTimeout(() => { suppressGestureClick = false; }, 0);
-      if (gesture.mode === "open") openSidebar({ focus: true });
-      else closeSidebar();
-    }
+    finishDrawerGesture(gesture, e.clientX, e.clientY);
   }
   function cancelTouchGesture(e) {
     if (messagePress && e.pointerId === messagePress.pointerId) {
       window.clearTimeout(messagePress.timer);
       messagePress = null;
     }
-    if (drawerGesture && e.pointerId === drawerGesture.pointerId) drawerGesture = null;
+    if (drawerGesture && e.pointerId === drawerGesture.pointerId) {
+      const gesture = drawerGesture;
+      drawerGesture = null;
+      finishDrawerGesture(gesture, e.clientX, e.clientY);
+    }
   }
   document.addEventListener("pointerdown", startTouchGesture, { passive: true });
   document.addEventListener("pointermove", moveTouchGesture, { passive: false });
@@ -10163,6 +10175,13 @@
     const target = e.target instanceof Element ? e.target : null;
     const message = target?.closest(".msg[data-message-id]");
     if (!message || (messagePress?.node !== message && longPressContextNode !== message)) return;
+    if (messageHasTextSelection(message)) {
+      if (messagePress?.node === message) {
+        window.clearTimeout(messagePress.timer);
+        messagePress = null;
+      }
+      return;
+    }
     e.preventDefault();
     if (messagePress?.node === message) {
       messagePress.elapsed = true;

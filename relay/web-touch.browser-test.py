@@ -90,15 +90,15 @@ try:
         check(mobile.evaluate('matchMedia("(pointer: coarse)").matches && matchMedia("(hover: none)").matches'), "mobile fixture uses coarse pointer and no hover")
 
         def touch(cdp, kind, x, y):
-            points = [{"x": x, "y": y}] if kind != "touchEnd" else []
+            points = [{"x": x, "y": y}] if kind not in ("touchEnd", "touchCancel") else []
             cdp.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points})
 
         cdp = mobile_context.new_cdp_session(mobile)
         touch(cdp, "touchStart", 2, 400)
         touch(cdp, "touchMove", 112, 405)
-        touch(cdp, "touchEnd", 112, 405)
+        touch(cdp, "touchCancel", 112, 405)
         mobile.wait_for_function('document.querySelector("#menu-btn").getAttribute("aria-expanded")==="true"')
-        check(mobile.locator("#sidebar-scrim").is_visible(), "rightward edge swipe opens drawer and exposes scrim")
+        check(mobile.locator("#sidebar-scrim").is_visible(), "rightward edge swipe still opens after pointer cancellation")
         touch(cdp, "touchStart", 180, 400)
         touch(cdp, "touchMove", 70, 405)
         touch(cdp, "touchEnd", 70, 405)
@@ -175,8 +175,9 @@ try:
         check("Touch fixture" in mobile.evaluate("getSelection().toString()"), "touch text selection remains available on a phone viewport")
 
         transcript.evaluate("e=>e.scrollTop=0")
-        bubble = mobile.locator("#touch-message .bubble").bounding_box()
-        lx, ly = bubble["x"] + 24, bubble["y"] + 60
+        mobile.evaluate("getSelection().removeAllRanges()")
+        message_box = mobile.locator("#touch-message").bounding_box()
+        lx, ly = message_box["x"] + 24, message_box["y"] + 16
         touch(cdp, "touchStart", lx, ly)
         mobile.wait_for_timeout(550)
         touch(cdp, "touchEnd", lx, ly)
