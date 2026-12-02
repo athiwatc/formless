@@ -193,6 +193,7 @@ pub struct Connection {
     alive: Arc<AtomicBool>,
     last_used: AtomicU64,
     active_requests: StdMutex<usize>,
+    http_cleanup_tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Set when the server announces `notifications/tools/list_changed`.
     pub tools_changed: Arc<AtomicBool>,
 }
@@ -316,6 +317,7 @@ impl Connection {
             alive,
             last_used: AtomicU64::new(now_secs()),
             active_requests: StdMutex::new(0),
+            http_cleanup_tasks: StdMutex::new(Vec::new()),
             tools_changed: changed,
         })
     }
@@ -946,7 +948,7 @@ impl Connection {
         };
         let (client, url, headers) = (client.clone(), url.clone(), headers.clone());
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
-            runtime.spawn(async move {
+            let task = runtime.spawn(async move {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async move {
                     let mut request = with_headers(client.delete(&url), &headers)
                         .header("mcp-session-id", session_id)
@@ -964,6 +966,17 @@ impl Connection {
                 })
                 .await;
             });
+            self.http_cleanup_tasks.locked().push(task);
+        }
+    }
+
+    pub(crate) async fn await_http_session_cleanup(&self) {
+        let tasks = {
+            let mut tasks = self.http_cleanup_tasks.locked();
+            std::mem::take(&mut *tasks)
+        };
+        for task in tasks {
+            let _ = task.await;
         }
     }
 
@@ -1002,6 +1015,41 @@ impl Drop for Connection {
 #[cfg(test)]
 mod http_cleanup_tests {
     use super::*;
+
+    fn synthetic_connection(url: String) -> Arc<Connection> {
+        let paths = Paths {
+            data_dir: std::path::PathBuf::from("/nonexistent/mcp-stop-test"),
+            config_dir: std::path::PathBuf::from("/nonexistent/mcp-stop-test"),
+            profile: "default".into(),
+        };
+        Connection::new(
+            Io::Http {
+                client: reqwest::Client::new(),
+                url,
+                headers: Vec::new(),
+                session: StdMutex::new(HttpSession {
+                    id: Some("synthetic-session".into()),
+                    generation: 1,
+                }),
+                session_gate: RwLock::new(()),
+                cached_bearer: StdMutex::new(None),
+                auth: (paths, "synthetic-server".into()),
+            },
+            Default::default(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    async fn synthetic_manager(url: String) -> Manager {
+        let manager = Manager::default();
+        manager
+            .conns
+            .lock()
+            .await
+            .insert("synthetic".into(), synthetic_connection(url));
+        manager
+    }
 
     #[tokio::test]
     async fn session_delete_reuses_the_cached_bearer() {
@@ -1074,6 +1122,104 @@ mod http_cleanup_tests {
             delete_observed.load(Ordering::SeqCst),
             "session termination should use its cached request authorization"
         );
+    }
+
+    #[tokio::test]
+    async fn stop_all_waits_for_http_session_delete_to_complete() {
+        use axum::{http::StatusCode, routing::delete, Router};
+        use tokio::sync::Notify;
+        use tokio::time::{timeout, Duration};
+
+        let delete_started = Arc::new(Notify::new());
+        let release_delete = Arc::new(Notify::new());
+        let delete_completed = Arc::new(AtomicBool::new(false));
+        let handler_delete_started = delete_started.clone();
+        let handler_release_delete = release_delete.clone();
+        let handler_delete_completed = delete_completed.clone();
+        let app = Router::new().route(
+            "/mcp",
+            delete(move || {
+                let delete_started = handler_delete_started.clone();
+                let release_delete = handler_release_delete.clone();
+                let delete_completed = handler_delete_completed.clone();
+                async move {
+                    delete_started.notify_one();
+                    release_delete.notified().await;
+                    delete_completed.store(true, Ordering::SeqCst);
+                    StatusCode::METHOD_NOT_ALLOWED
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let manager = synthetic_manager(url).await;
+        let mut stopping = tokio::spawn(async move { manager.stop_all().await });
+
+        timeout(Duration::from_secs(2), delete_started.notified())
+            .await
+            .expect("the fixture received session termination");
+        assert!(
+            timeout(Duration::from_millis(50), &mut stopping)
+                .await
+                .is_err(),
+            "stop_all must wait while the DELETE response is pending"
+        );
+        release_delete.notify_one();
+        timeout(Duration::from_secs(2), &mut stopping)
+            .await
+            .expect("stop_all finishes after DELETE completion")
+            .unwrap();
+        server.abort();
+
+        assert!(delete_completed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn stop_all_is_bounded_by_http_session_delete_timeout() {
+        use axum::{http::StatusCode, routing::delete, Router};
+        use tokio::sync::Notify;
+        use tokio::time::{timeout, Duration, Instant};
+
+        let delete_started = Arc::new(Notify::new());
+        let release_delete = Arc::new(Notify::new());
+        let handler_delete_started = delete_started.clone();
+        let handler_release_delete = release_delete.clone();
+        let app = Router::new().route(
+            "/mcp",
+            delete(move || {
+                let delete_started = handler_delete_started.clone();
+                let release_delete = handler_release_delete.clone();
+                async move {
+                    delete_started.notify_one();
+                    release_delete.notified().await;
+                    StatusCode::METHOD_NOT_ALLOWED
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let manager = synthetic_manager(url).await;
+        let mut stopping = tokio::spawn(async move { manager.stop_all().await });
+
+        timeout(Duration::from_secs(2), delete_started.notified())
+            .await
+            .expect("the fixture received session termination");
+        let started = Instant::now();
+        timeout(Duration::from_secs(2), &mut stopping)
+            .await
+            .expect("the one-second cleanup timeout bounds stop_all")
+            .unwrap();
+        let elapsed = started.elapsed();
+        release_delete.notify_one();
+        server.abort();
+
+        assert!(
+            elapsed >= Duration::from_millis(700),
+            "stop_all should await the bounded DELETE attempt"
+        );
+        assert!(elapsed < Duration::from_secs(2));
     }
 }
 
@@ -1185,13 +1331,22 @@ impl Manager {
     /// Stop servers idle for `idle_secs` (they restart on the next call).
     pub async fn reap_idle(&self, idle_secs: u64) {
         let now = now_secs();
-        self.conns.lock().await.retain(|_, c| {
-            let keep = !c.should_reap_idle(now, idle_secs);
-            if !keep {
-                c.stop();
-            }
-            keep
-        });
+        let stopped = {
+            let mut conns = self.conns.lock().await;
+            let mut stopped = Vec::new();
+            conns.retain(|_, c| {
+                let keep = !c.should_reap_idle(now, idle_secs);
+                if !keep {
+                    c.stop();
+                    stopped.push(c.clone());
+                }
+                keep
+            });
+            stopped
+        };
+        for connection in stopped {
+            connection.await_http_session_cleanup().await;
+        }
     }
 
     pub async fn is_running(&self, server: &str) -> bool {
@@ -1216,8 +1371,16 @@ impl Manager {
 
     /// Stop one server (it starts again on its next use).
     pub async fn stop(&self, server: &str) {
-        if let Some(c) = self.conns.lock().await.remove(server) {
-            c.stop();
+        let connection = {
+            let mut conns = self.conns.lock().await;
+            let connection = conns.remove(server);
+            if let Some(c) = &connection {
+                c.stop();
+            }
+            connection
+        };
+        if let Some(c) = connection {
+            c.await_http_session_cleanup().await;
         }
     }
 
@@ -1233,8 +1396,16 @@ impl Manager {
     }
 
     pub async fn stop_all(&self) {
-        for (_, c) in self.conns.lock().await.drain() {
-            c.stop();
+        let connections = {
+            let mut conns = self.conns.lock().await;
+            let connections: Vec<_> = conns.drain().map(|(_, c)| c).collect();
+            for c in &connections {
+                c.stop();
+            }
+            connections
+        };
+        for c in connections {
+            c.await_http_session_cleanup().await;
         }
     }
 }
