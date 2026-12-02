@@ -642,6 +642,7 @@ pub struct Candidate {
 
 impl Candidate {
     pub fn to_json(&self) -> Value {
+        let unresolved = self.unresolved.clone();
         json!({
             "source": self.source,
             "file": self.file.display().to_string(),
@@ -652,6 +653,7 @@ impl Candidate {
             "env": self.server.env.keys().collect::<Vec<_>>(),
             "headers": self.server.headers.keys().collect::<Vec<_>>(),
             "secret_storage": "Literal env/header values are stored in plaintext config.toml unless skipped.",
+            "missing_env": unresolved,
             "unresolved": self.unresolved,
         })
     }
@@ -698,13 +700,10 @@ pub fn candidates(files: &[(String, PathBuf)], workspace_folder: Option<&Path>) 
     let mut candidates = Vec::new();
     let mut errors = Vec::new();
     for (source, file) in files {
-        let candidate_workspace = if source.ends_with("(project)") {
-            workspace_folder
-        } else {
-            None
-        };
+        let candidate_workspace = workspace_folder;
         let text = match std::fs::read_to_string(file) {
             Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
                 errors.push(SourceProblem {
                     source: source.clone(),
@@ -742,15 +741,23 @@ pub fn candidates(files: &[(String, PathBuf)], workspace_folder: Option<&Path>) 
             }
         }
     }
+    let reserved_names: HashSet<String> = candidates.iter().map(|c| c.name.clone()).collect();
     let mut used_names = HashSet::new();
     for candidate in &mut candidates {
         let base = candidate.name.clone();
-        let mut name = base.clone();
-        let mut suffix = 2;
-        while !used_names.insert(name.clone()) {
-            name = format!("{base}-{suffix}");
-            suffix += 1;
-        }
+        let name = if used_names.contains(&base) {
+            let mut suffix = 2;
+            loop {
+                let name = format!("{base}-{suffix}");
+                suffix += 1;
+                if !reserved_names.contains(&name) && !used_names.contains(&name) {
+                    break name;
+                }
+            }
+        } else {
+            base
+        };
+        used_names.insert(name.clone());
         candidate.name = name;
     }
     CandidateScan {
@@ -987,6 +994,7 @@ fn strip_trailing_commas(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut in_str = false;
+    let mut previous_significant = None;
     while let Some(c) = chars.next() {
         if in_str {
             out.push(c);
@@ -996,6 +1004,7 @@ fn strip_trailing_commas(text: &str) -> String {
                 }
             } else if c == '"' {
                 in_str = false;
+                previous_significant = Some('"');
             }
             continue;
         }
@@ -1004,11 +1013,18 @@ fn strip_trailing_commas(text: &str) -> String {
                 in_str = true;
                 out.push(c);
             }
-            ',' if chars
+            ',' if previous_significant.is_some_and(|previous| {
+                matches!(previous, '"' | '}' | ']' | '0'..='9' | 'e' | 'l')
+            }) && chars
                 .clone()
                 .find(|next| !next.is_whitespace())
                 .is_some_and(|next| matches!(next, '}' | ']')) => {}
-            _ => out.push(c),
+            _ => {
+                out.push(c);
+                if !c.is_whitespace() {
+                    previous_significant = Some(c);
+                }
+            }
         }
     }
     out
@@ -1017,6 +1033,14 @@ fn strip_trailing_commas(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn trailing_commas_do_not_hide_missing_json_values() {
+        let invalid = r#"{"mcpServers":{"bad":{"command":"synthetic","args":[,]}}}"#;
+        let valid = r#"{"mcpServers":{"good":{"command":"synthetic","args":["arg",]}}}"#;
+        assert!(serde_json::from_str::<Value>(&strip_json_comments(invalid)).is_err());
+        assert!(serde_json::from_str::<Value>(&strip_json_comments(valid)).is_ok());
+    }
 
     #[test]
     fn catalog_entries_fill_their_params() {
@@ -1071,7 +1095,7 @@ mod tests {
         ];
         let got = candidates(&searched, Some(&workspace));
         assert_eq!(got.candidates.len(), 3);
-        assert_eq!(got.errors.len(), 1);
+        assert!(got.errors.is_empty());
         assert_eq!(got.searched, searched);
         let files = got.candidates.iter().find(|c| c.name == "files").unwrap();
         assert_eq!(files.server.args, ["-y", "@x/fs", "/tmp"]);
@@ -1100,7 +1124,7 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(
             &cursor,
-            r#"{"mcpServers":{"remote api":{"command":"${env:LAUNCHER}","args":["${workspaceFolder}/server.js","${input:arg}"],"cwd":"${workspaceFolder}/${env:WORKSPACE_SUFFIX}","env":{"API_KEY":"${env:API_KEY}","ROOT":"${workspaceFolder}"}},},},"#,
+            r#"{"mcpServers":{"remote api":{"command":"${env:LAUNCHER}","args":["${workspaceFolder}/server.js","${input:arg}"],"cwd":"${workspaceFolder}/${env:WORKSPACE_SUFFIX}","env":{"API_KEY":"${env:API_KEY}","ROOT":"${workspaceFolder}"}},},}"#,
         )
         .unwrap();
         std::fs::write(
@@ -1144,18 +1168,47 @@ mod tests {
     }
 
     #[test]
+    fn workspace_folder_uses_the_supplied_cwd_for_global_sources() {
+        let dir =
+            std::env::temp_dir().join(format!("fl-mcp-global-workspace-{}", uuid::Uuid::new_v4()));
+        let workspace = dir.join("workspace");
+        let config = dir.join("mcp.json");
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::write(
+            &config,
+            r#"{"mcpServers":{"global":{"command":"${workspaceFolder}/bin/server"}}}"#,
+        )
+        .unwrap();
+        let scan = candidates(&[("Cursor".into(), config)], Some(&workspace));
+        assert!(scan.errors.is_empty());
+        assert_eq!(
+            scan.candidates[0].server.command,
+            format!("{}/bin/server", workspace.display())
+        );
+        assert!(scan.candidates[0].unresolved.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn import_reports_parse_and_read_failures_per_source() {
         let dir =
             std::env::temp_dir().join(format!("fl-mcp-import-errors-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&dir).unwrap();
         let invalid = dir.join("invalid.json");
         std::fs::write(&invalid, r#"{"mcpServers": {"dummy":,}}"#).unwrap();
+        let unreadable = dir.join("unreadable.json");
+        std::fs::create_dir_all(&unreadable).unwrap();
         let missing = dir.join("missing.json");
         let scan = candidates(
-            &[("Cursor".into(), invalid), ("VS Code".into(), missing)],
+            &[
+                ("Cursor".into(), invalid),
+                ("VS Code".into(), unreadable),
+                ("Claude Desktop".into(), missing),
+            ],
             None,
         );
         assert!(scan.candidates.is_empty());
+        assert_eq!(scan.errors.len(), 2);
         assert_eq!(scan.errors[0].source, "Cursor");
         assert!(scan.errors[0].message.starts_with("could not parse "));
         assert_eq!(scan.errors[1].source, "VS Code");

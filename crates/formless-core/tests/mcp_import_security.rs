@@ -1,7 +1,11 @@
 //! MCP review replies expose names, never credential values or executable imports.
 #[path = "support/env.rs"]
 mod credential_env;
-use formless_core::{daemon::Daemon, Config, Paths};
+use formless_core::{
+    daemon::Daemon,
+    mcp::{sync_registry, McpTool},
+    Config, Paths, Store,
+};
 use formless_protocol::Request;
 use serde_json::{json, Value};
 use std::sync::Arc;
@@ -12,7 +16,7 @@ fn fixture(env: &credential_env::EnvGuard) -> (Paths, Arc<Daemon>, std::path::Pa
     std::fs::create_dir_all(&home).unwrap();
     env.set("HOME", &home);
     env.set("USERPROFILE", &home);
-    env.set("APPDATA", base.join("appdata"));
+    env.set("APPDATA", home.join("AppData/Roaming"));
     let paths = Paths::from_dirs(base.join("d"), base.join("c")).unwrap();
     let mut cfg = Config::default();
     cfg.naming.enabled = false;
@@ -26,9 +30,11 @@ async fn candidate(daemon: &Arc<Daemon>, project: &std::path::Path, name: &str) 
     let list = daemon
         .handle(Request::McpImportCandidates {
             cwd: Some(project.to_string_lossy().into_owned()),
+            include_errors: true,
         })
         .await
         .unwrap();
+    assert_eq!(list["safe_import"], true);
     list["candidates"]
         .as_array()
         .unwrap()
@@ -57,9 +63,11 @@ async fn candidate_reply_reports_the_locations_searched() {
     let result = daemon
         .handle(Request::McpImportCandidates {
             cwd: Some(project.to_string_lossy().into_owned()),
+            include_errors: true,
         })
         .await
         .unwrap();
+    assert_eq!(result["safe_import"], true);
     let searched = result["searched"].as_array().unwrap();
     assert_eq!(searched.len(), 4);
     assert_eq!(searched[2]["source"], "Cursor (project)");
@@ -86,6 +94,7 @@ async fn candidates_omit_values_and_import_uses_a_revalidated_reference() {
     assert!(!review.to_string().contains("s3cr3t"));
     assert!(review.get("server").is_none());
     assert_eq!(review["env"], json!(["K"]));
+    assert_eq!(review["missing_env"], review["unresolved"]);
     assert_eq!(review["original_name"], "reference server");
     let id = review["candidate_id"].as_str().unwrap().to_string();
     std::fs::write(&file, json!({"mcpServers":{"reference server":{"command":"changed-review-server", "env":{"K":"changed-secret"}}}}).to_string()).unwrap();
@@ -140,7 +149,7 @@ async fn candidates_omit_values_and_import_uses_a_revalidated_reference() {
     assert!(error.to_string().contains("already configured"));
     assert_eq!(
         Config::load_file_only(&paths).unwrap().mcp.servers["reference-server"].command,
-        "missing-review-server"
+        "changed-review-server"
     );
     daemon
         .handle(Request::ImportMcpCandidate {
@@ -155,6 +164,194 @@ async fn candidates_omit_values_and_import_uses_a_revalidated_reference() {
         Config::load_file_only(&paths).unwrap().mcp.servers["reference-server"].command,
         "replacement-review-server"
     );
+    release(&env, &paths, daemon).await;
+}
+
+#[tokio::test]
+async fn sanitized_name_collisions_import_as_distinct_revalidated_candidates() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, daemon, project) = fixture(&env);
+    let file = project.join(".cursor/mcp.json");
+    std::fs::write(
+        &file,
+        json!({"mcpServers":{
+            "foo":{"command":"plain-name-server"},
+            "foo ":{"command":"duplicate-name-server"},
+            "foo-2":{"command":"natural-suffix-server"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    daemon
+        .handle(Request::AddMcpServer {
+            name: "foo-2".into(),
+            server: json!({"command":"existing-suffix-server", "disabled":true}),
+        })
+        .await
+        .unwrap();
+    let cwd = Some(project.to_string_lossy().into_owned());
+    let legacy_request: Request = serde_json::from_value(json!({
+        "type": "mcp_import_candidates",
+        "cwd": cwd.clone()
+    }))
+    .unwrap();
+    let legacy = daemon.handle(legacy_request).await.unwrap();
+    assert!(legacy.is_array());
+    let candidates = legacy.as_array().unwrap();
+    let expected = [
+        ("foo", "foo", "plain-name-server", false),
+        ("foo ", "foo-3", "duplicate-name-server", false),
+        ("foo-2", "foo-2", "natural-suffix-server", true),
+    ];
+    for (original_name, name, command, replace) in expected {
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate["original_name"] == original_name)
+            .unwrap();
+        assert_eq!(candidate["name"], name);
+        let imported = daemon
+            .handle(Request::ImportMcpCandidate {
+                candidate_id: candidate["candidate_id"].as_str().unwrap().into(),
+                skip_secrets: true,
+                allow_unresolved: false,
+                replace,
+            })
+            .await
+            .unwrap();
+        assert_eq!(imported["added"], name);
+        let config = Config::load_file_only(&paths).unwrap();
+        let server = &config.mcp.servers[name];
+        assert_eq!(server.command, command);
+        assert!(server.disabled && !server.trusted);
+    }
+    release(&env, &paths, daemon).await;
+}
+
+#[tokio::test]
+async fn replacing_or_removing_a_server_revokes_approval_and_disabled_replacements_retire_tools() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, daemon, _) = fixture(&env);
+    daemon
+        .handle(Request::AddMcpServer {
+            name: "replacement".into(),
+            server: json!({"command":"old-unexecuted-fixture-command", "disabled":true}),
+        })
+        .await
+        .unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    store.approve_mcp_server("replacement").unwrap();
+    sync_registry(
+        &store,
+        "replacement",
+        &[McpTool {
+            name: "old_tool".into(),
+            description: "synthetic old tool".into(),
+            input_schema: json!({"type":"object", "properties":{}}),
+            annotations: json!({}),
+        }],
+    )
+    .unwrap();
+    assert!(store
+        .list_tools(false)
+        .unwrap()
+        .iter()
+        .any(|tool| tool.name == "mcp__replacement__old_tool"));
+    drop(store);
+
+    daemon
+        .handle(Request::AddMcpServer {
+            name: "replacement".into(),
+            server: json!({"command":"new-unexecuted-fixture-command", "disabled":true}),
+        })
+        .await
+        .unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    assert!(!store.mcp_server_approved("replacement").unwrap());
+    assert!(!store
+        .list_tools(false)
+        .unwrap()
+        .iter()
+        .any(|tool| tool.name == "mcp__replacement__old_tool"));
+    assert!(store
+        .list_tools(true)
+        .unwrap()
+        .iter()
+        .any(|tool| tool.name == "mcp__replacement__old_tool" && tool.retired));
+    store.approve_mcp_server("replacement").unwrap();
+    drop(store);
+
+    daemon
+        .handle(Request::RemoveMcpServer {
+            name: "replacement".into(),
+        })
+        .await
+        .unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    assert!(!store.mcp_server_approved("replacement").unwrap());
+    drop(store);
+    release(&env, &paths, daemon).await;
+}
+
+#[tokio::test]
+async fn importing_disabled_case_variant_preserves_other_servers_tools() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, daemon, project) = fixture(&env);
+    let file = project.join(".cursor/mcp.json");
+    std::fs::write(
+        &file,
+        json!({"mcpServers":{"foo":{"command":"disabled-fixture-command"}}}).to_string(),
+    )
+    .unwrap();
+
+    let mut config = Config::load_file_only(&paths).unwrap();
+    config.mcp.servers.insert(
+        "Foo".into(),
+        serde_json::from_value(json!({"command":"enabled-fixture-command"})).unwrap(),
+    );
+    config.save(&paths).unwrap();
+
+    let tool_name = formless_core::mcp::registry_name("Foo", "retained_tool");
+    let store = Store::open(&paths.db_file()).unwrap();
+    sync_registry(
+        &store,
+        "Foo",
+        &[McpTool {
+            name: "retained_tool".into(),
+            description: "synthetic enabled-server tool".into(),
+            input_schema: json!({"type":"object", "properties":{}}),
+            annotations: json!({}),
+        }],
+    )
+    .unwrap();
+    assert!(store
+        .list_tools(false)
+        .unwrap()
+        .iter()
+        .any(|tool| tool.name == tool_name));
+    drop(store);
+
+    let candidate = candidate(&daemon, &project, "foo").await;
+    let imported = daemon
+        .handle(Request::ImportMcpCandidate {
+            candidate_id: candidate["candidate_id"].as_str().unwrap().into(),
+            skip_secrets: true,
+            allow_unresolved: false,
+            replace: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(imported["added"], "foo");
+
+    let config = Config::load_file_only(&paths).unwrap();
+    assert!(!config.mcp.servers["Foo"].disabled);
+    assert!(config.mcp.servers["foo"].disabled);
+    let store = Store::open(&paths.db_file()).unwrap();
+    assert!(store
+        .list_tools(false)
+        .unwrap()
+        .iter()
+        .any(|tool| tool.name == tool_name && !tool.retired));
+    drop(store);
     release(&env, &paths, daemon).await;
 }
 

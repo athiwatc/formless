@@ -5000,8 +5000,17 @@ impl App {
                             }
                         }
                         Pending::McpImport => {
-                            let found =
-                                result["candidates"].as_array().cloned().unwrap_or_default();
+                            let safe_import = result["safe_import"] == true;
+                            let mut found = result["candidates"]
+                                .as_array()
+                                .cloned()
+                                .or_else(|| result.as_array().cloned())
+                                .unwrap_or_default();
+                            for candidate in &mut found {
+                                if candidate.get("unresolved").is_none() {
+                                    candidate["unresolved"] = candidate["missing_env"].clone();
+                                }
+                            }
                             let errors = result["errors"].as_array().cloned().unwrap_or_default();
                             for error in &errors {
                                 self.notes.push(format!(
@@ -5049,12 +5058,19 @@ impl App {
                                         self.notes.push(format!("{} value keys: env {} / headers {}. Default skips values; --copy-secrets stores them in plaintext config.toml.", c["name"], c["env"], c["headers"]));
                                     }
                                     if found.iter().any(|c| c["exists"] != true) {
-                                        self.notes.push(
+                                        self.notes.push(if safe_import {
                                             "/mcp import NAME adds one (check its command first)"
-                                                .into(),
-                                        );
+                                                .into()
+                                        } else {
+                                            "Safe MCP import support is unavailable in this daemon; update it before importing."
+                                                .into()
+                                        });
                                     }
                                 }
+                                Some(_) if !safe_import => self.notes.push(
+                                    "Safe MCP import support is unavailable in this daemon; update it before importing."
+                                        .into(),
+                                ),
                                 Some(pick) => {
                                     let mut words = pick.split_whitespace();
                                     let name = words.next().unwrap_or_default();
@@ -8986,13 +9002,25 @@ impl App {
             "mcp import" => {
                 let cwd = Some(self.work_dir().to_string_lossy().into_owned());
                 self.mcp_import_pick = None;
-                self.request(Pending::McpImport, Request::McpImportCandidates { cwd });
+                self.request(
+                    Pending::McpImport,
+                    Request::McpImportCandidates {
+                        cwd,
+                        include_errors: true,
+                    },
+                );
             }
             cmd if cmd.starts_with("mcp import ") => {
                 let name = cmd["mcp import ".len()..].trim().to_string();
                 let cwd = Some(self.work_dir().to_string_lossy().into_owned());
                 self.mcp_import_pick = Some(name);
-                self.request(Pending::McpImport, Request::McpImportCandidates { cwd });
+                self.request(
+                    Pending::McpImport,
+                    Request::McpImportCandidates {
+                        cwd,
+                        include_errors: true,
+                    },
+                );
             }
             cmd if cmd.starts_with("mcp restart ") => {
                 let name = cmd["mcp restart ".len()..].trim().to_string();

@@ -2763,25 +2763,42 @@ None ship by default (principle 1).
   catalog adds require `--yes`; broad path exposure has a separate
   `--confirm-exposure` confirmation. The TUI review form requires `ADD`, or
   `EXPOSE <canonical folder>` for broad folder exposure.
-- **Import.** `McpImportCandidates {cwd?}` reads Claude Desktop's
-  `claude_desktop_config.json`, Cursor's `~/.cursor/mcp.json` and the
-  project's `.cursor/mcp.json` and `.vscode/mcp.json` (comments allowed),
-  and returns each server with its source, command or URL, env names and
-  any `${…}` placeholder values it could not import, flagged when a
-  server of that name exists. Candidate JSON never contains env/header values;
-  it includes each searched source and config path, including when there are
-  no candidates.
-  Adding uses a ten-minute opaque daemon-side candidate reference, re-reading
-  its source file and original name and rejecting changes since review.
-  The web Import dialog passes the current Session's working directory and
-  displays searched source paths when there are no candidates.
-  CLI `formless mcp import --json` returns the daemon candidate result as a
-  list-only dry run. CLI `mcp log`, `mcp tools` and `mcp tool` also accept
-  `--json` and preserve their daemon values. Clients disclose each env/header
-  key with a value and explain plaintext
+- **Import.** `McpImportCandidates {cwd?, include_errors?}` reads Claude
+  Desktop's `claude_desktop_config.json`, Cursor's `~/.cursor/mcp.json`
+  and the candidate cwd's `.cursor/mcp.json` and `.vscode/mcp.json`
+  (JSONC comments and trailing commas allowed). The supplied cwd resolves
+  `${workspaceFolder}` in candidates from global and project sources.
+  Candidates expose fields containing unresolved placeholders in
+  `unresolved`; `missing_env` remains a legacy alias. The default response
+  remains the legacy candidate array; clients opt into
+  `{safe_import: true, candidates: [...], errors: [...], searched: [...]}`
+  with `include_errors: true`. That response includes per-source errors and
+  searched source/file pairs even when there are no candidates. New clients
+  can still list a legacy array, but only import when `safe_import` is true;
+  older daemons return the array and require an update before import. The
+  default array remains compatible with old clients, whose import requests
+  default to refusing unresolved placeholders and replacement. Absent
+  expected config files are ignored, while other read failures and parse
+  failures are reported per source. Sanitized-name collisions receive unique
+  numeric suffixes. Candidate JSON never contains env/header values. Adding
+  uses a ten-minute opaque daemon-side candidate reference, re-reading its
+  source file and original name and rejecting changes since review. Importing
+  unresolved placeholders or replacing an existing server is refused by
+  default; `allow_unresolved: true` or `replace: true` must be explicit.
+  Replacing or removing a server clears its stored resource approval, and
+  disabled servers retire their registered tools. The web Import dialog
+  passes the current Session's working directory and displays searched source
+  paths when there are no candidates. CLI `formless mcp import --json`
+  requests and returns the daemon's safe candidate result unchanged as a
+  list-only dry run; `--yes` does not import candidates in JSON mode. CLI
+  `mcp catalog`, `mcp log`, `mcp tools` and `mcp tool` also accept `--json`
+  and preserve their daemon values. Clients disclose each env/header key
+  with a value and explain plaintext
   `config.toml` storage; skipping values is the default and leaves env names
-  available for manual setup. CLI `formless mcp import [--yes] [--copy-secrets]`
-  shows this notice even with `--yes`; TUI `/mcp import NAME [--copy-secrets]`
+  available for manual setup. CLI
+  `formless mcp import [--yes] [--copy-secrets] [--allow-unresolved] [--replace]`
+  shows this notice even with `--yes`; TUI
+  `/mcp import NAME [--copy-secrets] [--allow-unresolved] [--replace]`
   and the web Import dialog offer the same choice. Imported servers start
   disabled and untrusted, including import-all bundles; review their commands
   before enabling them in config. Import-all reports server review targets

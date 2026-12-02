@@ -8135,6 +8135,48 @@ fn memory_cmd(paths: Paths, action: MemoryAction) -> Result<()> {
     Ok(())
 }
 
+fn ensure_safe_mcp_import(
+    response: &Value,
+    candidates: &[Value],
+    output: &mut impl std::io::Write,
+) -> Result<()> {
+    if response["safe_import"] == true || candidates.is_empty() {
+        return Ok(());
+    }
+    for candidate in candidates {
+        writeln!(
+            output,
+            "{}  (from {})\n  {}",
+            candidate["name"].as_str().unwrap_or_default(),
+            candidate["source"].as_str().unwrap_or_default(),
+            candidate["target"].as_str().unwrap_or_default()
+        )?;
+    }
+    bail!("safe MCP import support is unavailable; update the daemon before importing")
+}
+
+#[cfg(test)]
+mod mcp_import_compat_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_candidate_array_is_listed_and_refused() {
+        let response = serde_json::json!([{
+            "name": "fixture-server",
+            "source": "Cursor project",
+            "target": "fixture-command"
+        }]);
+        let candidates = response.as_array().unwrap();
+        let mut output = Vec::new();
+        let error = ensure_safe_mcp_import(&response, candidates, &mut output).unwrap_err();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("fixture-server"));
+        assert!(output.contains("Cursor project"));
+        assert!(output.contains("fixture-command"));
+        assert!(error.to_string().contains("update the daemon"));
+    }
+}
+
 fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
     if let McpAction::Prompt { args, .. } = &action {
         cli_mcp_prompts::arguments(args)?;
@@ -8405,7 +8447,10 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             let cwd = std::env::current_dir()
                 .ok()
                 .map(|d| d.to_string_lossy().into_owned());
-            let list = daemon(Request::McpImportCandidates { cwd })?;
+            let list = daemon(Request::McpImportCandidates {
+                cwd,
+                include_errors: true,
+            })?;
             if json {
                 println!("{}", mcp_json(&list)?);
                 return Ok(());
@@ -8417,7 +8462,17 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                     error["message"].as_str().unwrap_or_default()
                 );
             }
-            let found = list["candidates"].as_array().cloned().unwrap_or_default();
+            let mut found = list["candidates"]
+                .as_array()
+                .cloned()
+                .or_else(|| list.as_array().cloned())
+                .unwrap_or_default();
+            for candidate in &mut found {
+                if candidate.get("unresolved").is_none() {
+                    candidate["unresolved"] = candidate["missing_env"].clone();
+                }
+            }
+            ensure_safe_mcp_import(&list, &found, &mut std::io::stdout().lock())?;
             if found.is_empty() {
                 if list["errors"].as_array().is_none_or(Vec::is_empty) {
                     println!("no MCP servers found in Claude Desktop, Cursor or VS Code configs");

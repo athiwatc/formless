@@ -8554,9 +8554,14 @@
   async function showMcpImport() {
     const trigger = document.activeElement;
     const session = S.sessions.find((s) => s.id === S.current);
-    const list = await act({ type: "mcp_import_candidates", cwd: (session && session.cwd) || null });
-    if (!list) return;
-    const candidates = list.candidates || [];
+    const response = await act({ type: "mcp_import_candidates", cwd: (session && session.cwd) || null, include_errors: true });
+    if (!response) return;
+    const list = Array.isArray(response) ? { candidates: response, errors: [] } : response;
+    const safeImport = list.safe_import === true;
+    const candidates = (list.candidates || []).map(candidate => ({
+      ...candidate,
+      unresolved: candidate.unresolved || candidate.missing_env || [],
+    }));
     const errors = list.errors || [];
     const searched = (Array.isArray(list.searched) ? list.searched : [])
       .map((location) => location.file ? location.source + ": " + location.file : location.source)
@@ -8568,7 +8573,9 @@
     const rows = candidates.map((c) => h("tr", null,
       h("td", null, h("strong", null, c.name), h("div", { class: "muted" }, "from " + c.source), h("div", null, h("code", null, c.target)),
         c.unresolved.length ? h("div", { class: "error" }, "Unresolved placeholders (may prevent this server from working): " + c.unresolved.join(", ")) : null),
-      h("td", null, c.exists ? h("span", { class: "muted" }, "added") : h("button", { class: "btn small", type: "button", onclick: async (ev) => {
+      h("td", null, c.exists ? h("span", { class: "muted" }, "added") : !safeImport
+        ? h("span", { class: "error" }, "update the daemon for safe imports")
+        : h("button", { class: "btn small", type: "button", onclick: async (ev) => {
         const skip = h("input", { type: "checkbox", checked: true });
         const body = h("div", null,
           h("p", null, "Keys with values: env " + (c.env || []).join(", ") + "; headers " + (c.headers || []).join(", ") + ". Copying values stores them in plaintext config.toml."),
@@ -8586,6 +8593,7 @@
       h("p", { class: "muted" }, "Check each command before adding it: it runs on the daemon's machine."),
       rows.length ? null : h("p", { class: "muted" }, emptyText),
       ...errors.map(error => h("p", { class: "error" }, error.source + ": " + error.message)),
+      !safeImport && candidates.length ? h("p", { class: "error" }, "Safe MCP import support is unavailable in this daemon; update it before importing.") : null,
       rows.length ? h("table", { class: "table" }, h("tbody", null, rows)) : null), { trigger });
   }
 

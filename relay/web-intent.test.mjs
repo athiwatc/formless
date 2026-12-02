@@ -1701,7 +1701,10 @@ test('import dialog discloses plaintext storage and sends only a reference plus 
       h: (tag, attrs, ...kids) => Object.assign(node(tag, attrs, ...kids), tag === 'input' ? { checked: !!attrs.checked } : {}),
       modal: (_, body) => { table = body; }, refreshSettings() {},
       act: async req => {
-        if (req.type === 'mcp_import_candidates') return { candidates: [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'db-command', env: ['K'], headers: ['Authorization'], unresolved: [], exists: false }], errors: [] };
+        if (req.type === 'mcp_import_candidates') {
+          assert.equal(req.include_errors, true);
+          return { safe_import: true, candidates: [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'db-command', env: ['K'], headers: ['Authorization'], unresolved: [], exists: false }], errors: [] };
+        }
         imported = req; return { added: 'db', disabled: true };
       },
       ask: async opts => {
@@ -1724,7 +1727,9 @@ test('import dialog uses the current Session cwd and reports searched locations 
     modal: (_, body) => { table = body; },
     act: async req => {
       request = req;
+      assert.equal(req.include_errors, true);
       return {
+        safe_import: true,
         candidates: [],
         errors: [{ source: 'Cursor (project)', message: 'could not read /synthetic/other/.cursor/mcp.json' }],
         searched: [{ source: 'Cursor (project)', file: '/synthetic/other/.cursor/mcp.json' }],
@@ -1748,6 +1753,7 @@ test('import dialog notes searched locations when empty without source errors', 
   const c = setup(['showMcpImport'], {
     note: text => notes.push(text),
     act: async () => ({
+      safe_import: true,
       candidates: [],
       errors: [],
       searched: [{ source: 'Cursor', file: '/synthetic/home/.cursor/mcp.json' }],
@@ -1759,13 +1765,35 @@ test('import dialog notes searched locations when empty without source errors', 
   ]);
 });
 
+test('import dialog lists legacy candidate arrays but blocks unsafe imports', async () => {
+  let table, imported;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; }, refreshSettings() {},
+    act: async req => {
+      if (req.type === 'mcp_import_candidates') {
+        assert.equal(req.include_errors, true);
+        return [{ candidate_id: 'legacy', name: 'db', source: 'Cursor', target: 'db-command', env: [], headers: [], missing_env: ['env.KEY'] }];
+      }
+      imported = req; return { added: 'db', disabled: true };
+    },
+    ask: async () => assert.fail('legacy daemon must not be asked to import unsafely'),
+  });
+  await c.showMcpImport();
+  assert.match(plainText(table), /Unresolved placeholders .*env[.]KEY/);
+  assert.match(plainText(table), /Safe MCP import support is unavailable/);
+  assert.equal(all(table).some(n => n.tag === 'button'), false);
+  assert.equal(imported, undefined);
+});
+
 test('import dialog reports source errors and requires explicit confirmation for unresolved placeholders', async () => {
   let table, imported;
   const c = setup(['showMcpImport'], {
     h: node,
-    modal: (_, body) => { table = body; },
+    modal: (_, body) => { table = body; }, refreshSettings() {},
     act: async req => {
       if (req.type === 'mcp_import_candidates') return {
+        safe_import: true,
         candidates: [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'db-command', env: [], headers: [], unresolved: ['args[0]'], exists: false }],
         errors: [{ source: 'VS Code', message: 'could not parse fixture.json' }],
       };

@@ -297,8 +297,19 @@ impl Fixture {
                         Request::McpCatalog => json!([
                             {"id":"synthetic-catalog","target":"synthetic-command","future":{"preserved":true}}
                         ]),
-                        Request::McpImportCandidates { cwd } => json!({
-                            "candidates": [],
+                        Request::McpImportCandidates { cwd, .. } => json!({
+                            "safe_import": true,
+                            "candidates": [{
+                                "candidate_id": "synthetic-candidate-ref",
+                                "name": "synthetic-server",
+                                "source": "synthetic source",
+                                "target": "synthetic-command",
+                                "env": [],
+                                "headers": [],
+                                "unresolved": [],
+                                "exists": false,
+                                "future_candidate_field": {"preserved": true}
+                            }],
                             "errors": [],
                             "searched": [{"source":"fixture","file":cwd.as_deref().unwrap_or("/synthetic/mcp.json")}],
                             "future": {"preserved": true}
@@ -3194,15 +3205,26 @@ fn shipped_mcp_json_commands_dispatch_and_preserve_fake_daemon_replies() {
         String::from_utf8_lossy(&output.stderr)
     );
     let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
-    assert_eq!(reply["candidates"], json!([]));
+    assert_eq!(reply["safe_import"], true);
+    assert_eq!(
+        reply["candidates"][0]["candidate_id"],
+        "synthetic-candidate-ref"
+    );
+    assert_eq!(
+        reply["candidates"][0]["future_candidate_field"],
+        json!({"preserved": true})
+    );
     assert_eq!(reply["errors"], json!([]));
     assert_eq!(reply["future"], json!({"preserved":true}));
     let requests = fixture.requests.lock().unwrap();
     assert!(matches!(
         requests.as_slice(),
-        [Request::McpImportCandidates { cwd: Some(_) }]
+        [Request::McpImportCandidates {
+            cwd: Some(_),
+            include_errors: true
+        }]
     ));
-    if let Request::McpImportCandidates { cwd } = &requests[0] {
+    if let Request::McpImportCandidates { cwd, .. } = &requests[0] {
         assert_eq!(reply["searched"][0]["file"], cwd.as_deref().unwrap());
     }
     drop(requests);

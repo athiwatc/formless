@@ -5544,7 +5544,10 @@ impl Daemon {
                 out["needs_login"] = json!(!entry.url.is_empty());
                 Ok(out)
             }
-            Request::McpImportCandidates { cwd } => {
+            Request::McpImportCandidates {
+                cwd,
+                include_errors,
+            } => {
                 let cfg = self.config()?;
                 let home = directories::BaseDirs::new()
                     .map(|b| b.home_dir().to_path_buf())
@@ -5581,7 +5584,16 @@ impl Daemon {
                         json!({"source": source, "file": file.display().to_string()})
                     })
                     .collect::<Vec<_>>();
-                Ok(json!({"candidates": list, "errors": errors, "searched": searched}))
+                if include_errors {
+                    Ok(json!({
+                        "safe_import": true,
+                        "candidates": list,
+                        "errors": errors,
+                        "searched": searched
+                    }))
+                } else {
+                    Ok(json!(list))
+                }
             }
             Request::ListSubagents { session_id } => Ok(serde_json::to_value(
                 self.with_reader(|st| st.list_subagents(&session_id))?,
@@ -17910,6 +17922,7 @@ impl Daemon {
             if !replace && cfg.mcp.servers.contains_key(name) {
                 bail!("server already configured");
             }
+            self.with_store(|st| st.revoke_mcp_server(name))?;
             cfg.mcp.servers.insert(name.to_string(), server);
             Ok(true)
         })?;
@@ -17925,11 +17938,13 @@ impl Daemon {
     /// Remove an MCP server; its tools are retired (metrics kept).
     pub(crate) async fn remove_mcp_server(&self, name: &str, actor: &str) -> Result<Value> {
         self.with_config_edit(|cfg| {
-            if cfg.mcp.servers.remove(name).is_none() {
+            if !cfg.mcp.servers.contains_key(name) {
                 return Err(anyhow::Error::new(RequestFailure::not_found(format!(
                     "no MCP server '{name}'"
                 ))));
             }
+            self.with_store(|st| st.revoke_mcp_server(name))?;
+            cfg.mcp.servers.remove(name);
             Ok(true)
         })?;
         self.mcp.stop(name).await;
@@ -18134,6 +18149,9 @@ impl Daemon {
     /// (without the tools the user turned off).
     pub(crate) async fn sync_mcp_server(&self, cfg: &Config, name: &str) -> Result<usize> {
         if cfg.mcp.servers.get(name).is_none_or(|s| s.disabled) {
+            self.mcp.stop(name).await;
+            self.mcp.set_error(name, None);
+            self.with_store(|st| crate::mcp::sync_registry(st, name, &[]))?;
             return Ok(0);
         }
         let result: Result<usize> = async {
