@@ -438,6 +438,16 @@ pub fn effective_capability_bindings(
         for declared in parsed.to_specs() {
             let single = Capabilities::parse(std::slice::from_ref(&declared))?;
             for effective in single.bind(input)?.to_specs() {
+                let effective = if let Some((access, root)) = effective
+                    .strip_prefix("fs:")
+                    .and_then(|scope| scope.split_once(':'))
+                {
+                    canonical_path(root)
+                        .map(|root| format!("fs:{access}:{}", root.to_string_lossy()))
+                        .unwrap_or(effective)
+                } else {
+                    effective
+                };
                 bindings.push((declared.clone(), effective));
             }
         }

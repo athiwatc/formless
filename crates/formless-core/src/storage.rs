@@ -540,6 +540,93 @@ fn live_invocation_evidence_persists_scopes_not_url_or_body_content() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn symlinked_filesystem_grant_matches_canonical_runtime_evidence() {
+    struct TempDir(PathBuf);
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    let fixture = TempDir(
+        std::env::temp_dir().join(format!("fl-symlink-capability-{}", uuid::Uuid::new_v4())),
+    );
+    let target = fixture.0.join("target");
+    let link = fixture.0.join("granted");
+    std::fs::create_dir_all(&target).unwrap();
+    std::fs::write(target.join("item.txt"), "symlink fixture").unwrap();
+    std::os::unix::fs::symlink(&target, &link).unwrap();
+
+    let declared = format!("fs:read:{}", link.display());
+    let caps = Capabilities::parse(std::slice::from_ref(&declared)).unwrap();
+    let declarations = caps.to_specs();
+    assert_eq!(declarations, [declared.clone()]);
+    let input = json!({"path": link.join("item.txt").to_string_lossy()});
+    let effective =
+        formless_runtime::caps::effective_capability_bindings(&declarations, &input).unwrap();
+    let canonical_root = target.canonicalize().unwrap();
+    let observed = format!("fs:read:{}", canonical_root.display());
+    assert_eq!(effective, [(declared.clone(), observed.clone())]);
+
+    let store = Store::open_in_memory().unwrap();
+    let (tool, version) = store
+        .create_tool_version(
+            "symlink_audit_fixture",
+            "",
+            "{}",
+            "{}",
+            "",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let invocation = store
+        .start_invocation(&tool.id, version, None, None, None, "{}")
+        .unwrap();
+    let request = formless_runtime::ExecRequest {
+        code: "function run(i) { return fs.read(i.path); }".into(),
+        input,
+        output_schema: None,
+        caps,
+        memory_mb: 64,
+        mode: formless_runtime::HostMode::Live,
+        cancel: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+        overlay: None,
+        activity: None,
+        modules: std::sync::Arc::new(Vec::new()),
+    };
+    let outcome =
+        formless_runtime::execute(&request, std::sync::Arc::new(formless_runtime::NoHostOps))
+            .unwrap();
+    assert_eq!(outcome.output, "symlink fixture");
+    assert_eq!(outcome.exercised_capabilities, [observed.clone()]);
+    store
+        .set_invocation_capability_evidence(
+            &invocation,
+            &effective,
+            &outcome.exercised_capabilities,
+            outcome.capability_evidence_complete,
+        )
+        .unwrap();
+
+    let audit = store
+        .capability_audit(&tool.id, version, &tool.capabilities, 30)
+        .unwrap();
+    let entry = audit
+        .capabilities
+        .iter()
+        .find(|entry| entry.declared == declared)
+        .unwrap();
+    assert_eq!(entry.exercised, [observed]);
+    assert_eq!(entry.exercised_invocations, 1);
+    assert_eq!(entry.unused_invocations, 0);
+    assert_eq!(entry.unknown_invocations, 0);
+    assert!(audit.suggested_narrowing.is_none());
+}
+
 #[cfg(test)]
 #[test]
 fn capability_audit_matches_declarations_and_reports_concrete_bound_roots() {
