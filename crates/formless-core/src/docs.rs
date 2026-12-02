@@ -308,9 +308,28 @@ fn run_opener(cmd: &mut std::process::Command, timeout: std::time::Duration) -> 
     }
 }
 
-/// Ask the OS opener to open a URL. True requires a successful opener exit,
-/// not merely a spawn; it cannot prove that a browser finished navigation.
-/// A stalled opener is stopped/reaped after two seconds; callers retain the URL.
+fn run_url_opener_with_timeout(
+    url: &str,
+    timeout: std::time::Duration,
+    opener: impl FnOnce(&str) -> std::io::Result<()> + Send + 'static,
+) -> bool {
+    let url = url.to_owned();
+    let (sender, receiver) = std::sync::mpsc::sync_channel(1);
+    if std::thread::Builder::new()
+        .spawn(move || {
+            let _ = sender.send(opener(&url));
+        })
+        .is_err()
+    {
+        return false;
+    }
+    matches!(receiver.recv_timeout(timeout), Ok(Ok(())))
+}
+
+/// Ask the OS opener to open a URL. A successful return means the platform
+/// opener accepted the request; it does not prove browser navigation completed.
+/// Process-based openers are stopped/reaped after two seconds; native Windows
+/// calls are bounded for the caller but cannot be cancelled.
 pub fn open_url(url: &str) -> bool {
     let set = |key| std::env::var_os(key).is_some_and(|value| !value.is_empty());
     if !should_open(
@@ -322,17 +341,29 @@ pub fn open_url(url: &str) -> bool {
     ) {
         return false;
     }
-    let mut cmd = if cfg!(target_os = "macos") {
-        std::process::Command::new("open")
-    } else if cfg!(windows) {
-        let mut c = std::process::Command::new("cmd");
-        c.args(["/C", "start", ""]);
-        c
-    } else {
-        std::process::Command::new("xdg-open")
-    };
-    cmd.arg(url);
-    run_opener(&mut cmd, std::time::Duration::from_secs(2))
+    #[cfg(windows)]
+    {
+        run_url_opener_with_timeout(
+            url,
+            std::time::Duration::from_secs(2),
+            crate::url_opener::open_url,
+        )
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = if cfg!(target_os = "macos") {
+            std::process::Command::new("open")
+        } else {
+            std::process::Command::new("xdg-open")
+        };
+        cmd.arg(url);
+        crate::url_opener::open_url_with(url, |_| {
+            run_opener(&mut cmd, std::time::Duration::from_secs(2))
+                .then_some(())
+                .ok_or_else(|| std::io::Error::other("system opener failed"))
+        })
+        .is_ok()
+    }
 }
 
 #[cfg(test)]
@@ -461,6 +492,37 @@ mod tests {
             &mut std::process::Command::new("formless-nonexistent-docs-opener-fixture"),
             Duration::from_millis(100)
         ));
+    }
+
+    #[test]
+    fn native_url_opener_timeout_returns_while_mock_is_delayed() {
+        use std::time::Duration;
+
+        let (started_sender, started_receiver) = std::sync::mpsc::sync_channel(1);
+        let (release_sender, release_receiver) = std::sync::mpsc::sync_channel(1);
+        let (result_sender, result_receiver) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::spawn(move || {
+            let result = super::run_url_opener_with_timeout(
+                "https://docs.example/guide",
+                Duration::from_millis(50),
+                move |url| {
+                    assert_eq!(url, "https://docs.example/guide");
+                    started_sender.send(()).unwrap();
+                    let _ = release_receiver.recv();
+                    Ok(())
+                },
+            );
+            let _ = result_sender.send(result);
+        });
+
+        started_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap();
+        assert!(!result_receiver
+            .recv_timeout(Duration::from_secs(1))
+            .unwrap());
+        release_sender.send(()).unwrap();
+        worker.join().unwrap();
     }
 
     /// GitHub's heading anchor: lower-case, punctuation dropped, spaces
