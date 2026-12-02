@@ -104,6 +104,48 @@ mod main_chat_backend_wire_tests {
     }
 }
 
+#[cfg(test)]
+mod capability_narrowing_wire_tests {
+    use super::*;
+
+    #[test]
+    fn decision_actions_round_trip_in_request_envelopes() {
+        for (index, action) in [
+            CapabilityNarrowingAction::Accept,
+            CapabilityNarrowingAction::Reject,
+            CapabilityNarrowingAction::Ignore,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let envelope = RequestEnvelope {
+                id: index as u64 + 1,
+                protocol: PROTOCOL_VERSION,
+                request: Request::DecideCapabilityNarrowing {
+                    id: "tool-id".into(),
+                    version: 7,
+                    proposal: vec!["fs:read:/workspace/file".into()],
+                    action,
+                },
+            };
+            let wire = serde_json::to_value(&envelope).unwrap();
+            assert_eq!(wire["request"]["type"], "decide_capability_narrowing");
+            assert_eq!(
+                wire["request"]["action"],
+                serde_json::to_value(action).unwrap()
+            );
+
+            let decoded: RequestEnvelope = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(decoded.id, envelope.id);
+            assert_eq!(decoded.protocol, envelope.protocol);
+            assert_eq!(
+                serde_json::to_value(decoded.request).unwrap(),
+                wire["request"]
+            );
+        }
+    }
+}
+
 impl MainChatBackend {
     pub fn label(&self) -> String {
         match self {

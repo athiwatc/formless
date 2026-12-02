@@ -775,6 +775,92 @@ async fn successful_network_replay_runs_only_after_replay_limited_consent() {
 }
 
 #[tokio::test]
+async fn narrowing_request_envelopes_reach_daemon_decision_handler() {
+    fn request(
+        id: &str,
+        version: i64,
+        proposal: Vec<String>,
+        action: formless_protocol::CapabilityNarrowingAction,
+    ) -> Request {
+        let envelope = RequestEnvelope {
+            id: 77,
+            protocol: PROTOCOL_VERSION,
+            request: Request::DecideCapabilityNarrowing {
+                id: id.into(),
+                version,
+                proposal,
+                action,
+            },
+        };
+        let wire = serde_json::to_vec(&envelope).unwrap();
+        serde_json::from_slice::<RequestEnvelope>(&wire)
+            .unwrap()
+            .request
+    }
+
+    let env = crate::credential_env::EnvGuard::isolated();
+    for (action, decision) in [
+        (
+            formless_protocol::CapabilityNarrowingAction::Reject,
+            "rejected",
+        ),
+        (
+            formless_protocol::CapabilityNarrowingAction::Ignore,
+            "dismissed",
+        ),
+    ] {
+        let f = Fixture::with_codes(
+            &env,
+            20,
+            "function run(){return {ok:true};}",
+            "function run(){return {ok:true};}",
+        );
+        let (version, proposal) =
+            seed_narrowing_history(&f, "fs:read:/tmp/root", "fs:read:/tmp/root/file");
+        let result = f
+            .daemon
+            .handle(request(&f.tool.id, version, proposal, action))
+            .await
+            .unwrap();
+        assert_eq!(result["decision"], decision);
+        let (tool, current) = f
+            .daemon
+            .with_store(|st| st.get_tool_current(&f.tool.id))
+            .unwrap()
+            .unwrap();
+        let audit = f
+            .daemon
+            .with_store(|st| st.capability_audit(&tool.id, current.version, &tool.capabilities, 30))
+            .unwrap();
+        assert_eq!(audit.suggestion_decision.as_deref(), Some(decision));
+        assert!(audit.suggested_narrowing.is_none());
+    }
+
+    let f = Fixture::with_codes(
+        &env,
+        20,
+        "function run(){return {ok:true};}",
+        "function run(){return {ok:true};}",
+    );
+    let (version, proposal) =
+        seed_narrowing_history(&f, "fs:read:/tmp/root", "fs:read:/tmp/root/file");
+    let result = f
+        .daemon
+        .handle(request(
+            &f.tool.id,
+            version,
+            proposal,
+            formless_protocol::CapabilityNarrowingAction::Accept,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(result["started"], true);
+    let attempt = result["attempt_id"].as_str().unwrap();
+    wait_for_attempt(&f, attempt, "awaiting_approval").await;
+    assert_eq!(f.version(), version);
+}
+
+#[tokio::test]
 async fn malformed_candidate_output_schema_never_becomes_an_any_schema_replay_success() {
     let env = crate::credential_env::EnvGuard::isolated();
     let mut f = Fixture::new(&env, 2);
