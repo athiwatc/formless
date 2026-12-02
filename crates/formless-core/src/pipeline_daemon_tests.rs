@@ -255,6 +255,78 @@ impl Drop for Fixture {
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
+
+#[tokio::test]
+async fn storage_full_pipeline_gate_precedes_message_and_attachment_side_effects() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env).await;
+    let daemon = f.d().clone();
+    let other_session = daemon
+        .with_store(|store| {
+            let session = store.create_session(None)?;
+            let run = store.create_run(&session.id)?;
+            Ok((session.id, run))
+        })
+        .unwrap();
+    let attachment = json!({
+        "id": "storage-full-attachment",
+        "path": "attached.txt",
+        "name": "attached.txt",
+        "mime": "text/plain",
+        "bytes": 12,
+    });
+    daemon
+        .with_store(|store| store.add_pending_attachment(&f.session, &attachment))
+        .unwrap();
+    let before = daemon
+        .with_reader(|store| {
+            Ok((
+                store.list_messages(&f.session)?.len(),
+                store.pending_attachment_inventory(&f.session)?,
+                store.last_run(&f.session)?,
+            ))
+        })
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let (steer_tx, _) = mpsc::unbounded_channel();
+    daemon.runs.locked().insert(
+        other_session.0.clone(),
+        RunCtl {
+            run_id: other_session.1.clone(),
+            cancel: cancel.clone(),
+            cancel_flag: cancel_flag.clone(),
+            steer_tx,
+            steering: Arc::new(Default::default()),
+            retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
+        },
+    );
+    let storage_error = anyhow::Error::new(crate::storage::StorageFullError);
+    daemon.remember_storage_full(&storage_error, Some((&other_session.0, &other_session.1)));
+    let error = daemon
+        .handle(Request::StartPipelineRun {
+            session_id: f.session.clone(),
+            content: "must not be saved".into(),
+            options: RunOptions::default(),
+            client_msg_id: None,
+        })
+        .await
+        .unwrap_err();
+    assert!(crate::storage::is_storage_full_error(&error));
+    let after = daemon
+        .with_reader(|store| {
+            Ok((
+                store.list_messages(&f.session)?.len(),
+                store.pending_attachment_inventory(&f.session)?,
+                store.last_run(&f.session)?,
+            ))
+        })
+        .unwrap();
+    assert_eq!(after, before);
+    daemon.runs.locked().remove(&other_session.0);
+    f.shutdown().await;
+}
+
 fn schema_options() -> RunOptions {
     RunOptions {
         system: Some("one-Run-only ไทย private instructions".into()),
