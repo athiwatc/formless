@@ -17,13 +17,28 @@ test("lazy frontend imports are pinned to the page build", () => {
   assert.match(source, /const MERMAID_SRC = "\/vendor\/mermaid\.min\.js\?v=" \+ BUILD_ID/);
 });
 
-test("update notices let navigation receive clicks while Reload stays interactive", () => {
+test("notices occupy a safe, scrollable row above the app and pairing views", () => {
+  const body = styles.match(/^body\s*\{([^}]*)\}/m)?.[1];
   const stack = styles.match(/\.notice-stack\s*\{([^}]*)\}/)?.[1];
-  const notices = styles.match(/\.notice-stack\s*>\s*\*\s*\{([^}]*)\}/)?.[1];
-  const reload = styles.match(/\.notice-stack\s+#update-reload\s*\{([^}]*)\}/)?.[1];
-  assert.match(stack, /pointer-events:\s*none/);
-  assert.match(notices, /pointer-events:\s*none/);
-  assert.match(reload, /pointer-events:\s*auto/);
+  const app = styles.match(/^\.app\s*\{([^}]*)\}/m)?.[1];
+  const pair = styles.match(/\.pair\s*\{([^}]*)\}/)?.[1];
+  const viewRow = styles.match(/\.pair,\s*\.app\s*\{([^}]*)\}/)?.[1];
+  assert.match(body, /display:\s*grid/);
+  assert.match(body, /grid-template-rows:\s*auto\s+minmax\(0,\s*1fr\)/);
+  assert.match(stack, /width:\s*min\([^;]*var\(--safe-left\)[^;]*var\(--safe-right\)/);
+  assert.match(stack, /max-height:\s*min\(35dvh,/);
+  assert.match(stack, /overflow-y:\s*auto/);
+  assert.doesNotMatch(stack, /position:\s*(?:fixed|absolute)/);
+  assert.doesNotMatch(styles, /\.notice-stack\s*>\s*\*\s*\{[^}]*pointer-events/s);
+  assert.match(viewRow, /grid-row:\s*2/);
+  assert.match(pair, /height:\s*100%/);
+  assert.match(pair, /overflow:\s*auto/);
+  assert.match(pair, /place-items:\s*safe center/);
+  assert.match(app, /height:\s*100%/);
+  assert.match(styles, /:root\[data-visual-viewport\]\s+body\s*\{[^}]*position:\s*fixed/s);
+  assert.doesNotMatch(styles, /:root\[data-visual-viewport\]\s+\.app\s*\{/);
+  assert.match(styles, /body:has\(\.notice-stack > :not\(\.hidden\)\) \.topbar\s*\{[^}]*padding-top:\s*\.5rem/s);
+  assert.match(styles, /body:has\(\.notice-stack > :not\(\.hidden\)\) \.pair\s*\{[^}]*padding-top:\s*1rem/s);
 });
 
 test("Settings exposes the current web client build and protocol", () => {
