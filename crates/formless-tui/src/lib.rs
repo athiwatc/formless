@@ -414,6 +414,9 @@ enum Pending {
     ListModelStats,
     ListProposals,
     UpdateTool,
+    CapabilityNarrowingDecision {
+        action: CapabilityNarrowingAction,
+    },
     GetTool {
         description_revision: u64,
     },
@@ -3097,6 +3100,12 @@ impl App {
                 self.notes.push("Approval decision timed out and is not confirmed; inspect current approvals or grants before retrying.".into());
                 continue;
             }
+            if matches!(kind, Pending::CapabilityNarrowingDecision { .. }) {
+                self.notes.push(
+                    "narrowing decision timed out and is not confirmed; refresh Tool detail before retrying".into(),
+                );
+                continue;
+            }
             if let Pending::HunkReview { reply, action } = &kind {
                 if self.hunk_reply_is_current(reply) {
                     self.hunk_review.clear();
@@ -3475,8 +3484,15 @@ impl App {
                                 self.reconnect_read_failed(id);
                             }
                         }
-                        self.notes
-                            .push(format!("daemon: {}", error.clone().unwrap_or_default()));
+                        if matches!(kind, Pending::CapabilityNarrowingDecision { .. }) {
+                            self.notes.push(format!(
+                                "narrowing decision failed: {}",
+                                error.clone().unwrap_or_default()
+                            ));
+                        } else {
+                            self.notes
+                                .push(format!("daemon: {}", error.clone().unwrap_or_default()));
+                        }
                         if matches!(kind, Pending::MentionAttach) {
                             self.interrupt_attachment_send(
                                 "Attachment failed; the message was not sent.",
@@ -3507,6 +3523,11 @@ impl App {
                         if matches!(kind, Pending::ReconnectSession) {
                             self.reconnect_read_failed(id);
                         }
+                        if matches!(kind, Pending::CapabilityNarrowingDecision { .. }) {
+                            self.notes.push(
+                                "narrowing decision was acknowledged without a result; refresh Tool detail before retrying".into(),
+                            );
+                        }
                         continue;
                     };
                     match kind {
@@ -3516,6 +3537,34 @@ impl App {
                         }
                         Pending::ApprovalDecision { .. } => {
                             unreachable!("approval acknowledgements handled above")
+                        }
+                        Pending::CapabilityNarrowingDecision { action } => {
+                            let note = match action {
+                                CapabilityNarrowingAction::Accept
+                                    if result["started"].as_bool() == Some(true) =>
+                                {
+                                    let attempt = result["attempt_id"]
+                                        .as_str()
+                                        .map(|id| format!(" ({id})"))
+                                        .unwrap_or_default();
+                                    format!("narrowing Candidate replay started{attempt}; network/MCP needs separate consent")
+                                }
+                                CapabilityNarrowingAction::Accept => {
+                                    "narrowing request acknowledged without a replay attempt; refresh Tool detail".into()
+                                }
+                                CapabilityNarrowingAction::Reject
+                                    if result["decision"].as_str() == Some("rejected") =>
+                                {
+                                    "narrowing proposal rejected and remembered".into()
+                                }
+                                CapabilityNarrowingAction::Ignore
+                                    if result["decision"].as_str() == Some("dismissed") =>
+                                {
+                                    "narrowing proposal ignored and remembered".into()
+                                }
+                                _ => "narrowing decision acknowledged; refresh Tool detail to confirm".into(),
+                            };
+                            self.notes.push(note);
                         }
                         Pending::TopicCapability { .. }
                         | Pending::MainBackendCatalog
@@ -10806,27 +10855,24 @@ impl App {
                     if let Some(detail) = detail {
                         if let Some(proposal) = detail.capability_audit.suggested_narrowing.clone()
                         {
-                            let (action, note) = match key.code {
-                                KeyCode::Char('A') => (
-                                    formless_protocol::CapabilityNarrowingAction::Accept,
-                                    "narrowing Candidate replay started; network/MCP needs separate consent",
-                                ),
-                                KeyCode::Char('R') => (
-                                    formless_protocol::CapabilityNarrowingAction::Reject,
-                                    "narrowing proposal rejected and remembered",
-                                ),
-                                _ => (
-                                    formless_protocol::CapabilityNarrowingAction::Ignore,
-                                    "narrowing proposal ignored and remembered",
-                                ),
+                            let action = match key.code {
+                                KeyCode::Char('A') => {
+                                    formless_protocol::CapabilityNarrowingAction::Accept
+                                }
+                                KeyCode::Char('R') => {
+                                    formless_protocol::CapabilityNarrowingAction::Reject
+                                }
+                                _ => formless_protocol::CapabilityNarrowingAction::Ignore,
                             };
-                            self.fire(Request::DecideCapabilityNarrowing {
-                                id: detail.tool.id,
-                                version: detail.tool.current_version,
-                                proposal,
-                                action,
-                            });
-                            self.notes.push(note.into());
+                            self.request(
+                                Pending::CapabilityNarrowingDecision { action },
+                                Request::DecideCapabilityNarrowing {
+                                    id: detail.tool.id,
+                                    version: detail.tool.current_version,
+                                    proposal,
+                                    action,
+                                },
+                            );
                         } else {
                             self.notes
                                 .push("no supported narrowing proposal to decide".into());
@@ -33853,6 +33899,75 @@ mod tests {
             screen.contains("zero-regression replay required"),
             "{screen}"
         );
+    }
+
+    #[test]
+    fn narrowing_decisions_wait_for_daemon_ack_and_show_errors() {
+        let mut app = test_app();
+        let mut detail = description_fixture_detail();
+        detail.capability_audit.suggested_narrowing = Some(vec!["fs:read:$input.root".into()]);
+        app.tools = vec![detail.tool.clone()];
+        app.tool_detail = Some(detail);
+        app.view = View::Tools;
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.key(key(KeyCode::Char('A')));
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::DecideCapabilityNarrowing {
+                action: CapabilityNarrowingAction::Accept,
+                ..
+            }
+        ));
+        assert!(
+            app.notes.is_empty(),
+            "replay must not be announced before ack"
+        );
+        assert!(matches!(
+            app.pending.get(&request.id),
+            Some(Pending::CapabilityNarrowingDecision {
+                action: CapabilityNarrowingAction::Accept
+            })
+        ));
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: false,
+            result: None,
+            error: Some("Narrowing proposal is stale or no longer supported".into()),
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert!(app.notes.iter().any(|note| {
+            note.contains("narrowing decision failed")
+                && note.contains("Narrowing proposal is stale")
+        }));
+        assert!(app
+            .notes
+            .iter()
+            .all(|note| !note.contains("Candidate replay started")));
+
+        app.notes.clear();
+        app.key(key(KeyCode::Char('A')));
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            app.notes.is_empty(),
+            "replay is announced only after success"
+        );
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: true,
+            result: Some(serde_json::json!({"started": true, "attempt_id": "attempt-1"})),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert!(app.notes.iter().any(|note| {
+            note.contains("Candidate replay started") && note.contains("attempt-1")
+        }));
     }
 
     #[test]
