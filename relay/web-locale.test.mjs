@@ -113,10 +113,11 @@ test('Tools and Sessions use the shared fixture name order and deterministic tie
       assert.deepEqual(c.visibleTools().map(row => row.id), expected.order, tag + ': Tools, ' + key);
     }
     c.S.sessionSortByName = true;
-    assert.deepEqual(sessions.slice().sort(c.compareSessions).map(row => row.id), expected.order, tag + ': Sessions');
+    const byName = (a, b) => c.compareSessions(a, b, true);
+    assert.deepEqual(sessions.slice().sort(byName).map(row => row.id), expected.order, tag + ': Sessions');
     const pinned = { name: 'zzz', id: 'pin', pinned: true };
     const archived = { name: 'aaa', id: 'archive', archived: true };
-    assert.deepEqual([archived, pinned, ...sessions].sort(c.compareSessions).map(row => row.id), ['pin', ...expected.order, 'archive']);
+    assert.deepEqual([archived, pinned, ...sessions].sort(byName).map(row => row.id), ['pin', ...expected.order, 'archive']);
   }
 });
 

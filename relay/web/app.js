@@ -2186,11 +2186,11 @@
     note(applied.already_applied ? "This summary note was already inserted; no duplicate was added." : "Inserted one branch summary note; no Run was started.");
   }
 
-  function compareSessions(a, b) {
+  function compareSessions(a, b, byName = false) {
     // Match the daemon's ORDER BY archived, pinned DESC, updated_at DESC.
     const group = Number(!!a.archived) - Number(!!b.archived) || Number(!!b.pinned) - Number(!!a.pinned);
     if (group) return group;
-    if (S.sessionSortByName) return compareListNames(a, b);
+    if (byName) return compareListNames(a, b);
     const first = a.updated_at ?? "", second = b.updated_at ?? "";
     return first < second ? 1 : first > second ? -1 : 0;
   }
@@ -2245,6 +2245,7 @@
       return;
     }
     S.sessions.sort(compareSessions);
+    const ordered = S.sessionSortByName ? [...S.sessions].sort((a, b) => compareSessions(a, b, true)) : S.sessions;
     list.append(h("li", { class: "session-list-controls" },
       h("button", { type: "button", class: "btn small", "aria-pressed": String(!!S.sessionTree), onclick: () => { S.sessionTree = !S.sessionTree; renderSessions(); } }, S.sessionTree ? "Tree on" : "Tree off"),
       h("button", { type: "button", id: "session-name-sort", class: "btn small", "aria-pressed": String(!!S.sessionSortByName), onclick: () => {
@@ -2264,8 +2265,8 @@
     const tagged = (s) => !S.tagFilter || (s.tags || []).includes(S.tagFilter);
     // Archived Sessions sit in their own collapsible group at the end.
     const topicSessions = topicSessionIds();
-    const archived = S.sessions.filter((s) => (!topicSessions.size || !topicSessions.has(s.id)) && s.archived && tagged(s));
-    const active = S.sessions.filter((s) => (!topicSessions.size || !topicSessions.has(s.id)) && !s.archived && tagged(s));
+    const archived = ordered.filter((s) => (!topicSessions.size || !topicSessions.has(s.id)) && s.archived && tagged(s));
+    const active = ordered.filter((s) => (!topicSessions.size || !topicSessions.has(s.id)) && !s.archived && tagged(s));
     const appendRows = (visible) => {
       for (const row of sessionRows(S.sessions, visible, !!S.sessionTree)) {
         const s = row.session;
