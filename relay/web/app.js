@@ -8694,7 +8694,9 @@
     const cron = h("input", { type: "text", placeholder: "every weekday at 9am, or 0 9 * * 1-5", spellcheck: "false" });
     const session = h("select", null, h("option", { value: "" }, "A new Session each time"),
       S.sessions.filter((s) => !s.archived).map((s) => h("option", { value: s.id }, s.name)));
-    const preview = h("div", { class: "muted" });
+    const preview = h("div", { class: "muted", role: "status", "aria-live": "polite" });
+    let previewTimer = null;
+    let previewSeq = 0;
     const fields = { time: field("Time", time), day: field("Day", day), at: field("When", at), cron: field("Schedule: plain English or cron (minute hour day month weekday)", cron) };
     const schedule = () => {
       const [hh, mm] = (time.value || "09:00").split(":").map(Number);
@@ -8714,7 +8716,38 @@
       fields.at.classList.toggle("hidden", v !== "once");
       fields.cron.classList.toggle("hidden", v !== "cron");
       const s = schedule();
+      const seq = ++previewSeq;
+      if (previewTimer !== null) clearTimeout(previewTimer);
+      if (v === "cron") {
+        if (!s.cron) {
+          preview.textContent = "";
+          preview.className = "muted";
+          preview.setAttribute("role", "status");
+          return;
+        }
+        preview.textContent = "Previewing schedule…";
+        preview.className = "muted";
+        preview.setAttribute("role", "status");
+        previewTimer = setTimeout(async () => {
+          try {
+            const result = await request({ type: "preview_schedule", schedule: s.cron });
+            if (seq !== previewSeq) return;
+            const next = Array.isArray(result.next) ? result.next.map((time) => uiFormat(new Date(time))) : [];
+            preview.textContent = "Runs " + describeCron(result.cron) + " (" + result.cron + ")" + (next.length ? " · Next: " + next.join(", ") : "");
+            preview.className = "muted";
+            preview.setAttribute("role", "status");
+          } catch (e) {
+            if (seq !== previewSeq) return;
+            preview.textContent = "Schedule preview failed: " + (e.message || String(e));
+            preview.className = "error";
+            preview.setAttribute("role", "alert");
+          }
+        }, 250);
+        return;
+      }
       preview.textContent = s.cron ? "Runs " + describeCron(s.cron) + " (" + s.cron + ")" : s.at ? "Runs once at " + s.at : "";
+      preview.className = "muted";
+      preview.setAttribute("role", "status");
     };
     for (const el of [when, time, day, at, cron]) el.addEventListener("input", sync);
     when.addEventListener("change", sync);

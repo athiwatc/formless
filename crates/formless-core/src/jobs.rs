@@ -210,8 +210,10 @@ pub fn first_run(
     now: DateTime<Local>,
 ) -> Result<DateTime<Local>> {
     match (cron, at) {
-        (Some(c), _) => Cron::parse(c)?
-            .next_after(now)
+        (Some(_), Some(_)) => bail!("cron and at are mutually exclusive"),
+        (Some(c), None) => next_runs(c, now, 1)?
+            .into_iter()
+            .next()
             .context("cron never matches"),
         (None, Some(a)) => parse_at(a, now),
         (None, None) => bail!("give cron (recurring) or at (one-shot)"),
@@ -252,6 +254,7 @@ pub fn next_runs(cron: &str, now: DateTime<Local>, n: usize) -> Result<Vec<DateT
                 out.push(next);
                 t = next;
             }
+            None if out.is_empty() => bail!("cron never matches"),
             None => break,
         }
     }
@@ -567,6 +570,36 @@ mod schedule_tests {
         }
         let runs = next_runs("0 9 */2 * 1", now, 2).unwrap();
         assert_eq!(runs.iter().map(|at| at.day()).collect::<Vec<_>>(), [5, 19]);
+    }
+
+    #[test]
+    fn schedule_preview_first_run_matches_the_job_run_for_the_same_now() {
+        let now = Local.with_ymd_and_hms(2026, 1, 4, 8, 0, 0).unwrap();
+        for cron in ["* * * * *", "0 9 * * 1-5", "@daily", "0 0 29 2 *"] {
+            let preview = next_runs(cron, now, 3).unwrap();
+            let stored_next_run = first_run(Some(cron), None, now).unwrap();
+            assert_eq!(preview.first(), Some(&stored_next_run), "{cron}");
+        }
+    }
+
+    #[test]
+    fn never_matching_schedules_and_conflicting_inputs_are_errors() {
+        let now = Local.with_ymd_and_hms(2026, 1, 4, 8, 0, 0).unwrap();
+        let never = "0 0 31 2 *";
+        assert_eq!(
+            first_run(Some(never), None, now).unwrap_err().to_string(),
+            "cron never matches"
+        );
+        assert_eq!(
+            next_runs(never, now, 3).unwrap_err().to_string(),
+            "cron never matches"
+        );
+        assert_eq!(
+            first_run(Some("* * * * *"), Some("in 30m"), now)
+                .unwrap_err()
+                .to_string(),
+            "cron and at are mutually exclusive"
+        );
     }
 
     #[test]

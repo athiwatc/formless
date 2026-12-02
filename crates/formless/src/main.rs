@@ -7799,17 +7799,7 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                 j["id"].as_str().unwrap_or_default(),
                 j["cron"].as_str().unwrap_or("once")
             );
-            // The next runs, to check the schedule reads as meant.
-            let next = match j["cron"].as_str() {
-                Some(c) => daemon(Request::PreviewSchedule {
-                    schedule: c.to_string(),
-                })?["next"]
-                    .clone(),
-                None => serde_json::json!([j["next_run"]]),
-            };
-            for t in next.as_array().into_iter().flatten() {
-                println!("  next: {}", t.as_str().unwrap_or("-"));
-            }
+            println!("  next: {}", j["next_run"].as_str().unwrap_or("-"));
             if let Some(w) = j["warning"].as_str() {
                 eprintln!("warning: {w}");
             }
