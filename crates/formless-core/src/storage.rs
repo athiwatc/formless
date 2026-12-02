@@ -868,6 +868,54 @@ fn capability_audit_does_not_conflate_bound_and_sibling_scopes() {
 
 #[cfg(test)]
 #[test]
+fn empty_input_bound_path_array_is_known_empty_and_keeps_template_in_proposal() {
+    let store = Store::open_in_memory().unwrap();
+    let caps = Capabilities::parse(&["fs:read:$input.paths".into(), "fs:write:/tmp/unused".into()])
+        .unwrap();
+    let (tool, version) = store
+        .create_tool_version(
+            "empty_bound_audit_fixture",
+            "",
+            "{}",
+            "{}",
+            "",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let invocation = store
+        .start_invocation(&tool.id, version, None, None, None, "{}")
+        .unwrap();
+    let effective = formless_runtime::caps::effective_capability_bindings(
+        &caps.to_specs(),
+        &json!({"paths": []}),
+    )
+    .unwrap();
+    store
+        .set_invocation_capability_evidence(&invocation, &effective, &[], true)
+        .unwrap();
+
+    let audit = store
+        .capability_audit(&tool.id, version, &tool.capabilities, 30)
+        .unwrap();
+    let bound = audit
+        .capabilities
+        .iter()
+        .find(|entry| entry.declared == "fs:read:$input.paths")
+        .unwrap();
+    assert!(bound.exercised.is_empty());
+    assert_eq!(bound.eligible_invocations, 1);
+    assert_eq!(bound.unused_invocations, 1);
+    assert_eq!(bound.unknown_invocations, 0);
+    assert_eq!(
+        audit.suggested_narrowing,
+        Some(vec!["fs:read:$input.paths".into()])
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn broad_network_narrowing_keeps_private_address_authority_unchanged() {
     let store = Store::open_in_memory().unwrap();
     for network in ["net", "net:*.example.com"] {
@@ -7543,13 +7591,22 @@ impl Store {
                     entry.unknown_invocations += 1;
                     continue;
                 };
-                let effective_for_capability: Vec<&String> = effective
+                let declared_effective: Vec<&String> = effective
                     .iter()
                     .filter(|(declaration, _)| declaration == capability)
                     .map(|(_, scope)| scope)
                     .collect();
+                let known_empty_binding = declared_effective.iter().any(|scope| scope.is_empty());
+                let effective_for_capability: Vec<&String> = declared_effective
+                    .into_iter()
+                    .filter(|scope| !scope.is_empty())
+                    .collect();
                 if effective_for_capability.is_empty() {
-                    entry.unknown_invocations += 1;
+                    if known_empty_binding && complete {
+                        entry.unused_invocations += 1;
+                    } else {
+                        entry.unknown_invocations += 1;
+                    }
                     continue;
                 }
                 let used: BTreeSet<String> = scopes

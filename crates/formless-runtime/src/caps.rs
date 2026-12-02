@@ -303,7 +303,12 @@ impl Capabilities {
         out.fs_write = resolve(&self.fs_write, &|p| bound_path(p))?;
         if let Some(net) = &self.net {
             if !net.is_empty() {
-                out.net = Some(resolve(net, &|v| bound_host(v))?);
+                let resolved = resolve(net, &|v| bound_host(v))?;
+                out.net = if resolved.is_empty() {
+                    None
+                } else {
+                    Some(resolved)
+                };
             }
         }
         Ok(out)
@@ -437,7 +442,11 @@ pub fn effective_capability_bindings(
         let parsed = Capabilities::parse(std::slice::from_ref(spec))?;
         for declared in parsed.to_specs() {
             let single = Capabilities::parse(std::slice::from_ref(&declared))?;
-            for effective in single.bind(input)?.to_specs() {
+            let effective_specs = single.bind(input)?.to_specs();
+            if effective_specs.is_empty() && single.has_bindings() {
+                bindings.push((declared.clone(), String::new()));
+            }
+            for effective in effective_specs {
                 let effective = if let Some((access, root)) = effective
                     .strip_prefix("fs:")
                     .and_then(|scope| scope.split_once(':'))
@@ -1454,6 +1463,20 @@ mod tests {
         );
         // The input URL's port stays in the grant (#603).
         assert_eq!(b.net, Some(vec!["api.example.com:8443".to_string()]));
+    }
+
+    #[test]
+    fn empty_input_bound_network_array_does_not_broaden_to_unscoped_net() {
+        let bound = caps(&["net:$input.urls"])
+            .bind(&json!({"urls": []}))
+            .unwrap();
+        assert_eq!(bound.net, None);
+        assert!(bound.to_specs().is_empty());
+        assert_eq!(
+            effective_capability_bindings(&["net:$input.urls".into()], &json!({"urls": []}))
+                .unwrap(),
+            [("net:$input.urls".into(), String::new())]
+        );
     }
 
     #[test]
