@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Shipped cron labels in Settings and the New Job preview; no daemon or jobs.
+"""Shipped cron labels in Settings and the daemon-backed New Job preview; no daemon or jobs.
 
 Run with Python Playwright and /usr/bin/chromium. --app permits a baseline
 negative control; --case selects one issue's regression independently.
@@ -70,7 +70,7 @@ def expose(route):
     end = source.rfind('\n})();')
     assert end > 0
     hook = '''
-    window.__cronFixture={describeCron,setup(jobs){
+    window.__cronFixture={describeCron,setPreviewHandler(handler){request=handler;},setup(jobs){
       $("pair").classList.add("hidden");$("app").classList.remove("hidden");
       S.view="settings";S.local=true;S.jobs=jobs;renderChrome();renderView();renderSettings();
     }};
@@ -101,6 +101,14 @@ try:
         labels = page.locator('.settings-records').first.locator('.record-prose .muted').all_text_contents()
         assert labels == [expected + ' · next - · user' for _, expected in CASES], labels
         print(f'PASS {len(CASES)} actual Settings job labels', flush=True)
+        page.evaluate('''() => {
+          window.__previewScheduleRequests=[];
+          __cronFixture.setPreviewHandler(async req => {
+            if (req.type !== 'preview_schedule') throw new Error('unexpected request: ' + req.type);
+            window.__previewScheduleRequests.push(req);
+            return {cron:req.schedule, next:['2026-12-02T00:00:00Z']};
+          });
+        }''')
         page.get_by_role('button', name='New job', exact=True).click()
         page.locator('#ask-backdrop:not(.hidden)').wait_for()
         body = page.locator('#ask-body')
@@ -113,8 +121,13 @@ try:
         custom = body.get_by_label('Schedule: plain English or cron (minute hour day month weekday)', exact=True)
         for expr, expected in CASES:
             custom.fill(expr)
-            assert body.locator('div.muted').inner_text() == f'Runs {expected} ({expr.strip()})', expr
-        print(f'PASS {len(CASES)} actual custom cron previews', flush=True)
+            page.wait_for_function('''([expected, expression]) => {
+              const text=document.querySelector('#ask-body [aria-live="polite"]')?.textContent;
+              return text?.startsWith(`Runs ${expected} (${expression}) · Next:`);
+            }''', arg=[expected, expr.strip()])
+        requests = page.evaluate('window.__previewScheduleRequests')
+        assert requests == [{'type': 'preview_schedule', 'schedule': expr.strip()} for expr, _ in CASES], requests
+        print(f'PASS {len(CASES)} daemon-backed custom cron previews', flush=True)
         # Cancel never invokes add_job, approval or an actual scheduled task.
         page.keyboard.press('Escape')
         page.locator('#ask-backdrop').wait_for(state='hidden')
