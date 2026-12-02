@@ -28,6 +28,11 @@ function textContent(node) {
   if (typeof node === 'string') return node;
   return (node?.children || []).map(textContent).join(' ');
 }
+function deferred() {
+  let resolve, reject;
+  const promise = new Promise((accept, fail) => { resolve = accept; reject = fail; });
+  return { promise, resolve, reject };
+}
 
 test('the web file picker advertises images and common chat documents', () => {
   const input = html.match(/<input\b[^>]*\bid="attach-input"[^>]*>/)?.[0];
@@ -151,6 +156,77 @@ test('pending image chips show thumbnails and per-file progress or failure', () 
   assert.equal(find(children[1], 'button').props.disabled, true);
   assert.match(textContent(children[2]), /Failed: Could not convert HEIC/);
   assert.equal(find(children[2], 'button').props.disabled, false);
+});
+
+test('every batch file blocks Send before decoding and between sequential photos', async () => {
+  const choiceGate = deferred(), firstDecode = deferred(), secondDecode = deferred();
+  let choiceStarted, firstStarted, secondStarted;
+  const choiceReady = new Promise(resolve => { choiceStarted = resolve; });
+  const firstReady = new Promise(resolve => { firstStarted = resolve; });
+  const secondReady = new Promise(resolve => { secondStarted = resolve; });
+  const transfers = new Map(), previews = new Map(), notes = [], revoked = [];
+  let chooseOptions = async () => { choiceStarted(); await choiceGate.promise; return { preserveOriginal: false }; };
+  const c = vm.createContext({
+    S: { current: 'session-1', storageScope: 'scope', chips: { 'session-1': [] } },
+    attachmentTransfers: transfers,
+    attachmentPreviewUrls: previews,
+    attachmentTransferSequence: 0,
+    URL: {
+      createObjectURL: file => 'blob:' + file.name,
+      revokeObjectURL: url => revoked.push(url),
+    },
+    chooseAttachmentOptions: files => chooseOptions(files),
+    prepareImageAttachment: file => {
+      if (file.name === 'first.png') { firstStarted(); return firstDecode.promise; }
+      secondStarted(); return secondDecode.promise;
+    },
+    uploadFile: async (_sid, file, onProgress) => {
+      onProgress(100);
+      return { id: 'uploaded-' + file.name, name: file.name, mime: file.type, bytes: file.size };
+    },
+    refreshAttachmentInventory: async () => [],
+    renderChips() {},
+    currentTopicAttempt: () => false,
+    note: message => notes.push(message),
+  });
+  vm.runInContext([
+    fn('attachmentPreviewKey'), fn('addAttachmentTransfer'), fn('removeAttachmentTransfer'),
+    fn('isImageAttachment'), fn('hasPendingAttachmentTransfers'), fn('attachFiles'), fn('submit'),
+  ].join('\n'), c);
+
+  const files = [
+    new File(['first'], 'first.png', { type: 'image/png' }),
+    new File(['second'], 'second.png', { type: 'image/png' }),
+  ];
+  const pending = c.attachFiles(files, 'session-1', 'scope');
+  await choiceReady;
+  assert.equal(transfers.get('session-1').length, 2);
+  await c.submit(false);
+
+  choiceGate.resolve();
+  await firstReady;
+  assert.equal(transfers.get('session-1').filter(transfer => !transfer.error).length, 2);
+  firstDecode.reject(new Error('decoder failed'));
+  await secondReady;
+  assert.equal(transfers.get('session-1').length, 2);
+  assert.equal(c.hasPendingAttachmentTransfers('session-1'), true);
+  await c.submit(false);
+
+  secondDecode.resolve(new File(['jpeg'], 'second.jpg', { type: 'image/jpeg' }));
+  const failed = await pending;
+  assert.deepEqual(Array.from(failed, file => file.name), ['first.png']);
+  assert.equal(transfers.get('session-1').length, 1);
+  assert.match(transfers.get('session-1')[0].error, /decoder failed/);
+  assert.equal(c.hasPendingAttachmentTransfers('session-1'), false);
+  assert.equal(previews.size, 1);
+  assert.equal(notes.filter(message => /Wait for attachments/.test(message)).length, 2);
+
+  c.removeAttachmentTransfer('session-1', transfers.get('session-1')[0].id);
+  chooseOptions = async () => null;
+  const cancelled = await c.attachFiles([new File(['cancel'], 'cancel.txt', { type: 'text/plain' })], 'session-1', 'scope');
+  assert.equal(cancelled.length, 1);
+  assert.equal(transfers.has('session-1'), false);
+  assert.deepEqual(revoked, []);
 });
 
 test('sending waits for active attachment uploads but not failed files', async () => {

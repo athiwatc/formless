@@ -11536,28 +11536,69 @@
     if (sessionId === S.current && currentTopicAttempt()) return files;
     const sid = sessionId;
     if (!sid) { note("Open a session first", true); return files; }
-    const options = await chooseAttachmentOptions(files);
-    if (!options) { note("Attachment upload canceled."); return files; }
+    const transfers = files.map((file) => ({
+      id: "attachment-" + (++attachmentTransferSequence),
+      sourceFile: file,
+      name: file.name || "Attachment",
+      mime: file.type,
+      bytes: file.size,
+      progress: 0,
+      error: "",
+      uploading: true,
+      waiting: true,
+      preparing: false,
+      previewUrl: null,
+    }));
+    for (const transfer of transfers) addAttachmentTransfer(sid, transfer);
+    if (S.current === sid) renderChips();
+    let options;
+    try { options = await chooseAttachmentOptions(files); }
+    catch (error) {
+      const message = error.message || String(error);
+      for (const transfer of transfers) { transfer.waiting = false; transfer.error = message; }
+      note("Attachment review failed: " + message, true);
+      if (S.current === sid) renderChips();
+      return files;
+    }
+    if (!options) {
+      for (const transfer of transfers) {
+        removeAttachmentTransfer(sid, transfer.id);
+        if (transfer.previewUrl) URL.revokeObjectURL(transfer.previewUrl);
+      }
+      if (S.current === sid) renderChips();
+      note("Attachment upload canceled.");
+      return files;
+    }
     const failed = [];
-    for (const file of files) {
+    for (let index = 0; index < files.length; index++) {
+      const file = files[index];
+      const transfer = transfers[index];
+      transfer.waiting = false;
       let prepared = file;
       if (isImageAttachment(file) && !options.preserveOriginal) {
+        transfer.preparing = true;
+        if (S.current === sid) renderChips();
         try { prepared = await prepareImageAttachment(file); }
         catch (error) {
-          const transfer = { id: "attachment-" + (++attachmentTransferSequence), name: file.name || "Untitled image", mime: file.type, bytes: file.size, progress: 0, error: error.message, uploading: true, previewUrl: null };
-          addAttachmentTransfer(sid, transfer);
+          transfer.preparing = false;
+          transfer.error = error.message;
           if (S.current === sid) renderChips();
           note(transfer.name + ": " + error.message, true);
           failed.push(file);
           continue;
         }
+        transfer.preparing = false;
       }
       let previewUrl = null;
       if (isImageAttachment(prepared)) {
         try { previewUrl = URL.createObjectURL(prepared); } catch (_) {}
       }
-      const transfer = { id: "attachment-" + (++attachmentTransferSequence), name: prepared.name || "Attachment", mime: prepared.type, bytes: prepared.size, progress: 0, error: "", uploading: true, previewUrl };
-      addAttachmentTransfer(sid, transfer);
+      transfer.name = prepared.name || "Attachment";
+      transfer.mime = prepared.type;
+      transfer.bytes = prepared.size;
+      transfer.progress = 0;
+      transfer.error = "";
+      transfer.previewUrl = previewUrl;
       if (S.current === sid) renderChips();
       try {
         const attachment = await uploadFile(sid, prepared, (progress) => {
@@ -11577,6 +11618,7 @@
         if (S.current === sid) renderChips();
       } catch (error) {
         transfer.error = error.message;
+        transfer.preparing = false;
         failed.push(file);
         note(error.message, true);
         if (S.current === sid) renderChips();
@@ -11608,7 +11650,7 @@
       const name = a.name || "attachment";
       const previewUrl = uploading ? a.previewUrl : attachmentPreviewUrls.get(attachmentPreviewKey(S.current, a));
       const key = uploading ? a.id : a.id || a.path || a.name || "";
-      const status = uploading ? (a.error ? "Failed: " + a.error : "Uploading " + a.progress + "%") : "";
+      const status = uploading ? (a.error ? "Failed: " + a.error : a.preparing ? "Preparing image" : a.waiting ? "Waiting to upload" : "Uploading " + a.progress + "%") : "";
       return h("span", { class: "tag attach-chip" + (a.error ? " attach-chip-error" : ""), title: (a.mime || "file") + " · " + Math.max(1, Math.round(a.bytes / 1024)) + " KB" },
         previewUrl ? h("img", { class: "attach-preview", src: previewUrl, alt: "", "aria-hidden": true })
           : h("span", { class: "attach-icon" }, (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
