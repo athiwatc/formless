@@ -6268,7 +6268,9 @@ platform APIs leave the feature inactive and do not retry automatically.
     authenticated relay handshake; it never asks permission again. The room
     replaces the previous endpoint during rotation, even at the device cap.
     If no app window is open, the service worker retains the pending rotation
-    until the next authenticated app connection. Settings
+    until the next authenticated app connection. A failed VAPID-key lookup
+    leaves the old subscription intact and retries the pending rotation on a
+    later authenticated app connection. Settings
     can send `push_test` to the room's registered subscriptions and receives
     `push_test_result` with each push service's HTTP result or delivery error
     by device, without showing or sending endpoint tokens to the page.

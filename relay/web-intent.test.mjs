@@ -3093,7 +3093,9 @@ test('a rotated subscription waits for and follows an outstanding relay acknowle
 
 test('a persisted service-worker rotation replaces the old endpoint after the app reconnects', async () => {
   const oldEndpoint = 'https://fcm.googleapis.com/old-token';
+  const old = { endpoint: oldEndpoint, toJSON() { return { endpoint: this.endpoint }; } };
   const subscription = { endpoint: 'https://fcm.googleapis.com/new-token', toJSON() { return { endpoint: this.endpoint }; } };
+  let current = old;
   const sentToWorker = [];
   class MessageChannelFixture {
     constructor() {
@@ -3105,10 +3107,11 @@ test('a persisted service-worker rotation replaces the old endpoint after the ap
     active: { postMessage: (message, ports = []) => {
       sentToWorker.push(message);
       if (message.type === 'formless-push-rotation-request') {
+        current = subscription;
         ports[0].postMessage({ oldEndpoint, newEndpoint: subscription.endpoint });
       }
     } },
-    pushManager: { getSubscription: async () => subscription },
+    pushManager: { getSubscription: async () => current },
   };
   const frames = [];
   const c = setup(['restorePushSubscription', 'registerRelayPush', 'pendingPushRotation', 'acknowledgePushRotation'], {

@@ -124,7 +124,7 @@ function withPushRotations(mode, action) {
 }
 
 function rememberPushRotation(previousEndpoint, endpoint) {
-  if (previousEndpoint === endpoint) return Promise.resolve();
+  if (previousEndpoint && previousEndpoint === endpoint) return Promise.resolve();
   return withPushRotations("readwrite", (store) => {
     const request = store.get("pending");
     request.onsuccess = () => {
@@ -132,7 +132,7 @@ function rememberPushRotation(previousEndpoint, endpoint) {
       const oldEndpoint = previousEndpoint
         ? pending?.newEndpoint === previousEndpoint ? pending.oldEndpoint : previousEndpoint
         : pending?.oldEndpoint;
-      if (oldEndpoint) store.put({ oldEndpoint, newEndpoint: endpoint }, "pending");
+      if (oldEndpoint) store.put({ oldEndpoint, newEndpoint: endpoint || null }, "pending");
     };
   });
 }
@@ -153,31 +153,15 @@ function clearPushRotation(endpoint) {
   });
 }
 
-async function restoreRotatedPushSubscription(event) {
-  let previousEndpoint = event.oldSubscription?.endpoint || null;
-  let subscription = event.newSubscription;
-  if (!subscription) {
-    const current = await self.registration.pushManager.getSubscription();
-    if (current && (!event.oldSubscription || current.endpoint !== event.oldSubscription.endpoint)) {
-      subscription = current;
-    } else {
-      if (current) {
-        previousEndpoint ||= current.endpoint;
-        await current.unsubscribe();
-      }
-      const response = await fetch(new URL("push/key", self.registration.scope));
-      if (!response.ok) return;
-      const { key } = await response.json();
-      const decoded = atob(key.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((key.length + 3) % 4));
-      const applicationServerKey = Uint8Array.from(decoded, character => character.charCodeAt(0));
-      subscription = await self.registration.pushManager.subscribe({
-        userVisibleOnly: true,
-        applicationServerKey,
-      });
-    }
-  }
-  if (!subscription) return;
-  await rememberPushRotation(previousEndpoint, subscription.endpoint).catch(() => {});
+async function pushApplicationServerKey() {
+  const response = await fetch(new URL("push/key", self.registration.scope));
+  if (!response.ok) return null;
+  const { key } = await response.json();
+  const decoded = atob(key.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((key.length + 3) % 4));
+  return Uint8Array.from(decoded, character => character.charCodeAt(0));
+}
+
+async function notifyPushSubscriptionChanged(previousEndpoint) {
   const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   for (const client of clients) {
     if (client.type === "window" && new URL(client.url).origin === location.origin) {
@@ -187,6 +171,58 @@ async function restoreRotatedPushSubscription(event) {
       });
     }
   }
+}
+
+async function restoreRotatedPushSubscription(event) {
+  let previousEndpoint = event.oldSubscription?.endpoint || null;
+  let subscription = event.newSubscription;
+  if (!subscription) {
+    const current = await self.registration.pushManager.getSubscription();
+    if (current && (!event.oldSubscription || current.endpoint !== event.oldSubscription.endpoint)) {
+      subscription = current;
+    } else {
+      if (current) previousEndpoint ||= current.endpoint;
+      if (previousEndpoint) await rememberPushRotation(previousEndpoint, null);
+      let applicationServerKey;
+      try { applicationServerKey = await pushApplicationServerKey(); }
+      catch (_) {
+        await notifyPushSubscriptionChanged(previousEndpoint);
+        return;
+      }
+      if (!applicationServerKey) {
+        await notifyPushSubscriptionChanged(previousEndpoint);
+        return;
+      }
+      if (current) await current.unsubscribe();
+      subscription = await self.registration.pushManager.subscribe({
+        userVisibleOnly: true,
+        applicationServerKey,
+      });
+    }
+  }
+  if (!subscription) return;
+  await rememberPushRotation(previousEndpoint, subscription.endpoint).catch(() => {});
+  await notifyPushSubscriptionChanged(previousEndpoint);
+}
+
+async function resumePendingPushRotation() {
+  const pending = await readPushRotation();
+  if (!pending?.oldEndpoint) return pending;
+  const current = await self.registration.pushManager.getSubscription();
+  if (current && current.endpoint !== pending.oldEndpoint) {
+    await rememberPushRotation(pending.oldEndpoint, current.endpoint);
+    return readPushRotation();
+  }
+  const applicationServerKey = await pushApplicationServerKey();
+  if (!applicationServerKey) return pending;
+  if (current) await current.unsubscribe();
+  const subscription = await self.registration.pushManager.subscribe({
+    userVisibleOnly: true,
+    applicationServerKey,
+  });
+  if (!subscription) return pending;
+  await rememberPushRotation(pending.oldEndpoint, subscription.endpoint);
+  return readPushRotation();
 }
 self.addEventListener("pushsubscriptionchange", event => {
   event.waitUntil(restoreRotatedPushSubscription(event).catch(() => {}));
@@ -210,7 +246,12 @@ self.addEventListener("message", (e) => {
   if (message?.type === "formless-push-rotation-request") {
     const port = e.ports?.[0];
     if (!port) return;
-    e.waitUntil(readPushRotation().then(record => port.postMessage(record), () => port.postMessage(null)));
+    e.waitUntil((async () => {
+      let record;
+      try { record = await resumePendingPushRotation(); }
+      catch (_) { record = await readPushRotation().catch(() => null); }
+      port.postMessage(record);
+    })());
     return;
   }
   if (message?.type === "formless-push-rotation-ack") {

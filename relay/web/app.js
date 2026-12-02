@@ -8147,10 +8147,14 @@
     if (!("serviceWorker" in navigator)) return;
     try {
       const reg = await navigator.serviceWorker.getRegistration();
-      const sub = reg && await reg.pushManager.getSubscription();
-      if (sub && !S.forgetting && !S.pushRemoval && S.ws === ws && S.room === room && S.channel && S.daemonOnline && ws.readyState === 1) {
-        const rotationWorker = reg?.active || navigator.serviceWorker.controller;
-        const pendingRotation = typeof previousEndpoint === "string" || !rotationWorker ? null : await pendingPushRotation(reg);
+      if (!reg) return;
+      const canRestore = () => !S.forgetting && !S.pushRemoval && S.ws === ws && S.room === room && S.channel && S.daemonOnline && ws.readyState === 1;
+      if (!canRestore()) return;
+      const rotationWorker = reg.active || navigator.serviceWorker.controller;
+      const pendingRotation = rotationWorker ? await pendingPushRotation(reg) : null;
+      if (!canRestore()) return;
+      const sub = await reg.pushManager.getSubscription();
+      if (sub && canRestore()) {
         const replaceEndpoint = typeof previousEndpoint === "string" ? previousEndpoint : pendingRotation?.oldEndpoint;
         if (S.pushRefusal?.room === room && S.pushRefusal?.endpoint === sub.endpoint && !replaceEndpoint) return;
         const pending = S.pushRegistration;

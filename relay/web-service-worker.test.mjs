@@ -243,6 +243,61 @@ test("rotation survives without an open app window until the relay acknowledges 
   assert.equal(records.has("pending"), false);
 });
 
+test("offline VAPID lookup keeps rotation pending and retries after the app reconnects", async () => {
+  const records = new Map();
+  let current, online = false, unsubscribeCount = 0;
+  const old = {
+    endpoint: "https://fcm.googleapis.com/old-token",
+    unsubscribe: async () => { unsubscribeCount++; current = null; return true; },
+  };
+  current = old;
+  const registration = {
+    scope: "https://formless.example/",
+    pushManager: {
+      getSubscription: async () => current,
+      subscribe: async () => {
+        current = { endpoint: "https://fcm.googleapis.com/new-token" };
+        return current;
+      },
+    },
+  };
+  const indexedDB = pushRotationDatabase(records);
+  const listeners = workerListeners({
+    self: { registration, clients: { matchAll: async () => [] } },
+    fetch: async () => {
+      if (!online) throw new TypeError("offline");
+      return { ok: true, json: async () => ({ key: "AQID" }) };
+    },
+    atob,
+    indexedDB,
+  });
+  let lifetime;
+  listeners.pushsubscriptionchange({
+    oldSubscription: old,
+    newSubscription: null,
+    waitUntil: promise => { lifetime = promise; },
+  });
+  await lifetime;
+  assert.equal(current, old);
+  assert.equal(unsubscribeCount, 0);
+  assert.deepEqual(records.get("pending"), { oldEndpoint: old.endpoint, newEndpoint: null });
+
+  online = true;
+  const source = { type: "window", url: "https://formless.example/" };
+  let pending;
+  listeners.message({
+    data: { type: "formless-push-rotation-request" },
+    source,
+    ports: [{ postMessage: value => { pending = value; } }],
+    waitUntil: promise => { lifetime = promise; },
+  });
+  await lifetime;
+  assert.equal(current.endpoint, "https://fcm.googleapis.com/new-token");
+  assert.equal(unsubscribeCount, 1);
+  assert.equal(pending.oldEndpoint, old.endpoint);
+  assert.equal(pending.newEndpoint, current.endpoint);
+});
+
 test("generic waiting notifications focus the pending item or launch its focus route", async () => {
   const messages = [];
   let focused = 0, opened;
