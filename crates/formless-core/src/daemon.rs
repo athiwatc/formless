@@ -13819,7 +13819,7 @@ impl Daemon {
             // Failed delivery already persisted a visible paused state. In
             // particular, never consume a one-shot that did not deliver.
             if let Ok(status) = self.fire_job(&job, "schedule", missed).await {
-                let _ = self.with_store(|st| st.job_ran(&job.id, &status, next.as_deref()));
+                let _ = self.with_store(|st| st.job_ran(&job, &status, next.as_deref()));
                 self.broadcast(Event::JobsChanged);
             }
         }

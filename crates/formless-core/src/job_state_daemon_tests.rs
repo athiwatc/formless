@@ -259,6 +259,35 @@ async fn schedule_preview_and_rejected_edits_leave_jobs_unchanged() {
 }
 
 #[tokio::test]
+async fn scheduler_completion_after_schedule_edit_keeps_edited_next_run() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let job = f.due(None, Some("0 9 * * *"));
+    let stale_next = crate::jobs::Cron::parse(job.cron.as_deref().unwrap())
+        .unwrap()
+        .next_after(chrono::Local::now())
+        .unwrap()
+        .to_rfc3339();
+
+    let updated = f
+        .daemon()
+        .handle(Request::UpdateJobSchedule {
+            id: job.id.clone(),
+            schedule: "daily at 10am".into(),
+        })
+        .await
+        .unwrap();
+    let edited_next = updated["next_run"].as_str().unwrap().to_string();
+    assert_ne!(edited_next, stale_next);
+
+    f.daemon()
+        .with_store(|st| st.job_ran(&job, "started", Some(&stale_next)))
+        .unwrap();
+
+    assert_eq!(f.job(&job.id).next_run.as_deref(), Some(edited_next.as_str()));
+}
+
+#[tokio::test]
 async fn job_state_creation_checks_both_entry_points_and_current_target() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::new(&env);
@@ -529,7 +558,7 @@ async fn job_state_late_completion_cannot_erase_pause_but_normal_or_resumed_jobs
     let once = f.due(None, None);
     f.daemon()
         .with_store(|st| {
-            st.job_ran(&once.id, "started", None)?;
+            st.job_ran(&once, "started", None)?;
             st.job_ran_status(&once.id, "completed")
         })
         .unwrap();

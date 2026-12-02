@@ -4253,12 +4253,19 @@ impl Store {
         })
     }
 
-    /// Record a job's run; `next_run` None ends a one-shot job.
-    pub fn job_ran(&self, id: &str, status: &str, next_run: Option<&str>) -> Result<()> {
+    /// Record a firing and advance its schedule only if the snapshot is current.
+    pub fn job_ran(
+        &self,
+        job: &formless_protocol::JobInfo,
+        status: &str,
+        next_run: Option<&str>,
+    ) -> Result<()> {
         self.ex(
-            "UPDATE jobs SET last_run=?2, last_status=?3, next_run=?4,
-               enabled=CASE WHEN ?4 IS NULL THEN 0 ELSE enabled END WHERE id=?1",
-            params![id, now(), status, next_run],
+            "UPDATE jobs SET last_run=?2, last_status=?3,
+               next_run=CASE WHEN cron IS ?4 AND next_run IS ?5 THEN ?6 ELSE next_run END,
+               enabled=CASE WHEN cron IS ?4 AND next_run IS ?5 AND ?6 IS NULL THEN 0 ELSE enabled END
+             WHERE id=?1",
+            params![job.id, now(), status, job.cron, job.next_run, next_run],
         )?;
         Ok(())
     }
