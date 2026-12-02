@@ -389,6 +389,69 @@ fn config_edit_warns_about_unknown_config_keys() {
         .contains("modle = \"fixture\""));
 }
 
+#[cfg(unix)]
+#[test]
+fn config_edit_rejects_invalid_values_without_changing_configuration() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let original = std::fs::read(f.paths.config_file()).unwrap();
+    let editor = f.root.join("editor.sh");
+    std::fs::write(
+        &editor,
+        "#!/bin/sh\nprintf '%s\\n' '[limits]' 'daily_usd = -1' > \"$1\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let argv = ["formless", "--profile", "p", "config", "edit"];
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args([
+        "--exact",
+        "cli_doctor_tests::config_edit_child_fixture",
+        "--ignored",
+        "--nocapture",
+    ]);
+    for (key, _) in std::env::vars_os() {
+        let key_text = key.to_string_lossy().to_ascii_uppercase();
+        if [
+            "FORMLESS_",
+            "OPENAI_",
+            "ANTHROPIC_",
+            "GROK_",
+            "GOOGLE_",
+            "GEMINI_",
+        ]
+        .iter()
+        .any(|prefix| key_text.starts_with(prefix))
+            || key_text.contains("API_KEY")
+            || key_text.contains("OAUTH")
+        {
+            command.env_remove(key);
+        }
+    }
+    let output = command
+        .current_dir(&f.root)
+        .env("FORMLESS_DATA_DIR", f.root.join("d"))
+        .env("FORMLESS_CONFIG_DIR", f.root.join("c"))
+        .env(
+            "FORMLESS_TEST_CONFIG_EDIT_ARGS",
+            serde_json::to_string(&argv).unwrap(),
+        )
+        .env("EDITOR", &editor)
+        .env_remove("VISUAL")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("config.toml is invalid"), "{stderr}");
+    assert!(stderr.contains("limits.daily_usd"), "{stderr}");
+    assert!(stderr.contains("found -1"), "{stderr}");
+    assert_eq!(std::fs::read(f.paths.config_file()).unwrap(), original);
+}
+
 #[test]
 fn daemon_startup_logs_unknown_config_keys() {
     let output = Command::new(std::env::current_exe().unwrap())
