@@ -176,7 +176,6 @@ async fn text_pages_preserve_both_reader_shapes_defaults_caps_and_grep() {
         b"".as_slice(),
         b"ASCII\r\nlast\n",
         "ไทย 日本語 e\u{301} 🦀".as_bytes(),
-        b"a\xffb\xf0\x9f\x92",
     ] {
         std::fs::write(&file, bytes).unwrap();
         let id = f.record(&file, bytes.len() as i64, Some(&f.session));
@@ -231,6 +230,14 @@ async fn text_pages_preserve_both_reader_shapes_defaults_caps_and_grep() {
         assert_eq!(empty_grep["text"], text.as_ref());
         assert!(empty_grep.get("matches").is_none());
     }
+    let invalid_utf8 = b"a\xffb\xf0\x9f\x92";
+    std::fs::write(&file, invalid_utf8).unwrap();
+    let id = f.record(&file, invalid_utf8.len() as i64, Some(&f.session));
+    assert!(f
+        .daemon()
+        .read_artifact_impl(&f.session, &json!({"id":id}))
+        .is_err());
+
     let source = "NeedLE\r\nİSTANBUL\nΟΣ\nος\n日本語\n".to_string()
         + &"Needle🦀".repeat(600)
         + "\n"
@@ -1206,4 +1213,14 @@ fn office_attachment_artifacts_read_as_document_text_and_binary_spreadsheets_war
         .read_artifact_impl(&f.session, &json!({"id":id}))
         .unwrap_err();
     assert!(format!("{error:#}").contains("only the attachment name and size"));
+
+    let path = f.paths.data_dir.join("artifacts/control-bytes.pdf");
+    let pdf = b"%PDF-1.7\n1 0 obj\n\x00\x01\x02binary\n%%EOF";
+    std::fs::write(&path, pdf).unwrap();
+    let id = f.record(&path, pdf.len() as i64, Some(&f.session));
+    let error = f
+        .daemon()
+        .read_artifact_impl(&f.session, &json!({"id":id}))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("cannot extract binary MIME type"));
 }

@@ -14779,6 +14779,22 @@ impl Daemon {
         let text = match crate::office_documents::extract(name, &source)? {
             Some(text) => text,
             None => {
+                if !is_text_content(&source) {
+                    if let Some(warning) = attachment_read_warning(&mime) {
+                        return Err(anyhow!(
+                            "read_artifact cannot extract text from this attachment. {warning}"
+                        ));
+                    }
+                    return Err(anyhow!(
+                        "read_artifact cannot extract binary MIME type {mime} as text"
+                    ));
+                }
+                if mime == "application/pdf" || mime.starts_with("audio/") || is_raster_image(&mime)
+                {
+                    return Err(anyhow!(
+                        "read_artifact has no text extractor for provider-native binary type {mime}"
+                    ));
+                }
                 if let Some(warning) = attachment_read_warning(&mime) {
                     return Err(anyhow!(
                         "read_artifact cannot extract text from this attachment. {warning}"
