@@ -1870,6 +1870,27 @@ mod job_info_schedule_compat_tests {
     }
 }
 
+#[cfg(test)]
+mod update_job_schedule_wire_tests {
+    use super::Request;
+
+    #[test]
+    fn update_job_schedule_request_round_trips() {
+        let wire = serde_json::json!({
+            "type":"update_job_schedule",
+            "id":"job-42",
+            "schedule":"every weekday at 9am"
+        });
+        let request = Request::UpdateJobSchedule {
+            id: "job-42".into(),
+            schedule: "every weekday at 9am".into(),
+        };
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        let decoded: Request = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+    }
+}
+
 /// One firing of a job (SPEC §9.7).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct JobRunInfo {

@@ -3908,6 +3908,11 @@ refresh a cache, nightly cleanup.
     or monthly job can be changed with `formless jobs edit-schedule ID
     SCHEDULE`; the original schedule text remains on `JobInfo.schedule_text`
     and is shown alongside cron in the CLI job list.
+    `UpdateJobSchedule {id, schedule}` accepts the same cron or natural-language
+    syntax for an existing recurring job, updates its `schedule_text`, cron and
+    `next_run`, and returns the updated `JobInfo`. Invalid schedules and missing
+    or one-shot job IDs return an error without changing the job; the CLI
+    previews and confirms before sending this request.
     Minute and hour intervals must divide 60 minutes or 24 hours evenly;
     minute intervals restart at minute 0 each hour, 60 minutes means hourly
     at minute 0, and other hour intervals shorter than 24 hours are anchored
