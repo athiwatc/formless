@@ -45,7 +45,7 @@ def theme(page, value):
     page.evaluate("v=>{const el=document.querySelector('#theme');el.value=v;el.dispatchEvent(new Event('change',{bubbles:true}));}", value)
 
 def open_page(browser, url, loader=None, fake=False):
-    context = browser.new_context(viewport={'width':1000,'height':700}, color_scheme='dark', accept_downloads=True)
+    context = browser.new_context(viewport={'width':1000,'height':700}, color_scheme='dark', accept_downloads=True, service_workers='block')
     context.route('**/app.js*', expose)
     if loader:
         context.route('**/vendor/mermaid.min.js*', loader)
