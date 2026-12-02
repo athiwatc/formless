@@ -212,6 +212,11 @@ Chromium and the same supported Playwright WebKit runtime. The check separates
 native browser resizing and touch input from simulated visual-viewport/keyboard
 geometry. Simulations are not physical iOS/Android keyboard or device evidence.
 
+Phone touch targets, drawer swipes, message long-press, and keyboard/mouse
+regressions run with `python relay/web-touch.browser-test.py`. It uses local
+disposable fixtures in Chromium; its mobile viewport and touch input emulation
+do not replace a physical-device test.
+
 Live reduced-motion settings and OS preference changes run in Chromium and
 WebKit with `python relay/web-motion.browser-test.py /tmp/formless-motion-check`.
 It checks repeated settings events, animation/transition restoration, static
