@@ -251,12 +251,12 @@ try:
           document.querySelector('.body').append(probe);
           __touch814.openSidebar();
         }""")
-        check(desktop.evaluate("!matchMedia('(max-width: 51.25rem)').matches && parseFloat(getComputedStyle(document.documentElement).fontSize) >= 30 && getComputedStyle(document.querySelector('#sidebar')).position === 'absolute'),
+        check(desktop.evaluate("""!matchMedia('(max-width: 51.25rem)').matches && parseFloat(getComputedStyle(document.documentElement).fontSize) >= 30 && getComputedStyle(document.querySelector('#sidebar')).position === 'absolute'"""),
               "200% reading size selects the container-query drawer outside the viewport breakpoint")
         check(desktop.locator("#sidebar-scrim").is_visible(), "enlarged-text drawer displays its scrim")
         probe = desktop.locator("#scrim-underlay-probe").bounding_box()
         desktop.mouse.click(probe["x"] + probe["width"] / 2, probe["y"] + probe["height"] / 2)
-        check(desktop.evaluate("document.querySelector('#menu-btn').getAttribute('aria-expanded') === 'false' && !document.querySelector('#scrim-underlay-probe').dataset.clicked"),
+        check(desktop.evaluate("""document.querySelector('#menu-btn').getAttribute('aria-expanded') === 'false' && !document.querySelector('#scrim-underlay-probe').dataset.clicked"""),
               "enlarged-text scrim closes drawer without clicks reaching content behind it")
         check(not desktop_errors, "enlarged-text drawer produces no page errors: " + repr(desktop_errors))
         desktop_context.close()
