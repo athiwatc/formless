@@ -5574,7 +5574,14 @@ impl Daemon {
                     .iter()
                     .map(|error| json!({"source": error.source, "message": error.message}))
                     .collect::<Vec<_>>();
-                Ok(json!({"candidates": list, "errors": errors}))
+                let searched = scan
+                    .searched
+                    .iter()
+                    .map(|(source, file)| {
+                        json!({"source": source, "file": file.display().to_string()})
+                    })
+                    .collect::<Vec<_>>();
+                Ok(json!({"candidates": list, "errors": errors, "searched": searched}))
             }
             Request::ListSubagents { session_id } => Ok(serde_json::to_value(
                 self.with_reader(|st| st.list_subagents(&session_id))?,

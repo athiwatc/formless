@@ -1717,6 +1717,48 @@ test('import dialog discloses plaintext storage and sends only a reference plus 
   }
 });
 
+test('import dialog uses the current Session cwd and reports searched locations when empty', async () => {
+  let request, table;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; },
+    act: async req => {
+      request = req;
+      return {
+        candidates: [],
+        errors: [{ source: 'Cursor (project)', message: 'could not read /synthetic/other/.cursor/mcp.json' }],
+        searched: [{ source: 'Cursor (project)', file: '/synthetic/other/.cursor/mcp.json' }],
+      };
+    },
+  });
+  c.S.sessions = [
+    { id: 'A', cwd: '/synthetic/project' },
+    { id: 'B', cwd: '/synthetic/other' },
+  ];
+  c.S.current = 'B';
+  await c.showMcpImport();
+  assert.equal(request.cwd, '/synthetic/other');
+  assert.match(plainText(table), /no MCP servers found/);
+  assert.match(plainText(table), /Searched: Cursor \(project\): \/synthetic\/other\/\.cursor\/mcp\.json/);
+  assert.match(plainText(table), /could not read \/synthetic\/other\/\.cursor\/mcp\.json/);
+});
+
+test('import dialog notes searched locations when empty without source errors', async () => {
+  const notes = [];
+  const c = setup(['showMcpImport'], {
+    note: text => notes.push(text),
+    act: async () => ({
+      candidates: [],
+      errors: [],
+      searched: [{ source: 'Cursor', file: '/synthetic/home/.cursor/mcp.json' }],
+    }),
+  });
+  await c.showMcpImport();
+  assert.deepEqual(notes, [
+    'no MCP servers found. Searched: Cursor: /synthetic/home/.cursor/mcp.json',
+  ]);
+});
+
 test('import dialog reports source errors and requires explicit confirmation for unresolved placeholders', async () => {
   let table, imported;
   const c = setup(['showMcpImport'], {

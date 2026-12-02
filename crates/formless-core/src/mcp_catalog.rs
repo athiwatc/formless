@@ -667,6 +667,7 @@ pub struct SourceProblem {
 pub struct CandidateScan {
     pub candidates: Vec<Candidate>,
     pub errors: Vec<SourceProblem>,
+    pub searched: Vec<(String, PathBuf)>,
 }
 
 /// Config files other apps keep MCP servers in: Claude Desktop, Cursor
@@ -752,7 +753,11 @@ pub fn candidates(files: &[(String, PathBuf)], workspace_folder: Option<&Path>) 
         }
         candidate.name = name;
     }
-    CandidateScan { candidates, errors }
+    CandidateScan {
+        candidates,
+        errors,
+        searched: files.to_vec(),
+    }
 }
 
 /// One server entry in the common JSON shape: `{command, args, env, cwd}`
@@ -1059,16 +1064,15 @@ mod tests {
         .unwrap();
         let workspace = dir.join("workspace");
         std::fs::create_dir_all(&workspace).unwrap();
-        let got = candidates(
-            &[
-                ("Claude Desktop".into(), claude),
-                ("VS Code (project)".into(), vscode),
-                ("Cursor".into(), dir.join("missing.json")),
-            ],
-            Some(&workspace),
-        );
+        let searched = vec![
+            ("Claude Desktop".into(), claude),
+            ("VS Code (project)".into(), vscode),
+            ("Cursor".into(), dir.join("missing.json")),
+        ];
+        let got = candidates(&searched, Some(&workspace));
         assert_eq!(got.candidates.len(), 3);
         assert_eq!(got.errors.len(), 1);
+        assert_eq!(got.searched, searched);
         let files = got.candidates.iter().find(|c| c.name == "files").unwrap();
         assert_eq!(files.server.args, ["-y", "@x/fs", "/tmp"]);
         assert_eq!(files.server.env.get("A").map(String::as_str), Some("1"));

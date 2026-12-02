@@ -2703,13 +2703,14 @@ None ship by default (principle 1).
   metrics kept), `RestartMcpServer`, and the `McpServersChanged` event.
   CLI: `formless mcp add NAME -- CMD [ARGS]` / `add NAME --url URL
   [--header K=V]`, `remove`, `list` (state, tool count, last error),
-  `test`, `login`, `logout`; TUI `/mcp` (and `/mcp restart NAME`); the web
-  Settings view lists servers with Restart/Remove.
+  `test`, `login`, `logout`; TUI `/mcp` (and `/mcp restart NAME`); plain mode
+  lists MCP commands in `/help` and rejects `/mcp*` instead of forwarding them
+  to the model; the web Settings view lists servers with Restart/Remove.
 - **State and logs.** `McpServerInfo.state` is `disabled`, `ready`
   (running), `idle` (starts on first use), `failed` (the last start or
   call failed) or `auth needed` (the error is a 401 / missing login).
   `McpServerLog {name, lines?}` returns the end of the server's stderr
-  log (`formless mcp log NAME`, TUI `/mcp log NAME` in the pager, web Log
+  log (`formless mcp log NAME [--json]`, TUI `/mcp log NAME` in the pager, web Log
   button); the web shows Login (the `formless mcp login` command) for
   `auth needed`.
 - **Turning tools off.** `ListMcpTools {name}` lists a server's tools with
@@ -2717,7 +2718,7 @@ None ship by default (principle 1).
   (definition JSON ÷ 4), plus the total for the enabled ones.
   `SetMcpToolEnabled {name, tool, enabled}` edits `disabled_tools`, and the
   re-sync retires (or brings back) the registry Tool. CLI `formless mcp
-  tools NAME` / `mcp tool NAME TOOL --on|--off`; TUI `/mcp tools NAME`,
+  tools NAME [--json]` / `mcp tool NAME TOOL --on|--off [--json]`; TUI `/mcp tools NAME`,
   `/mcp tool NAME TOOL on|off`; web Tools dialog with checkboxes.
 - **Catalog safety.** Every packaged stdio entry pins an exact npm/PyPI version.
   Catalog lists and Add review show its command/URL and warn that stdio entries
@@ -2753,7 +2754,8 @@ None ship by default (principle 1).
   placeholders (e.g. `path`) and adds it like `AddMcpServer`, reporting the
   environment variables it needs and whether it needs `formless mcp
   login`. CLI `formless mcp catalog` and `formless mcp add ID [--param
-  k=v]` (no command or URL means a catalog id); TUI `/mcp catalog`, `/mcp
+  k=v]` (no command or URL means a catalog id); `mcp catalog --json` returns
+  the daemon's catalog value unchanged; TUI `/mcp catalog`, `/mcp
   add ID [k=v]`; web Catalog dialog. Nothing is added without the user
   choosing it.
   Secret parameters use a masked terminal/form input or CLI `--param-env
@@ -2766,10 +2768,17 @@ None ship by default (principle 1).
   project's `.cursor/mcp.json` and `.vscode/mcp.json` (comments allowed),
   and returns each server with its source, command or URL, env names and
   any `${…}` placeholder values it could not import, flagged when a
-  server of that name exists. Candidate JSON never contains env/header values.
+  server of that name exists. Candidate JSON never contains env/header values;
+  it includes each searched source and config path, including when there are
+  no candidates.
   Adding uses a ten-minute opaque daemon-side candidate reference, re-reading
   its source file and original name and rejecting changes since review.
-  Clients disclose each env/header key with a value and explain plaintext
+  The web Import dialog passes the current Session's working directory and
+  displays searched source paths when there are no candidates.
+  CLI `formless mcp import --json` returns the daemon candidate result as a
+  list-only dry run. CLI `mcp log`, `mcp tools` and `mcp tool` also accept
+  `--json` and preserve their daemon values. Clients disclose each env/header
+  key with a value and explain plaintext
   `config.toml` storage; skipping values is the default and leaves env names
   available for manual setup. CLI `formless mcp import [--yes] [--copy-secrets]`
   shows this notice even with `--yes`; TUI `/mcp import NAME [--copy-secrets]`

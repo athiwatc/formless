@@ -8553,11 +8553,18 @@
   // Servers configured in Claude Desktop, Cursor or VS Code (SPEC §7.9).
   async function showMcpImport() {
     const trigger = document.activeElement;
-    const list = await act({ type: "mcp_import_candidates", cwd: null });
+    const session = S.sessions.find((s) => s.id === S.current);
+    const list = await act({ type: "mcp_import_candidates", cwd: (session && session.cwd) || null });
     if (!list) return;
     const candidates = list.candidates || [];
     const errors = list.errors || [];
-    if (!candidates.length && !errors.length) return note("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
+    const searched = (Array.isArray(list.searched) ? list.searched : [])
+      .map((location) => location.file ? location.source + ": " + location.file : location.source)
+      .join(", ");
+    const emptyText = searched
+      ? "no MCP servers found. Searched: " + searched
+      : "no MCP servers found in Claude Desktop, Cursor or VS Code configs";
+    if (!candidates.length && !errors.length) return note(emptyText);
     const rows = candidates.map((c) => h("tr", null,
       h("td", null, h("strong", null, c.name), h("div", { class: "muted" }, "from " + c.source), h("div", null, h("code", null, c.target)),
         c.unresolved.length ? h("div", { class: "error" }, "Unresolved placeholders (may prevent this server from working): " + c.unresolved.join(", ")) : null),
@@ -8577,6 +8584,7 @@
       } }, "Add"))));
     modal("Import MCP servers", h("div", null,
       h("p", { class: "muted" }, "Check each command before adding it: it runs on the daemon's machine."),
+      rows.length ? null : h("p", { class: "muted" }, emptyText),
       ...errors.map(error => h("p", { class: "error" }, error.source + ": " + error.message)),
       rows.length ? h("table", { class: "table" }, h("tbody", null, rows)) : null), { trigger });
   }

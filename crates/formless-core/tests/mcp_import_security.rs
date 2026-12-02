@@ -6,8 +6,13 @@ use formless_protocol::Request;
 use serde_json::{json, Value};
 use std::sync::Arc;
 
-fn fixture(_env: &credential_env::EnvGuard) -> (Paths, Arc<Daemon>, std::path::PathBuf) {
+fn fixture(env: &credential_env::EnvGuard) -> (Paths, Arc<Daemon>, std::path::PathBuf) {
     let base = std::env::temp_dir().join(format!("fl-mcp-review-{}", uuid::Uuid::new_v4()));
+    let home = base.join("home");
+    std::fs::create_dir_all(&home).unwrap();
+    env.set("HOME", &home);
+    env.set("USERPROFILE", &home);
+    env.set("APPDATA", base.join("appdata"));
     let paths = Paths::from_dirs(base.join("d"), base.join("c")).unwrap();
     let mut cfg = Config::default();
     cfg.naming.enabled = false;
@@ -43,6 +48,32 @@ async fn release(_env: &credential_env::EnvGuard, paths: &Paths, daemon: Arc<Dae
     .await
     .expect("MCP fixture tasks outlived isolation");
     let _ = std::fs::remove_dir_all(paths.data_dir.parent().unwrap());
+}
+
+#[tokio::test]
+async fn candidate_reply_reports_the_locations_searched() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, daemon, project) = fixture(&env);
+    let result = daemon
+        .handle(Request::McpImportCandidates {
+            cwd: Some(project.to_string_lossy().into_owned()),
+        })
+        .await
+        .unwrap();
+    let searched = result["searched"].as_array().unwrap();
+    assert_eq!(searched.len(), 4);
+    assert_eq!(searched[2]["source"], "Cursor (project)");
+    assert_eq!(
+        searched[2]["file"],
+        project.join(".cursor/mcp.json").display().to_string()
+    );
+    assert_eq!(searched[3]["source"], "VS Code (project)");
+    assert_eq!(
+        searched[3]["file"],
+        project.join(".vscode/mcp.json").display().to_string()
+    );
+    assert!(result["candidates"].as_array().unwrap().is_empty());
+    release(&env, &paths, daemon).await;
 }
 
 #[tokio::test]
