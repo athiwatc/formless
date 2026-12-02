@@ -86,7 +86,9 @@ permissions. Only `main` is supported for a manual release dry-run: it builds
 the full preview matrix and creates a draft release with generated notes and a
 unique dry-run tag. A dispatch on a version tag may run build and validation
 jobs, but creates no release and does not update Homebrew, AUR, winget or Docker
-registries. Dispatches on other refs are unsupported and publish nothing.
+registries. Dispatch runs also skip repository provenance attestations; main
+and version-tag pushes retain them.
+Dispatches on other refs are unsupported and publish nothing.
 Pushes to `main` still publish the normal prerelease; version-tag pushes still
 use the regular stable/prerelease pipeline.
 

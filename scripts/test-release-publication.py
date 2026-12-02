@@ -564,6 +564,13 @@ class ReleasePublication(unittest.TestCase):
         tag_step = main_job.split("- name: Tag the built commit without moving existing tags\n", 1)[1]
         tag_step_guard = re.search(r"(?m)^        if:\s*(.+)$", tag_step)
         self.assertIsNotNone(tag_step_guard)
+        main_attestation_step = main_job.split(
+            "- name: Attest main release assets\n", 1
+        )[1].split(
+            "\n      - name: Tag the built commit without moving existing tags", 1
+        )[0]
+        main_attestation_guard = re.search(r"(?m)^        if:\s*(.+)$", main_attestation_step)
+        self.assertIsNotNone(main_attestation_guard)
         tag_payload = {
             name: release_input(name, main_job)
             for name in ("tag_name", "target_commitish", "draft", "generate_release_notes")
@@ -621,6 +628,10 @@ class ReleasePublication(unittest.TestCase):
                     tag_step_guard.group(1), context
                 )
                 self.assertEqual(tag_step_runnable, name == "push main")
+                main_attestation_runs = actual_routes["publish-main"] and evaluate_condition(
+                    main_attestation_guard.group(1), context
+                )
+                self.assertEqual(main_attestation_runs, name == "push main")
 
                 if ref == "refs/heads/main":
                     payload = {
