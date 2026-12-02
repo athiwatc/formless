@@ -14,6 +14,51 @@ fn subscribe(daemon: &Daemon) -> mpsc::Receiver<ServerMessage> {
     rx
 }
 
+fn refreshed_sessions(events: &mut mpsc::Receiver<ServerMessage>) -> Vec<String> {
+    let mut sessions = Vec::new();
+    while let Ok(message) = events.try_recv() {
+        if let ServerMessage::Event(Event::MessagesEdited {
+            session_id,
+            metadata_only: Some(true),
+        }) = message
+        {
+            sessions.push(session_id);
+        }
+    }
+    sessions.sort_unstable();
+    sessions
+}
+
+fn assert_attachment_expired(daemon: &Daemon, session_id: &str, attachment_id: &str) {
+    let messages = daemon
+        .with_reader(|st| Ok(st.list_messages(session_id)?))
+        .unwrap();
+    let message = messages
+        .iter()
+        .find(|message| {
+            let Some(raw) = message.meta.as_deref() else {
+                return false;
+            };
+            let Ok(meta) = serde_json::from_str::<Value>(raw) else {
+                return false;
+            };
+            meta["attachments"].as_array().is_some_and(|attachments| {
+                attachments
+                    .iter()
+                    .any(|attachment| attachment["id"] == attachment_id)
+            })
+        })
+        .unwrap_or_else(|| panic!("Session {session_id} has no attachment {attachment_id}"));
+    let meta: Value = serde_json::from_str(message.meta.as_deref().unwrap()).unwrap();
+    let attachment = meta["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|attachment| attachment["id"] == attachment_id)
+        .unwrap();
+    assert_eq!(attachment["expired"], true, "Session {session_id}");
+}
+
 #[cfg(unix)]
 #[path = "topic_orchestrator_tests.rs"]
 mod topic_orchestrator_tests;
@@ -266,41 +311,41 @@ async fn artifact_retention_refreshes_session_attachment_metadata() {
         )
         .unwrap();
 
+    let manual_file = f.paths.data_dir.join("artifacts/nested/manual-gc.bin");
+    std::fs::write(&manual_file, bytes).unwrap();
+    let manual_id = f.record(&manual_file, bytes.len() as i64, Some(&f.session));
+    f.reference_attachment(&f.session, &manual_id, "manual-gc.bin", bytes.len(), false);
+    rusqlite::Connection::open(f.paths.db_file())
+        .unwrap()
+        .execute(
+            "UPDATE artifacts SET created_at='2999-01-01T00:00:00Z' WHERE id=?1",
+            [&manual_id],
+        )
+        .unwrap();
+
+    let fork = f
+        .daemon()
+        .with_store(|st| Ok(st.fork_session(&f.session, None, None)?.unwrap()))
+        .unwrap();
+    let mut expected_sessions = vec![f.session.clone(), fork.id.clone()];
+    expected_sessions.sort_unstable();
+
     let mut cfg = Config::default().artifacts;
     cfg.max_age_days = 1;
     let collected = f.daemon().collect_retained_artifacts(&cfg).unwrap();
 
     assert_eq!(collected.files, 1);
     assert!(!file.exists());
-    let mut refreshed = false;
-    while let Ok(message) = events.try_recv() {
-        if matches!(
-            message,
-            ServerMessage::Event(Event::MessagesEdited {
-                session_id,
-                metadata_only: Some(true),
-            }) if session_id == f.session
-        ) {
-            refreshed = true;
-            break;
-        }
+    assert!(manual_file.exists());
+    assert_eq!(
+        refreshed_sessions(&mut events),
+        expected_sessions,
+        "hourly retention should refresh the owner and surviving fork"
+    );
+    for session_id in [&f.session, &fork.id] {
+        assert_attachment_expired(f.daemon(), session_id, &id);
     }
-    assert!(refreshed, "retention should refresh the affected Session");
-    let message = f
-        .daemon()
-        .with_reader(|st| Ok(st.list_messages(&f.session)?))
-        .unwrap()
-        .into_iter()
-        .find(|message| message.role == "user")
-        .unwrap();
-    let meta: Value = serde_json::from_str(message.meta.as_deref().unwrap()).unwrap();
-    assert_eq!(meta["attachments"][0]["expired"], true);
 
-    while events.try_recv().is_ok() {}
-    let manual_file = f.paths.data_dir.join("artifacts/nested/manual-gc.bin");
-    std::fs::write(&manual_file, bytes).unwrap();
-    let manual_id = f.record(&manual_file, bytes.len() as i64, Some(&f.session));
-    f.reference_attachment(&f.session, &manual_id, "manual-gc.bin", bytes.len(), false);
     rusqlite::Connection::open(f.paths.db_file())
         .unwrap()
         .execute(
@@ -315,30 +360,14 @@ async fn artifact_retention_refreshes_session_attachment_metadata() {
         .unwrap();
 
     assert!(!manual_file.exists());
-    let mut refreshed = false;
-    while let Ok(message) = events.try_recv() {
-        if matches!(
-            message,
-            ServerMessage::Event(Event::MessagesEdited {
-                session_id,
-                metadata_only: Some(true),
-            }) if session_id == f.session
-        ) {
-            refreshed = true;
-            break;
-        }
+    assert_eq!(
+        refreshed_sessions(&mut events),
+        expected_sessions,
+        "explicit GC should refresh the owner and surviving fork"
+    );
+    for session_id in [&f.session, &fork.id] {
+        assert_attachment_expired(f.daemon(), session_id, &manual_id);
     }
-    assert!(refreshed, "manual GC should refresh the affected Session");
-    let message = f
-        .daemon()
-        .with_reader(|st| Ok(st.list_messages(&f.session)?))
-        .unwrap()
-        .into_iter()
-        .rev()
-        .find(|message| message.role == "user")
-        .unwrap();
-    let meta: Value = serde_json::from_str(message.meta.as_deref().unwrap()).unwrap();
-    assert_eq!(meta["attachments"][0]["expired"], true);
 }
 
 #[test]
