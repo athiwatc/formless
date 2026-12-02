@@ -4981,6 +4981,15 @@ enum RunOutput {
     JsonlEvents,
 }
 
+fn headless_progress_enabled(output: RunOutput, quiet: bool, stderr_is_terminal: bool) -> bool {
+    !quiet
+        && match output {
+            RunOutput::Text => true,
+            RunOutput::Final => stderr_is_terminal,
+            _ => false,
+        }
+}
+
 /// The `--attach` files as (name, bytes); a missing, unreadable or too
 /// large file is an error before anything runs.
 fn read_attachments(paths: &[std::path::PathBuf]) -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -5120,12 +5129,7 @@ fn run_headless(
     let mut live_feedback = formless_tui::plain::LiveFeedback::default();
     let mut event_output = Vec::new();
     let mut target = cli_run_identity::Target::default();
-    let progress = !quiet
-        && match output {
-            RunOutput::Text => true,
-            RunOutput::Final => std::io::stderr().is_terminal(),
-            _ => false,
-        };
+    let progress = headless_progress_enabled(output, quiet, std::io::stderr().is_terminal());
     let interactive = matches!(output, RunOutput::Text | RunOutput::Final);
     let mut final_answer: Option<String> = None;
     let mut validated_result: Option<Value> = None;
@@ -9968,6 +9972,40 @@ mod cli_doctor_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn headless_progress_is_quiet_and_json_safe() {
+        assert!(super::headless_progress_enabled(
+            super::RunOutput::Text,
+            false,
+            false
+        ));
+        assert!(super::headless_progress_enabled(
+            super::RunOutput::Final,
+            false,
+            true
+        ));
+        assert!(!super::headless_progress_enabled(
+            super::RunOutput::Text,
+            true,
+            true
+        ));
+        assert!(!super::headless_progress_enabled(
+            super::RunOutput::Final,
+            false,
+            false
+        ));
+        assert!(!super::headless_progress_enabled(
+            super::RunOutput::Json,
+            false,
+            true
+        ));
+        assert!(!super::headless_progress_enabled(
+            super::RunOutput::JsonlEvents,
+            false,
+            true
+        ));
+    }
+
     #[test]
     fn automatic_auth_browser_failure_withholds_authorization_url() {
         let url = "https://provider.example/authorize?state=fixture-secret&client_id=fixture";

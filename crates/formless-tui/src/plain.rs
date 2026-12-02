@@ -75,6 +75,41 @@ pub(super) fn progress_diagnostic(fraction: Option<f64>, label: Option<&str>) ->
     )
 }
 
+fn retry_announcement(reason: &str, wait_secs: u64, attempt: u32, max_attempts: u32) -> String {
+    let reason = display_text(reason.trim());
+    let mut chars = reason.chars();
+    let reason = if let Some(first) = chars.next() {
+        let mut sentence = first.to_uppercase().collect::<String>();
+        sentence.push_str(chars.as_str());
+        sentence
+    } else {
+        "Provider error".into()
+    };
+    let reason = if reason
+        .chars()
+        .last()
+        .is_some_and(|c| matches!(c, '.' | '!' | '?'))
+    {
+        reason
+    } else {
+        format!("{reason}.")
+    };
+    let wait = if wait_secs == 1 {
+        "1 second".to_string()
+    } else {
+        format!("{wait_secs} seconds")
+    };
+    format!("{reason} Retrying in {wait}, attempt {attempt} of {max_attempts}. /stop gives up.")
+}
+
+fn queued_count_text(count: usize) -> String {
+    match count {
+        0 => "no messages waiting".into(),
+        1 => "1 message waiting".into(),
+        n => format!("{n} messages waiting"),
+    }
+}
+
 /// Stateful, bounded feedback shared with headless stderr. Legacy progress
 /// without an invocation ID cannot safely distinguish concurrent calls.
 #[derive(Default)]
@@ -147,6 +182,18 @@ impl LiveFeedback {
                     }
                 ))
             }
+            Event::ProviderRetrying {
+                reason,
+                wait_secs,
+                attempt,
+                max_attempts,
+                ..
+            } => Some(retry_announcement(
+                reason,
+                *wait_secs,
+                *attempt,
+                *max_attempts,
+            )),
             Event::PlanUpdated {
                 items, plan_state, ..
             } => Some(plan_text(items, plan_state.as_ref())),
@@ -886,6 +933,22 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
             "{}Note: the model has sent nothing for {idle_secs} s. /stop stops the Run.",
             end_stream(streaming)
         ),
+        Event::ProviderRetrying {
+            reason,
+            wait_secs,
+            attempt,
+            max_attempts,
+            ..
+        } => format!(
+            "{}{}",
+            end_stream(streaming),
+            retry_announcement(reason, *wait_secs, *attempt, *max_attempts)
+        ),
+        Event::QueueChanged { queued, .. } => format!(
+            "{}Queue changed: {}.",
+            end_stream(streaming),
+            queued_count_text(queued.len())
+        ),
         Event::InvocationStalled {
             tool_name,
             last_fraction,
@@ -906,6 +969,84 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
         // usage, settings and subscription chatter stay out of line mode.
         // A new event lands here by default: decide whether it belongs.
         _ => return None,
+    })
+}
+
+const PLAIN_CONTROL_HELP: &str = "Run controls: /retry [--model MODEL], /limit N|off, /good [comment], /bad [comment], /unrate and /queue (list queued messages). Enter on an empty line resumes a paused Run.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum PlainCommand {
+    Retry {
+        model: Option<String>,
+    },
+    Limit {
+        max_steps: Option<u32>,
+    },
+    Rate {
+        rating: String,
+        comment: Option<String>,
+    },
+    Queue,
+}
+
+fn parse_plain_command(text: &str) -> Option<Result<PlainCommand, &'static str>> {
+    let boundary = text.find(char::is_whitespace).unwrap_or(text.len());
+    let (name, raw_args) = text.split_at(boundary);
+    let args = raw_args.trim();
+    match name {
+        "/retry" => {
+            let mut words = args.split_whitespace();
+            let model = match (words.next(), words.next(), words.next()) {
+                (None, None, None) => None,
+                (Some("--model"), Some(model), None) => Some(model.to_string()),
+                _ => return Some(Err("usage: /retry [--model MODEL]")),
+            };
+            Some(Ok(PlainCommand::Retry { model }))
+        }
+        "/limit" => {
+            let max_steps = match args {
+                "off" | "none" | "0" => None,
+                "" => return Some(Err("usage: /limit N (steps) or /limit off")),
+                n => match n.parse::<u32>() {
+                    Ok(n) => Some(n),
+                    Err(_) => return Some(Err("usage: /limit N (steps) or /limit off")),
+                },
+            };
+            Some(Ok(PlainCommand::Limit { max_steps }))
+        }
+        "/good" | "/bad" | "/unrate" => Some(Ok(PlainCommand::Rate {
+            rating: match name {
+                "/good" => "good",
+                "/bad" => "bad",
+                _ => "",
+            }
+            .into(),
+            comment: (!args.is_empty()).then(|| args.to_string()),
+        })),
+        "/queue" if args.is_empty() => Some(Ok(PlainCommand::Queue)),
+        "/queue" => Some(Err("usage: /queue (lists queued messages in plain mode)")),
+        _ => None,
+    }
+}
+
+fn queue_result_lines(result: &serde_json::Value) -> Result<Vec<String>> {
+    let queued: Vec<QueuedMessage> = serde_json::from_value(result["queued_items"].clone())?;
+    if queued.is_empty() {
+        return Ok(vec!["Queue: no messages waiting.".into()]);
+    }
+    let mut lines = vec![format!("Queue: {}.", queued_count_text(queued.len()))];
+    lines.extend(
+        queued
+            .iter()
+            .enumerate()
+            .map(|(i, item)| format!("{}. {}", i + 1, display_text(&item.content))),
+    );
+    Ok(lines)
+}
+
+fn empty_line_resume(session_id: &str, running: bool, unfinished: bool) -> Option<Request> {
+    (!running && unfinished).then(|| Request::ResumeRun {
+        session_id: session_id.to_string(),
     })
 }
 
@@ -1250,11 +1391,75 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             }
             Ok(None) => {}
         }
+        if let Some(command) = parse_plain_command(&text) {
+            match command {
+                Err(usage) => say(usage),
+                Ok(PlainCommand::Retry { model }) => {
+                    match wait(client.send(Request::RetryRun {
+                        session_id: session.id.clone(),
+                        expected_run_id: None,
+                        model,
+                        keep_original: true,
+                    })) {
+                        Ok(_) => say("Retry started."),
+                        Err(error) => say(&format!("Retry: {error}")),
+                    }
+                }
+                Ok(PlainCommand::Limit { max_steps }) => {
+                    match wait(client.send(Request::SetStepLimit {
+                        session_id: session.id.clone(),
+                        max_steps,
+                    })) {
+                        Ok(result) if result["max_steps"].is_number() => say(&format!(
+                            "Step limit set to {} steps.",
+                            result["max_steps"].as_u64().unwrap_or_default()
+                        )),
+                        Ok(_) => say("Step limit cleared."),
+                        Err(error) => say(&format!("Step limit: {error}")),
+                    }
+                }
+                Ok(PlainCommand::Rate { rating, comment }) => {
+                    match wait(client.send(Request::RateRun {
+                        session_id: session.id.clone(),
+                        run_id: None,
+                        rating: rating.clone(),
+                        comment,
+                    })) {
+                        Ok(_) if rating == "good" => {
+                            say("Rated the last answer 👍; /unrate clears it.")
+                        }
+                        Ok(_) if rating == "bad" => {
+                            say("Rated the last answer 👎; /unrate clears it.")
+                        }
+                        Ok(_) => say("Rating cleared."),
+                        Err(error) => say(&format!("Rating: {error}")),
+                    }
+                }
+                Ok(PlainCommand::Queue) => {
+                    match wait(client.send(Request::GetSession {
+                        id: session.id.clone(),
+                    }))
+                    .and_then(|result| queue_result_lines(&result))
+                    {
+                        Ok(lines) => lines.iter().for_each(|line| say(line)),
+                        Err(error) => say(&format!("Queue: {error}")),
+                    }
+                }
+            }
+            continue;
+        }
         match text.as_str() {
-            "" => {}
+            "" => {
+                if let Some(request) =
+                    empty_line_resume(&session.id, running, run_state.unfinished.is_some())
+                {
+                    client.send(request);
+                }
+            }
             "/quit" | "/exit" => break,
             "/help" => {
                 say("Commands: /new starts a Session, /sessions lists them, /switch N opens one, /stop stops the Run, /files [RUN] shows tracked changes, /rewind [PATH] attempts safe restoration, /recap shows the recorded recap, /docs [topic] gives the guides' addresses; /docs --text [topic] reads bundled Markdown, /quit exits (Runs keep going in the daemon). Anything else is sent as a message; to send text that starts with /, begin it with //.");
+                say(PLAIN_CONTROL_HELP);
                 for line in crate::user_commands_ui::help_lines(&templates) {
                     say(&line);
                 }
@@ -1400,6 +1605,125 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn retrying_event() -> Event {
+        serde_json::from_value(serde_json::json!({
+            "type": "provider_retrying",
+            "session_id": "s",
+            "run_id": "r",
+            "reason": "rate limited",
+            "wait_secs": 8,
+            "attempt": 2,
+            "max_attempts": 5,
+            "model": "fixture",
+            "retry_at_ms": 0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn retry_and_queue_events_are_announced_as_plain_sentences() {
+        let retry = retrying_event();
+        let expected = "Rate limited. Retrying in 8 seconds, attempt 2 of 5. /stop gives up.";
+        assert_eq!(
+            format_event(&retry, &mut false, "").as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            LiveFeedback::default().event(&retry).as_deref(),
+            Some(expected)
+        );
+
+        let mut streaming = true;
+        assert_eq!(
+            format_event(&retry, &mut streaming, "").as_deref(),
+            Some("\nRate limited. Retrying in 8 seconds, attempt 2 of 5. /stop gives up.")
+        );
+        assert!(!streaming);
+
+        let queue = Event::QueueChanged {
+            session_id: "s".into(),
+            queued: vec![QueuedMessage {
+                id: 1,
+                content: "queued".into(),
+                revision: Some(1),
+            }],
+        };
+        assert_eq!(
+            format_event(&queue, &mut false, "").as_deref(),
+            Some("Queue changed: 1 message waiting.")
+        );
+    }
+
+    #[test]
+    fn plain_retry_limit_rating_and_queue_commands_are_reserved() {
+        for (input, expected) in [
+            ("/retry", PlainCommand::Retry { model: None }),
+            (
+                "/retry --model fixture/model",
+                PlainCommand::Retry {
+                    model: Some("fixture/model".into()),
+                },
+            ),
+            ("/limit 4", PlainCommand::Limit { max_steps: Some(4) }),
+            ("/limit off", PlainCommand::Limit { max_steps: None }),
+            (
+                "/good helpful",
+                PlainCommand::Rate {
+                    rating: "good".into(),
+                    comment: Some("helpful".into()),
+                },
+            ),
+            (
+                "/bad",
+                PlainCommand::Rate {
+                    rating: "bad".into(),
+                    comment: None,
+                },
+            ),
+            (
+                "/unrate",
+                PlainCommand::Rate {
+                    rating: "".into(),
+                    comment: None,
+                },
+            ),
+            ("/queue", PlainCommand::Queue),
+        ] {
+            assert_eq!(parse_plain_command(input), Some(Ok(expected)), "{input}");
+        }
+        assert!(matches!(parse_plain_command("/retry other"), Some(Err(_))));
+        assert!(matches!(parse_plain_command("/queue rm 1"), Some(Err(_))));
+        assert!(parse_plain_command("/retryx").is_none());
+        assert!(parse_plain_command("//retry").is_none());
+        for command in ["/retry", "/limit", "/good", "/bad", "/unrate", "/queue"] {
+            assert!(PLAIN_CONTROL_HELP.contains(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn queue_command_lists_sanitized_message_text() {
+        let lines = queue_result_lines(&serde_json::json!({
+            "queued_items": [{"id": 1, "content": "line\n\u{001b}[31mred", "revision": 1}]
+        }))
+        .unwrap();
+        assert_eq!(lines[0], "Queue: 1 message waiting.");
+        assert_eq!(lines[1], "1. line\\n\\u{1b}[31mred");
+        assert_eq!(
+            queue_result_lines(&serde_json::json!({"queued_items": []})).unwrap(),
+            ["Queue: no messages waiting."]
+        );
+    }
+
+    #[test]
+    fn empty_enter_resumes_only_an_unfinished_idle_run() {
+        assert!(matches!(
+            empty_line_resume("s", false, true),
+            Some(Request::ResumeRun { session_id }) if session_id == "s"
+        ));
+        assert!(empty_line_resume("s", true, true).is_none());
+        assert!(empty_line_resume("s", false, false).is_none());
+    }
 
     fn progress(id: Option<&str>, fraction: f64) -> Event {
         Event::ToolProgress {
