@@ -1,0 +1,52 @@
+---
+source: crates/formless-tui/src/render_snapshots.rs
+expression: "format!(\"{buffer:?}\")"
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 48, height: 14 },
+    content: [
+        " Chat  Sessions  Tools  Metrics  Proposals ›    ",
+        "╭╭ Model ─────────────────────────────────────╮╮",
+        "││Filter   ▏                                  ││",
+        "││↑/↓ PgUp/PgDn Home/End · Ctrl+U clear · Ctrl││",
+        "││› fixture-fast  recent  32k ctx · tools     ││",
+        "││  fixture-long  128k ctx · vision · tools   ││",
+        "││                                            │█",
+        "││Effort   default (provider)  (Tab to change)│█",
+        "││Enter this Session                          │█",
+        "╰│Ctrl+Enter/Alt+Enter/Ctrl+D global default  │╯",
+        "╭│Ctrl+T test · Esc cancel                    │╮",
+        "│╰────────────────────────────────────────────╯│",
+        "╰──────────────────────────────────────────────╯",
+        " ● ready │ no session │ test-model   Enter send ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD | REVERSED,
+        x: 6, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 44, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 2, y: 2, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 11, y: 2, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 2, y: 3, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 46, y: 3, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 2, y: 4, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 16, y: 4, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 41, y: 4, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 16, y: 5, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 43, y: 5, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 2, y: 7, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 11, y: 7, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 29, y: 7, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 46, y: 7, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 2, y: 8, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 20, y: 8, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 2, y: 9, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 44, y: 9, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 2, y: 10, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 26, y: 10, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 8, y: 13, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 11, y: 13, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 21, y: 13, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 34, y: 13, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 37, y: 13, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+    ]
+}
