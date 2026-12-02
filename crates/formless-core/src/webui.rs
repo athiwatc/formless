@@ -37,7 +37,7 @@ const ICON_MASKABLE_512: &[u8] = include_bytes!("../../../relay/web/icon-maskabl
 
 /// Same policy as the hosted relay frontend (relay/worker.js).
 const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
-connect-src 'self' ws:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; \
+media-src blob:; connect-src 'self' ws:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; \
 frame-ancestors 'none'";
 
 const COOKIE: &str = "formless_session";

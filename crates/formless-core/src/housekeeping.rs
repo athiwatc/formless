@@ -215,12 +215,25 @@ fn usage_report(
 
 /// What `gc` would free (dry run) or freed: one row per kind.
 pub fn gc(paths: &Paths, store: &Store, cfg: &Config, dry_run: bool) -> Result<Value> {
+    gc_with_expiry_notifications(paths, store, cfg, dry_run, |_| {})
+}
+
+pub(crate) fn gc_with_expiry_notifications(
+    paths: &Paths,
+    store: &Store,
+    cfg: &Config,
+    dry_run: bool,
+    mut notify_expired: impl FnMut(String),
+) -> Result<Value> {
     let mut rows = Vec::new();
     // Artifacts past their retention.
     let (n, bytes) = if dry_run {
         crate::artifacts::gc_preview(store, &cfg.artifacts)?
     } else {
-        let c = crate::artifacts::gc(store, &cfg.artifacts)?;
+        let (c, sessions) = crate::artifacts::gc_with_expired_sessions(store, &cfg.artifacts)?;
+        for session_id in sessions {
+            notify_expired(session_id);
+        }
         (c.files, c.bytes)
     };
     // Files the database lost track of (#609).

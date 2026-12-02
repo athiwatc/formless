@@ -337,7 +337,7 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   c.flushOutbox = () => Promise.resolve();
   c.isRunning = () => false;
   c.sessionSeq = 0;
-  vm.runInContext([fn("sessionLoadNotice"), fn("renderHistory"), fn("renderAll"), asyncFn("openSession"), fn("onEvent")].join("\n"), c);
+  vm.runInContext([fn("sessionLoadNotice"), fn("releaseAttachmentObjectUrls"), fn("renderHistory"), fn("renderAll"), asyncFn("openSession"), fn("onEvent")].join("\n"), c);
   const snapshotAnchor = anchor => anchor && ({ top: anchor.top,
     candidates: Array.from(anchor.candidates, ({ id, block, offset }) => ({ id, block, offset })) });
   function record(phase) {
