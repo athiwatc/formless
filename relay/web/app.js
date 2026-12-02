@@ -11427,6 +11427,20 @@
   $("notes-btn").onclick = () => setActivityDrawer($("notes-panel").classList.contains("hidden"));
   $("notes-close").onclick = () => setActivityDrawer(false);
   // Attachments (SPEC §5.6): stored by the daemon, sent with the next message.
+  function attachmentReadWarning(attachment) {
+    if (attachment?.reference || attachment?.imported) return "";
+    if (typeof attachment?.warning === "string" && attachment.warning) return attachment.warning;
+    const mime = String(attachment?.mime || "application/octet-stream").toLowerCase();
+    const extension = String(attachment?.name || "").split(".").pop().toLowerCase();
+    if (mime === "application/octet-stream" && ["docx", "odt"].includes(extension)) return "";
+    const hasReader = mime.startsWith("text/") || [
+      "application/json", "application/xml", "application/pdf",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "application/vnd.oasis.opendocument.text", "image/svg+xml",
+      "image/png", "image/jpeg", "image/gif", "image/webp",
+    ].includes(mime) || mime.startsWith("audio/");
+    return hasReader ? "" : "The agent can see only the attachment name and size; this binary type has no text extractor.";
+  }
   const ATTACHMENT_IMAGE_MAX_DIMENSION = 1568;
   const ATTACHMENT_LARGE_FILE_BYTES = 10 * 1024 * 1024;
   function isImageAttachment(file) {
@@ -11631,6 +11645,7 @@
           if (S.current === sid) renderChips();
         });
         (S.chips[sid] = S.chips[sid] || []).push(attachment);
+        if (attachment.warning) note(file.name + ": " + attachment.warning);
         const retainedPreviewUrl = transfer.previewUrl;
         const previewKey = retainedPreviewUrl && attachmentPreviewKey(sid, attachment);
         if (previewKey) {
@@ -11661,7 +11676,7 @@
     if (!atts.length) return [];
     return [h("div", { class: "muted sent-from" }, ...atts.map((a) => h("span", { class: "tag attach-chip" },
       h("span", { class: "attach-icon" }, a.reference ? "↗" : (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
-      h("span", { class: "attach-name" }, a.name || "attachment", a.expired ? " · expired" : ""))))];
+      h("span", { class: "attach-name" }, a.name || "attachment", a.expired ? " · expired" : "", attachmentReadWarning(a) ? " · ⚠ name and size only" : ""))))];
   }
   /** The current Session's pending attachments, each removable (×). */
   function renderChips() {
@@ -11678,10 +11693,11 @@
       const previewUrl = uploading ? a.previewUrl : attachmentPreviewUrls.get(attachmentPreviewKey(S.current, a));
       const key = uploading ? a.id : a.id || a.path || a.name || "";
       const status = uploading ? (a.error ? "Failed: " + a.error : a.preparing ? "Preparing image" : a.waiting ? "Waiting to upload" : "Uploading " + a.progress + "%") : "";
-      return h("span", { class: "tag attach-chip" + (a.error ? " attach-chip-error" : ""), title: (a.mime || "file") + " · " + Math.max(1, Math.round(a.bytes / 1024)) + " KB" },
+      const warning = attachmentReadWarning(a);
+      return h("span", { class: "tag attach-chip" + (a.error ? " attach-chip-error" : ""), title: (a.mime || "file") + " · " + Math.max(1, Math.round(a.bytes / 1024)) + " KB" + (warning ? " · " + warning : "") },
         previewUrl ? h("img", { class: "attach-preview", src: previewUrl, alt: "", "aria-hidden": true, onerror: () => clearAttachmentPreview(sessionId, a, previewUrl) })
           : h("span", { class: "attach-icon" }, (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
-        h("span", { class: "attach-name" }, name),
+        h("span", { class: "attach-name" }, name, warning ? " · ⚠ name and size only" : ""),
         uploading ? h("span", { class: "attach-progress" + (a.error ? " attach-error" : ""), role: a.error ? "alert" : "status" }, status) : null,
         h("button", { class: "btn ghost small", type: "button", disabled: uploading && !a.error, "data-attachment-key": key, "aria-label": uploading && !a.error ? "Uploading " + name : "Remove " + name, onclick: async () => {
           const sid = S.current;

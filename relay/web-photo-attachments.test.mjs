@@ -149,7 +149,7 @@ test('pending image chips show thumbnails and per-file progress or failure', () 
     $: id => id === 'attach-chips' ? box : null,
     h: tree,
   });
-  vm.runInContext(fn('renderChips'), c);
+  vm.runInContext([fn('attachmentReadWarning'), fn('renderChips')].join('\n'), c);
   c.renderChips();
   assert.equal(children.length, 3);
   assert.equal(find(children[0], 'img').props.src, 'blob:stored');
@@ -158,6 +158,7 @@ test('pending image chips show thumbnails and per-file progress or failure', () 
   assert.equal(find(children[1], 'button').props.disabled, true);
   assert.match(textContent(children[2]), /Failed: Could not convert HEIC/);
   assert.equal(find(children[2], 'button').props.disabled, false);
+  assert.match(textContent(children[2]), /name and size only/);
 });
 
 test('failed image previews fall back to icons and revoke their object URLs', () => {
@@ -181,7 +182,7 @@ test('failed image previews fall back to icons and revoke their object URLs', ()
     $: id => id === 'attach-chips' ? box : null,
     h: tree,
   });
-  vm.runInContext([fn('clearAttachmentPreview'), fn('renderChips')].join('\n'), c);
+  vm.runInContext([fn('attachmentReadWarning'), fn('clearAttachmentPreview'), fn('renderChips')].join('\n'), c);
   c.renderChips();
   const storedImage = find(children[0], 'img');
   const pendingImage = find(children[1], 'img');
