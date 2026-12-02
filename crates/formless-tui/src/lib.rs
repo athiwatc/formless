@@ -19187,6 +19187,25 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                     d.capability_audit.evidence_unrecorded_invocations
                 )),
             ]));
+            if let Some(proposal) = &d.capability_audit.suggested_narrowing {
+                lines.push(Line::from(vec![
+                    label("narrower"),
+                    Span::raw(proposal.join(", ")),
+                ]));
+                lines.push(Line::from(vec![
+                    label("decision"),
+                    Span::raw("A accept/replay · R reject · I ignore; zero-regression replay required; network/MCP asks again"),
+                ]));
+            } else {
+                lines.push(Line::from(vec![
+                    label("narrower"),
+                    Span::raw(match d.capability_audit.suggestion_decision.as_deref() {
+                        Some("rejected") => "proposal rejected (remembered)",
+                        Some("dismissed") => "proposal ignored (remembered)",
+                        _ => "no supported proposal",
+                    }),
+                ]));
+            }
             for capability in &d.capability_audit.capabilities {
                 let status = if capability.unknown_invocations > 0 {
                     format!(
@@ -19218,25 +19237,6 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                         Span::raw(scope.clone()),
                     ]));
                 }
-            }
-            if let Some(proposal) = &d.capability_audit.suggested_narrowing {
-                lines.push(Line::from(vec![
-                    label("narrower"),
-                    Span::raw(proposal.join(", ")),
-                ]));
-                lines.push(Line::from(vec![
-                    label("decision"),
-                    Span::raw("A accept/replay · R reject · I ignore; zero-regression replay required; network/MCP asks again"),
-                ]));
-            } else {
-                lines.push(Line::from(vec![
-                    label("narrower"),
-                    Span::raw(match d.capability_audit.suggestion_decision.as_deref() {
-                        Some("rejected") => "proposal rejected (remembered)",
-                        Some("dismissed") => "proposal ignored (remembered)",
-                        _ => "no supported proposal",
-                    }),
-                ]));
             }
             if m.model_tokens_per_call.is_some() {
                 lines.push(Line::from(vec![
@@ -33884,6 +33884,42 @@ mod tests {
         assert!(screen.contains("fs:read:$input.root"), "{screen}");
         assert!(screen.contains("fs:read:/workspace"), "{screen}");
         assert!(screen.contains("unrecorded"), "{screen}");
+    }
+
+    #[test]
+    fn tool_detail_keeps_narrowing_proposal_visible_before_many_observed_scopes() {
+        let mut app = test_app();
+        let mut detail = description_fixture_detail();
+        detail.tool.capabilities = vec!["net:*.example.com".into()];
+        detail.capability_audit.capabilities = vec![formless_protocol::CapabilityAuditEntry {
+            declared: "net:*.example.com".into(),
+            declared_versions: vec![1],
+            exercised: (0..40)
+                .map(|index| format!("net:host{index}.example.com:443"))
+                .collect(),
+            eligible_invocations: 40,
+            exercised_invocations: 40,
+            unused_invocations: 0,
+            unknown_invocations: 0,
+        }];
+        detail.capability_audit.suggested_narrowing =
+            Some(vec!["fs:read:/workspace/reports".into()]);
+        app.tools = vec![detail.tool.clone()];
+        app.tool_detail = Some(detail);
+        app.view = View::Tools;
+
+        let screen = render(&mut app, 140, 24);
+        let proposal = screen
+            .find("fs:read:/workspace/reports")
+            .expect("narrowing proposal should be visible");
+        let decision = screen
+            .find("A accept/replay")
+            .expect("review actions should be visible");
+        let observed = screen
+            .find("net:host0.example.com:443")
+            .expect("the bounded observed-scope list should remain visible");
+        assert!(proposal < observed, "{screen}");
+        assert!(decision < observed, "{screen}");
     }
 
     #[test]
