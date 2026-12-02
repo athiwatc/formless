@@ -8658,8 +8658,7 @@ impl Daemon {
                     let started = std::time::Instant::now();
                     let (text, is_error, correction) = if skip {
                         (
-                            "skipped: the user chose not to run this call (step mode). \
-                             Continue without its result, or ask them."
+                            "skipped at the Step gate; this call was not run. Continue without its result."
                                 .to_string(),
                             true,
                             None,

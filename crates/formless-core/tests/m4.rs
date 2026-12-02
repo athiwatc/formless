@@ -3001,6 +3001,170 @@ async fn update_plan_is_stored_and_broadcast() {
     server.abort();
 }
 
+/// Step-mode waiters are released when the last capable connection changes
+/// its Session filter or disconnects.
+#[cfg(unix)]
+#[tokio::test]
+async fn losing_last_capable_step_subscription_resolves_live_waiter() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use formless_protocol::{Event, Request, SendMode, ServerMessage};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    _env.set("FORMLESS_API_KEY", "test-key");
+    let paths = temp_paths("m4-step-detach");
+    seed_sleeper(&paths);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/models",
+            get(|| async { Json(json!({"data": [{"id": "mock-1"}]})) }),
+        )
+        .route(
+            "/chat/completions",
+            post({
+                let calls = calls.clone();
+                move || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if matches!(n, 0 | 2) {
+                            sse_tool("step", "echo_fast", json!({"x": n}))
+                        } else {
+                            sse_text("done")
+                        }
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    write_cfg(&paths, &base, 30, false, 128_000);
+    let server = start_daemon(&paths).await;
+    let mut decider = Some(Client::connect(&paths).await);
+    let id = decider
+        .as_mut()
+        .unwrap()
+        .rpc(Request::CreateSession { name: None })
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let away_id = decider
+        .as_mut()
+        .unwrap()
+        .rpc(Request::CreateSession { name: None })
+        .await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    decider.as_mut().unwrap().subscribe_steps(&id).await;
+    let mut observer = Client::connect(&paths).await;
+    observer
+        .rpc(Request::Subscribe {
+            sessions: Some(vec![id.clone()]),
+            deltas: true,
+            client: Some("m4-observer".into()),
+            can_decide_steps: false,
+        })
+        .await;
+    decider
+        .as_mut()
+        .unwrap()
+        .rpc(Request::SetStepMode {
+            session_id: id.clone(),
+            on: true,
+        })
+        .await;
+
+    for run in 0..2 {
+        decider
+            .as_mut()
+            .unwrap()
+            .send(Request::SendMessage {
+                session_id: id.clone(),
+                content: "go".into(),
+                mode: SendMode::Send,
+                client_msg_id: None,
+            })
+            .await;
+        loop {
+            let line = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                decider.as_mut().unwrap().lines.next_line(),
+            )
+            .await
+            .expect("timed out waiting for StepPending")
+            .unwrap()
+            .expect("decider disconnected before StepPending");
+            if matches!(
+                serde_json::from_str::<ServerMessage>(&line),
+                Ok(ServerMessage::Event(Event::StepPending { .. }))
+            ) {
+                break;
+            }
+        }
+
+        if run == 0 {
+            decider
+                .as_mut()
+                .unwrap()
+                .rpc(Request::Subscribe {
+                    sessions: Some(vec![away_id.clone()]),
+                    deltas: true,
+                    client: Some("m4-step".into()),
+                    can_decide_steps: true,
+                })
+                .await;
+        } else {
+            drop(decider.take());
+        }
+
+        loop {
+            let line = tokio::time::timeout(
+                std::time::Duration::from_secs(30),
+                observer.lines.next_line(),
+            )
+            .await
+            .expect("timed out waiting for RunFinished")
+            .unwrap()
+            .expect("observer disconnected before RunFinished");
+            match serde_json::from_str::<ServerMessage>(&line) {
+                Ok(ServerMessage::Event(Event::RunFinished { status, .. })) => {
+                    assert_eq!(status, "completed");
+                    break;
+                }
+                Ok(ServerMessage::Event(Event::RunPaused { error, .. })) => {
+                    panic!("run paused: {error}");
+                }
+                _ => {}
+            }
+        }
+        let messages =
+            observer.rpc(Request::GetSession { id: id.clone() }).await["messages"].clone();
+        let skipped = messages
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|message| message["role"] == "tool")
+            .map(|message| message["content"].as_str().unwrap_or_default())
+            .collect::<Vec<_>>();
+        assert_eq!(skipped.len(), run + 1);
+        for content in skipped {
+            assert!(content.contains("Step gate"), "{content}");
+            assert!(!content.contains("user chose"), "{content}");
+        }
+
+        if run == 0 {
+            decider = Some(Client::connect(&paths).await);
+            decider.as_mut().unwrap().subscribe_steps(&id).await;
+        }
+    }
+    server.abort();
+}
+
 /// Step mode (SPEC §5.9): each call waits; an edit changes its
 /// arguments, a skip tells the model it did not run.
 #[cfg(unix)]
