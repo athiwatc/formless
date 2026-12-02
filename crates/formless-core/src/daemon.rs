@@ -5444,6 +5444,8 @@ impl Daemon {
             Request::ImportMcpCandidate {
                 candidate_id,
                 skip_secrets,
+                allow_unresolved,
+                replace,
             } => {
                 let candidate = self
                     .mcp_import_candidates
@@ -5452,20 +5454,25 @@ impl Daemon {
                     .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(600))
                     .map(|(_, c)| c.clone())
                     .context("candidate expired; list and review imports again")?;
-                let current = crate::mcp_catalog::candidates(&[(
-                    candidate.source.clone(),
-                    candidate.file.clone(),
-                )])
+                let mut current = crate::mcp_catalog::candidates(
+                    &[(candidate.source.clone(), candidate.file.clone())],
+                    candidate.workspace_folder.as_deref(),
+                )
+                .candidates
                 .into_iter()
                 .find(|c| c.original_name == candidate.original_name)
                 .context("candidate no longer exists; review imports again")?;
+                current.name = candidate.name.clone();
                 if current != candidate {
                     bail!("candidate changed; list and review imports again");
                 }
-                let name = current.name.clone();
-                if self.config()?.mcp.servers.contains_key(&name) {
-                    bail!("server already configured");
+                if !current.unresolved.is_empty() && !allow_unresolved {
+                    bail!(
+                        "unresolved placeholders require explicit confirmation: {}",
+                        current.unresolved.join(", ")
+                    );
                 }
+                let name = current.name.clone();
                 let mut server = current.server;
                 let value_keys = json!({"env":server.env.keys().collect::<Vec<_>>(), "headers":server.headers.keys().collect::<Vec<_>>()});
                 if skip_secrets {
@@ -5477,7 +5484,9 @@ impl Daemon {
                 }
                 server.disabled = true;
                 server.trusted = false;
-                let mut out = self.add_mcp_server(&name, server, "user").await?;
+                let mut out = self
+                    .add_mcp_server_with_replace(&name, server, "user", replace)
+                    .await?;
                 out["disabled"] = json!(true);
                 out["trusted"] = json!(false);
                 out["secret_keys"] = value_keys;
@@ -5547,7 +5556,9 @@ impl Daemon {
                 if references.len() > 1024 {
                     references.clear();
                 }
-                let list: Vec<Value> = crate::mcp_catalog::candidates(&files)
+                let scan = crate::mcp_catalog::candidates(&files, project.as_deref());
+                let list: Vec<Value> = scan
+                    .candidates
                     .iter()
                     .map(|c| {
                         let mut v = c.to_json();
@@ -5558,7 +5569,12 @@ impl Daemon {
                         v
                     })
                     .collect();
-                Ok(json!(list))
+                let errors = scan
+                    .errors
+                    .iter()
+                    .map(|error| json!({"source": error.source, "message": error.message}))
+                    .collect::<Vec<_>>();
+                Ok(json!({"candidates": list, "errors": errors}))
             }
             Request::ListSubagents { session_id } => Ok(serde_json::to_value(
                 self.with_reader(|st| st.list_subagents(&session_id))?,
@@ -17862,6 +17878,17 @@ impl Daemon {
         server: crate::config::McpServerCfg,
         actor: &str,
     ) -> Result<Value> {
+        self.add_mcp_server_with_replace(name, server, actor, true)
+            .await
+    }
+
+    async fn add_mcp_server_with_replace(
+        &self,
+        name: &str,
+        server: crate::config::McpServerCfg,
+        actor: &str,
+        replace: bool,
+    ) -> Result<Value> {
         if name.is_empty()
             || name.contains("__")
             || !name
@@ -17873,6 +17900,9 @@ impl Daemon {
             ));
         }
         let cfg = self.with_config_edit(|cfg| {
+            if !replace && cfg.mcp.servers.contains_key(name) {
+                bail!("server already configured");
+            }
             cfg.mcp.servers.insert(name.to_string(), server);
             Ok(true)
         })?;

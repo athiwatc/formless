@@ -24,7 +24,8 @@ async fn candidate(daemon: &Arc<Daemon>, project: &std::path::Path, name: &str) 
         })
         .await
         .unwrap();
-    list.as_array()
+    list["candidates"]
+        .as_array()
         .unwrap()
         .iter()
         .find(|c| c["name"] == name)
@@ -61,6 +62,8 @@ async fn candidates_omit_values_and_import_uses_a_revalidated_reference() {
         .handle(Request::ImportMcpCandidate {
             candidate_id: id,
             skip_secrets: false,
+            allow_unresolved: false,
+            replace: false,
         })
         .await
         .unwrap_err();
@@ -75,6 +78,8 @@ async fn candidates_omit_values_and_import_uses_a_revalidated_reference() {
         .handle(Request::ImportMcpCandidate {
             candidate_id: review["candidate_id"].as_str().unwrap().into(),
             skip_secrets: true,
+            allow_unresolved: false,
+            replace: false,
         })
         .await
         .unwrap();
@@ -86,6 +91,84 @@ async fn candidates_omit_values_and_import_uses_a_revalidated_reference() {
     let server = &cfg.mcp.servers["reference-server"];
     assert!(server.disabled && !server.trusted && server.env.is_empty());
     assert_eq!(server.env_keys, ["K"]);
+    std::fs::write(
+        &file,
+        json!({"mcpServers":{"reference server":{"command":"replacement-review-server", "env":{"K":"replacement-secret"}}}}).to_string(),
+    )
+    .unwrap();
+    let review = candidate(&daemon, &project, "reference-server").await;
+    let error = daemon
+        .handle(Request::ImportMcpCandidate {
+            candidate_id: review["candidate_id"].as_str().unwrap().into(),
+            skip_secrets: true,
+            allow_unresolved: false,
+            replace: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("already configured"));
+    assert_eq!(
+        Config::load_file_only(&paths).unwrap().mcp.servers["reference-server"].command,
+        "missing-review-server"
+    );
+    daemon
+        .handle(Request::ImportMcpCandidate {
+            candidate_id: review["candidate_id"].as_str().unwrap().into(),
+            skip_secrets: true,
+            allow_unresolved: false,
+            replace: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        Config::load_file_only(&paths).unwrap().mcp.servers["reference-server"].command,
+        "replacement-review-server"
+    );
+    release(&env, &paths, daemon).await;
+}
+
+#[tokio::test]
+async fn unresolved_placeholders_require_an_explicit_import_confirmation() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, daemon, project) = fixture(&env);
+    let file = project.join(".cursor/mcp.json");
+    std::fs::write(
+        &file,
+        json!({"mcpServers":{"template":{"command":"${env:FIXTURE_COMMAND}", "args":["${workspaceFolder}/server.js"], "env":{"KEY":"${input:key}"}}}}).to_string(),
+    )
+    .unwrap();
+    let review = candidate(&daemon, &project, "template").await;
+    assert_eq!(review["unresolved"], json!(["command", "env.KEY"]));
+    let id = review["candidate_id"].as_str().unwrap().to_string();
+    let error = daemon
+        .handle(Request::ImportMcpCandidate {
+            candidate_id: id.clone(),
+            skip_secrets: true,
+            allow_unresolved: false,
+            replace: false,
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("explicit confirmation"));
+    assert!(!Config::load_file_only(&paths)
+        .unwrap()
+        .mcp
+        .servers
+        .contains_key("template"));
+    let imported = daemon
+        .handle(Request::ImportMcpCandidate {
+            candidate_id: id,
+            skip_secrets: true,
+            allow_unresolved: true,
+            replace: false,
+        })
+        .await
+        .unwrap();
+    assert!(imported["disabled"] == true);
+    let config = Config::load_file_only(&paths).unwrap();
+    let server = &config.mcp.servers["template"];
+    assert!(server.disabled && server.env.is_empty());
+    assert_eq!(server.args, [format!("{}/server.js", project.display())]);
     release(&env, &paths, daemon).await;
 }
 
@@ -105,6 +188,8 @@ async fn copying_values_is_explicit_and_list_and_stderr_json_mask_short_password
             .handle(Request::ImportMcpCandidate {
                 candidate_id: review["candidate_id"].as_str().unwrap().into(),
                 skip_secrets: false,
+                allow_unresolved: false,
+                replace: false,
             })
             .await
             .unwrap();
