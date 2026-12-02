@@ -349,6 +349,61 @@ async fn replay_limited_nested_symlink_cannot_escape_parent_filesystem_ceiling()
     let _ = std::fs::remove_dir_all(root);
     let _ = std::fs::remove_dir_all(outside);
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn replay_limited_nested_dangling_fs_grant_fails_closed_when_unused() {
+    use std::os::unix::fs::symlink;
+
+    let env = crate::credential_env::EnvGuard::isolated();
+    let root = std::env::temp_dir().join(format!("replay-dangling-root-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let dangling = root.join("dangling");
+    symlink(root.join("missing-target"), &dangling).unwrap();
+
+    let parent_caps = Capabilities::parse(&[format!("fs:read:{}", root.display())]).unwrap();
+    let nested_caps = Capabilities::parse(&[format!("fs:read:{}", dangling.display())]).unwrap();
+    assert!(parent_caps.covers(&nested_caps));
+
+    let parent_code = "async function run(){return {value:await tools.call('nested_idle',{})};}";
+    let nested_code = "function run(){return {ok:true};}";
+    let f = Fixture::with_capabilities(&env, 1, parent_code, parent_code, &parent_caps, vec![]);
+    f.daemon
+        .with_store(|st| {
+            st.create_tool_version(
+                "nested_idle",
+                "unused dangling filesystem scope fixture",
+                "{}",
+                r#"{"type":"object"}"#,
+                nested_code,
+                &nested_caps,
+                64,
+                "test",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let error = f
+        .daemon
+        .replay_exec_with_mode(
+            &f.tool.name,
+            parent_code,
+            r#"{"type":"object"}"#,
+            &parent_caps,
+            64,
+            json!({}),
+            &f.tool.name,
+            None,
+            0,
+            Overlay::default(),
+            HostMode::ReplayLimited,
+        )
+        .await
+        .unwrap_err();
+    assert!(error.contains("dangling symlink:"), "{error}");
+    let _ = std::fs::remove_dir_all(root);
+}
 impl Drop for Fixture {
     fn drop(&mut self) {
         self.daemon.shutdown.cancel();
@@ -692,6 +747,85 @@ fn seed_network_narrowing_history(
         .unwrap()
 }
 
+struct LoopbackGetServer {
+    url: String,
+    port: u16,
+    stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    requests: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+    only_get: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl LoopbackGetServer {
+    fn start() -> Self {
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = std::sync::Arc::new(AtomicBool::new(false));
+        let stop_server = stop.clone();
+        let requests = std::sync::Arc::new(AtomicUsize::new(0));
+        let requests_server = requests.clone();
+        let only_get = std::sync::Arc::new(AtomicBool::new(true));
+        let only_get_server = only_get.clone();
+        let thread = std::thread::spawn(move || {
+            while !stop_server.load(Ordering::SeqCst) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let mut request = [0; 2048];
+                        let read = stream.read(&mut request).unwrap_or(0);
+                        if !String::from_utf8_lossy(&request[..read]).starts_with("GET ") {
+                            only_get_server.store(false, Ordering::SeqCst);
+                        }
+                        requests_server.fetch_add(1, Ordering::SeqCst);
+                        let _ = stream.write_all(
+                            b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok",
+                        );
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                    }
+                    Err(error) => panic!("local replay fixture failed: {error}"),
+                }
+            }
+        });
+        Self {
+            url: format!("http://127.0.0.1:{port}/fixture"),
+            port,
+            stop,
+            requests,
+            only_get,
+            thread: Some(thread),
+        }
+    }
+
+    fn stop(&mut self) -> (usize, bool) {
+        use std::sync::atomic::Ordering;
+
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            thread.join().unwrap();
+        }
+        (
+            self.requests.load(Ordering::SeqCst),
+            self.only_get.load(Ordering::SeqCst),
+        )
+    }
+}
+
+impl Drop for LoopbackGetServer {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
+    }
+}
+
 async fn wait_for_attempt(f: &Fixture, id: &str, status: &str) {
     tokio::time::timeout(std::time::Duration::from_secs(15), async {
         loop {
@@ -936,6 +1070,146 @@ async fn successful_network_replay_runs_only_after_replay_limited_consent() {
         .resume_promotion(holdout_ticket, true)
         .await;
     assert_eq!(f.version(), base_version + 1);
+}
+
+#[tokio::test]
+async fn replay_limited_nested_get_runs_only_after_explicit_consent() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let mut server = LoopbackGetServer::start();
+    let parent_code =
+        "async function run(i) { return {response: await tools.call('nested_get', i)}; }";
+    let baseline_caps = Capabilities::parse(&["net:127.0.0.1".into()]).unwrap();
+    let candidate_scope = format!("net:127.0.0.1:{}", server.port);
+    let f = Fixture::with_capabilities(
+        &env,
+        20,
+        parent_code,
+        parent_code,
+        &baseline_caps,
+        vec![candidate_scope.clone()],
+    );
+    let nested_caps = Capabilities::parse(&[candidate_scope]).unwrap();
+    let nested_code = "async function run(i) { await fetch(i.url); return {ok:true}; }";
+    let server_url = server.url.clone();
+    f.daemon
+        .with_store(|st| {
+            st.create_tool_version(
+                "nested_get",
+                "ReplayLimited nested GET fixture",
+                r#"{"type":"object"}"#,
+                r#"{"type":"object"}"#,
+                nested_code,
+                &nested_caps,
+                64,
+                "test",
+            )?;
+            for index in 0..12 {
+                let input = json!({
+                    "case": format!("nested-network-replay-{index}"),
+                    "optional": 1,
+                    "url": server_url.clone(),
+                })
+                .to_string();
+                st.record_invocation(
+                    &f.tool.id,
+                    1,
+                    None,
+                    None,
+                    None,
+                    "failure",
+                    "js",
+                    &input,
+                    "",
+                    "synthetic replay input",
+                    1,
+                    1000,
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let (attempt, snapshot) = f.attempt();
+    assert!(!snapshot.holdout.is_empty());
+    f.daemon
+        .with_store(|st| st.set_attempt_kind(&attempt, "capability_narrowing"))
+        .unwrap();
+    f.daemon
+        .replay_and_maybe_promote(
+            attempt.clone(),
+            &f.daemon.config().unwrap(),
+            PromotionApprovals {
+                capability_narrowing: true,
+                ..PromotionApprovals::default()
+            },
+        )
+        .await;
+    assert_eq!(f.status(&attempt), "awaiting_approval");
+    assert_eq!(server.requests.load(std::sync::atomic::Ordering::SeqCst), 0);
+    let ticket = f.ticket();
+    assert!(matches!(&ticket.gate, PromotionGate::ReplayLimited));
+    f.daemon.clone().resume_promotion(ticket, true).await;
+    let holdout_ticket = f.ticket();
+    assert!(matches!(&holdout_ticket.gate, PromotionGate::Holdout(_)));
+    assert_eq!(f.version(), 1);
+
+    let (requests, only_get) = server.stop();
+    assert!(requests > 0);
+    assert!(only_get);
+}
+
+#[tokio::test]
+async fn replay_limited_nested_get_outside_parent_ceiling_never_connects() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let mut server = LoopbackGetServer::start();
+    let parent_port = if server.port == 1 { 2 } else { 1 };
+    let parent_caps = Capabilities::parse(&[format!("net:127.0.0.1:{parent_port}")]).unwrap();
+    let nested_caps = Capabilities::parse(&[format!("net:127.0.0.1:{}", server.port)]).unwrap();
+    assert!(!parent_caps.covers(&nested_caps));
+
+    let parent_code =
+        "async function run(i) { return {response: await tools.call('nested_outside', i)}; }";
+    let nested_code = "async function run(i) { await fetch(i.url); return {ok:true}; }";
+    let f = Fixture::with_capabilities(&env, 1, parent_code, parent_code, &parent_caps, vec![]);
+    f.daemon
+        .with_store(|st| {
+            st.create_tool_version(
+                "nested_outside",
+                "out-of-ceiling nested GET fixture",
+                r#"{"type":"object"}"#,
+                r#"{"type":"object"}"#,
+                nested_code,
+                &nested_caps,
+                64,
+                "test",
+            )?;
+            Ok(())
+        })
+        .unwrap();
+
+    let result = f
+        .daemon
+        .replay_exec_with_mode(
+            &f.tool.name,
+            parent_code,
+            r#"{"type":"object"}"#,
+            &parent_caps,
+            64,
+            json!({"url":server.url.clone()}),
+            &f.tool.name,
+            None,
+            0,
+            Overlay::default(),
+            HostMode::ReplayLimited,
+        )
+        .await;
+    let (requests, _) = server.stop();
+    let error = result.expect_err("nested GET outside its parent's ceiling must be rejected");
+    assert!(
+        error.contains("exceeds the approved ReplayLimited capability scope"),
+        "{error}"
+    );
+    assert_eq!(requests, 0);
 }
 
 #[tokio::test]
