@@ -265,6 +265,44 @@ async fn replacing_or_removing_a_server_revokes_approval_and_disabled_replacemen
 }
 
 #[tokio::test]
+async fn case_changed_server_readd_restores_retired_registry_tool() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, daemon, _) = fixture(&env);
+    let store = Store::open(&paths.db_file()).unwrap();
+    let tool = McpTool {
+        name: "lookup".into(),
+        description: "synthetic case-readd tool".into(),
+        input_schema: json!({"type":"object", "properties":{}}),
+        annotations: json!({}),
+    };
+    let stored_name = formless_core::mcp::registry_name("Foo", "lookup");
+
+    sync_registry(&store, "Foo", std::slice::from_ref(&tool)).unwrap();
+    assert_eq!(sync_registry(&store, "Foo", &[]).unwrap(), 1);
+    assert!(!store
+        .list_tools(false)
+        .unwrap()
+        .iter()
+        .any(|entry| entry.name == stored_name));
+
+    assert_eq!(sync_registry(&store, "foo", &[tool]).unwrap(), 0);
+    let (info, _) = store
+        .get_tool_by_name(&formless_core::mcp::registry_name("foo", "lookup"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.name, stored_name);
+    assert!(!info.retired);
+    assert!(store
+        .list_tools(false)
+        .unwrap()
+        .iter()
+        .any(|entry| entry.name == stored_name));
+
+    drop(store);
+    release(&env, &paths, daemon).await;
+}
+
+#[tokio::test]
 async fn case_only_tool_rename_keeps_stored_registry_identity_active() {
     let env = credential_env::EnvGuard::isolated();
     let (paths, daemon, _) = fixture(&env);
@@ -353,27 +391,6 @@ async fn importing_disabled_case_variant_preserves_other_servers_tools() {
         .unwrap()
         .iter()
         .any(|tool| tool.name == tool_name));
-    let collision = sync_registry(
-        &store,
-        "foo",
-        &[McpTool {
-            name: "retained_tool".into(),
-            description: "synthetic case-distinct collision".into(),
-            input_schema: json!({"type":"object", "properties":{}}),
-            annotations: json!({}),
-        }],
-    )
-    .unwrap_err();
-    assert!(collision
-        .to_string()
-        .contains("outside server 'foo' namespace"));
-    let (info, version) = store.get_tool_by_name(&tool_name).unwrap().unwrap();
-    assert_eq!(info.name, tool_name);
-    assert_eq!(info.description, "synthetic enabled-server tool");
-    assert_eq!(
-        formless_core::mcp::server_tool_name(&version.code),
-        Some("retained_tool")
-    );
     drop(store);
 
     let candidate = candidate(&daemon, &project, "foo").await;

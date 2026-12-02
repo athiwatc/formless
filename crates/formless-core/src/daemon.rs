@@ -18143,7 +18143,7 @@ impl Daemon {
         if cfg.mcp.servers.get(name).is_none_or(|s| s.disabled) {
             self.mcp.stop(name).await;
             self.mcp.set_error(name, None);
-            self.with_store(|st| crate::mcp::sync_registry(st, name, &[]))?;
+            self.with_store(|st| crate::mcp::retire_registry_tools_for_server(st, name))?;
             return Ok(0);
         }
         let result: Result<usize> = async {
