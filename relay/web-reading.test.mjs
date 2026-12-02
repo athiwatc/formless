@@ -404,7 +404,6 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
         rowById.set(row.id, { ...row, top, bottom, height: bottom - top });
       }
     },
-    jumpToNewest() { c.scrollToBottom(true); box.scrollTop = Math.max(0, box.scrollHeight - box.clientHeight); c.reading.writeTop = box.scrollTop; },
     get eventCount() { return eventCount; },
     resolve(id, messages = this.messages(id), extra = {}) { pending.get(id)({ messages, session: { id }, queued_items: [], ...extra }); pending.delete(id); },
   };
@@ -656,17 +655,6 @@ test("bookmark restoration loads through latest and preserves access to latest w
     trace: trace.slice(-6).map(({ phase, current, status, scrollTop, anchor }) => ({ phase, current, status, scrollTop, anchor })) }));
   assertBookmark(fixture.capture().candidates[0], "long-006", 24.34);
 
-  box.clientHeight = 300;
-  box.scrollHeight = 500170;
-  const requestsBeforeJump = app.transcriptRequests.length;
-  const eventsBeforeJump = app.eventCount;
-  app.jumpToNewest();
-  assert.equal(c.S.follow, true);
-  assert.equal(box.scrollTop, 499870);
-  assert.equal(fixture.capture({ top: 40, bottom: 100 }).candidates[0].id, "long-4999");
-  assert.equal(app.transcriptRequests.length, requestsBeforeJump);
-  assert.equal(app.eventCount, eventsBeforeJump);
-
   const returnShort = c.openSession("short");
   app.resolve("short");
   await returnShort;
@@ -741,6 +729,28 @@ test("bookmark paging stops when navigation changes during an older-page request
   await longLoad;
   assert.equal(c.S.current, "short");
   assert.equal(longRequests().length, 2);
+});
+
+test("scrollToBottom reaches the browser-clamped transcript end after layout settles", () => {
+  const fixture = captureFixture([{ ...rect(499900, 499980), id: "latest", blockOffset: 2 }], { top: 40, bottom: 100 });
+  const c = fixture.context, box = c.$("transcript");
+  vm.runInContext([fn("settleReadingLayout"), fn("resumeReadingFollow"), fn("scrollToBottom")].join("\n"), c);
+  box.clientHeight = 300;
+  box.scrollHeight = 500170;
+  let scrollTop = box.scrollTop;
+  Object.defineProperty(box, "scrollTop", {
+    configurable: true,
+    get() { return scrollTop; },
+    set(value) { scrollTop = Math.max(0, Math.min(value, box.scrollHeight - box.clientHeight)); },
+  });
+  c.S.follow = false;
+
+  c.scrollToBottom(true);
+  fixture.flushFrames();
+
+  assert.equal(c.S.follow, true);
+  assert.equal(box.scrollTop, 499870);
+  assert.equal(fixture.capture().candidates[0].id, "latest");
 });
 
 test("same-session reload preserves expanded Message details and anchor through async row reflow", async () => {
