@@ -3173,16 +3173,22 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
     let mut cfg = Config::load(&paths)?;
     match action {
         RelayAction::Enable { url, rotate } => {
-            let requested_url = url.is_some();
+            let requested_url = url.map(|url| url.trim_end_matches('/').to_string());
             // A self-hosted relay.url stays unless --url replaces it (#897).
-            if let Some(url) = url {
-                cfg.relay.url = url.trim_end_matches('/').to_string();
+            if let Some(url) = &requested_url {
+                cfg.relay.url = url.clone();
             }
             cfg.relay.check().map_err(|e| usage(format!("{e:#}")))?;
             let preflight = requested_url
-                .then(|| preflight_relay(&cfg.relay.url))
+                .as_deref()
+                .map(preflight_relay)
                 .transpose()
                 .map_err(|e| usage(format!("relay preflight failed: {e:#}")))?;
+            if let Some(url) = requested_url {
+                cfg = Config::load(&paths)?;
+                cfg.relay.url = url;
+                cfg.relay.check().map_err(|e| usage(format!("{e:#}")))?;
+            }
             let secret = if rotate {
                 let s = generate_relay_secret();
                 save_relay_secret(&paths, &s)?;
