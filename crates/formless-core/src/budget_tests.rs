@@ -556,6 +556,73 @@ async fn explicit_resume_waiver_still_bypasses_a_known_spending_floor() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn step_resume_spend_survives_interruption_for_nested_admission() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let mock = Mock::new(false, false);
+    let (_root, paths, cfg, daemon, server) = setup(&env, mock.clone(), Some(1.0), false).await;
+    let sid = daemon.with_store(|st| st.create_session(None)).unwrap().id;
+    let step_paused = daemon
+        .with_store(|st| {
+            let run = st.create_run(&sid)?;
+            st.set_run_error(&run, "budget: this Run took 1 of 1 steps")?;
+            st.set_run_status(&run, "paused")?;
+            Ok(run)
+        })
+        .unwrap();
+    seed_mixed_floor(&daemon, &sid, &step_paused, Some(2.0));
+    let input = ForecastInput {
+        session_id: Some(sid.clone()),
+        resume: true,
+        ..Default::default()
+    };
+    let (_, first_resume, _) = daemon
+        .admit_action(&sid, &cfg, &input, |st| {
+            st.set_run_status(&step_paused, "resumed")?;
+            Ok(())
+        })
+        .unwrap();
+
+    daemon
+        .with_store(|st| {
+            st.set_run_error(&first_resume, "interrupted by you")?;
+            st.set_run_status(&first_resume, "interrupted")
+        })
+        .unwrap();
+    let (_, second_resume, _) = daemon
+        .admit_action(&sid, &cfg, &input, |st| {
+            st.set_run_status(&first_resume, "resumed")?;
+            Ok(())
+        })
+        .unwrap();
+
+    let ancestors = daemon
+        .with_store(|st| st.run_usd_ancestor_ids(&second_resume))
+        .unwrap();
+    assert!(ancestors.contains(&step_paused));
+    assert!(ancestors.contains(&first_resume));
+    let admission = daemon
+        .budget_admission
+        .enter(
+            &daemon.store,
+            &paths,
+            &second_resume,
+            false,
+            crate::pipeline_budget::RunLimit::Profile,
+        )
+        .await
+        .expect_err("nested model admission must include spend before the step pause");
+    assert!(admission.to_string().contains("run_usd"), "{admission:#}");
+    let boundary = daemon
+        .check_budget(&sid, &second_resume, &cfg)
+        .expect_err("main-loop budget check must include resumed spend");
+    assert!(
+        boundary.to_string().contains("limits.run_usd"),
+        "{boundary:#}"
+    );
+    teardown(daemon, server).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn parallel_nested_tools_reserve_headroom_before_spending() {
     let env = crate::credential_env::EnvGuard::isolated();
     let mock = Mock::new(true, false);

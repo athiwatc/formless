@@ -2511,6 +2511,133 @@ async fn a_step_limit_warns_then_pauses_and_resume_goes_past_it() {
     server.abort();
 }
 
+#[cfg(unix)]
+async fn pause_reason(c: &mut Client) -> String {
+    use formless_protocol::{Event, ServerMessage};
+    let mut reason = None;
+    loop {
+        let line = tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
+            .await
+            .expect("timed out")
+            .unwrap()
+            .unwrap();
+        match serde_json::from_str::<ServerMessage>(&line) {
+            Ok(ServerMessage::Event(Event::RunPaused { explained, .. })) => {
+                reason = explained.map(|e| e.message)
+            }
+            Ok(ServerMessage::Event(Event::RunFinished { status, .. })) => {
+                assert_eq!(status, "paused");
+                break;
+            }
+            _ => {}
+        }
+    }
+    reason.unwrap()
+}
+
+#[cfg(unix)]
+async fn step_resume_keeps_dollar_limit(daily: bool, expected: &str) {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        routing::{get, post},
+        Json, Router,
+    };
+    use formless_protocol::{Request, SendMode};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    _env.set("FORMLESS_API_KEY", "test-key");
+    let paths = temp_paths("m4stepdollar");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = Router::new()
+        .route(
+            "/models",
+            get(|| async { Json(json!({"data": [{"id": "mock-1"}]})) }),
+        )
+        .route(
+            "/chat/completions",
+            post({
+                let calls = calls.clone();
+                move || {
+                    let n = calls.fetch_add(1, Ordering::SeqCst);
+                    async move {
+                        if n == 0 {
+                            let reply = json!({
+                                "choices": [{
+                                    "delta": {"tool_calls": [{
+                                        "index": 0,
+                                        "id": "spend-step",
+                                        "type": "function",
+                                        "function": {
+                                            "name": "read_metrics",
+                                            "arguments": json!({"kind":"tools","limit":1}).to_string()
+                                        }
+                                    }]},
+                                    "finish_reason": "tool_calls"
+                                }],
+                                "usage": {"prompt_tokens": 10, "completion_tokens": 10}
+                            });
+                            format!("data: {reply}\n\ndata: [DONE]\n\n")
+                        } else {
+                            sse_text("done")
+                        }
+                    }
+                }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    write_cfg(&paths, &base, 30, false, 128_000);
+    let mut cfg = formless_core::Config::load(&paths).unwrap();
+    cfg.provider.prices.insert(
+        "mock-1".into(),
+        formless_core::config::ModelPrice {
+            input: 100_000.0,
+            output: 100_000.0,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: None,
+        },
+    );
+    cfg.limits.run_steps = Some(1);
+    if daily {
+        cfg.limits.daily_usd = Some(0.01);
+    } else {
+        cfg.limits.run_usd = Some(0.01);
+    }
+    cfg.save(&paths).unwrap();
+    let server = start_daemon(&paths).await;
+    let mut c = Client::connect(&paths).await;
+    let id = c.rpc(Request::CreateSession { name: None }).await["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    c.send(Request::SendMessage {
+        session_id: id.clone(),
+        content: "go".into(),
+        mode: SendMode::Send,
+        client_msg_id: None,
+    })
+    .await;
+    let step_pause = pause_reason(&mut c).await;
+    assert!(step_pause.contains("1 of 1 steps"), "{step_pause}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    c.send(Request::ResumeRun {
+        session_id: id.clone(),
+    })
+    .await;
+    let dollar_pause = pause_reason(&mut c).await;
+    assert!(dollar_pause.contains(expected), "{dollar_pause}");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    server.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn resuming_a_step_paused_run_keeps_run_and_daily_dollar_limits() {
+    step_resume_keeps_dollar_limit(false, "limits.run_usd").await;
+    step_resume_keeps_dollar_limit(true, "limits.daily_usd").await;
+}
+
 /// `/limit N` (SetStepLimit) caps the next Run without any configured
 /// limit, pauses it there, and is cleared when that Run ends.
 #[cfg(unix)]

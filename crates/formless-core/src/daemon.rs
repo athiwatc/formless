@@ -1532,11 +1532,13 @@ pub struct Daemon {
     pub(crate) relay_memory: Arc<crate::relay_buffers::Pool>,
     /// Chunked attachment uploads in progress (#909).
     uploads: StdMutex<HashMap<String, Upload>>,
-    /// Spending warnings already given ("run:<id>:<limit>", "day:<date>"),
-    /// and Sessions allowed past the limits for their next Run (Resume
-    /// from a budget pause).
+    /// Spending warnings already given ("run:<id>:<limit>", "day:<date>").
     budget_warned: StdMutex<std::collections::HashSet<String>>,
+    /// Sessions allowed past dollar limits for their next Run after resuming
+    /// from a dollar-budget pause.
     budget_waived: Arc<StdMutex<std::collections::HashSet<String>>>,
+    /// Sessions allowed past the step limit for a Run resumed from a step pause.
+    step_limit_waived: StdMutex<std::collections::HashSet<String>>,
     budget_admission: Arc<crate::budget::Admission>,
     forecast_admission: StdMutex<()>,
     backup_retry_pending: AtomicBool,
@@ -1836,6 +1838,7 @@ impl Daemon {
             relay_memory: Arc::new(crate::relay_buffers::Pool::default()),
             budget_warned: StdMutex::new(Default::default()),
             budget_waived: Arc::new(StdMutex::new(Default::default())),
+            step_limit_waived: StdMutex::new(Default::default()),
             budget_admission: Arc::new(Default::default()),
             forecast_admission: StdMutex::new(()),
             backup_retry_pending: AtomicBool::new(false),
@@ -3866,7 +3869,7 @@ impl Daemon {
                     resume: true,
                     ..Default::default()
                 };
-                let ((msg, budget), id, admission) =
+                let ((msg, budget, step_budget), id, admission) =
                     self.admit_action(&session_id, &cfg, &input, |st| {
                         let (run, status) = st
                             .last_run(&session_id)?
@@ -3877,18 +3880,24 @@ impl Daemon {
                         if st.pipeline_policy_marker(&run)?.is_some() {
                             return Err(RequestFailure::invalid("Run-only pipeline options cannot be recovered by Resume; submit a new pipeline Run with its options").into());
                         }
-                        let budget = st
-                            .run_error(&run)?
+                        let error = st.run_error(&run)?;
+                        let budget = error
+                            .as_deref()
                             .is_some_and(|e| e.starts_with("budget:"));
+                        let step_budget = error
+                            .as_deref()
+                            .is_some_and(|e| e.starts_with("budget: this Run took "));
                         st.set_run_status(&run, "resumed")?;
                         let msg = st.append_message(
                             &session_id,
                             "system-note",
                             &crate::forecast::resume_note(&status),
                         )?;
-                        Ok((msg, budget))
+                        Ok((msg, budget, step_budget))
                     })?;
-                if budget {
+                if step_budget {
+                    self.step_limit_waived.locked().insert(session_id.clone());
+                } else if budget {
                     self.budget_waived.locked().insert(session_id.clone());
                 }
                 self.broadcast(Event::MessageAppended {
@@ -7145,6 +7154,16 @@ impl Daemon {
                 } else {
                     None
                 };
+                let run_usd_parent = if let Some(previous) = resumed_from.as_deref() {
+                    let step_budget = st
+                        .run_error(previous)?
+                        .as_deref()
+                        .is_some_and(|error| error.starts_with("budget: this Run took "));
+                    let carries_spend = st.run_usd_parent(previous)?.is_some();
+                    (step_budget || carries_spend).then(|| previous.to_string())
+                } else {
+                    None
+                };
                 let output = mutation(st)?;
                 // Freeze the same pre-Run request the forecast described.
                 let admission = self.prepare_run_admission(
@@ -7167,6 +7186,9 @@ impl Daemon {
                     })
                     .unwrap_or_default();
                 let id = st.create_run(session_id)?;
+                if let Some(parent) = run_usd_parent.as_deref() {
+                    st.set_run_usd_parent(&id, parent)?;
+                }
                 st.record_forecast(&id, &forecast)?;
                 if let Some(previous) = resumed_from.as_deref() {
                     st.rebind_pending_steers_for_resume(session_id, previous, &id, &candidate_ids)?;
@@ -7887,6 +7909,10 @@ impl Daemon {
             hook();
         }
         self.budget_waived
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&session_id);
+        self.step_limit_waived
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&session_id);
@@ -13509,6 +13535,7 @@ impl Daemon {
         if let Some(n) = per_run {
             l.run_steps = Some(n.into());
         }
+        let step_waived = self.step_limit_waived.locked().contains(session_id);
         if l.daily_usd.is_none() && l.run_usd.is_none() && l.run_steps.is_none() {
             return Ok(());
         }
@@ -13517,7 +13544,7 @@ impl Daemon {
         }
         let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
         let mut checks: Vec<(String, f64, f64, String)> = Vec::new();
-        if let Some(max) = l.run_steps {
+        if let Some(max) = l.run_steps.filter(|_| !step_waived) {
             let steps = self.with_reader(|st| st.run_steps(run_id))?;
             checks.push((
                 "run_steps".into(),
@@ -13531,7 +13558,7 @@ impl Daemon {
             ));
         }
         if let Some(max) = l.run_usd.filter(|max| *max > 0.0) {
-            let (rows, _) = self.with_reader(|st| st.usage_rows(None, Some(run_id)))?;
+            let rows = self.with_reader(|st| st.run_usd_usage_rows(run_id))?;
             let spend: crate::budget::Spend = rows
                 .iter()
                 .map(|(provider, model, p, c, cached, cw, reported, unknown)| {
