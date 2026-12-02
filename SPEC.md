@@ -2934,9 +2934,14 @@ suite cannot measure preferences.
   - CLI: `formless memory list [--json]|add|rm|edit`
   - TUI: `/memory`, `/memory rm|on|off ID`, `/memory edit ID TEXT`,
     `/remember TEXT` (saved as the user), `/forget TEXT` (lists the
-    notes that mention it; the same command again deletes them) and
+    notes that mention it; repeating the same command within 30 seconds
+    confirms deletion of exactly those listed IDs; any other submitted
+    command or chat message, or switching Sessions, cancels it; more than
+    five matches also requires typing `delete`) and
     `/memory used` (the notes the latest Run carried)
   - web: the Settings "Memory" section.
+  The confirmation is a TUI-side UX safeguard; the daemon `DeleteMemory`
+  request remains unchanged.
 - **Confirm writes.** `memory.confirm_writes` (`never` by default,
   `sensitive`, `always`) asks the user before an agent note is kept.
   `sensitive` asks only for personal details (health, money, contacts,
