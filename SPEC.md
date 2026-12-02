@@ -3909,8 +3909,10 @@ refresh a cache, nightly cleanup.
     SCHEDULE`; the original schedule text remains on `JobInfo.schedule_text`
     and is shown alongside cron in the CLI job list.
     Minute and hour intervals must divide 60 minutes or 24 hours evenly;
-    every 60 minutes is hourly and every 24 hours is daily. Hourly schedules
-    use minute 0, and other hour intervals are anchored at 00:00. Intervals such as
+    minute intervals restart at minute 0 each hour, 60 minutes means hourly
+    at minute 0, and other hour intervals shorter than 24 hours are anchored
+    at 00:00. Every 24 hours means daily at 00:00 unless a clock time or
+    daypart is explicit. Hourly schedules use minute 0. Intervals such as
     every 2 days or every 2 weeks that cannot be represented faithfully by
     local calendar cron return an interval-specific error. Invalid clocks and
     weekdays return time- or day-specific errors.
@@ -3919,6 +3921,11 @@ refresh a cache, nightly cleanup.
     time. `formless jobs preview SCHEDULE [--json]` requests the same preview
     without creating or updating a Job. An empty preview means no upcoming
     times were returned. Adding or editing a Job performs its own validation.
+    Desktop and browser recurring-job forms show this same preview before
+    `AddJob`; the user must confirm before storage, and canceling the preview
+    leaves Jobs unchanged. Agent `schedule_run` approval shows its original
+    schedule, resolved cron and any parser assumptions before an approved
+    recurring Job is stored.
   - Both entry points require a nonblank prompt and a one-shot time strictly
     after now. Relative offsets use checked arithmetic and may be at most
     366 days; zero, past and overflowing times return errors without saving

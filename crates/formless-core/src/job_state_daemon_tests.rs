@@ -174,6 +174,91 @@ async fn natural_schedule_source_is_retained_and_can_be_edited() {
 }
 
 #[tokio::test]
+async fn schedule_preview_and_rejected_edits_leave_jobs_unchanged() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let preview = f
+        .daemon()
+        .handle(Request::PreviewSchedule {
+            schedule: "weekly".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(preview["cron"], "0 0 * * 1");
+    assert!(f
+        .daemon()
+        .with_store(|st| st.list_jobs())
+        .unwrap()
+        .is_empty());
+
+    let recurring = f
+        .daemon()
+        .handle(Request::AddJob {
+            prompt: "recurring fixture".into(),
+            session_id: None,
+            cron: Some("weekly".into()),
+            at: None,
+            overlap: None,
+            deliver: None,
+        })
+        .await
+        .unwrap();
+    let one_shot = f
+        .daemon()
+        .handle(Request::AddJob {
+            prompt: "one-shot fixture".into(),
+            session_id: None,
+            cron: None,
+            at: Some("in 1h".into()),
+            overlap: None,
+            deliver: None,
+        })
+        .await
+        .unwrap();
+
+    let recurring_id = recurring["id"].as_str().unwrap();
+    let one_shot_id = one_shot["id"].as_str().unwrap();
+    let recurring_before = f.job(recurring_id);
+    let one_shot_before = f.job(one_shot_id);
+    let invalid = f
+        .daemon()
+        .handle(Request::UpdateJobSchedule {
+            id: recurring_id.into(),
+            schedule: "daily at 25:00".into(),
+        })
+        .await
+        .unwrap_err()
+        .to_string();
+    assert!(invalid.contains("time:"), "{invalid}");
+
+    for id in [one_shot_id, "missing-job"] {
+        let error = f
+            .daemon()
+            .handle(Request::UpdateJobSchedule {
+                id: id.into(),
+                schedule: "daily".into(),
+            })
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("no recurring job"), "{error}");
+    }
+
+    let recurring_after = f.job(recurring_id);
+    let one_shot_after = f.job(one_shot_id);
+    assert_eq!(
+        recurring_after.schedule_text,
+        recurring_before.schedule_text
+    );
+    assert_eq!(recurring_after.cron, recurring_before.cron);
+    assert_eq!(recurring_after.next_run, recurring_before.next_run);
+    assert_eq!(one_shot_after.schedule_text, one_shot_before.schedule_text);
+    assert_eq!(one_shot_after.cron, None);
+    assert_eq!(one_shot_after.next_run, one_shot_before.next_run);
+    assert_eq!(f.daemon().with_store(|st| st.list_jobs()).unwrap().len(), 2);
+}
+
+#[tokio::test]
 async fn job_state_creation_checks_both_entry_points_and_current_target() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::new(&env);

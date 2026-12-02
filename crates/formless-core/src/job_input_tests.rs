@@ -147,6 +147,9 @@ fn natural_schedules_cover_intervals_ranges_dayparts_and_component_errors() {
         ("60 minutes", "0 * * * *"),
         ("every 24 hours", "0 0 * * *"),
         ("24 hours", "0 0 * * *"),
+        ("every 24 hours at morning", "0 9 * * *"),
+        ("every 24 hours at evening", "0 18 * * *"),
+        ("every 24 hours at 9am", "0 9 * * *"),
         ("every 1 day", "0 0 * * *"),
         ("every week on Monday", "0 0 * * 1"),
         ("Monday to Friday", "0 0 * * 1-5"),
@@ -181,6 +184,26 @@ fn natural_schedules_cover_intervals_ranges_dayparts_and_component_errors() {
         ("monthly", "0 0 1 * *", "monthly defaults to day 1"),
         ("hourly", "0 * * * *", "hourly means minute 0 of every hour"),
         (
+            "every 15 minutes",
+            "*/15 * * * *",
+            "every 15 minutes restarts at minute 0 of each hour",
+        ),
+        (
+            "every 60 minutes",
+            "0 * * * *",
+            "60 minutes means hourly at minute 0",
+        ),
+        (
+            "every 24 hours",
+            "0 0 * * *",
+            "24 hours means daily at 00:00",
+        ),
+        (
+            "every 24 hours at morning",
+            "0 9 * * *",
+            "24 hours means daily",
+        ),
+        (
             "every 2 hours",
             "0 */2 * * *",
             "every 2 hours is anchored at 00:00",
@@ -197,6 +220,16 @@ fn natural_schedules_cover_intervals_ranges_dayparts_and_component_errors() {
             parsed.assumptions
         );
     }
+    let parsed = parse_schedule("every 24 hours at morning").unwrap();
+    assert!(parsed
+        .assumptions
+        .iter()
+        .any(|value| value == "morning means 09:00"));
+    let parsed = parse_schedule("every 24 hours at evening").unwrap();
+    assert!(parsed
+        .assumptions
+        .iter()
+        .any(|value| value == "evening means 18:00"));
 }
 
 #[test]

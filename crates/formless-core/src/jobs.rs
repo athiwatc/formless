@@ -398,6 +398,9 @@ fn natural_to_cron(s: &str) -> Option<Result<ParsedSchedule>> {
                 } else if n == 1 {
                     "* * * * *".to_string()
                 } else {
+                    assumptions.push(format!(
+                        "every {n} minutes restarts at minute 0 of each hour"
+                    ));
                     format!("*/{n} * * * *")
                 };
                 Ok(ParsedSchedule { cron, assumptions })
@@ -408,6 +411,8 @@ fn natural_to_cron(s: &str) -> Option<Result<ParsedSchedule>> {
                 }
                 if n == 24 {
                     let cron = if time_text.is_some() || daypart.is_some() {
+                        assumptions.push("24 hours means daily".to_string());
+                        assumptions.extend(time_assumption.clone());
                         format!("{m} {h} * * *")
                     } else {
                         assumptions.push("24 hours means daily at 00:00".to_string());

@@ -1845,6 +1845,31 @@ fn default_overlap() -> String {
     "skip".into()
 }
 
+#[cfg(test)]
+mod job_info_schedule_compat_tests {
+    use super::JobInfo;
+
+    #[test]
+    fn older_job_info_payloads_default_schedule_text_to_none() {
+        let value = serde_json::json!({
+            "id":"legacy",
+            "prompt":"synthetic prompt",
+            "session_id":null,
+            "cron":"0 9 * * 1-5",
+            "next_run":null,
+            "last_run":null,
+            "last_status":"",
+            "enabled":true,
+            "approved":true,
+            "author":"user",
+            "created_at":"2026-12-01T00:00:00Z"
+        });
+        let job: JobInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(job.schedule_text, None);
+        assert_eq!(job.overlap, "skip");
+    }
+}
+
 /// One firing of a job (SPEC §9.7).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
 pub struct JobRunInfo {

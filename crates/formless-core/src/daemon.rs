@@ -13650,8 +13650,11 @@ impl Daemon {
             .as_str()
             .filter(|p| !p.trim().is_empty())
             .context("prompt required")?;
-        let cron = args["cron"].as_str().filter(|c| !c.trim().is_empty());
+        let cron_text = args["cron"].as_str().filter(|c| !c.trim().is_empty());
         let at = args["at"].as_str().filter(|a| !a.trim().is_empty());
+        let schedule_text = cron_text.or(at);
+        let parsed_schedule = cron_text.map(crate::jobs::parse_schedule).transpose()?;
+        let cron = parsed_schedule.as_ref().map(|parsed| parsed.cron.as_str());
         let target = match args["session_id"].as_str() {
             Some("current") => Some(session_id.to_string()),
             Some(s) if !s.is_empty() => Some(s.to_string()),
@@ -13659,17 +13662,29 @@ impl Daemon {
         };
         self.with_store(|st| Self::validate_job_target(st, target.as_deref()))?;
         let next = crate::jobs::first_run(cron, at, chrono::Local::now())?;
-        let approved = match cron {
-            None => true,
-            Some(c) => {
+        let approved = match (cron_text, parsed_schedule.as_ref(), cron) {
+            (None, _, _) => true,
+            (Some(source), Some(parsed), Some(c)) => {
+                let mut details = vec![format!("schedule {source}"), format!("resolved cron {c}")];
+                details.extend(
+                    parsed
+                        .assumptions
+                        .iter()
+                        .map(|assumption| format!("assumption: {assumption}")),
+                );
+                let assumptions = if parsed.assumptions.is_empty() {
+                    String::new()
+                } else {
+                    format!("; assumptions: {}", parsed.assumptions.join("; "))
+                };
                 let (ok, _) = self
                     .ask_user_approval(
                         session_id,
                         run_id,
                         "schedule_run",
-                        vec![format!("cron {c}")],
+                        details,
                         format!(
-                            "Recurring job ({c}, first {}): {prompt}",
+                            "Recurring job ({source} → {c}{assumptions}, first {}): {prompt}",
                             next.format("%Y-%m-%d %H:%M")
                         ),
                         cancel,
@@ -13677,6 +13692,7 @@ impl Daemon {
                     .await;
                 ok
             }
+            (Some(_), _, _) => bail!("could not resolve recurring schedule"),
         };
         if cancel.is_cancelled() {
             bail!("interrupted");
@@ -13698,7 +13714,7 @@ impl Daemon {
                     &next.to_rfc3339(),
                     approved,
                     "agent",
-                    cron.or(at),
+                    schedule_text,
                 )
             })
         })?;
@@ -13707,6 +13723,12 @@ impl Daemon {
         Ok(json!({
             "id": job.id,
             "next_run": job.next_run,
+            "schedule_text": schedule_text,
+            "cron": cron,
+            "assumptions": parsed_schedule
+                .as_ref()
+                .map(|parsed| parsed.assumptions.clone())
+                .unwrap_or_default(),
             "status": if approved { "scheduled" } else { "awaiting the user's approval (formless jobs enable ID, or the Jobs view)" },
         })
         .to_string())

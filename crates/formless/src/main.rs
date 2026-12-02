@@ -1133,7 +1133,7 @@ enum JobsAction {
     /// Schedule a prompt: --every "weekday at 9am" or --cron "0 3 * * *"
     /// (recurring), or --at "in 30m"
     #[command(
-        long_about = "Schedule a prompt using cron or supported plain English. Plain-English defaults: weekly is Monday at 00:00; monthly is day 1 at 00:00; yearly/annually is January 1 at 00:00; 60 minutes is hourly and 24 hours is daily; hourly uses minute 0 and other hour intervals start at 00:00; an omitted time is 00:00; morning is 09:00; evening is 18:00; night is 00:00. A schedule that uses a default is echoed and confirmed before storage. Use --yes to confirm non-interactively while still printing the interpretation."
+        long_about = "Schedule a prompt using cron or supported plain English. Plain-English defaults: weekly is Monday at 00:00; monthly is day 1 at 00:00; yearly/annually is January 1 at 00:00; 60 minutes is hourly at minute 0; 24 hours is daily at 00:00 unless a time is stated; hourly uses minute 0; other hour intervals shorter than 24 hours that divide 24 are anchored at 00:00; minute intervals that divide 60 restart at minute 0 each hour; an omitted time is 00:00; morning is 09:00; evening is 18:00; night is 00:00. A schedule that uses a default is echoed and confirmed before storage. Use --yes to confirm non-interactively while still printing the interpretation."
     )]
     Add {
         /// Task text to send to the agent when the job fires

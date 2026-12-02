@@ -5,6 +5,69 @@ use serde_json::Value;
 
 pub const MAX_INPUT_CHARS: usize = 16_384;
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct JobSchedulePreview {
+    pub prompt: String,
+    pub schedule: String,
+    pub cron: String,
+    pub assumptions: Vec<String>,
+    pub next: Vec<String>,
+}
+
+impl JobSchedulePreview {
+    pub fn from_response(prompt: String, schedule: String, value: Value) -> Result<Self, String> {
+        let cron = value
+            .get("cron")
+            .and_then(Value::as_str)
+            .filter(|cron| !cron.is_empty())
+            .ok_or_else(|| "daemon returned no resolved cron".to_string())?
+            .to_owned();
+        let strings = |key: &str| -> Result<Vec<String>, String> {
+            value
+                .get(key)
+                .and_then(Value::as_array)
+                .ok_or_else(|| format!("daemon returned no {key} list"))?
+                .iter()
+                .map(|value| {
+                    value
+                        .as_str()
+                        .map(str::to_owned)
+                        .ok_or_else(|| format!("daemon returned an invalid {key} value"))
+                })
+                .collect()
+        };
+        Ok(Self {
+            prompt,
+            schedule,
+            cron,
+            assumptions: strings("assumptions")?,
+            next: strings("next")?,
+        })
+    }
+
+    pub fn matches(&self, prompt: &str, schedule: &str) -> bool {
+        self.prompt == prompt.trim() && self.schedule == schedule.trim()
+    }
+
+    pub fn details(&self) -> String {
+        format!(
+            "Original schedule: {}\nResolved cron: {}\nAssumptions: {}\nNext runs: {}",
+            self.schedule,
+            self.cron,
+            if self.assumptions.is_empty() {
+                "none".to_string()
+            } else {
+                self.assumptions.join("; ")
+            },
+            if self.next.is_empty() {
+                "none projected".to_string()
+            } else {
+                self.next.join(", ")
+            }
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RowAction {
     pub label: &'static str,
@@ -394,5 +457,28 @@ mod tests {
             assert!(add_job("task", &invalid).is_err());
         }
         assert!(add_memory(&"a".repeat(MAX_INPUT_CHARS)).is_ok());
+    }
+
+    #[test]
+    fn schedule_preview_echoes_source_resolution_assumptions_and_next_runs() {
+        let preview = JobSchedulePreview::from_response(
+            "task".into(),
+            "weekly".into(),
+            serde_json::json!({
+                "cron":"0 0 * * 1",
+                "assumptions":["weekly defaults to Monday"],
+                "next":["2027-01-04T00:00:00Z"]
+            }),
+        )
+        .unwrap();
+        assert_eq!(preview.schedule, "weekly");
+        assert!(preview.matches(" task ", " weekly "));
+        assert!(preview.details().contains("weekly defaults to Monday"));
+        assert!(JobSchedulePreview::from_response(
+            "task".into(),
+            "weekly".into(),
+            serde_json::json!({"assumptions":[],"next":[]})
+        )
+        .is_err());
     }
 }

@@ -53,8 +53,15 @@ the assumption, its cron expression and projected times before saving, then
 asks for confirmation. `--yes` confirms non-interactively while still
 printing that interpretation.
 
-Intervals of 60 minutes and 24 hours mean hourly and daily. Hourly schedules
-use minute 0, and other hour intervals are anchored at 00:00. Other minute and
+Desktop and browser recurring-job forms also show the daemon's resolved cron,
+assumptions and next runs before storing a Job. Canceling that confirmation
+does not create a Job. Agent-created recurring Jobs show the original phrase,
+resolved cron and assumptions in the approval request.
+
+Intervals of 60 minutes and 24 hours mean hourly and daily. Sixty minutes
+means minute 0 of each hour; 24 hours means 00:00 unless a time is stated.
+Other minute intervals restart at minute 0 each hour, and other hour
+intervals shorter than 24 hours are anchored at 00:00. Other minute and
 hour intervals must divide their respective clock cycles evenly. An interval
 such as every 2 days or every 2 weeks is rejected with an interval-specific
 error rather than silently changed into a calendar schedule. Invalid times
