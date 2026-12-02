@@ -9315,6 +9315,9 @@ fn print_capability_audit(name: &str, audit: &formless_protocol::CapabilityAudit
         audit.evidence_excluded_invocations,
         audit.evidence_unrecorded_invocations
     );
+    if let Some(caution) = &audit.network_scope_caution {
+        println!("Network scope caution: {caution}");
+    }
     for capability in &audit.capabilities {
         println!(
             "  {} (versions {}): {} exercised / {} eligible; {} unused; {} unknown",

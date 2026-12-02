@@ -19187,6 +19187,12 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                     d.capability_audit.evidence_unrecorded_invocations
                 )),
             ]));
+            if let Some(caution) = &d.capability_audit.network_scope_caution {
+                lines.push(Line::from(vec![
+                    label("network scope"),
+                    Span::raw(caution.clone()),
+                ]));
+            }
             if let Some(proposal) = &d.capability_audit.suggested_narrowing {
                 lines.push(Line::from(vec![
                     label("narrower"),
@@ -33873,6 +33879,7 @@ mod tests {
                 unused_invocations: 0,
                 unknown_invocations: 1,
             }],
+            network_scope_caution: None,
             suggested_narrowing: None,
             suggestion_decision: None,
         };
@@ -33902,6 +33909,9 @@ mod tests {
             unused_invocations: 0,
             unknown_invocations: 0,
         }];
+        detail.capability_audit.network_scope_caution = Some(
+            "Observed hosts are evidence, not a safe narrowing target. This exercised broad/wildcard network grant is retained because replacing it with an exact host can add private/local-address access.".into(),
+        );
         detail.capability_audit.suggested_narrowing =
             Some(vec!["fs:read:/workspace/reports".into()]);
         app.tools = vec![detail.tool.clone()];
@@ -33915,11 +33925,15 @@ mod tests {
         let decision = screen
             .find("A accept/replay")
             .expect("review actions should be visible");
+        let caution = screen
+            .find("Observed hosts are evidence")
+            .expect("broad network evidence must not imply safe host narrowing");
         let observed = screen
             .find("net:host0.example.com:443")
             .expect("the bounded observed-scope list should remain visible");
         assert!(proposal < observed, "{screen}");
         assert!(decision < observed, "{screen}");
+        assert!(caution < observed, "{screen}");
     }
 
     #[test]

@@ -2625,6 +2625,8 @@ pub struct CapabilityAudit {
     pub evidence_unrecorded_invocations: usize,
     pub capabilities: Vec<CapabilityAuditEntry>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_scope_caution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggested_narrowing: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub suggestion_decision: Option<String>,

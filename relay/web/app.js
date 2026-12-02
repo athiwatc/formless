@@ -7398,6 +7398,7 @@
     const auditView = h("div", { class: "capability-audit" },
       h("p", { class: "muted" }, `Evidence window: ${audit.window_days || 0} days (${audit.window_start || "unknown"} to ${audit.window_end || "unknown"}).`),
       h("p", { class: "muted" }, `${audit.invocations || 0} retained Invocations; ${audit.evidence_eligible_invocations || 0} eligible, ${audit.evidence_complete_invocations || 0} complete, ${audit.evidence_incomplete_invocations || 0} incomplete, ${audit.evidence_excluded_invocations || 0} excluded, ${audit.evidence_unrecorded_invocations || 0} unrecorded.`),
+      audit.network_scope_caution ? h("p", { class: "warn" }, audit.network_scope_caution) : null,
       auditRows.length ? h("ul", null, auditRows) : h("p", { class: "muted" }, "No declaration evidence in this window."),
       audit.suggested_narrowing ? h("div", null,
         h("strong", null, "Narrower scopes supported by this window"),

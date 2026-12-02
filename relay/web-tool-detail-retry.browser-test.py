@@ -46,7 +46,7 @@ hook=r'''
     setup(){ $('pair').classList.add('hidden');$('app').classList.remove('hidden');
       S.tools=['A','B'].map(fixtureTool);S.daemonOnline=true;S.modules=[];S.modelStats=[]; },
     start(view,id){S.view=view;if(view==='metrics')S.metricTool=id;renderChrome();void selectTool(id,true);},
-    reply(index,ok){const p=fixturePending.splice(index,1)[0];p.resolve(ok?{tool:fixtureTool(p.id),versions:[],metrics:{},uses:[],capability_audit:{window_days:30,window_start:'2026-10-02T00:00:00Z',window_end:'2026-11-01T00:00:00Z',invocations:2,evidence_eligible_invocations:1,evidence_complete_invocations:1,evidence_incomplete_invocations:0,evidence_excluded_invocations:0,evidence_unrecorded_invocations:1,capabilities:[{declared:'fs:read:$input.root',declared_versions:[1],exercised:['fs:read:/workspace'],eligible_invocations:1,exercised_invocations:1,unused_invocations:0,unknown_invocations:1}],suggested_narrowing:['fs:read:$input.root']}}:null);},
+    reply(index,ok){const p=fixturePending.splice(index,1)[0];p.resolve(ok?{tool:fixtureTool(p.id),versions:[],metrics:{},uses:[],capability_audit:{window_days:30,window_start:'2026-10-02T00:00:00Z',window_end:'2026-11-01T00:00:00Z',invocations:2,evidence_eligible_invocations:1,evidence_complete_invocations:1,evidence_incomplete_invocations:0,evidence_excluded_invocations:0,evidence_unrecorded_invocations:1,network_scope_caution:'Observed hosts are evidence, not a safe narrowing target. This exercised broad/wildcard network grant is retained because replacing it with an exact host can add private/local-address access.',capabilities:[{declared:'fs:read:$input.root',declared_versions:[1],exercised:['fs:read:/workspace'],eligible_invocations:1,exercised_invocations:1,unused_invocations:0,unknown_invocations:1},{declared:'net',declared_versions:[1],exercised:['net:api.example.com'],eligible_invocations:1,exercised_invocations:1,unused_invocations:0,unknown_invocations:0}],suggested_narrowing:['fs:read:$input.root']}}:null);},
     pending(){return fixturePending.map(p=>p.id);},
     decisions(){return fixtureDecisions;},
     selected(){return S.selectedTool;}
@@ -64,6 +64,7 @@ def check(page):
     page.evaluate('__fixture.reply(0,true)')
     page.wait_for_function('document.querySelector("#tool-detail h3")?.textContent.includes("Fixture A")')
     assert 'fs:read:/workspace' in page.locator('#tool-detail').inner_text()
+    assert 'Observed hosts are evidence, not a safe narrowing target.' in page.locator('#tool-detail').inner_text()
     assert '1 eligible' in page.locator('#tool-detail').inner_text()
     assert 'unrecorded' in page.locator('#tool-detail').inner_text()
     detail=page.locator('#tool-detail')

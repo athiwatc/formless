@@ -1065,16 +1065,88 @@ fn broad_network_narrowing_keeps_private_address_authority_unchanged() {
             .finish_invocation(&invocation, &tool.id, "success", "", "{}", "", 1, 100)
             .unwrap();
 
-        let proposal = store
+        let audit = store
             .capability_audit(&tool.id, version, &caps.to_specs(), 30)
-            .unwrap()
-            .suggested_narrowing
             .unwrap();
+        assert_eq!(
+            audit.network_scope_caution.as_deref(),
+            Some("Observed hosts are evidence, not a safe narrowing target. This exercised broad/wildcard network grant is retained because replacing it with an exact host can add private/local-address access.")
+        );
+        let proposal = audit.suggested_narrowing.unwrap();
         assert!(proposal.contains(&network.to_string()), "{proposal:?}");
         assert!(proposal.contains(&"fs:read:/tmp/root/file".to_string()));
         assert!(!proposal.contains(&"net:api.example.com:443".to_string()));
         assert!(caps.covers(&Capabilities::parse(&proposal).unwrap()));
     }
+}
+
+#[cfg(test)]
+#[test]
+fn removed_historical_broad_network_grant_does_not_show_retention_caution() {
+    let store = Store::open_in_memory().unwrap();
+    let old_caps = Capabilities::parse(&["net".into(), "fs:read:/tmp/root".into()]).unwrap();
+    let (tool, old_version) = store
+        .create_tool_version(
+            "audit_removed_network_fixture",
+            "",
+            "{}",
+            "{}",
+            "",
+            &old_caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let invocation = store
+        .start_invocation(&tool.id, old_version, None, None, None, "{}")
+        .unwrap();
+    store
+        .set_invocation_capability_evidence(
+            &invocation,
+            &[
+                ("net".into(), "net".into()),
+                ("fs:read:/tmp/root".into(), "fs:read:/tmp/root".into()),
+            ],
+            &["net:api.example.com:443".into()],
+            true,
+        )
+        .unwrap();
+    store
+        .finish_invocation(&invocation, &tool.id, "success", "", "{}", "", 1, 100)
+        .unwrap();
+
+    let current_caps = Capabilities::parse(&["fs:read:/tmp/root".into()]).unwrap();
+    let (current_tool, current_version) = store
+        .create_tool_version(
+            "audit_removed_network_fixture",
+            "",
+            "{}",
+            "{}",
+            "",
+            &current_caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let audit = store
+        .capability_audit(
+            &current_tool.id,
+            current_version,
+            &current_caps.to_specs(),
+            30,
+        )
+        .unwrap();
+
+    assert_eq!(
+        audit
+            .capabilities
+            .iter()
+            .find(|entry| entry.declared == "net")
+            .unwrap()
+            .exercised_invocations,
+        1
+    );
+    assert!(audit.network_scope_caution.is_none());
 }
 
 #[cfg(test)]
@@ -1116,6 +1188,7 @@ fn unused_broad_network_grants_are_removed_with_complete_evidence() {
         let audit = store
             .capability_audit(&tool.id, version, &caps.to_specs(), 30)
             .unwrap();
+        assert!(audit.network_scope_caution.is_none());
         let proposal = audit.suggested_narrowing.unwrap();
         assert_eq!(proposal, ["fs:read:/tmp/root/file"]);
     }
@@ -7865,6 +7938,17 @@ impl Store {
         } else {
             suggested_narrowing
         };
+        let network_scope_caution = declared
+            .iter()
+            .any(|capability| {
+                net_scope_has_private_address_exception(capability)
+                    && entries.get(capability).is_some_and(|entry| {
+                        entry.exercised_invocations > 0 && !entry.exercised.is_empty()
+                    })
+            })
+            .then(|| {
+                "Observed hosts are evidence, not a safe narrowing target. This exercised broad/wildcard network grant is retained because replacing it with an exact host can add private/local-address access.".into()
+            });
         let capabilities = entries.into_values().collect();
         Ok(formless_protocol::CapabilityAudit {
             window_days,
@@ -7877,6 +7961,7 @@ impl Store {
             evidence_excluded_invocations,
             evidence_unrecorded_invocations,
             capabilities,
+            network_scope_caution,
             suggested_narrowing,
             suggestion_decision,
         })
