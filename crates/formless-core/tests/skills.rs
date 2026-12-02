@@ -1362,8 +1362,56 @@ fn skill_reenable_clears_disable_overlay_through_shared_store_mutation() {
         )
         .unwrap();
 
-    assert!(store.set_skill_enabled("reviewed-skill", true).unwrap());
+    assert!(store.set_skill_enabled("reviewed-skill", false).unwrap());
+    assert!(store
+        .set_skill_enabled_by_user("reviewed-skill", true)
+        .unwrap());
     assert!(store.session_revocations(&session.id).unwrap().is_empty());
+}
+
+#[test]
+fn automatic_skill_replacement_preserves_user_disable_and_overlay() {
+    use formless_core::skills::install_text;
+
+    let (_fixture, paths) = temp_paths("auto-skill-disabled-replacement");
+    let store = Store::open(&paths.db_file()).unwrap();
+    let original = install_text(
+        &paths,
+        &store,
+        "---\nname: auto-review\ndescription: \"Review generated reports.\"\n---\n# Auto review\nOld instructions.\n",
+        "auto:run first",
+        "auto",
+    )
+    .unwrap();
+    assert!(original.enabled);
+    let session = store.create_session(None).unwrap();
+    assert!(store.set_skill_enabled("auto-review", false).unwrap());
+    store
+        .add_session_revocation(
+            &session.id,
+            "skill:disabled:auto-review",
+            "The user disabled skill auto-review.",
+        )
+        .unwrap();
+
+    let updated = install_text(
+        &paths,
+        &store,
+        "---\nname: auto-review\ndescription: \"Review generated reports.\"\n---\n# Auto review\nNew instructions.\n",
+        "auto:run second",
+        "auto",
+    )
+    .unwrap();
+
+    assert_eq!(updated.version, original.version + 1);
+    assert!(!updated.enabled);
+    assert_eq!(
+        store.session_revocations(&session.id).unwrap(),
+        vec![(
+            "skill:disabled:auto-review".into(),
+            "The user disabled skill auto-review.".into()
+        )]
+    );
 }
 
 #[test]

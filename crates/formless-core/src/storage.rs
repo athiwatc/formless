@@ -7662,11 +7662,16 @@ impl Store {
 
     /// Enabling also restores a retired skill.
     pub fn set_skill_enabled(&self, name: &str, enabled: bool) -> Result<bool> {
-        let updated = self.ex(
+        Ok(self.ex(
             "UPDATE skills SET enabled=?2, retired=CASE WHEN ?2 THEN 0 ELSE retired END,
                retire_reason=CASE WHEN ?2 THEN NULL ELSE retire_reason END, updated_at=?3 WHERE name=?1",
             params![name, enabled, now()],
-        )? > 0;
+        )? > 0)
+    }
+
+    /// Clear disable guidance only for an explicit or approved user action.
+    pub fn set_skill_enabled_by_user(&self, name: &str, enabled: bool) -> Result<bool> {
+        let updated = self.set_skill_enabled(name, enabled)?;
         if updated && enabled {
             self.clear_session_revocation(&format!("skill:disabled:{name}"))?;
         }

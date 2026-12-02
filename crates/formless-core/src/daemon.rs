@@ -3649,7 +3649,7 @@ impl Daemon {
                 } else {
                     self.with_reader(|st| st.sessions_that_loaded_skill(&name))?
                 };
-                if !self.with_store(|st| st.set_skill_enabled(&name, enabled))? {
+                if !self.with_store(|st| st.set_skill_enabled_by_user(&name, enabled))? {
                     return Err(anyhow::Error::new(RequestFailure::not_found(format!(
                         "no skill named '{name}'"
                     ))));
@@ -7966,7 +7966,6 @@ impl Daemon {
                 &format!("auto:run {run_id}"),
                 "auto",
             )?;
-            st.set_skill_enabled(&info.name, true)?;
             st.audit(
                 "daemon",
                 "skill.auto_create",
@@ -12954,7 +12953,7 @@ impl Daemon {
                 // The approval was the review: install enabled.
                 let info = self.with_store(|st| {
                     let info = crate::skills::commit(&self.paths, st, &staged, "agent")?;
-                    st.set_skill_enabled(&info.name, true)?;
+                    st.set_skill_enabled_by_user(&info.name, true)?;
                     Ok(info)
                 })?;
                 self.broadcast(Event::SkillsChanged);
@@ -12972,7 +12971,7 @@ impl Daemon {
             }
             "skills.enable" => {
                 let enabled = args["enabled"].as_bool().context("enabled required")?;
-                if !self.with_store(|st| st.set_skill_enabled(&name, enabled))? {
+                if !self.with_store(|st| st.set_skill_enabled_by_user(&name, enabled))? {
                     return Err(anyhow::Error::new(RequestFailure::not_found(format!(
                         "no skill named '{name}'"
                     ))));
