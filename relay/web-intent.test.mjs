@@ -1171,6 +1171,17 @@ function node(tag, attrs, ...children) {
     },
     after(node) { this.parentNode.insertBefore(node, this.nextSibling); },
     replaceWith(node) { this.parentNode.insertBefore(node, this); this.remove(); },
+    querySelectorAll(selector) {
+      const matches = [];
+      const visit = parent => {
+        for (const child of parent.children || []) {
+          if (child?.tag === selector) matches.push(child);
+          visit(child);
+        }
+      };
+      visit(this);
+      return matches;
+    },
     querySelector(selector) {
       return this.children.find(child => child?.attrs?.class?.split(' ').includes(selector.slice(1))) || null;
     },
@@ -1286,6 +1297,35 @@ test('generated user-role messages render as Formless and cannot be moved or edi
     assert.equal(labels.includes('Edit & re-run'), m === original);
     if (m === original) assert.match(labels, /drops the later turns/);
   }
+});
+
+test('expanded generated-message details stay open when the production body is rebuilt', () => {
+  const transcript = node('div');
+  const c = setup(['renderHistory', 'messageBody'], {
+    h: node, isRunning: () => false, markdown: text => node('p', null, text),
+    speaker: role => role === 'user' ? 'user' : 'assistant',
+    sentElsewhere: () => null, withMentions: text => text, attachmentTags: () => [],
+    renderLive() {}, renderComposer() {},
+  });
+  const lookup = c.$;
+  c.$ = id => id === 'transcript' ? transcript : lookup(id);
+  vm.runInContext('const rendered = new Map(); const WHO = { user: "You", assistant: "Formless" };', c);
+  c.S.daemonOnline = true;
+  c.S.messages = [{ id: 'instructions', role: 'user', seq: 1, generated_by: 'topic_kickoff',
+    content: 'Initial instructions', meta: '{}' }];
+  c.renderHistory();
+
+  const messageNode = vm.runInContext('rendered.get("instructions")', c);
+  const before = messageNode.querySelectorAll('details')[0];
+  assert.equal(before.attrs.class, 'generated-details');
+  before.open = true;
+  c.S.messages[0] = { ...c.S.messages[0], content: 'Revised instructions' };
+  c.renderHistory();
+
+  const after = messageNode.querySelectorAll('details')[0];
+  assert.notStrictEqual(after, before, 'changed content rebuilds the disclosure node');
+  assert.equal(after.open, true);
+  assert.match(plainText(after), /Revised instructions/);
 });
 
 test('edit mode warns before truncating any later history, including generated kickoffs', () => {
