@@ -9140,10 +9140,12 @@
     }
   }
   function sessionPageContainsAnchor(messages, anchor) {
-    return anchor?.candidates?.some(candidate => messages.some(message =>
-      (candidate.id && message.id === candidate.id) ||
-      (Number.isSafeInteger(candidate.seq) && message.seq === candidate.seq) ||
-      (candidate.live && readingStreamMatches(message, candidate.stream)))) || false;
+    const primary = anchor?.candidates?.[0];
+    if (!primary) return true;
+    return messages.some(message =>
+      (primary.id && message.id === primary.id) ||
+      (Number.isSafeInteger(primary.seq) && message.seq === primary.seq) ||
+      (primary.live && readingStreamMatches(message, primary.stream)));
   }
   async function loadBookmarkedSessionPage(options, anchor, isCurrent) {
     let result = await loadSessionPage(options);

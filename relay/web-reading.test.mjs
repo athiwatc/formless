@@ -731,6 +731,41 @@ test("bookmark paging stops when navigation changes during an older-page request
   assert.equal(longRequests().length, 2);
 });
 
+test("bookmark paging reaches the primary anchor when a fallback is already in the tail", async () => {
+  const makeRows = (id, count, stride) => Array.from({ length: count }, (_, index) => {
+    const top = index * stride;
+    return { ...rect(top, top + 80), id: `${id}-${String(index).padStart(3, "0")}`, blockOffset: 2 };
+  });
+  const longRows = makeRows("long", 5000, 100);
+  const shortRows = makeRows("short", 84, 86);
+  const app = sessionLifecycleFixture({ long: longRows, short: shortRows }, { top: 40, bottom: 100 });
+  const { c, fixture } = app;
+  c.S.messages = app.messages("long");
+  fixture.replaceRows(longRows);
+  c.renderHistory();
+  c.S.follow = false;
+  c.reading.anchor = { top: 600, candidates: [
+    { id: "long-4899", block: 1, offset: 24.34 },
+    { id: "long-4950", block: 1, offset: 2 },
+  ] };
+
+  const shortLoad = c.openSession("short");
+  app.resolve("short");
+  await shortLoad;
+  app.pageSource("long", app.messages("long"), { revision: 0 });
+  const longLoad = c.openSession("long");
+  await longLoad;
+
+  const longPages = app.pageRequests.filter(request => request.id === "long");
+  assert.equal(longPages.length, 2);
+  assert.equal(longPages[1].before_seq, 4900);
+  assert.equal(c.S.messages.length, 200);
+  assert.equal(c.S.messages[0].seq, 4800);
+  assert.equal(c.S.messages.some(message => message.id === "long-4899"), true);
+  assert.equal(c.S.messages.at(-1).seq, 4999);
+  assert.equal(c.S.historyHasOlder, true);
+});
+
 test("scrollToBottom reaches the browser-clamped transcript end after layout settles", () => {
   const fixture = captureFixture([{ ...rect(499900, 499980), id: "latest", blockOffset: 2 }], { top: 40, bottom: 100 });
   const c = fixture.context, box = c.$("transcript");
