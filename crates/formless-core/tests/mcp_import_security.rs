@@ -137,6 +137,66 @@ async fn candidates_omit_values_and_import_uses_a_revalidated_reference() {
 }
 
 #[tokio::test]
+async fn sanitized_name_collisions_import_as_distinct_revalidated_candidates() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, daemon, project) = fixture(&env);
+    let file = project.join(".cursor/mcp.json");
+    std::fs::write(
+        &file,
+        json!({"mcpServers":{
+            "foo":{"command":"plain-name-server"},
+            "foo ":{"command":"duplicate-name-server"},
+            "foo-2":{"command":"natural-suffix-server"}
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    daemon
+        .handle(Request::AddMcpServer {
+            name: "foo-2".into(),
+            server: json!({"command":"existing-suffix-server", "disabled":true}),
+        })
+        .await
+        .unwrap();
+    let cwd = Some(project.to_string_lossy().into_owned());
+    let legacy_request: Request = serde_json::from_value(json!({
+        "type": "mcp_import_candidates",
+        "cwd": cwd.clone()
+    }))
+    .unwrap();
+    let legacy = daemon.handle(legacy_request).await.unwrap();
+    assert!(legacy.is_array());
+    let candidates = legacy.as_array().unwrap();
+    let expected = [
+        ("foo", "foo", "plain-name-server", false),
+        ("foo ", "foo-3", "duplicate-name-server", false),
+        ("foo-2", "foo-2", "natural-suffix-server", true),
+    ];
+    for (original_name, name, command, replace) in expected {
+        let candidate = candidates
+            .iter()
+            .find(|candidate| candidate["original_name"] == original_name)
+            .unwrap();
+        assert_eq!(candidate["name"], name);
+        let imported = daemon
+            .handle(Request::ImportMcpCandidate {
+                candidate_id: candidate["candidate_id"].as_str().unwrap().into(),
+                skip_secrets: true,
+                allow_unresolved: false,
+                replace,
+            })
+            .await
+            .unwrap();
+        assert_eq!(imported["added"], name);
+        let config = Config::load_file_only(&paths).unwrap();
+        let server = &config.mcp.servers[name];
+        assert_eq!(server.command, command);
+        assert!(server.disabled && !server.trusted);
+    }
+    release(&env, &paths, daemon).await;
+}
+
+#[tokio::test]
 async fn replacing_or_removing_a_server_revokes_approval_and_disabled_replacements_retire_tools() {
     let env = credential_env::EnvGuard::isolated();
     let (paths, daemon, _) = fixture(&env);

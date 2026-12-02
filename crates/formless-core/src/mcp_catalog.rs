@@ -740,13 +740,21 @@ pub fn candidates(files: &[(String, PathBuf)], workspace_folder: Option<&Path>) 
     }
     let mut used_names = HashSet::new();
     for candidate in &mut candidates {
+    let reserved_names: HashSet<String> = candidates.iter().map(|c| c.name.clone()).collect();
         let base = candidate.name.clone();
-        let mut name = base.clone();
-        let mut suffix = 2;
-        while !used_names.insert(name.clone()) {
-            name = format!("{base}-{suffix}");
-            suffix += 1;
-        }
+        let name = if used_names.contains(&base) {
+            let mut suffix = 2;
+            loop {
+                let name = format!("{base}-{suffix}");
+                suffix += 1;
+                if !reserved_names.contains(&name) && !used_names.contains(&name) {
+                    break name;
+                }
+            }
+        } else {
+            base
+        };
+        used_names.insert(name.clone());
         candidate.name = name;
     }
     CandidateScan { candidates, errors }
