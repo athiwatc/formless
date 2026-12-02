@@ -525,7 +525,9 @@ fn reconnect_state_event(event: &Event) -> bool {
     attention_key(event).is_some()
         || matches!(
             event,
-            Event::RunStarted { .. }
+            Event::StepPending { .. }
+                | Event::StepResolved { .. }
+                | Event::RunStarted { .. }
                 | Event::RunFinished { .. }
                 | Event::RunPaused { .. }
                 | Event::QueueChanged { .. }
@@ -22092,12 +22094,26 @@ mod tests {
             Some(step) if step.step_id == "step-1" && !step.editable
         ));
 
-        app.reconnect_request = Some((78, "s1".into()));
-        app.reconnect_events.push(Event::StepResolved {
+        app.daemon_lost();
+        let (client, _sent) = DaemonClient::recording();
+        let (_sender, inbox) = mpsc::channel();
+        app.attach_daemon(client, inbox);
+        let (request, _) = app
+            .reconnect_request
+            .clone()
+            .expect("reconnect snapshot request");
+        app.on_event(Event::StepResolved {
             session_id: "s1".into(),
             step_id: "step-1".into(),
         });
-        app.apply_reconnect_snapshot(78, snapshot);
+        assert!(app.reconnect_events.iter().any(|event| matches!(
+            event,
+            Event::StepResolved {
+                session_id,
+                step_id
+            } if session_id == "s1" && step_id == "step-1"
+        )));
+        app.apply_reconnect_snapshot(request, snapshot);
         assert!(
             app.step.is_none(),
             "a stale snapshot must not restore a resolved prompt"
