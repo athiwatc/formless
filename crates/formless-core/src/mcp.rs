@@ -4,6 +4,7 @@
 //! Tools; executed by the server, never by the sandbox).
 
 use anyhow::{anyhow, Context, Result};
+use formless_runtime::process_group::SupervisedChild;
 use formless_runtime::LockExt as _;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -17,6 +18,7 @@ use crate::{Paths, Store};
 
 pub const PREFIX: &str = "mcp__";
 const PROTOCOL_VERSION: &str = "2025-06-18";
+const MCP_STOP_GRACE: std::time::Duration = std::time::Duration::from_millis(100);
 
 /// Registry name of a server's tool: `mcp__<server>__<tool>`, restricted
 /// to the characters provider function names allow (max 64).
@@ -122,8 +124,8 @@ type Pending = Arc<StdMutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>
 enum Io {
     /// A child process: newline-delimited JSON-RPC on stdin/stdout.
     Stdio {
-        stdin: Mutex<tokio::process::ChildStdin>,
-        child: StdMutex<Option<tokio::process::Child>>,
+        stdin: Mutex<Option<tokio::process::ChildStdin>>,
+        child: StdMutex<Option<SupervisedChild>>,
     },
     /// Streamable HTTP: every message is a POST; an answer comes back as
     /// the JSON body or on an SSE body. The session id rides on a header.
@@ -280,19 +282,31 @@ impl Connection {
             .envs(server_env(cfg))
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .kill_on_drop(true);
+            .stderr(std::process::Stdio::piped());
         if let Some(dir) = &cfg.cwd {
             cmd.current_dir(dir);
         }
-        #[cfg(unix)]
-        cmd.process_group(0);
-        let mut child = cmd
-            .spawn()
+        #[cfg(target_os = "linux")]
+        unsafe {
+            use std::os::unix::process::CommandExt;
+            let parent_pid = std::process::id() as libc::pid_t;
+            cmd.as_std_mut().pre_exec(move || {
+                if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL) == -1 {
+                    return Err(std::io::Error::last_os_error());
+                }
+                if libc::getppid() != parent_pid {
+                    return Err(std::io::Error::from_raw_os_error(libc::ECHILD));
+                }
+                Ok(())
+            });
+        }
+        let mut child = SupervisedChild::spawn(cmd)
+            .map_err(anyhow::Error::msg)
             .with_context(|| format!("start MCP server '{name}' ({})", cfg.command))?;
-        let stdin = child.stdin.take().context("server stdin")?;
-        let stdout = child.stdout.take().context("server stdout")?;
-        let stderr = child.stderr.take().context("server stderr")?;
+        let (stdin, stdout, stderr) = child.take_pipes();
+        let stdin = stdin.context("server stdin")?;
+        let stdout = stdout.context("server stdout")?;
+        let stderr = stderr.context("server stderr")?;
         tokio::spawn(async move {
             if let Err(error) = crate::mcp_log::capture(stderr, log).await {
                 tracing::warn!(path = %log_path.display(), %error, "capture MCP stderr");
@@ -305,7 +319,7 @@ impl Connection {
         );
         let conn = Self::new(
             Io::Stdio {
-                stdin: Mutex::new(stdin),
+                stdin: Mutex::new(Some(stdin)),
                 child: StdMutex::new(Some(child)),
             },
             pending.clone(),
@@ -429,6 +443,9 @@ impl Connection {
         match &self.io {
             Io::Stdio { stdin, .. } => {
                 let mut stdin = stdin.lock().await;
+                let Some(stdin) = stdin.as_mut() else {
+                    return Err(anyhow!("MCP server is stopping"));
+                };
                 stdin.write_all(format!("{msg}\n").as_bytes()).await?;
                 stdin.flush().await?;
             }
@@ -645,23 +662,15 @@ impl Connection {
         }
     }
 
-    /// Stop the server: kill a stdio process group, close an event stream.
-    pub fn stop(&self) {
+    /// Close stdio and stop the server's process tree.
+    pub async fn stop(&self) {
         self.alive.store(false, Ordering::SeqCst);
         match &self.io {
-            Io::Stdio { child, .. } => {
-                if let Some(mut child) = child.locked().take() {
-                    #[cfg(unix)]
-                    if let Some(pid) = child.id() {
-                        extern "C" {
-                            fn kill(pid: i32, sig: i32) -> i32;
-                        }
-                        // SAFETY: plain syscall; the server leads its own group.
-                        unsafe {
-                            kill(-(pid as i32), 9);
-                        }
-                    }
-                    let _ = child.start_kill();
+            Io::Stdio { stdin, child } => {
+                drop(stdin.lock().await.take());
+                let child = child.locked().take();
+                if let Some(child) = child {
+                    let _ = child.terminate_gracefully(MCP_STOP_GRACE).await;
                 }
             }
             Io::LegacySse { reader, .. } => reader.abort(),
@@ -672,7 +681,30 @@ impl Connection {
 
 impl Drop for Connection {
     fn drop(&mut self) {
-        self.stop();
+        self.alive.store(false, Ordering::SeqCst);
+        match &mut self.io {
+            Io::Stdio { stdin, child } => {
+                drop(
+                    stdin
+                        .get_mut()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .take(),
+                );
+                if let Some(child) = child
+                    .get_mut()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .take()
+                {
+                    if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+                        runtime.spawn(async move {
+                            let _ = child.terminate_gracefully(MCP_STOP_GRACE).await;
+                        });
+                    }
+                }
+            }
+            Io::LegacySse { reader, .. } => reader.abort(),
+            Io::Http { .. } => {}
+        }
     }
 }
 
@@ -759,15 +791,25 @@ impl Manager {
 
     /// Stop servers idle for `idle_secs` (they restart on the next call).
     pub async fn reap_idle(&self, idle_secs: u64) {
-        let now = now_secs();
-        self.conns.lock().await.retain(|_, c| {
-            let keep =
-                c.is_alive() && now.saturating_sub(c.last_used.load(Ordering::SeqCst)) < idle_secs;
-            if !keep {
-                c.stop();
-            }
-            keep
-        });
+        let stopped = {
+            let now = now_secs();
+            let mut stopped = Vec::new();
+            self.conns.lock().await.retain(|_, c| {
+                let keep = c.is_alive()
+                    && now.saturating_sub(c.last_used.load(Ordering::SeqCst)) < idle_secs;
+                if !keep {
+                    stopped.push(c.clone());
+                }
+                keep
+            });
+            stopped
+        };
+        futures_util::future::join_all(
+            stopped
+                .into_iter()
+                .map(|connection| async move { connection.stop().await }),
+        )
+        .await;
     }
 
     pub async fn is_running(&self, server: &str) -> bool {
@@ -792,8 +834,9 @@ impl Manager {
 
     /// Stop one server (it starts again on its next use).
     pub async fn stop(&self, server: &str) {
-        if let Some(c) = self.conns.lock().await.remove(server) {
-            c.stop();
+        let connection = self.conns.lock().await.remove(server);
+        if let Some(connection) = connection {
+            connection.stop().await;
         }
     }
 
@@ -809,9 +852,13 @@ impl Manager {
     }
 
     pub async fn stop_all(&self) {
-        for (_, c) in self.conns.lock().await.drain() {
-            c.stop();
-        }
+        let connections: Vec<_> = self.conns.lock().await.drain().map(|(_, c)| c).collect();
+        futures_util::future::join_all(
+            connections
+                .into_iter()
+                .map(|connection| async move { connection.stop().await }),
+        )
+        .await;
     }
 }
 

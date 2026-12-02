@@ -23,6 +23,23 @@ fn fake_mcp_server() {
     if let Ok(marker) = std::env::var("FL_FAKE_START_MARKER") {
         std::fs::write(marker, "started").unwrap();
     }
+    if let Ok(marker) = std::env::var("FL_FAKE_PID_FILE") {
+        std::fs::write(marker, std::process::id().to_string()).unwrap();
+    }
+    #[cfg(unix)]
+    let _descendant = std::env::var("FL_FAKE_DESCENDANT_PID_FILE")
+        .ok()
+        .map(|pid_file| {
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--ignored", "--exact", "fake_mcp_descendant", "--nocapture"])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap();
+            std::fs::write(pid_file, child.id().to_string()).unwrap();
+            child
+        });
     let out = std::sync::Arc::new(std::sync::Mutex::new(std::io::stdout()));
     let send = {
         let out = out.clone();
@@ -115,7 +132,78 @@ fn fake_mcp_server() {
         };
         send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
     }
+    if std::env::var("FL_FAKE_IGNORE_EOF").ok().as_deref() == Some("1") {
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(60));
+        }
+    }
+    if let Ok(marker) = std::env::var("FL_FAKE_EOF_MARKER") {
+        std::fs::write(marker, "eof").unwrap();
+    }
     std::process::exit(0);
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "subprocess fixture, invoked explicitly by MCP integration tests"]
+fn fake_mcp_descendant() {
+    unsafe {
+        libc::signal(libc::SIGTERM, libc::SIG_IGN);
+    }
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+#[ignore = "subprocess fixture, invoked explicitly by MCP integration tests"]
+fn mcp_parent_death_helper() {
+    let ready = std::env::var("FL_PARENT_READY_FILE").unwrap();
+    let pid_file = std::env::var("FL_PARENT_SERVER_PID_FILE").unwrap();
+    let paths = temp_paths("mcp-parent-death-helper");
+    let (mut cfg, _) = fake_server(&paths);
+    let server = cfg.servers.get_mut("fake").unwrap();
+    server.env.insert("FL_FAKE_PID_FILE".into(), pid_file);
+    server.env.insert("FL_FAKE_IGNORE_EOF".into(), "1".into());
+    let manager = Manager::default();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime
+        .block_on(manager.connection(&paths, &cfg, "fake"))
+        .unwrap();
+    std::fs::write(ready, "ready").unwrap();
+    loop {
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+#[cfg(unix)]
+fn process_is_running(pid: u32) -> bool {
+    #[cfg(target_os = "linux")]
+    if let Ok(stat) = std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+        if stat
+            .rsplit_once(')')
+            .is_some_and(|(_, status)| status.trim_start().starts_with('Z'))
+        {
+            return false;
+        }
+    }
+    let result = unsafe { libc::kill(pid as libc::pid_t, 0) };
+    result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
+}
+
+#[cfg(unix)]
+async fn wait_for_process_exit(pid: u32) -> bool {
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while process_is_running(pid) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .is_ok()
 }
 
 pub fn temp_paths(tag: &str) -> Paths {
@@ -340,7 +428,7 @@ async fn stdio_servers_list_call_cancel_restart_and_stay_isolated() {
     );
 
     // A dead server is started again on the next call.
-    conn.stop();
+    conn.stop().await;
     let r = mcp
         .call(&paths, &cfg, "fake", "echo", json!({"text": "back"}))
         .await
@@ -383,6 +471,127 @@ async fn stdio_servers_list_call_cancel_restart_and_stay_isolated() {
             .retired
     );
     mcp.stop_all().await;
+}
+
+#[tokio::test]
+async fn idle_reap_closes_mcp_stdin_gracefully() {
+    let paths = temp_paths("mcp-idle-eof");
+    let (mut cfg, _) = fake_server(&paths);
+    let eof_marker = paths.data_dir.join("eof");
+    cfg.servers.get_mut("fake").unwrap().env.insert(
+        "FL_FAKE_EOF_MARKER".into(),
+        eof_marker.to_string_lossy().into(),
+    );
+    let mcp = Manager::default();
+
+    mcp.connection(&paths, &cfg, "fake").await.unwrap();
+    mcp.reap_idle(0).await;
+
+    assert_eq!(std::fs::read_to_string(eof_marker).unwrap(), "eof");
+    assert!(!mcp.is_running("fake").await);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn stop_all_closes_mcp_stdin_and_kills_descendants() {
+    let paths = temp_paths("mcp-stop-tree");
+    let (mut cfg, _) = fake_server(&paths);
+    let eof_marker = paths.data_dir.join("eof");
+    let descendant_pid_file = paths.data_dir.join("descendant.pid");
+    let server = cfg.servers.get_mut("fake").unwrap();
+    server.env.insert(
+        "FL_FAKE_EOF_MARKER".into(),
+        eof_marker.to_string_lossy().into(),
+    );
+    server.env.insert(
+        "FL_FAKE_DESCENDANT_PID_FILE".into(),
+        descendant_pid_file.to_string_lossy().into(),
+    );
+    let mcp = Manager::default();
+
+    mcp.connection(&paths, &cfg, "fake").await.unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(3), async {
+        while !descendant_pid_file.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("fixture descendant started");
+    let descendant_pid: u32 = std::fs::read_to_string(descendant_pid_file)
+        .unwrap()
+        .parse()
+        .unwrap();
+
+    mcp.stop_all().await;
+
+    assert_eq!(std::fs::read_to_string(eof_marker).unwrap(), "eof");
+    let descendant_stopped = wait_for_process_exit(descendant_pid).await;
+    if !descendant_stopped {
+        unsafe {
+            libc::kill(descendant_pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    assert!(
+        descendant_stopped,
+        "MCP descendant {descendant_pid} remained after stop_all"
+    );
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn mcp_stdio_child_dies_with_its_parent() {
+    let paths = temp_paths("mcp-parent-death");
+    let ready = paths.data_dir.join("ready");
+    let server_pid_file = paths.data_dir.join("server.pid");
+    let mut parent = std::process::Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--ignored",
+            "--exact",
+            "mcp_parent_death_helper",
+            "--nocapture",
+        ])
+        .env("FL_PARENT_READY_FILE", &ready)
+        .env("FL_PARENT_SERVER_PID_FILE", &server_pid_file)
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let ready_result = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+        while !ready.exists() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await;
+    if ready_result.is_err() {
+        let _ = parent.kill();
+        let _ = parent.wait();
+        panic!("parent fixture did not start its MCP server");
+    }
+    let server_pid = match std::fs::read_to_string(server_pid_file) {
+        Ok(pid) => match pid.parse() {
+            Ok(pid) => pid,
+            Err(error) => {
+                let _ = parent.kill();
+                let _ = parent.wait();
+                panic!("invalid fixture server PID: {error}");
+            }
+        },
+        Err(error) => {
+            let _ = parent.kill();
+            let _ = parent.wait();
+            panic!("cannot read fixture server PID: {error}");
+        }
+    };
+    parent.kill().unwrap();
+    parent.wait().unwrap();
+
+    let died = wait_for_process_exit(server_pid).await;
+    if !died {
+        unsafe {
+            libc::kill(server_pid as libc::pid_t, libc::SIGKILL);
+        }
+    }
+    assert!(died, "MCP stdio child {server_pid} survived its parent");
 }
 
 /// End to end: the daemon lists a configured server's tools into the
