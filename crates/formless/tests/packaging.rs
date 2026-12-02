@@ -566,14 +566,14 @@ fn install_script_is_atomic_and_preflights() {
         "#!/bin/sh\necho new\n"
     );
 
-    let musl_loader_dir = dir.join("synthetic-musl");
+    let musl_loader_dir = dir.join("synthetic musl $loader's path");
     std::fs::create_dir_all(&musl_loader_dir).unwrap();
     std::fs::write(musl_loader_dir.join("ld-musl-x86_64.so.1"), "fixture").unwrap();
     let installer_source = std::fs::read_to_string(root().join("scripts/install.sh")).unwrap();
     let loader_globs =
         "for loader in /lib/ld-musl-*.so.1 /lib64/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do";
     assert!(installer_source.contains(loader_globs));
-    let fixture_glob = format!("for loader in {}/*.so.1; do", musl_loader_dir.display());
+    let fixture_glob = r#"for loader in "$FORMLESS_TEST_MUSL_LOADER_DIR"/*.so.1; do"#;
     let fixture_installer = dir.join("install-with-fixture-loader.sh");
     std::fs::write(
         &fixture_installer,
@@ -593,6 +593,10 @@ fn install_script_is_atomic_and_preflights() {
     let out = install_with_script(
         &fixture_installer,
         &[
+            (
+                "FORMLESS_TEST_MUSL_LOADER_DIR",
+                musl_loader_dir.to_str().unwrap(),
+            ),
             ("FORMLESS_TARGET", ""),
             ("FORMLESS_VERSION", "v0.9.0"),
             ("PATH", glibc_path.to_str().unwrap()),
@@ -622,6 +626,10 @@ fn install_script_is_atomic_and_preflights() {
     let out = install_with_script(
         &fixture_installer,
         &[
+            (
+                "FORMLESS_TEST_MUSL_LOADER_DIR",
+                musl_loader_dir.to_str().unwrap(),
+            ),
             ("FORMLESS_TARGET", ""),
             ("FORMLESS_VERSION", "v0.9.0"),
             ("PATH", fallback_path.to_str().unwrap()),
