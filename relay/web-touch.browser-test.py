@@ -62,6 +62,8 @@ def install_fixture(page, mobile):
         filler.style.height='1200px';filler.textContent='Long transcript content for vertical scrolling.';
         message.querySelector('.bubble').append(filler);
       }
+      const codeText="const fixture = 'copied'; "+"x".repeat(160);
+      window.__touchCode=codeText;
       const samples=document.createElement('div');samples.id='touch-controls';
       samples.innerHTML='<button class="btn small" id="touch-small" type="button">Small</button>'+
         '<button class="chip-btn" id="touch-chip" type="button">Chip</button>'+
@@ -72,7 +74,7 @@ def install_fixture(page, mobile):
         '<ul class="compose-popup" style="position:static"><li id="touch-suggestion">Suggestion fixture</li></ul>'+
         '<div class="modal"><ul class="picker-list"><li id="touch-picker">Picker fixture</li></ul></div>'+
         '<table class="table"><tbody><tr id="touch-table-row"><td>Clickable row fixture</td></tr></tbody></table>';
-      document.querySelector('#transcript').replaceChildren(message,d.codeBlock("const fixture = 'copied';",'js'),samples);
+      document.querySelector('#transcript').replaceChildren(message,d.codeBlock(codeText,'js'),samples);
     }""", mobile)
 
 
@@ -93,15 +95,24 @@ try:
             points = [{"x": x, "y": y}] if kind not in ("touchEnd", "touchCancel") else []
             cdp.send("Input.dispatchTouchEvent", {"type": kind, "touchPoints": points})
 
+        def swipe(cdp, start, end, steps=5):
+            touch(cdp, "touchStart", *start)
+            for step in range(1, steps + 1):
+                x = round(start[0] + (end[0] - start[0]) * step / steps)
+                y = round(start[1] + (end[1] - start[1]) * step / steps)
+                touch(cdp, "touchMove", x, y)
+            touch(cdp, "touchEnd", *end)
+
         cdp = mobile_context.new_cdp_session(mobile)
         touch(cdp, "touchStart", 2, 400)
-        touch(cdp, "touchMove", 112, 405)
+        for point in ((8, 400), (18, 401), (44, 402), (112, 405)):
+            touch(cdp, "touchMove", *point)
         touch(cdp, "touchCancel", 112, 405)
+        check(mobile.locator("#menu-btn").get_attribute("aria-expanded") == "false", "cancelled edge gestures do not open the drawer")
+        swipe(cdp, (2, 400), (112, 405))
         mobile.wait_for_function('document.querySelector("#menu-btn").getAttribute("aria-expanded")==="true"')
-        check(mobile.locator("#sidebar-scrim").is_visible(), "rightward edge swipe still opens after pointer cancellation")
-        touch(cdp, "touchStart", 180, 400)
-        touch(cdp, "touchMove", 70, 405)
-        touch(cdp, "touchEnd", 70, 405)
+        check(mobile.locator("#sidebar-scrim").is_visible(), "rightward edge swipe opens the drawer on touchend")
+        swipe(cdp, (180, 400), (70, 405))
         mobile.wait_for_function('document.querySelector("#menu-btn").getAttribute("aria-expanded")==="false"')
         check(mobile.locator("#sidebar-scrim").is_hidden(), "leftward drawer swipe closes it")
 
@@ -139,7 +150,15 @@ try:
         copy = mobile.locator(".copy")
         check(copy.evaluate("e=>getComputedStyle(e).opacity") == "1", "code copy is visible without hover")
         copy.tap()
-        check(mobile.evaluate("__touchCopies[0]") == "const fixture = 'copied';", "visible code copy action is tappable")
+        check(mobile.evaluate("__touchCopies[0] === __touchCode"), "visible code copy action is tappable")
+
+        code = mobile.locator(".codeblock pre")
+        check(code.evaluate("e=>e.scrollWidth>e.clientWidth"), "long code fixture has its own horizontal scroll range")
+        code_box = code.bounding_box()
+        swipe(cdp, (code_box["x"] + code_box["width"] - 12, code_box["y"] + code_box["height"] / 2),
+              (code_box["x"] + 24, code_box["y"] + code_box["height"] / 2))
+        mobile.wait_for_function('document.querySelector(".codeblock pre").scrollLeft > 0')
+        check(mobile.locator("#menu-btn").get_attribute("aria-expanded") == "false", "horizontal code scrolling does not open the drawer")
 
         mobile.locator("#touch-message > .msg-menu").tap()
         menu = mobile.get_by_role("menu", name="Message actions")

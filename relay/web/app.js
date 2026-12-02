@@ -10087,19 +10087,74 @@
   let messagePress = null;
   let longPressContextNode = null;
   let suppressGestureClick = false;
+  function startDrawerGesture(e) {
+    if (e.touches.length !== 1 || activeDialog()) {
+      drawerGesture = null;
+      return;
+    }
+    const touch = e.changedTouches[0];
+    const target = e.target instanceof Element ? e.target : null;
+    if (!touch || !target) return;
+    const sidebar = $("sidebar");
+    if (S.view !== "chat" || getComputedStyle(sidebar).position !== "absolute") return;
+    const open = sidebar.classList.contains("open");
+    if (open && sidebar.contains(target)) {
+      drawerGesture = { identifier: touch.identifier, mode: "close", x: touch.clientX, y: touch.clientY, claimed: false };
+      return;
+    }
+    if (!open && !target.closest(".codeblock, .md pre, .md table, .md-table, .diagram-view")) {
+      const safeLeft = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--safe-left")) || 0;
+      const edge = Math.min(48, Math.max(24, safeLeft + 12));
+      if (touch.clientX <= edge) {
+        drawerGesture = { identifier: touch.identifier, mode: "open", x: touch.clientX, y: touch.clientY, claimed: false };
+      }
+    }
+  }
+  function moveDrawerGesture(e) {
+    if (!drawerGesture) return;
+    if (e.touches.length !== 1) {
+      drawerGesture = null;
+      return;
+    }
+    const touch = Array.from(e.changedTouches).find(candidate => candidate.identifier === drawerGesture.identifier);
+    if (!touch) {
+      drawerGesture = null;
+      return;
+    }
+    const dx = touch.clientX - drawerGesture.x, dy = touch.clientY - drawerGesture.y;
+    if (!drawerGesture.claimed && Math.abs(dy) >= 10 && Math.abs(dy) > Math.abs(dx) * 1.25) {
+      drawerGesture = null;
+      return;
+    }
+    if (!drawerGesture.claimed && Math.abs(dx) >= 12 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+      drawerGesture.claimed = true;
+    }
+    if (drawerGesture.claimed && e.cancelable) e.preventDefault();
+  }
+  function finishDrawerGesture(gesture, x, y) {
+    const dx = x - gesture.x, dy = y - gesture.y;
+    if (!gesture.claimed || Math.abs(dx) < 56 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+    if ((gesture.mode === "open" && dx > 0) || (gesture.mode === "close" && dx < 0)) {
+      suppressGestureClick = true;
+      window.setTimeout(() => { suppressGestureClick = false; }, 0);
+      if (gesture.mode === "open") openSidebar({ focus: true });
+      else closeSidebar();
+    }
+  }
+  function endDrawerGesture(e) {
+    if (!drawerGesture) return;
+    const gesture = drawerGesture;
+    drawerGesture = null;
+    const touch = Array.from(e.changedTouches).find(candidate => candidate.identifier === gesture.identifier);
+    if (touch) finishDrawerGesture(gesture, touch.clientX, touch.clientY);
+  }
+  function cancelDrawerGesture() {
+    drawerGesture = null;
+  }
   function startTouchGesture(e) {
     if (e.pointerType !== "touch" || e.button !== 0 || e.isPrimary === false || activeDialog()) return;
     const target = e.target instanceof Element ? e.target : null;
     if (!target) return;
-    const sidebar = $("sidebar");
-    if (S.view === "chat" && getComputedStyle(sidebar).position === "absolute") {
-      const open = sidebar.classList.contains("open");
-      const safeLeft = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--safe-left")) || 0;
-      const edge = Math.min(48, Math.max(24, safeLeft + 12));
-      if (open && sidebar.contains(target)) drawerGesture = { pointerId: e.pointerId, mode: "close", x: e.clientX, y: e.clientY };
-      else if (!open && e.clientX <= edge) drawerGesture = { pointerId: e.pointerId, mode: "open", x: e.clientX, y: e.clientY };
-    }
-    if (drawerGesture) return;
     const message = target.closest(".msg[data-message-id]");
     if (!message?.currentMessage || target.closest("button, a[href], input, textarea, select, [role=button]")) return;
     const press = { pointerId: e.pointerId, node: message, x: e.clientX, y: e.clientY, elapsed: false, timer: 0 };
@@ -10113,25 +10168,6 @@
         && Math.hypot(e.clientX - messagePress.x, e.clientY - messagePress.y) > 10) {
       window.clearTimeout(messagePress.timer);
       messagePress = null;
-    }
-    if (!drawerGesture || e.pointerId !== drawerGesture.pointerId) return;
-    const dx = e.clientX - drawerGesture.x, dy = e.clientY - drawerGesture.y;
-    if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx) * 1.25) {
-      drawerGesture = null;
-      return;
-    }
-    if (Math.abs(dx) > 10 && Math.abs(dx) > Math.abs(dy) * 1.25) {
-      if (e.cancelable) e.preventDefault();
-    }
-  }
-  function finishDrawerGesture(gesture, x, y) {
-    const dx = x - gesture.x, dy = y - gesture.y;
-    if (Math.abs(dx) < 56 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
-    if ((gesture.mode === "open" && dx > 0) || (gesture.mode === "close" && dx < 0)) {
-      suppressGestureClick = true;
-      window.setTimeout(() => { suppressGestureClick = false; }, 0);
-      if (gesture.mode === "open") openSidebar({ focus: true });
-      else closeSidebar();
     }
   }
   function messageHasTextSelection(message) {
@@ -10151,22 +10187,17 @@
         if (button) messageMenu(button, press.node.currentMessage, press.node);
       }
     }
-    if (!drawerGesture || e.pointerId !== drawerGesture.pointerId) return;
-    const gesture = drawerGesture;
-    drawerGesture = null;
-    finishDrawerGesture(gesture, e.clientX, e.clientY);
   }
   function cancelTouchGesture(e) {
     if (messagePress && e.pointerId === messagePress.pointerId) {
       window.clearTimeout(messagePress.timer);
       messagePress = null;
     }
-    if (drawerGesture && e.pointerId === drawerGesture.pointerId) {
-      const gesture = drawerGesture;
-      drawerGesture = null;
-      finishDrawerGesture(gesture, e.clientX, e.clientY);
-    }
   }
+  document.addEventListener("touchstart", startDrawerGesture, { passive: true, capture: true });
+  document.addEventListener("touchmove", moveDrawerGesture, { passive: false, capture: true });
+  document.addEventListener("touchend", endDrawerGesture, { passive: true, capture: true });
+  document.addEventListener("touchcancel", cancelDrawerGesture, { passive: true, capture: true });
   document.addEventListener("pointerdown", startTouchGesture, { passive: true });
   document.addEventListener("pointermove", moveTouchGesture, { passive: false });
   document.addEventListener("pointerup", endTouchGesture, { passive: true });
