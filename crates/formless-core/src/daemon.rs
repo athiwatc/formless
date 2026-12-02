@@ -48,6 +48,152 @@ mod resource_snapshot_tests {
     }
 }
 
+#[cfg(test)]
+mod request_dispatch_tests {
+    use super::*;
+
+    fn new_daemon() -> (std::path::PathBuf, Arc<Daemon>) {
+        let directory =
+            std::env::temp_dir().join(format!("fl-request-dispatch-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(directory.join("data"), directory.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        (directory, Arc::new(Daemon::new(paths).unwrap()))
+    }
+
+    #[tokio::test]
+    async fn paged_session_dispatch_resets_when_transcript_revision_changes() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let (directory, daemon) = new_daemon();
+        let (session_id, last_message_id) = daemon
+            .with_store(|store| {
+                let session = store.create_session(Some("paged dispatch".into()))?;
+                let mut last_message_id = String::new();
+                for index in 1..=5 {
+                    last_message_id = store
+                        .append_message(&session.id, "user", &format!("message {index}"))?
+                        .id;
+                }
+                Ok((session.id, last_message_id))
+            })
+            .unwrap();
+
+        let initial = daemon
+            .handle(Request::GetSessionPage {
+                id: session_id.clone(),
+                after_seq: None,
+                known_revision: None,
+                before_seq: None,
+                limit: Some(2),
+            })
+            .await
+            .unwrap();
+        assert_eq!(initial["history_reset"], false);
+        assert_eq!(initial["history_revision"], 0);
+        assert_eq!(initial["history_has_older"], true);
+        assert_eq!(initial["messages"].as_array().unwrap().len(), 2);
+
+        let appended = daemon
+            .with_store(|store| store.append_message(&session_id, "user", "message 6"))
+            .unwrap();
+        let delta = daemon
+            .handle(Request::GetSessionPage {
+                id: session_id.clone(),
+                after_seq: Some(5),
+                known_revision: Some(0),
+                before_seq: None,
+                limit: Some(2),
+            })
+            .await
+            .unwrap();
+        assert_eq!(delta["history_reset"], false);
+        assert_eq!(delta["messages"].as_array().unwrap().len(), 1);
+        assert_eq!(delta["messages"][0]["id"], appended.id);
+
+        daemon
+            .with_store(|store| {
+                store.edit_message(&session_id, &last_message_id, "edited message 5")?;
+                Ok(())
+            })
+            .unwrap();
+        let reset = daemon
+            .handle(Request::GetSessionPage {
+                id: session_id,
+                after_seq: Some(6),
+                known_revision: Some(0),
+                before_seq: None,
+                limit: Some(2),
+            })
+            .await
+            .unwrap();
+        assert_eq!(reset["history_reset"], true);
+        assert!(reset["history_revision"].as_i64().unwrap() > 0);
+        assert_eq!(reset["history_has_older"], true);
+        assert_eq!(reset["messages"].as_array().unwrap().len(), 2);
+        assert_eq!(reset["messages"][1]["content"], "edited message 5");
+        drop(daemon);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+
+    #[tokio::test]
+    async fn resource_snapshot_requests_dispatch_conditional_response_shapes() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let (directory, daemon) = new_daemon();
+
+        let tools = daemon
+            .handle(Request::GetToolsSnapshot {
+                known_version: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(tools["unchanged"], false);
+        assert!(tools["value"].is_array());
+        let tools_unchanged = daemon
+            .handle(Request::GetToolsSnapshot {
+                known_version: Some(tools["version"].as_str().unwrap().to_owned()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(tools_unchanged["unchanged"], true);
+        assert!(tools_unchanged.get("value").is_none());
+
+        let settings = daemon
+            .handle(Request::GetSettingsSnapshot {
+                known_version: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(settings["unchanged"], false);
+        assert!(settings["value"].is_object());
+        let settings_unchanged = daemon
+            .handle(Request::GetSettingsSnapshot {
+                known_version: Some(settings["version"].as_str().unwrap().to_owned()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(settings_unchanged["unchanged"], true);
+        assert!(settings_unchanged.get("value").is_none());
+
+        let proposals = daemon
+            .handle(Request::GetProposalsSnapshot {
+                known_version: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(proposals["unchanged"], false);
+        assert!(proposals["value"].is_array());
+        let proposals_unchanged = daemon
+            .handle(Request::GetProposalsSnapshot {
+                known_version: Some(proposals["version"].as_str().unwrap().to_owned()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(proposals_unchanged["unchanged"], true);
+        assert!(proposals_unchanged.get("value").is_none());
+        drop(daemon);
+        std::fs::remove_dir_all(directory).unwrap();
+    }
+}
+
 #[path = "topic_orchestrator.rs"]
 mod topic_orchestrator;
 
