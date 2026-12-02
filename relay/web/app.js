@@ -353,6 +353,18 @@
     attachmentPreviewUrls.delete(key);
     URL.revokeObjectURL(url);
   }
+  function clearAttachmentPreview(sessionId, attachment, url) {
+    if (attachment.uploading === true) {
+      if (attachment.previewUrl !== url) return;
+      attachment.previewUrl = null;
+    } else {
+      const key = attachmentPreviewKey(sessionId, attachment);
+      if (!key || attachmentPreviewUrls.get(key) !== url) return;
+      attachmentPreviewUrls.delete(key);
+    }
+    URL.revokeObjectURL(url);
+    if (S.current === sessionId) renderChips();
+  }
   function cleanupAttachmentPreviews(sessionId, attachments) {
     const prefix = sessionId + "\0";
     const retained = new Set(attachments.map((attachment) => attachmentPreviewKey(sessionId, attachment)).filter(Boolean));
@@ -11619,12 +11631,13 @@
           if (S.current === sid) renderChips();
         });
         (S.chips[sid] = S.chips[sid] || []).push(attachment);
-        const previewKey = previewUrl && attachmentPreviewKey(sid, attachment);
+        const retainedPreviewUrl = transfer.previewUrl;
+        const previewKey = retainedPreviewUrl && attachmentPreviewKey(sid, attachment);
         if (previewKey) {
-          attachmentPreviewUrls.set(previewKey, previewUrl);
+          attachmentPreviewUrls.set(previewKey, retainedPreviewUrl);
           transfer.previewUrl = null;
-        } else if (previewUrl) {
-          URL.revokeObjectURL(previewUrl);
+        } else if (retainedPreviewUrl) {
+          URL.revokeObjectURL(retainedPreviewUrl);
           transfer.previewUrl = null;
         }
         removeAttachmentTransfer(sid, transfer.id);
@@ -11653,6 +11666,7 @@
   /** The current Session's pending attachments, each removable (×). */
   function renderChips() {
     const box = $("attach-chips");
+    const sessionId = S.current;
     const previous = [...box.querySelectorAll("button[data-attachment-key]")];
     const focusIndex = previous.indexOf(document.activeElement);
     const focusKey = focusIndex >= 0 ? previous[focusIndex].dataset.attachmentKey : null;
@@ -11665,7 +11679,7 @@
       const key = uploading ? a.id : a.id || a.path || a.name || "";
       const status = uploading ? (a.error ? "Failed: " + a.error : a.preparing ? "Preparing image" : a.waiting ? "Waiting to upload" : "Uploading " + a.progress + "%") : "";
       return h("span", { class: "tag attach-chip" + (a.error ? " attach-chip-error" : ""), title: (a.mime || "file") + " · " + Math.max(1, Math.round(a.bytes / 1024)) + " KB" },
-        previewUrl ? h("img", { class: "attach-preview", src: previewUrl, alt: "", "aria-hidden": true })
+        previewUrl ? h("img", { class: "attach-preview", src: previewUrl, alt: "", "aria-hidden": true, onerror: () => clearAttachmentPreview(sessionId, a, previewUrl) })
           : h("span", { class: "attach-icon" }, (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
         h("span", { class: "attach-name" }, name),
         uploading ? h("span", { class: "attach-progress" + (a.error ? " attach-error" : ""), role: a.error ? "alert" : "status" }, status) : null,

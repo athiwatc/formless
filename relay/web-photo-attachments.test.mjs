@@ -37,7 +37,7 @@ function deferred() {
 test('the web file picker advertises images and common chat documents', () => {
   const input = html.match(/<input\b[^>]*\bid="attach-input"[^>]*>/)?.[0];
   assert.ok(input);
-  assert.match(input, /accept="image\/\*,\.pdf,\.txt,\.md,\.json,\.csv,audio\/wav,audio\/x-wav,audio\/mpeg,\.wav,\.mp3"/);
+  assert.match(input, /accept="image\/\*,\.heic,\.heif,\.pdf,\.txt,\.md,\.json,\.csv,audio\/wav,audio\/x-wav,audio\/mpeg,\.wav,\.mp3"/);
 });
 
 test('phone images are flattened to JPEG and capped at 1568 px without changing aspect ratio', async () => {
@@ -158,6 +158,89 @@ test('pending image chips show thumbnails and per-file progress or failure', () 
   assert.equal(find(children[1], 'button').props.disabled, true);
   assert.match(textContent(children[2]), /Failed: Could not convert HEIC/);
   assert.equal(find(children[2], 'button').props.disabled, false);
+});
+
+test('failed image previews fall back to icons and revoke their object URLs', () => {
+  const children = [];
+  const box = {
+    classList: { toggle() {} },
+    querySelectorAll: () => [],
+    replaceChildren(...nodes) { children.splice(0, children.length, ...nodes); },
+  };
+  const storedPreviewKey = 'session-1\0kept-original';
+  const previews = new Map([[storedPreviewKey, 'blob:kept-original']]);
+  const pending = { id: 'pending-original', name: 'pending.heic', mime: 'image/heic', bytes: 800, uploading: true, previewUrl: 'blob:pending-original' };
+  const revoked = [];
+  const c = vm.createContext({
+    S: { current: 'session-1', chips: { 'session-1': [{ id: 'kept-original', name: 'camera.heic', mime: 'image/heic', bytes: 1200 }] } },
+    attachmentTransfers: new Map([['session-1', [pending]]]),
+    attachmentPreviewUrls: previews,
+    attachmentPreviewKey: (sid, item) => sid + '\0' + (item.id || item.name),
+    URL: { revokeObjectURL: url => revoked.push(url) },
+    document: { activeElement: null },
+    $: id => id === 'attach-chips' ? box : null,
+    h: tree,
+  });
+  vm.runInContext([fn('clearAttachmentPreview'), fn('renderChips')].join('\n'), c);
+  c.renderChips();
+  const storedImage = find(children[0], 'img');
+  const pendingImage = find(children[1], 'img');
+  assert.equal(storedImage.props.src, 'blob:kept-original');
+  assert.equal(pendingImage.props.src, 'blob:pending-original');
+
+  c.S.current = 'another-session';
+  storedImage.props.onerror();
+  c.S.current = 'session-1';
+  c.renderChips();
+  pendingImage.props.onerror();
+
+  assert.equal(find(children[0], 'img'), null);
+  assert.equal(children[0].children[0].props.class, 'attach-icon');
+  assert.equal(find(children[1], 'img'), null);
+  assert.equal(children[1].children[0].props.class, 'attach-icon');
+  assert.equal(previews.has(storedPreviewKey), false);
+  assert.equal(pending.previewUrl, null);
+  assert.deepEqual(revoked, ['blob:kept-original', 'blob:pending-original']);
+
+  storedImage.props.onerror();
+  pendingImage.props.onerror();
+  assert.deepEqual(revoked, ['blob:kept-original', 'blob:pending-original']);
+});
+
+test('a preview that fails during upload is not restored after the upload completes', async () => {
+  const transfers = new Map(), previews = new Map(), revoked = [];
+  let c;
+  c = vm.createContext({
+    S: { current: 'session-1', chips: { 'session-1': [] } },
+    attachmentTransfers: transfers,
+    attachmentPreviewUrls: previews,
+    attachmentTransferSequence: 0,
+    URL: {
+      createObjectURL: file => 'blob:' + file.name,
+      revokeObjectURL: url => revoked.push(url),
+    },
+    chooseAttachmentOptions: async () => ({ preserveOriginal: true }),
+    uploadFile: async (sid, file) => {
+      c.clearAttachmentPreview(sid, transfers.get(sid)[0], 'blob:' + file.name);
+      return { id: 'uploaded', name: file.name, mime: file.type, bytes: file.size };
+    },
+    refreshAttachmentInventory: async () => [],
+    renderChips() {},
+    currentTopicAttempt: () => false,
+    note() {},
+  });
+  vm.runInContext([
+    fn('attachmentPreviewKey'), fn('addAttachmentTransfer'), fn('removeAttachmentTransfer'),
+    fn('isImageAttachment'), fn('clearAttachmentPreview'), fn('attachFiles'),
+  ].join('\n'), c);
+
+  const failed = await c.attachFiles([new File(['original'], 'camera.heic', { type: 'image/heic' })], 'session-1', 'scope');
+
+  assert.equal(failed.length, 0);
+  assert.equal(previews.size, 0);
+  assert.equal(transfers.size, 0);
+  assert.equal(c.S.chips['session-1'][0].id, 'uploaded');
+  assert.deepEqual(revoked, ['blob:camera.heic']);
 });
 
 test('every batch file blocks Send before decoding and between sequential photos', async () => {
