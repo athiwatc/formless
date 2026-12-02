@@ -20,10 +20,6 @@ fn one_shot_job_receipt_includes_resolved_next_run() {
 
 #[test]
 fn recurring_job_receipt_keeps_its_cron_summary() {
-    let receipt = job_add_receipt(
-        &json!({"id":"job-42", "cron":"0 9 * * 1-5"}),
-        false,
-    )
-    .unwrap();
+    let receipt = job_add_receipt(&json!({"id":"job-42", "cron":"0 9 * * 1-5"}), false).unwrap();
     assert_eq!(receipt, "scheduled job-42 (0 9 * * 1-5)");
 }

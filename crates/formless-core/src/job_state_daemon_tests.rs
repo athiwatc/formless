@@ -220,10 +220,7 @@ async fn import_all_round_trips_schedule_text_and_accepts_legacy_bundles() {
         .await
         .unwrap();
     bundle["jobs"][0]["schedule_text"] = serde_json::Value::String("every weekday at 9am".into());
-    f.daemon()
-        .handle(Request::DeleteJob { id })
-        .await
-        .unwrap();
+    f.daemon().handle(Request::DeleteJob { id }).await.unwrap();
 
     f.daemon()
         .handle(Request::ImportAll {
@@ -232,7 +229,10 @@ async fn import_all_round_trips_schedule_text_and_accepts_legacy_bundles() {
         .await
         .unwrap();
     let imported = f.daemon().with_store(|st| st.list_jobs()).unwrap();
-    assert_eq!(imported[0].schedule_text.as_deref(), Some("every weekday at 9am"));
+    assert_eq!(
+        imported[0].schedule_text.as_deref(),
+        Some("every weekday at 9am")
+    );
 
     f.daemon()
         .handle(Request::DeleteJob {
@@ -363,7 +363,10 @@ async fn scheduler_completion_after_schedule_edit_keeps_edited_next_run() {
         .with_store(|st| st.job_ran(&job, "started", Some(&stale_next)))
         .unwrap();
 
-    assert_eq!(f.job(&job.id).next_run.as_deref(), Some(edited_next.as_str()));
+    assert_eq!(
+        f.job(&job.id).next_run.as_deref(),
+        Some(edited_next.as_str())
+    );
 }
 
 #[tokio::test]

@@ -1798,16 +1798,23 @@ mod tests {
     #[test]
     fn schedule_run_schema_documents_natural_schedules_and_source_text() {
         let definition = schedule_run_definition();
-        let description = definition["function"]["description"]
-            .as_str()
-            .unwrap();
+        let description = definition["function"]["description"].as_str().unwrap();
         let schedule = definition["function"]["parameters"]["properties"]["cron"]["description"]
             .as_str()
             .unwrap();
-        assert!(description.contains("natural-language schedule"), "{description}");
-        assert!(description.contains("preserved as schedule_text"), "{description}");
+        assert!(
+            description.contains("natural-language schedule"),
+            "{description}"
+        );
+        assert!(
+            description.contains("preserved as schedule_text"),
+            "{description}"
+        );
         assert!(schedule.contains("every weekday at 9am"), "{schedule}");
-        assert!(schedule.contains("preserved as schedule_text"), "{schedule}");
+        assert!(
+            schedule.contains("preserved as schedule_text"),
+            "{schedule}"
+        );
     }
 
     #[test]

@@ -242,7 +242,11 @@ fn explicit_clock_times_override_daypart_defaults() {
     ] {
         let parsed = parse_schedule(phrase).unwrap();
         assert_eq!(parsed.cron, expected, "{phrase}");
-        assert!(parsed.assumptions.is_empty(), "{phrase}: {:?}", parsed.assumptions);
+        assert!(
+            parsed.assumptions.is_empty(),
+            "{phrase}: {:?}",
+            parsed.assumptions
+        );
     }
 }
 
