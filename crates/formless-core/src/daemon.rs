@@ -8900,11 +8900,9 @@ impl Daemon {
                             )
                         })
                 {
-                    routing_call.claim_contract(crate::routing_observation::Identity::new(
-                        provider.name(),
-                        provider.settings(),
-                        &answer.model_used,
-                    ));
+                    if let Some(identity) = routing_call.returned_identity() {
+                        routing_call.claim_contract(identity);
+                    }
                 }
             }
             if let Some(identity) = routing_call.contract_identity() {
@@ -19865,17 +19863,14 @@ impl HostOps for NestedOps {
             },
             None => Ok(Value::String(result.text)),
         };
-        let identity = crate::routing_observation::Identity::new(
-            provider.name(),
-            provider.settings(),
-            &result.model_used,
-        );
         if matches!(
             &value,
             Err(crate::provider::StructuredOutputError::InvalidJson { .. }
                 | crate::provider::StructuredOutputError::SchemaViolation { .. })
         ) {
-            routing_call.claim_contract(identity.clone());
+            if let Some(identity) = routing_call.returned_identity() {
+                routing_call.claim_contract(identity);
+            }
         }
         let observed = if self.cancel.is_cancelled() {
             crate::routing_observation::Outcome::Neutral(
@@ -19884,7 +19879,12 @@ impl HostOps for NestedOps {
         } else if let Some(contract) = routing_call.contract_identity() {
             crate::routing_observation::Outcome::ContractFailure(contract)
         } else if value.is_ok() && !terminal_neutral {
-            crate::routing_observation::Outcome::Success(identity)
+            routing_call.returned_identity().map_or(
+                crate::routing_observation::Outcome::Neutral(
+                    crate::routing_observation::Neutral::Unknown,
+                ),
+                crate::routing_observation::Outcome::Success,
+            )
         } else {
             crate::routing_observation::Outcome::Neutral(
                 crate::routing_observation::Neutral::Unknown,

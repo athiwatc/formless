@@ -234,27 +234,23 @@ impl Daemon {
                                 | StructuredOutputError::SchemaViolation { .. }
                         )
                     ) {
-                        routing_call.claim_contract(crate::routing_observation::Identity::new(
-                            provider.name(),
-                            provider.settings(),
-                            &repaired.model_used,
-                        ));
+                        if let Some(identity) = routing_call.returned_identity() {
+                            routing_call.claim_contract(identity);
+                        }
                     }
                     anyhow!("schema: final answer still mismatches after one repair: {error}")
                 })
                 .map(|_| ())
         };
-        use crate::routing_observation::{Identity, Neutral, Outcome};
+        use crate::routing_observation::{Neutral, Outcome};
         let observed = if cancel.is_cancelled() {
             Outcome::Neutral(Neutral::Cancelled)
         } else if let Some(identity) = routing_call.contract_identity() {
             Outcome::ContractFailure(identity)
         } else if validation.is_ok() {
-            Outcome::Success(Identity::new(
-                provider.name(),
-                provider.settings(),
-                &repaired.model_used,
-            ))
+            routing_call
+                .returned_identity()
+                .map_or(Outcome::Neutral(Neutral::Unknown), Outcome::Success)
         } else {
             Outcome::Neutral(Neutral::Unknown)
         };

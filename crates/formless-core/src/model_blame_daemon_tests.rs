@@ -525,7 +525,7 @@ async fn serving_model_attribution_creates_cross_tool_signal_and_suppresses_cand
             .unwrap()
             .model
             .as_deref(),
-        Some("stable-a <QA> & Co")
+        Some("answer-model-a")
     );
     assert_eq!(
         daemon
@@ -541,7 +541,7 @@ async fn serving_model_attribution_creates_cross_tool_signal_and_suppresses_cand
         .lock()
         .unwrap()
         .iter()
-        .any(|model| model == "stable-a <QA> & Co"));
+        .any(|model| model == "answer-model-a"));
     daemon
         .handle(Request::SetSessionModel {
             id: session_id.clone(),
