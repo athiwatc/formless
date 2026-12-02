@@ -17,6 +17,7 @@ function run(args) {
 test("bad dev relay arguments exit 2 with usage and no stack trace", () => {
   for (const args of [
     ["--host"], ["--host="], ["--database"], ["--database="],
+    ["--max-persistent-rooms"], ["--max-persistent-rooms=0"], ["--max-persistent-rooms=oops"],
     ["--allow-local-push", "--host=0.0.0.0"],
     ["--port"], ["--port=oops"], ["--port=-1"], ["--port=65536"],
     ["--port="], ["--port=1.5"], ["--port=0x10"], ["--port= "],
@@ -24,7 +25,7 @@ test("bad dev relay arguments exit 2 with usage and no stack trace", () => {
   ]) {
     const result = run(args);
     assert.equal(result.status, 2, JSON.stringify(args));
-    assert.match(result.stderr, /Usage: node relay\/dev\.mjs \[--host 127\.0\.0\.1\] \[--port 8787\] \[--database :memory:\] \[--mock-provider\] \[--allow-local-push\]/);
+    assert.match(result.stderr, /Usage: node relay\/dev\.mjs \[--host 127\.0\.0\.1\] \[--port 8787\] \[--database :memory:\] \[--max-persistent-rooms 1024\] \[--mock-provider\] \[--allow-local-push\]/);
     assert.equal(result.stdout, "");
   }
 });

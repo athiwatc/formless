@@ -25,6 +25,7 @@ export class PersistentStorage extends DevStorage {
     super(onAlarm, prepareDatabase(database));
     this.database.exec("CREATE TABLE IF NOT EXISTS relay_persistent_kv (key TEXT PRIMARY KEY, value TEXT NOT NULL)");
     this.database.exec("CREATE TABLE IF NOT EXISTS relay_persistent_alarm (id INTEGER PRIMARY KEY CHECK(id=1), alarm_at INTEGER NOT NULL)");
+    this.onMutation = () => {};
     this.insert = this.database.prepare("INSERT INTO relay_persistent_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value");
     for (const row of this.database.prepare("SELECT key, value FROM relay_persistent_kv ORDER BY key").all()) {
       this.data.set(row.key, JSON.parse(row.value));
@@ -63,6 +64,7 @@ export class PersistentStorage extends DevStorage {
     return this.serializeMutation(() => {
       this.insert.run(key, serialized);
       this.data.set(key, stored);
+      this.onMutation();
     });
   }
 
@@ -70,6 +72,7 @@ export class PersistentStorage extends DevStorage {
     return this.serializeMutation(() => {
       this.database.prepare("DELETE FROM relay_persistent_kv WHERE key=?").run(key);
       this.data.delete(key);
+      this.onMutation();
     });
   }
 
@@ -100,6 +103,7 @@ export class PersistentStorage extends DevStorage {
       }
       this.data.clear();
       for (const [key, value] of snapshot) this.data.set(key, value);
+      this.onMutation();
       return result;
     });
   }

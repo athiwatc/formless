@@ -285,10 +285,13 @@ to the same deploy command. No source edits are required for either route.
 ### Node container behind a TLS reverse proxy
 
 The Node adapter runs the Worker's `RelayRoom` and HTTP handler over a
-persistent SQLite file per room. Keep the `/data` volume across container
-replacements and run one instance; this adapter does not coordinate sockets
-across replicas. It binds inside the container, while the published host port
-is loopback-only:
+persistent SQLite file per room. It admits up to 1024 persistent rooms by
+default (`--max-persistent-rooms` adjusts the limit); full storage rejects new
+rooms without evicting existing subscriptions. Empty rooms are removed after
+their last socket and transport state are gone. Keep the `/data` volume across
+container replacements and run one instance; this adapter does not coordinate
+sockets across replicas. It binds inside the container, while the published
+host port is loopback-only:
 
 ```sh
 docker build -f relay/Dockerfile -t formless-relay .

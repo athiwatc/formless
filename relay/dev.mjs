@@ -17,8 +17,9 @@
 // relay.url = "ws://127.0.0.1:8787".
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
+import { existsSync, readdirSync, rmSync } from "node:fs";
 import { readFile } from "node:fs/promises";
-import { extname, join, normalize, resolve } from "node:path";
+import { basename, dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 import { PersistentStorage } from "./persistent-storage.mjs";
@@ -42,6 +43,7 @@ try {
       host: { type: "string", default: "127.0.0.1" },
       port: { type: "string", default: "8787" },
       database: { type: "string", default: ":memory:" },
+      "max-persistent-rooms": { type: "string", default: "1024" },
       "mock-provider": { type: "boolean", default: false },
       "allow-local-push": { type: "boolean", default: false },
     },
@@ -51,18 +53,22 @@ try {
   }
   if (!options.host.trim()) throw new Error("host must not be empty");
   if (!options.database) throw new Error("database path must not be empty");
+  if (!/^\d+$/.test(options["max-persistent-rooms"]) || !Number.isSafeInteger(Number(options["max-persistent-rooms"])) || Number(options["max-persistent-rooms"]) < 1) {
+    throw new Error("max-persistent-rooms must be a positive integer");
+  }
   const host = options.host.replace(/^\[|\]$/g, "");
   if (options["allow-local-push"] && host !== "127.0.0.1") {
     throw new Error("--allow-local-push requires --host 127.0.0.1");
   }
 } catch (error) {
   console.error("formless dev relay: " + error.message);
-  console.error("Usage: node relay/dev.mjs [--host 127.0.0.1] [--port 8787] [--database :memory:] [--mock-provider] [--allow-local-push]");
+  console.error("Usage: node relay/dev.mjs [--host 127.0.0.1] [--port 8787] [--database :memory:] [--max-persistent-rooms 1024] [--mock-provider] [--allow-local-push]");
   process.exit(2);
 }
 const port = Number(options.port);
 const host = options.host.replace(/^\[|\]$/g, "");
 const database = options.database;
+const maxPersistentRooms = Number(options["max-persistent-rooms"]);
 const mock = options["mock-provider"];
 const allowLocalPush = options["allow-local-push"];
 function roomDatabase(room) {
@@ -167,7 +173,7 @@ function close(conn){if(!conn.open)return;conn.open=false;try{conn.socket.end();
 // ----------------------------------------------------------------- rooms
 /** The Durable Object state RelayRoom uses: tagged sockets and storage. */
 class DevState {
- constructor(database){this.webSockets=[];this.storage=new PersistentStorage(()=>this.room?.alarm(),database);this.data=this.storage.data;}
+ constructor(database){this.webSockets=[];this.room=null;this.onEmpty=null;this.storage=new PersistentStorage(async()=>{await this.room?.alarm();this.onEmpty?.();},database);this.storage.onMutation=()=>this.onEmpty?.();this.data=this.storage.data;}
  acceptWebSocket(ws,tags){ws.tags=tags;this.webSockets.push(ws);}
  getWebSockets(tag){return this.webSockets.filter(ws=>ws.readyState!==3&&(!tag||ws.tags.includes(tag)));}
  waitUntil(promise){promise.catch(()=>console.error("relay: background storage failed"));}
@@ -187,16 +193,87 @@ function roomSocket(conn) {
 }
 
 const rooms = new Map(); // room id -> { state, room }
+function persistentRoomCount() {
+  if (database === ":memory:") return 0;
+  const extension = extname(database) || ".sqlite";
+  const stem = database.slice(0, database.length - extname(database).length);
+  const prefix = basename(stem) + "-";
+  let names;
+  try {
+    names = readdirSync(dirname(database));
+  } catch (error) {
+    if (error.code === "ENOENT") return 0;
+    throw error;
+  }
+  return names.filter(name => {
+    if (!name.startsWith(prefix) || !name.endsWith(extension)) return false;
+    return /^[a-f0-9]{64}$/.test(name.slice(prefix.length, -extension.length));
+  }).length;
+}
+function roomHasState(room) {
+  if (room.state.data.size) return true;
+  try {
+    const ledger = room.room.budget.describe();
+    return ledger.natives.length > 0 || ledger.peers.length > 0;
+  } catch (_) {
+    return true;
+  }
+}
+function newRoom(id) {
+  const state = new DevState(roomDatabase(id));
+  const room = new RelayRoom(state, env);
+  const record = { state, room, closing: false };
+  state.room = room;
+  state.onEmpty = () => releaseEmptyRoom(id, record);
+  return record;
+}
+function deleteRoomDatabase(id) {
+  if (database === ":memory:") return;
+  const path = roomDatabase(id);
+  for (const suffix of ["", "-wal", "-shm", "-journal"]) {
+    rmSync(path + suffix, { force: true });
+  }
+}
+function releaseEmptyRoom(id, room) {
+  if (room.closing || room.state.webSockets.length || roomHasState(room)) return;
+  room.closing = true;
+  room.state.storage.close().then(() => {
+    if (rooms.get(id) !== room) return;
+    if (room.state.webSockets.length || roomHasState(room)) {
+      rooms.set(id, newRoom(id));
+      return;
+    }
+    rooms.delete(id);
+    deleteRoomDatabase(id);
+  }).catch(() => {
+    if (rooms.get(id) === room) rooms.delete(id);
+    console.error("relay: empty room cleanup failed");
+  });
+}
+function rejectUpgrade(socket, status) {
+  const timer=setTimeout(()=>socket.destroy(),NATIVE_CLOSE_GRACE_MS);timer.unref();socket.once("close",()=>clearTimeout(timer));
+  const label = status === 429 ? "Too Many Requests" : "Service Unavailable";
+  socket.end(`HTTP/1.1 ${status} ${label}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,()=>socket.destroy());
+}
 function joinRoom(id, role, mux, ua, req, socket) {
   let r = rooms.get(id);
   if (!r) {
-    const state = new DevState(roomDatabase(id));
-    r = { state, room: new RelayRoom(state, env) };state.room=r.room;
+    const path = roomDatabase(id);
+    try {
+      if (database !== ":memory:" && !existsSync(path) && persistentRoomCount() >= maxPersistentRooms) {
+        rejectUpgrade(socket, 429);
+        return;
+      }
+    } catch (_) {
+      rejectUpgrade(socket, 503);
+      return;
+    }
+    r = newRoom(id);
     rooms.set(id, r);
   }
+  if (r.closing) { rejectUpgrade(socket, 429); return; }
   if(!r.room.canAdmit(role)){
-    const timer=setTimeout(()=>socket.destroy(),NATIVE_CLOSE_GRACE_MS);timer.unref();socket.once("close",()=>clearTimeout(timer));
-    socket.end("HTTP/1.1 429 Too Many Requests\r\nConnection: close\r\nContent-Length: 0\r\n\r\n",()=>socket.destroy());return;
+    rejectUpgrade(socket, 429);return;
   }
   const conn = wsAccept(req, socket);
   const ws = roomSocket(conn);
@@ -208,8 +285,7 @@ function joinRoom(id, role, mux, ua, req, socket) {
   conn.onClose = () => {
     r.state.webSockets = r.state.webSockets.filter((w) => w !== ws);
     r.room.webSocketClose(ws);
-    // An empty room with nothing stored is forgotten.
-    if (!r.state.webSockets.length && !r.state.data.size) { r.state.storage.close();rooms.delete(id); }
+    releaseEmptyRoom(id, r);
   };
   console.log("relay: " + role + " joined " + id.slice(0, 8) + "… (" + r.state.getWebSockets("client").length + " client(s))");
 }

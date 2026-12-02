@@ -1,14 +1,25 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
+import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { extname, join } from "node:path";
 import { b64u } from "./push.mjs";
-import { deadline, deferred, endpoints, server } from "./test-bounded-wire.mjs";
+import { deadline, deferred, endpoints, EndpointPeer, server } from "./test-bounded-wire.mjs";
 
 const delay = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
+const roomDatabase = (database, room) => {
+  const extension = extname(database);
+  const stem = database.slice(0, database.length - extension.length);
+  return `${stem}-${createHash("sha256").update(room).digest("hex")}${extension || ".sqlite"}`;
+};
+async function waitForMissing(path) {
+  await deadline((async () => {
+    while (existsSync(path) || existsSync(`${path}-wal`) || existsSync(`${path}-shm`)) await delay(10);
+  })(), "empty room database cleanup", 5000);
+}
 
 test("persists valid subscriptions across Node restarts without sharing rooms", { timeout: 30000 }, async t => {
   const directory = mkdtempSync(join(tmpdir(), "formless-relay-process-"));
@@ -91,4 +102,32 @@ test("persists valid subscriptions across Node restarts without sharing rooms", 
   } finally {
     await relay.close();
   }
+});
+
+test("bounds persistent room admission and removes empty room databases", { timeout: 15000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), "formless-relay-room-cap-"));
+  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  const database = join(directory, "relay.sqlite");
+  const relay = await server({ database, maxPersistentRooms: 1 });
+  t.after(() => relay.close());
+  const firstRoom = "a".repeat(32);
+  const secondRoom = "b".repeat(32);
+  const firstDatabase = roomDatabase(database, firstRoom);
+  const secondDatabase = roomDatabase(database, secondRoom);
+  const firstPeer = await relay.openRoom(firstRoom, "client");
+  const firstBrowser = new EndpointPeer(firstPeer, "client");
+  await firstBrowser.waitFor(() => firstBrowser.cid);
+  await firstBrowser.settled();
+  assert.ok(existsSync(firstDatabase));
+  await assert.rejects(relay.openRoom(secondRoom, "client"), /upgrade status 429/);
+
+  firstPeer.terminate();
+  await waitForMissing(firstDatabase);
+  const secondPeer = await relay.openRoom(secondRoom, "client");
+  const secondBrowser = new EndpointPeer(secondPeer, "client");
+  await secondBrowser.waitFor(() => secondBrowser.cid);
+  await secondBrowser.settled();
+  assert.ok(existsSync(secondDatabase));
+  secondPeer.terminate();
+  await waitForMissing(secondDatabase);
 });
