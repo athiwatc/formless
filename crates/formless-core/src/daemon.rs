@@ -3410,17 +3410,20 @@ impl Daemon {
                 expected,
                 desired,
             } => {
-                let session =
-                    self.with_store(|st| st.compare_set_session_model(&id, &expected, &desired))?;
+                let (session, signal_cleared) = self.with_store(|st| {
+                    st.compare_set_session_model_with_signal(&id, &expected, &desired)
+                })?;
                 // Explicit metadata API: no optional paid probe, Run or message.
                 // A running Run retains the selection it already sampled.
                 self.broadcast(Event::SessionUpdated {
                     session: session.clone(),
                 });
-                self.broadcast(Event::ModelBlameSignalUpdated {
-                    session_id: id,
-                    signal: None,
-                });
+                if signal_cleared {
+                    self.broadcast(Event::ModelBlameSignalUpdated {
+                        session_id: id,
+                        signal: None,
+                    });
+                }
                 Ok(serde_json::to_value(session)?)
             }
             Request::SetSessionModel {
@@ -3445,9 +3448,10 @@ impl Daemon {
                     }
                     other => other,
                 };
-                let s = self
-                    .with_store(|st| st.set_session_model(&id, model, reasoning_effort))?
-                    .context(RequestFailure::not_found("session not found"))?;
+                let (s, signal_cleared) = self.with_store(|st| {
+                    st.set_session_model_with_signal(&id, model, reasoning_effort)
+                })?;
+                let s = s.context(RequestFailure::not_found("session not found"))?;
                 // Only a successful persisted selection can authorize the
                 // optional paid background test; missing Sessions and failed
                 // writes must have no provider side effects.
@@ -3463,10 +3467,12 @@ impl Daemon {
                     });
                 }
                 self.broadcast(Event::SessionUpdated { session: s.clone() });
-                self.broadcast(Event::ModelBlameSignalUpdated {
-                    session_id: id,
-                    signal: None,
-                });
+                if signal_cleared {
+                    self.broadcast(Event::ModelBlameSignalUpdated {
+                        session_id: id,
+                        signal: None,
+                    });
+                }
                 Ok(serde_json::to_value(s)?)
             }
             Request::GetModelBlameSignal { session_id } => {

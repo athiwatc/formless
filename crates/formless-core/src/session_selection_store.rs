@@ -35,6 +35,16 @@ impl Store {
         expected: &SessionModelSelection,
         desired: &SessionModelSelection,
     ) -> Result<SessionInfo> {
+        self.compare_set_session_model_with_signal(id, expected, desired)
+            .map(|(session, _)| session)
+    }
+
+    pub(crate) fn compare_set_session_model_with_signal(
+        &self,
+        id: &str,
+        expected: &SessionModelSelection,
+        desired: &SessionModelSelection,
+    ) -> Result<(SessionInfo, bool)> {
         if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
             return Err(anyhow!("invalid Session identity"));
         }
@@ -49,8 +59,9 @@ impl Store {
                 return Err(anyhow!("Session model/effort changed; reload the complete pair before saving"));
             }
             if expected == desired {
-                return Ok(current);
+                return Ok((current, false));
             }
+            let signal_cleared = st.model_blame_signal(id)?.is_some();
             // IMMEDIATE transaction serializes external SQLite writers as well
             // as daemon clients. Compare both nullable values in this same write
             // statement too; unrelated metadata changes are preserved.
@@ -62,7 +73,11 @@ impl Store {
                 "UPDATE model_blame_signals SET status='superseded' WHERE session_id=?1 AND status='active'",
                 params![id],
             )?;
-            st.get_session(id)?.context("Session is unavailable")
+            st.advance_session_model_generation(id)?;
+            Ok((
+                st.get_session(id)?.context("Session is unavailable")?,
+                signal_cleared,
+            ))
         })
     }
 }

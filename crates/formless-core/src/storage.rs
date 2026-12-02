@@ -488,6 +488,143 @@ fn session_model_identity_changes_on_provider_and_role_changes() {
 
 #[cfg(test)]
 #[test]
+fn late_tools_from_a_prior_model_generation_cannot_create_a_signal_after_selection() {
+    let store = Store::open_in_memory().unwrap();
+    let caps = Capabilities::parse(&[]).unwrap();
+    let mut tools = Vec::new();
+    for index in 0..3 {
+        tools.push(
+            store
+                .create_tool_version(
+                    &format!("late_model_signal_fixture_{index}"),
+                    "",
+                    "{}",
+                    "{}",
+                    "",
+                    &caps,
+                    64,
+                    "user",
+                )
+                .unwrap(),
+        );
+    }
+    let session_id = "late-model-change-session";
+    store
+        .conn
+        .execute(
+            "INSERT INTO sessions(id,name,created_at,updated_at) VALUES(?1,?1,?2,?2)",
+            params![session_id, now()],
+        )
+        .unwrap();
+    let identity = |model: &str| formless_protocol::ModelIdentityInfo {
+        provider: "mock".into(),
+        role: Some("primary".into()),
+        model: model.into(),
+    };
+    assert_eq!(
+        store
+            .record_session_model_identity(session_id, &identity("model-a"))
+            .unwrap(),
+        0
+    );
+    for (tool, version) in &tools {
+        for _ in 0..3 {
+            let attribution = InvocationAttribution {
+                provider: Some("mock".into()),
+                role: Some("primary".into()),
+                requested_model: Some("model-a".into()),
+                used_model: Some("model-a".into()),
+                model_change_id: Some(0),
+            };
+            store
+                .record_invocation_with_attribution(
+                    &tool.id,
+                    *version,
+                    Some(session_id),
+                    None,
+                    None,
+                    "success",
+                    "",
+                    "{}",
+                    "",
+                    "",
+                    1,
+                    20,
+                    Some(&attribution),
+                )
+                .unwrap();
+        }
+    }
+    assert_eq!(
+        store
+            .record_session_model_identity(session_id, &identity("model-b"))
+            .unwrap(),
+        1
+    );
+    let mut pending = Vec::new();
+    for (tool, version) in &tools {
+        for _ in 0..3 {
+            let attribution = InvocationAttribution {
+                provider: Some("mock".into()),
+                role: Some("primary".into()),
+                requested_model: Some("model-b".into()),
+                used_model: Some("model-b".into()),
+                model_change_id: Some(1),
+            };
+            let id = store
+                .record_invocation_with_attribution(
+                    &tool.id,
+                    *version,
+                    Some(session_id),
+                    None,
+                    None,
+                    "running",
+                    "",
+                    "{}",
+                    "",
+                    "",
+                    0,
+                    20,
+                    Some(&attribution),
+                )
+                .unwrap();
+            pending.push((id, tool.id.clone()));
+        }
+    }
+    store
+        .set_session_model(session_id, Some("model-c".into()), None)
+        .unwrap();
+    let generation: i64 = store
+        .conn
+        .query_row(
+            "SELECT change_id FROM session_model_state WHERE session_id=?1",
+            params![session_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(generation, 2);
+    for (id, tool_id) in pending {
+        store
+            .finish_invocation(&id, &tool_id, "failure", "validation", "", "late", 1, 20)
+            .unwrap();
+    }
+    assert!(store
+        .maybe_create_model_blame_signal(session_id, 1)
+        .unwrap()
+        .is_none());
+    assert_eq!(
+        store
+            .get_session(session_id)
+            .unwrap()
+            .unwrap()
+            .model
+            .as_deref(),
+        Some("model-c")
+    );
+}
+
+#[cfg(test)]
+#[test]
 fn model_blame_holds_only_new_model_failures_and_reverts_a_correlated_session_change() {
     let store = Store::open_in_memory().unwrap();
     let caps = Capabilities::parse(&[]).unwrap();
@@ -3207,6 +3344,17 @@ impl Store {
         model: Option<String>,
         effort: Option<String>,
     ) -> Result<Option<SessionInfo>> {
+        self.set_session_model_with_signal(id, model, effort)
+            .map(|(session, _)| session)
+    }
+
+    pub(crate) fn set_session_model_with_signal(
+        &self,
+        id: &str,
+        model: Option<String>,
+        effort: Option<String>,
+    ) -> Result<(Option<SessionInfo>, bool)> {
+        let signal_cleared = self.model_blame_signal(id)?.is_some();
         self.ex(
             "UPDATE sessions SET model=?2, model_provider=NULL, reasoning_effort=?3, updated_at=?4 WHERE id=?1",
             params![id, model, effort, now()],
@@ -3215,7 +3363,16 @@ impl Store {
             "UPDATE model_blame_signals SET status='superseded' WHERE session_id=?1 AND status='active'",
             params![id],
         )?;
-        self.get_session(id)
+        self.advance_session_model_generation(id)?;
+        Ok((self.get_session(id)?, signal_cleared))
+    }
+
+    pub(crate) fn advance_session_model_generation(&self, session_id: &str) -> Result<()> {
+        self.ex(
+            "UPDATE session_model_state SET change_id=change_id+1,updated_at_ms=?2 WHERE session_id=?1",
+            params![session_id, now_ms()],
+        )?;
+        Ok(())
     }
 
     pub(crate) fn record_session_model_identity(
@@ -3340,6 +3497,17 @@ impl Store {
         use rusqlite::OptionalExtension;
         const MIN_SAMPLES: i64 = 3;
         const MIN_AFFECTED_TOOLS: usize = 3;
+        let current_change_id = self
+            .conn
+            .query_row(
+                "SELECT change_id FROM session_model_state WHERE session_id=?1",
+                params![session_id],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?;
+        if current_change_id != Some(change_id) {
+            return Ok(None);
+        }
         let change = self
             .conn
             .query_row(
