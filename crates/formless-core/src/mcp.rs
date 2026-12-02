@@ -171,6 +171,7 @@ enum Io {
         headers: Vec<(String, String)>,
         session: StdMutex<HttpSession>,
         session_gate: RwLock<()>,
+        cached_bearer: StdMutex<Option<String>>,
         /// For OAuth tokens (`formless mcp login`): (paths, server name).
         auth: (Paths, String),
     },
@@ -396,6 +397,7 @@ impl Connection {
                 headers: cfg.headers.clone().into_iter().collect(),
                 session: StdMutex::new(HttpSession::default()),
                 session_gate: RwLock::new(()),
+                cached_bearer: StdMutex::new(None),
                 auth: (paths.clone(), name.to_string()),
             },
             Default::default(),
@@ -561,6 +563,7 @@ impl Connection {
             url,
             headers,
             session,
+            cached_bearer,
             auth: (paths, server),
             ..
         } = &self.io
@@ -577,6 +580,9 @@ impl Connection {
         } else {
             crate::mcp_auth::bearer(paths, server, url).await?
         };
+        if !fixed_auth {
+            *cached_bearer.locked() = bearer.clone();
+        }
         let mut refreshed = false;
         let mut attempt = 0u32;
         let request_session = session_override.unwrap_or_else(|| {
@@ -603,6 +609,7 @@ impl Connection {
                 if bearer.is_some() && !refreshed {
                     refreshed = true;
                     bearer = Some(crate::mcp_auth::refresh(paths, server).await?);
+                    *cached_bearer.locked() = bearer.clone();
                     continue;
                 }
                 return Err(anyhow!(
@@ -641,7 +648,7 @@ impl Connection {
                     session.id = None;
                     session.generation = session.generation.wrapping_add(1);
                     drop(session);
-                    self.schedule_http_session_delete(id.to_string());
+                    self.schedule_http_session_delete(id.to_string(), bearer.clone());
                 } else if session.generation == request_session.generation
                     && session.id.as_deref() != Some(id)
                 {
@@ -902,51 +909,38 @@ impl Connection {
     }
 
     fn stop_http_session(&self) {
-        let session_id = if let Io::Http { session, .. } = &self.io {
+        let (session_id, bearer) = if let Io::Http {
+            session,
+            cached_bearer,
+            ..
+        } = &self.io
+        {
             let mut session = session.locked();
             session.generation = session.generation.wrapping_add(1);
-            session.id.take()
+            (session.id.take(), cached_bearer.locked().take())
         } else {
-            None
+            (None, None)
         };
         let Some(session_id) = session_id else {
             return;
         };
-        self.schedule_http_session_delete(session_id);
+        self.schedule_http_session_delete(session_id, bearer);
     }
 
-    fn schedule_http_session_delete(&self, session_id: String) {
+    fn schedule_http_session_delete(&self, session_id: String, bearer: Option<String>) {
         let Io::Http {
             client,
             url,
             headers,
-            auth: (paths, server),
             ..
         } = &self.io
         else {
             return;
         };
-        let (client, url, headers, paths, server) = (
-            client.clone(),
-            url.clone(),
-            headers.clone(),
-            paths.clone(),
-            server.clone(),
-        );
+        let (client, url, headers) = (client.clone(), url.clone(), headers.clone());
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             runtime.spawn(async move {
                 let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async move {
-                    let fixed_auth = headers
-                        .iter()
-                        .any(|(key, _)| key.eq_ignore_ascii_case("authorization"));
-                    let bearer = if fixed_auth {
-                        None
-                    } else {
-                        crate::mcp_auth::bearer(&paths, &server, &url)
-                            .await
-                            .ok()
-                            .flatten()
-                    };
                     let mut request = with_headers(client.delete(&url), &headers)
                         .header("mcp-session-id", session_id)
                         .header("mcp-protocol-version", PROTOCOL_VERSION);
@@ -995,6 +989,84 @@ impl Connection {
 impl Drop for Connection {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(test)]
+mod http_cleanup_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn session_delete_reuses_the_cached_bearer() {
+        use axum::{
+            http::{HeaderMap, StatusCode},
+            routing::delete,
+            Router,
+        };
+        use tokio::sync::Notify;
+        use tokio::time::{timeout, Duration};
+
+        let delete_seen = Arc::new(Notify::new());
+        let delete_observed = Arc::new(AtomicBool::new(false));
+        let handler_delete_seen = delete_seen.clone();
+        let handler_delete_observed = delete_observed.clone();
+        let app = Router::new().route(
+            "/mcp",
+            delete(move |headers: HeaderMap| {
+                let delete_seen = handler_delete_seen.clone();
+                let delete_observed = handler_delete_observed.clone();
+                async move {
+                    let carries_cached_bearer = headers
+                        .get("authorization")
+                        .is_some_and(|value| value.as_bytes() == b"Bearer synthetic-cached-token");
+                    let carries_session_id = headers
+                        .get("mcp-session-id")
+                        .is_some_and(|value| value.as_bytes() == b"synthetic-session");
+                    delete_observed.store(
+                        carries_cached_bearer && carries_session_id,
+                        Ordering::SeqCst,
+                    );
+                    delete_seen.notify_one();
+                    StatusCode::METHOD_NOT_ALLOWED
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let paths = Paths {
+            data_dir: std::path::PathBuf::from("/nonexistent/mcp-cleanup-test"),
+            config_dir: std::path::PathBuf::from("/nonexistent/mcp-cleanup-test"),
+            profile: "default".into(),
+        };
+        let connection = Connection::new(
+            Io::Http {
+                client: reqwest::Client::new(),
+                url,
+                headers: Vec::new(),
+                session: StdMutex::new(HttpSession {
+                    id: Some("synthetic-session".into()),
+                    generation: 1,
+                }),
+                session_gate: RwLock::new(()),
+                cached_bearer: StdMutex::new(Some("synthetic-cached-token".into())),
+                auth: (paths, "synthetic-server".into()),
+            },
+            Default::default(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        );
+
+        connection.stop();
+        timeout(Duration::from_secs(2), delete_seen.notified())
+            .await
+            .expect("the fixture received session termination");
+        server.abort();
+
+        assert!(
+            delete_observed.load(Ordering::SeqCst),
+            "session termination should use its cached request authorization"
+        );
     }
 }
 
