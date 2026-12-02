@@ -52,6 +52,10 @@ async fn an_ignored_future_frame_cannot_revive_a_reordered_prefix_and_recovers_f
                     Request::Ping => {
                         json!({"min_protocol":1,"max_protocol":1,"features":["future_transcript_attempts_v1"]})
                     }
+                    Request::Subscribe {
+                        can_decide_steps: true,
+                        ..
+                    } => json!({"subscribed":true,"conn":1}),
                     Request::SubscribeTranscriptAttempts { .. } => {
                         json!({"subscribed":true,"mode":"future_attempts_only_v1"})
                     }
