@@ -5384,19 +5384,33 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn process_environment_override_records_only_a_consumed_steering_grant() {
+        let overrides = serde_json::json!({"LANG":"C","PATH":"/bin:/usr/bin"});
         let mut request = live(
             "async function run(){return (await process.run('true',[],{env:{LANG:'C',PATH:'/bin:/usr/bin'}})).code;}",
         );
         request.caps = Capabilities::parse(&["process:true".into(), "env:PATH".into()]).unwrap();
+        let child_env = process_executable::ChildEnv::capture(&request.caps.env, &overrides);
+        let executable =
+            process_executable::resolve("true", &std::env::current_dir().unwrap(), &child_env)
+                .unwrap();
         let outcome = execute(&request, Arc::new(NoHostOps)).unwrap();
-        assert_eq!(outcome.exercised_capabilities.len(), 3);
+        let mut expected_process_scopes = vec![
+            format!("process:{}", executable.raw.display()),
+            format!("process:{}", executable.canonical.display()),
+        ];
+        expected_process_scopes.sort();
+        expected_process_scopes.dedup();
+        let mut process_scopes = outcome
+            .exercised_capabilities
+            .iter()
+            .filter(|scope| scope.starts_with("process:"))
+            .cloned()
+            .collect::<Vec<_>>();
+        process_scopes.sort();
+        assert_eq!(process_scopes, expected_process_scopes);
         assert_eq!(
-            outcome
-                .exercised_capabilities
-                .iter()
-                .filter(|scope| scope.starts_with("process:"))
-                .count(),
-            2
+            outcome.exercised_capabilities.len(),
+            expected_process_scopes.len() + 1
         );
         assert!(outcome.exercised_capabilities.contains(&"env:PATH".into()));
         assert!(outcome
