@@ -507,7 +507,7 @@ impl UnfinishedRun {
             format!(": {}", self.error)
         };
         format!(
-            "Run {}{reason}\nResume this Session in the TUI or web after reviewing the cause.",
+            "Run {}{reason}\nResume this Session by pressing Enter on an empty line in plain mode, or in the TUI/web, after reviewing the cause.",
             self.status
         )
     }
@@ -576,11 +576,30 @@ impl RunState {
                     &serde_json::json!({"run_id":run_id,"status":"paused","error":error}),
                 );
             }
-            Event::RunFinished { run_id, .. } => {
+            Event::RunFinished { run_id, status, .. } => {
                 if self.run_id.as_ref().is_some_and(|id| id != run_id) {
                     return false;
                 }
                 self.generation = self.generation.wrapping_add(1);
+                match status.as_str() {
+                    "interrupted" => {
+                        self.unfinished = Some(UnfinishedRun {
+                            run_id: run_id.clone(),
+                            status: status.clone(),
+                            error: String::new(),
+                        });
+                    }
+                    "paused" => {
+                        if self.unfinished.is_none() {
+                            self.unfinished = Some(UnfinishedRun {
+                                run_id: run_id.clone(),
+                                status: status.clone(),
+                                error: String::new(),
+                            });
+                        }
+                    }
+                    _ => self.unfinished = None,
+                }
             }
             _ => {}
         }
@@ -979,7 +998,7 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
     })
 }
 
-const PLAIN_CONTROL_HELP: &str = "Run controls: /retry [--model MODEL], /limit N|off, /good [comment], /bad [comment], /unrate and /queue (list queued messages). Enter on an empty line resumes a paused Run.";
+const PLAIN_CONTROL_HELP: &str = "Run controls: /retry [--model MODEL], /limit N|off, /good [comment], /bad [comment], /unrate and /queue (list queued messages). Enter on an empty line resumes a paused or interrupted Run.";
 
 #[derive(Debug, PartialEq, Eq)]
 enum PlainCommand {
