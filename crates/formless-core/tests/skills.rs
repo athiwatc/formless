@@ -882,6 +882,88 @@ async fn oversized_skill_body_is_warned_capped_pageable_and_deduplicated_per_run
     assert_eq!((metrics.loads, metrics.repeated_loads), (4, 1));
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn redacted_oversized_skill_artifact_can_be_paged() {
+    use formless_protocol::Request;
+    use std::sync::Arc;
+
+    let (_fixture, paths) = temp_paths("redacted-skill");
+    let mut cfg = formless_core::Config::default();
+    cfg.tools.artifact_preview_chars = 112;
+    cfg.save(&paths).unwrap();
+    let source = paths.data_dir.join("src/redacted-skill");
+    let synthetic_token = format!("ghp_{}", "a".repeat(36));
+    let body = format!(
+        "SYNTHETIC-START\n{}SYNTHETIC-TOKEN {synthetic_token}\nSYNTHETIC-END",
+        "synthetic instruction ".repeat(100)
+    );
+    write_skill(&source, "redacted-skill", &body);
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    daemon
+        .handle(Request::AddSkill {
+            source: source.to_string_lossy().into(),
+            subdir: None,
+            git_ref: None,
+        })
+        .await
+        .unwrap();
+    daemon
+        .handle(Request::SetSkillEnabled {
+            name: "redacted-skill".into(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let session = Store::open(&paths.db_file())
+        .unwrap()
+        .create_session(None)
+        .unwrap()
+        .id;
+
+    let output = daemon
+        .call_tool_direct(
+            &session,
+            "load_skill",
+            serde_json::json!({"name":"redacted-skill"}),
+        )
+        .await;
+    let preview = output.split_once("\n[full output (").unwrap().0;
+    assert_eq!(preview.chars().count(), 112);
+    assert!(!preview.contains(&synthetic_token));
+    let artifact_id = output
+        .split_once("stored as artifact ")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap();
+    let read = daemon
+        .call_tool_direct(
+            &session,
+            "read_artifact",
+            serde_json::json!({"id":artifact_id,"offset":0,"length":5000}),
+        )
+        .await;
+    assert!(
+        !read.starts_with("error:"),
+        "read_artifact rejected redacted skill output: {read}"
+    );
+    let artifact: serde_json::Value = serde_json::from_str(&read).unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_str(artifact["text"].as_str().unwrap()).unwrap();
+    let instructions = payload["instructions"].as_str().unwrap();
+    assert!(instructions.contains("[REDACTED]"));
+    assert!(!instructions.contains(&synthetic_token));
+    assert!(
+        instructions.contains("SYNTHETIC-END"),
+        "instructions={} chars, artifact={} chars, start={}, redacted={}",
+        instructions.chars().count(),
+        artifact["total_chars"].as_u64().unwrap_or_default(),
+        instructions.contains("SYNTHETIC-START"),
+        instructions.contains("[REDACTED]")
+    );
+}
+
 #[test]
 fn skills_export_and_import_bundles() {
     use base64::Engine;

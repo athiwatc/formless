@@ -16309,19 +16309,20 @@ impl Daemon {
         let path = dir.join(&fname);
         let preview: String = text.chars().take(cap).collect();
         // The stored copy outlives the Run: secrets in it are redacted (#709).
-        if std::fs::write(&path, crate::secrets::redact(&text).0).is_ok() {
+        let stored = crate::secrets::redact(&text).0;
+        if std::fs::write(&path, &stored).is_ok() {
             if let Ok(id) = self.with_store(|st| {
                 st.save_artifact(
                     Some(session_id),
                     &path.to_string_lossy(),
                     &preview,
-                    text.len() as i64,
+                    stored.len() as i64,
                 )
             }) {
                 // No filesystem path: transcripts reach remote clients too.
                 return format!(
                     "{preview}\n[full output ({} bytes) stored as artifact {id}; read it with read_artifact]",
-                    text.len()
+                    stored.len()
                 );
             }
         }
