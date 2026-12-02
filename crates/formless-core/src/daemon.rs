@@ -3631,8 +3631,9 @@ impl Daemon {
                 let _ = self.with_store(|st| st.audit("user", "skill.remove", &name));
                 let sessions_notified = self.append_revocation_note(
                     &sessions,
+                    &format!("skill:removed:{name}"),
                     &format!(
-                        "The user removed skill \"{name}\". Stop following its instructions; this revocation takes precedence over any earlier skill content."
+                        "The user removed skill \"{name}\". Stop following the removed version; only follow a later version after its instructions appear in refreshed guidance."
                     ),
                 )?;
                 self.broadcast(Event::SkillsChanged);
@@ -3653,6 +3654,11 @@ impl Daemon {
                         "no skill named '{name}'"
                     ))));
                 }
+                if enabled {
+                    self.with_store(|st| {
+                        st.clear_session_revocation(&format!("skill:disabled:{name}"))
+                    })?;
+                }
                 let action = if enabled {
                     "skill.enable"
                 } else {
@@ -3664,6 +3670,7 @@ impl Daemon {
                 } else {
                     self.append_revocation_note(
                         &sessions,
+                        &format!("skill:disabled:{name}"),
                         &format!(
                             "The user disabled skill \"{name}\". Stop following its instructions; this revocation takes precedence over any earlier skill content."
                         ),
@@ -4840,7 +4847,17 @@ impl Daemon {
                         };
                         let sessions =
                             self.with_reader(|st| st.sessions_with_memory_snapshot(&m.id))?;
-                        sessions_notified = Some(self.append_revocation_note(&sessions, &note)?);
+                        let item_key = if edited {
+                            format!("memory:edited:{}", m.id)
+                        } else {
+                            format!("memory:disabled:{}", m.id)
+                        };
+                        sessions_notified =
+                            Some(self.append_revocation_note(&sessions, &item_key, &note)?);
+                    } else if enabled == Some(true) {
+                        self.with_store(|st| {
+                            st.clear_session_revocation(&format!("memory:disabled:{}", m.id))
+                        })?;
                     }
                 }
                 let _ = self.with_store(|st| st.audit("user", "memory.upsert", &m.id));
@@ -4861,6 +4878,7 @@ impl Daemon {
                 }
                 let sessions_notified = self.append_revocation_note(
                     &sessions,
+                    &format!("memory:deleted:{id}"),
                     &format!("The user removed memory [{id}]. Disregard it and stop following it."),
                 )?;
                 let _ = self.with_store(|st| st.audit("user", "memory.delete", &id));
@@ -6880,6 +6898,8 @@ impl Daemon {
                 p
             }
         };
+        let revocations = st.session_revocations(session_id)?;
+        let prompt = Self::system_prompt_with_revocations(&prompt, &revocations);
         let defs = toolreg::tool_definitions(st, Some(session_id), cfg.tools.inline_limit)?;
         if crate::forecast::hash(&defs) != forecast.basis.tools_hash {
             return Err(anyhow!("Tool snapshot changed during forecast admission"));
@@ -11807,23 +11827,36 @@ impl Daemon {
     /// running Session's cached prefix (new Sessions, or this one after
     /// compaction, pick it up).
     fn session_prompt(&self, session_id: &str) -> Result<String> {
-        if let Some(p) = self.with_store(|st| st.session_system_prompt(session_id))? {
-            if crate::descriptions::has_legacy_skill_index(&p) {
-                return Err(anyhow::Error::new(RequestFailure::invalid(
-                    crate::descriptions::LEGACY_SKILL_INDEX_ERROR,
-                )));
-            }
-            return Ok(p);
-        }
-        let p = self.fresh_session_prompt(session_id);
+        let p = if let Some(p) = self.with_store(|st| st.session_system_prompt(session_id))? {
+            p
+        } else {
+            let p = self.fresh_session_prompt(session_id);
+            self.with_store(|st| st.set_session_system_prompt(session_id, &p))?;
+            let _ = self.with_store(|st| st.touch_memories());
+            p
+        };
         if crate::descriptions::has_legacy_skill_index(&p) {
             return Err(anyhow::Error::new(RequestFailure::invalid(
                 crate::descriptions::LEGACY_SKILL_INDEX_ERROR,
             )));
         }
-        self.with_store(|st| st.set_session_system_prompt(session_id, &p))?;
-        let _ = self.with_store(|st| st.touch_memories());
-        Ok(p)
+        let revocations = self.with_reader(|st| st.session_revocations(session_id))?;
+        Ok(Self::system_prompt_with_revocations(&p, &revocations))
+    }
+
+    fn system_prompt_with_revocations(prompt: &str, revocations: &[(String, String)]) -> String {
+        if revocations.is_empty() {
+            prompt.to_owned()
+        } else {
+            format!(
+                "{prompt}\n\nCurrent user revocations (system-level; override stale guidance above):\n{}",
+                revocations
+                    .iter()
+                    .map(|(_, note)| format!("- {note}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            )
+        }
     }
 
     /// The prompt a Session would start with now: the effective prompt
@@ -14612,6 +14645,7 @@ impl Daemon {
         let sessions = self.with_reader(|st| st.sessions_with_memory_snapshot(id))?;
         let sessions_notified = self.append_revocation_note(
             &sessions,
+            &format!("memory:deleted:{id}"),
             &format!("The user removed memory [{id}]. Disregard it and stop following it."),
         )?;
         let _ = self.with_store(|st| st.audit("agent", "memory.forget", id));
@@ -16108,7 +16142,12 @@ impl Daemon {
         }
     }
 
-    fn append_revocation_note(&self, sessions: &[String], note: &str) -> Result<usize> {
+    fn append_revocation_note(
+        &self,
+        sessions: &[String],
+        item_key: &str,
+        note: &str,
+    ) -> Result<usize> {
         if sessions.is_empty() {
             return Ok(0);
         }
@@ -16117,15 +16156,26 @@ impl Daemon {
                 sessions
                     .iter()
                     .map(|session_id| {
-                        Ok((
-                            session_id.clone(),
-                            st.append_message(session_id, "system-note", note)?,
-                        ))
+                        Ok((session_id.clone(), {
+                            st.add_session_revocation(session_id, item_key, note)?;
+                            st.append_message_meta(
+                                session_id,
+                                "system-note",
+                                note,
+                                Some(json!({"revocation": true}).to_string()),
+                            )?
+                        }))
                     })
                     .collect::<Result<Vec<_>>>()
             })
         })?;
         let count = appended.len();
+        {
+            let mut contexts = self.contexts.lock().unwrap();
+            for session_id in sessions {
+                contexts.remove(session_id);
+            }
+        }
         for (session_id, message) in appended {
             self.broadcast(Event::MessageAppended {
                 session_id,

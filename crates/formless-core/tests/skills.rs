@@ -1040,6 +1040,301 @@ async fn revocations_reach_provider_steps_and_survive_in_flight_compaction() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn forget_revocation_does_not_split_tool_call_from_result() {
+    use formless_protocol::SendMode;
+    use serde_json::json;
+
+    let mut scenario = common::Scenario::new(0).await;
+    let session_id = scenario.session.clone();
+    let stale_guidance = "Always use the frozen archival procedure.";
+    let (memory, _) = scenario
+        .store
+        .add_memory(stale_guidance, "global", "user", Some(&session_id))
+        .unwrap();
+    scenario
+        .store
+        .set_session_system_prompt(
+            &session_id,
+            &format!("Frozen guidance: [{}] {stale_guidance}", memory.id),
+        )
+        .unwrap();
+
+    let run_id = scenario
+        .send(&session_id, "Forget the saved guidance.", SendMode::Send)
+        .await;
+    let forget_call = scenario.next_call().await;
+    forget_call.tool_call("forget", json!({"id": memory.id}));
+    let after_forget = scenario.next_call().await;
+    let messages = after_forget.body["messages"].as_array().unwrap().clone();
+    let forget_index = messages
+        .iter()
+        .position(|message| {
+            message["role"] == "assistant"
+                && message["tool_calls"].as_array().is_some_and(|calls| {
+                    calls
+                        .iter()
+                        .any(|call| call["function"]["name"] == "forget")
+                })
+        })
+        .unwrap();
+    let call_id = messages[forget_index]["tool_calls"][0]["id"]
+        .as_str()
+        .unwrap();
+    let adjacent_tool_result = messages.get(forget_index + 1).is_some_and(|message| {
+        message["role"] == "tool" && message["tool_call_id"].as_str() == Some(call_id)
+    });
+    let ui_notice_persisted = scenario
+        .store
+        .list_messages(&session_id)
+        .unwrap()
+        .iter()
+        .any(|message| message.role == "system-note" && message.content.contains(&memory.id));
+    let messages_dump = format!("{messages:?}");
+
+    after_forget.text("The saved guidance has been removed.");
+    scenario.finish(&session_id, &run_id).await;
+
+    assert!(
+        adjacent_tool_result,
+        "revocation inserted a non-tool message between the assistant tool call and its result: {messages_dump}"
+    );
+    assert!(
+        ui_notice_persisted,
+        "revocation notice remains visible in the transcript"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn revocation_overlay_survives_edit_retry_and_fork() {
+    use formless_protocol::{Request, SendMode};
+
+    let mut scenario = common::Scenario::new(0).await;
+    let session_id = scenario.session.clone();
+    let stale_guidance = "Always use the frozen archival procedure.";
+    let (memory, _) = scenario
+        .store
+        .add_memory(stale_guidance, "global", "user", Some(&session_id))
+        .unwrap();
+    let frozen_prompt = format!("Frozen guidance: [{}] {stale_guidance}", memory.id);
+    scenario
+        .store
+        .set_session_system_prompt(&session_id, &frozen_prompt)
+        .unwrap();
+
+    let initial_run = scenario
+        .send(&session_id, "Start a synthetic task.", SendMode::Send)
+        .await;
+    scenario.next_call().await.text("Initial answer.");
+    scenario.finish(&session_id, &initial_run).await;
+    let user_message_id = scenario
+        .store
+        .list_messages(&session_id)
+        .unwrap()
+        .into_iter()
+        .find(|message| message.role == "user")
+        .unwrap()
+        .id;
+
+    scenario
+        .daemon
+        .handle(Request::DeleteMemory {
+            id: memory.id.clone(),
+        })
+        .await
+        .unwrap();
+    scenario
+        .daemon
+        .handle(Request::EditMessage {
+            session_id: session_id.clone(),
+            message_id: user_message_id,
+            content: "Edit the synthetic task after revocation.".into(),
+        })
+        .await
+        .unwrap();
+    let note_was_truncated = !scenario
+        .store
+        .list_messages(&session_id)
+        .unwrap()
+        .iter()
+        .any(|message| message.role == "system-note" && message.content.contains(&memory.id));
+    let edit_call = scenario.next_call().await;
+    let edit_system = edit_call.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "system")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let overlay_survived_edit = edit_system.contains(&frozen_prompt)
+        && edit_system.contains("Current user revocations")
+        && edit_system.contains(&format!("removed memory [{}]", memory.id));
+    edit_call.text("Edited answer.");
+    let edit_run = scenario.store.last_run(&session_id).unwrap().unwrap().0;
+    scenario.finish(&session_id, &edit_run).await;
+
+    let retry_result = scenario
+        .daemon
+        .handle(Request::RetryRun {
+            session_id: session_id.clone(),
+            expected_run_id: Some(edit_run),
+            model: None,
+            keep_original: true,
+        })
+        .await
+        .unwrap();
+    let fork_id = retry_result["original_session"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let retry_call = scenario.next_call().await;
+    let retry_system = retry_call.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "system")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let overlay_survived_retry = retry_system.contains("Current user revocations")
+        && retry_system.contains(&format!("removed memory [{}]", memory.id));
+    retry_call.text("Retried answer.");
+    let retry_run = scenario.store.last_run(&session_id).unwrap().unwrap().0;
+    scenario.finish(&session_id, &retry_run).await;
+
+    let fork_run = scenario
+        .send(
+            &fork_id,
+            "Continue the original answer in its fork.",
+            SendMode::Send,
+        )
+        .await;
+    let fork_call = scenario.next_call().await;
+    let fork_system = fork_call.body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "system")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let overlay_survived_fork = fork_system.contains("Current user revocations")
+        && fork_system.contains(&format!("removed memory [{}]", memory.id));
+    fork_call.text("The fork respects the revocation.");
+    scenario.finish(&fork_id, &fork_run).await;
+
+    assert!(
+        note_was_truncated,
+        "edit should remove the transcript notice"
+    );
+    assert!(
+        overlay_survived_edit,
+        "the system-level overlay should outrank the frozen prompt after edit; captured system message: {edit_system}"
+    );
+    assert!(
+        overlay_survived_retry,
+        "retry should keep the current Session overlay"
+    );
+    assert!(
+        overlay_survived_fork,
+        "retry's original-answer fork should inherit the overlay"
+    );
+    assert_eq!(
+        scenario
+            .store
+            .session_system_prompt(&session_id)
+            .unwrap()
+            .as_deref(),
+        Some(frozen_prompt.as_str()),
+        "revocation must not rewrite the frozen snapshot"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn reenabled_memory_clears_only_disabled_guidance_revocations() {
+    use formless_protocol::{Request, SendMode};
+
+    let mut scenario = common::Scenario::new(0).await;
+    let session_id = scenario.session.clone();
+    let (reenabled, _) = scenario
+        .store
+        .add_memory(
+            "Current stable guidance.",
+            "global",
+            "user",
+            Some(&session_id),
+        )
+        .unwrap();
+    let (edited, _) = scenario
+        .store
+        .add_memory("Old edited guidance.", "global", "user", Some(&session_id))
+        .unwrap();
+    let frozen = format!(
+        "Frozen guidance: [{}] Current stable guidance. [{}] Old edited guidance.",
+        reenabled.id, edited.id
+    );
+    scenario
+        .store
+        .set_session_system_prompt(&session_id, &frozen)
+        .unwrap();
+
+    for request in [
+        Request::UpsertMemory {
+            id: Some(reenabled.id.clone()),
+            text: None,
+            scope: None,
+            enabled: Some(false),
+        },
+        Request::UpsertMemory {
+            id: Some(reenabled.id.clone()),
+            text: None,
+            scope: None,
+            enabled: Some(true),
+        },
+        Request::UpsertMemory {
+            id: Some(edited.id.clone()),
+            text: Some("Latest edited guidance.".into()),
+            scope: None,
+            enabled: Some(true),
+        },
+        Request::UpsertMemory {
+            id: Some(edited.id.clone()),
+            text: None,
+            scope: None,
+            enabled: Some(true),
+        },
+    ] {
+        scenario.daemon.handle(request).await.unwrap();
+    }
+
+    let run_id = scenario
+        .send(&session_id, "Use the current guidance.", SendMode::Send)
+        .await;
+    let request = scenario.next_call().await;
+    let system = request.body["messages"][0]["content"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    request.text("Done.");
+    scenario.finish(&session_id, &run_id).await;
+
+    assert!(system.contains(&frozen));
+    assert!(system.contains(&format!("memory [{}]", edited.id)));
+    assert!(system.contains("Disregard the old version"));
+    assert!(
+        !system.contains(&format!("The user disabled memory [{}]", reenabled.id)),
+        "explicit re-enable should remove only the disable overlay"
+    );
+    assert!(
+        !system.contains("Current stable guidance. Disregard it"),
+        "the re-enabled current guidance must not retain its disabled notice"
+    );
+}
+
 #[test]
 fn skills_export_and_import_bundles() {
     use base64::Engine;
