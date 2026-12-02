@@ -364,9 +364,11 @@ const webBuildIds = new WeakMap();
 
 async function webBuildId(env, request) {
   const binding = env.ASSETS;
-  let result = webBuildIds.get(binding);
-  if (!result) {
-    result = (async () => {
+  const revisionSource = env.WEB_ASSETS_REVISION;
+  const revision = typeof revisionSource === "function" ? await revisionSource() : revisionSource;
+  let entry = webBuildIds.get(binding);
+  if (!entry || entry.revision !== revision) {
+    entry = { revision, promise: (async () => {
       const parts = [];
       let size = 0;
       for (const path of WEB_ASSETS) {
@@ -386,11 +388,13 @@ async function webBuildId(env, request) {
       }
       const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
       return Array.from(digest, (byte) => byte.toString(16).padStart(2, "0")).join("");
-    })();
-    webBuildIds.set(binding, result);
-    result.catch(() => webBuildIds.delete(binding));
+    })() };
+    webBuildIds.set(binding, entry);
+    entry.promise.catch(() => {
+      if (webBuildIds.get(binding) === entry) webBuildIds.delete(binding);
+    });
   }
-  return result;
+  return entry.promise;
 }
 
 function withSecurityHeaders(response, protocol, { buildId, cacheControl } = {}) {

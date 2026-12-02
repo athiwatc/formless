@@ -1,7 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import worker from "./worker.js";
+import { mkdtemp, mkdir, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { dirname, join } from "node:path";
+import worker, { WEB_ASSETS } from "./worker.js";
+import { webAssetsRevision } from "./dev.mjs";
 
 const sourceAssets = new Map([
   ["/", readFileSync(new URL("./web/index.html", import.meta.url))],
@@ -20,8 +24,12 @@ const sourceAssets = new Map([
 function assets(overrides = {}) {
   const files = new Map(sourceAssets);
   for (const [path, body] of Object.entries(overrides)) files.set(path, body);
+  let fetchCount = 0;
   return {
+    files,
+    get fetchCount() { return fetchCount; },
     async fetch(request) {
+      fetchCount++;
       const path = new URL(request.url).pathname;
       const body = files.get(path);
       if (body == null) return new Response("not found", { status: 404 });
@@ -88,4 +96,48 @@ test("frontend build identity changes when deployed asset contents change", asyn
   const next = await worker.fetch(request("/"), { ASSETS: assets({ "/app.js": "new local fixture build" }) });
   assert.notEqual(next.headers.get("x-formless-build-id"), firstBuild);
   assert.match(await next.text(), new RegExp(`content="${next.headers.get("x-formless-build-id")}"`));
+});
+
+test("production bindings reuse their content hash between requests", async () => {
+  const binding = assets();
+  const env = { ASSETS: binding };
+  const first = await worker.fetch(request("/"), env);
+  const firstBuild = first.headers.get("x-formless-build-id");
+  const afterFirst = binding.fetchCount;
+  const next = await worker.fetch(request("/"), env);
+  assert.equal(next.headers.get("x-formless-build-id"), firstBuild);
+  assert.equal(binding.fetchCount, afterFirst + 1);
+});
+
+test("development revisions detect live file edits and reuse a hash for unchanged assets", async () => {
+  const root = await mkdtemp(join(tmpdir(), "formless-web-assets-"));
+  try {
+    for (const path of WEB_ASSETS) {
+      const file = join(root, path === "/" ? "index.html" : path.slice(1));
+      await mkdir(dirname(file), { recursive: true });
+      await writeFile(file, "fixture asset");
+    }
+    const initialRevision = await webAssetsRevision(root);
+    assert.equal(await webAssetsRevision(root), initialRevision);
+    await writeFile(join(root, "app.js"), "edited live asset with a new size");
+    assert.notEqual(await webAssetsRevision(root), initialRevision);
+  } finally {
+    await rm(root, { recursive: true, force: true });
+  }
+
+  const binding = assets();
+  let revision = 1;
+  const env = { ASSETS: binding, WEB_ASSETS_REVISION: () => revision };
+  const first = await worker.fetch(request("/"), env);
+  const firstBuild = first.headers.get("x-formless-build-id");
+  const afterFirst = binding.fetchCount;
+  const unchanged = await worker.fetch(request("/"), env);
+  assert.equal(unchanged.headers.get("x-formless-build-id"), firstBuild);
+  assert.equal(binding.fetchCount, afterFirst + 1);
+
+  binding.files.set("/app.js", Buffer.from("edited live asset"));
+  revision++;
+  const edited = await worker.fetch(request("/"), env);
+  assert.notEqual(edited.headers.get("x-formless-build-id"), firstBuild);
+  assert.equal(binding.fetchCount, afterFirst + 1 + WEB_ASSETS.length + 1);
 });
