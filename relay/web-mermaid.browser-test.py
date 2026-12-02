@@ -46,7 +46,7 @@ def theme(page, value):
 
 def open_page(browser, url, loader=None, fake=False):
     context = browser.new_context(viewport={'width':1000,'height':700}, color_scheme='dark', accept_downloads=True)
-    context.route('**/app.js', expose)
+    context.route('**/app.js*', expose)
     if loader:
         context.route('**/vendor/mermaid.min.js', loader)
     if fake:

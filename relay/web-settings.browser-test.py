@@ -105,7 +105,7 @@ def run_engine(p, engine, url, artifacts, payload):
     artifacts.mkdir(parents=True, exist_ok=True)
     browser = p.chromium.launch(executable_path=chromium_executable(p), headless=True, args=['--no-sandbox']) if engine == 'chromium' else p.webkit.launch(executable_path=p.webkit.executable_path, headless=True)
     context = browser.new_context(viewport={'width':1280,'height':900})
-    context.route('**/app.js', lambda route: expose(route, payload))
+    context.route('**/app.js*', lambda route: expose(route, payload))
     page = context.new_page()
     page.set_default_timeout(7000)
     errors = []
