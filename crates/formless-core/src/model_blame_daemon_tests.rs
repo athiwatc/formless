@@ -657,3 +657,152 @@ async fn run_script_nested_invocations_inherit_the_calling_model_identity() {
     assert_eq!(slices[0].sample_count, 1);
     drop(server);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn abandoned_pending_failure_is_excluded_before_model_blame_evaluation() {
+    let root = Fixture(
+        std::env::temp_dir().join(format!("fl-model-blame-abandoned-{}", uuid::Uuid::new_v4())),
+    );
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    let mut config = Config::default();
+    config.naming.enabled = false;
+    config.skills.auto_create = false;
+    config.save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let session_id = daemon
+        .with_store(|store| store.create_session(None))
+        .unwrap()
+        .id;
+    let mut tools = Vec::new();
+    for index in 0..3 {
+        let name = format!("abandoned_model_blame_{index}");
+        let implementation_js = if index == 2 {
+            "function run(args) { if (args.fail === true) { throw new Error('fixture failure'); } return {ok:true}; }"
+        } else {
+            "function run() { return {ok:true}; }"
+        };
+        let (created, ok) = daemon
+            .call_tool_direct_outcome(
+                &session_id,
+                "create_tool",
+                json!({
+                    "name": name,
+                    "description": "abandoned invocation fixture",
+                    "input_schema": {"type":"object"},
+                    "output_schema": {"type":"object","required":["ok"]},
+                    "implementation_js": implementation_js,
+                    "capabilities": []
+                }),
+            )
+            .await;
+        assert!(ok && created.contains("created"), "{created}");
+        let tool = daemon
+            .with_reader(|store| {
+                Ok(store
+                    .get_tool_by_name(&name)?
+                    .map(|(tool, _)| (tool.id, tool.current_version, name.clone())))
+            })
+            .unwrap()
+            .unwrap();
+        tools.push(tool);
+    }
+    let model_a = formless_protocol::ModelIdentityInfo {
+        provider: "mock".into(),
+        role: Some("primary".into()),
+        model: "model-a".into(),
+    };
+    let model_b = formless_protocol::ModelIdentityInfo {
+        provider: "mock".into(),
+        role: Some("primary".into()),
+        model: "model-b".into(),
+    };
+    let attribution = |model: &str, change_id| crate::storage::InvocationAttribution {
+        provider: Some("mock".into()),
+        role: Some("primary".into()),
+        requested_model: Some(model.into()),
+        used_model: Some(model.into()),
+        model_change_id: Some(change_id),
+    };
+    let change_b = daemon
+        .with_store(|store| {
+            let change_a = store.record_session_model_identity(&session_id, &model_a)?;
+            for (tool_id, version, _) in &tools {
+                for _ in 0..3 {
+                    store.record_invocation_with_attribution(
+                        tool_id,
+                        *version,
+                        Some(&session_id),
+                        None,
+                        None,
+                        "success",
+                        "",
+                        "{}",
+                        "{}",
+                        "",
+                        1,
+                        20,
+                        Some(&attribution("model-a", change_a)),
+                    )?;
+                }
+            }
+            let change_b = store.record_session_model_identity(&session_id, &model_b)?;
+            for (index, (tool_id, version, _)) in tools.iter().enumerate() {
+                let failures = if index == 2 { 2 } else { 3 };
+                for _ in 0..failures {
+                    store.record_invocation_with_attribution(
+                        tool_id,
+                        *version,
+                        Some(&session_id),
+                        None,
+                        None,
+                        "failure",
+                        "",
+                        "{}",
+                        "",
+                        "fixture failure",
+                        1,
+                        20,
+                        Some(&attribution("model-b", change_b)),
+                    )?;
+                }
+            }
+            Ok(change_b)
+        })
+        .unwrap();
+    let (tool_id, _, name) = &tools[2];
+    let result = daemon
+        .clone()
+        .execute_tool_at(
+            session_id.clone(),
+            "abandoned-pending-run".into(),
+            name.clone(),
+            json!({"fail": true}),
+            0,
+            None,
+            Arc::new(AtomicBool::new(false)),
+            None,
+            CancellationToken::new(),
+            daemon.config().unwrap(),
+            true,
+            0,
+            None,
+            Some(attribution("model-b", change_b)),
+            Some(Arc::new(AtomicBool::new(true))),
+        )
+        .await;
+    assert!(result.is_err());
+    let (signal, metrics) = daemon
+        .with_reader(|store| {
+            Ok((
+                store.model_blame_signal(&session_id)?,
+                store.tool_model_quality(tool_id, None, None)?,
+            ))
+        })
+        .unwrap();
+    assert!(signal.is_none());
+    let model_b = metrics
+        .iter()
+        .find(|slice| slice.model_used.as_deref() == Some("model-b"))
+        .unwrap();
+    assert_eq!(model_b.sample_count, 2);
+}

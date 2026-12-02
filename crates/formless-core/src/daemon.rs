@@ -562,7 +562,7 @@ mod request_failure_tests {
                 session_id: session.clone(),
                 result: StdMutex::new(completed.then(|| (true, "finished".into()))),
                 delivered: AtomicBool::new(false),
-                abandoned: AtomicBool::new(false),
+                abandoned: Arc::new(AtomicBool::new(false)),
                 stalled_noted: AtomicBool::new(false),
                 activity: Arc::new(std::sync::atomic::AtomicU64::new(epoch_ms())),
                 notify: tokio::sync::Notify::new(),
@@ -1241,7 +1241,7 @@ pub(crate) struct PendingEntry {
     session_id: String,
     result: StdMutex<Option<(bool, String)>>,
     delivered: AtomicBool,
-    abandoned: AtomicBool,
+    abandoned: Arc<AtomicBool>,
     stalled_noted: AtomicBool,
     activity: Arc<std::sync::atomic::AtomicU64>,
     notify: tokio::sync::Notify,
@@ -11289,7 +11289,7 @@ impl Daemon {
             session_id: session_id.to_string(),
             result: StdMutex::new(None),
             delivered: AtomicBool::new(false),
-            abandoned: AtomicBool::new(false),
+            abandoned: Arc::new(AtomicBool::new(false)),
             stalled_noted: AtomicBool::new(false),
             activity: Arc::new(std::sync::atomic::AtomicU64::new(epoch_ms())),
             notify: tokio::sync::Notify::new(),
@@ -11345,16 +11345,11 @@ impl Daemon {
                             agent_depth,
                             Some(entry2.progress.clone()),
                             attribution.clone(),
+                            Some(entry2.abandoned.clone()),
                         )
                         .await;
                     let (ok, text) = match res {
-                        Ok((value, inv_id)) => {
-                            if entry2.abandoned.load(Ordering::SeqCst) {
-                                let _ = this
-                                    .with_store(|st| st.set_invocation_tag(&inv_id, "abandoned"));
-                            }
-                            (true, this.model_text(&sid, &value, &cfg2))
-                        }
+                        Ok((value, _inv_id)) => (true, this.model_text(&sid, &value, &cfg2)),
                         Err(e) => (false, format!("error: {e}")),
                     };
                     this.complete_pending(&handle2, &entry2, ok, text);
@@ -16952,6 +16947,7 @@ impl Daemon {
             0,
             None,
             None,
+            None,
         )
     }
 
@@ -16974,6 +16970,7 @@ impl Daemon {
         agent_depth: usize,
         progress: Option<Arc<crate::invocation_progress::InvocationProgress>>,
         attribution: Option<crate::storage::InvocationAttribution>,
+        abandoned: Option<Arc<AtomicBool>>,
     ) -> ExecFuture {
         let progress = progress.unwrap_or_else(|| Arc::new(Default::default()));
         let attribution = attribution.or_else(|| {
@@ -16984,6 +16981,29 @@ impl Daemon {
             })
         });
         Box::pin(async move {
+            let is_abandoned = || {
+                abandoned
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            };
+            let effective_tag = |tag: &str| {
+                if is_abandoned() && !matches!(tag, "resource" | "user-cancelled") {
+                    "abandoned".to_string()
+                } else {
+                    tag.to_string()
+                }
+            };
+            let finish_invocation = |inv_id: &str,
+                                     info: &ToolInfo,
+                                     status: &str,
+                                     tag: &str,
+                                     output: &str,
+                                     error: &str,
+                                     duration_ms: i64,
+                                     cfg: &Config| {
+                let tag = effective_tag(tag);
+                self.finish_inv(inv_id, info, status, &tag, output, error, duration_ms, cfg);
+            };
             if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
                 return Err("interrupted".into());
             }
@@ -17020,6 +17040,7 @@ impl Daemon {
             match toolreg::compile_schema(&in_schema) {
                 Ok(v) => {
                     if let Err(e) = localized.and_then(|_| toolreg::validate_against(&v, &input)) {
+                        let tag = effective_tag("validation");
                         self.record_inv(
                             &info,
                             ver.version,
@@ -17027,7 +17048,7 @@ impl Daemon {
                             &run_id,
                             parent.as_deref(),
                             "failure",
-                            "validation",
+                            &tag,
                             &input_text,
                             "",
                             &e,
@@ -17043,6 +17064,7 @@ impl Daemon {
             let caps = match bound_caps(&ver, &input) {
                 Ok(c) => c,
                 Err(e) => {
+                    let tag = effective_tag("validation");
                     self.record_inv(
                         &info,
                         ver.version,
@@ -17050,7 +17072,7 @@ impl Daemon {
                         &run_id,
                         parent.as_deref(),
                         "failure",
-                        "validation",
+                        &tag,
                         &input_text,
                         "",
                         &e,
@@ -17079,6 +17101,7 @@ impl Daemon {
                 return Err("interrupted".into());
             }
             if !approved {
+                let tag = effective_tag("approval");
                 self.record_inv(
                     &info,
                     ver.version,
@@ -17086,7 +17109,7 @@ impl Daemon {
                     &run_id,
                     parent.as_deref(),
                     "denied",
-                    "approval",
+                    &tag,
                     &input_text,
                     "",
                     "approval denied",
@@ -17161,7 +17184,7 @@ impl Daemon {
                     Err((tag, e)) => ("failure", *tag, String::new(), e.clone()),
                 };
                 let outcome = outcome.map_err(|(_, e)| e);
-                self.finish_inv(&inv_id, &info, status, tag, &out, &err, elapsed, &cfg);
+                finish_invocation(&inv_id, &info, status, tag, &out, &err, elapsed, &cfg);
                 self.broadcast(Event::ToolCallFinished {
                     invocation_id: Some(inv_id.clone()),
                     session_id: session_id.clone(),
@@ -17234,7 +17257,7 @@ impl Daemon {
                             Err(error) => {
                                 let message =
                                     format!("could not settle emitted artifact: {error:#}");
-                                self.finish_inv(
+                                finish_invocation(
                                     &inv_id, &info, "failure", "", "", &message, elapsed, &cfg,
                                 );
                                 finish(false, &self);
@@ -17259,7 +17282,7 @@ impl Daemon {
                         serde_json::from_str(&ver.output_schema).unwrap_or(json!({}));
                     if let Ok(v) = toolreg::compile_schema(&out_schema) {
                         if let Err(e) = toolreg::validate_against(&v, &out.output) {
-                            self.finish_inv(
+                            finish_invocation(
                                 &inv_id,
                                 &info,
                                 "failure",
@@ -17273,7 +17296,7 @@ impl Daemon {
                             return Err(format!("output failed schema validation: {e}"));
                         }
                     }
-                    self.finish_inv(
+                    finish_invocation(
                         &inv_id,
                         &info,
                         "success",
@@ -17305,12 +17328,12 @@ impl Daemon {
                     } else {
                         e.message
                     };
-                    self.finish_inv(&inv_id, &info, status, tag, "", &message, elapsed, &cfg);
+                    finish_invocation(&inv_id, &info, status, tag, "", &message, elapsed, &cfg);
                     finish(false, &self);
                     Err(message)
                 }
                 Err(join_err) => {
-                    self.finish_inv(
+                    finish_invocation(
                         &inv_id,
                         &info,
                         "failure",
@@ -19918,6 +19941,7 @@ impl HostOps for NestedOps {
                         agent_depth,
                         None,
                         attribution,
+                        None,
                     )
                     .await
                     .map(|(v, _inv)| v)

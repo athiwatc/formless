@@ -718,6 +718,7 @@ async fn nested_and_agent_fallback_usage_and_parent_cost_use_serving_model() {
                 0,
                 None,
                 None,
+                None,
             )
             .await
             .unwrap();

@@ -876,7 +876,7 @@ async fn completed_pending_map_alone_retains_exact_role_task_after_real_late_htt
         session_id: f.sid.clone(),
         result: StdMutex::new(None),
         delivered: AtomicBool::new(false),
-        abandoned: AtomicBool::new(false),
+        abandoned: Arc::new(AtomicBool::new(false)),
         stalled_noted: AtomicBool::new(false),
         activity: Arc::new(std::sync::atomic::AtomicU64::new(epoch_ms())),
         notify: tokio::sync::Notify::new(),
