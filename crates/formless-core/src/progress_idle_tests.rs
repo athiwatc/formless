@@ -134,6 +134,7 @@ async fn live_tool_progress_flushes_without_another_host_call() {
         session_id,
         run_id,
         parent_inv: None,
+        attribution: None,
         progress: Arc::new(Default::default()),
         activity: None,
         depth: 1,

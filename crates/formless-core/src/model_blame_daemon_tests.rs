@@ -559,3 +559,101 @@ async fn serving_model_attribution_creates_cross_tool_signal_and_suppresses_cand
     );
     drop(server);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn run_script_nested_invocations_inherit_the_calling_model_identity() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    env.set("FORMLESS_API_KEY", "model-blame-script-fixture-key");
+    env.set("NO_PROXY", "127.0.0.1,localhost");
+    let responses = Arc::new(AtomicUsize::new(0));
+    let handler = responses.clone();
+    let app = axum::Router::new().route(
+        "/chat/completions",
+        axum::routing::post(move |_body: axum::Json<Value>| {
+            let responses = handler.clone();
+            async move {
+                let value = if responses.fetch_add(1, Ordering::SeqCst) == 0 {
+                    response(
+                        "script-actual-model",
+                        Some(vec![json!({
+                            "index": 0,
+                            "id": "script-call",
+                            "type": "function",
+                            "function": {
+                                "name": "run_script",
+                                "arguments": json!({
+                                    "code": "return await tools.script_helper({});",
+                                    "uses": ["script_helper"],
+                                    "input": {}
+                                }).to_string()
+                            }
+                        })]),
+                    )
+                } else {
+                    response("script-actual-model", None)
+                };
+                axum::response::Response::builder()
+                    .header("content-type", "text/event-stream")
+                    .body(axum::body::Body::from(format!(
+                        "data: {value}\n\ndata: [DONE]\n\n"
+                    )))
+                    .unwrap()
+                    .into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = Server(tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap()
+    }));
+    let root = Fixture(
+        std::env::temp_dir().join(format!("fl-model-blame-script-{}", uuid::Uuid::new_v4())),
+    );
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    let mut config = Config::default();
+    config.provider.base_url = base;
+    config.provider.model = "requested-script-model".into();
+    config.provider.fallback_models.clear();
+    config.provider.max_retries = 0;
+    config.naming.enabled = false;
+    config.skills.auto_create = false;
+    config.save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let session_id = daemon
+        .with_store(|store| store.create_session(None))
+        .unwrap()
+        .id;
+    let (created, ok) = daemon
+        .call_tool_direct_outcome(
+            &session_id,
+            "create_tool",
+            json!({
+                "name": "script_helper",
+                "description": "script attribution fixture",
+                "input_schema": {"type":"object"},
+                "output_schema": {"type":"object","required":["ok"]},
+                "implementation_js": "function run() { return {ok:true}; }",
+                "capabilities": []
+            }),
+        )
+        .await;
+    assert!(ok && created.contains("created"), "{created}");
+    run_phase(&daemon, &session_id, "run a script").await;
+    let tool_id = daemon
+        .with_reader(|store| {
+            Ok(store
+                .get_tool_by_name("script_helper")?
+                .map(|(tool, _)| tool.id))
+        })
+        .unwrap()
+        .unwrap();
+    let slices = daemon
+        .with_reader(|store| store.tool_model_quality(&tool_id, None, None))
+        .unwrap();
+    assert_eq!(slices.len(), 1, "{slices:?}");
+    assert_eq!(slices[0].provider.as_deref(), Some("default"));
+    assert_eq!(slices[0].model_used.as_deref(), Some("script-actual-model"));
+    assert_eq!(slices[0].sample_count, 1);
+    drop(server);
+}

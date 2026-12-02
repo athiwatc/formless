@@ -10568,6 +10568,7 @@ impl Daemon {
                     cancel,
                     agent_depth,
                     builtin_progress.clone(),
+                    attribution.clone(),
                 )
                 .await
             {
@@ -10995,6 +10996,7 @@ impl Daemon {
             session_id: session_id.to_string(),
             run_id: run_id.clone(),
             parent_inv: None,
+            attribution: None,
             progress: Arc::new(Default::default()),
             activity: None,
             depth: 1,
@@ -15507,6 +15509,7 @@ impl Daemon {
         cancel: &CancellationToken,
         agent_depth: usize,
         progress: Arc<crate::invocation_progress::InvocationProgress>,
+        attribution: Option<crate::storage::InvocationAttribution>,
     ) -> Result<String> {
         let source = args["code"].as_str().context("code is required")?;
         if source.len() > cfg.scripts.max_source_kb * 1024 {
@@ -15603,6 +15606,7 @@ impl Daemon {
             session_id: session_id.to_string(),
             run_id: run_id.to_string(),
             parent_inv: Some(format!("script:{script_id}")),
+            attribution,
             progress,
             activity: None,
             depth: 1,
@@ -15858,6 +15862,7 @@ impl Daemon {
             session_id: session_id.to_string(),
             run_id: run_id.to_string(),
             parent_inv: None,
+            attribution: None,
             progress,
             activity: None,
             depth: 1,
@@ -17179,6 +17184,7 @@ impl Daemon {
                 session_id: session_id.clone(),
                 run_id: run_id.clone(),
                 parent_inv: Some(inv_id.clone()),
+                attribution: None,
                 progress: progress.clone(),
                 activity: activity.clone(),
                 depth: depth + 1,
@@ -19362,6 +19368,7 @@ struct NestedOps {
     session_id: String,
     run_id: String,
     parent_inv: Option<String>,
+    attribution: Option<crate::storage::InvocationAttribution>,
     progress: Arc<crate::invocation_progress::InvocationProgress>,
     activity: Option<Arc<std::sync::atomic::AtomicU64>>,
     depth: usize,
@@ -19882,7 +19889,7 @@ impl HostOps for NestedOps {
             self.run_id.clone(),
             name.to_string(),
         );
-        let (flag, tok, cfg, depth, parent, activity, agent_depth) = (
+        let (flag, tok, cfg, depth, parent, activity, agent_depth, attribution) = (
             self.cancel_flag.clone(),
             self.cancel.clone(),
             self.cfg.clone(),
@@ -19890,6 +19897,7 @@ impl HostOps for NestedOps {
             self.parent_inv.clone(),
             self.activity.clone(),
             self.agent_depth,
+            self.attribution.clone(),
         );
         self.handle.block_on(crate::routing_task_observation::scope(
             self.routing_task.clone(),
@@ -19909,7 +19917,7 @@ impl HostOps for NestedOps {
                         preapproved,
                         agent_depth,
                         None,
-                        None,
+                        attribution,
                     )
                     .await
                     .map(|(v, _inv)| v)
