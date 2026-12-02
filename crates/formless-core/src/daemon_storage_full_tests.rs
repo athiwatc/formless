@@ -294,6 +294,31 @@ async fn storage_recovery_preserves_abandoned_and_completed_runs() {
     assert_eq!(completed_error.as_deref(), Some("completed normally"));
 }
 
+#[test]
+fn storage_recovery_waits_for_artifact_filesystem_probe() {
+    let root = TestDirectory::new();
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    let artifact_dir = paths.data_dir.join("artifacts");
+    let moved_artifact_dir = paths.data_dir.join("artifacts-saved");
+    let mut config = Config::default();
+    config.naming.enabled = false;
+    config.save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let storage_error = anyhow::Error::new(crate::storage::StorageFullError);
+    daemon.remember_storage_full(&storage_error, None);
+
+    std::fs::rename(&artifact_dir, &moved_artifact_dir).unwrap();
+    std::fs::write(&artifact_dir, b"not a directory").unwrap();
+    let error = daemon.ensure_storage_available().unwrap_err();
+    assert!(crate::storage::is_storage_full_error(&error));
+    assert!(daemon.storage_full.locked().is_some());
+    std::fs::remove_file(&artifact_dir).unwrap();
+    std::fs::rename(&moved_artifact_dir, &artifact_dir).unwrap();
+
+    assert!(daemon.ensure_storage_available().unwrap());
+    assert!(daemon.storage_full.locked().is_none());
+}
+
 #[cfg(unix)]
 #[test]
 fn artifact_io_storage_full_error_latches_the_active_run() {

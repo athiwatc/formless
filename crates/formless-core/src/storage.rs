@@ -11,6 +11,7 @@ use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::error::Error as StdError;
 use std::fmt;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
@@ -2456,6 +2457,27 @@ impl Store {
     }
 
     pub(crate) fn probe_write(&self) -> Result<()> {
+        if let Some(artifact_root) = self.artifact_root.as_deref() {
+            let path = artifact_root.join(format!(".storage-probe-{}", uuid::Uuid::new_v4()));
+            let write_result = (|| -> std::io::Result<()> {
+                let mut file = std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)?;
+                file.write_all(&[0u8; 4096])?;
+                file.sync_all()
+            })();
+            let remove_result = std::fs::remove_file(&path);
+            write_result.with_context(|| {
+                format!("probe artifact storage at {}", artifact_root.display())
+            })?;
+            remove_result.with_context(|| {
+                format!(
+                    "remove artifact storage probe at {}",
+                    artifact_root.display()
+                )
+            })?;
+        }
         self.transaction(|store| {
             store.ex(
                 "INSERT INTO profile_metadata(key,value)
