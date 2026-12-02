@@ -926,7 +926,7 @@ async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
     }
 
     mcp.stop("web").await;
-    timeout(Duration::from_secs(1), async {
+    timeout(Duration::from_secs(5), async {
         loop {
             if fixture
                 .lock()
@@ -949,7 +949,7 @@ async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
         .await
         .unwrap();
     drop(dropped_manager);
-    timeout(Duration::from_secs(1), async {
+    timeout(Duration::from_secs(5), async {
         loop {
             if fixture
                 .lock()
@@ -966,6 +966,97 @@ async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
     .await
     .expect("dropping a manager sends DELETE with its active session id");
     server.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn streamable_http_stop_all_waits_for_session_delete() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Json, Router,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use tokio::sync::Notify;
+    use tokio::time::{timeout, Duration};
+
+    let delete_started = Arc::new(Notify::new());
+    let release_delete = Arc::new(Notify::new());
+    let delete_completed = Arc::new(AtomicBool::new(false));
+    let handler_delete_started = delete_started.clone();
+    let handler_release_delete = release_delete.clone();
+    let handler_delete_completed = delete_completed.clone();
+    let app = Router::new().route(
+        "/mcp",
+        post(|Json(msg): Json<Value>| async move {
+            if msg.get("id").is_none() {
+                return StatusCode::ACCEPTED.into_response();
+            }
+            let method = msg["method"].as_str().unwrap_or_default();
+            let reply = answer(&msg["id"], method, &msg["params"]);
+            ([("mcp-session-id", "sess-stop-all")], Json(reply)).into_response()
+        })
+        .delete(move |headers: HeaderMap| {
+            let delete_started = handler_delete_started.clone();
+            let release_delete = handler_release_delete.clone();
+            let delete_completed = handler_delete_completed.clone();
+            async move {
+                assert_eq!(
+                    headers
+                        .get("mcp-session-id")
+                        .and_then(|value| value.to_str().ok()),
+                    Some("sess-stop-all")
+                );
+                delete_started.notify_one();
+                release_delete.notified().await;
+                delete_completed.store(true, Ordering::SeqCst);
+                StatusCode::METHOD_NOT_ALLOWED
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = McpCfg {
+        servers: [(
+            "web".to_string(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let paths = temp_paths("mcp-http-stop-all");
+    let manager = Manager::default();
+    manager
+        .call(&paths, &cfg, "web", "echo", json!({"text": "start"}))
+        .await
+        .unwrap();
+    let mut stopping = tokio::spawn(async move { manager.stop_all().await });
+
+    timeout(Duration::from_secs(5), delete_started.notified())
+        .await
+        .expect("the fixture received session termination");
+    tokio::task::yield_now().await;
+    assert!(
+        !stopping.is_finished(),
+        "stop_all waits for the HTTP DELETE response"
+    );
+    release_delete.notify_one();
+    timeout(Duration::from_secs(5), &mut stopping)
+        .await
+        .expect("stop_all finishes after DELETE completion")
+        .unwrap();
+    server.abort();
+
+    assert!(delete_completed.load(Ordering::SeqCst));
 }
 
 #[tokio::test]

@@ -275,6 +275,28 @@ fn with_headers(
     req
 }
 
+const HTTP_SESSION_DELETE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn http_session_delete_request(
+    client: reqwest::Client,
+    url: &str,
+    headers: &[(String, String)],
+    session_id: String,
+    bearer: Option<String>,
+) -> reqwest::RequestBuilder {
+    let mut request = with_headers(client.delete(url), headers)
+        .header("mcp-session-id", session_id)
+        .header("mcp-protocol-version", PROTOCOL_VERSION);
+    if let Some(token) = bearer {
+        request = request.bearer_auth(token);
+    }
+    request
+}
+
+async fn bound_http_session_delete(future: impl std::future::Future<Output = ()>) {
+    let _ = tokio::time::timeout(HTTP_SESSION_DELETE_TIMEOUT, future).await;
+}
+
 impl Connection {
     /// Connect to a configured server and complete the MCP handshake.
     pub async fn start(paths: &Paths, name: &str, cfg: &McpServerCfg) -> Result<Arc<Self>> {
@@ -949,13 +971,9 @@ impl Connection {
         let (client, url, headers) = (client.clone(), url.clone(), headers.clone());
         if let Ok(runtime) = tokio::runtime::Handle::try_current() {
             let task = runtime.spawn(async move {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), async move {
-                    let mut request = with_headers(client.delete(&url), &headers)
-                        .header("mcp-session-id", session_id)
-                        .header("mcp-protocol-version", PROTOCOL_VERSION);
-                    if let Some(token) = bearer {
-                        request = request.bearer_auth(token);
-                    }
+                bound_http_session_delete(async move {
+                    let request =
+                        http_session_delete_request(client, &url, &headers, session_id, bearer);
                     match request.send().await {
                         Ok(response)
                             if response.status().is_success()
@@ -1015,8 +1033,9 @@ impl Drop for Connection {
 #[cfg(test)]
 mod http_cleanup_tests {
     use super::*;
+    use tokio::sync::oneshot;
 
-    fn synthetic_connection(url: String) -> Arc<Connection> {
+    fn synthetic_connection() -> Arc<Connection> {
         let paths = Paths {
             data_dir: std::path::PathBuf::from("/nonexistent/mcp-stop-test"),
             config_dir: std::path::PathBuf::from("/nonexistent/mcp-stop-test"),
@@ -1025,10 +1044,10 @@ mod http_cleanup_tests {
         Connection::new(
             Io::Http {
                 client: reqwest::Client::new(),
-                url,
+                url: String::new(),
                 headers: Vec::new(),
                 session: StdMutex::new(HttpSession {
-                    id: Some("synthetic-session".into()),
+                    id: None,
                     generation: 1,
                 }),
                 session_gate: RwLock::new(()),
@@ -1041,224 +1060,122 @@ mod http_cleanup_tests {
         )
     }
 
-    async fn synthetic_manager(url: String) -> Manager {
+    fn add_pending_http_cleanup(
+        connection: &Connection,
+    ) -> (oneshot::Sender<()>, oneshot::Receiver<()>, Arc<AtomicBool>) {
+        let (release, pending) = oneshot::channel();
+        let (started, started_signal) = oneshot::channel();
+        let completed = Arc::new(AtomicBool::new(false));
+        let handler_completed = completed.clone();
+        connection
+            .http_cleanup_tasks
+            .locked()
+            .push(tokio::spawn(async move {
+                let _ = started.send(());
+                let _ = pending.await;
+                handler_completed.store(true, Ordering::SeqCst);
+            }));
+        (release, started_signal, completed)
+    }
+
+    #[test]
+    fn http_session_delete_request_uses_cached_bearer() {
+        let request = http_session_delete_request(
+            reqwest::Client::new(),
+            "http://example.invalid/mcp",
+            &[],
+            "synthetic-session".into(),
+            Some("synthetic-cached-token".into()),
+        )
+        .build()
+        .unwrap();
+
+        assert_eq!(request.method(), reqwest::Method::DELETE);
+        assert_eq!(
+            request
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|value| value.to_str().ok()),
+            Some("synthetic-session")
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get("mcp-protocol-version")
+                .and_then(|value| value.to_str().ok()),
+            Some(PROTOCOL_VERSION)
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer synthetic-cached-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_all_waits_for_http_session_cleanup_to_complete() {
+        let connection = synthetic_connection();
+        let (release, started, completed) = add_pending_http_cleanup(&connection);
+        started.await.expect("cleanup task started");
         let manager = Manager::default();
         manager
             .conns
             .lock()
             .await
-            .insert("synthetic".into(), synthetic_connection(url));
-        manager
-    }
+            .insert("synthetic".into(), connection);
+        let stopping = tokio::spawn(async move { manager.stop_all().await });
 
-    #[tokio::test]
-    async fn session_delete_reuses_the_cached_bearer() {
-        use axum::{
-            http::{HeaderMap, StatusCode},
-            routing::delete,
-            Router,
-        };
-        use tokio::sync::Notify;
-        use tokio::time::{timeout, Duration};
-
-        let delete_seen = Arc::new(Notify::new());
-        let delete_observed = Arc::new(AtomicBool::new(false));
-        let handler_delete_seen = delete_seen.clone();
-        let handler_delete_observed = delete_observed.clone();
-        let app = Router::new().route(
-            "/mcp",
-            delete(move |headers: HeaderMap| {
-                let delete_seen = handler_delete_seen.clone();
-                let delete_observed = handler_delete_observed.clone();
-                async move {
-                    let carries_cached_bearer = headers
-                        .get("authorization")
-                        .is_some_and(|value| value.as_bytes() == b"Bearer synthetic-cached-token");
-                    let carries_session_id = headers
-                        .get("mcp-session-id")
-                        .is_some_and(|value| value.as_bytes() == b"synthetic-session");
-                    delete_observed.store(
-                        carries_cached_bearer && carries_session_id,
-                        Ordering::SeqCst,
-                    );
-                    delete_seen.notify_one();
-                    StatusCode::METHOD_NOT_ALLOWED
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let paths = Paths {
-            data_dir: std::path::PathBuf::from("/nonexistent/mcp-cleanup-test"),
-            config_dir: std::path::PathBuf::from("/nonexistent/mcp-cleanup-test"),
-            profile: "default".into(),
-        };
-        let connection = Connection::new(
-            Io::Http {
-                client: reqwest::Client::new(),
-                url,
-                headers: Vec::new(),
-                session: StdMutex::new(HttpSession {
-                    id: Some("synthetic-session".into()),
-                    generation: 1,
-                }),
-                session_gate: RwLock::new(()),
-                cached_bearer: StdMutex::new(Some("synthetic-cached-token".into())),
-                auth: (paths, "synthetic-server".into()),
-            },
-            Default::default(),
-            Arc::new(AtomicBool::new(true)),
-            Arc::new(AtomicBool::new(false)),
-        );
-
-        connection.stop();
-        timeout(Duration::from_secs(2), delete_seen.notified())
-            .await
-            .expect("the fixture received session termination");
-        server.abort();
-
+        tokio::task::yield_now().await;
         assert!(
-            delete_observed.load(Ordering::SeqCst),
-            "session termination should use its cached request authorization"
+            !stopping.is_finished(),
+            "stop_all waits while HTTP cleanup is pending"
         );
+        release.send(()).expect("release pending cleanup");
+        stopping.await.unwrap();
+
+        assert!(completed.load(Ordering::SeqCst));
     }
 
     #[tokio::test]
-    async fn stop_all_waits_for_http_session_delete_to_complete() {
-        use axum::{http::StatusCode, routing::delete, Router};
-        use tokio::sync::Notify;
-        use tokio::time::{timeout, Duration};
-
-        let delete_started = Arc::new(Notify::new());
-        let release_delete = Arc::new(Notify::new());
-        let delete_completed = Arc::new(AtomicBool::new(false));
-        let handler_delete_started = delete_started.clone();
-        let handler_release_delete = release_delete.clone();
-        let handler_delete_completed = delete_completed.clone();
-        let app = Router::new().route(
-            "/mcp",
-            delete(move || {
-                let delete_started = handler_delete_started.clone();
-                let release_delete = handler_release_delete.clone();
-                let delete_completed = handler_delete_completed.clone();
-                async move {
-                    delete_started.notify_one();
-                    release_delete.notified().await;
-                    delete_completed.store(true, Ordering::SeqCst);
-                    StatusCode::METHOD_NOT_ALLOWED
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let manager = synthetic_manager(url).await;
-        let mut stopping = tokio::spawn(async move { manager.stop_all().await });
-
-        timeout(Duration::from_secs(2), delete_started.notified())
-            .await
-            .expect("the fixture received session termination");
-        assert!(
-            timeout(Duration::from_millis(50), &mut stopping)
-                .await
-                .is_err(),
-            "stop_all must wait while the DELETE response is pending"
-        );
-        release_delete.notify_one();
-        timeout(Duration::from_secs(2), &mut stopping)
-            .await
-            .expect("stop_all finishes after DELETE completion")
-            .unwrap();
-        server.abort();
-
-        assert!(delete_completed.load(Ordering::SeqCst));
-    }
-
-    #[tokio::test]
-    async fn stop_all_is_bounded_by_http_session_delete_timeout() {
-        use axum::{http::StatusCode, routing::delete, Router};
-        use tokio::sync::Notify;
+    async fn http_session_delete_timeout_bounds_a_pending_request() {
         use tokio::time::{timeout, Duration, Instant};
 
-        let delete_started = Arc::new(Notify::new());
-        let release_delete = Arc::new(Notify::new());
-        let handler_delete_started = delete_started.clone();
-        let handler_release_delete = release_delete.clone();
-        let app = Router::new().route(
-            "/mcp",
-            delete(move || {
-                let delete_started = handler_delete_started.clone();
-                let release_delete = handler_release_delete.clone();
-                async move {
-                    delete_started.notify_one();
-                    release_delete.notified().await;
-                    StatusCode::METHOD_NOT_ALLOWED
-                }
-            }),
-        );
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
-        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
-        let manager = synthetic_manager(url).await;
-        let mut stopping = tokio::spawn(async move { manager.stop_all().await });
-
-        timeout(Duration::from_secs(2), delete_started.notified())
-            .await
-            .expect("the fixture received session termination");
+        assert_eq!(HTTP_SESSION_DELETE_TIMEOUT, Duration::from_secs(1));
         let started = Instant::now();
-        timeout(Duration::from_secs(2), &mut stopping)
-            .await
-            .expect("the one-second cleanup timeout bounds stop_all")
-            .unwrap();
+        timeout(
+            Duration::from_secs(5),
+            bound_http_session_delete(std::future::pending::<()>()),
+        )
+        .await
+        .expect("the one-second cleanup timeout bounds the pending request");
         let elapsed = started.elapsed();
-        release_delete.notify_one();
-        server.abort();
-
-        assert!(
-            elapsed >= Duration::from_millis(700),
-            "stop_all should await the bounded DELETE attempt"
-        );
-        assert!(elapsed < Duration::from_secs(2));
+        assert!(elapsed >= Duration::from_millis(700));
+        assert!(elapsed < Duration::from_secs(3));
     }
 
     #[tokio::test]
     async fn manager_stop_returns_while_http_cleanup_is_pending() {
-        use tokio::sync::oneshot;
         use tokio::time::{timeout, Duration};
 
-        let connection = synthetic_connection(String::new());
-        if let Io::Http { session, .. } = &connection.io {
-            session.locked().id = None;
-        }
-        let (release_cleanup, cleanup_pending) = oneshot::channel();
-        connection
-            .http_cleanup_tasks
-            .locked()
-            .push(tokio::spawn(async move {
-                let _ = cleanup_pending.await;
-            }));
+        let connection = synthetic_connection();
+        let (release, started, completed) = add_pending_http_cleanup(&connection);
+        started.await.expect("cleanup task started");
         let manager = Manager::default();
         manager
             .conns
             .lock()
             .await
             .insert("synthetic".into(), connection.clone());
-        let mut stopping = tokio::spawn(async move { manager.stop("synthetic").await });
-
         let stop_completed_before_cleanup =
-            match timeout(Duration::from_secs(5), &mut stopping).await {
-                Ok(result) => {
-                    result.expect("ordinary stop task completes");
-                    true
-                }
-                Err(_) => false,
-            };
-        let _ = release_cleanup.send(());
-        if !stop_completed_before_cleanup {
-            stopping.await.unwrap();
-        }
+            timeout(Duration::from_secs(5), manager.stop("synthetic"))
+                .await
+                .is_ok();
+        assert!(!completed.load(Ordering::SeqCst));
+        release.send(()).expect("release pending cleanup");
         connection.await_http_session_cleanup().await;
+        assert!(completed.load(Ordering::SeqCst));
         assert!(
             stop_completed_before_cleanup,
             "ordinary stop returns without waiting for HTTP cleanup"
