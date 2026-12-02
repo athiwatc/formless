@@ -42,6 +42,13 @@ pub type GroupedUsage = (
     bool,
 );
 
+pub type ImportedChatMessage = (String, String, Option<String>);
+
+pub struct ImportedChat {
+    pub name: String,
+    pub messages: Vec<ImportedChatMessage>,
+}
+
 #[path = "storage_forecast.rs"]
 mod forecast_storage;
 
@@ -3297,6 +3304,22 @@ impl Store {
             self.save_checkpoint(&s.id, summary, *up_to)?;
         }
         self.get_session(&s.id).map(|o| o.unwrap_or(s))
+    }
+
+    pub fn import_chats(&self, tag: &str, chats: &[ImportedChat]) -> Result<Vec<SessionInfo>> {
+        self.transaction(|store| {
+            let tags = [tag.to_owned()];
+            chats
+                .iter()
+                .map(|chat| {
+                    let session =
+                        store.import_session(&chat.name, None, None, &chat.messages, &[])?;
+                    store
+                        .set_session_tags(&session.id, &tags)?
+                        .context("imported Session vanished")
+                })
+                .collect()
+        })
     }
 
     pub(crate) fn imported_session_for_fingerprint(

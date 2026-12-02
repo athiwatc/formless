@@ -897,6 +897,12 @@ task, with quality as a gate**.
   have null lineage rather than guessed parents. Parent deletion never deletes
   children or erases their recorded parent ID. Forks copy transcript data and
   settings, not the parent's Runs or usage charges.
+  CLI imports from ChatGPT, Claude and chat JSONL are local-only. Preview
+  validates and counts without claiming or writing a profile. Saving takes
+  offline profile ownership and creates tagged, searchable roots in one
+  transaction. Source titles and timestamps stay in message metadata. ChatGPT
+  imports only the active branch. Unsupported parts and source system/tool
+  turns are transcript notes, with no local tool or attachment authority.
   New Runs record the current transcript-tail message ID/sequence when their row is
   created, and the closing message ID/sequence on their first transition out
   of `running`. Resuming creates a new Run; relabelling an old Run never moves

@@ -304,6 +304,55 @@ inspection before retrying; no destructive replacement fallback is used.
 Existing symbolic links keep writing through to their targets,
 and descriptor/device streams retain their existing direct-write behavior.
 
+#### Bring chats from another app
+
+Use an already-exported file on disk. These imports never start a daemon,
+sign in, call a provider, or fetch attachments. If Formless is running, use
+`formless daemon stop` before saving the import. Omit `--from` to import a
+native Formless Session bundle as before.
+
+```bash
+formless sessions import --from chatgpt --dry-run conversations.json
+formless sessions import --from chatgpt conversations.json
+formless sessions import --from claude ./unpacked-claude-export
+formless sessions import --from jsonl chats.jsonl
+formless sessions list --tag import:chatgpt
+```
+
+ChatGPT and Claude accept a conversation object or an array of conversations
+in a JSON file. For a directory, unpack the export first: Formless reads
+`conversations.json` and `conversations-*.json` / `conversations_*.json` in
+filename order if present (ignoring account and project files). Otherwise it
+reads all top-level JSON files. JSONL directories use top-level `.jsonl`
+files. JSONL takes one conversation per nonblank line, for example:
+
+```jsonl
+{"title":"Garden plan","messages":[{"role":"user","content":"Plant mint?"},{"role":"assistant","content":"Use a pot.","created_at":"2026-01-01T12:00:00Z"}]}
+```
+
+JSONL messages accept plain text or typed content parts (for example,
+`{"type":"text","text":"Use a pot."}`). Each format keeps the original title
+and available conversation/message timestamps in message `meta.import`
+(the stored message timestamp itself is the time of import). New Sessions are
+tagged `import:chatgpt`, `import:claude` or `import:jsonl` and their text is
+immediately searchable. A later import creates new Sessions; it does not
+overwrite an earlier import.
+
+Human/user and ordinary assistant turns stay conversational. System,
+developer, tool/function and unknown roles, and ChatGPT assistant tool
+calls, are stored as labeled notes rather than instructions or executable
+calls. Unsupported parts, including images, files, and canvas artifacts,
+appear as bracketed notes in the transcript. ChatGPT preserves only the
+path ending at `current_node`; the report counts abandoned branch tips and
+their discarded messages separately.
+
+`--dry-run` counts conversations and messages that would be imported and
+those skipped, without creating a profile or changing any files. Empty
+conversations and blank messages with no note are skipped; messages on
+abandoned branches are included in the skipped-message count. Errors name
+the filename and 1-based conversation index (plus the physical line for
+JSONL). The whole input is validated before saving any Sessions.
+
 ### Reporting a bug
 
 ```bash
