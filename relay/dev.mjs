@@ -257,6 +257,16 @@ function reclaimOrphanRoomDatabases() {
     if (canReclaimOrphanDatabase(path, now)) deleteDatabaseFiles(path);
   }
 }
+const ORPHAN_DATABASE_CLEANUP_COOLDOWN_MS = 1000;
+let nextOrphanDatabaseCleanupAt = 0;
+function maybeReclaimOrphanRoomDatabases() {
+  if (Date.now() < nextOrphanDatabaseCleanupAt) return;
+  try {
+    reclaimOrphanRoomDatabases();
+  } finally {
+    nextOrphanDatabaseCleanupAt = Date.now() + ORPHAN_DATABASE_CLEANUP_COOLDOWN_MS;
+  }
+}
 function roomHasState(room) {
   if (room.state.data.size) return true;
   try {
@@ -305,7 +315,7 @@ function joinRoom(id, role, mux, ua, req, socket) {
     const path = roomDatabase(id);
     try {
       if (database !== ":memory:" && !existsSync(path) && persistentRoomCount() >= maxPersistentRooms) {
-        reclaimOrphanRoomDatabases();
+        maybeReclaimOrphanRoomDatabases();
         if (persistentRoomCount() >= maxPersistentRooms) {
           rejectUpgrade(socket, 429);
           return;

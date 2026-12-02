@@ -289,7 +289,9 @@ persistent SQLite file per room. It admits up to 1024 persistent rooms by
 default (`--max-persistent-rooms` adjusts the limit); full storage rejects new
 rooms without evicting existing subscriptions. At the cap, it reclaims orphaned
 room databases only when they have no stored data or unexpired transport/alarm
-state. Empty rooms are also removed after their last socket and transport state
+state. Orphan scans run at most once every second to prevent repeated
+rejected upgrades from repeatedly sweeping every room database. Empty rooms are
+also removed after their last socket and transport state
 are gone. Keep the `/data` volume across container replacements and run one
 instance; this adapter does not coordinate sockets across replicas. It binds
 inside the container, while the published host port is loopback-only:

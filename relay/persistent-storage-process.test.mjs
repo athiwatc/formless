@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { extname, join } from "node:path";
 import { b64u } from "./push.mjs";
@@ -149,9 +149,78 @@ test("bounds persistent room admission and removes empty room databases", { time
   await waitForMissing(secondDatabase);
 });
 
+test("bounds orphan database sweeps during repeated rejections at a subscribed-room cap", { timeout: 30000 }, async t => {
+  const directory = mkdtempSync(join(tmpdir(), "formless-relay-room-sweep-cap-"));
+  let relay;
+  t.after(async () => {
+    try {
+      await relay?.close();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
+  const database = join(directory, "relay.sqlite");
+  const scans = join(directory, "directory-scans.txt");
+  const preload = join(directory, "count-directory-scans.cjs");
+  writeFileSync(preload, [
+    'const fs = require("node:fs");',
+    'const { syncBuiltinESMExports } = require("node:module");',
+    'const readdirSync = fs.readdirSync;',
+    'fs.readdirSync = function (path, ...args) {',
+    '  if (path === process.env.FORMLESS_RELAY_TEST_DATABASE_DIRECTORY) {',
+    '    fs.appendFileSync(process.env.FORMLESS_RELAY_TEST_SCAN_LOG, "scan\\n");',
+    '  }',
+    '  return Reflect.apply(readdirSync, this, [path, ...args]);',
+    '};',
+    'syncBuiltinESMExports();',
+  ].join("\n"));
+  const pair = await crypto.subtle.generateKey({ name: "ECDSA", namedCurve: "P-256" }, true, ["sign", "verify"]);
+  const publicKey = b64u(await crypto.subtle.exportKey("raw", pair.publicKey));
+  const env = {
+    VAPID_PUBLIC_KEY: publicKey,
+    VAPID_PRIVATE_JWK: JSON.stringify(await crypto.subtle.exportKey("jwk", pair.privateKey)),
+    VAPID_SUBJECT: "mailto:private-fixture@example.invalid",
+    FORMLESS_RELAY_TEST_DATABASE_DIRECTORY: directory,
+    FORMLESS_RELAY_TEST_SCAN_LOG: scans,
+  };
+  relay = await server({
+    env,
+    allowLocalPush: true,
+    database,
+    maxPersistentRooms: 1,
+    nodeArgs: ["--require", preload],
+  });
+  const { browser } = await endpoints(relay);
+  const previous = browser.controls.length;
+  browser.peer.send(JSON.stringify({
+    relay: "push_subscribe",
+    sub: {
+      endpoint: "http://127.0.0.1:1/push",
+      keys: { p256dh: publicKey, auth: b64u(crypto.getRandomValues(new Uint8Array(16))) },
+    },
+  }));
+  await browser.waitFor(() => browser.controls.slice(previous).some(packet => packet.relay === "push_subscribed"));
+  writeFileSync(scans, "");
+
+  const rejections = 5;
+  for (let index = 1; index <= rejections; index++) {
+    await assert.rejects(relay.openRoom(index.toString(16).repeat(32), "client"), /upgrade status 429/);
+  }
+
+  const scanCount = readFileSync(scans, "utf8").split(/\r?\n/).filter(Boolean).length;
+  assert.equal(scanCount, rejections * 2 + 1, "only the first rejected admission should sweep the room databases");
+});
+
 test("reclaims an expired orphan room at capacity after a Node restart", { timeout: 20000 }, async t => {
   const directory = mkdtempSync(join(tmpdir(), "formless-relay-orphan-room-"));
-  t.after(() => rmSync(directory, { recursive: true, force: true }));
+  let relay;
+  t.after(async () => {
+    try {
+      await relay?.close();
+    } finally {
+      rmSync(directory, { recursive: true, force: true });
+    }
+  });
   const database = join(directory, "relay.sqlite");
   const orphanRoom = "c".repeat(32);
   const freshRoom = "d".repeat(32);
@@ -165,8 +234,7 @@ test("reclaims an expired orphan room at capacity after a Node restart", { timeo
   }
   assert.ok(existsSync(orphanDatabase));
 
-  const relay = await server({ database, maxPersistentRooms: 1 });
-  t.after(() => relay.close());
+  relay = await server({ database, maxPersistentRooms: 1 });
   assert.ok(existsSync(orphanDatabase));
   await assert.rejects(relay.openRoom(freshRoom, "client"), /upgrade status 429/);
   assert.ok(existsSync(orphanDatabase), "unexpired transport state keeps its room database");

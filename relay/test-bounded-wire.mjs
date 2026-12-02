@@ -10,7 +10,7 @@ const endpointPeers=new WeakMap();
 export const deferred=()=>{let resolve;const promise=new Promise(r=>resolve=r);return{promise,resolve};};
 export async function server(options={}){
  const env={...process.env,...options.env};if(!options.env){delete env.VAPID_PUBLIC_KEY;delete env.VAPID_PRIVATE_JWK;}
- const args=[fileURLToPath(new URL('./dev.mjs',import.meta.url)),'--port','0'];if(options.allowLocalPush)args.push('--allow-local-push');
+ const args=[...(options.nodeArgs||[]),fileURLToPath(new URL('./dev.mjs',import.meta.url)),'--port','0'];if(options.allowLocalPush)args.push('--allow-local-push');
  if(options.database)args.push('--database',options.database);
  if(options.maxPersistentRooms!==undefined)args.push('--max-persistent-rooms',String(options.maxPersistentRooms));
  const child=spawn(process.execPath,args,{env,stdio:['ignore','pipe','pipe']});
