@@ -278,6 +278,13 @@ pub fn reconcile(
 
 /// Delete a Session's artifact files and rows (call before the Session).
 pub fn remove_for_session(store: &Store, session_id: &str) -> Result<()> {
+    remove_for_session_with_expired_sessions(store, session_id).map(|_| ())
+}
+
+pub(crate) fn remove_for_session_with_expired_sessions(
+    store: &Store,
+    session_id: &str,
+) -> Result<Vec<String>> {
     let family = store.topic_session_family(session_id)?;
     let survivors = store
         .list_topics()?
@@ -327,8 +334,9 @@ pub fn remove_for_session(store: &Store, session_id: &str) -> Result<()> {
     }
     let doomed_ids = doomed.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
     store.transaction(|st| {
-        st.mark_attachments_expired(&doomed_ids)?;
-        st.delete_artifact_rows(&doomed_ids)
+        let (_, expired_sessions) = st.mark_attachments_expired_with_sessions(&doomed_ids)?;
+        st.delete_artifact_rows(&doomed_ids)?;
+        Ok(expired_sessions)
     })
 }
 

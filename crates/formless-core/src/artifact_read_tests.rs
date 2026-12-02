@@ -2,6 +2,18 @@
 //! paths as file capabilities. All data and restored databases are disposable.
 use super::*;
 
+fn subscribe(daemon: &Daemon) -> mpsc::Receiver<ServerMessage> {
+    let (tx, rx) = mpsc::channel(256);
+    daemon.subs.locked().push(Subscriber {
+        conn: 1,
+        tx: tx.into(),
+        filter: Arc::new(StdMutex::new(EventFilter::default())),
+        kick: CancellationToken::new(),
+        gaps: BTreeMap::new(),
+    });
+    rx
+}
+
 #[cfg(unix)]
 #[path = "topic_orchestrator_tests.rs"]
 mod topic_orchestrator_tests;
@@ -190,6 +202,7 @@ async fn get_attachment_checks_session_expiry_and_rooted_paths() {
 async fn purging_attachment_owner_marks_surviving_fork_metadata_expired() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::new(&env);
+    let mut events = subscribe(f.daemon());
     let file = f.paths.data_dir.join("artifacts/nested/forked.bin");
     let bytes = b"forked attachment";
     std::fs::write(&file, bytes).unwrap();
@@ -205,6 +218,23 @@ async fn purging_attachment_owner_marks_surviving_fork_metadata_expired() {
         .unwrap();
 
     f.daemon().purge_session(&f.session).await.unwrap();
+    let mut refreshed = false;
+    while let Ok(message) = events.try_recv() {
+        if matches!(
+            message,
+            ServerMessage::Event(Event::MessagesEdited {
+                session_id,
+                metadata_only: Some(true),
+            }) if session_id == fork.id
+        ) {
+            refreshed = true;
+            break;
+        }
+    }
+    assert!(
+        refreshed,
+        "purging the source should refresh the surviving fork"
+    );
     let copied = f
         .daemon()
         .with_reader(|st| Ok(st.list_messages(&fork.id)?))

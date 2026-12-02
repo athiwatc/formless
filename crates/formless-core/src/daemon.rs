@@ -12392,16 +12392,32 @@ impl Daemon {
     /// Delete a Session for good, with its stored outputs (SPEC §15).
     async fn purge_session(&self, id: &str) -> Result<()> {
         let family = self.stop_session_work(id).await?;
+        let mut expired_sessions = std::collections::BTreeSet::new();
         for session in &family {
-            self.with_store(|st| crate::artifacts::remove_for_session(st, session))?;
+            expired_sessions.extend(self.with_store(|st| {
+                crate::artifacts::remove_for_session_with_expired_sessions(st, session)
+            })?);
         }
-        self.with_store(|st| {
+        let refreshed_sessions = self.with_store(|st| {
             crate::artifacts::remove_retained_for_topic_purge(st, &family)?;
-            st.delete_session(id)
+            st.delete_session(id)?;
+            let mut surviving = Vec::new();
+            for session in &expired_sessions {
+                if session != id && st.get_session(session)?.is_some() {
+                    surviving.push(session.clone());
+                }
+            }
+            Ok(surviving)
         })?;
         for session in &family {
             self.contexts.locked().remove(session);
             self.topic_wait_seen.locked().remove(session);
+        }
+        for session_id in refreshed_sessions {
+            self.broadcast(Event::MessagesEdited {
+                session_id,
+                metadata_only: Some(true),
+            });
         }
         Ok(())
     }

@@ -1062,6 +1062,34 @@ test('metadata-only message updates preserve Settings and Tools state', async ()
     assert.equal(historyRenders, 0);
   }
 });
+test('metadata-only attachment expiry refreshes the open fork history', async () => {
+  let historyRenders = 0;
+  const c = setup(['onEvent', 'refreshEditedMessages'], {
+    act: async request => {
+      assert.deepEqual({ ...request }, { type: 'get_session', id: 'fork' });
+      return { messages: [
+        { id: 'attached', role: 'user', seq: 1, content: 'Sent file', meta: JSON.stringify({ attachments: [
+          { id: 'artifact', name: 'forked.bin', expired: true },
+        ] }) },
+      ] };
+    },
+    renderHistory: () => { historyRenders++; },
+    notifyFor() {},
+  });
+  vm.runInContext('let sessionSeq = 2; let metadataRefreshSeq = 0;', c);
+  c.S.current = 'fork';
+  c.S.view = 'chat';
+  const message = {
+    id: 'attached', role: 'user', seq: 1, content: 'Sent file',
+    meta: JSON.stringify({ attachments: [{ id: 'artifact', name: 'forked.bin' }] }),
+  };
+  c.S.messages = [message];
+
+  await c.onEvent({ type: 'messages_edited', session_id: 'fork', metadata_only: true });
+
+  assert.equal(JSON.parse(message.meta).attachments[0].expired, true);
+  assert.equal(historyRenders, 1);
+});
 test('ordinary MessagesEdited events keep their full-reload behavior', () => {
   const opened = [];
   const c = setup(['onEvent'], { openSession: id => opened.push(id), notifyFor() {} });

@@ -1349,7 +1349,9 @@ pasting paths.
   removes them too. A removed one is marked expired in every surviving
   message that references it, including fork copies: clients show
   "name · expired" and the model's history says it is no longer available
-  instead of pointing at `read_artifact`.
+  instead of pointing at `read_artifact`. A client already viewing an
+  affected surviving Session is notified to refresh its history, so it shows
+  the expired state without reopening the Session.
 
 - **Clients:** in the TUI, files wait in the input as chips
   (`[image 1 · 240 KB]`) until the message is sent, then upload before
