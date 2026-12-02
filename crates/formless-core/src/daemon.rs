@@ -6898,8 +6898,7 @@ impl Daemon {
                 p
             }
         };
-        let revocations = st.session_revocations(session_id)?;
-        let prompt = Self::system_prompt_with_revocations(&prompt, &revocations);
+        let prompt = st.effective_session_prompt(session_id, &prompt)?;
         let defs = toolreg::tool_definitions(st, Some(session_id), cfg.tools.inline_limit)?;
         if crate::forecast::hash(&defs) != forecast.basis.tools_hash {
             return Err(anyhow!("Tool snapshot changed during forecast admission"));
@@ -11840,23 +11839,7 @@ impl Daemon {
                 crate::descriptions::LEGACY_SKILL_INDEX_ERROR,
             )));
         }
-        let revocations = self.with_reader(|st| st.session_revocations(session_id))?;
-        Ok(Self::system_prompt_with_revocations(&p, &revocations))
-    }
-
-    fn system_prompt_with_revocations(prompt: &str, revocations: &[(String, String)]) -> String {
-        if revocations.is_empty() {
-            prompt.to_owned()
-        } else {
-            format!(
-                "{prompt}\n\nCurrent user revocations (system-level; override stale guidance above):\n{}",
-                revocations
-                    .iter()
-                    .map(|(_, note)| format!("- {note}"))
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            )
-        }
+        self.with_reader(|st| st.effective_session_prompt(session_id, &p))
     }
 
     /// The prompt a Session would start with now: the effective prompt

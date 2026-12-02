@@ -6781,6 +6781,22 @@ impl Store {
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
+    pub fn effective_session_prompt(&self, session_id: &str, prompt: &str) -> Result<String> {
+        let revocations = self.session_revocations(session_id)?;
+        if revocations.is_empty() {
+            Ok(prompt.to_owned())
+        } else {
+            Ok(format!(
+                "{prompt}\n\nCurrent user revocations (system-level; override stale guidance above):\n{}",
+                revocations
+                    .iter()
+                    .map(|(_, note)| format!("- {note}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ))
+        }
+    }
+
     pub fn add_session_revocation(
         &self,
         session_id: &str,
