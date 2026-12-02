@@ -162,13 +162,14 @@ test("install caches only assets whose build header matches the worker", async (
   assert.equal(skipped, 1);
 });
 
-test("activation preserves previous caches and offers reload without claiming clients", async () => {
+test("activation claims clients, preserves previous caches and offers reload", async () => {
   const messages = [];
   let claimed = 0, lifetime;
   const listeners = workerListeners({
     self: { clients: {
-      claim: () => { claimed++; },
+      claim: async () => { claimed++; },
       matchAll: async options => {
+        assert.equal(claimed, 1);
         assert.deepEqual(JSON.parse(JSON.stringify(options)), { type: "window", includeUncontrolled: true });
         return [{ postMessage: message => { messages.push(message); } }];
       },
@@ -180,8 +181,35 @@ test("activation preserves previous caches and offers reload without claiming cl
   });
   listeners.activate({ waitUntil: promise => { lifetime = promise; } });
   await lifetime;
-  assert.equal(claimed, 0);
+  assert.equal(claimed, 1);
   assert.deepEqual(JSON.parse(JSON.stringify(messages)), [{ type: "formless-update-activated", buildId: BUILD_ID }]);
+});
+
+test("first activation claims its registering page only after the pinned shell is complete", async () => {
+  const files = [];
+  let installed = false, claimed = false, installLifetime, activateLifetime;
+  const listeners = workerListeners({
+    self: { clients: {
+      claim: async () => {
+        assert.equal(installed, true);
+        assert.ok(files.includes("/app.js?v=" + BUILD_ID));
+        assert.ok(files.includes("/transport.mjs?v=" + BUILD_ID));
+        claimed = true;
+      },
+      matchAll: async () => assert.fail("first install has no prior build to announce"),
+    } },
+    fetch: async path => new Response(path, { headers: { "x-formless-build-id": BUILD_ID } }),
+    caches: {
+      open: async () => ({ put: async path => { files.push(path); } }),
+      keys: async () => ["formless-shell-" + BUILD_ID],
+    },
+  });
+  listeners.install({ waitUntil: promise => { installLifetime = promise; } });
+  await installLifetime;
+  installed = true;
+  listeners.activate({ waitUntil: promise => { activateLifetime = promise; } });
+  await activateLifetime;
+  assert.equal(claimed, true);
 });
 
 test("install discards the cache when deployment changes during precache", async () => {

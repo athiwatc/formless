@@ -66,7 +66,7 @@ async function announceUpdateToOpenClients() {
 }
 
 self.addEventListener("activate", (e) => {
-  e.waitUntil(announceUpdateToOpenClients());
+  e.waitUntil(self.clients.claim().then(announceUpdateToOpenClients));
 });
 
 self.addEventListener("message", (e) => {
