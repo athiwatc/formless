@@ -12,6 +12,8 @@ use std::time::Instant;
 
 use formless_core::Paths;
 
+const CLIENT_PROTOCOL_RANGE: (u32, u32) = (MIN_PROTOCOL_VERSION, PROTOCOL_VERSION);
+
 #[cfg(any(windows, test))]
 mod windows_duplex;
 
@@ -19,6 +21,7 @@ pub struct DaemonClient {
     write_tx: Outbox,
     next_id: AtomicU64,
     protocol: AtomicU32,
+    protocol_range: (u32, u32),
     features: RwLock<HashSet<String>>,
 }
 
@@ -217,6 +220,7 @@ fn connect_stream_before(
 fn connect_windows(
     paths: &Paths,
     total: Option<Instant>,
+    protocol_range: (u32, u32),
 ) -> Result<(DaemonClient, mpsc::Receiver<ServerMessage>)> {
     let now = Instant::now();
     let deadline = match total {
@@ -225,7 +229,10 @@ fn connect_windows(
     };
     let (duplex, events) = windows_duplex::connect(paths.pipe_name(), deadline)
         .map_err(|e| anyhow::anyhow!(formless_core::daemon::explain_connect_error(paths, &e)))?;
-    Ok((DaemonClient::new(Outbox::Duplex(duplex)), events))
+    Ok((
+        DaemonClient::with_protocol_range(Outbox::Duplex(duplex), protocol_range),
+        events,
+    ))
 }
 
 /// Counts `spawn_client` calls on this thread. Parallel tests do not share it.
@@ -240,7 +247,16 @@ struct StreamsExpired;
 #[cfg(any(unix, test))]
 fn spawn_client(
     reader: Box<dyn Read + Send>,
+    writer: Box<dyn Write + Send>,
+) -> (DaemonClient, mpsc::Receiver<ServerMessage>) {
+    spawn_client_with_protocol_range(reader, writer, CLIENT_PROTOCOL_RANGE)
+}
+
+#[cfg(any(unix, test))]
+fn spawn_client_with_protocol_range(
+    reader: Box<dyn Read + Send>,
     mut writer: Box<dyn Write + Send>,
+    protocol_range: (u32, u32),
 ) -> (DaemonClient, mpsc::Receiver<ServerMessage>) {
     #[cfg(test)]
     CLIENT_SPAWN_CALLS.with(|calls| calls.set(calls.get().saturating_add(1)));
@@ -268,7 +284,10 @@ fn spawn_client(
             let _ = writer.flush();
         }
     });
-    (DaemonClient::new(Outbox::Thread(write_tx)), msg_rx)
+    (
+        DaemonClient::with_protocol_range(Outbox::Thread(write_tx), protocol_range),
+        msg_rx,
+    )
 }
 
 /// Drop raw streams that outlived `deadline` before any client thread exists.
@@ -276,36 +295,47 @@ fn spawn_client(
 fn adopt_streams(
     streams: (Box<dyn Read + Send>, Box<dyn Write + Send>),
     deadline: Option<Instant>,
+    protocol_range: (u32, u32),
 ) -> std::result::Result<(DaemonClient, mpsc::Receiver<ServerMessage>), StreamsExpired> {
     if deadline.is_some_and(|deadline| Instant::now() >= deadline) {
         drop(streams);
         return Err(StreamsExpired);
     }
-    Ok(spawn_client(streams.0, streams.1))
+    Ok(spawn_client_with_protocol_range(
+        streams.0,
+        streams.1,
+        protocol_range,
+    ))
 }
 
 fn connect_client(
     paths: &Paths,
     deadline: Option<Instant>,
+    protocol_range: (u32, u32),
 ) -> Result<(DaemonClient, mpsc::Receiver<ServerMessage>)> {
     #[cfg(unix)]
     {
         let streams = connect_stream_before(paths, deadline)?;
-        adopt_streams(streams, deadline)
+        adopt_streams(streams, deadline, protocol_range)
             .map_err(|_| anyhow::anyhow!("the daemon did not answer within the request deadline"))
     }
     #[cfg(windows)]
     {
-        connect_windows(paths, deadline)
+        connect_windows(paths, deadline, protocol_range)
     }
 }
 
 impl DaemonClient {
     fn new(write_tx: Outbox) -> Self {
+        Self::with_protocol_range(write_tx, CLIENT_PROTOCOL_RANGE)
+    }
+
+    fn with_protocol_range(write_tx: Outbox, protocol_range: (u32, u32)) -> Self {
         Self {
             write_tx,
             next_id: AtomicU64::new(1),
-            protocol: AtomicU32::new(PROTOCOL_VERSION),
+            protocol: AtomicU32::new(protocol_range.1),
+            protocol_range,
             features: RwLock::new(HashSet::new()),
         }
     }
@@ -338,7 +368,7 @@ impl DaemonClient {
     }
 
     pub fn connect(paths: &Paths) -> Result<(Self, mpsc::Receiver<ServerMessage>)> {
-        let (client, rx) = connect_client(paths, None)?;
+        let (client, rx) = connect_client(paths, None, CLIENT_PROTOCOL_RANGE)?;
         negotiate_connection(
             &client,
             &rx,
@@ -408,10 +438,11 @@ pub fn request_once(paths: &Paths, request: Request) -> Result<serde_json::Value
 ///
 /// The deadline is recorded before connect. Owned raw streams that have
 /// already expired are dropped before reader or writer threads are spawned.
-/// Expiry is checked before thread startup; the compatibility Ping and
-/// requested operation are each enqueued at most once, and the operation is
-/// never replayed. Scheduling may pass the deadline between that
-/// check and enqueue. This check is not a hard wall-clock bound
+/// Expiry is checked before thread startup, before each compatibility Ping,
+/// and immediately before the requested operation is enqueued. Negotiation
+/// sends at most one lower-version retry; the requested operation is enqueued
+/// once and never replayed. Scheduling may pass the deadline between the
+/// final check and enqueue. This check is not a hard wall-clock bound
 /// and does not promise that no bytes are written after the deadline: a
 /// blocking connect or busy sleep runs to completion, and a writer thread
 /// can still flush a line after the deadline.
@@ -431,16 +462,39 @@ pub fn request_once_within(
     request: Request,
     timeout: std::time::Duration,
 ) -> Result<serde_json::Value> {
+    request_once_with_protocol_range(paths, request, timeout, CLIENT_PROTOCOL_RANGE)
+}
+
+fn request_once_with_protocol_range(
+    paths: &Paths,
+    request: Request,
+    timeout: std::time::Duration,
+    protocol_range: (u32, u32),
+) -> Result<serde_json::Value> {
     let deadline = Instant::now() + timeout;
     if Instant::now() >= deadline {
         return Err(unanswered(timeout));
     }
-    let (client, rx) = connect_client(paths, Some(deadline))?;
+    let (client, rx) = connect_client(paths, Some(deadline), protocol_range)?;
     if Instant::now() >= deadline {
         drop(client);
         return Err(unanswered(timeout));
     }
     let ping = negotiate_connection(&client, &rx, deadline, timeout)?;
+    request_after_negotiation(&client, &rx, request, ping, deadline, timeout)
+}
+
+fn request_after_negotiation(
+    client: &DaemonClient,
+    rx: &mpsc::Receiver<ServerMessage>,
+    request: Request,
+    ping: serde_json::Value,
+    deadline: Instant,
+    timeout: std::time::Duration,
+) -> Result<serde_json::Value> {
+    if Instant::now() >= deadline {
+        return Err(unanswered(timeout));
+    }
     if matches!(&request, Request::Ping) {
         return Ok(ping);
     }
@@ -519,17 +573,25 @@ fn daemon_range_from_mismatch(error: &anyhow::Error) -> Option<(u32, u32)> {
     }
 }
 
-fn protocol_mismatch_error(daemon: (u32, u32)) -> anyhow::Error {
+fn protocol_mismatch_error(client_range: (u32, u32), daemon: (u32, u32)) -> anyhow::Error {
     anyhow::anyhow!(
-        "protocol mismatch: client supports {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION}, daemon supports {}..={}. Update the daemon or client so their protocol ranges overlap, then run `formless daemon restart`.",
+        "protocol mismatch: client supports {}..={}, daemon supports {}..={}. Update the daemon or client so their protocol ranges overlap, then run `formless daemon restart`.",
+        client_range.0,
+        client_range.1,
         daemon.0,
         daemon.1
     )
 }
 
-fn protocol_rejected_error(protocol: u32, daemon: (u32, u32)) -> anyhow::Error {
+fn protocol_rejected_error(
+    client_range: (u32, u32),
+    protocol: u32,
+    daemon: (u32, u32),
+) -> anyhow::Error {
     anyhow::anyhow!(
-        "the daemon rejected negotiated protocol {protocol} despite overlapping ranges: client supports {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION}, daemon supports {}..={}",
+        "the daemon rejected negotiated protocol {protocol} despite overlapping ranges: client supports {}..={}, daemon supports {}..={}",
+        client_range.0,
+        client_range.1,
         daemon.0,
         daemon.1
     )
@@ -541,6 +603,9 @@ fn ping_response(
     deadline: Instant,
     timeout: std::time::Duration,
 ) -> Result<serde_json::Value> {
+    if Instant::now() >= deadline {
+        return Err(unanswered(timeout));
+    }
     let id = client.send(Request::Ping);
     recv_response(rx, id, deadline, timeout)
 }
@@ -551,7 +616,8 @@ fn negotiate_connection(
     deadline: Instant,
     timeout: std::time::Duration,
 ) -> Result<serde_json::Value> {
-    let attempted = PROTOCOL_VERSION;
+    let client_range = client.protocol_range;
+    let attempted = client_range.1;
     let (first, daemon_range) = match ping_response(client, rx, deadline, timeout) {
         Ok(response) => {
             let range = daemon_protocol_range(&response, attempted)?;
@@ -560,18 +626,29 @@ fn negotiate_connection(
         Err(error) if has_code(&error, codes::PROTOCOL_MISMATCH, "protocol mismatch") => {
             let range = daemon_range_from_mismatch(&error).ok_or_else(|| {
                 anyhow::anyhow!(
-                    "{error}; client supports {MIN_PROTOCOL_VERSION}..={PROTOCOL_VERSION}, but the daemon did not report its supported range"
+                    "{error}; client supports {}..={}, but the daemon did not report its supported range",
+                    client_range.0,
+                    client_range.1
                 )
             })?;
             (None, range)
         }
         Err(error) => return Err(error),
     };
-    let Some(protocol) = negotiate(daemon_range.0, daemon_range.1) else {
-        return Err(protocol_mismatch_error(daemon_range));
+    let Some(protocol) = negotiate_ranges(
+        client_range.0,
+        client_range.1,
+        daemon_range.0,
+        daemon_range.1,
+    ) else {
+        return Err(protocol_mismatch_error(client_range, daemon_range));
     };
     if first.is_none() && protocol == attempted {
-        return Err(protocol_rejected_error(protocol, daemon_range));
+        return Err(protocol_rejected_error(
+            client_range,
+            protocol,
+            daemon_range,
+        ));
     }
     client.protocol.store(protocol, Ordering::SeqCst);
     let response = match first.filter(|_| protocol == attempted) {
@@ -581,15 +658,21 @@ fn negotiate_connection(
                 Ok(response) => response,
                 Err(error) if has_code(&error, codes::PROTOCOL_MISMATCH, "protocol mismatch") => {
                     if let Some(range) = daemon_range_from_mismatch(&error) {
-                        return Err(protocol_rejected_error(protocol, range));
+                        return Err(protocol_rejected_error(client_range, protocol, range));
                     }
                     return Err(error);
                 }
                 Err(error) => return Err(error),
             };
             let confirmed_range = daemon_protocol_range(&response, protocol)?;
-            if negotiate(confirmed_range.0, confirmed_range.1) != Some(protocol) {
-                return Err(protocol_mismatch_error(confirmed_range));
+            if negotiate_ranges(
+                client_range.0,
+                client_range.1,
+                confirmed_range.0,
+                confirmed_range.1,
+            ) != Some(protocol)
+            {
+                return Err(protocol_mismatch_error(client_range, confirmed_range));
             }
             response
         }
@@ -966,6 +1049,149 @@ mod request_tests {
         );
     }
 
+    #[test]
+    fn request_is_not_enqueued_after_handshake_consumes_deadline() {
+        let timeout = Duration::from_millis(100);
+        let deadline = Instant::now() + timeout;
+        let (client, sent) = DaemonClient::recording();
+        let (tx, rx) = mpsc::channel();
+        tx.send(ServerMessage::ok(
+            1,
+            serde_json::json!({
+                "protocol": PROTOCOL_VERSION,
+                "min_protocol": MIN_PROTOCOL_VERSION,
+                "max_protocol": PROTOCOL_VERSION,
+                "features": []
+            }),
+        ))
+        .unwrap();
+
+        let ping = negotiate_connection(&client, &rx, deadline, timeout).unwrap();
+        let probe: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(probe.request, Request::Ping));
+        std::thread::sleep(
+            deadline.saturating_duration_since(Instant::now()) + Duration::from_millis(1),
+        );
+
+        let error =
+            request_after_negotiation(&client, &rx, Request::Shutdown, ping, deadline, timeout)
+                .unwrap_err();
+        assert!(error.to_string().contains("did not answer"), "{error}");
+        assert!(
+            sent.try_recv().is_err(),
+            "no post-handshake operation was queued"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn protocol_skew_negotiates_over_socket_and_skips_unknown_events() {
+        use std::io::BufRead;
+        use std::os::unix::net::{UnixListener, UnixStream};
+
+        fn read_request(reader: &mut BufReader<UnixStream>) -> RequestEnvelope {
+            let mut line = String::new();
+            assert!(reader.read_line(&mut line).unwrap() > 0);
+            serde_json::from_str(&line).unwrap()
+        }
+
+        fn write_message(stream: &mut UnixStream, message: ServerMessage) {
+            writeln!(stream, "{}", serde_json::to_string(&message).unwrap()).unwrap();
+        }
+
+        fn run_case(client_range: (u32, u32), daemon_range: (u32, u32)) {
+            let base = std::env::temp_dir().join(format!(
+                "fl-skew-{}-{}-{}",
+                std::process::id(),
+                client_range.1,
+                daemon_range.1
+            ));
+            let _ = std::fs::remove_dir_all(&base);
+            let paths = Paths {
+                data_dir: base.join("data"),
+                config_dir: base.join("config"),
+                profile: format!("skew-{}-{}", client_range.1, daemon_range.1),
+            };
+            std::fs::create_dir_all(&paths.data_dir).unwrap();
+            let listener = UnixListener::bind(paths.socket_path()).unwrap();
+            let common = negotiate_ranges(
+                client_range.0,
+                client_range.1,
+                daemon_range.0,
+                daemon_range.1,
+            )
+            .unwrap();
+            let server = std::thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                stream
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut reader = BufReader::new(stream.try_clone().unwrap());
+                let probe = read_request(&mut reader);
+                assert!(matches!(probe.request, Request::Ping));
+                assert_eq!(probe.protocol, client_range.1);
+
+                let ping_id = if (daemon_range.0..=daemon_range.1).contains(&probe.protocol) {
+                    assert_eq!(probe.protocol, common);
+                    probe.id
+                } else {
+                    write_message(
+                        &mut stream,
+                        ServerMessage::err_code(
+                            probe.id,
+                            codes::PROTOCOL_MISMATCH,
+                            format!(
+                                "protocol mismatch: client {} daemon {}..={}",
+                                probe.protocol, daemon_range.0, daemon_range.1
+                            ),
+                        ),
+                    );
+                    let retry = read_request(&mut reader);
+                    assert!(matches!(retry.request, Request::Ping));
+                    assert_eq!(retry.protocol, common);
+                    retry.id
+                };
+
+                write_message(
+                    &mut stream,
+                    ServerMessage::ok(
+                        ping_id,
+                        serde_json::json!({
+                            "protocol": daemon_range.1,
+                            "min_protocol": daemon_range.0,
+                            "max_protocol": daemon_range.1,
+                            "features": FEATURES
+                        }),
+                    ),
+                );
+                let operation = read_request(&mut reader);
+                assert!(matches!(operation.request, Request::Status));
+                assert_eq!(operation.protocol, common);
+                writeln!(stream, "{{\"kind\":\"event\",\"type\":\"future_event\"}}").unwrap();
+                write_message(
+                    &mut stream,
+                    ServerMessage::ok(operation.id, serde_json::json!({"skew": "ok"})),
+                );
+            });
+
+            let response = request_once_with_protocol_range(
+                &paths,
+                Request::Status,
+                Duration::from_secs(5),
+                client_range,
+            )
+            .unwrap();
+            assert_eq!(response["skew"], "ok");
+            server.join().unwrap();
+            std::fs::remove_dir_all(base).unwrap();
+        }
+
+        let old = 41;
+        let new = 42;
+        run_case((old, old), (old, new));
+        run_case((old, new), (old, old));
+    }
+
     /// A daemon that never answers can't hang a caller (#884), and errors
     /// are told apart by code, not wording (#885).
     #[cfg(unix)]
@@ -1244,7 +1470,7 @@ mod pipe_busy_tests {
                 }) as Box<dyn Write + Send>,
             )
         };
-        let expired = super::adopt_streams(connect(), Some(Instant::now()));
+        let expired = super::adopt_streams(connect(), Some(Instant::now()), CLIENT_PROTOCOL_RANGE);
         assert!(expired.is_err());
         assert_eq!(super::CLIENT_SPAWN_CALLS.with(Cell::get), before);
         assert_eq!(drops.load(std::sync::atomic::Ordering::SeqCst), 2);
