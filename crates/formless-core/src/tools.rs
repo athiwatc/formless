@@ -912,6 +912,25 @@ fn bm25_tokens(s: &str) -> Vec<String> {
         run.clear();
     }
 
+    fn append_word(tokens: &mut Vec<String>, word: &mut String) {
+        if word.is_empty() {
+            return;
+        }
+
+        let token = word.to_lowercase();
+        tokens.push(token.clone());
+        let mut run = Vec::new();
+        for grapheme in UnicodeSegmentation::graphemes(token.as_str(), true) {
+            if grapheme.chars().any(is_spaceless_script) {
+                run.push(grapheme);
+            } else {
+                append_script_bigrams(tokens, &mut run);
+            }
+        }
+        append_script_bigrams(tokens, &mut run);
+        word.clear();
+    }
+
     fn is_spaceless_script(c: char) -> bool {
         matches!(
             c as u32,
@@ -934,19 +953,15 @@ fn bm25_tokens(s: &str) -> Vec<String> {
     }
 
     let mut out = Vec::new();
-    for token in tokens(s) {
-        out.push(token.clone());
-
-        let mut run = Vec::new();
-        for grapheme in UnicodeSegmentation::graphemes(token.as_str(), true) {
-            if grapheme.chars().any(is_spaceless_script) {
-                run.push(grapheme);
-            } else {
-                append_script_bigrams(&mut out, &mut run);
-            }
+    let mut word = String::new();
+    for grapheme in UnicodeSegmentation::graphemes(s, true) {
+        if grapheme.chars().any(char::is_alphanumeric) {
+            word.push_str(grapheme);
+        } else {
+            append_word(&mut out, &mut word);
         }
-        append_script_bigrams(&mut out, &mut run);
     }
+    append_word(&mut out, &mut word);
     out
 }
 
@@ -1850,19 +1865,41 @@ mod tests {
                 .unwrap();
         };
         add_tool("thai_pdf_summary", "สรุปเนื้อหาจากไฟล์ PDF");
+        add_tool("thai_meeting_notes", "สรุปการประชุมและเนื้อเรื่อง");
         add_tool("chinese_page_summary", "读取并总结网页内容");
-        add_tool("english_report_downloader", "Download the latest report file");
+        add_tool("chinese_report_summary", "总结报告");
+        add_tool(
+            "english_report_downloader",
+            "Download the latest report file",
+        );
+        add_tool("english_report_archiver", "Archive the report");
 
-        for (query, expected_name) in [
-            ("สรุปไฟล์", "thai_pdf_summary"),
-            ("เนื้อหา", "thai_pdf_summary"),
-            ("总结网页", "chinese_page_summary"),
-            ("download report", "english_report_downloader"),
+        for (query, expected_name, distractor_name) in [
+            ("สรุปไฟล์", "thai_pdf_summary", "thai_meeting_notes"),
+            ("เนื้อหา", "thai_pdf_summary", "thai_meeting_notes"),
+            ("总结网页", "chinese_page_summary", "chinese_report_summary"),
+            (
+                "download report",
+                "english_report_downloader",
+                "english_report_archiver",
+            ),
         ] {
             let results = search_tools_bm25(&store, query, 10).unwrap();
+            let target_rank = results
+                .iter()
+                .position(|tool| tool.name == expected_name)
+                .unwrap_or_else(|| {
+                    panic!("query {query:?} did not find {expected_name}: {results:?}")
+                });
+            let distractor_rank = results
+                .iter()
+                .position(|tool| tool.name == distractor_name)
+                .unwrap_or_else(|| {
+                    panic!("query {query:?} did not find distractor {distractor_name}: {results:?}")
+                });
             assert!(
-                results.iter().any(|tool| tool.name == expected_name),
-                "query {query:?} did not find {expected_name}: {results:?}"
+                target_rank < distractor_rank,
+                "query {query:?} ranked {distractor_name} ahead of {expected_name}: {results:?}"
             );
         }
     }
@@ -1871,7 +1908,15 @@ mod tests {
     fn bm25_prefix_and_stemming_gates_count_characters() {
         assert!(!word_match("ก", "กำลัง"));
         assert!(word_match("file", "files"));
-        assert_eq!(stems("กs"), ["กs"]);
+        assert!(!word_match("甲乙", "甲乙丙"));
+        assert!(word_match("甲乙丙", "甲乙丙丁"));
+        assert_eq!(stems("cats"), ["cat"]);
+        assert_eq!(stems("gas"), ["gas"]);
+        assert_eq!(stems("猫s"), ["猫s"]);
+        assert_eq!(bm25_tokens("นื้"), ["นื้"]);
+        let thai_grams = bm25_tokens("เนื้อหา");
+        assert!(thai_grams.contains(&"นื้อ".to_string()));
+        assert!(!thai_grams.contains(&"นื".to_string()));
     }
 
     #[test]
