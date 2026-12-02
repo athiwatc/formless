@@ -10126,7 +10126,7 @@
       drawerGesture = null;
       return;
     }
-    if (!drawerGesture.claimed && Math.abs(dx) >= 12 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+    if (!drawerGesture.claimed && Math.abs(dx) >= 4 && Math.abs(dx) > Math.abs(dy) * 1.35) {
       drawerGesture.claimed = true;
     }
     if (drawerGesture.claimed && e.cancelable) e.preventDefault();
