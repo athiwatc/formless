@@ -1849,7 +1849,8 @@ pasting paths.
 - `/step` (`SetStepMode {session_id, on}`; `GetSession.step_mode`) enables
   stopping a Session's Runs before each Tool call. A subscription counts as a
   decision-capable client only when it advertises `can_decide_steps` and
-  includes that Session (or subscribes to all Sessions). A Run with no such
+  includes that Session (or subscribes to all Sessions); omission defaults to
+  false so older clients do not hold Runs. A Run with no such
   subscriber does not wait: it runs through the remaining Tool calls and
   records a note in the Session. An unrelated, headless, or otherwise
   non-decision-capable subscriber is not enough to make a Run wait.
@@ -1859,9 +1860,10 @@ pasting paths.
   runs it with new arguments (a JSON object, also stored on the call) after
   they pass the Tool's input schema. An invalid edit is returned to the
   deciding client and leaves the step waiting, without persisting or
-  dispatching the edit. `skip` answers the model that the user chose not to
-  run it, and `all` runs it and the rest of the Run without stopping (step
-  mode off). `StepDecision` is a control request and is not queued behind
+  dispatching the edit. `skip` tells the model the call was not run; an
+  unattended skip is noted without attributing the decision to the user.
+  `all` runs it and the rest of the Run without stopping (step mode off).
+  `StepDecision` is a control request and is not queued behind
   slow requests on the same connection.
 - `GetSession.pending_steps` is a bounded, read-only inventory of prompts
   (`step_id`, Tool, bounded argument preview, and call index/count), not
@@ -1874,13 +1876,14 @@ pasting paths.
   client is attached. A direct `SetStepMode {on:false}` releases already
   waiting calls to run, so the Run does not remain blocked; the guarded
   `DisableStepModeIfIdle` request still rejects active or waiting Sessions.
-  Esc interrupts the Run as usual.
+  Esc interrupts the Run as usual, and plain `/stop` remains available while
+  a decision prompt is active.
 - The TUI shows the call and its arguments at the end of the chat: Enter runs
   it, `e` puts complete arguments in the input to edit (Enter runs, Esc
   cancels), `s` skips, `a` runs the rest; the keys work while the input is
   empty. Restored bounded previews are shown as previews and are not
   pre-populated into the editor. Plain mode prints a prompt and accepts Enter
-  or `c` to continue, `e <JSON>` to edit, `s` to skip, and `a` to run the
+  or `c` to continue, `e <JSON>` to edit, `skip` to skip, and `a` to run the
   rest. The web shows a banner with Run, Edit, Skip and Run the rest; if a
   restored prompt only has a bounded arguments preview, it disables Edit with
   an explanation while keeping Run and Skip available.
