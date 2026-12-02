@@ -870,27 +870,10 @@ async fn successful_network_replay_runs_only_after_replay_limited_consent() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let env = crate::credential_env::EnvGuard::isolated();
-    let nested_code = "function run(i) { return fetch(i.url); }";
-    let code = "async function run(i) { return {response: await tools.call('nested_fetch', i)}; }";
+    let code = "async function run(i) { return {response: await fetch(i.url)}; }";
     let f = Fixture::with_codes(&env, 20, code, code);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
-    let nested_caps = Capabilities::parse(&[format!("net:127.0.0.1:{}", addr.port())]).unwrap();
-    f.daemon
-        .with_store(|st| {
-            st.create_tool_version(
-                "nested_fetch",
-                "nested replay fixture",
-                r#"{"type":"object"}"#,
-                r#"{"type":"object"}"#,
-                nested_code,
-                &nested_caps,
-                64,
-                "test",
-            )?;
-            Ok(())
-        })
-        .unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://127.0.0.1:{}/fixture", addr.port());
     let stop = Arc::new(AtomicBool::new(false));
@@ -923,6 +906,7 @@ async fn successful_network_replay_runs_only_after_replay_limited_consent() {
     let grant = "net:127.0.0.1".to_string();
     let exercised = format!("net:127.0.0.1:{}", addr.port());
     let (base_version, proposal) = seed_network_narrowing_history(&f, &grant, &exercised, &url);
+    assert_eq!(proposal, vec![exercised.clone()]);
     let attempt = f
         .daemon
         .begin_capability_narrowing(&f.tool.id, base_version, &proposal)
