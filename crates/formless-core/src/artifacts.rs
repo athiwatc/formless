@@ -325,7 +325,11 @@ pub fn remove_for_session(store: &Store, session_id: &str) -> Result<()> {
             remove_verified(&root, path)?;
         }
     }
-    store.delete_artifact_rows(&doomed.into_iter().map(|(id, _)| id).collect::<Vec<_>>())
+    let doomed_ids = doomed.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    store.transaction(|st| {
+        st.mark_attachments_expired(&doomed_ids)?;
+        st.delete_artifact_rows(&doomed_ids)
+    })
 }
 
 pub(crate) fn remove_retained_for_topic_purge(store: &Store, family: &[String]) -> Result<()> {

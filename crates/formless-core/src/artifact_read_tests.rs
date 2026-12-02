@@ -186,6 +186,38 @@ async fn get_attachment_checks_session_expiry_and_rooted_paths() {
     }
 }
 
+#[tokio::test]
+async fn purging_attachment_owner_marks_surviving_fork_metadata_expired() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let file = f.paths.data_dir.join("artifacts/nested/forked.bin");
+    let bytes = b"forked attachment";
+    std::fs::write(&file, bytes).unwrap();
+    let id = f.record(&file, bytes.len() as i64, Some(&f.session));
+    f.reference_attachment(&f.session, &id, "forked.bin", bytes.len(), false);
+    assert_eq!(
+        f.get_attachment(&f.session, &id, None, None).await.unwrap()["total_bytes"],
+        bytes.len()
+    );
+    let fork = f
+        .daemon()
+        .with_store(|st| Ok(st.fork_session(&f.session, None, None)?.unwrap()))
+        .unwrap();
+
+    f.daemon().purge_session(&f.session).await.unwrap();
+    let copied = f
+        .daemon()
+        .with_reader(|st| Ok(st.list_messages(&fork.id)?))
+        .unwrap()
+        .into_iter()
+        .find(|message| message.role == "user")
+        .unwrap();
+    let meta: Value = serde_json::from_str(copied.meta.as_deref().unwrap()).unwrap();
+    assert_eq!(meta["attachments"][0]["expired"], true);
+    assert!(!file.exists());
+    assert!(f.get_attachment(&fork.id, &id, None, None).await.is_err());
+}
+
 #[test]
 fn topic_approval_preserves_source_fork_and_topic_attachment_access_without_foreign_grants() {
     let env = crate::credential_env::EnvGuard::isolated();
