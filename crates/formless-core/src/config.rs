@@ -1292,6 +1292,14 @@ impl RelayCfg {
         if host.is_empty() {
             bail!("relay.url {:?} has no host: use wss://host", self.url);
         }
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.path() != "/"
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            bail!("relay.url must be a websocket origin without credentials, path, query, or fragment");
+        }
         match url.scheme() {
             "wss" => Ok(()),
             "ws" if crate::config::is_loopback_host(host) => Ok(()),

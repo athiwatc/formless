@@ -1,12 +1,12 @@
-// Local stand-in for the Cloudflare Worker, for developing the Web frontend
-// without deploying. It runs the Worker's own code (#836): every relay room
-// is worker.js's RelayRoom over a small in-memory stand-in for the Durable
-// Object, and every HTTP request goes through worker.js's fetch handler
+// Local Node adapter and container runtime for the Cloudflare Worker. It runs
+// the Worker's own code (#836): every relay room is worker.js's RelayRoom over
+// SQLite-backed storage, and every HTTP request goes through worker.js's fetch handler
 // (/health, /push/key, the static web/ assets with their security
 // headers). Only the Node shell lives here: the WebSocket framing, the
 // static file reader and the mock provider. No dependencies.
 //
-//   node relay/dev.mjs [--port 8787] [--mock-provider]
+//   node relay/dev.mjs [--host 127.0.0.1] [--port 8787] [--database :memory:]
+//     [--mock-provider] [--allow-local-push]
 //
 // --mock-provider also serves a scripted OpenAI-compatible endpoint at
 // /mock/v1 that streams reasoning, creates and calls a Tool (so the
@@ -21,7 +21,7 @@ import { readFile } from "node:fs/promises";
 import { extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { DevStorage } from "./dev-storage.mjs";
+import { PersistentStorage } from "./persistent-storage.mjs";
 import { httpBoundary, upgradeBoundary } from "./dev-errors.mjs";
 import { LIMITS } from "./web/transport.mjs";
 import { verifyDaemonClaim } from "./daemon-claim.mjs";
@@ -38,26 +38,48 @@ try {
   ({ values: options } = parseArgs({
     args: main ? process.argv.slice(2) : [],
     strict: true,
-    options: { port: { type: "string", default: "8787" }, "mock-provider": { type: "boolean", default: false } },
+    options: {
+      host: { type: "string", default: "127.0.0.1" },
+      port: { type: "string", default: "8787" },
+      database: { type: "string", default: ":memory:" },
+      "mock-provider": { type: "boolean", default: false },
+      "allow-local-push": { type: "boolean", default: false },
+    },
   }));
   if (!/^\d+$/.test(options.port) || Number(options.port) > 65535) {
     throw new Error("port must be an integer between 0 and 65535");
   }
+  if (!options.host.trim()) throw new Error("host must not be empty");
+  if (!options.database) throw new Error("database path must not be empty");
+  const host = options.host.replace(/^\[|\]$/g, "");
+  if (options["allow-local-push"] && host !== "127.0.0.1") {
+    throw new Error("--allow-local-push requires --host 127.0.0.1");
+  }
 } catch (error) {
   console.error("formless dev relay: " + error.message);
-  console.error("Usage: node relay/dev.mjs [--port 8787] [--mock-provider]");
+  console.error("Usage: node relay/dev.mjs [--host 127.0.0.1] [--port 8787] [--database :memory:] [--mock-provider] [--allow-local-push]");
   process.exit(2);
 }
 const port = Number(options.port);
+const host = options.host.replace(/^\[|\]$/g, "");
+const database = options.database;
 const mock = options["mock-provider"];
+const allowLocalPush = options["allow-local-push"];
+function roomDatabase(room) {
+  if (database === ":memory:") return database;
+  const extension = extname(database);
+  const stem = database.slice(0, database.length - extension.length);
+  const suffix = createHash("sha256").update(room).digest("hex");
+  return `${stem}-${suffix}${extension || ".sqlite"}`;
+}
 const webRoot = fileURLToPath(new URL("./web/", import.meta.url));
 const TYPES = { ".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".mjs": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8", ".png": "image/png", ".webmanifest": "application/manifest+json" };
 
-// The Worker's environment: the process's (VAPID keys, PUSH_HOSTS), a
-// push service on 127.0.0.1 allowed for the tests, and the static assets.
+// The Worker's environment: the process's VAPID keys and PUSH_HOSTS, an
+// explicitly enabled loopback-only push fixture, and the static assets.
 const env = {
   ...process.env,
-  ALLOW_LOCAL_PUSH: "1",
+  ALLOW_LOCAL_PUSH: allowLocalPush ? "1" : "0",
   ASSETS: {
     async fetch(request) {
       const path = new URL(request.url).pathname;
@@ -145,7 +167,7 @@ function close(conn){if(!conn.open)return;conn.open=false;try{conn.socket.end();
 // ----------------------------------------------------------------- rooms
 /** The Durable Object state RelayRoom uses: tagged sockets and storage. */
 class DevState {
- constructor(){this.webSockets=[];this.storage=new DevStorage(()=>this.room?.alarm());this.data=this.storage.data;}
+ constructor(database){this.webSockets=[];this.storage=new PersistentStorage(()=>this.room?.alarm(),database);this.data=this.storage.data;}
  acceptWebSocket(ws,tags){ws.tags=tags;this.webSockets.push(ws);}
  getWebSockets(tag){return this.webSockets.filter(ws=>ws.readyState!==3&&(!tag||ws.tags.includes(tag)));}
  waitUntil(promise){promise.catch(()=>console.error("relay: background storage failed"));}
@@ -168,7 +190,7 @@ const rooms = new Map(); // room id -> { state, room }
 function joinRoom(id, role, mux, ua, req, socket) {
   let r = rooms.get(id);
   if (!r) {
-    const state = new DevState();
+    const state = new DevState(roomDatabase(id));
     r = { state, room: new RelayRoom(state, env) };state.room=r.room;
     rooms.set(id, r);
   }
@@ -313,7 +335,9 @@ if (main) {
       : `could not listen on port ${port}: ${error.message}`));
     process.exit(1);
   });
-  server.listen(port, "127.0.0.1", () => {
-    console.log("formless dev relay on http://127.0.0.1:" + server.address().port + (mock ? " (mock provider at /mock/v1)" : ""));
+  server.listen(port, host, () => {
+    const address = server.address().address;
+    const formatted = address.includes(":") ? `[${address}]` : address;
+    console.log("formless dev relay on http://" + formatted + ":" + server.address().port + (mock ? " (mock provider at /mock/v1)" : ""));
   });
 }

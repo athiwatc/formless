@@ -6130,7 +6130,11 @@ platform APIs leave the feature inactive and do not retry automatically.
   but derive a new room. Reload the browser after updating; existing opt-in
   push subscriptions re-register only after a current authenticated handshake,
   never by copying old-room state or requesting new notification permission.
-  Hosted deployment is a separate operation. Frames remain version 2: each
+  Hosted deployment is a separate operation. `GET /health` reports
+  `service: "formless-relay"`, `version: 2`, `mux: 1`, and push readiness.
+  `formless relay enable --url` preflights that contract before saving an
+  explicit relay origin; push being off or misconfigured warns without
+  preventing relay use. Frames remain version 2: each
   browser connection opens with a handshake (`{"v":2,"hello":<16 random
   bytes>}` from each side) and derives a session key with HKDF-SHA256
   over the pairing key, salted with both nonces. Each side proves it holds
@@ -6412,7 +6416,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `provider.base_url` | — (wizard) | Verbatim endpoint base (§4.1) |
 | `provider.preset` | — (endpoint inferred) | Preset ID selected by setup; an explicit ID takes precedence over matching the endpoint (§4.2) |
 | `relay.enabled` | `false` | Dial out to the hosted Relay on daemon start (§12) |
-| `relay.url` | `wss://formless.athiwat.xyz` | Relay websocket base URL |
+| `relay.url` | `wss://formless.athiwat.xyz` | Relay websocket origin (no credentials, path, query, or fragment) |
 | `provider.extra_headers` | {} | Free-form headers per request (§4.1) |
 | `provider.model` / `reasoning_effort` | — (wizard) | Daemon-wide defaults (§4.2) |
 | `provider.context_tokens` (per model) | 128000 | Compaction trigger basis (§4.2, §11) |
