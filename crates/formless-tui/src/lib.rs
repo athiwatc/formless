@@ -2773,6 +2773,7 @@ impl App {
             self.reconnect_read_failed(id);
             return;
         };
+        self.restore_step_inventory(&result);
         let events = std::mem::take(&mut self.reconnect_events);
         let mut plan_state: Option<formless_protocol::PlanState> =
             serde_json::from_value(result["plan_state"].clone()).ok();
@@ -2937,17 +2938,22 @@ impl App {
             self.on_event(event);
         }
         for event in events {
-            if let Event::ApprovalSummary {
-                ref approval_id, ..
-            } = event
-            {
-                if self
-                    .approvals
-                    .iter()
-                    .any(|pending| &pending.approval_id == approval_id)
-                {
-                    self.on_event(event);
+            match event {
+                step @ (Event::StepPending { .. } | Event::StepResolved { .. }) => {
+                    self.on_event(step);
                 }
+                ref summary @ Event::ApprovalSummary {
+                    ref approval_id, ..
+                } => {
+                    if self
+                        .approvals
+                        .iter()
+                        .any(|pending| &pending.approval_id == approval_id)
+                    {
+                        self.on_event(summary.clone());
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -5680,7 +5686,7 @@ impl App {
                 .is_none_or(|owner| self.live_run.as_ref().is_none_or(|(run, _)| run == owner))
     }
 
-    fn restore_run_state(&mut self, result: &serde_json::Value) {
+    fn restore_step_inventory(&mut self, result: &serde_json::Value) {
         if let Some(pending_steps) = result.get("pending_steps") {
             let pending_steps =
                 serde_json::from_value::<formless_protocol::PendingSteps>(pending_steps.clone())
@@ -5702,6 +5708,10 @@ impl App {
                 self.set_activity(format!("step mode: waiting before {}", step.tool_name));
             }
         }
+    }
+
+    fn restore_run_state(&mut self, result: &serde_json::Value) {
+        self.restore_step_inventory(result);
         self.plan_state = serde_json::from_value(result["plan_state"].clone()).ok();
         let record = serde_json::from_value::<Option<formless_protocol::RecordedRunRecap>>(
             result["last_recap"].clone(),
@@ -22053,7 +22063,45 @@ mod tests {
         serde_json::json!({
             "messages": [], "running": running, "pending_events": attention,
             "queued_items": [], "plan": [], "step_mode": false, "unfinished_run": null,
+            "pending_steps": { "prompts": [], "more": false },
         })
+    }
+
+    #[test]
+    fn reconnect_restores_pending_step_and_replays_resolution() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.reconnect_request = Some((77, "s1".into()));
+        let mut snapshot = reconnect_snapshot(true, vec![]);
+        snapshot["pending_steps"] = serde_json::json!({
+            "prompts": [{
+                "session_id": "s1",
+                "run_id": "run-1",
+                "step_id": "step-1",
+                "tool_name": "fetch",
+                "arguments_preview": "{}",
+                "arguments_bytes": 2,
+                "index": 0,
+                "count": 1
+            }],
+            "more": false
+        });
+        app.apply_reconnect_snapshot(77, snapshot.clone());
+        assert!(matches!(
+            app.step.as_ref(),
+            Some(step) if step.step_id == "step-1" && !step.editable
+        ));
+
+        app.reconnect_request = Some((78, "s1".into()));
+        app.reconnect_events.push(Event::StepResolved {
+            session_id: "s1".into(),
+            step_id: "step-1".into(),
+        });
+        app.apply_reconnect_snapshot(78, snapshot);
+        assert!(
+            app.step.is_none(),
+            "a stale snapshot must not restore a resolved prompt"
+        );
     }
 
     #[test]
