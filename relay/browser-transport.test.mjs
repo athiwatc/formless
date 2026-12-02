@@ -103,9 +103,9 @@ test('service worker install actually precaches the shared browser transport',as
     caches:{open:async()=>({put:async path=>cached.push(path)})},
   });
   handlers.get('install')({waitUntil:promise=>{pending=promise;}});await pending;
-  assert.ok(cached.includes('/transport.mjs'),'offline app must have its dynamic import');
-  assert.ok(cached.includes('/icon-maskable-192.png'),'offline app must have its 192px maskable icon');
-  assert.ok(cached.includes('/icon-maskable-512.png'),'offline app must have its 512px maskable icon');
+  assert.ok(cached.some(path=>path.startsWith('/transport.mjs?v=')),'offline app must have its versioned dynamic import');
+  assert.ok(cached.some(path=>path.startsWith('/icon-maskable-192.png?v=')),'offline app must have its versioned 192px maskable icon');
+  assert.ok(cached.some(path=>path.startsWith('/icon-maskable-512.png?v=')),'offline app must have its versioned 512px maskable icon');
 });
 
 test('push registration receipts do not impersonate daemon offline controls',async()=>{
