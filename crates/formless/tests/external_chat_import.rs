@@ -263,6 +263,40 @@ fn malformed_input_names_the_conversation_and_does_not_write() {
 }
 
 #[test]
+fn oversize_conversation_is_rejected_in_preview_and_before_saving() {
+    use std::io::Write as _;
+
+    let fixture = tempfile::tempdir().unwrap();
+    let root = fixture.path();
+    let file = root.join("oversize.jsonl");
+    let mut input = fs::File::create(&file).unwrap();
+    writeln!(
+        input,
+        r#"{{"messages":[{{"role":"user","content":"Invented note"}}]}}"#
+    )
+    .unwrap();
+    let data = serde_json::json!({
+        "messages":[{
+            "role":"user",
+            "content":"\"".repeat(formless_protocol::MAX_FRAME_BYTES / 2),
+        }],
+    });
+    serde_json::to_writer(&mut input, &data).unwrap();
+    drop(input);
+    drop(data);
+
+    for dry_run in [true, false] {
+        let error = failed(import(root, "jsonl", &file, dry_run));
+        assert!(error.contains("oversize.jsonl: conversation 2 (line 2)"));
+        assert!(
+            error.contains("conversation is too large to open"),
+            "{error}"
+        );
+        no_profile(root);
+    }
+}
+
+#[test]
 fn preview_works_while_a_profile_owner_is_held_but_saving_does_not() {
     let fixture = tempfile::tempdir().unwrap();
     let root = fixture.path();

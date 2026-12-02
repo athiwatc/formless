@@ -353,6 +353,7 @@ conversations and blank messages with no note are skipped; messages on
 abandoned branches are included in the skipped-message count. Errors name
 the filename and 1-based conversation index (plus the physical line for
 JSONL). The whole input is validated before saving any Sessions.
+A conversation too large to open in one Session must be split before import.
 
 ### Reporting a bug
 

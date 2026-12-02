@@ -1,12 +1,13 @@
 use crate::storage::{ImportedChat, ImportedChatMessage};
 use anyhow::{bail, ensure, Context, Result};
+use formless_protocol::MAX_FRAME_BYTES;
 use serde::de::{self, value::MapAccessDeserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use std::fmt::Write as _;
 use std::fs::{self, File};
-use std::io::{BufRead, BufReader};
+use std::io::{self, BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -49,6 +50,33 @@ pub struct Preview {
 impl Preview {
     pub fn message_count(&self) -> usize {
         self.chats.iter().map(|chat| chat.messages.len()).sum()
+    }
+}
+
+// A Session opens as one IPC frame. Leave room for the reply envelope and
+// transient daemon state, plus each row's IDs, sequence, and import timestamp.
+const TRANSCRIPT_BUDGET: usize = MAX_FRAME_BYTES - 1024 * 1024;
+const MESSAGE_ROW_OVERHEAD: usize = 256;
+
+struct FrameBudget(usize);
+
+impl FrameBudget {
+    fn spend(&mut self, bytes: usize) -> io::Result<()> {
+        self.0 = self.0.checked_sub(bytes).ok_or_else(|| {
+            io::Error::other("conversation is too large to open; split it before importing")
+        })?;
+        Ok(())
+    }
+}
+
+impl Write for FrameBudget {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.spend(bytes.len())?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
     }
 }
 
@@ -212,10 +240,14 @@ impl Preview {
                 .iter()
                 .collect(),
         };
+        let mut budget = FrameBudget(TRANSCRIPT_BUDGET);
+        serde_json::to_writer(&mut budget, &chat.name)?;
         for (index, message) in messages.into_iter().enumerate() {
             if let Some(row) = convert_message(source, &conversation, message)
                 .with_context(|| format!("message {} is invalid", index + 1))?
             {
+                budget.spend(MESSAGE_ROW_OVERHEAD)?;
+                serde_json::to_writer(&mut budget, &row)?;
                 chat.messages.push(row);
             } else {
                 self.empty_messages += 1;
