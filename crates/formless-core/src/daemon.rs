@@ -5544,7 +5544,10 @@ impl Daemon {
                 out["needs_login"] = json!(!entry.url.is_empty());
                 Ok(out)
             }
-            Request::McpImportCandidates { cwd } => {
+            Request::McpImportCandidates {
+                cwd,
+                include_errors,
+            } => {
                 let cfg = self.config()?;
                 let home = directories::BaseDirs::new()
                     .map(|b| b.home_dir().to_path_buf())
@@ -5574,7 +5577,15 @@ impl Daemon {
                     .iter()
                     .map(|error| json!({"source": error.source, "message": error.message}))
                     .collect::<Vec<_>>();
-                Ok(json!({"candidates": list, "errors": errors}))
+                if include_errors {
+                    Ok(json!({
+                        "safe_import": true,
+                        "candidates": list,
+                        "errors": errors
+                    }))
+                } else {
+                    Ok(json!(list))
+                }
             }
             Request::ListSubagents { session_id } => Ok(serde_json::to_value(
                 self.with_reader(|st| st.list_subagents(&session_id))?,
@@ -17903,6 +17914,7 @@ impl Daemon {
             if !replace && cfg.mcp.servers.contains_key(name) {
                 bail!("server already configured");
             }
+            self.with_store(|st| st.revoke_mcp_server(name))?;
             cfg.mcp.servers.insert(name.to_string(), server);
             Ok(true)
         })?;
@@ -17914,7 +17926,6 @@ impl Daemon {
         self.broadcast(Event::McpServersChanged);
         Ok(json!({"added": name, "tools": tools.ok(), "error": self.mcp.last_error(name)}))
     }
-            self.with_store(|st| st.revoke_mcp_server(name))?;
 
     /// Remove an MCP server; its tools are retired (metrics kept).
     pub(crate) async fn remove_mcp_server(&self, name: &str, actor: &str) -> Result<Value> {
@@ -17924,6 +17935,8 @@ impl Daemon {
                     "no MCP server '{name}'"
                 ))));
             }
+            self.with_store(|st| st.revoke_mcp_server(name))?;
+            cfg.mcp.servers.remove(name);
             Ok(true)
         })?;
         self.mcp.stop(name).await;
@@ -17935,8 +17948,6 @@ impl Daemon {
         self.broadcast(Event::McpServersChanged);
         Ok(json!({"removed": name, "retired_tools": retired}))
     }
-            self.with_store(|st| st.revoke_mcp_server(name))?;
-            cfg.mcp.servers.remove(name);
 
     /// Ask the user to approve something that is not a Tool call (SPEC
     /// §10.3): same modal and fail-closed rule, with `detail` spelling out
@@ -18130,6 +18141,9 @@ impl Daemon {
     /// (without the tools the user turned off).
     pub(crate) async fn sync_mcp_server(&self, cfg: &Config, name: &str) -> Result<usize> {
         if cfg.mcp.servers.get(name).is_none_or(|s| s.disabled) {
+            self.mcp.stop(name).await;
+            self.mcp.set_error(name, None);
+            self.with_store(|st| crate::mcp::sync_registry(st, name, &[]))?;
             return Ok(0);
         }
         let result: Result<usize> = async {
@@ -18141,9 +18155,6 @@ impl Daemon {
             }
             self.with_store(|st| crate::mcp::sync_registry(st, name, &tools))?;
             Ok(tools.len())
-            self.mcp.stop(name).await;
-            self.mcp.set_error(name, None);
-            self.with_store(|st| crate::mcp::sync_registry(st, name, &[]))?;
         }
         .await;
         result.map_err(|e| {

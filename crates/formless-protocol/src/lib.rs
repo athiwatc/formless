@@ -3295,6 +3295,8 @@ pub enum Request {
     McpImportCandidates {
         #[serde(default)]
         cwd: Option<String>,
+        #[serde(default)]
+        include_errors: bool,
     },
     /// Screen a description without saving or running anything.
     PreviewDescription {

@@ -8378,7 +8378,10 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             let cwd = std::env::current_dir()
                 .ok()
                 .map(|d| d.to_string_lossy().into_owned());
-            let list = daemon(Request::McpImportCandidates { cwd })?;
+            let list = daemon(Request::McpImportCandidates {
+                cwd,
+                include_errors: true,
+            })?;
             for error in list["errors"].as_array().into_iter().flatten() {
                 println!(
                     "{}: {}",
@@ -8386,11 +8389,26 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                     error["message"].as_str().unwrap_or_default()
                 );
             }
-            let found = list["candidates"].as_array().cloned().unwrap_or_default();
+            let mut found = list["candidates"]
+                .as_array()
+                .cloned()
+                .or_else(|| list.as_array().cloned())
+                .unwrap_or_default();
+            for candidate in &mut found {
+                if candidate.get("unresolved").is_none() {
+                    candidate["unresolved"] = candidate["missing_env"].clone();
+                }
+            }
             if found.is_empty() {
                 if list["errors"].as_array().is_none_or(Vec::is_empty) {
                     println!("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
                 }
+                return Ok(());
+            }
+            if list["safe_import"] != true {
+                println!(
+                    "Safe MCP import support is unavailable in this daemon; update the daemon before importing."
+                );
                 return Ok(());
             }
             use std::io::{BufRead, IsTerminal, Write};

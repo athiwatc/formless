@@ -12,15 +12,15 @@ use std::sync::Arc;
 
 fn fixture(_env: &credential_env::EnvGuard) -> (Paths, Arc<Daemon>, std::path::PathBuf) {
     let base = std::env::temp_dir().join(format!("fl-mcp-review-{}", uuid::Uuid::new_v4()));
-    let paths = Paths::from_dirs(base.join("d"), base.join("c")).unwrap();
-    let mut cfg = Config::default();
-    cfg.naming.enabled = false;
-    cfg.save(&paths).unwrap();
     let home = base.join("home");
     std::fs::create_dir_all(&home).unwrap();
     _env.set("HOME", &home);
     _env.set("USERPROFILE", &home);
     _env.set("APPDATA", home.join("AppData/Roaming"));
+    let paths = Paths::from_dirs(base.join("d"), base.join("c")).unwrap();
+    let mut cfg = Config::default();
+    cfg.naming.enabled = false;
+    cfg.save(&paths).unwrap();
     let project = base.join("project");
     std::fs::create_dir_all(project.join(".cursor")).unwrap();
     let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
@@ -30,9 +30,11 @@ async fn candidate(daemon: &Arc<Daemon>, project: &std::path::Path, name: &str) 
     let list = daemon
         .handle(Request::McpImportCandidates {
             cwd: Some(project.to_string_lossy().into_owned()),
+            include_errors: true,
         })
         .await
         .unwrap();
+    assert_eq!(list["safe_import"], true);
     list["candidates"]
         .as_array()
         .unwrap()
@@ -64,6 +66,7 @@ async fn candidates_omit_values_and_import_uses_a_revalidated_reference() {
     assert!(!review.to_string().contains("s3cr3t"));
     assert!(review.get("server").is_none());
     assert_eq!(review["env"], json!(["K"]));
+    assert_eq!(review["missing_env"], review["unresolved"]);
     assert_eq!(review["original_name"], "reference server");
     let id = review["candidate_id"].as_str().unwrap().to_string();
     std::fs::write(&file, json!({"mcpServers":{"reference server":{"command":"changed-review-server", "env":{"K":"changed-secret"}}}}).to_string()).unwrap();
@@ -118,7 +121,7 @@ async fn candidates_omit_values_and_import_uses_a_revalidated_reference() {
     assert!(error.to_string().contains("already configured"));
     assert_eq!(
         Config::load_file_only(&paths).unwrap().mcp.servers["reference-server"].command,
-        "missing-review-server"
+        "changed-review-server"
     );
     daemon
         .handle(Request::ImportMcpCandidate {

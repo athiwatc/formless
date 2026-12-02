@@ -642,6 +642,7 @@ pub struct Candidate {
 
 impl Candidate {
     pub fn to_json(&self) -> Value {
+        let unresolved = self.unresolved.clone();
         json!({
             "source": self.source,
             "file": self.file.display().to_string(),
@@ -652,6 +653,7 @@ impl Candidate {
             "env": self.server.env.keys().collect::<Vec<_>>(),
             "headers": self.server.headers.keys().collect::<Vec<_>>(),
             "secret_storage": "Literal env/header values are stored in plaintext config.toml unless skipped.",
+            "missing_env": unresolved,
             "unresolved": self.unresolved,
         })
     }
@@ -700,9 +702,9 @@ pub fn candidates(files: &[(String, PathBuf)], workspace_folder: Option<&Path>) 
         let candidate_workspace = workspace_folder;
         let text = match std::fs::read_to_string(file) {
             Ok(text) => text,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
             Err(_) => {
                 errors.push(SourceProblem {
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
                     source: source.clone(),
                     message: format!("could not read {}", file.display()),
                 });
@@ -738,9 +740,9 @@ pub fn candidates(files: &[(String, PathBuf)], workspace_folder: Option<&Path>) 
             }
         }
     }
+    let reserved_names: HashSet<String> = candidates.iter().map(|c| c.name.clone()).collect();
     let mut used_names = HashSet::new();
     for candidate in &mut candidates {
-    let reserved_names: HashSet<String> = candidates.iter().map(|c| c.name.clone()).collect();
         let base = candidate.name.clone();
         let name = if used_names.contains(&base) {
             let mut suffix = 2;
@@ -987,9 +989,9 @@ fn strip_trailing_commas(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     let mut in_str = false;
+    let mut previous_significant = None;
     while let Some(c) = chars.next() {
         if in_str {
-    let mut previous_significant = None;
             out.push(c);
             if c == '\\' {
                 if let Some(next) = chars.next() {
@@ -997,9 +999,9 @@ fn strip_trailing_commas(text: &str) -> String {
                 }
             } else if c == '"' {
                 in_str = false;
+                previous_significant = Some('"');
             }
             continue;
-                previous_significant = Some('"');
         }
         match c {
             '"' => {
@@ -1028,8 +1030,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_entries_fill_their_params() {
-    #[test]
     fn trailing_commas_do_not_hide_missing_json_values() {
         let invalid = r#"{"mcpServers":{"bad":{"command":"synthetic","args":[,]}}}"#;
         let valid = r#"{"mcpServers":{"good":{"command":"synthetic","args":["arg",]}}}"#;
@@ -1037,6 +1037,8 @@ mod tests {
         assert!(serde_json::from_str::<Value>(&strip_json_comments(valid)).is_ok());
     }
 
+    #[test]
+    fn catalog_entries_fill_their_params() {
         let _env = crate::credential_env::EnvGuard::isolated();
         let fs = find("filesystem").unwrap();
         let err = server_config(fs, &Map::new()).unwrap_err().to_string();
@@ -1162,33 +1164,6 @@ mod tests {
     }
 
     #[test]
-    fn import_reports_parse_and_read_failures_per_source() {
-        let dir =
-            std::env::temp_dir().join(format!("fl-mcp-import-errors-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let invalid = dir.join("invalid.json");
-        std::fs::write(&invalid, r#"{"mcpServers": {"dummy":,}}"#).unwrap();
-        let missing = dir.join("missing.json");
-        let scan = candidates(
-            &[("Cursor".into(), invalid), ("VS Code".into(), missing)],
-            None,
-        );
-        assert!(scan.candidates.is_empty());
-        assert_eq!(scan.errors[0].source, "Cursor");
-        assert!(scan.errors[0].message.starts_with("could not parse "));
-        assert_eq!(scan.errors[1].source, "VS Code");
-        assert!(scan.errors[1].message.starts_with("could not read "));
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn every_stdio_catalog_package_has_an_exact_version() {
-        for entry in CATALOG.iter().filter(|e| !e.command.is_empty()) {
-            assert!(!entry.args.iter().any(|a| a.contains("@latest")));
-            let spec = entry.args.iter().find(|a| **a != "-y").unwrap();
-            let version = if entry.command == "npx" {
-                spec.rsplit_once('@').map(|(_, v)| v)
-    #[test]
     fn workspace_folder_uses_the_supplied_cwd_for_global_sources() {
         let dir =
             std::env::temp_dir().join(format!("fl-mcp-global-workspace-{}", uuid::Uuid::new_v4()));
@@ -1210,6 +1185,40 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn import_reports_parse_and_read_failures_per_source() {
+        let dir =
+            std::env::temp_dir().join(format!("fl-mcp-import-errors-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let invalid = dir.join("invalid.json");
+        std::fs::write(&invalid, r#"{"mcpServers": {"dummy":,}}"#).unwrap();
+        let unreadable = dir.join("unreadable.json");
+        std::fs::create_dir_all(&unreadable).unwrap();
+        let missing = dir.join("missing.json");
+        let scan = candidates(
+            &[
+                ("Cursor".into(), invalid),
+                ("VS Code".into(), unreadable),
+                ("Claude Desktop".into(), missing),
+            ],
+            None,
+        );
+        assert!(scan.candidates.is_empty());
+        assert_eq!(scan.errors.len(), 2);
+        assert_eq!(scan.errors[0].source, "Cursor");
+        assert!(scan.errors[0].message.starts_with("could not parse "));
+        assert_eq!(scan.errors[1].source, "VS Code");
+        assert!(scan.errors[1].message.starts_with("could not read "));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_stdio_catalog_package_has_an_exact_version() {
+        for entry in CATALOG.iter().filter(|e| !e.command.is_empty()) {
+            assert!(!entry.args.iter().any(|a| a.contains("@latest")));
+            let spec = entry.args.iter().find(|a| **a != "-y").unwrap();
+            let version = if entry.command == "npx" {
+                spec.rsplit_once('@').map(|(_, v)| v)
             } else {
                 spec.split_once("==").map(|(_, v)| v)
             }
@@ -1217,8 +1226,6 @@ mod tests {
             assert!(
                 version.split('.').count() >= 3
                     && version.chars().all(|c| c.is_ascii_digit() || c == '.'),
-        let unreadable = dir.join("unreadable.json");
-        std::fs::create_dir_all(&unreadable).unwrap();
                 "{spec}"
             );
         }
@@ -1229,7 +1236,6 @@ mod tests {
         let _env = crate::credential_env::EnvGuard::isolated();
         let cases: Vec<Value> =
             serde_json::from_str(include_str!("../tests/fixtures/postgres-env/cases.json"))
-        assert_eq!(scan.errors.len(), 2);
                 .unwrap();
         for case in cases {
             let params = Map::from_iter([("url".into(), case["input"].clone())]);
