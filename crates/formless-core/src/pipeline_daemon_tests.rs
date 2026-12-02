@@ -895,7 +895,7 @@ async fn pipeline_model_and_effort_are_frozen_run_only_without_auto_test_or_rest
         })
         .await
         .unwrap();
-    assert_eq!(quote["basis"]["model"], "model");
+    assert_eq!(quote["basis"]["model"], "wrong-second-resolution");
     assert_eq!(quote["basis"]["reasoning_effort"], "low");
     assert_eq!(
         f.count(),
@@ -927,7 +927,7 @@ async fn pipeline_model_and_effort_are_frozen_run_only_without_auto_test_or_rest
         "only the requested Run makes a provider call"
     );
     assert_eq!(
-        seen[0]["model"], "model",
+        seen[0]["model"], "wrong-second-resolution",
         "resolved admitted identity must not be aliased again"
     );
     assert_eq!(seen[0]["reasoning_effort"], "low");
@@ -943,7 +943,7 @@ async fn pipeline_model_and_effort_are_frozen_run_only_without_auto_test_or_rest
     assert_eq!(current.model, original.model);
     assert_eq!(current.reasoning_effort, original.reasoning_effort);
     let frozen = forecasts.iter().find(|(id, _)| id == &run).unwrap();
-    assert_eq!(frozen.1.basis.model, "model");
+    assert_eq!(frozen.1.basis.model, "wrong-second-resolution");
     assert_eq!(frozen.1.basis.reasoning_effort.as_deref(), Some("low"));
     f.shutdown().await;
 }

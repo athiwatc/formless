@@ -64,7 +64,7 @@ impl UsageTotals {
         self.cached += row.cache.max(0) as u64;
         let cost = if self.any { self.cost } else { Some(0.0) };
         self.cost = cost
-            .zip(cfg.cost_of_known(
+            .zip(cfg.cost_of_known_physical(
                 &row.provider,
                 &row.model,
                 row.input,

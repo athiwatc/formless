@@ -90,7 +90,7 @@ impl ComparableUsage {
         }
         self.cost = self
             .cost
-            .zip(cfg.cost_of_known(
+            .zip(cfg.cost_of_known_physical(
                 &provider, &model, input, output, cached, write, reported, unknown,
             ))
             .map(|(a, b)| a + b);
