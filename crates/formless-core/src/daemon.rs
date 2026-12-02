@@ -563,6 +563,7 @@ mod request_failure_tests {
                 result: StdMutex::new(completed.then(|| (true, "finished".into()))),
                 delivered: AtomicBool::new(false),
                 abandoned: Arc::new(AtomicBool::new(false)),
+                selection_changed: Arc::new(AtomicBool::new(false)),
                 stalled_noted: AtomicBool::new(false),
                 activity: Arc::new(std::sync::atomic::AtomicU64::new(epoch_ms())),
                 notify: tokio::sync::Notify::new(),
@@ -1242,6 +1243,7 @@ pub(crate) struct PendingEntry {
     result: StdMutex<Option<(bool, String)>>,
     delivered: AtomicBool,
     abandoned: Arc<AtomicBool>,
+    selection_changed: Arc<AtomicBool>,
     stalled_noted: AtomicBool,
     activity: Arc<std::sync::atomic::AtomicU64>,
     notify: tokio::sync::Notify,
@@ -1647,6 +1649,7 @@ pub struct Daemon {
     /// promotion_id -> (attempt_id, kind: "widening" | "replay_limited")
     pub(crate) promotions: Arc<StdMutex<HashMap<String, crate::optimiser::PromotionTicket>>>,
     pub(crate) pending: Arc<StdMutex<HashMap<String, Arc<PendingEntry>>>>,
+    selection_guards: StdMutex<HashMap<String, Vec<std::sync::Weak<AtomicBool>>>>,
     subs: Subs,
     transcript_attempts: Arc<transcript_attempts::Clock>,
     /// One HTTP client (connection pool + TLS sessions) for every provider
@@ -1901,6 +1904,7 @@ impl Daemon {
             run_models: StdMutex::new(HashMap::new()),
             promotions: Arc::new(StdMutex::new(HashMap::new())),
             pending: Arc::new(StdMutex::new(HashMap::new())),
+            selection_guards: StdMutex::new(HashMap::new()),
             subs: Arc::new(StdMutex::new(Vec::new())),
             transcript_attempts: Arc::new(transcript_attempts::Clock::default()),
             contexts: StdMutex::new(HashMap::new()),
@@ -3413,6 +3417,9 @@ impl Daemon {
                 let (session, signal_cleared) = self.with_store(|st| {
                     st.compare_set_session_model_with_signal(&id, &expected, &desired)
                 })?;
+                if expected != desired {
+                    self.mark_pending_model_selection_stale(&id);
+                }
                 // Explicit metadata API: no optional paid probe, Run or message.
                 // A running Run retains the selection it already sampled.
                 self.broadcast(Event::SessionUpdated {
@@ -3451,6 +3458,7 @@ impl Daemon {
                 let (s, signal_cleared) = self.with_store(|st| {
                     st.set_session_model_with_signal(&id, model, reasoning_effort)
                 })?;
+                self.mark_pending_model_selection_stale(&id);
                 let s = s.context(RequestFailure::not_found("session not found"))?;
                 // Only a successful persisted selection can authorize the
                 // optional paid background test; missing Sessions and failed
@@ -8721,6 +8729,7 @@ impl Daemon {
             let got_bytes = Arc::new(AtomicBool::new(false));
             let started = std::time::Instant::now();
             let mut auto_resends = 0;
+            let selection_guard = self.new_model_selection_guard(session_id);
             let routing_call = crate::routing_observation::Call::responsible_step(
                 self.routing_recorder.call_sink(),
             );
@@ -9347,6 +9356,7 @@ impl Daemon {
                 let denied = denied.clone();
                 let skip = skipped.contains(&tc.id);
                 let invocation_attribution = invocation_attribution.clone();
+                let selection_guard = selection_guard.clone();
                 futs.push(async move {
                     let started = std::time::Instant::now();
                     let (text, is_error, correction) = if skip {
@@ -9368,6 +9378,7 @@ impl Daemon {
                             &denied,
                             0,
                             invocation_attribution.clone(),
+                            Some(selection_guard.clone()),
                         )
                         .await
                     };
@@ -10196,6 +10207,7 @@ impl Daemon {
                 denied,
                 agent_depth,
                 None,
+                None,
             )
             .await;
         (text, failed)
@@ -10213,6 +10225,7 @@ impl Daemon {
         denied: &HashMap<String, bool>,
         agent_depth: usize,
         attribution: Option<crate::storage::InvocationAttribution>,
+        selection_guard: Option<Arc<AtomicBool>>,
     ) -> (String, bool, Option<CorrectionClass>) {
         CALL_CORRECTION
             .scope(std::cell::Cell::new(None), async {
@@ -10228,6 +10241,7 @@ impl Daemon {
                             denied,
                             agent_depth,
                             attribution,
+                            selection_guard,
                         ))
                         .await;
                         (
@@ -10253,6 +10267,7 @@ impl Daemon {
         denied: &HashMap<String, bool>,
         agent_depth: usize,
         attribution: Option<crate::storage::InvocationAttribution>,
+        selection_guard: Option<Arc<AtomicBool>>,
     ) -> String {
         if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
             return call_failed("error: interrupted".into());
@@ -10699,6 +10714,7 @@ impl Daemon {
                     cancel,
                     agent_depth,
                     attribution.clone(),
+                    selection_guard,
                 )
                 .await
             }
@@ -11116,12 +11132,40 @@ impl Daemon {
             &denied,
             0,
             None,
+            None,
         )
         .await
     }
 
     fn pending_get(&self, handle: &str) -> Option<Arc<PendingEntry>> {
         self.pending.locked().get(handle).cloned()
+    }
+
+    fn mark_pending_model_selection_stale(&self, session_id: &str) {
+        for entry in self.pending.locked().values() {
+            if entry.session_id == session_id {
+                entry.selection_changed.store(true, Ordering::SeqCst);
+            }
+        }
+        if let Some(guards) = self.selection_guards.locked().get_mut(session_id) {
+            guards.retain(|weak| {
+                if let Some(guard) = weak.upgrade() {
+                    guard.store(true, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    fn new_model_selection_guard(&self, session_id: &str) -> Arc<AtomicBool> {
+        let guard = Arc::new(AtomicBool::new(false));
+        let mut guards = self.selection_guards.locked();
+        let session_guards = guards.entry(session_id.to_owned()).or_default();
+        session_guards.retain(|weak| weak.strong_count() > 0);
+        session_guards.push(Arc::downgrade(&guard));
+        guard
     }
 
     /// A later Run may await an earlier Run's result. Freeze that result's
@@ -11264,6 +11308,7 @@ impl Daemon {
         cancel: &CancellationToken,
         agent_depth: usize,
         attribution: Option<crate::storage::InvocationAttribution>,
+        selection_guard: Option<Arc<AtomicBool>>,
     ) -> String {
         match self.with_reader(|st| st.get_tool_by_name(name)) {
             Ok(None) => {
@@ -11288,6 +11333,7 @@ impl Daemon {
             result: StdMutex::new(None),
             delivered: AtomicBool::new(false),
             abandoned: Arc::new(AtomicBool::new(false)),
+            selection_changed: selection_guard.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
             stalled_noted: AtomicBool::new(false),
             activity: Arc::new(std::sync::atomic::AtomicU64::new(epoch_ms())),
             notify: tokio::sync::Notify::new(),
@@ -11344,6 +11390,7 @@ impl Daemon {
                             Some(entry2.progress.clone()),
                             attribution.clone(),
                             Some(entry2.abandoned.clone()),
+                            Some(entry2.selection_changed.clone()),
                         )
                         .await;
                     let (ok, text) = match res {
@@ -12718,6 +12765,7 @@ impl Daemon {
                                 &denied,
                                 agent_depth,
                                 subagent_attribution.clone(),
+                                None,
                             )
                             .await;
                         let (source, origins) = self.with_store(|st| {
@@ -16720,6 +16768,7 @@ impl Daemon {
         error: &str,
         duration_ms: i64,
         cfg: &Config,
+        allow_model_blame: bool,
     ) {
         let _ = self.with_store(|st| {
             st.finish_invocation(
@@ -16733,10 +16782,12 @@ impl Daemon {
                 cfg.metrics.retention_per_tool,
             )
         });
-        if let Ok(Some((session_id, Some(change_id)))) =
-            self.with_reader(|st| st.invocation_context(inv_id))
-        {
-            self.maybe_emit_model_blame_signal(&session_id, change_id);
+        if allow_model_blame {
+            if let Ok(Some((session_id, Some(change_id)))) =
+                self.with_reader(|st| st.invocation_context(inv_id))
+            {
+                self.maybe_emit_model_blame_signal(&session_id, change_id);
+            }
         }
     }
 
@@ -16946,6 +16997,7 @@ impl Daemon {
             None,
             None,
             None,
+            None,
         )
     }
 
@@ -16969,6 +17021,7 @@ impl Daemon {
         progress: Option<Arc<crate::invocation_progress::InvocationProgress>>,
         attribution: Option<crate::storage::InvocationAttribution>,
         abandoned: Option<Arc<AtomicBool>>,
+        selection_changed: Option<Arc<AtomicBool>>,
     ) -> ExecFuture {
         let progress = progress.unwrap_or_else(|| Arc::new(Default::default()));
         let attribution = attribution.or_else(|| {
@@ -17000,7 +17053,20 @@ impl Daemon {
                                      duration_ms: i64,
                                      cfg: &Config| {
                 let tag = effective_tag(tag);
-                self.finish_inv(inv_id, info, status, &tag, output, error, duration_ms, cfg);
+                let model_blame_current = !selection_changed
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst));
+                self.finish_inv(
+                    inv_id,
+                    info,
+                    status,
+                    &tag,
+                    output,
+                    error,
+                    duration_ms,
+                    cfg,
+                    model_blame_current,
+                );
             };
             if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
                 return Err("interrupted".into());
@@ -19941,6 +20007,7 @@ impl HostOps for NestedOps {
                         agent_depth,
                         None,
                         attribution,
+                        None,
                         None,
                     )
                     .await

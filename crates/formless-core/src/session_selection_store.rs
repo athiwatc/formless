@@ -73,7 +73,6 @@ impl Store {
                 "UPDATE model_blame_signals SET status='superseded' WHERE session_id=?1 AND status='active'",
                 params![id],
             )?;
-            st.advance_session_model_generation(id)?;
             Ok((
                 st.get_session(id)?.context("Session is unavailable")?,
                 signal_cleared,

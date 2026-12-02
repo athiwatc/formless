@@ -46,6 +46,7 @@ impl Fixture {
                 &HashMap::new(),
                 0,
                 None,
+                None,
             )
             .await
     }

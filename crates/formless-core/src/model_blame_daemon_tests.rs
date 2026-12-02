@@ -677,7 +677,7 @@ async fn abandoned_pending_failure_is_excluded_before_model_blame_evaluation() {
     for index in 0..3 {
         let name = format!("abandoned_model_blame_{index}");
         let implementation_js = if index == 2 {
-            "function run(args) { if (args.fail === true) { throw new Error('fixture failure'); } return {ok:true}; }"
+            "async function run(args) { await sleep(100); if (args.fail === true) { throw new Error('fixture failure'); } return {ok:true}; }"
         } else {
             "function run() { return {ok:true}; }"
         };
@@ -788,6 +788,7 @@ async fn abandoned_pending_failure_is_excluded_before_model_blame_evaluation() {
             None,
             Some(attribution("model-b", change_b)),
             Some(Arc::new(AtomicBool::new(true))),
+            None,
         )
         .await;
     assert!(result.is_err());
@@ -805,4 +806,83 @@ async fn abandoned_pending_failure_is_excluded_before_model_blame_evaluation() {
         .find(|slice| slice.model_used.as_deref() == Some("model-b"))
         .unwrap();
     assert_eq!(model_b.sample_count, 2);
+
+    let handle = uuid::Uuid::new_v4().to_string();
+    let run_id = "selection-pending-run".to_string();
+    let entry = Arc::new(PendingEntry {
+        progress: Arc::new(Default::default()),
+        _pipeline: StdMutex::new(None),
+        routing_task: None,
+        taint_scope: daemon.taint_scope(&session_id, &run_id),
+        tool_name: name.clone(),
+        run_id: run_id.clone(),
+        started_ms: epoch_ms(),
+        session_id: session_id.clone(),
+        result: StdMutex::new(None),
+        delivered: AtomicBool::new(false),
+        abandoned: Arc::new(AtomicBool::new(false)),
+        selection_changed: Arc::new(AtomicBool::new(false)),
+        stalled_noted: AtomicBool::new(false),
+        activity: Arc::new(std::sync::atomic::AtomicU64::new(epoch_ms())),
+        notify: tokio::sync::Notify::new(),
+        cancel: CancellationToken::new(),
+        order: 0,
+    });
+    daemon
+        .pending
+        .lock()
+        .unwrap()
+        .insert(handle.clone(), entry.clone());
+    let running = {
+        let daemon = daemon.clone();
+        let name = name.clone();
+        let selection_changed = entry.selection_changed.clone();
+        let session_id = session_id.clone();
+        let cfg = daemon.config().unwrap();
+        tokio::spawn(async move {
+            daemon
+                .execute_tool_at(
+                    session_id,
+                    run_id,
+                    name,
+                    json!({"fail": true}),
+                    0,
+                    None,
+                    Arc::new(AtomicBool::new(false)),
+                    None,
+                    CancellationToken::new(),
+                    cfg,
+                    true,
+                    0,
+                    Some(Arc::new(Default::default())),
+                    Some(attribution("model-b", change_b)),
+                    None,
+                    Some(selection_changed),
+                )
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+    daemon
+        .with_store(|store| store.set_session_model(&session_id, Some("model-c".into()), None))
+        .unwrap();
+    daemon.mark_pending_model_selection_stale(&session_id);
+    assert!(entry.selection_changed.load(Ordering::SeqCst));
+    assert!(running.await.unwrap().is_err());
+    daemon.pending.lock().unwrap().remove(&handle);
+
+    let (signal, metrics) = daemon
+        .with_reader(|store| {
+            Ok((
+                store.model_blame_signal(&session_id)?,
+                store.tool_model_quality(tool_id, None, None)?,
+            ))
+        })
+        .unwrap();
+    assert!(signal.is_none());
+    let model_b = metrics
+        .iter()
+        .find(|slice| slice.model_used.as_deref() == Some("model-b"))
+        .unwrap();
+    assert_eq!(model_b.sample_count, 3);
 }

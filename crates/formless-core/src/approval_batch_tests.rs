@@ -260,6 +260,7 @@ async fn cwd_change_during_approval_keeps_prompt_and_dispatch_on_prepared_scope(
                     &denied,
                     0,
                     None,
+                    None,
                 )
                 .await;
             assert_eq!(result, "true");

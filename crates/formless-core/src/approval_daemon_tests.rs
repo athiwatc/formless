@@ -519,6 +519,7 @@ async fn late_pending_model_input_retains_failed_audit_evidence_until_handle_con
             &cancel,
             0,
             None,
+            None,
         )
         .await;
     let answer: Value = serde_json::from_str(&answer).unwrap();
@@ -684,6 +685,7 @@ fn retained_pending_fixture(
         result: StdMutex::new(completed.then(|| (true, "private completed result".into()))),
         delivered: AtomicBool::new(false),
         abandoned: Arc::new(AtomicBool::new(false)),
+        selection_changed: Arc::new(AtomicBool::new(false)),
         stalled_noted: AtomicBool::new(false),
         activity: Arc::new(std::sync::atomic::AtomicU64::new(epoch_ms())),
         notify: tokio::sync::Notify::new(),

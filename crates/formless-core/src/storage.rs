@@ -488,7 +488,7 @@ fn session_model_identity_changes_on_provider_and_role_changes() {
 
 #[cfg(test)]
 #[test]
-fn late_tools_from_a_prior_model_generation_cannot_create_a_signal_after_selection() {
+fn manual_selection_does_not_advance_evidence_generation() {
     let store = Store::open_in_memory().unwrap();
     let caps = Capabilities::parse(&[]).unwrap();
     let mut tools = Vec::new();
@@ -561,36 +561,6 @@ fn late_tools_from_a_prior_model_generation_cannot_create_a_signal_after_selecti
             .unwrap(),
         1
     );
-    let mut pending = Vec::new();
-    for (tool, version) in &tools {
-        for _ in 0..3 {
-            let attribution = InvocationAttribution {
-                provider: Some("mock".into()),
-                role: Some("primary".into()),
-                requested_model: Some("model-b".into()),
-                used_model: Some("model-b".into()),
-                model_change_id: Some(1),
-            };
-            let id = store
-                .record_invocation_with_attribution(
-                    &tool.id,
-                    *version,
-                    Some(session_id),
-                    None,
-                    None,
-                    "running",
-                    "",
-                    "{}",
-                    "",
-                    "",
-                    0,
-                    20,
-                    Some(&attribution),
-                )
-                .unwrap();
-            pending.push((id, tool.id.clone()));
-        }
-    }
     store
         .set_session_model(session_id, Some("model-c".into()), None)
         .unwrap();
@@ -602,12 +572,18 @@ fn late_tools_from_a_prior_model_generation_cannot_create_a_signal_after_selecti
             |row| row.get(0),
         )
         .unwrap();
-    assert_eq!(generation, 2);
-    for (id, tool_id) in pending {
-        store
-            .finish_invocation(&id, &tool_id, "failure", "validation", "", "late", 1, 20)
-            .unwrap();
-    }
+    assert_eq!(generation, 1);
+    let baseline = store
+        .tool_model_quality(&tools[0].0.id, None, None)
+        .unwrap();
+    assert_eq!(
+        baseline
+            .iter()
+            .find(|slice| slice.model_used.as_deref() == Some("model-a"))
+            .unwrap()
+            .sample_count,
+        3
+    );
     assert!(store
         .maybe_create_model_blame_signal(session_id, 1)
         .unwrap()
@@ -3363,16 +3339,7 @@ impl Store {
             "UPDATE model_blame_signals SET status='superseded' WHERE session_id=?1 AND status='active'",
             params![id],
         )?;
-        self.advance_session_model_generation(id)?;
         Ok((self.get_session(id)?, signal_cleared))
-    }
-
-    pub(crate) fn advance_session_model_generation(&self, session_id: &str) -> Result<()> {
-        self.ex(
-            "UPDATE session_model_state SET change_id=change_id+1,updated_at_ms=?2 WHERE session_id=?1",
-            params![session_id, now_ms()],
-        )?;
-        Ok(())
     }
 
     pub(crate) fn record_session_model_identity(
