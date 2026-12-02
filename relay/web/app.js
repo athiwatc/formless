@@ -11286,7 +11286,7 @@
       try { msg = JSON.parse(String(e.data)); } catch (_) { return; }
       onMessage(msg);
     };
-    ws.onclose = () => {
+    ws.onclose = async () => {
       if (S.ws !== ws) return;
       clearTimeout(S.stableTimer);
       const wasOpen = S.channel != null;
@@ -11297,7 +11297,12 @@
       S.pending.clear();
       if (S.userClosed) return;
       if (!wasOpen && !S.localConnected) {
-        $("pair-error").textContent = "Not signed in to the local daemon: run formless web for a new link.";
+        const reachable = await fetch("auth", { method: "GET", credentials: "same-origin", cache: "no-store" })
+          .then(() => true, () => false);
+        if (S.ws !== ws || S.userClosed) return;
+        $("pair-error").textContent = reachable
+          ? "Not signed in to the local daemon: run formless web for a new link."
+          : "Could not reach the local daemon.";
         showPair();
         return;
       }

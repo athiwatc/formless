@@ -11,6 +11,23 @@ function fn(name) {
   assert.ok(start >= 0, name);
   return source.slice(start, source.indexOf("\n  }", start) + 4);
 }
+function localConnectionHarness(fetch) {
+  let socket, shown = 0;
+  const pairError = { textContent: "" };
+  const context = vm.createContext({
+    S: { relayLink: null, pending: new Map(), channel: null, localConnected: false, userClosed: false },
+    location: { protocol: "http:", host: "localhost", pathname: "/" },
+    history: { replaceState() {} },
+    navigator: { onLine: true },
+    WebSocket: class { constructor() { socket = this; } },
+    clearTimeout() {}, activateStorageScope() {}, clearLiveState() {},
+    showPair() { shown++; },
+    $(id) { assert.equal(id, "pair-error"); return pairError; },
+    fetch,
+  });
+  vm.runInContext(fn("connectLocal"), context);
+  return { context, pairError, get socket() { return socket; }, get shown() { return shown; } };
+}
 
 test("lazy frontend imports are pinned to the page build", () => {
   assert.match(source, /import\("\.\/transport\.mjs\?v="\s*\+\s*BUILD_ID\)/);
@@ -40,6 +57,33 @@ test("notices occupy a safe, scrollable row above the app and pairing views", ()
   assert.doesNotMatch(styles, /:root\[data-visual-viewport\]\s+\.app\s*\{/);
   assert.match(styles, /body:has\(\.notice-stack > :not\(\.hidden\)\) \.topbar\s*\{[^}]*padding-top:\s*\.5rem/s);
   assert.match(styles, /body:has\(\.notice-stack > :not\(\.hidden\)\) \.pair\s*\{[^}]*padding-top:\s*1rem/s);
+});
+
+test("local connection reports network failures separately from authentication failures", async () => {
+  let probe;
+  const offline = localConnectionHarness(async (url, options) => {
+    probe = { url, options };
+    throw new TypeError("network unavailable");
+  });
+  await offline.context.connectLocal(null);
+  await offline.socket.onclose({ code: 1006 });
+  assert.equal(probe.url, "auth");
+  assert.equal(probe.options.method, "GET");
+  assert.equal(offline.pairError.textContent, "Could not reach the local daemon.");
+  assert.equal(offline.shown, 1);
+
+  const reachable = localConnectionHarness(async () => ({ status: 405, ok: false }));
+  await reachable.context.connectLocal(null);
+  await reachable.socket.onclose({ code: 1006 });
+  assert.equal(reachable.pairError.textContent, "Not signed in to the local daemon: run formless web for a new link.");
+
+  const invalidToken = localConnectionHarness(async (_url, options) => ({
+    ok: false,
+    text: async () => options.method === "POST" ? "this link was already used or is invalid" : "",
+  }));
+  await invalidToken.context.connectLocal("invalid-token");
+  assert.equal(invalidToken.pairError.textContent, "this link was already used or is invalid");
+  assert.equal(invalidToken.socket, undefined);
 });
 
 test("Settings exposes the current web client build and protocol", () => {
