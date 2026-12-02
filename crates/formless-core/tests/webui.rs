@@ -55,6 +55,7 @@ async fn local_web_ui_is_locked_to_this_origin_and_a_one_time_token() {
     for (path, kind) in [
         ("/manifest.webmanifest", "application/manifest+json"),
         ("/sw.js", "text/javascript"),
+        ("/locale-policy.js", "text/javascript"),
         ("/transport.mjs", "text/javascript"),
         ("/icon-192.png", "image/png"),
         ("/icon-maskable-192.png", "image/png"),
