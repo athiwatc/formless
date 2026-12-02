@@ -187,7 +187,7 @@ fn mcp_parent_death_helper() {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(unix, windows))]
 #[test]
 #[ignore = "subprocess fixture, invoked explicitly by MCP integration tests"]
 fn fake_mcp_wrapper() {
@@ -645,6 +645,103 @@ async fn stop_all_closes_mcp_stdin_and_kills_descendants() {
         descendant_stopped,
         "MCP descendant {descendant_pid} remained after stop_all"
     );
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn stop_all_closes_mcp_wrapper_stdin_and_kills_its_tree() {
+    let paths = temp_paths("mcp-stop-wrapper-tree");
+    let eof_marker = paths.data_dir.join("eof");
+    let wrapper_pid_file = paths.data_dir.join("wrapper.pid");
+    let server_pid_file = paths.data_dir.join("server.pid");
+    let descendant_pid_file = paths.data_dir.join("descendant.pid");
+    let (mut cfg, _) = fake_server(&paths);
+    let server = cfg.servers.get_mut("fake").unwrap();
+    server.args = vec![
+        "--ignored".into(),
+        "--exact".into(),
+        "fake_mcp_wrapper".into(),
+        "--nocapture".into(),
+    ];
+    server.env.insert(
+        "FL_PARENT_WRAPPER_PID_FILE".into(),
+        wrapper_pid_file.to_string_lossy().into(),
+    );
+    server.env.insert(
+        "FL_FAKE_PID_FILE".into(),
+        server_pid_file.to_string_lossy().into(),
+    );
+    server.env.insert(
+        "FL_FAKE_DESCENDANT_PID_FILE".into(),
+        descendant_pid_file.to_string_lossy().into(),
+    );
+    server.env.insert(
+        "FL_FAKE_EOF_MARKER".into(),
+        eof_marker.to_string_lossy().into(),
+    );
+    let mcp = Manager::default();
+
+    mcp.connection(&paths, &cfg, "fake").await.unwrap();
+    let wrapper_pid: u32 = std::fs::read_to_string(&wrapper_pid_file)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let server_pid: u32 = std::fs::read_to_string(&server_pid_file)
+        .unwrap()
+        .parse()
+        .unwrap();
+    let descendant_pid: u32 = std::fs::read_to_string(&descendant_pid_file)
+        .unwrap()
+        .parse()
+        .unwrap();
+    assert_ne!(wrapper_pid, server_pid);
+    assert_ne!(server_pid, descendant_pid);
+    assert!(process_is_running(wrapper_pid));
+    assert!(process_is_running(server_pid));
+    assert!(process_is_running(descendant_pid));
+
+    let stop_result = tokio::time::timeout(std::time::Duration::from_secs(3), mcp.stop_all()).await;
+    let eof_written = std::fs::read_to_string(&eof_marker).is_ok_and(|marker| marker == "eof");
+    let child_exited_cleanly = stop_result
+        .as_ref()
+        .ok()
+        .is_some_and(|statuses| matches!(statuses.first(), Some(Some(status)) if status.success()));
+
+    let (wrapper_stopped, server_stopped, descendant_stopped) = tokio::join!(
+        wait_for_process_exit(wrapper_pid),
+        wait_for_process_exit(server_pid),
+        wait_for_process_exit(descendant_pid),
+    );
+    let pids = [wrapper_pid, server_pid, descendant_pid];
+    let mut stopped = [wrapper_stopped, server_stopped, descendant_stopped];
+    for index in 0..pids.len() {
+        if !stopped[index] {
+            kill_process(pids[index]);
+            stopped[index] = wait_for_process_exit(pids[index]).await;
+        }
+    }
+    assert!(
+        stop_result.is_ok(),
+        "stop_all did not finish wrapper-tree cleanup"
+    );
+    assert!(eof_written, "MCP server did not finish after stdin EOF");
+    assert!(
+        child_exited_cleanly,
+        "owned MCP wrapper did not exit cleanly"
+    );
+    assert!(
+        wrapper_stopped,
+        "owned MCP wrapper {wrapper_pid} survived stop_all"
+    );
+    assert!(
+        server_stopped,
+        "wrapped MCP server {server_pid} survived stop_all"
+    );
+    assert!(
+        descendant_stopped,
+        "wrapped MCP descendant {descendant_pid} survived stop_all"
+    );
+    assert!(stopped.into_iter().all(|exited| exited));
 }
 
 #[cfg(any(unix, windows))]
