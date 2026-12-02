@@ -2836,6 +2836,14 @@ Tools fill capability gaps; skills say how to use them well.
   lowercasing only the scheme for transport lookup; other URL bytes and recorded
   source stay as supplied. Existing `git@` and `.git` source spellings remain
   delegated to native Git validation and transport policy.
+- **Body budget:** `SKILL.md` bodies larger than `tools.artifact_preview_chars`
+  are accepted at install time with a warning. `load_skill` applies the same
+  artifact preview as `read_skill_file`: only the configured character
+  preview enters the context and the full result can be paged with
+  `read_artifact`. Loading a skill more than once in a Run returns an
+  `already_loaded` stub with its name, version and files; `loads` includes
+  every load and `repeated_loads` counts loads after the first for that skill
+  in a Run.
 - **Progressive disclosure:** only enabled skills' `name: description`
   lines go into the system prompt, as a sorted "Skills" block that is part
   of the per-Session prompt snapshot (§11), so installing or enabling a

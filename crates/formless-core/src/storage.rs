@@ -984,6 +984,8 @@ pub(crate) struct SkillSummary {
 /// Columns for [`Store::row_skill`]: the row plus usage metrics.
 const SKILL_COLS: &str = "s.*,
   (SELECT COUNT(*) FROM skill_loads l WHERE l.skill_id=s.id) AS loads,
+  (SELECT COUNT(*) - COUNT(DISTINCT l.run_id) FROM skill_loads l
+     WHERE l.skill_id=s.id AND l.run_id IS NOT NULL AND l.run_id<>'') AS repeated_loads,
   (SELECT COUNT(DISTINCT NULLIF(l.run_id,'')) FROM skill_loads l WHERE l.skill_id=s.id) AS runs,
   (SELECT COUNT(DISTINCT l.run_id) FROM skill_loads l JOIN runs r ON r.id=l.run_id
      WHERE l.skill_id=s.id AND r.status='completed' AND r.followup='') AS runs_completed";
@@ -7504,6 +7506,7 @@ impl Store {
             has_scripts: r.get::<_, i64>("has_scripts")? != 0,
             retired: r.get::<_, i64>("retired")? != 0,
             loads: r.get("loads")?,
+            repeated_loads: r.get("repeated_loads")?,
             runs: r.get("runs")?,
             runs_completed: r.get("runs_completed")?,
             created_at: r.get("created_at")?,
@@ -7590,12 +7593,21 @@ impl Store {
     }
 
     /// Record a skill load. An empty Run ID represents a manual load.
-    pub fn record_skill_load(&self, name: &str, session_id: &str, run_id: &str) -> Result<()> {
+    pub fn record_skill_load(&self, name: &str, session_id: &str, run_id: &str) -> Result<bool> {
+        let repeated = if run_id.is_empty() {
+            false
+        } else {
+            self.conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM skill_loads l JOIN skills s ON s.id=l.skill_id WHERE s.name=?1 AND l.run_id=?2)",
+                params![name, run_id],
+                |row| row.get(0),
+            )?
+        };
         self.ex(
             "INSERT INTO skill_loads(skill_id, session_id, run_id, created_at) SELECT id, ?2, NULLIF(?3,''), ?4 FROM skills WHERE name=?1",
             params![name, session_id, run_id, now()],
         )?;
-        Ok(())
+        Ok(repeated)
     }
 
     /// Retire auto-created skills that are unused (no load since `cutoff`,
@@ -11434,6 +11446,7 @@ mod skill_summary_projection_tests {
         );
         let skill = st.get_skill("alpha").unwrap().unwrap();
         assert_eq!((skill.loads, skill.runs, skill.runs_completed), (2, 1, 1));
+        assert_eq!(skill.repeated_loads, 1);
         assert_eq!(st.list_skills().unwrap(), original);
         let raw: String = st
             .conn
