@@ -14,6 +14,24 @@ use crate::auth::{
 };
 use crate::config::{AuthCfg, McpServerCfg};
 use crate::Paths;
+use std::time::Duration;
+
+const MCP_REFRESH_LOCK_WAIT: Duration = Duration::from_secs(30);
+const MCP_LOGOUT_LOCK_WAIT: Duration = Duration::from_secs(35);
+
+async fn acquire_server_lock(paths: &Paths, server: &str, wait: Duration) -> Result<std::fs::File> {
+    tokio::time::timeout(
+        wait,
+        crate::auth::refresh_file_lock(paths, &format!("mcp-{server}")),
+    )
+    .await
+    .map_err(|_| {
+        anyhow!(
+            "timed out waiting for MCP OAuth lock for '{server}' after {}s",
+            wait.as_secs()
+        )
+    })?
+}
 
 fn secret_name(server: &str) -> String {
     format!("mcp-oauth-{server}")
@@ -136,14 +154,10 @@ pub async fn bearer(paths: &Paths, server: &str, server_url: &str) -> Result<Opt
     refresh(paths, server).await.map(Some)
 }
 
-fn refresh_lock() -> &'static tokio::sync::Mutex<()> {
-    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
-    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
-}
-
-/// Refresh the stored tokens now (e.g. after a 401). Serialised within
-/// this process and across processes; a token another caller already
-/// replaced is used as is (#865).
+/// Refresh the stored tokens now (e.g. after a 401). Serialised per server
+/// across processes; a token another caller already replaced is used as is
+/// (#865). The detached worker is bounded by the lock wait and token HTTP
+/// timeouts so request cancellation cannot strand it indefinitely.
 pub async fn refresh(paths: &Paths, server: &str) -> Result<String> {
     let paths = paths.clone();
     let server = server.to_string();
@@ -155,8 +169,7 @@ pub async fn refresh(paths: &Paths, server: &str) -> Result<String> {
 async fn refresh_inner(paths: &Paths, server: &str) -> Result<String> {
     let before = load_named_secret(paths, &secret_name(server))
         .and_then(|r| r["tokens"]["access_token"].as_str().map(str::to_string));
-    let _guard = refresh_lock().lock().await;
-    let _file = crate::auth::refresh_file_lock(paths, &format!("mcp-{server}")).await?;
+    let _file = acquire_server_lock(paths, server, MCP_REFRESH_LOCK_WAIT).await?;
     let rec = load_named_secret(paths, &secret_name(server)).with_context(|| {
         format!("MCP server '{server}' needs authorization: run `formless mcp login {server}`")
     })?;
