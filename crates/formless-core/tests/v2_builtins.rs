@@ -993,11 +993,14 @@ async fn test_tool_preserves_first_emit_open_errors_and_caught_fallbacks() {
     std::fs::create_dir_all(&emitting_dir).unwrap();
     let readonly = ReadOnlyPermissions::new(&emitting_dir);
     std::fs::create_dir_all(&emitting_dir).unwrap();
-    assert!(std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(emitting_dir.join("permission-probe"))
-        .is_err());
+    assert!(
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(emitting_dir.join("permission-probe"))
+            .is_err(),
+        "read-only permission injection requires a non-root test user"
+    );
     let draft = |implementation_js: &str| {
         json!({
             "name": "emit_open_test",
@@ -1087,7 +1090,7 @@ async fn test_tool_preserves_prior_output_after_later_emit_open_failure() {
             entries
                 .filter_map(|entry| entry.ok())
                 .map(|entry| entry.path())
-                .find(|path| path.is_file())
+                .find(|path| matches!(std::fs::read_to_string(path).as_deref(), Ok("first")))
         });
         if let Some(file) = file {
             break file;
