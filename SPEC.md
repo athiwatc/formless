@@ -783,11 +783,15 @@ The main auto-model quality gate requires `provider.routing_min_samples` (5)
 and `provider.routing_quality_bar` (0.8); roles retain their separate
 `tools.task_min_samples` and `tools.task_quality_bar` thresholds. Existing
 fast/strong subsets and configured-order ties remain effective.
-Model aliases resolve once at raw selection. A forecast/consent's resolved
-provider/role/model is immutable through admission, media projection and HTTP
-serialization; it is never treated as another alias. Scoped resolved dispatch
-clones retain all request/usage hooks and resolve configured fallback aliases
-independently once. Raw public Provider alias inputs keep their existing API.
+Model alias chains resolve to a fixed point at raw selection; cycles, `auto`,
+and collisions with known built-in IDs are rejected when saving and reported by
+doctor and `ListProviders`. A remote custom-ID collision is checked by
+`ListModels`, and by doctor when its existing provider probe returns a model
+listing; saving has no live remote catalog to consult. A forecast/consent's resolved provider/role/model is
+immutable through admission, media projection and HTTP serialization; it is
+never treated as another alias. Scoped resolved dispatch clones retain all
+request/usage hooks and resolve configured fallback aliases independently to a
+fixed point. Raw public Provider alias inputs keep their existing API.
 
 Among qualified models with a complete cost basis, choose the lowest observed
 USD per success. Provider-reported USD takes precedence; otherwise both token
@@ -2850,11 +2854,16 @@ Tools fill capability gaps; skills say how to use them well.
   One distillation runs at a time; `skills.auto_create = false` turns
   this off.
 - **Measured and retired.** Each skill reports loads, the Runs that
-  loaded it and how many of those completed. After every Run, auto skills
-  not loaded for `auto_retire_days` (30; 0 = never) or whose Runs
-  complete less than `min_success_rate` (0.5, once loaded in
-  `min_runs_for_rate` = 5 Runs) are **retired**: disabled, kept, and
-  restored by enabling them. Creation and retirement are audit-logged.
+  loaded it and how many completed without follow-up. After every Run, auto
+  skills not loaded for `auto_retire_days` (30; 0 = never) or whose judged
+  outcome rate is below `min_success_rate` (0.5, once there are
+  `min_runs_for_rate` = 5 judged outcomes) are **retired**: disabled, kept,
+  and restored by enabling them. Only persisted `completed` and `failed`
+  statuses are judged outcomes; all other statuses (including `running`,
+  `paused`, `interrupted` and `abandoned`) are excluded. A `completed` Run with a nonempty follow-up
+  (`edited` or `corrected`) remains in the denominator but is not a success;
+  success requires `completed` with no follow-up. Creation and retirement
+  are audit-logged.
 - **Management** goes through the daemon: `ListSkills`, `AddSkill`,
   `RemoveSkill`, `SetSkillEnabled`, `GetSkill`, the `SkillsChanged` event;
   CLI `formless skills add|remove|list|enable|disable|show`; TUI `/skills`
@@ -2870,8 +2879,9 @@ Tools fill capability gaps; skills say how to use them well.
   Session. Once its note is saved, the manual load counts toward skill usage.
   Run completion metrics count skill loads associated with a Run.
 - **Retired skills say why.** An auto-retired skill keeps
-  `retire_reason` ("unused: …" or "unhelpful: N of M Runs that loaded it
-  completed"), shown by `/skills` and the web. Enabling the skill or
+  `retire_reason` ("unused: …" or "unhelpful: N of M finished Runs that
+  loaded it completed without follow-up"), shown by `/skills` and the web.
+  Enabling the skill or
   installing a new version clears the reason.
 
 ### 7.11 User memory
@@ -3774,6 +3784,12 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
   between writing and recording it) older than an hour is removed, and a
   row whose file is gone is dropped, so usage and retention see the real
   disk. Changes are logged and audited (`artifact.reconcile`).
+- **In-flight emits.** An active `emit` remains protected from reconciliation
+  regardless of file age, including after settlement until its artifact row is
+  recorded. Inactive, unregistered files in `emitting/` are reclaimed after a
+  week. Settlement tries rename first, then copy-and-remove; if the fallback
+  copy or source removal fails, settlement reports an error and the Invocation
+  fails rather than registering an `emitting/` path.
 - **Disk use.** `StorageUsage` (`formless storage [--json]`, TUI
   `/storage`, web Settings → Storage → Disk use) lists the database (and
   roughly what fills it: messages, Invocation logs, Tool versions, file
