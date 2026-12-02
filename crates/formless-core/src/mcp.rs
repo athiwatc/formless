@@ -124,6 +124,12 @@ struct HttpSession {
     generation: u64,
 }
 
+#[derive(Clone)]
+struct HttpSessionSnapshot {
+    id: Option<String>,
+    generation: u64,
+}
+
 #[derive(Debug)]
 struct HttpSessionExpired {
     generation: u64,
@@ -529,14 +535,27 @@ impl Connection {
         let Io::Http { session_gate, .. } = &self.io else {
             return Err(anyhow!("not an HTTP connection"));
         };
-        let _session_gate = session_gate.read().await;
-        if !self.is_alive() {
-            return Err(anyhow!("MCP server is not running"));
-        }
-        self.http_post_inner(msg, want).await
+        let (response, session) = {
+            let _session_gate = session_gate.read().await;
+            if !self.is_alive() {
+                return Err(anyhow!("MCP server is not running"));
+            }
+            self.http_post_request_inner(msg, None, true).await?
+        };
+        self.http_post_response_inner(response, session, want).await
     }
 
-    async fn http_post_inner(&self, msg: &Value, want: Option<u64>) -> Result<Option<Value>> {
+    async fn http_post_unlocked(&self, msg: &Value, want: Option<u64>) -> Result<Option<Value>> {
+        let (response, session) = self.http_post_request_inner(msg, None, true).await?;
+        self.http_post_response_inner(response, session, want).await
+    }
+
+    async fn http_post_request_inner(
+        &self,
+        msg: &Value,
+        session_override: Option<HttpSessionSnapshot>,
+        update_session: bool,
+    ) -> Result<(reqwest::Response, HttpSessionSnapshot)> {
         let Io::Http {
             client,
             url,
@@ -560,16 +579,19 @@ impl Connection {
         };
         let mut refreshed = false;
         let mut attempt = 0u32;
-        let (session_id, session_generation) = {
+        let request_session = session_override.unwrap_or_else(|| {
             let session = session.locked();
-            (session.id.clone(), session.generation)
-        };
+            HttpSessionSnapshot {
+                id: session.id.clone(),
+                generation: session.generation,
+            }
+        });
         let resp = loop {
             let mut req = with_headers(client.post(url), headers)
                 .header("accept", "application/json, text/event-stream")
                 .header("mcp-protocol-version", PROTOCOL_VERSION)
                 .json(msg);
-            if let Some(id) = &session_id {
+            if let Some(id) = &request_session.id {
                 req = req.header("mcp-session-id", id);
             }
             if let Some(token) = &bearer {
@@ -596,9 +618,9 @@ impl Connection {
                 attempt += 1;
                 continue;
             }
-            if status == 404 && session_id.is_some() {
+            if status == 404 && request_session.id.is_some() {
                 return Err(HttpSessionExpired {
-                    generation: session_generation,
+                    generation: request_session.generation,
                 }
                 .into());
             }
@@ -608,23 +630,44 @@ impl Connection {
             }
             break resp.error_for_status()?;
         };
-        if let Some(id) = resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-        {
-            let mut session = session.locked();
-            if !self.is_alive() {
-                session.id = None;
-                session.generation = session.generation.wrapping_add(1);
-                drop(session);
-                self.schedule_http_session_delete(id.to_string());
-            } else if session.generation == session_generation && session.id.as_deref() != Some(id)
+        if update_session {
+            if let Some(id) = resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
             {
-                session.id = Some(id.to_string());
-                session.generation = session.generation.wrapping_add(1);
+                let mut session = session.locked();
+                if !self.is_alive() {
+                    session.id = None;
+                    session.generation = session.generation.wrapping_add(1);
+                    drop(session);
+                    self.schedule_http_session_delete(id.to_string());
+                } else if session.generation == request_session.generation
+                    && session.id.as_deref() != Some(id)
+                {
+                    session.id = Some(id.to_string());
+                    session.generation = session.generation.wrapping_add(1);
+                }
             }
         }
+        let response_session = if update_session {
+            let session = session.locked();
+            HttpSessionSnapshot {
+                id: session.id.clone(),
+                generation: session.generation,
+            }
+        } else {
+            request_session
+        };
+        Ok((resp, response_session))
+    }
+
+    async fn http_post_response_inner(
+        &self,
+        resp: reqwest::Response,
+        session: HttpSessionSnapshot,
+        want: Option<u64>,
+    ) -> Result<Option<Value>> {
         let Some(want) = want else {
             return Ok(None);
         };
@@ -647,10 +690,23 @@ impl Connection {
             if m["id"].as_u64() == Some(want) && m.get("method").is_none() {
                 answer = Some(m);
             } else if let Some(reply) = route(&m, &self.pending, &self.tools_changed) {
-                let _ = Box::pin(self.http_post_inner(&reply, None)).await;
+                let _ = Box::pin(self.http_post_server_reply(&reply, session.clone())).await;
             }
         }
         Ok(answer)
+    }
+
+    async fn http_post_server_reply(
+        &self,
+        msg: &Value,
+        session: HttpSessionSnapshot,
+    ) -> Result<()> {
+        let (response, session) = self
+            .http_post_request_inner(msg, Some(session), false)
+            .await?;
+        self.http_post_response_inner(response, session, None)
+            .await?;
+        Ok(())
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<()> {
@@ -707,7 +763,7 @@ impl Connection {
             "params": initialize_params(),
         });
         let reply = self
-            .http_post_inner(&msg, Some(id))
+            .http_post_unlocked(&msg, Some(id))
             .await?
             .context("the server sent no answer")?;
         if let Some(error) = reply.get("error") {
@@ -716,7 +772,7 @@ impl Connection {
                 error["message"].as_str().unwrap_or("MCP error")
             ));
         }
-        self.http_post_inner(
+        self.http_post_unlocked(
             &json!({
                 "jsonrpc": "2.0",
                 "method": "notifications/initialized",

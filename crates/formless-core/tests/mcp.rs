@@ -643,6 +643,149 @@ async fn streamable_http_idle_reaping_preserves_a_long_running_call() {
 }
 
 #[tokio::test]
+async fn streamable_http_recovery_does_not_wait_for_an_old_response_body() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        body::Body,
+        http::{HeaderMap, StatusCode},
+        response::IntoResponse,
+        routing::post,
+        Json, Router,
+    };
+    use std::sync::{Arc, Mutex};
+    use tokio::sync::Notify;
+    use tokio::time::{timeout, Duration};
+
+    #[derive(Default)]
+    struct Fixture {
+        initializations: usize,
+        initialized: usize,
+    }
+
+    let fixture = Arc::new(Mutex::new(Fixture::default()));
+    let slow_body_started = Arc::new(Notify::new());
+    let release_slow_body = Arc::new(Notify::new());
+    let post_fixture = fixture.clone();
+    let post_slow_body_started = slow_body_started.clone();
+    let post_release_slow_body = release_slow_body.clone();
+    let app = Router::new().route(
+        "/mcp",
+        post(move |headers: HeaderMap, Json(msg): Json<Value>| {
+            let fixture = post_fixture.clone();
+            let slow_body_started = post_slow_body_started.clone();
+            let release_slow_body = post_release_slow_body.clone();
+            async move {
+                let method = msg["method"].as_str().unwrap_or_default();
+                if method == "initialize" {
+                    let session = {
+                        let mut state = fixture.lock().unwrap();
+                        state.initializations += 1;
+                        format!("sess-{}", state.initializations)
+                    };
+                    let reply = answer(&msg["id"], method, &msg["params"]);
+                    return ([("mcp-session-id", session.as_str())], Json(reply)).into_response();
+                }
+                let session = headers
+                    .get("mcp-session-id")
+                    .and_then(|value| value.to_str().ok())
+                    .unwrap_or_default();
+                if method == "notifications/initialized" {
+                    let mut state = fixture.lock().unwrap();
+                    assert_eq!(session, format!("sess-{}", state.initializations));
+                    state.initialized += 1;
+                    return StatusCode::ACCEPTED.into_response();
+                }
+                if method == "tools/call" {
+                    let text = msg["params"]["arguments"]["text"].as_str().unwrap();
+                    if text == "slow" && session == "sess-1" {
+                        slow_body_started.notify_one();
+                        let reply = answer(&msg["id"], method, &msg["params"]).to_string();
+                        let body = futures_util::stream::once(async move {
+                            release_slow_body.notified().await;
+                            Ok::<_, std::io::Error>(reply)
+                        });
+                        return (
+                            [
+                                ("content-type", "application/json"),
+                                ("mcp-session-id", "sess-1"),
+                            ],
+                            Body::from_stream(body),
+                        )
+                            .into_response();
+                    }
+                    if text == "expire" && session == "sess-1" {
+                        return StatusCode::NOT_FOUND.into_response();
+                    }
+                    let reply = answer(&msg["id"], method, &msg["params"]);
+                    return ([("mcp-session-id", session)], Json(reply)).into_response();
+                }
+                StatusCode::ACCEPTED.into_response()
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = McpCfg {
+        servers: [(
+            "web".to_string(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let paths = temp_paths("mcp-http-body-recovery");
+    let manager = Manager::default();
+    let connection = manager.connection(&paths, &cfg, "web").await.unwrap();
+    let slow_connection = connection.clone();
+    let slow = tokio::spawn(async move {
+        slow_connection
+            .request(
+                "tools/call",
+                json!({"name":"echo", "arguments":{"text":"slow"}}),
+            )
+            .await
+    });
+    timeout(Duration::from_secs(2), slow_body_started.notified())
+        .await
+        .expect("the old response body is pending");
+
+    let expire_connection = connection.clone();
+    let mut expired = tokio::spawn(async move {
+        expire_connection
+            .request(
+                "tools/call",
+                json!({"name":"echo", "arguments":{"text":"expire"}}),
+            )
+            .await
+    });
+    let timely_expired = timeout(Duration::from_secs(2), &mut expired).await.ok();
+    let recovered_before_release = timely_expired.is_some();
+    release_slow_body.notify_one();
+    let expired_result = match timely_expired {
+        Some(result) => result,
+        None => expired.await,
+    }
+    .unwrap();
+    slow.await.unwrap().unwrap();
+    manager.stop("web").await;
+    server.abort();
+
+    assert!(
+        recovered_before_release,
+        "recovery waits for response headers, not body completion"
+    );
+    expired_result.unwrap();
+    let state = fixture.lock().unwrap();
+    assert_eq!(state.initializations, 2);
+    assert_eq!(state.initialized, 2);
+}
+
+#[tokio::test]
 async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
     let _env = credential_env::EnvGuard::isolated();
     use axum::{
