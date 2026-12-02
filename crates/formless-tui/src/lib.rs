@@ -352,6 +352,7 @@ enum Pending {
     UpdateModule,
     ListSessions,
     GetSession,
+    GetSessionMetadataOnly,
     TopicCapability {
         epoch: u64,
     },
@@ -3044,7 +3045,9 @@ impl App {
     fn send_request(&mut self, kind: Pending, req: Request) {
         if let Some(c) = &self.client {
             let state_read = match &req {
-                Request::GetSession { id } if matches!(kind, Pending::GetSession) => {
+                Request::GetSession { id }
+                    if matches!(&kind, Pending::GetSession | Pending::GetSessionMetadataOnly) =>
+                {
                     Some((id.clone(), self.run_state_revision))
                 }
                 _ => None,
@@ -5471,7 +5474,9 @@ impl App {
                                 Err(e) => self.notes.push(format!("export failed: {e}")),
                             }
                         }
-                        Pending::GetSession => {
+                        kind @ (Pending::GetSession | Pending::GetSessionMetadataOnly) => {
+                            let preserve_chat_position =
+                                matches!(&kind, Pending::GetSessionMetadataOnly);
                             if state_read.as_ref().is_some_and(|(session, _)| {
                                 self.current.as_deref() != Some(session.as_str())
                             }) {
@@ -5498,7 +5503,9 @@ impl App {
                                         });
                                     }
                                     let search_jump = self.search_jump.take();
-                                    self.follow_chat_bottom();
+                                    if !preserve_chat_position {
+                                        self.follow_chat_bottom();
+                                    }
                                     self.search_jump = search_jump;
                                     self.loaded_search_jump(id);
                                 }
@@ -7234,9 +7241,17 @@ impl App {
                 }
                 self.restore_session_selection(selected.as_deref());
             }
-            Event::MessagesEdited { session_id, .. } => {
+            Event::MessagesEdited {
+                session_id,
+                metadata_only,
+            } => {
                 if self.current.as_deref() == Some(&session_id) {
-                    self.request(Pending::GetSession, Request::GetSession { id: session_id });
+                    let pending = if metadata_only == Some(true) {
+                        Pending::GetSessionMetadataOnly
+                    } else {
+                        Pending::GetSession
+                    };
+                    self.request(pending, Request::GetSession { id: session_id });
                 }
             }
             Event::SessionDeleted { id } => {
@@ -23508,6 +23523,37 @@ mod tests {
         app.scroll_chat_up(5);
         app.follow_chat_bottom();
         assert_eq!(app.chat_scroll_top, None);
+    }
+
+    #[test]
+    fn metadata_only_session_refresh_preserves_chat_position() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.attach_daemon(client, inbox);
+        let _: Vec<_> = sent.try_iter().collect();
+        app.chat_scroll_top = Some(37);
+
+        app.on_event(Event::MessagesEdited {
+            session_id: "s1".into(),
+            metadata_only: Some(true),
+        });
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(&request.request, Request::GetSession { id } if id == "s1"));
+        let mut snapshot = reconnect_snapshot(false, vec![]);
+        snapshot["messages"] = serde_json::json!([msg("user", "attachment expired")]);
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: true,
+            result: Some(snapshot),
+            error: None,
+        })
+        .unwrap();
+
+        app.drain_daemon();
+
+        assert_eq!(app.chat_scroll_top, Some(37));
     }
 
     #[test]
