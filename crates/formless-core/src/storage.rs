@@ -327,7 +327,7 @@ fn invocation_served_models_are_exposed_in_tool_detail() {
 
 #[cfg(test)]
 #[test]
-fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
+fn upgrade_paths_from_v80_v81_and_v82_reach_v85_and_preserve_data() {
     let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     for start_version in [80i64, 81, 82] {
@@ -1276,7 +1276,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 85;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1584,7 +1584,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 83] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -1957,6 +1957,7 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, replay_storage::migrate_v85),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
