@@ -4,6 +4,9 @@
 //! triggers, so the Sessions list is one scan instead of three correlated
 //! subqueries per Session.
 
+#[path = "support/schema_downgrade.rs"]
+mod schema_downgrade;
+
 use formless_core::storage::SCHEMA_VERSION;
 use formless_core::Store;
 use rusqlite::{params, Connection};
@@ -166,13 +169,9 @@ fn opening_a_v67_database_adds_query_indexes_once_without_changing_checkpoint_ro
     drop(store);
 
     let raw = Connection::open(&db).unwrap();
-    raw.execute_batch(
-        "DROP INDEX idx_checkpoints_session;
-         DROP INDEX idx_run_usage_created;
-         DROP TABLE messages_unicode_fts;
-         PRAGMA user_version=67;",
-    )
-    .unwrap();
+    raw.execute_batch("DROP INDEX idx_checkpoints_session; DROP INDEX idx_run_usage_created;")
+        .unwrap();
+    schema_downgrade::recreate_at_version(&raw, 67).unwrap();
     let before: String = raw.query_row(
         "SELECT summary FROM checkpoints WHERE session_id=?1 ORDER BY up_to_seq DESC, rowid DESC LIMIT 1",
         [&session],
@@ -561,20 +560,7 @@ fn registry_rollup_migration_backfills_existing_invocations() {
     drop(store);
 
     let connection = Connection::open(&db).unwrap();
-    connection
-        .execute_batch(
-            "DROP TRIGGER tool_invocation_summary_insert;
-             DROP TRIGGER tool_invocation_summary_update;
-             DROP TRIGGER tool_invocation_summary_delete;
-             DROP TRIGGER tool_invocation_sessions_insert;
-             DROP TRIGGER tool_invocation_sessions_delete;
-             DROP TABLE tool_invocation_sessions;
-             DROP TABLE tool_invocation_summary;
-             DROP INDEX idx_inv_tool_created;
-             DROP TABLE messages_unicode_fts;
-             PRAGMA user_version=78;",
-        )
-        .unwrap();
+    schema_downgrade::recreate_at_version(&connection, 78).unwrap();
     drop(connection);
 
     let store = Store::open(&db).unwrap();

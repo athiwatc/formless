@@ -5,6 +5,8 @@
 mod credential_env;
 #[path = "support/historical.rs"]
 mod historical;
+#[path = "support/schema_downgrade.rs"]
+mod schema_downgrade;
 
 use axum::{
     response::IntoResponse,
@@ -262,20 +264,7 @@ fn schema_v79_tool_summary_and_v80_unicode_index_backfill_existing_data() {
         tool_id = tool.id;
     }
     let connection = rusqlite::Connection::open(paths.db_file()).unwrap();
-    connection
-        .execute_batch(
-            "DROP TABLE messages_unicode_fts;
-             DROP TRIGGER tool_invocation_summary_insert;
-             DROP TRIGGER tool_invocation_summary_update;
-             DROP TRIGGER tool_invocation_summary_delete;
-             DROP TRIGGER tool_invocation_sessions_insert;
-             DROP TRIGGER tool_invocation_sessions_delete;
-             DROP TABLE tool_invocation_sessions;
-             DROP TABLE tool_invocation_summary;
-             DROP INDEX idx_inv_tool_created;
-             PRAGMA user_version=78;",
-        )
-        .unwrap();
+    schema_downgrade::recreate_at_version(&connection, 78).unwrap();
     drop(connection);
 
     let store = Store::open(&paths.db_file()).unwrap();
@@ -373,9 +362,7 @@ fn schema_v79_tool_summary_and_v80_unicode_index_backfill_existing_data() {
     let invocation_count_before = read_invocation_count(&connection);
     assert_eq!(invocation_count_before, 1);
 
-    connection
-        .execute_batch("DROP TABLE messages_unicode_fts; PRAGMA user_version=79;")
-        .unwrap();
+    schema_downgrade::recreate_at_version(&connection, 79).unwrap();
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
         .unwrap();
