@@ -25018,9 +25018,6 @@ mod tests {
             memory_mb: 64,
         });
         let screen = render(&mut app, 120, 30);
-        if std::env::var_os("FORMLESS_TUI_PROMOTION_SCREEN").is_some() {
-            println!("{screen}");
-        }
         assert!(screen.contains("v2 is ready to be promoted"), "{screen}");
         app.input_focus = false;
         app.key(key(KeyCode::Char('i')));
