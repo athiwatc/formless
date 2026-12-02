@@ -49,6 +49,51 @@ impl Fixture {
             .with_store(|st| st.save_artifact(owner, path.to_str().unwrap(), "", bytes))
             .unwrap()
     }
+    fn reference_attachment(
+        &self,
+        session_id: &str,
+        id: &str,
+        name: &str,
+        bytes: usize,
+        expired: bool,
+    ) {
+        self.daemon()
+            .with_store(|st| {
+                st.append_message_meta(
+                    session_id,
+                    "user",
+                    "sent an attachment",
+                    Some(
+                        json!({"attachments": [{
+                            "id": id,
+                            "name": name,
+                            "mime": "application/octet-stream",
+                            "bytes": bytes,
+                            "expired": expired
+                        }]})
+                        .to_string(),
+                    ),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    async fn get_attachment(
+        &self,
+        session_id: &str,
+        id: &str,
+        offset: Option<usize>,
+        length: Option<usize>,
+    ) -> anyhow::Result<Value> {
+        self.daemon()
+            .handle(Request::GetAttachment {
+                session_id: session_id.to_string(),
+                id: id.to_string(),
+                offset,
+                length,
+            })
+            .await
+    }
     async fn assert_denied(&self, id: &str) {
         let agent = self
             .daemon()
@@ -77,6 +122,67 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         drop(self.daemon.take());
         let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn get_attachment_checks_session_expiry_and_rooted_paths() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let artifacts = f.paths.data_dir.join("artifacts/nested");
+    let stored = artifacts.join("stored.bin");
+    std::fs::write(&stored, b"abcdef").unwrap();
+    let id = f.record(&stored, 6, Some(&f.session));
+    f.reference_attachment(&f.session, &id, "stored.bin", 6, false);
+    let page = f
+        .get_attachment(&f.session, &id, Some(2), Some(3))
+        .await
+        .unwrap();
+    assert_eq!(
+        page,
+        json!({"id":id,"offset":2,"total_bytes":6,"data_b64":"Y2Rl"})
+    );
+
+    let unrelated = f
+        .daemon()
+        .with_store(|st| Ok(st.create_session(None)?.id))
+        .unwrap();
+    f.reference_attachment(&unrelated, &id, "stolen.bin", 6, false);
+    assert!(f.get_attachment(&unrelated, &id, None, None).await.is_err());
+
+    let expired_path = artifacts.join("expired.bin");
+    std::fs::write(&expired_path, b"expired").unwrap();
+    let expired = f.record(&expired_path, 7, Some(&f.session));
+    f.reference_attachment(&f.session, &expired, "expired.bin", 7, true);
+    assert!(f
+        .get_attachment(&f.session, &expired, None, None)
+        .await
+        .is_err());
+    assert!(f
+        .get_attachment(&f.session, "missing-artifact", None, None)
+        .await
+        .is_err());
+
+    let outside = f.paths.data_dir.join("outside.bin");
+    std::fs::write(&outside, b"outside").unwrap();
+    let outside_id = f.record(&outside, 7, Some(&f.session));
+    f.reference_attachment(&f.session, &outside_id, "outside.bin", 7, false);
+    let error = f
+        .get_attachment(&f.session, &outside_id, None, None)
+        .await
+        .unwrap_err();
+    assert!(!format!("{error:#}").contains(f.root.to_str().unwrap()));
+
+    #[cfg(unix)]
+    {
+        let link = artifacts.join("linked.bin");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let link_id = f.record(&link, 7, Some(&f.session));
+        f.reference_attachment(&f.session, &link_id, "linked.bin", 7, false);
+        assert!(f
+            .get_attachment(&f.session, &link_id, None, None)
+            .await
+            .is_err());
     }
 }
 
