@@ -15286,13 +15286,16 @@ impl Daemon {
                 anyhow::Error::new(RequestFailure::internal(format!("test run panicked: {e}")))
             })?;
         let elapsed_ms = started.elapsed().as_millis() as i64;
-        let emitted = ops
-            .emitted
-            .lock()
-            .unwrap()
-            .take()
-            .map(|(p, b)| (crate::artifacts::settle_emit(&ops.artifact_dir, &p), b));
-        Ok(match outcome {
+        let emitted = if let Some(mut emitted) = ops.emitted.lock().unwrap().take() {
+            let path = emitted
+                .settle(&ops.artifact_dir)
+                .context("could not settle emitted artifact")?;
+            let bytes = emitted.bytes();
+            Some((emitted, path, bytes))
+        } else {
+            None
+        };
+        let response = match outcome {
             Ok(out) => {
                 let schema_error = toolreg::compile_schema(&d.output_schema)
                     .map_err(|e| e.to_string())
@@ -15309,7 +15312,7 @@ impl Daemon {
                     res["stage"] = json!("output_validation");
                     res["error"] = json!(e);
                 }
-                if let Some((path, bytes)) = emitted {
+                if let Some((_, path, bytes)) = &emitted {
                     res["emitted"] = json!({"path": path, "bytes": bytes});
                 }
                 self.model_text(session_id, &res, cfg)
@@ -15322,7 +15325,9 @@ impl Daemon {
                 "elapsed_ms": elapsed_ms,
             })
             .to_string(),
-        })
+        };
+        drop(emitted);
+        Ok(response)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -16569,8 +16574,20 @@ impl Daemon {
             match outcome {
                 Ok(Ok(mut out)) => {
                     // Emitted artifact reference (streamed output, §7.5).
-                    if let Some((path, bytes)) = ops.emitted.locked().take() {
-                        let path = crate::artifacts::settle_emit(&ops.artifact_dir, &path);
+                    if let Some(mut emitted) = ops.emitted.locked().take() {
+                        let path = match emitted.settle(&ops.artifact_dir) {
+                            Ok(path) => path,
+                            Err(error) => {
+                                let message =
+                                    format!("could not settle emitted artifact: {error:#}");
+                                self.finish_inv(
+                                    &inv_id, &info, "failure", "", "", &message, elapsed, &cfg,
+                                );
+                                finish(false, &self);
+                                return Err(message);
+                            }
+                        };
+                        let bytes = emitted.bytes();
                         let preview: String = out.output.to_string().chars().take(200).collect();
                         if let Ok(id) = self.with_store(|st| {
                             st.save_artifact(
@@ -18678,7 +18695,7 @@ struct NestedOps {
     cancel: CancellationToken,
     cfg: Config,
     handle: tokio::runtime::Handle,
-    emitted: StdMutex<Option<(std::path::PathBuf, i64)>>,
+    emitted: StdMutex<Option<crate::artifacts::LiveEmitFile>>,
     artifact_dir: std::path::PathBuf,
 }
 
@@ -19217,33 +19234,13 @@ impl HostOps for NestedOps {
         ))
     }
     fn emit(&self, chunk: &str) -> std::result::Result<(), String> {
-        use std::io::Write;
-        // Written aside until registered, so reconcile never takes it (#1105).
-        let emitting = crate::artifacts::emitting_dir(&self.artifact_dir);
-        std::fs::create_dir_all(&emitting).map_err(|e| e.to_string())?;
         let mut guard = self.emitted.locked();
-        let (path, bytes) = guard.get_or_insert_with(|| {
-            (
-                emitting.join(format!("emit-{}.txt", uuid::Uuid::new_v4())),
-                0,
-            )
-        });
-        // One Invocation can't fill the disk (#604).
         let cap = self.cfg.tools.max_emit_bytes;
-        if (*bytes as u64).saturating_add(chunk.len() as u64) > cap {
-            return Err(format!(
-                "emit: over the {} MB resource limit (tools.max_emit_bytes)",
-                cap >> 20
-            ));
+        if guard.is_none() {
+            crate::artifacts::LiveEmitFile::check_limit(0, chunk, cap)?;
+            *guard = Some(crate::artifacts::LiveEmitFile::new(&self.artifact_dir)?);
         }
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&*path)
-            .map_err(|e| e.to_string())?;
-        f.write_all(chunk.as_bytes()).map_err(|e| e.to_string())?;
-        *bytes += chunk.len() as i64;
-        Ok(())
+        guard.as_mut().unwrap().emit(chunk, cap)
     }
 }
 
