@@ -7680,10 +7680,8 @@ impl App {
             .as_ref()
             .is_some_and(|client| !client.supports_feature(ASK_USER_FEATURE))
         {
-            self.notes.push(
-                "the running daemon does not advertise ask_user; update the daemon before answering this question"
-                    .into(),
-            );
+            self.notes
+                .push("Update the daemon to answer: ask_user is unavailable.".into());
             return;
         }
         let open = &mut self.questions[i];
@@ -25972,7 +25970,7 @@ mod tests {
         assert!(app
             .notes
             .iter()
-            .any(|note| note.contains("does not advertise ask_user")));
+            .any(|note| note == "Update the daemon to answer: ask_user is unavailable."));
     }
 
     #[test]
