@@ -3452,7 +3452,8 @@ const RUNNER: &str = r#"
       const message = e === null
         ? "out of memory (heap limit reached) (configured limit: " + heapLimitBytes + " bytes)"
         : errorText(e);
-      globalThis.__result_json = JSON.stringify({ ok: false, error: message + "\n" + errorStack(e), nested: __nestedError(e) });
+      const stack = errorStack(e);
+      globalThis.__result_json = JSON.stringify({ ok: false, error: stack ? message + "\n" + stack : message, nested: __nestedError(e) });
     };
     const done = (v) => {
       try {
