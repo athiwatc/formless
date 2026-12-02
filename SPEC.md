@@ -349,11 +349,15 @@ without redesign.
   configure `[provider.auth]` (`mode`, `authorize_url`, `token_url`,
   public `client_id`, optional `scopes`, localhost `redirect_port`, and
   provider-specific extra authorize/token parameters), then run
-  `formless auth login [--provider NAME]` (default: `[provider]`; named
-  entries come from `[providers.NAME]`). `auth status` and `auth logout`
-  accept the same selector; unknown names fail explicitly. Login binds only
-  `http://127.0.0.1:<port>/callback`, uses a fresh `state` and S256 PKCE
-  verifier/challenge, exchanges the code at the configured token
+  `formless auth login [--provider NAME] [--no-browser]` (default:
+  `[provider]`; named entries come from `[providers.NAME]`). With
+  `--no-browser`, the CLI prints the authorization URL instead of requesting
+  an automatic browser open. Automatic mode withholds the URL; if the browser
+  does not appear, press Ctrl+C to cancel this waiting login before rerunning
+  with `--no-browser`. `auth status`
+  and `auth logout` accept the same selector; unknown names fail explicitly.
+  Login binds only `http://127.0.0.1:<port>/callback`, uses a fresh
+  `state` and S256 PKCE verifier/challenge, exchanges the code at the configured token
   endpoint, and stores tokens via keychain + a `0600`
   `oauth_tokens-<id>.json` fallback, one set per provider (`<id>` is
   derived from its `token_url` and `client_id`, so two OAuth providers
@@ -2682,7 +2686,10 @@ None ship by default (principle 1).
   same name is refused), reuses its registered client and callback port
   on the next login, is revoked on `mcp logout` when the authorization
   server names a revocation endpoint, and is deleted when the server is
-  removed.
+  removed. Normal login requests a browser open without printing the
+  authorization URL. If no browser appears, press Ctrl+C to cancel the
+  waiting login before rerunning `formless mcp login <server> --no-browser`.
+  This explicit manual mode prints the URL and waits for the loopback callback.
 - **Management** goes through the daemon (no client-only behaviour):
   `ListMcpServers`, `AddMcpServer {name, server}` (writes `config.toml`
   and lists the tools at once), `RemoveMcpServer` (its tools are retired,
@@ -5936,8 +5943,11 @@ previous headless Run's Session.
   `127.0.0.1` only (`StartWebUi`/`StopWebUi`), and the protocol runs over
   a same-origin WebSocket bridged to the local socket or pipe, without the
   relay crypto layer. It stops when the daemon exits.
-  - **Login:** the printed link carries a one-time random token in its
-    URL fragment, which the page exchanges for an `HttpOnly`,
+  - **Login:** the default mode requests an automatic browser open without
+    printing the link. If the browser does not appear, rerun
+    `formless web --no-open` to print it. The manual link carries a one-time
+    random token in its URL fragment, which the page exchanges for an
+    `HttpOnly`,
     `SameSite=Strict` session cookie. The link works once.
   - **Request checks:** every request must name `127.0.0.1:<port>` or
     `localhost:<port>` in `Host` (DNS-rebinding protection). The login
