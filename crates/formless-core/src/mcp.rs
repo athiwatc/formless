@@ -855,7 +855,7 @@ pub fn sync_registry(store: &Store, server: &str, tools: &[McpTool]) -> Result<u
     for t in tools {
         let name = registry_name(server, &t.name);
         let normalized_description = crate::descriptions::screen(&t.description).text;
-        seen.insert(name.clone());
+        seen.insert(name.to_lowercase());
         let schema = t.input_schema.to_string();
         // The server's own tool name rides in the version's code field (never
         // executed): registry names are sanitised, calls need the original.
@@ -901,11 +901,24 @@ pub fn sync_registry(store: &Store, server: &str, tools: &[McpTool]) -> Result<u
             }
         }
     }
-    let prefix = registry_name(server, "");
+    let prefix = registry_name(server, "").to_lowercase();
     let mut retired = 0;
     for t in store.list_tools(false)? {
-        if t.name.starts_with(&prefix) && !seen.contains(&t.name) {
+        let lower = t.name.to_lowercase();
+        if lower.starts_with(&prefix) && !seen.contains(&lower) {
             store.set_tool_retired(&t.id, true)?;
+            retired += 1;
+        }
+    }
+    Ok(retired)
+}
+
+pub(crate) fn retire_registry_tools_for_server(store: &Store, server: &str) -> Result<usize> {
+    let capability = format!("mcp:{server}");
+    let mut retired = 0;
+    for tool in store.registry_tool_summaries(false)? {
+        if tool.author == "mcp" && tool.capabilities.iter().any(|cap| cap == &capability) {
+            store.set_tool_retired(&tool.id, true)?;
             retired += 1;
         }
     }
