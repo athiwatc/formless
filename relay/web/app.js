@@ -2859,8 +2859,10 @@
   async function proposeTopic(selectedMessageId) {
     if (!S.topicsAvailable || !S.current || currentTopicAttempt()) return;
     if (S.sessionLoad?.status !== "loaded" || S.sessionLoad.id !== S.current) return toast("Wait for this conversation to load first.", true);
-    const source = S.current, channel = S.channel;
-    const messages = S.messages.filter(message => message.role === "user" && message.generated_by == null && message.content?.trim());
+    const source = S.current, channel = S.channel, session = sessionSeq;
+    const context = await loadUserMessageContext({ all: true });
+    if (!context || source !== S.current || channel !== S.channel || session !== sessionSeq || currentTopicAttempt()) return;
+    const messages = context.messages;
     if (!messages.length) return toast("Send your requests in this chat first, then move them to a topic.", true);
     const defaults = prefs.get("topicWorkflowV2", {}) || {};
     const field = (label, input) => h("label", { class: "topic-form-field" }, h("span", null, label), input);
@@ -2882,13 +2884,13 @@
       h("p", { class: "muted" }, "Uses the official harnesses installed on your machine. Review the proposal before anything moves or starts."));
     const topic = await ask({ title: "Create a topic for focused work", text: "Everyday conversation stays in Main Chat. Pick the requests and workflow for this topic.", body, ok: "Review proposal",
       saveRequest: () => {
-        if (channel !== S.channel || source !== S.current) throw new Error("This conversation changed. Close and create a fresh proposal.");
+        if (channel !== S.channel || source !== S.current || session !== sessionSeq) throw new Error("This conversation changed. Close and create a fresh proposal.");
         if (!selected.size) throw new Error("Select at least one request to move.");
         return { type: "propose_topic", proposal: { source_session_id: source, message_ids: messages.filter(message => selected.has(message.id)).map(message => message.id),
           name: recordValue(name, "Enter a topic name."), parent_topic_id: parent.value || sourceTopic?.id || null,
           workspace: workspace.value.trim() || null, outline: outline.read() } };
       } });
-    if (!topic || channel !== S.channel) return;
+    if (!topic || channel !== S.channel || source !== S.current || session !== sessionSeq) return;
     prefs.set("topicWorkflowV2", { workspace: workspace.value.trim(), outline: outline.read() });
     storeTopic(topic);
     await openTopic(topic);
@@ -9139,6 +9141,62 @@
       return null;
     }
   }
+  async function loadUserMessageContext({ all = false, includeEmpty = false } = {}) {
+    const id = S.current;
+    const session = sessionSeq;
+    const channel = S.channel, ws = S.ws;
+    const isCurrent = () => S.current === id && sessionSeq === session && S.channel === channel && S.ws === ws &&
+      S.sessionLoad?.status === "loaded" && S.sessionLoad.id === id;
+    if (!id || !isCurrent()) return null;
+    const messages = new Map();
+    const collect = page => {
+      for (const message of page || []) {
+        if (message.role === "user" && message.generated_by == null && (includeEmpty || message.content?.trim())) messages.set(message.id, message);
+      }
+    };
+    const ordered = () => [...messages.values()].sort((a, b) => (a.seq ?? -1) - (b.seq ?? -1));
+    collect(S.messages);
+    let historyHasOlder = S.historyHasOlder === true;
+    let historyRevision = Number.isSafeInteger(S.historyRevision) ? S.historyRevision : null;
+    let beforeSeq = S.messages?.[0]?.seq;
+    let resets = 0;
+    if (!all && messages.size) return { messages: ordered() };
+    while (historyHasOlder) {
+      if (!Number.isSafeInteger(beforeSeq)) {
+        toast("Older history could not be loaded for this request.", true);
+        return null;
+      }
+      const page = await loadSessionPage(olderSessionPageOptions(id, beforeSeq, historyRevision), {
+        notify: () => isCurrent(),
+      });
+      if (!isCurrent()) return null;
+      if (!page || !Array.isArray(page.messages)) return null;
+      if (page.history_reset === true) {
+        if (++resets > 3) {
+          toast("This conversation keeps changing. Try again.", true);
+          return null;
+        }
+        messages.clear();
+        collect(page.messages);
+        historyHasOlder = page.history_has_older === true;
+        historyRevision = Number.isSafeInteger(page.history_revision) ? page.history_revision : null;
+        beforeSeq = page.messages[0]?.seq;
+        if (!all && messages.size) return { messages: ordered() };
+        continue;
+      }
+      if (!page.messages.length) {
+        historyHasOlder = false;
+        break;
+      }
+      collect(page.messages);
+      historyHasOlder = page.history_has_older === true;
+      if (Number.isSafeInteger(page.history_revision)) historyRevision = page.history_revision;
+      beforeSeq = page.messages[0]?.seq;
+      if (!all && messages.size) break;
+    }
+    if (!isCurrent()) return null;
+    return { messages: ordered() };
+  }
   function sessionPageContainsAnchor(messages, anchor) {
     const primary = anchor?.candidates?.[0];
     if (!primary) return true;
@@ -9582,6 +9640,13 @@
     renderComposer();
     $("input").focus();
   }
+  async function editLastUserMessage() {
+    if (S.topicsAvailable && currentTopicAttempt()) return;
+    const context = await loadUserMessageContext({ all: false, includeEmpty: true });
+    if (!context) return;
+    const message = context.messages[context.messages.length - 1];
+    return message ? beginEdit(message) : toast("No user message to edit.", true);
+  }
   function cancelEdit() {
     S.editMessageId = null;
     restoreDraft(S.current);
@@ -9666,8 +9731,7 @@
     { name: "fork", group: "Session", desc: "fork the current Session", run: () => forkSession(S.current) },
     { name: "search", args: "[QUERY]", group: "Session", desc: "search all Sessions", run: (arg) => { setView("chat"); openSidebar(); $("search").value = arg; return arg ? search(arg) : $("search").focus(); } },
     { name: "edit", group: "Session", desc: "edit your last message and retry from there", run: () => {
-      const m = [...S.messages].reverse().find((x) => x.role === "user" && x.generated_by == null);
-      return m ? beginEdit(m) : toast("No user message to edit.", true);
+      return editLastUserMessage();
     } },
     { name: "usage", group: "Session", desc: "tokens and cost of this Session", run: async () => {
       if (!S.current) return note("open a session first", true);
