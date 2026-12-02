@@ -370,6 +370,80 @@ async fn scheduler_completion_after_schedule_edit_keeps_edited_next_run() {
 }
 
 #[tokio::test]
+async fn queued_due_jobs_are_revalidated_after_an_earlier_dispatch_awaits() {
+    for mutation in ["edit", "disable", "delete"] {
+        let env = crate::credential_env::EnvGuard::isolated();
+        let f = Fixture::new(&env);
+        f.due(None, Some("* * * * *"));
+        f.due(None, Some("* * * * *"));
+        let due = f
+            .daemon()
+            .with_store(|st| st.due_jobs(chrono::Utc::now()))
+            .unwrap();
+        assert_eq!(due.len(), 2);
+        let first = due[0].clone();
+        let queued = due[1].clone();
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let release = Arc::new(tokio::sync::Notify::new());
+        let daemon = Arc::clone(f.daemon());
+        let calls_in_dispatch = Arc::clone(&calls);
+        let entered_in_dispatch = Arc::clone(&entered);
+        let release_in_dispatch = Arc::clone(&release);
+        let first_id = first.id.clone();
+        let run = tokio::spawn(async move {
+            daemon
+                .run_due_jobs_with(move |job, _missed| {
+                    let calls = Arc::clone(&calls_in_dispatch);
+                    let entered = Arc::clone(&entered_in_dispatch);
+                    let release = Arc::clone(&release_in_dispatch);
+                    let first_id = first_id.clone();
+                    async move {
+                        calls.lock().unwrap().push(job.id.clone());
+                        if job.id == first_id {
+                            entered.notify_one();
+                            release.notified().await;
+                        }
+                        Ok("started".to_string())
+                    }
+                })
+                .await;
+        });
+        entered.notified().await;
+        match mutation {
+            "edit" => {
+                f.daemon()
+                    .handle(Request::UpdateJobSchedule {
+                        id: queued.id.clone(),
+                        schedule: "daily at 10am".into(),
+                    })
+                    .await
+                    .unwrap();
+            }
+            "disable" => {
+                f.daemon()
+                    .with_store(|st| st.set_job_enabled(&queued.id, false))
+                    .unwrap();
+            }
+            "delete" => {
+                f.daemon()
+                    .with_store(|st| st.delete_job(&queued.id))
+                    .unwrap();
+            }
+            _ => unreachable!(),
+        }
+        release.notify_one();
+        run.await.unwrap();
+        assert_eq!(*calls.lock().unwrap(), vec![first.id]);
+        assert!(f
+            .daemon()
+            .with_store(|st| st.job_runs(&queued.id, 20))
+            .unwrap()
+            .is_empty());
+    }
+}
+
+#[tokio::test]
 async fn job_state_creation_checks_both_entry_points_and_current_target() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::new(&env);

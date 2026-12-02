@@ -13794,11 +13794,32 @@ impl Daemon {
     }
 
     pub async fn run_due_jobs(self: &Arc<Self>) {
+        let daemon = Arc::clone(self);
+        self.run_due_jobs_with(move |job, missed| {
+            let daemon = Arc::clone(&daemon);
+            async move { daemon.fire_job(&job, "schedule", missed).await }
+        })
+        .await;
+    }
+
+    async fn run_due_jobs_with<F, Fut>(self: &Arc<Self>, mut dispatch: F)
+    where
+        F: FnMut(formless_protocol::JobInfo, usize) -> Fut + Send,
+        Fut: std::future::Future<Output = Result<String>> + Send,
+    {
         let Ok(due) = self.with_store(|st| st.due_jobs(chrono::Utc::now())) else {
             return;
         };
         let now = chrono::Local::now();
         for job in due {
+            // A prior dispatch can await delivery while later snapshots wait;
+            // never fire one that has since been edited, disabled, or deleted.
+            let Ok(Some(current)) = self.with_store(|st| st.get_job(&job.id)) else {
+                continue;
+            };
+            if current != job {
+                continue;
+            }
             // Firings that fell while the daemon was down or asleep run
             // once, and say how many were coalesced (SPEC §9.7).
             let missed = match (job.cron.as_deref(), job.next_run.as_deref()) {
@@ -13827,7 +13848,7 @@ impl Daemon {
             };
             // Failed delivery already persisted a visible paused state. In
             // particular, never consume a one-shot that did not deliver.
-            if let Ok(status) = self.fire_job(&job, "schedule", missed).await {
+            if let Ok(status) = dispatch(job.clone(), missed).await {
                 let _ = self.with_store(|st| st.job_ran(&job, &status, next.as_deref()));
                 self.broadcast(Event::JobsChanged);
             }
