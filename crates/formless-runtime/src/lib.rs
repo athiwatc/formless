@@ -5389,7 +5389,15 @@ mod tests {
         );
         request.caps = Capabilities::parse(&["process:true".into(), "env:PATH".into()]).unwrap();
         let outcome = execute(&request, Arc::new(NoHostOps)).unwrap();
-        assert_eq!(outcome.exercised_capabilities.len(), 2);
+        assert_eq!(outcome.exercised_capabilities.len(), 3);
+        assert_eq!(
+            outcome
+                .exercised_capabilities
+                .iter()
+                .filter(|scope| scope.starts_with("process:"))
+                .count(),
+            2
+        );
         assert!(outcome.exercised_capabilities.contains(&"env:PATH".into()));
         assert!(outcome
             .exercised_capabilities

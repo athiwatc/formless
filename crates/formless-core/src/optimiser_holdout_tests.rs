@@ -23,6 +23,23 @@ impl Fixture {
         baseline_code: &str,
         candidate_code: &str,
     ) -> Self {
+        Self::with_capabilities(
+            env,
+            minimum,
+            baseline_code,
+            candidate_code,
+            &Capabilities::default(),
+            vec![],
+        )
+    }
+    fn with_capabilities(
+        env: &crate::credential_env::EnvGuard,
+        minimum: usize,
+        baseline_code: &str,
+        candidate_code: &str,
+        baseline_caps: &Capabilities,
+        candidate_caps: Vec<String>,
+    ) -> Self {
         env.remove("FORMLESS_BASE_URL");
         env.remove("FORMLESS_MODEL");
         let root =
@@ -43,7 +60,7 @@ impl Fixture {
                     input,
                     r#"{"type":"object"}"#,
                     baseline_code,
-                    &Capabilities::default(),
+                    baseline_caps,
                     64,
                     "agent",
                 )
@@ -55,7 +72,7 @@ impl Fixture {
             description: "candidate".into(),
             input_schema: input.into(),
             output_schema: r#"{"type":"object"}"#.into(),
-            capabilities: vec![],
+            capabilities: candidate_caps,
             memory_mb: 64,
         };
         Self {
@@ -185,6 +202,49 @@ impl Fixture {
             .unwrap()
             .status
     }
+}
+
+#[tokio::test]
+async fn narrowing_replay_baseline_keeps_removed_filesystem_grant() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let root = std::env::temp_dir().join(format!("baseline-capability-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&root).unwrap();
+    let file = root.join("input.txt");
+    std::fs::write(&file, "baseline-read").unwrap();
+    let filesystem = format!("fs:read:{}", root.display());
+    let original_caps = Capabilities::parse(&[filesystem, "net:example.com".into()]).unwrap();
+    let path = serde_json::to_string(&file.to_string_lossy().to_string()).unwrap();
+    let code = format!("function run() {{ return {{text: fs.read({path})}}; }}");
+    let f = Fixture::with_capabilities(
+        &env,
+        2,
+        &code,
+        &code,
+        &original_caps,
+        vec!["net:example.com".into()],
+    );
+    f.seed(6);
+    let (attempt, snapshot) = f.attempt();
+    assert!(!snapshot.holdout.is_empty());
+    f.daemon
+        .replay_and_maybe_promote(
+            attempt.clone(),
+            &f.daemon.config().unwrap(),
+            PromotionApprovals {
+                capability_narrowing: true,
+                replay_limited: true,
+                ..PromotionApprovals::default()
+            },
+        )
+        .await;
+    let evidence = f.detail(&attempt);
+    let paired = &evidence["holdout"]["paired"];
+    let counts = &evidence["holdout"]["paired_counts"];
+    assert_eq!(paired["baseline_only"], snapshot.holdout.len());
+    assert_eq!(paired["candidate_only"], 0);
+    assert_eq!(counts["both_pass"], 0);
+    assert_eq!(counts["candidate_only"], 0);
+    let _ = std::fs::remove_dir_all(root);
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -707,10 +767,27 @@ async fn successful_network_replay_runs_only_after_replay_limited_consent() {
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     let env = crate::credential_env::EnvGuard::isolated();
-    let code = "function run(i) { return fetch(i.url); }";
+    let nested_code = "function run(i) { return fetch(i.url); }";
+    let code = "async function run(i) { return {response: await tools.call('nested_fetch', i)}; }";
     let f = Fixture::with_codes(&env, 20, code, code);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
+    let nested_caps = Capabilities::parse(&[format!("net:127.0.0.1:{}", addr.port())]).unwrap();
+    f.daemon
+        .with_store(|st| {
+            st.create_tool_version(
+                "nested_fetch",
+                "nested replay fixture",
+                r#"{"type":"object"}"#,
+                r#"{"type":"object"}"#,
+                nested_code,
+                &nested_caps,
+                64,
+                "test",
+            )?;
+            Ok(())
+        })
+        .unwrap();
     listener.set_nonblocking(true).unwrap();
     let url = format!("http://127.0.0.1:{}/fixture", addr.port());
     let stop = Arc::new(AtomicBool::new(false));
@@ -772,6 +849,67 @@ async fn successful_network_replay_runs_only_after_replay_limited_consent() {
         .resume_promotion(holdout_ticket, true)
         .await;
     assert_eq!(f.version(), base_version + 1);
+}
+
+#[tokio::test]
+async fn retired_tool_rejects_previous_replay_limited_consent() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let caps = Capabilities::parse(&["net:example.com".into()]).unwrap();
+    let code = "function run(){return {ok:true};}";
+    let f = Fixture::with_capabilities(&env, 2, code, code, &caps, vec!["net:example.com".into()]);
+    f.seed(6);
+    let (attempt, _) = f.attempt();
+    tokio::time::timeout(
+        std::time::Duration::from_secs(15),
+        f.daemon.replay_and_maybe_promote(
+            attempt.clone(),
+            &f.daemon.config().unwrap(),
+            PromotionApprovals {
+                capability_narrowing: true,
+                ..PromotionApprovals::default()
+            },
+        ),
+    )
+    .await
+    .unwrap();
+    let ticket = f.ticket();
+    assert!(matches!(&ticket.gate, PromotionGate::ReplayLimited));
+    f.daemon
+        .with_store(|st| st.set_tool_retired(&f.tool.id, true))
+        .unwrap()
+        .unwrap();
+    f.daemon.clone().resume_promotion(ticket, true).await;
+    assert_eq!(f.status(&attempt), "discarded");
+    assert_eq!(f.version(), 1);
+}
+
+#[test]
+fn replay_limited_nested_scope_requires_parent_exact_private_scope() {
+    let broad = Capabilities::parse(&["net".into()]).unwrap();
+    let wildcard = Capabilities::parse(&["net:*.example.com".into()]).unwrap();
+    let exact = Capabilities::parse(&["net:api.example.com".into()]).unwrap();
+    assert!(!nested_private_network_scopes_within_ceiling(
+        &broad, &exact
+    ));
+    assert!(!nested_private_network_scopes_within_ceiling(
+        &wildcard, &exact
+    ));
+    assert!(nested_private_network_scopes_within_ceiling(&exact, &exact));
+}
+
+#[test]
+fn replay_limited_prompts_report_real_scope_and_distinguish_offline_repairs() {
+    let narrowing =
+        replay_limited_approval_reason(true, "net (unscoped)", "net:api.example.com:443");
+    assert!(narrowing.contains("baseline uses its original network scope (net (unscoped))"));
+    assert!(
+        narrowing.contains("Candidate uses its proposed network scope (net:api.example.com:443)")
+    );
+
+    let repair = replay_limited_approval_reason(false, "none", "net:api.example.com");
+    assert!(repair.contains("replay was offline"));
+    assert!(repair.contains("approval is for promotion only"));
+    assert!(!repair.contains("consent is required before held-out replay"));
 }
 
 #[tokio::test]

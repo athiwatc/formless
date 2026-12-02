@@ -560,15 +560,21 @@ fn symlinked_filesystem_grant_matches_canonical_runtime_evidence() {
     std::os::unix::fs::symlink(&target, &link).unwrap();
 
     let declared = format!("fs:read:{}", link.display());
-    let caps = Capabilities::parse(std::slice::from_ref(&declared)).unwrap();
+    let caps = Capabilities::parse(&[declared.clone(), "notify".into()]).unwrap();
     let declarations = caps.to_specs();
-    assert_eq!(declarations, [declared.clone()]);
+    assert_eq!(declarations, [declared.clone(), "notify".into()]);
     let input = json!({"path": link.join("item.txt").to_string_lossy()});
     let effective =
         formless_runtime::caps::effective_capability_bindings(&declarations, &input).unwrap();
     let canonical_root = target.canonicalize().unwrap();
     let observed = format!("fs:read:{}", canonical_root.display());
-    assert_eq!(effective, [(declared.clone(), observed.clone())]);
+    assert_eq!(
+        effective,
+        [
+            (declared.clone(), observed.clone()),
+            ("notify".into(), "notify".into())
+        ]
+    );
 
     let store = Store::open_in_memory().unwrap();
     let (tool, version) = store
@@ -621,10 +627,10 @@ fn symlinked_filesystem_grant_matches_canonical_runtime_evidence() {
         .find(|entry| entry.declared == declared)
         .unwrap();
     assert_eq!(entry.exercised, [observed]);
+    assert_eq!(audit.suggested_narrowing, Some(vec![declared]));
     assert_eq!(entry.exercised_invocations, 1);
     assert_eq!(entry.unused_invocations, 0);
     assert_eq!(entry.unknown_invocations, 0);
-    assert!(audit.suggested_narrowing.is_none());
 }
 
 #[cfg(unix)]
@@ -1068,6 +1074,50 @@ fn broad_network_narrowing_keeps_private_address_authority_unchanged() {
         assert!(proposal.contains(&"fs:read:/tmp/root/file".to_string()));
         assert!(!proposal.contains(&"net:api.example.com:443".to_string()));
         assert!(caps.covers(&Capabilities::parse(&proposal).unwrap()));
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn unused_broad_network_grants_are_removed_with_complete_evidence() {
+    let store = Store::open_in_memory().unwrap();
+    for (index, network) in ["net", "net:*.example.com"].into_iter().enumerate() {
+        let caps = Capabilities::parse(&[network.into(), "fs:read:/tmp/root".into()]).unwrap();
+        let (tool, version) = store
+            .create_tool_version(
+                &format!("audit_unused_network_{index}"),
+                "",
+                "{}",
+                "{}",
+                "",
+                &caps,
+                64,
+                "test",
+            )
+            .unwrap();
+        let invocation = store
+            .start_invocation(&tool.id, version, None, None, None, "{}")
+            .unwrap();
+        store
+            .set_invocation_capability_evidence(
+                &invocation,
+                &[
+                    (network.into(), network.into()),
+                    ("fs:read:/tmp/root".into(), "fs:read:/tmp/root".into()),
+                ],
+                &["fs:read:/tmp/root/file".into()],
+                true,
+            )
+            .unwrap();
+        store
+            .finish_invocation(&invocation, &tool.id, "success", "", "{}", "", 1, 100)
+            .unwrap();
+
+        let audit = store
+            .capability_audit(&tool.id, version, &caps.to_specs(), 30)
+            .unwrap();
+        let proposal = audit.suggested_narrowing.unwrap();
+        assert_eq!(proposal, ["fs:read:/tmp/root/file"]);
     }
 }
 
@@ -7760,13 +7810,23 @@ impl Store {
                 let input_bound = Capabilities::parse(std::slice::from_ref(capability))
                     .map(|capabilities| capabilities.has_bindings())
                     .unwrap_or(false);
-                if input_bound
-                    || net_scope_has_private_address_exception(capability)
-                    || capability_family(capability).is_none()
-                {
+                if input_bound || capability_family(capability).is_none() {
                     suggested.insert(capability.clone());
+                } else if net_scope_has_private_address_exception(capability) {
+                    if entries.get(capability).is_some_and(|entry| {
+                        entry.exercised_invocations > 0 && !entry.exercised.is_empty()
+                    }) {
+                        suggested.insert(capability.clone());
+                    }
                 } else if let Some(entry) = entries.get(capability) {
-                    suggested.extend(entry.exercised.iter().cloned());
+                    let proposed = Capabilities::parse(&entry.exercised);
+                    let original = Capabilities::parse(std::slice::from_ref(capability));
+                    if matches!((original, proposed), (Ok(original), Ok(proposed)) if original.covers(&proposed))
+                    {
+                        suggested.extend(entry.exercised.iter().cloned());
+                    } else {
+                        suggested.insert(capability.clone());
+                    }
                 }
             }
             let suggestion: Vec<String> = suggested.into_iter().collect();

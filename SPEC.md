@@ -3290,15 +3290,22 @@ All thresholds in this section are **configurable** (§13); defaults stated.
 - A Tool that genuinely requires live network to replay is marked
   **replay-limited**; explicit user approval is requested before replay begins,
   never after a blocked fetch has already counted as a regression. In this mode
-  only bodyless `GET` requests within the Candidate's declared network scopes
-  are sent; the normal per-hop scope, DNS and private-address checks remain in
-  force. The baseline is replayed with the same narrowed network scopes. File
-  writes remain in the throwaway overlay, and processes, environment secrets,
+  only bodyless `GET` requests within each version's network scopes are sent;
+  the baseline uses its original Tool-version capabilities and the Candidate
+  uses its proposed capabilities. Consent identifies both network scopes. The
+  normal per-hop scope, DNS and private-address checks remain in force. Nested
+  calls inherit ReplayLimited and must remain within the caller's approved
+  capability ceiling; nested exact-host grants cannot add private-address
+  authority absent from the caller's exact scope. File writes remain in the
+  throwaway overlay, and processes, environment secrets,
   clipboard, notifications, model calls and other external effects remain
   unavailable. A Candidate with an `mcp:` Capability is replay-limited too:
   nested MCP calls still use only recorded output and never reach a server.
   Replay-limited approval is not automatic-promotion evidence; all holdout and
   promotion gates still apply.
+- Normal optimizer repair remains offline during replay. A Candidate with
+  network or MCP capabilities may receive a manual promotion request after
+  offline replay; that request does not authorize or start a live replay.
 
 ### 8.5 Promotion
 
@@ -3314,6 +3321,11 @@ All thresholds in this section are **configurable** (§13); defaults stated.
   win goes to `awaiting_approval`, never automatic promotion. Existing
   capability-widening, schema-breaking and replay-limited approval gates still
   compose with this decision; no evidence label grants approval authority.
+- User-approved capability narrowing may tie the baseline but may not score
+  lower or regress a previously successful held-out input. It still uses this
+  same holdout evidence and statistical gate; an under-sampled or statistically
+  inconclusive tie requires a separate explicit Holdout approval and is never
+  automatically promoted.
 - Promotion is atomic: running Invocations finish on their starting version;
   subsequent Invocations use the promoted version. Every version is retained
   with **one-action rollback** in the Tool browser. Promotions, rollbacks,
@@ -6704,7 +6716,11 @@ proper subdomains (including deeper labels), excludes the apex, and preserves an
 explicit port restriction. Input-bound URL values always resolve to concrete
 hosts and cannot create wildcard authority. Runtime fetches, every redirect hop
 and grant coverage share these rules. Wildcards never authorize private-address
-exceptions: those still require an exact host and matching port.
+exceptions: those still require an exact host and matching port. An exercised
+unscoped `net` or wildcard grant is retained unchanged in a narrowing proposal:
+replacing it with an observed exact host could add private/local-address access
+under the exact-host exception. Complete evidence may remove an unexercised
+broad or wildcard grant. Public-address-only host scopes are not represented.
 
 Approval metadata identifies the actual localized registry arguments being
 reviewed, with bounded redacted URLs (host/path and query keys), file paths and

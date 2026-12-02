@@ -68,6 +68,29 @@ fn replay_criteria(cfg: &Config) -> Result<GateCriteria> {
         minimum_improvement: cfg.optimiser.promotion_margin_points as f64 / 100.0,
     })
 }
+
+fn network_scope_label(caps: &Capabilities) -> String {
+    match &caps.net {
+        None => "none".into(),
+        Some(scopes) if scopes.is_empty() => "net (unscoped)".into(),
+        Some(scopes) => scopes
+            .iter()
+            .map(|scope| format!("net:{scope}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+fn replay_limited_approval_reason(
+    capability_narrowing: bool,
+    baseline_scope: &str,
+    candidate_scope: &str,
+) -> String {
+    if !capability_narrowing {
+        return "Held-out replay was offline; this approval is for promotion only, not permission to run a live replay. Review the network/MCP grants listed below; no network request will run now.".into();
+    }
+    format!("ReplayLimited consent is required before held-out replay. The baseline uses its original network scope ({baseline_scope}); the Candidate uses its proposed network scope ({candidate_scope}). Both are limited to bodyless GET requests with address checks active. Candidate capabilities listed below are the proposed promotion grants; process and other external effects stay denied.")
+}
 fn replay_identity(
     attempt_id: &str,
     candidate: &CandidateData,
@@ -801,6 +824,27 @@ impl Daemon {
         ticket: PromotionTicket,
         cand: &CandidateData,
     ) {
+        let replay_scope_reason = || {
+            if !ticket.approvals.capability_narrowing {
+                return replay_limited_approval_reason(false, "none", "none");
+            }
+            let baseline = self
+                .with_store(|st| {
+                    let Some(attempt) = st.get_attempt(&ticket.attempt_id)? else {
+                        return Ok(None);
+                    };
+                    st.tool_version_capabilities(&info.id, attempt.base_version)
+                })
+                .ok()
+                .flatten()
+                .and_then(|caps| Capabilities::parse(&caps).ok())
+                .map(|caps| network_scope_label(&caps))
+                .unwrap_or_else(|| "unknown".into());
+            let candidate = Capabilities::parse(&cand.capabilities)
+                .map(|caps| network_scope_label(&caps))
+                .unwrap_or_else(|_| "unknown".into());
+            replay_limited_approval_reason(true, &baseline, &candidate)
+        };
         let kind = match &ticket.gate {
             PromotionGate::Widening => "widening".to_owned(),
             PromotionGate::Schema(_) => self.with_store(|st| st.attempt_schema_report(&ticket.attempt_id))
@@ -811,7 +855,7 @@ impl Daemon {
                     format!("{verdict}: {impact}. Review this Tool's optimiser attempt detail for the old/new contract changes and affected Tools/scripts/jobs before approving.")
                 })
                 .unwrap_or_else(|_| "Schema compatibility could not be verified; inspect the attempt detail".into()),
-            PromotionGate::ReplayLimited => "ReplayLimited consent is required before replay: the baseline and Candidate may issue only bodyless GET requests within the Candidate's declared network scopes; address checks remain active, and process and other external effects stay denied.".to_owned(),
+            PromotionGate::ReplayLimited => replay_scope_reason(),
             PromotionGate::Holdout(_) => "Held-out improvement is not yet statistically established (small sample or insignificant paired result). Review the attempt's held-out scores, 95% Wilson intervals, discordant pairs, exact p-value and frozen provenance before manually approving.".into(),
         };
         let kind = if matches!(&ticket.gate, PromotionGate::Widening) {
@@ -1011,6 +1055,21 @@ impl Daemon {
         else {
             return;
         };
+        if info.retired {
+            self.fail_attempt(
+                &info,
+                &attempt_id,
+                "discarded",
+                "Tool retired before replay; prior replay consent is stale",
+                None,
+                None,
+                0,
+                0,
+                false,
+                cfg,
+            );
+            return;
+        }
         if info.current_version != attempt.base_version {
             self.fail_attempt(
                 &info,
@@ -1085,11 +1144,7 @@ impl Daemon {
         } else {
             HostMode::Replay
         };
-        let baseline_caps = if approvals.capability_narrowing && approvals.replay_limited {
-            &cand_caps
-        } else {
-            &cur_caps
-        };
+        let baseline_caps = &cur_caps;
         let input_schemas = (|| -> Result<_> {
             use formless_runtime::structured_output::JsonOutputSchema;
             Ok((
@@ -1666,6 +1721,8 @@ impl Daemon {
                 overlay: overlay.clone(),
                 cand_name,
                 override_cand,
+                mode,
+                ceiling: caps.clone(),
                 handle: tokio::runtime::Handle::current(),
             });
             let req = ExecRequest {
@@ -1784,12 +1841,60 @@ impl Daemon {
     }
 }
 
+fn nested_private_network_scopes_within_ceiling(
+    ceiling: &Capabilities,
+    nested: &Capabilities,
+) -> bool {
+    let Some(nested_scopes) = nested.net.as_ref() else {
+        return true;
+    };
+    let Some(ceiling_scopes) = ceiling.net.as_ref() else {
+        return nested_scopes.is_empty();
+    };
+    nested_scopes.iter().all(|scope| {
+        if scope.is_empty() || scope.starts_with("*.") {
+            return true;
+        }
+        ceiling_scopes
+            .iter()
+            .any(|grant| exact_net_scope_covers(grant, scope))
+    })
+}
+
+fn exact_net_scope_covers(grant: &str, requested: &str) -> bool {
+    fn split(scope: &str) -> (&str, Option<u16>) {
+        if let Some(rest) = scope.strip_prefix('[') {
+            if let Some((host, after)) = rest.split_once(']') {
+                return (
+                    host,
+                    after.strip_prefix(':').and_then(|port| port.parse().ok()),
+                );
+            }
+        }
+        match scope.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') => match port.parse() {
+                Ok(port) => (host, Some(port)),
+                Err(_) => (scope, None),
+            },
+            _ => (scope, None),
+        }
+    }
+    let (grant_host, grant_port) = split(grant);
+    let (requested_host, requested_port) = split(requested);
+    !grant_host.starts_with("*.")
+        && !requested_host.starts_with("*.")
+        && grant_host == requested_host
+        && grant_port.is_none_or(|port| Some(port) == requested_port)
+}
+
 struct ReplayOps {
     daemon: Arc<Daemon>,
     depth: usize,
     overlay: Overlay,
     cand_name: String,
     override_cand: Option<CandidateData>,
+    mode: HostMode,
+    ceiling: Capabilities,
     handle: tokio::runtime::Handle,
 }
 
@@ -1848,6 +1953,15 @@ impl HostOps for ReplayOps {
                 _ => return Err(format!("no tool named '{name}'")),
             }
         };
+        let nested_caps = caps.bind(&input).map_err(|error| error.to_string())?;
+        if self.mode == HostMode::ReplayLimited
+            && (!self.ceiling.covers(&nested_caps)
+                || !nested_private_network_scopes_within_ceiling(&self.ceiling, &nested_caps))
+        {
+            return Err(format!(
+                "nested Tool '{name}' exceeds the approved ReplayLimited capability scope"
+            ));
+        }
         let (depth, overlay, cand_name, cand) = (
             self.depth,
             self.overlay.clone(),
@@ -1867,7 +1981,7 @@ impl HostOps for ReplayOps {
                     cand.as_ref(),
                     depth,
                     overlay,
-                    HostMode::Replay,
+                    self.mode,
                 )
                 .await
         })
