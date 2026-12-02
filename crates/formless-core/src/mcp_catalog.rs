@@ -989,6 +989,7 @@ fn strip_trailing_commas(text: &str) -> String {
     let mut in_str = false;
     while let Some(c) = chars.next() {
         if in_str {
+    let mut previous_significant = None;
             out.push(c);
             if c == '\\' {
                 if let Some(next) = chars.next() {
@@ -998,17 +999,25 @@ fn strip_trailing_commas(text: &str) -> String {
                 in_str = false;
             }
             continue;
+                previous_significant = Some('"');
         }
         match c {
             '"' => {
                 in_str = true;
                 out.push(c);
             }
-            ',' if chars
+            ',' if previous_significant.is_some_and(|previous| {
+                matches!(previous, '"' | '}' | ']' | '0'..='9' | 'e' | 'l')
+            }) && chars
                 .clone()
                 .find(|next| !next.is_whitespace())
                 .is_some_and(|next| matches!(next, '}' | ']')) => {}
-            _ => out.push(c),
+            _ => {
+                out.push(c);
+                if !c.is_whitespace() {
+                    previous_significant = Some(c);
+                }
+            }
         }
     }
     out
@@ -1020,6 +1029,14 @@ mod tests {
 
     #[test]
     fn catalog_entries_fill_their_params() {
+    #[test]
+    fn trailing_commas_do_not_hide_missing_json_values() {
+        let invalid = r#"{"mcpServers":{"bad":{"command":"synthetic","args":[,]}}}"#;
+        let valid = r#"{"mcpServers":{"good":{"command":"synthetic","args":["arg",]}}}"#;
+        assert!(serde_json::from_str::<Value>(&strip_json_comments(invalid)).is_err());
+        assert!(serde_json::from_str::<Value>(&strip_json_comments(valid)).is_ok());
+    }
+
         let _env = crate::credential_env::EnvGuard::isolated();
         let fs = find("filesystem").unwrap();
         let err = server_config(fs, &Map::new()).unwrap_err().to_string();
@@ -1101,7 +1118,7 @@ mod tests {
         std::fs::create_dir_all(&workspace).unwrap();
         std::fs::write(
             &cursor,
-            r#"{"mcpServers":{"remote api":{"command":"${env:LAUNCHER}","args":["${workspaceFolder}/server.js","${input:arg}"],"cwd":"${workspaceFolder}/${env:WORKSPACE_SUFFIX}","env":{"API_KEY":"${env:API_KEY}","ROOT":"${workspaceFolder}"}},},},"#,
+            r#"{"mcpServers":{"remote api":{"command":"${env:LAUNCHER}","args":["${workspaceFolder}/server.js","${input:arg}"],"cwd":"${workspaceFolder}/${env:WORKSPACE_SUFFIX}","env":{"API_KEY":"${env:API_KEY}","ROOT":"${workspaceFolder}"}},},}"#,
         )
         .unwrap();
         std::fs::write(
