@@ -90,7 +90,7 @@ An isolated set of Formless configuration, data, and daemon state selected with 
 _Avoid_: Account, workspace
 
 **Skill**:
-A named, reusable instruction document loaded into a Session, with optional supporting files. Large bodies are previewed in context and remain available through an artifact; repeated loads in the same Session and Run are summarized and counted separately. Skills guide the agent; they do not grant Capabilities.
+A named, reusable instruction document loaded into a Session, with optional supporting files. Large bodies are previewed in context and remain available through an artifact; repeated loads in the same transcript within a Session and Run are summarized and counted separately. A sub-agent transcript receives its own first-load body. Skills guide the agent; they do not grant Capabilities.
 _Avoid_: Tool, plugin
 
 **MCP Server**:

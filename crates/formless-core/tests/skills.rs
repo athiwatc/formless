@@ -1186,7 +1186,7 @@ fn auto_skills_are_measured_and_retired() {
         let run = store.create_run(&session).unwrap();
         store.set_run_status(&run, status).unwrap();
         store
-            .record_skill_load("bad-skill", &session, &run)
+            .record_skill_load("bad-skill", &session, &run, "")
             .unwrap();
         assert!(store.run_loaded_skill(&run).unwrap());
     }
@@ -1283,7 +1283,7 @@ fn auto_skill_retirement_judges_finished_runs_and_counts_followups_as_failures()
             if status != "running" {
                 store.set_run_status(&run, status).unwrap();
             }
-            store.record_skill_load(name, &session, &run).unwrap();
+            store.record_skill_load(name, &session, &run, "").unwrap();
             if corrective_followup {
                 store.mark_last_run_followup(&session, "corrected").unwrap();
             }

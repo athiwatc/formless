@@ -2845,9 +2845,11 @@ Tools fill capability gaps; skills say how to use them well.
   to 32 paths and 1,024 serialized characters each; omitted entries set
   `files_truncated` or `scripts_truncated`. Loading a skill more than once in
   the same Session and Run returns an `already_loaded` stub with its name and
-  version before the bounded file list; `loads` includes every load and
-  `repeated_loads` counts loads after the first for that skill in that Session
-  and Run.
+  version before the bounded file list. Repeat detection is scoped to the
+  transcript within a Session and Run, so a sub-agent's separate transcript
+  receives its own first-load body; later loads in that transcript return the
+  stub. `loads` includes every load and `repeated_loads` counts loads after the
+  first for that skill in each transcript.
 - **Progressive disclosure:** only enabled skills' `name: description`
   lines go into the system prompt, as a sorted "Skills" block that is part
   of the per-Session prompt snapshot (§11), so installing or enabling a

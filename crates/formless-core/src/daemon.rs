@@ -3737,7 +3737,7 @@ impl Daemon {
                             &note,
                             Some(json!({"tool_data":true,"data_origins":origins}).to_string()),
                         )?;
-                        st.record_skill_load(&name, &session_id, "")?;
+                        st.record_skill_load(&name, &session_id, "", "")?;
                         Ok(msg)
                     })
                 })?;
@@ -8877,7 +8877,7 @@ impl Daemon {
                         )
                     } else {
                         this.dispatch_call_correction(
-                            &sid, &rid, &tc, &cfg2, &flag, &tok, &denied, 0,
+                            &sid, &rid, &tc, &cfg2, &flag, &tok, &denied, 0, None,
                         )
                         .await
                     };
@@ -9701,6 +9701,7 @@ impl Daemon {
                 cancel,
                 denied,
                 agent_depth,
+                None,
             )
             .await;
         (text, failed)
@@ -9717,6 +9718,7 @@ impl Daemon {
         cancel: &CancellationToken,
         denied: &HashMap<String, bool>,
         agent_depth: usize,
+        transcript_id: Option<&str>,
     ) -> (String, bool, Option<CorrectionClass>) {
         CALL_CORRECTION
             .scope(std::cell::Cell::new(None), async {
@@ -9731,6 +9733,7 @@ impl Daemon {
                             cancel,
                             denied,
                             agent_depth,
+                            transcript_id,
                         ))
                         .await;
                         (
@@ -9755,6 +9758,7 @@ impl Daemon {
         cancel: &CancellationToken,
         denied: &HashMap<String, bool>,
         agent_depth: usize,
+        transcript_id: Option<&str>,
     ) -> String {
         if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
             return call_failed("error: interrupted".into());
@@ -9923,10 +9927,12 @@ impl Daemon {
                 self.agent_add_mcp_server(session_id, run_id, &args, cancel)
                     .await
             }
-            toolreg::LOAD_SKILL => match self.load_skill_impl(session_id, run_id, &args, cfg) {
-                Ok(text) => text,
-                Err(e) => call_failed(format!("error: load_skill failed: {e}")),
-            },
+            toolreg::LOAD_SKILL => {
+                match self.load_skill_impl(session_id, run_id, transcript_id, &args, cfg) {
+                    Ok(text) => text,
+                    Err(e) => call_failed(format!("error: load_skill failed: {e}")),
+                }
+            }
             toolreg::READ_METRICS => match self.read_metrics_impl(&args) {
                 Ok(v) => v.to_string(),
                 Err(e) => call_failed(format!("error: read_metrics failed: {e}")),
@@ -10613,6 +10619,7 @@ impl Daemon {
             &cancel,
             &denied,
             0,
+            None,
         )
         .await
     }
@@ -12193,6 +12200,7 @@ impl Daemon {
                                 cancel,
                                 &denied,
                                 agent_depth,
+                                Some(&sub_id),
                             )
                             .await;
                         let (source, origins) = self.with_store(|st| {
@@ -14576,6 +14584,7 @@ impl Daemon {
         &self,
         session_id: &str,
         run_id: &str,
+        transcript_id: Option<&str>,
         args: &Value,
         cfg: &Config,
     ) -> Result<String> {
@@ -14606,7 +14615,9 @@ impl Daemon {
 
         let name = args["name"].as_str().context("name required")?;
         let payload = self.skill_load_payload(name)?;
-        let repeated = self.with_store(|st| st.record_skill_load(name, session_id, run_id))?;
+        let repeated = self.with_store(|st| {
+            st.record_skill_load(name, session_id, run_id, transcript_id.unwrap_or_default())
+        })?;
         const MAX_FILE_NAMES: usize = 32;
         const MAX_FILE_LIST_CHARS: usize = 1024;
         let bounded_paths = |value: Option<&Value>| {
@@ -19474,19 +19485,19 @@ mod skill_load_fresh_run_tests {
 
         let first: Value = serde_json::from_str(
             &daemon
-                .load_skill_impl(&session, &first_run, &args, &cfg)
+                .load_skill_impl(&session, &first_run, None, &args, &cfg)
                 .unwrap(),
         )
         .unwrap();
         let repeated: Value = serde_json::from_str(
             &daemon
-                .load_skill_impl(&session, &first_run, &args, &cfg)
+                .load_skill_impl(&session, &first_run, None, &args, &cfg)
                 .unwrap(),
         )
         .unwrap();
         let next: Value = serde_json::from_str(
             &daemon
-                .load_skill_impl(&session, &fresh_run, &args, &cfg)
+                .load_skill_impl(&session, &fresh_run, None, &args, &cfg)
                 .unwrap(),
         )
         .unwrap();
