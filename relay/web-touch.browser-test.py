@@ -133,7 +133,7 @@ try:
         check(mobile.evaluate('document.activeElement.id') == "menu-btn", "Escape returns focus to the drawer trigger")
 
         selectors = {
-            "menu icon": "#menu-btn", "activity icon": "#notes-btn", "small button": "#touch-small",
+            "menu icon": "#menu-btn", "activity icon": "#notes-btn", "status model": "#status-model", "small button": "#touch-small",
             "tab": '#tabs button[data-view="chat"]', "chip": "#touch-chip", "theme select": "#theme",
             "checkbox": "#touch-checkbox", "summary": "#touch-summary", "link": "#touch-link",
             "search result": "#touch-hit", "composer suggestion": "#touch-suggestion",

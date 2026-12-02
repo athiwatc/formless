@@ -964,6 +964,7 @@ mark.find { background: var(--accent-soft); color: inherit; border-radius: 0.187
   :where(.hit, .compose-popup li, .modal .picker-list li) { min-inline-size: 2.75rem; min-block-size: 2.75rem; }
   .table tbody tr > td { padding-block: 1rem; }
   .msg:has(> .msg-menu) { padding-top: 2.75rem; }
+  #status-model { min-width: 2.75rem; min-height: 2.75rem; }
 }
 @media (hover: none) {
   .copy { opacity: 1; }
