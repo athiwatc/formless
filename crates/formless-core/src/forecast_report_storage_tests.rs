@@ -536,7 +536,7 @@ fn legacy_usage(st: &Store, run_id: &str, cfg: &Config) -> Result<(Option<f64>, 
         }
         cached += cache.max(0) as u64;
         cost = cost
-            .zip(cfg.cost_of_known(&p, &m, input, output, cache, write, reported, unknown))
+            .zip(cfg.cost_of_known_physical(&p, &m, input, output, cache, write, reported, unknown))
             .map(|(a, b)| a + b);
     }
     Ok((cost.filter(|_| any), peak, cached))

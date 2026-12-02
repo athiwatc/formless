@@ -4406,6 +4406,19 @@ fn doctor_auto_routing_ignores_all_time_counters_and_matches_the_live_selector()
     assert!(lines.contains("historical-fast: 0 samples"), "{lines}");
 }
 
+fn doctor_model_alias_problem(
+    name: &str,
+    provider: &formless_core::config::ProviderCfg,
+    listed_models: &[String],
+) -> Option<Problem> {
+    let error = provider.validate_aliases(listed_models).err()?;
+    Some(Problem {
+        what: format!("provider {name:?} has invalid model aliases: {error:#}"),
+        next: Some("edit provider.aliases in config.toml".into()),
+        fix: None,
+    })
+}
+
 fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
     // `quiet`: only the problems (for --json and bug reports).
     macro_rules! say {
@@ -4443,6 +4456,15 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
         say!("keychain:   unavailable: file-only fallback in use (0600 files in the config dir)");
     }
     let cfg = Config::load(&paths)?;
+    for (name, provider) in std::iter::once(("default", &cfg.provider)).chain(
+        cfg.providers
+            .iter()
+            .map(|(name, provider)| (name.as_str(), provider)),
+    ) {
+        if let Some(problem) = doctor_model_alias_problem(name, provider, &[]) {
+            problems.push(problem);
+        }
+    }
     for (name, role) in &cfg.roles {
         if cfg.provider_cfg(role.provider.as_deref()).is_err() {
             problems.push(Problem {
@@ -4770,6 +4792,15 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
             (Some(probe_model), Ok(credential)) => {
                 match probe_blocking(&cfg.provider, credential, &probe_model) {
                     Ok(r) => {
+                        if cfg.provider.validate_aliases(&[]).is_ok() {
+                            if let Some(problem) = doctor_model_alias_problem(
+                                formless_core::config::DEFAULT_PROVIDER,
+                                &cfg.provider,
+                                &r.models,
+                            ) {
+                                problems.push(problem);
+                            }
+                        }
                         say!(
                             "probe:      models={} streaming={} tool_calling={} prompt_fallback={}",
                             r.models.len(),
