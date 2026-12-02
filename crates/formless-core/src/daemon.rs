@@ -3654,11 +3654,6 @@ impl Daemon {
                         "no skill named '{name}'"
                     ))));
                 }
-                if enabled {
-                    self.with_store(|st| {
-                        st.clear_session_revocation(&format!("skill:disabled:{name}"))
-                    })?;
-                }
                 let action = if enabled {
                     "skill.enable"
                 } else {
@@ -4832,11 +4827,11 @@ impl Daemon {
                     if edited || disabled {
                         let note = match (edited, disabled) {
                             (true, true) => format!(
-                                "The user edited and disabled memory [{}]. Disregard the old version and stop following it.",
+                                "The user edited and disabled memory [{}]. Disregard the old version; if the current text appears after a natural prompt refresh when enabled, it may be followed.",
                                 m.id
                             ),
                             (true, false) => format!(
-                                "The user edited memory [{}]. Disregard the old version and stop following it.",
+                                "The user edited memory [{}]. Disregard the old version; if the current text appears after a natural prompt refresh when enabled, it may be followed.",
                                 m.id
                             ),
                             (false, true) => format!(
@@ -4854,10 +4849,6 @@ impl Daemon {
                         };
                         sessions_notified =
                             Some(self.append_revocation_note(&sessions, &item_key, &note)?);
-                    } else if enabled == Some(true) {
-                        self.with_store(|st| {
-                            st.clear_session_revocation(&format!("memory:disabled:{}", m.id))
-                        })?;
                     }
                 }
                 let _ = self.with_store(|st| st.audit("user", "memory.upsert", &m.id));

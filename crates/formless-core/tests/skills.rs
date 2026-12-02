@@ -1297,6 +1297,12 @@ async fn reenabled_memory_clears_only_disabled_guidance_revocations() {
         },
         Request::UpsertMemory {
             id: Some(edited.id.clone()),
+            text: None,
+            scope: None,
+            enabled: Some(false),
+        },
+        Request::UpsertMemory {
+            id: Some(edited.id.clone()),
             text: Some("Latest edited guidance.".into()),
             scope: None,
             enabled: Some(true),
@@ -1325,14 +1331,39 @@ async fn reenabled_memory_clears_only_disabled_guidance_revocations() {
     assert!(system.contains(&frozen));
     assert!(system.contains(&format!("memory [{}]", edited.id)));
     assert!(system.contains("Disregard the old version"));
+    assert!(system.contains("if the current text appears after a natural prompt refresh when enabled, it may be followed."));
     assert!(
         !system.contains(&format!("The user disabled memory [{}]", reenabled.id)),
         "explicit re-enable should remove only the disable overlay"
     );
     assert!(
+        !system.contains(&format!("The user disabled memory [{}]", edited.id)),
+        "editing and re-enabling together should clear the prior disable overlay"
+    );
+    assert!(
         !system.contains("Current stable guidance. Disregard it"),
         "the re-enabled current guidance must not retain its disabled notice"
     );
+}
+
+#[test]
+fn skill_reenable_clears_disable_overlay_through_shared_store_mutation() {
+    let (_fixture, paths) = temp_paths("skill-reenable-overlay");
+    let store = Store::open(&paths.db_file()).unwrap();
+    let src = paths.data_dir.join("src/reviewed-skill");
+    write_skill(&src, "reviewed-skill", "Reviewed skill guidance.");
+    install(&paths, &store, src.to_str().unwrap(), None, None, "user").unwrap();
+    let session = store.create_session(None).unwrap();
+    store
+        .add_session_revocation(
+            &session.id,
+            "skill:disabled:reviewed-skill",
+            "The user disabled skill reviewed-skill.",
+        )
+        .unwrap();
+
+    assert!(store.set_skill_enabled("reviewed-skill", true).unwrap());
+    assert!(store.session_revocations(&session.id).unwrap().is_empty());
 }
 
 #[test]

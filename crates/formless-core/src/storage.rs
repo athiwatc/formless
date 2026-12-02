@@ -7662,11 +7662,15 @@ impl Store {
 
     /// Enabling also restores a retired skill.
     pub fn set_skill_enabled(&self, name: &str, enabled: bool) -> Result<bool> {
-        Ok(self.ex(
+        let updated = self.ex(
             "UPDATE skills SET enabled=?2, retired=CASE WHEN ?2 THEN 0 ELSE retired END,
                retire_reason=CASE WHEN ?2 THEN NULL ELSE retire_reason END, updated_at=?3 WHERE name=?1",
             params![name, enabled, now()],
-        )? > 0)
+        )? > 0;
+        if updated && enabled {
+            self.clear_session_revocation(&format!("skill:disabled:{name}"))?;
+        }
+        Ok(updated)
     }
 
     /// Record a skill load. An empty Run ID represents a manual load.
@@ -7949,6 +7953,9 @@ impl Store {
                     now()
                 ],
             )?;
+            if enabled == Some(true) {
+                st.clear_session_revocation(&format!("memory:disabled:{id}"))?;
+            }
             st.get_memory(id)
         })
     }
