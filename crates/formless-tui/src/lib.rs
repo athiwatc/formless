@@ -7405,14 +7405,16 @@ impl App {
             return;
         }
         let text = self.input.expanded();
-        if !text.trim().is_empty()
-            && (!text.starts_with('/') || self.input.is_literal())
+        let has_input = !text.trim().is_empty();
+        let is_slash_command = !self.input.is_literal() && text.trim().starts_with('/');
+        if has_input
+            && !is_slash_command
             && !matches!(self.bulk.as_ref(), Some((BulkAction::Forget { .. }, _)))
         {
             self.invalidate_forget();
         }
-        if !text.trim().is_empty()
-            && (!text.starts_with('/') || self.input.is_literal())
+        if has_input
+            && !is_slash_command
             && !self.running()
             && self.current.is_some()
             && Config::load(&self.paths).is_ok_and(|c| c.limits.forecast_confirm_usd.is_some())
@@ -21131,6 +21133,29 @@ mod tests {
             sent.try_recv().is_err(),
             "confirmation must not re-list memories"
         );
+    }
+
+    #[test]
+    fn leading_space_forget_command_confirms_through_submitted_input() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        reply_with_memories(
+            &mut app,
+            &sent,
+            &reply,
+            vec![memory_fixture("listed", "marker note")],
+        );
+        app.input.set(" /forget marker");
+        app.submit_chat(false);
+
+        let deletion: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(deletion.request, Request::DeleteMemory { id } if id == "listed"));
+        assert!(sent.try_recv().is_err());
     }
 
     #[test]
