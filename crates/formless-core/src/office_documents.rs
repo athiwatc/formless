@@ -66,6 +66,7 @@ fn extract_xml_text(xml: &str, format: Format) -> Result<String> {
     let mut declaration_seen = false;
     let mut word_text = false;
     let mut paragraph_depth = 0usize;
+    let mut odt_ignored_depth = 0usize;
     let mut word_table_depth = 0usize;
     while cursor < xml.len() {
         let tag_start = xml[cursor..]
@@ -85,7 +86,7 @@ fn extract_xml_text(xml: &str, format: Format) -> Result<String> {
                 {
                     bail!("Office document XML contains text outside its root element");
                 }
-            } else if capture_text(format, word_text, paragraph_depth) {
+            } else if capture_text(format, word_text, paragraph_depth, odt_ignored_depth) {
                 append_limited(&mut output, &decoded)?;
             }
         }
@@ -118,7 +119,7 @@ fn extract_xml_text(xml: &str, format: Format) -> Result<String> {
                 })?;
             let content = &xml[content_start..end];
             validate_xml_chars(content)?;
-            if capture_text(format, word_text, paragraph_depth) {
+            if capture_text(format, word_text, paragraph_depth, odt_ignored_depth) {
                 append_limited(&mut output, content)?;
             }
             cursor = end + 3;
@@ -156,7 +157,12 @@ fn extract_xml_text(xml: &str, format: Format) -> Result<String> {
                 Format::OpenDocument => match local_name {
                     "p" | "h" => {
                         paragraph_depth = paragraph_depth.saturating_sub(1);
-                        separate_paragraph(&mut output);
+                        if odt_ignored_depth == 0 {
+                            separate_paragraph(&mut output);
+                        }
+                    }
+                    "annotation" | "deletion" => {
+                        odt_ignored_depth = odt_ignored_depth.saturating_sub(1);
                     }
                     _ => {}
                 },
@@ -184,6 +190,7 @@ fn extract_xml_text(xml: &str, format: Format) -> Result<String> {
                 },
                 Format::OpenDocument => match local_name {
                     "p" | "h" if !self_closing => paragraph_depth += 1,
+                    "annotation" | "deletion" if !self_closing => odt_ignored_depth += 1,
                     "s" if paragraph_depth > 0 => {
                         let count = attribute(raw_tag, "c")
                             .and_then(|value| value.parse::<usize>().ok())
@@ -207,10 +214,15 @@ fn extract_xml_text(xml: &str, format: Format) -> Result<String> {
     Ok(output.trim_matches('\n').to_string())
 }
 
-fn capture_text(format: Format, word_text: bool, paragraph_depth: usize) -> bool {
+fn capture_text(
+    format: Format,
+    word_text: bool,
+    paragraph_depth: usize,
+    odt_ignored_depth: usize,
+) -> bool {
     match format {
         Format::Word => word_text,
-        Format::OpenDocument => paragraph_depth > 0,
+        Format::OpenDocument => paragraph_depth > 0 && odt_ignored_depth == 0,
     }
 }
 
@@ -510,6 +522,18 @@ mod tests {
         assert_eq!(
             extract("fixture.odt", &bytes).unwrap().as_deref(),
             Some("Title\nHello world  again\tthere")
+        );
+    }
+
+    #[test]
+    fn odt_annotations_and_tracked_deletions_are_not_main_text() {
+        let bytes = package(
+            "content.xml",
+            r#"<office:document-content><text:p>Keep <text:span>this</text:span></text:p><office:annotation><text:p>comment noise</text:p></office:annotation><text:tracked-changes><text:changed-region><text:deletion><text:p>deleted noise</text:p></text:deletion></text:changed-region></text:tracked-changes><text:p>and this</text:p></office:document-content>"#,
+        );
+        assert_eq!(
+            extract("fixture.odt", &bytes).unwrap().as_deref(),
+            Some("Keep this\nand this")
         );
     }
 
