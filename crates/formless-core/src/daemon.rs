@@ -13471,7 +13471,11 @@ impl Daemon {
         let name = cap_name(&full_name, 120);
         // What the bytes are, not what the client or the name claims (#855).
         let claimed = mime.filter(|m| !m.is_empty());
-        let mime = resolve_mime(claimed.as_deref(), &name, head);
+        let mime = if part.is_some() && head.len() < len {
+            resolve_mime_probe(claimed.as_deref(), &name, head)
+        } else {
+            resolve_mime(claimed.as_deref(), &name, head)
+        };
         let dir = self.paths.data_dir.join("artifacts");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}-{name}", uuid::Uuid::new_v4().simple()));
@@ -19521,6 +19525,26 @@ fn audio_format_claim(mime: &str) -> bool {
 }
 
 pub fn resolve_mime(claimed: Option<&str>, name: &str, bytes: &[u8]) -> String {
+    resolve_mime_inner(claimed, name, bytes, false)
+}
+
+fn resolve_mime_probe(claimed: Option<&str>, name: &str, bytes: &[u8]) -> String {
+    resolve_mime_inner(claimed, name, bytes, true)
+}
+
+fn resolve_mime_inner(
+    claimed: Option<&str>,
+    name: &str,
+    bytes: &[u8],
+    allow_truncated_text: bool,
+) -> String {
+    let text_content = |bytes: &[u8]| {
+        if allow_truncated_text {
+            is_text_content_prefix(bytes)
+        } else {
+            is_text_content(bytes)
+        }
+    };
     let guessed = guess_mime(name);
     let said = claimed.unwrap_or(guessed);
     if office_document_mime(guessed) || office_document_mime(said) {
@@ -19533,7 +19557,7 @@ pub fn resolve_mime(claimed: Option<&str>, name: &str, bytes: &[u8]) -> String {
             office_mime.to_string()
         } else if let Some(real) = sniff_mime(bytes) {
             real.to_string()
-        } else if is_text_content(bytes) {
+        } else if text_content(bytes) {
             "text/plain".into()
         } else {
             "application/octet-stream".into()
@@ -19546,21 +19570,21 @@ pub fn resolve_mime(claimed: Option<&str>, name: &str, bytes: &[u8]) -> String {
         return real.to_string();
     }
     if is_raster_image(said) || said == "application/pdf" || audio_format_claim(said) {
-        return if is_text_content(bytes) {
+        return if text_content(bytes) {
             "text/plain".into()
         } else {
             "application/octet-stream".into()
         };
     }
     if said == "application/octet-stream" {
-        return if is_text_content(bytes) {
+        return if text_content(bytes) {
             "text/plain".into()
         } else {
             said.to_string()
         };
     }
     if said.starts_with("text/") || matches!(said, "application/json" | "application/xml") {
-        return if is_text_content(bytes) {
+        return if text_content(bytes) {
             said.to_string()
         } else {
             "application/octet-stream".into()
@@ -19585,9 +19609,21 @@ fn is_zip_container(bytes: &[u8]) -> bool {
 }
 
 fn is_text_content(bytes: &[u8]) -> bool {
-    let Some(text) = std::str::from_utf8(bytes).ok() else {
-        return false;
+    std::str::from_utf8(bytes).is_ok_and(|text| is_text_content_str(text, false))
+}
+
+fn is_text_content_prefix(bytes: &[u8]) -> bool {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) if error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap()
+        }
+        Err(_) => return false,
     };
+    is_text_content_str(text, true)
+}
+
+fn is_text_content_str(text: &str, allow_truncated_escape: bool) -> bool {
     let mut chars = text.chars();
     while let Some(ch) = chars.next() {
         if !ch.is_control() {
@@ -19596,8 +19632,13 @@ fn is_text_content(bytes: &[u8]) -> bool {
         if matches!(ch, '\n' | '\r' | '\t') {
             continue;
         }
-        if ch != '\u{1b}' || chars.next() != Some('[') {
+        if ch != '\u{1b}' {
             return false;
+        }
+        match chars.next() {
+            Some('[') => {}
+            None if allow_truncated_escape => return true,
+            _ => return false,
         }
         let mut final_byte = false;
         for parameter in chars.by_ref() {
@@ -19609,7 +19650,7 @@ fn is_text_content(bytes: &[u8]) -> bool {
                 return false;
             }
         }
-        if !final_byte {
+        if !final_byte && !allow_truncated_escape {
             return false;
         }
     }

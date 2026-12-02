@@ -1241,3 +1241,29 @@ fn ansi_colored_model_text_artifacts_remain_readable() {
     .unwrap();
     assert_eq!(result["text"], text);
 }
+
+#[test]
+fn chunked_probe_does_not_make_malformed_full_artifact_readable() {
+    use base64::Engine;
+
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let mut bytes = vec![b'x'; 4095];
+    bytes.extend_from_slice(&[0xe2, b'(', 0xa1]);
+    let started = f
+        .daemon()
+        .attach_begin(&f.session, "malformed.log", bytes.len() as u64, None)
+        .unwrap();
+    let upload_id = started["upload_id"].as_str().unwrap();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    f.daemon().attach_chunk(upload_id, 0, &encoded).unwrap();
+    let attached = f.daemon().attach_finish(upload_id).unwrap();
+    assert_eq!(attached["mime"], "text/plain");
+    assert!(attached.get("warning").is_none());
+
+    let error = f
+        .daemon()
+        .read_artifact_impl(&f.session, &json!({"id":attached["id"]}))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("only the attachment name and size"));
+}
