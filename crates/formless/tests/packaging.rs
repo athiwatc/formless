@@ -417,11 +417,11 @@ fn install_script_is_atomic_and_preflights() {
 
     let release = dir.join("releases/v0.9.0");
     std::fs::create_dir_all(&release).unwrap();
-    let make_asset = |target: &str| {
+    let make_asset_with_binary = |target: &str, binary: &str| {
         let archive_dir = format!("formless-v0.9.0-{target}");
         let pkg = dir.join("build").join(&archive_dir);
         std::fs::create_dir_all(&pkg).unwrap();
-        std::fs::write(pkg.join("formless"), "#!/bin/sh\necho new\n").unwrap();
+        std::fs::write(pkg.join("formless"), binary).unwrap();
         std::fs::write(pkg.join("formless.1"), ".TH FORMLESS 1\n").unwrap();
         let asset = format!("{archive_dir}.tar.gz");
         assert!(std::process::Command::new("tar")
@@ -441,8 +441,14 @@ fn install_script_is_atomic_and_preflights() {
         std::fs::write(release.join(format!("{asset}.sha256")), &sum.stdout).unwrap();
         asset
     };
+    let make_asset = |target: &str| make_asset_with_binary(target, "#!/bin/sh\necho new\n");
     let asset = make_asset("test-target");
     make_asset("aarch64-unknown-linux-gnu");
+    make_asset("aarch64-apple-darwin");
+    make_asset_with_binary(
+        "broken-target",
+        "#!/bin/sh\n[ \"$1\" = --version ] && exit 126\nexit 0\n",
+    );
 
     let prefix = dir.join("prefix");
     std::fs::create_dir_all(prefix.join("bin")).unwrap();
@@ -514,6 +520,47 @@ fn install_script_is_atomic_and_preflights() {
     let mode = std::fs::metadata(&target).unwrap().permissions().mode();
     assert_eq!(mode & 0o111, 0o111, "executable");
 
+    let platform_path = |name: &str, uname: &str, overrides: &[(&str, &str)]| {
+        let path = dir.join(name);
+        std::fs::create_dir_all(&path).unwrap();
+        for entry in std::fs::read_dir(&bin).unwrap() {
+            let entry = entry.unwrap();
+            let tool = entry.file_name();
+            if tool == "uname" || overrides.iter().any(|(name, _)| tool == *name) {
+                continue;
+            }
+            symlink(entry.path(), path.join(tool)).unwrap();
+        }
+        for (tool, script) in std::iter::once(("uname", uname)).chain(overrides.iter().copied()) {
+            let executable = path.join(tool);
+            std::fs::write(&executable, script).unwrap();
+            std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        path
+    };
+    let darwin_path = platform_path(
+        "darwin-path",
+        "#!/bin/sh\ncase \"$1\" in -s) echo Darwin;; -m) echo x86_64;; esac\n",
+        &[(
+            "sysctl",
+            "#!/bin/sh\n[ \"$1\" = -in ] && [ \"$2\" = sysctl.proc_translated ] && echo 1\n",
+        )],
+    );
+    let rosetta_prefix = dir.join("prefix-rosetta");
+    let out = install(
+        &[
+            ("FORMLESS_TARGET", ""),
+            ("FORMLESS_VERSION", "v0.9.0"),
+            ("PATH", darwin_path.to_str().unwrap()),
+        ],
+        Some(&rosetta_prefix),
+    );
+    assert!(out.status.success(), "Rosetta platform selection: {out:?}");
+    assert_eq!(
+        std::fs::read_to_string(rosetta_prefix.join("bin/formless")).unwrap(),
+        "#!/bin/sh\necho new\n"
+    );
+
     for target in ["Linux/aarch64", "Linux/arm64"] {
         let prefix = dir.join(format!("prefix-{}", target.replace('/', "-")));
         let out = install(
@@ -526,6 +573,57 @@ fn install_script_is_atomic_and_preflights() {
             "#!/bin/sh\necho new\n"
         );
     }
+
+    let curl_marker = dir.join("musl-curl-called");
+    let musl_path = platform_path(
+        "musl-path",
+        "#!/bin/sh\ncase \"$1\" in -s) echo Linux;; -m) echo x86_64;; esac\n",
+        &[
+            (
+                "ldd",
+                "#!/bin/sh\n[ \"$1\" = --version ] || exit 1\necho 'musl libc (x86_64)'\n",
+            ),
+            (
+                "curl",
+                "#!/bin/sh\necho called >> \"$CURL_MARKER\"\nexit 91\n",
+            ),
+        ],
+    );
+    let musl_prefix = dir.join("prefix-musl");
+    let out = install(
+        &[
+            ("FORMLESS_TARGET", ""),
+            ("FORMLESS_VERSION", "v0.9.0"),
+            ("PATH", musl_path.to_str().unwrap()),
+            ("CURL_MARKER", curl_marker.to_str().unwrap()),
+        ],
+        Some(&musl_prefix),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr.contains("musl libc"), "{out:?}");
+    assert!(stderr.contains("FORMLESS_FROM_SOURCE=1"), "{out:?}");
+    assert!(
+        !curl_marker.exists(),
+        "musl must be detected before download"
+    );
+    assert!(!musl_prefix.join("bin/formless").exists());
+
+    let broken_prefix = dir.join("prefix-broken");
+    let out = install(
+        &[
+            ("FORMLESS_TARGET", "broken-target"),
+            ("FORMLESS_VERSION", "v0.9.0"),
+        ],
+        Some(&broken_prefix),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr.contains("architecture or libc"), "{out:?}");
+    assert!(
+        !String::from_utf8_lossy(&out.stdout).contains("installed:"),
+        "{out:?}"
+    );
 
     // No HOME and no PREFIX: a clear error, not an unbound variable.
     let out = std::process::Command::new(sh())

@@ -230,6 +230,27 @@ else
 fi
 
 os="$(uname -s)"; arch="$(uname -m)"
+if [ "$os" = Darwin ] && [ "$arch" = x86_64 ] && command -v sysctl >/dev/null 2>&1; then
+  translated="$(sysctl -in sysctl.proc_translated 2>/dev/null || true)"
+  [ "$translated" != 1 ] || arch=arm64
+fi
+if [ "$os" = Linux ]; then
+  musl_loader=""
+  for loader in /lib/ld-musl-*.so.1 /lib64/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do
+    if [ -e "$loader" ]; then
+      musl_loader="$loader"
+      break
+    fi
+  done
+  if [ -n "$musl_loader" ]; then
+    die "musl libc is not supported by prebuilt releases; build from source with FORMLESS_FROM_SOURCE=1 (requires Rust/cargo and a C compiler/linker; see README.md source-build requirements)"
+  elif command -v ldd >/dev/null 2>&1; then
+    ldd_version="$(ldd --version 2>&1 || true)"
+    case "$ldd_version" in
+      *musl*) die "musl libc is not supported by prebuilt releases; build from source with FORMLESS_FROM_SOURCE=1 (requires Rust/cargo and a C compiler/linker; see README.md source-build requirements)" ;;
+    esac
+  fi
+fi
 case "${FORMLESS_TARGET:-$os/$arch}" in
   Darwin/arm64) target="aarch64-apple-darwin" ;;
   Darwin/x86_64) target="x86_64-apple-darwin" ;;
@@ -275,6 +296,9 @@ fetch "$RELEASES/$version/$asset.sha256" "$tmp/$asset.sha256" || die "could not 
 (cd "$tmp" && check_sum "$asset.sha256") || die "checksum mismatch for $asset; nothing was installed"
 tar -xzf "$tmp/$asset" -C "$tmp"
 install_file "$tmp/formless-$version-$target/formless" "$PREFIX/bin/formless" 755
+if ! "$PREFIX/bin/formless" --version >/dev/null 2>&1; then
+  die "installed binary could not run; the release may not match this system's architecture or libc (build from source with FORMLESS_FROM_SOURCE=1)"
+fi
 if [ -f "$tmp/formless-$version-$target/formless.1" ]; then
   install_optional_man_page "$tmp/formless-$version-$target/formless.1"
 fi
