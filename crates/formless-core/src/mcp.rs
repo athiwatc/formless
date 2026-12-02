@@ -8,6 +8,7 @@ use formless_runtime::process_group::SupervisedChild;
 use formless_runtime::LockExt as _;
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::process::ExitStatus;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -663,18 +664,31 @@ impl Connection {
     }
 
     /// Close stdio and stop the server's process tree.
-    pub async fn stop(&self) {
+    pub async fn stop(&self) -> Option<ExitStatus> {
         self.alive.store(false, Ordering::SeqCst);
         match &self.io {
             Io::Stdio { stdin, child } => {
-                drop(stdin.lock().await.take());
+                let stdin_closed = match tokio::time::timeout(MCP_STOP_GRACE, stdin.lock()).await {
+                    Ok(mut stdin) => {
+                        drop(stdin.take());
+                        true
+                    }
+                    Err(_) => false,
+                };
                 let child = child.locked().take();
-                if let Some(child) = child {
-                    let _ = child.terminate_gracefully(MCP_STOP_GRACE).await;
+                match child {
+                    Some(child) if stdin_closed => {
+                        child.terminate_gracefully(MCP_STOP_GRACE).await.ok()
+                    }
+                    Some(child) => child.finish().await.ok(),
+                    None => None,
                 }
             }
-            Io::LegacySse { reader, .. } => reader.abort(),
-            Io::Http { .. } => {}
+            Io::LegacySse { reader, .. } => {
+                reader.abort();
+                None
+            }
+            Io::Http { .. } => None,
         }
     }
 }
@@ -684,12 +698,7 @@ impl Drop for Connection {
         self.alive.store(false, Ordering::SeqCst);
         match &mut self.io {
             Io::Stdio { stdin, child } => {
-                drop(
-                    stdin
-                        .get_mut()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner)
-                        .take(),
-                );
+                drop(stdin.get_mut().take());
                 if let Some(child) = child
                     .get_mut()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -790,7 +799,7 @@ impl Manager {
     }
 
     /// Stop servers idle for `idle_secs` (they restart on the next call).
-    pub async fn reap_idle(&self, idle_secs: u64) {
+    pub async fn reap_idle(&self, idle_secs: u64) -> Vec<Option<ExitStatus>> {
         let stopped = {
             let now = now_secs();
             let mut stopped = Vec::new();
@@ -809,7 +818,7 @@ impl Manager {
                 .into_iter()
                 .map(|connection| async move { connection.stop().await }),
         )
-        .await;
+        .await
     }
 
     pub async fn is_running(&self, server: &str) -> bool {
@@ -836,7 +845,7 @@ impl Manager {
     pub async fn stop(&self, server: &str) {
         let connection = self.conns.lock().await.remove(server);
         if let Some(connection) = connection {
-            connection.stop().await;
+            let _ = connection.stop().await;
         }
     }
 
@@ -851,14 +860,14 @@ impl Manager {
             .collect()
     }
 
-    pub async fn stop_all(&self) {
+    pub async fn stop_all(&self) -> Vec<Option<ExitStatus>> {
         let connections: Vec<_> = self.conns.lock().await.drain().map(|(_, c)| c).collect();
         futures_util::future::join_all(
             connections
                 .into_iter()
                 .map(|connection| async move { connection.stop().await }),
         )
-        .await;
+        .await
     }
 }
 

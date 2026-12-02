@@ -2650,6 +2650,8 @@ None ship by default (principle 1).
   only to the direct child, so descendants may survive a daemon crash; crash
   cleanup on non-Linux Unix platforms is best effort, and descendants that
   detach from their process group or Job Object cannot be guaranteed to stop.
+  If the stdin writer remains held past the stop timeout, shutdown skips the
+  grace period and force-terminates the tree.
   The daemon speaks
   newline-delimited JSON-RPC (`initialize`, `tools/list`, `tools/call`),
   answers the server's `ping`, and writes its stderr to

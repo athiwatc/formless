@@ -26,7 +26,6 @@ fn fake_mcp_server() {
     if let Ok(marker) = std::env::var("FL_FAKE_PID_FILE") {
         std::fs::write(marker, std::process::id().to_string()).unwrap();
     }
-    #[cfg(unix)]
     let _descendant = std::env::var("FL_FAKE_DESCENDANT_PID_FILE")
         .ok()
         .map(|pid_file| {
@@ -55,7 +54,8 @@ fn fake_mcp_server() {
             continue;
         };
         let id = msg["id"].clone();
-        let result = match msg["method"].as_str().unwrap_or_default() {
+        let method = msg["method"].as_str().unwrap_or_default();
+        let result = match method {
             "initialize" => {
                 json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {"listChanged": true}}, "serverInfo": {"name": "fake"}})
             }
@@ -131,6 +131,13 @@ fn fake_mcp_server() {
             _ => continue, // notifications
         };
         send(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        if method == "tools/list"
+            && std::env::var("FL_FAKE_BLOCK_STDIN").ok().as_deref() == Some("1")
+        {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(60));
+            }
+        }
     }
     if std::env::var("FL_FAKE_IGNORE_EOF").ok().as_deref() == Some("1") {
         loop {
@@ -143,10 +150,10 @@ fn fake_mcp_server() {
     std::process::exit(0);
 }
 
-#[cfg(unix)]
 #[test]
 #[ignore = "subprocess fixture, invoked explicitly by MCP integration tests"]
 fn fake_mcp_descendant() {
+    #[cfg(unix)]
     unsafe {
         libc::signal(libc::SIGTERM, libc::SIG_IGN);
     }
@@ -195,7 +202,48 @@ fn process_is_running(pid: u32) -> bool {
     result == 0 || std::io::Error::last_os_error().raw_os_error() == Some(libc::EPERM)
 }
 
+#[cfg(windows)]
+fn process_is_running(pid: u32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, GetLastError};
+    use windows_sys::Win32::System::Threading::{OpenProcess, WaitForSingleObject};
+
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const ERROR_INVALID_PARAMETER: u32 = 87;
+    const WAIT_OBJECT_0: u32 = 0;
+    let process = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
+    if process.is_null() {
+        return unsafe { GetLastError() } != ERROR_INVALID_PARAMETER;
+    }
+    let result = unsafe { WaitForSingleObject(process, 0) };
+    unsafe {
+        CloseHandle(process);
+    }
+    result != WAIT_OBJECT_0
+}
+
 #[cfg(unix)]
+fn kill_process(pid: u32) {
+    unsafe {
+        libc::kill(pid as libc::pid_t, libc::SIGKILL);
+    }
+}
+
+#[cfg(windows)]
+fn kill_process(pid: u32) {
+    use windows_sys::Win32::Foundation::CloseHandle;
+    use windows_sys::Win32::System::Threading::{OpenProcess, TerminateProcess};
+
+    const PROCESS_TERMINATE: u32 = 0x0001;
+    let process = unsafe { OpenProcess(PROCESS_TERMINATE, 0, pid) };
+    if !process.is_null() {
+        unsafe {
+            TerminateProcess(process, 1);
+            CloseHandle(process);
+        }
+    }
+}
+
+#[cfg(any(unix, windows))]
 async fn wait_for_process_exit(pid: u32) -> bool {
     tokio::time::timeout(std::time::Duration::from_secs(3), async {
         while process_is_running(pid) {
@@ -374,7 +422,12 @@ async fn stdio_servers_list_call_cancel_restart_and_stay_isolated() {
     let _env = credential_env::EnvGuard::isolated();
     _env.set("FL_DAEMON_SECRET", "leak");
     let paths = temp_paths("mcpstdio");
-    let (cfg, log) = fake_server(&paths);
+    let (mut cfg, log) = fake_server(&paths);
+    let eof_marker = paths.data_dir.join("eof");
+    cfg.servers.get_mut("fake").unwrap().env.insert(
+        "FL_FAKE_EOF_MARKER".into(),
+        eof_marker.to_string_lossy().into(),
+    );
     let mcp = Manager::default();
 
     let conn = mcp.connection(&paths, &cfg, "fake").await.unwrap();
@@ -428,7 +481,9 @@ async fn stdio_servers_list_call_cancel_restart_and_stay_isolated() {
     );
 
     // A dead server is started again on the next call.
-    conn.stop().await;
+    let status = conn.stop().await;
+    assert!(status.is_some_and(|status| status.success()));
+    assert_eq!(std::fs::read_to_string(&eof_marker).unwrap(), "eof");
     let r = mcp
         .call(&paths, &cfg, "fake", "echo", json!({"text": "back"}))
         .await
@@ -485,13 +540,14 @@ async fn idle_reap_closes_mcp_stdin_gracefully() {
     let mcp = Manager::default();
 
     mcp.connection(&paths, &cfg, "fake").await.unwrap();
-    mcp.reap_idle(0).await;
+    let statuses = mcp.reap_idle(0).await;
 
     assert_eq!(std::fs::read_to_string(eof_marker).unwrap(), "eof");
+    assert!(matches!(statuses.first(), Some(Some(status)) if status.success()));
     assert!(!mcp.is_running("fake").await);
 }
 
-#[cfg(unix)]
+#[cfg(any(unix, windows))]
 #[tokio::test]
 async fn stop_all_closes_mcp_stdin_and_kills_descendants() {
     let paths = temp_paths("mcp-stop-tree");
@@ -522,19 +578,58 @@ async fn stop_all_closes_mcp_stdin_and_kills_descendants() {
         .parse()
         .unwrap();
 
-    mcp.stop_all().await;
+    let statuses = mcp.stop_all().await;
 
     assert_eq!(std::fs::read_to_string(eof_marker).unwrap(), "eof");
+    assert!(matches!(statuses.first(), Some(Some(status)) if status.success()));
     let descendant_stopped = wait_for_process_exit(descendant_pid).await;
     if !descendant_stopped {
-        unsafe {
-            libc::kill(descendant_pid as libc::pid_t, libc::SIGKILL);
-        }
+        kill_process(descendant_pid);
+        let _ = wait_for_process_exit(descendant_pid).await;
     }
     assert!(
         descendant_stopped,
         "MCP descendant {descendant_pid} remained after stop_all"
     );
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn stop_all_does_not_wait_for_a_blocked_stdin_writer() {
+    let paths = temp_paths("mcp-blocked-stdin");
+    let (mut cfg, _) = fake_server(&paths);
+    cfg.servers
+        .get_mut("fake")
+        .unwrap()
+        .env
+        .insert("FL_FAKE_BLOCK_STDIN".into(), "1".into());
+    let mcp = Manager::default();
+    let conn = mcp.connection(&paths, &cfg, "fake").await.unwrap();
+    let mut writer = {
+        let conn = conn.clone();
+        tokio::spawn(async move {
+            conn.request(
+                "tools/call",
+                json!({"name": "echo", "arguments": {"text": "x".repeat(8 * 1024 * 1024)}}),
+            )
+            .await
+        })
+    };
+
+    assert!(
+        tokio::time::timeout(std::time::Duration::from_millis(200), &mut writer)
+            .await
+            .is_err(),
+        "fixture did not block the MCP stdin writer"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(3), mcp.stop_all())
+        .await
+        .expect("stop_all waited for the blocked stdin writer");
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), writer)
+        .await
+        .expect("blocked MCP request did not unblock after process termination")
+        .unwrap();
+    assert!(result.is_err());
 }
 
 #[cfg(target_os = "linux")]
@@ -587,9 +682,8 @@ async fn mcp_stdio_child_dies_with_its_parent() {
 
     let died = wait_for_process_exit(server_pid).await;
     if !died {
-        unsafe {
-            libc::kill(server_pid as libc::pid_t, libc::SIGKILL);
-        }
+        kill_process(server_pid);
+        let _ = wait_for_process_exit(server_pid).await;
     }
     assert!(died, "MCP stdio child {server_pid} survived its parent");
 }
