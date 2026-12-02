@@ -7407,14 +7407,14 @@ impl App {
         let text = self.input.expanded();
         let has_input = !text.trim().is_empty();
         let is_slash_command = !self.input.is_literal() && text.trim().starts_with('/');
-        if has_input
-            && !is_slash_command
-            && !matches!(self.bulk.as_ref(), Some((BulkAction::Forget { .. }, _)))
-        {
+        let is_forget_confirmation =
+            matches!(self.bulk.as_ref(), Some((BulkAction::Forget { .. }, _)));
+        if has_input && !is_slash_command && !is_forget_confirmation {
             self.invalidate_forget();
         }
         if has_input
             && !is_slash_command
+            && !is_forget_confirmation
             && !self.running()
             && self.current.is_some()
             && Config::load(&self.paths).is_ok_and(|c| c.limits.forecast_confirm_usd.is_some())
@@ -21156,6 +21156,50 @@ mod tests {
         let deletion: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(matches!(deletion.request, Request::DeleteMemory { id } if id == "listed"));
         assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn typed_forget_confirmation_bypasses_run_forecast() {
+        let mut app = test_app();
+        let mut config = Config::default();
+        config.limits.forecast_confirm_usd = Some(0.0);
+        config.save(&app.paths).unwrap();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let memories = (0..6)
+            .map(|index| memory_fixture(&format!("memory-{index}"), "marker note"))
+            .collect();
+
+        app.slash("forget marker");
+        reply_with_memories(&mut app, &sent, &reply, memories);
+        app.slash("forget marker");
+        assert!(matches!(
+            app.bulk.as_ref(),
+            Some((BulkAction::Forget { .. }, _))
+        ));
+
+        app.input.set("delete");
+        app.submit_chat(false);
+
+        let mut deleted = Vec::new();
+        while let Ok(message) = sent.try_recv() {
+            let request: RequestEnvelope = serde_json::from_str(&message).unwrap();
+            assert!(
+                !matches!(&request.request, Request::ForecastRun { .. }),
+                "bulk memory confirmation must not request a Run forecast"
+            );
+            if let Request::DeleteMemory { id } = request.request {
+                deleted.push(id);
+            }
+        }
+        assert_eq!(
+            deleted,
+            (0..6)
+                .map(|index| format!("memory-{index}"))
+                .collect::<Vec<_>>()
+        );
     }
 
     #[test]
