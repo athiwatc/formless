@@ -1194,6 +1194,14 @@ fn empty_line_resume(session_id: &str, running: bool, unfinished: bool) -> Optio
     })
 }
 
+fn plain_rating_message(rating: &str) -> &'static str {
+    match rating {
+        "good" => "Rated the latest Run good; /unrate clears it.",
+        "bad" => "Rated the latest Run bad; /unrate clears it.",
+        _ => "Rating cleared.",
+    }
+}
+
 /// A question as plain text: its number, text and numbered options.
 pub(crate) fn question_text(q: &Question, n: usize, total: usize) -> String {
     let mut s = String::from("Question");
@@ -1570,19 +1578,14 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     }
                 }
                 Ok(PlainCommand::Rate { rating, comment }) => {
-                    match wait(client.send(Request::RateRun {
-                        session_id: session.id.clone(),
-                        run_id: None,
-                        rating: rating.clone(),
-                        comment,
-                    })) {
-                        Ok(_) if rating == "good" => {
-                            say("Rated the last answer 👍; /unrate clears it.")
-                        }
-                        Ok(_) if rating == "bad" => {
-                            say("Rated the last answer 👎; /unrate clears it.")
-                        }
-                        Ok(_) => say("Rating cleared."),
+                    match wait(client.send(plain_command_request(
+                        PlainCommand::Rate {
+                            rating: rating.clone(),
+                            comment,
+                        },
+                        &session.id,
+                    ))) {
+                        Ok(_) => say(plain_rating_message(&rating)),
                         Err(error) => say(&format!("Rating: {error}")),
                     }
                 }
@@ -2147,6 +2150,41 @@ mod tests {
         ));
         assert!(empty_line_resume("s", true, true).is_none());
         assert!(empty_line_resume("s", false, false).is_none());
+    }
+
+    #[test]
+    fn interrupted_run_finished_event_enables_empty_enter_resume() {
+        let mut state = RunState::default();
+        assert!(state.accept(&Event::RunStarted {
+            session_id: "s".into(),
+            run_id: "r".into(),
+        }));
+        assert!(state.accept(&Event::RunFinished {
+            session_id: "s".into(),
+            run_id: "r".into(),
+            status: "interrupted".into(),
+        }));
+        assert_eq!(
+            state.unfinished.as_ref().map(|run| run.status.as_str()),
+            Some("interrupted")
+        );
+        assert!(matches!(
+            empty_line_resume("s", false, state.unfinished.is_some()),
+            Some(Request::ResumeRun { session_id }) if session_id == "s"
+        ));
+    }
+
+    #[test]
+    fn plain_rating_messages_describe_runs_without_emoji() {
+        assert_eq!(
+            plain_rating_message("good"),
+            "Rated the latest Run good; /unrate clears it."
+        );
+        assert_eq!(
+            plain_rating_message("bad"),
+            "Rated the latest Run bad; /unrate clears it."
+        );
+        assert_eq!(plain_rating_message(""), "Rating cleared.");
     }
 
     fn progress(id: Option<&str>, fraction: f64) -> Event {
