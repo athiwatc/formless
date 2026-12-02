@@ -400,6 +400,7 @@ fn install_script_is_atomic_and_preflights() {
         eprintln!("skipped: no sha256sum on this machine");
         return;
     };
+    let real_cp = which("cp").expect("cp is required by the installer");
     let dir = std::env::temp_dir().join(format!("fl-install-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     let bin = dir.join("path");
@@ -685,6 +686,38 @@ fn install_script_is_atomic_and_preflights() {
         "musl must be detected before download"
     );
     assert!(!musl_prefix.join("bin/formless").exists());
+
+    let copy_failure_bin = dir.join("copy-failure-path");
+    std::fs::create_dir_all(&copy_failure_bin).unwrap();
+    let failing_cp = copy_failure_bin.join("cp");
+    std::fs::write(
+        &failing_cp,
+        "#!/bin/sh\nif [ \"$1\" = -Pp ]; then printf partial > \"$3\"; exit 1; fi\nexec \"$FORMLESS_REAL_CP\" \"$@\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&failing_cp, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let copy_failure_path = format!("{}:{}", copy_failure_bin.display(), bin.display());
+    let out = install(
+        &[
+            ("FORMLESS_VERSION", "v0.9.0"),
+            ("PATH", copy_failure_path.as_str()),
+            ("FORMLESS_REAL_CP", real_cp.to_str().unwrap()),
+        ],
+        Some(&prefix),
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(stderr.contains("could not preserve existing"), "{out:?}");
+    assert_eq!(
+        std::fs::read_to_string(&target).unwrap(),
+        "#!/bin/sh\necho new\n",
+        "a failed backup must leave the installed executable untouched"
+    );
+    assert_eq!(
+        std::fs::read_dir(prefix.join("bin")).unwrap().count(),
+        1,
+        "a partial backup must be removed"
+    );
 
     let broken_env = [
         ("FORMLESS_TARGET", "broken-target"),

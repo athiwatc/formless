@@ -305,7 +305,10 @@ installed_binary="$PREFIX/bin/formless"
 previous_binary="$PREFIX/bin/.formless-previous.$$"
 had_previous=""
 if [ -e "$installed_binary" ] || [ -L "$installed_binary" ]; then
-  cp -Pp "$installed_binary" "$previous_binary" || die "could not preserve existing $installed_binary"
+  if ! cp -Pp "$installed_binary" "$previous_binary"; then
+    rm -f "$previous_binary" || die "could not remove incomplete backup $previous_binary"
+    die "could not preserve existing $installed_binary"
+  fi
   had_previous=1
 fi
 if ! install_file "$tmp/formless-$version-$target/formless" "$installed_binary" 755; then
