@@ -3091,6 +3091,44 @@ test('a rotated subscription waits for and follows an outstanding relay acknowle
   assert.deepEqual(frames.map(frame => frame.sub.endpoint), [old.endpoint, rotated.endpoint]);
 });
 
+test('a persisted service-worker rotation replaces the old endpoint after the app reconnects', async () => {
+  const oldEndpoint = 'https://fcm.googleapis.com/old-token';
+  const subscription = { endpoint: 'https://fcm.googleapis.com/new-token', toJSON() { return { endpoint: this.endpoint }; } };
+  const sentToWorker = [];
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      sentToWorker.push(message);
+      if (message.type === 'formless-push-rotation-request') {
+        ports[0].postMessage({ oldEndpoint, newEndpoint: subscription.endpoint });
+      }
+    } },
+    pushManager: { getSubscription: async () => subscription },
+  };
+  const frames = [];
+  const c = setup(['restorePushSubscription', 'registerRelayPush', 'pendingPushRotation', 'acknowledgePushRotation'], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+  await c.restorePushSubscription(ws);
+  assert.equal(frames[0].previousEndpoint, oldEndpoint);
+  assert.equal(frames[0].sub.endpoint, subscription.endpoint);
+
+  c.S.pushRegistration.finish(ws, 'accepted');
+  await Promise.resolve();
+  assert.ok(sentToWorker.some(message => message.type === 'formless-push-rotation-ack' && message.endpoint === subscription.endpoint));
+});
+
 test('relay reconnect skips a refused endpoint and a successful manual retry clears the refusal', async () => {
   const endpoint = 'https://push.example/private';
   const subscription = { endpoint, toJSON: () => ({ endpoint }) };
@@ -3200,11 +3238,11 @@ test('Settings test push requests require an acknowledged subscription and retai
 test('service worker subscription rotation registers through the current relay session', () => {
   const registered = [], ws = { readyState: 1 };
   const c = setup(['handleServiceWorkerMessage'], {
-    restorePushSubscription: current => registered.push(current),
+    restorePushSubscription: (...args) => registered.push(args),
   });
   c.S.ws = ws;
-  c.handleServiceWorkerMessage({ data: { type: 'formless-push-subscription-changed' } });
-  assert.deepEqual(registered, [ws]);
+  c.handleServiceWorkerMessage({ data: { type: 'formless-push-subscription-changed', previousEndpoint: 'https://push.example/old' } });
+  assert.deepEqual(registered, [[ws, 'https://push.example/old']]);
 });
 
 test('Session selection pruning retains filter-hidden IDs and removes missing IDs', () => {

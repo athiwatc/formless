@@ -102,14 +102,69 @@ self.addEventListener("fetch", (e) => {
 
 // Web Push (opt-in, SPEC §12): pushes carry no Session ID, so clicks can only
 // focus a pending item already available in the app.
+function withPushRotations(mode, action) {
+  if (typeof indexedDB === "undefined") return Promise.resolve(null);
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open("formless-push-rotation", 1);
+    request.onupgradeneeded = () => request.result.createObjectStore("rotations");
+    request.onerror = () => reject(request.error || new Error("push rotation storage failed"));
+    request.onsuccess = () => {
+      const db = request.result;
+      const transaction = db.transaction("rotations", mode);
+      let result = null;
+      transaction.oncomplete = () => { db.close(); resolve(result); };
+      transaction.onerror = transaction.onabort = () => {
+        db.close();
+        reject(transaction.error || new Error("push rotation storage failed"));
+      };
+      try { action(transaction.objectStore("rotations"), value => { result = value; }); }
+      catch (error) { db.close(); reject(error); }
+    };
+  });
+}
+
+function rememberPushRotation(previousEndpoint, endpoint) {
+  if (previousEndpoint === endpoint) return Promise.resolve();
+  return withPushRotations("readwrite", (store) => {
+    const request = store.get("pending");
+    request.onsuccess = () => {
+      const pending = request.result;
+      const oldEndpoint = previousEndpoint
+        ? pending?.newEndpoint === previousEndpoint ? pending.oldEndpoint : previousEndpoint
+        : pending?.oldEndpoint;
+      if (oldEndpoint) store.put({ oldEndpoint, newEndpoint: endpoint }, "pending");
+    };
+  });
+}
+
+function readPushRotation() {
+  return withPushRotations("readonly", (store, result) => {
+    const request = store.get("pending");
+    request.onsuccess = () => result(request.result || null);
+  });
+}
+
+function clearPushRotation(endpoint) {
+  return withPushRotations("readwrite", store => {
+    const request = store.get("pending");
+    request.onsuccess = () => {
+      if (request.result?.newEndpoint === endpoint) store.delete("pending");
+    };
+  });
+}
+
 async function restoreRotatedPushSubscription(event) {
+  let previousEndpoint = event.oldSubscription?.endpoint || null;
   let subscription = event.newSubscription;
   if (!subscription) {
     const current = await self.registration.pushManager.getSubscription();
     if (current && (!event.oldSubscription || current.endpoint !== event.oldSubscription.endpoint)) {
       subscription = current;
     } else {
-      if (current) await current.unsubscribe();
+      if (current) {
+        previousEndpoint ||= current.endpoint;
+        await current.unsubscribe();
+      }
       const response = await fetch(new URL("push/key", self.registration.scope));
       if (!response.ok) return;
       const { key } = await response.json();
@@ -122,10 +177,14 @@ async function restoreRotatedPushSubscription(event) {
     }
   }
   if (!subscription) return;
+  await rememberPushRotation(previousEndpoint, subscription.endpoint).catch(() => {});
   const clients = await self.clients.matchAll({ type: "window", includeUncontrolled: true });
   for (const client of clients) {
     if (client.type === "window" && new URL(client.url).origin === location.origin) {
-      client.postMessage({ type: "formless-push-subscription-changed" });
+      client.postMessage({
+        type: "formless-push-subscription-changed",
+        ...(previousEndpoint ? { previousEndpoint } : {}),
+      });
     }
   }
 }
@@ -147,8 +206,18 @@ self.addEventListener("push", (e) => {
 self.addEventListener("message", (e) => {
   const message = e.data;
   const source = e.source;
-  if (message?.type !== "formless-chat-notification" || source?.type !== "window"
-    || new URL(source.url).origin !== location.origin) return;
+  if (source?.type !== "window" || new URL(source.url).origin !== location.origin) return;
+  if (message?.type === "formless-push-rotation-request") {
+    const port = e.ports?.[0];
+    if (!port) return;
+    e.waitUntil(readPushRotation().then(record => port.postMessage(record), () => port.postMessage(null)));
+    return;
+  }
+  if (message?.type === "formless-push-rotation-ack") {
+    if (typeof message.endpoint === "string") e.waitUntil(clearPushRotation(message.endpoint).catch(() => {}));
+    return;
+  }
+  if (message?.type !== "formless-chat-notification") return;
   const { title, options } = message;
   if (typeof title !== "string" || typeof options?.tag !== "string") return;
   const session = options.data?.session;

@@ -6265,7 +6265,10 @@ platform APIs leave the feature inactive and do not retry automatically.
     (404/410).
   - A browser's `pushsubscriptionchange` event restores its existing
     opt-in with the relay's VAPID key and re-registers it after the current
-    authenticated relay handshake; it never asks permission again. Settings
+    authenticated relay handshake; it never asks permission again. The room
+    replaces the previous endpoint during rotation, even at the device cap.
+    If no app window is open, the service worker retains the pending rotation
+    until the next authenticated app connection. Settings
     can send `push_test` to the room's registered subscriptions and receives
     `push_test_result` with each push service's HTTP result or delivery error
     by device, without showing or sending endpoint tokens to the page.

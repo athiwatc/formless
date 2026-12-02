@@ -31,6 +31,40 @@ function fetchEvent({ fetch, caches, path = "/app.js", method = "GET", request, 
   return { event, pending };
 }
 
+function pushRotationDatabase(records) {
+  let initialized = false;
+  const store = {
+    get(key) {
+      const request = {};
+      queueMicrotask(() => { request.result = records.get(key); request.onsuccess?.(); });
+      return request;
+    },
+    put(value, key) { records.set(key, structuredClone(value)); },
+    delete(key) { records.delete(key); },
+  };
+  const database = {
+    objectStoreNames: { contains: name => initialized && name === "rotations" },
+    createObjectStore() { initialized = true; return store; },
+    transaction() {
+      const transaction = { objectStore: () => store };
+      setTimeout(() => transaction.oncomplete?.(), 0);
+      return transaction;
+    },
+    close() {},
+  };
+  return {
+    open() {
+      const request = {};
+      queueMicrotask(() => {
+        request.result = database;
+        if (!initialized) request.onupgradeneeded?.();
+        request.onsuccess?.();
+      });
+      return request;
+    },
+  };
+}
+
 function shareDatabase(records) {
   const store = {
     put(share) {
@@ -156,6 +190,57 @@ test("subscription rotation restores the relay subscription and notifies open ap
   assert.deepEqual([...subscribed[0].applicationServerKey], [1, 2, 3]);
   assert.equal(messages.length, 1);
   assert.equal(messages[0].type, "formless-push-subscription-changed");
+  assert.equal(messages[0].previousEndpoint, old.endpoint);
+});
+
+test("rotation survives without an open app window until the relay acknowledges replacement", async () => {
+  const records = new Map(), subscribed = [];
+  const old = { endpoint: "https://fcm.googleapis.com/old-token", unsubscribe: async () => true };
+  const registration = {
+    scope: "https://formless.example/",
+    pushManager: {
+      getSubscription: async () => old,
+      subscribe: async () => { const next = { endpoint: "https://fcm.googleapis.com/new-token" }; subscribed.push(next); return next; },
+    },
+  };
+  const indexedDB = pushRotationDatabase(records);
+  const listeners = workerListeners({
+    self: { registration, clients: { matchAll: async () => [] } },
+    fetch: async () => ({ ok: true, json: async () => ({ key: "AQID" }) }),
+    atob,
+    indexedDB,
+  });
+  let lifetime;
+  listeners.pushsubscriptionchange({
+    oldSubscription: old,
+    newSubscription: null,
+    waitUntil: promise => { lifetime = promise; },
+  });
+  await lifetime;
+  assert.deepEqual(records.get("pending"), {
+    oldEndpoint: old.endpoint,
+    newEndpoint: subscribed[0].endpoint,
+  });
+
+  const source = { type: "window", url: "https://formless.example/" };
+  let pending;
+  listeners.message({
+    data: { type: "formless-push-rotation-request" },
+    source,
+    ports: [{ postMessage: value => { pending = value; } }],
+    waitUntil: promise => { lifetime = promise; },
+  });
+  await lifetime;
+  assert.equal(pending.oldEndpoint, old.endpoint);
+  assert.equal(pending.newEndpoint, subscribed[0].endpoint);
+
+  listeners.message({
+    data: { type: "formless-push-rotation-ack", endpoint: subscribed[0].endpoint },
+    source,
+    waitUntil: promise => { lifetime = promise; },
+  });
+  await lifetime;
+  assert.equal(records.has("pending"), false);
 });
 
 test("generic waiting notifications focus the pending item or launch its focus route", async () => {

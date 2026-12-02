@@ -75,6 +75,45 @@ test("ready push refusals preserve the connection and keep storage within capaci
   assert.equal(daemon.closed, null);
 });
 
+test("subscription rotation replaces its old endpoint when the device cap is full", async t => {
+  const fixture = roomFixture(env);
+  t.after(() => fixture.close());
+  const { room, socket, storage } = fixture;
+  const daemon = socket(), browser = socket();
+  room.admit(daemon, "daemon", true, "", true);
+  await ackControls(room, daemon);
+  room.admit(browser, "client", true, "fixture");
+  await ackControls(room, daemon);
+  await ackControls(room, browser);
+  await room.webSocketMessage(daemon, JSON.stringify({ relay: "ready", cid: browser.att.cid, g: browser.att.g }));
+  await ackControls(room, daemon);
+  await ackControls(room, browser);
+
+  const old = subscription("rotation-old");
+  const next = subscription("rotation-new");
+  const oldKey = await room.subKey(old.endpoint);
+  const nextKey = await room.subKey(next.endpoint);
+  await storage.put(oldKey, old);
+  for (let index = 0; index < 9; index++) {
+    const other = subscription("other-" + index);
+    await storage.put(await room.subKey(other.endpoint), other);
+  }
+
+  await room.webSocketMessage(browser, JSON.stringify({
+    relay: "push_subscribe",
+    errorAck: "push_error",
+    previousEndpoint: old.endpoint,
+    sub: next,
+  }));
+  assert.deepEqual(controls(browser).at(-1), { relay: "push_subscribed" });
+  await ackControls(room, browser);
+  const stored = await storage.list({ prefix: "push:" });
+  assert.equal(stored.size, 10);
+  assert.equal(stored.has(oldKey), false);
+  assert.deepEqual(await storage.get(nextKey), next);
+  assert.equal(browser.closed, null);
+});
+
 test("test push reports each service outcome without exposing endpoint tokens", async t => {
   const fixture = roomFixture(env);
   t.after(() => fixture.close());

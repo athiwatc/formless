@@ -331,9 +331,18 @@ export class RelayRoom {
         }
         return await this.boundedPush(ws,n.sid,{errorAck,operation:"subscribe"},async()=>{
           const key=await this.subKey(packet.sub.endpoint);
-          const subs=await this.state.storage.list({prefix:"push:",limit:MAX_SUBSCRIPTIONS});
-          if(subs.size>=MAX_SUBSCRIPTIONS&&!subs.has(key))return this.refusePush(ws,"capacity",{errorAck,operation:"subscribe"});
-          await this.state.storage.put(key,packet.sub);
+          const previousEndpoint=typeof packet.previousEndpoint==="string"?packet.previousEndpoint:null;
+          const previousKey=previousEndpoint&&previousEndpoint!==packet.sub.endpoint?await this.subKey(previousEndpoint):null;
+          const stored=await this.state.storage.transaction(async storage=>{
+            const existing=await storage.get(key);
+            const previous=previousKey&&previousKey!==key?await storage.get(previousKey):null;
+            const subs=await storage.list({prefix:"push:",limit:MAX_SUBSCRIPTIONS});
+            if(subs.size>=MAX_SUBSCRIPTIONS&&!existing&&!previous)return false;
+            if(previousKey&&previousKey!==key&&previous)await storage.delete(previousKey);
+            await storage.put(key,packet.sub);
+            return true;
+          });
+          if(!stored)return this.refusePush(ws,"capacity",{errorAck,operation:"subscribe"});
           this.sendControl(ws,{relay:"push_subscribed"});
         });
       }

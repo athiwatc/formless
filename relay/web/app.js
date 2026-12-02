@@ -1495,7 +1495,7 @@
     } else if (event.data?.type === "formless-focus-pending") {
       focusPending();
     } else if (event.data?.type === "formless-push-subscription-changed") {
-      restorePushSubscription(S.ws);
+      restorePushSubscription(S.ws, event.data.previousEndpoint);
     }
   }
   if ("serviceWorker" in navigator && window.isSecureContext) {
@@ -8112,32 +8112,64 @@
       if (!S.forgetting) renderView();
     }
   }
+  const PUSH_ROTATION_REQUEST_MS = 1000;
+  function pendingPushRotation(reg) {
+    const worker = reg?.active || navigator.serviceWorker.controller;
+    if (!worker || typeof MessageChannel !== "function") return Promise.resolve(null);
+    return new Promise(resolve => {
+      const channel = new MessageChannel();
+      let settled = false;
+      const finish = record => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        channel.port1.close?.();
+        channel.port2.close?.();
+        resolve(record);
+      };
+      const timer = setTimeout(() => finish(null), PUSH_ROTATION_REQUEST_MS);
+      channel.port1.onmessage = event => finish(event.data);
+      try { worker.postMessage({ type: "formless-push-rotation-request" }, [channel.port2]); }
+      catch (_) { finish(null); }
+    });
+  }
+  function acknowledgePushRotation(endpoint) {
+    if (!("serviceWorker" in navigator)) return;
+    navigator.serviceWorker.getRegistration().then(reg => {
+      const worker = reg?.active || navigator.serviceWorker.controller;
+      worker?.postMessage({ type: "formless-push-rotation-ack", endpoint });
+    }).catch(() => {});
+  }
   /** Re-register only an existing opt-in after an authenticated connection.
    * Room-v3 migration never copies subscriptions from an unverified old room. */
-  async function restorePushSubscription(ws) {
+  async function restorePushSubscription(ws, previousEndpoint = null) {
     const room = S.room;
     if (!("serviceWorker" in navigator)) return;
     try {
       const reg = await navigator.serviceWorker.getRegistration();
       const sub = reg && await reg.pushManager.getSubscription();
-      if (sub && S.pushRefusal?.room === room && S.pushRefusal?.endpoint === sub.endpoint) return;
       if (sub && !S.forgetting && !S.pushRemoval && S.ws === ws && S.room === room && S.channel && S.daemonOnline && ws.readyState === 1) {
+        const rotationWorker = reg?.active || navigator.serviceWorker.controller;
+        const pendingRotation = typeof previousEndpoint === "string" || !rotationWorker ? null : await pendingPushRotation(reg);
+        const replaceEndpoint = typeof previousEndpoint === "string" ? previousEndpoint : pendingRotation?.oldEndpoint;
+        if (S.pushRefusal?.room === room && S.pushRefusal?.endpoint === sub.endpoint && !replaceEndpoint) return;
         const pending = S.pushRegistration;
         if (pending?.socket === ws && pending.endpoint !== sub.endpoint) {
           try { await boundedPushCleanup(pending.settled); }
           catch (_) { return; }
         }
         if (S.pushRegistration?.socket === ws && S.pushRegistration.endpoint !== sub.endpoint) return;
-        registerRelayPush(ws, sub);
+        registerRelayPush(ws, sub, false, replaceEndpoint);
       }
     } catch (_) { /* No permission request or automatic new subscription. */ }
   }
   const PUSH_CLEANUP_MS = 1500;
-  function registerRelayPush(ws, sub, interactive = false) {
+  function registerRelayPush(ws, sub, interactive = false, previousEndpoint = null) {
     if (ws?.readyState !== 1) throw new Error("not connected to the relay");
     if (S.pushRegistration?.socket === ws) return;
     const room = S.room;
     const wire = sub.toJSON();
+    const replaceEndpoint = typeof previousEndpoint === "string" && previousEndpoint !== wire.endpoint ? previousEndpoint : null;
     let resolve;
     const settled = new Promise((done) => { resolve = done; });
     const finish = (socket, outcome) => {
@@ -8149,6 +8181,7 @@
           if (outcome === "accepted") {
             S.pushAcknowledged = { room, endpoint: wire.endpoint };
             S.pushSetupProblem = null;
+            if (replaceEndpoint) acknowledgePushRotation(wire.endpoint);
             if (S.pushRefusal?.room === room && S.pushRefusal?.endpoint === wire.endpoint) S.pushRefusal = null;
             if (interactive && !S.forgetting) note("This device gets a notification when an approval or question waits.");
           } else {
@@ -8165,7 +8198,9 @@
     const pending = { socket: ws, endpoint: wire.endpoint, settled, finish };
     S.pushRegistration = pending;
     ws.addEventListener("close", closed, { once: true });
-    try { ws.send(JSON.stringify({ relay: "push_subscribe", sub: wire, errorAck: "push_error" })); }
+    const request = { relay: "push_subscribe", sub: wire, errorAck: "push_error" };
+    if (replaceEndpoint) request.previousEndpoint = replaceEndpoint;
+    try { ws.send(JSON.stringify(request)); }
     catch (error) { finish(ws); throw error; }
   }
   const PUSH_TEST_TIMEOUT_MS = 45000;
