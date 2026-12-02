@@ -1237,8 +1237,7 @@ impl Daemon {
             wins_by_margin && cand_pass > base_pass && regressions == 0
         };
         if replay_passed {
-            if !approvals.capability_narrowing
-                && !evaluation.report.eligible_auto
+            if !evaluation.report.eligible_auto
                 && approvals.holdout_context.as_ref() != Some(&evaluation.context)
             {
                 let _ = self.with_store(|st| {
@@ -1455,8 +1454,7 @@ impl Daemon {
                 let mut evidence = replay_detail(&snapshot,&fresh_eval);
                 evidence["manual_acknowledged"] = json!(approvals.holdout_context.as_ref() == Some(&fresh_context));
                 st.set_attempt_holdout_detail(attempt_id,&evidence)?;
-                if !approvals.capability_narrowing
-                    && !fresh.eligible_auto
+                if !fresh.eligible_auto
                     && approvals.holdout_context.as_ref() != Some(&fresh_context)
                 {
                     let(detail,cs,bs,total,regressions)=st.attempt_scores(attempt_id)?;

@@ -553,7 +553,7 @@ async fn user_accepted_narrowing_replays_equal_candidate_and_keeps_rollback_vers
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::with_codes(
         &env,
-        2,
+        20,
         "function run(){return {ok:true};}",
         "function run(){return {ok:true};}",
     );
@@ -564,7 +564,39 @@ async fn user_accepted_narrowing_replays_equal_candidate_and_keeps_rollback_vers
         .daemon
         .begin_capability_narrowing(&f.tool.id, base_version, &proposal)
         .unwrap();
-    wait_for_attempt(&f, &attempt, "promoted").await;
+    wait_for_attempt(&f, &attempt, "awaiting_approval").await;
+    assert_eq!(f.version(), base_version);
+    let evidence = f.detail(&attempt);
+    assert_eq!(
+        evidence["holdout"]["paired"]["reason"],
+        "insufficient_holdout"
+    );
+    assert_eq!(evidence["holdout"]["paired"]["criteria"]["minimum_n"], 20);
+    let ticket = f.ticket();
+    assert!(matches!(&ticket.gate, PromotionGate::Holdout(_)));
+
+    let attempt_record = f
+        .daemon
+        .with_store(|st| st.get_attempt(&attempt))
+        .unwrap()
+        .unwrap();
+    let (info, _) = f
+        .daemon
+        .with_store(|st| st.get_tool_current(&f.tool.id))
+        .unwrap()
+        .unwrap();
+    let cfg = f.daemon.config().unwrap();
+    f.daemon.promote_attempt_with_approvals(
+        &info,
+        &attempt,
+        &attempt_record.candidate,
+        &cfg,
+        ticket.approvals,
+    );
+    assert_eq!(f.version(), base_version);
+    let ticket = f.ticket();
+    assert!(matches!(&ticket.gate, PromotionGate::Holdout(_)));
+    f.daemon.clone().resume_promotion(ticket, true).await;
     assert_eq!(
         f.version(),
         base_version + 1,
@@ -572,6 +604,8 @@ async fn user_accepted_narrowing_replays_equal_candidate_and_keeps_rollback_vers
         f.status(&attempt),
         f.detail(&attempt)
     );
+    assert_eq!(f.status(&attempt), "promoted");
+    assert_eq!(f.detail(&attempt)["holdout"]["manual_acknowledged"], true);
     let detail = f
         .daemon
         .with_store(|st| st.tool_detail(&f.tool.id))
@@ -612,6 +646,13 @@ async fn narrowing_with_network_requests_replay_limited_consent_before_replay() 
     assert!(matches!(ticket.gate, PromotionGate::ReplayLimited));
     assert!(ticket.approvals.evaluation.is_none());
     f.daemon.clone().resume_promotion(ticket, true).await;
+    let holdout_ticket = f.ticket();
+    assert!(matches!(&holdout_ticket.gate, PromotionGate::Holdout(_)));
+    assert_eq!(f.version(), base_version);
+    f.daemon
+        .clone()
+        .resume_promotion(holdout_ticket, true)
+        .await;
     assert_eq!(f.version(), base_version + 1);
     assert_eq!(f.status(&attempt), "promoted");
 }
@@ -623,7 +664,7 @@ async fn successful_network_replay_runs_only_after_replay_limited_consent() {
 
     let env = crate::credential_env::EnvGuard::isolated();
     let code = "function run(i) { return fetch(i.url); }";
-    let f = Fixture::with_codes(&env, 2, code, code);
+    let f = Fixture::with_codes(&env, 20, code, code);
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -668,6 +709,13 @@ async fn successful_network_replay_runs_only_after_replay_limited_consent() {
     assert!(matches!(&ticket.gate, PromotionGate::ReplayLimited));
     assert!(ticket.approvals.evaluation.is_none());
     f.daemon.clone().resume_promotion(ticket, true).await;
+    let holdout_ticket = f.ticket();
+    assert!(matches!(&holdout_ticket.gate, PromotionGate::Holdout(_)));
+    assert_eq!(f.version(), base_version);
+    assert_eq!(
+        f.detail(&attempt)["holdout"]["paired"]["reason"],
+        "insufficient_holdout"
+    );
     stop.store(true, Ordering::SeqCst);
     server.join().unwrap();
 
@@ -675,6 +723,10 @@ async fn successful_network_replay_runs_only_after_replay_limited_consent() {
     assert!(only_get.load(Ordering::SeqCst));
     let detail = f.detail(&attempt);
     assert_eq!(detail["holdout"]["recorded_success_regressions"], 0);
+    f.daemon
+        .clone()
+        .resume_promotion(holdout_ticket, true)
+        .await;
     assert_eq!(f.version(), base_version + 1);
 }
 
