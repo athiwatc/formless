@@ -277,6 +277,7 @@ mod tests {
                 role: None,
                 model: "model-a".into(),
             },
+            previous_selection_model: Some("model-a".into()),
             current: formless_protocol::ModelIdentityInfo {
                 provider: "local".into(),
                 role: None,
