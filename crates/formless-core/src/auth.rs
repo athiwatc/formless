@@ -459,10 +459,23 @@ fn named_store(paths: &Paths, name: &str) -> DualStore {
     }
 }
 
+fn named_secret_lock_path(paths: &Paths, name: &str) -> std::path::PathBuf {
+    let identity = format!("{KEYRING_SERVICE}\0{name}-{}", paths.profile);
+    let digest = Sha256::digest(identity.as_bytes());
+    let suffix = digest
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    paths
+        .data_dir
+        .join("credential-locks")
+        .join(format!("named-secret-{suffix}.lock"))
+}
+
 fn named_secret_lock(paths: &Paths, name: &str) -> Result<std::fs::File> {
-    std::fs::create_dir_all(&paths.config_dir)
-        .with_context(|| format!("create {}", paths.config_dir.display()))?;
-    let path = paths.config_dir.join(format!(".{name}.lock"));
+    let path = named_secret_lock_path(paths, name);
+    let parent = path.parent().expect("named credential lock has a parent");
+    std::fs::create_dir_all(parent).with_context(|| format!("create {}", parent.display()))?;
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
