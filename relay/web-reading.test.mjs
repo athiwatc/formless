@@ -186,7 +186,7 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   const rows = Object.values(rowsBySession).flat();
   const fixture = captureFixture([], bounds);
   const c = fixture.context, box = c.$("transcript"), rowById = new Map(rows.map(row => [row.id, row]));
-  const mutationRecords = [], pending = new Map(), trace = [];
+  const mutationRecords = [], pending = new Map(), trace = [], pageRequests = [];
   const fake = (tag, props = {}, ...kids) => {
     const node = { tag, props: props || {}, children: [], dataset: {}, hidden: false,
       open: !!props?.open, className: props?.class || "",
@@ -336,6 +336,7 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   };
   c.request = request => {
     if (request.type !== "get_session_page") return Promise.resolve({ used_tokens: 0, context_tokens: 1, runs: 0, total: {} });
+    pageRequests.push({ ...request });
     record(`get_session:${request.id}`);
     return new Promise(resolve => pending.set(request.id, resolve));
   };
@@ -362,7 +363,7 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
     renderAll = function(...args) { record("renderAll-before"); const result = rawRenderAll(...args); record("renderAll-after"); return result; };
   `, c);
   return {
-    c, fixture, trace,
+    c, fixture, trace, pageRequests,
     messages(id) { return rowsBySession[id].map((row, seq) => ({ id: row.id, seq,
       role: seq % 2 ? "assistant" : "user", content: row.id, meta: "{}",
       ...(id === "long" && seq === 234 ? { generated_by: "instructions" } : {}), created_at: "2026-11-24T19:00:00Z" })); },
@@ -552,6 +553,7 @@ test("real openSession and renderHistory preserve Long and Short bookmarks acros
   fixture.setScrollTop(600);
   fixture.saveAnchor();
   assertBookmark(fixture.capture().candidates[0], "long-006", 24.34);
+  assert.equal(c.reading.anchor.candidates[0].seq, 6);
 
   const shortLoad = c.openSession("short");
   assert.equal(c.S.current, "short");
@@ -570,6 +572,9 @@ test("real openSession and renderHistory preserve Long and Short bookmarks acros
   assert.equal(c.S.messages.length, 0);
   assert.equal(fixture.rootCount, 1);
   assertBookmark(fixture.savedAnchor("short").candidates[0], "short-065", 27.05);
+  assert.deepEqual(app.pageRequests.findLast(request => request.id === "long"), {
+    type: "get_session_page", id: "long", before_seq: 7, limit: 100,
+  });
   const pendingLong = trace.findLast(entry => entry.phase === "get_session:long");
   assert.equal(pendingLong.status, "pending");
   assert.equal(pendingLong.anchor.top, 600);
@@ -594,8 +599,9 @@ test("real openSession and renderHistory preserve Long and Short bookmarks acros
   assert.equal(c.S.follow, false);
   assert.equal(c.reading.intentUntil, 100);
   c.performance.now = () => 200;
-  app.resolve("long");
+  app.resolve("long", app.messages("long").filter(message => message.seq < 7));
   await longLoad;
+  assert.deepEqual(Array.from(c.S.messages, message => message.seq), [0, 1, 2, 3, 4, 5, 6]);
   assert.equal(fixture.capture().top, 600, JSON.stringify({ anchor: { top: c.reading.anchor?.top,
     candidates: c.reading.anchor?.candidates.map(({ id, block, offset }) => ({ id, block, offset })) },
     inputFrame: c.reading.inputFrame, intentUntil: c.reading.intentUntil, follow: c.S.follow,
