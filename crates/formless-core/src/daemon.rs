@@ -14579,20 +14579,84 @@ impl Daemon {
         args: &Value,
         cfg: &Config,
     ) -> Result<String> {
+        #[derive(serde::Serialize)]
+        struct SkillLoadResponse {
+            #[serde(skip_serializing_if = "Option::is_none")]
+            already_loaded: Option<bool>,
+            name: Value,
+            version: Value,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            instructions: Option<Value>,
+            files: Vec<String>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            files_truncated: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            source: Option<Value>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            author: Option<Value>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            description_metadata: Option<Value>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            scripts: Option<Vec<String>>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            scripts_truncated: Option<bool>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            scripts_note: Option<Value>,
+        }
+
         let name = args["name"].as_str().context("name required")?;
         let payload = self.skill_load_payload(name)?;
         let repeated = self.with_store(|st| st.record_skill_load(name, session_id, run_id))?;
-        let payload = if repeated {
-            json!({
-                "already_loaded": true,
-                "name": payload["name"],
-                "version": payload["version"],
-                "files": payload["files"],
-            })
-        } else {
-            payload
+        const MAX_FILE_NAMES: usize = 32;
+        const MAX_FILE_LIST_CHARS: usize = 1024;
+        let bounded_paths = |value: Option<&Value>| {
+            let mut paths = Vec::new();
+            let mut chars = 2;
+            let mut truncated = false;
+            for path in value
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(Value::as_str)
+            {
+                let path_chars = serde_json::to_string(path)
+                    .expect("a skill path serializes to JSON")
+                    .chars()
+                    .count();
+                let separator = usize::from(!paths.is_empty());
+                if paths.len() == MAX_FILE_NAMES
+                    || chars + separator + path_chars > MAX_FILE_LIST_CHARS
+                {
+                    truncated = true;
+                    break;
+                }
+                chars += separator + path_chars;
+                paths.push(path.to_string());
+            }
+            (paths, truncated)
         };
-        Ok(self.model_text(session_id, &json!(payload.to_string()), cfg))
+        let (files, files_truncated) = bounded_paths(payload.get("files"));
+        let (scripts, scripts_truncated) = bounded_paths(payload.get("scripts"));
+        let response = SkillLoadResponse {
+            already_loaded: repeated.then_some(true),
+            name: payload["name"].clone(),
+            version: payload["version"].clone(),
+            instructions: (!repeated).then(|| payload["instructions"].clone()),
+            files,
+            files_truncated: files_truncated.then_some(true),
+            source: (!repeated).then(|| payload["source"].clone()),
+            author: (!repeated).then(|| payload["author"].clone()),
+            description_metadata: (!repeated).then(|| payload["description_metadata"].clone()),
+            scripts: (!repeated && payload.get("scripts").is_some()).then_some(scripts),
+            scripts_truncated: (!repeated && scripts_truncated).then_some(true),
+            scripts_note: if repeated {
+                None
+            } else {
+                payload.get("scripts_note").cloned()
+            },
+        };
+        let text = serde_json::to_string(&response)?;
+        Ok(self.model_text(session_id, &json!(text), cfg))
     }
 
     fn skill_load_payload(&self, name: &str) -> Result<Value> {

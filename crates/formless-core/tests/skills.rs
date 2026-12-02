@@ -964,6 +964,121 @@ async fn redacted_oversized_skill_artifact_can_be_paged() {
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn skill_load_prioritizes_body_and_repeat_version_over_bounded_file_lists() {
+    use formless_protocol::Request;
+    use std::sync::Arc;
+
+    let (_fixture, paths) = temp_paths("many-skill-files");
+    let mut cfg = formless_core::Config::default();
+    cfg.tools.artifact_preview_chars = 256;
+    cfg.save(&paths).unwrap();
+    let source = paths.data_dir.join("src/many-files");
+    write_skill(&source, "many-files", "BODY-PRIORITY\n");
+    std::fs::remove_file(source.join("scripts/fix.py")).unwrap();
+    std::fs::remove_dir(source.join("scripts")).unwrap();
+    let supporting = source.join("supporting");
+    std::fs::create_dir_all(&supporting).unwrap();
+    for index in 0..100 {
+        std::fs::write(supporting.join(format!("file-{index:04}.md")), "synthetic").unwrap();
+    }
+    let scripts = source.join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    for index in 0..100 {
+        std::fs::write(scripts.join(format!("script-{index:04}.py")), "synthetic").unwrap();
+    }
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    daemon
+        .handle(Request::AddSkill {
+            source: source.to_string_lossy().into(),
+            subdir: None,
+            git_ref: None,
+        })
+        .await
+        .unwrap();
+    daemon
+        .handle(Request::SetSkillEnabled {
+            name: "many-files".into(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let session = Store::open(&paths.db_file())
+        .unwrap()
+        .create_session(None)
+        .unwrap()
+        .id;
+
+    let first = daemon
+        .call_tool_direct(
+            &session,
+            "load_skill",
+            serde_json::json!({"name":"many-files"}),
+        )
+        .await;
+    let first_preview = first.split_once("\n[full output (").unwrap().0;
+    let name_position = first_preview.find("\"name\"");
+    let version_position = first_preview.find("\"version\"");
+    let body_position = first_preview.find("BODY-PRIORITY");
+    let files_position = first_preview.find("\"files\"");
+    let first_artifact_id = first
+        .split_once("stored as artifact ")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap();
+    let first_artifact: serde_json::Value = serde_json::from_str(
+        &daemon
+            .call_tool_direct(
+                &session,
+                "read_artifact",
+                serde_json::json!({"id":first_artifact_id,"offset":0,"length":10000}),
+            )
+            .await,
+    )
+    .unwrap();
+    let first_payload: serde_json::Value =
+        serde_json::from_str(first_artifact["text"].as_str().unwrap()).unwrap();
+    let file_count = first_payload["files"].as_array().unwrap().len();
+    let file_list_bounded = file_count <= 32 && first_payload["files_truncated"] == true;
+    let script_count = first_payload["scripts"].as_array().unwrap().len();
+    let script_list_bounded = script_count <= 32 && first_payload["scripts_truncated"] == true;
+
+    let repeated = daemon
+        .call_tool_direct(
+            &session,
+            "load_skill",
+            serde_json::json!({"name":"many-files"}),
+        )
+        .await;
+    let repeated_preview = repeated.split_once("\n[full output (").unwrap().0;
+    let repeated_name_position = repeated_preview.find("\"name\"");
+    let repeated_version_position = repeated_preview.find("\"version\"");
+    let repeated_files_position = repeated_preview.find("\"files\"");
+    let repeated_identity_before_files = matches!(
+        (
+            repeated_name_position,
+            repeated_version_position,
+            repeated_files_position
+        ),
+        (Some(name), Some(version), Some(files)) if name < version && version < files
+    );
+
+    assert!(
+        matches!(
+            (name_position, version_position, body_position, files_position),
+            (Some(name), Some(version), Some(body), Some(files))
+                if name < version && version < body && body < files
+        ) && file_list_bounded
+            && script_list_bounded
+            && repeated_identity_before_files,
+        "first order={name_position:?}/{version_position:?}/{body_position:?}/{files_position:?}, files={file_count}/{}, scripts={script_count}/{}, repeat order={repeated_name_position:?}/{repeated_version_position:?}/{repeated_files_position:?}",
+        first_payload["files_truncated"],
+        first_payload["scripts_truncated"]
+    );
+}
+
 #[test]
 fn skills_export_and_import_bundles() {
     use base64::Engine;
