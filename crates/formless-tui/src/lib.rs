@@ -1932,7 +1932,14 @@ struct App {
     reviewing: Option<String>,
     metrics_range: usize,
     metrics_tools: std::cell::RefCell<metrics_tools::State>,
-    range_tools: HashMap<String, (i64, Option<f64>)>,
+    range_tools: HashMap<
+        String,
+        (
+            i64,
+            Option<f64>,
+            Vec<formless_protocol::ToolModelQualityInfo>,
+        ),
+    >,
     /// Token use in the range: breakdown (`USAGE_BY`) and its rows.
     usage_by: usize,
     usage_rows: Vec<UsageRow>,
@@ -4251,7 +4258,12 @@ impl App {
                                 .filter_map(|r| {
                                     Some((
                                         r["tool_id"].as_str()?.to_string(),
-                                        (r["invocations"].as_i64()?, r["success_rate"].as_f64()),
+                                        (
+                                            r["invocations"].as_i64()?,
+                                            r["success_rate"].as_f64(),
+                                            serde_json::from_value(r["model_metrics"].clone())
+                                                .unwrap_or_default(),
+                                        ),
                                     ))
                                 })
                                 .collect();
@@ -18677,6 +18689,17 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
         .tool_detail
         .as_ref()
         .filter(|detail| selected.is_some_and(|index| tools[index].id == detail.tool.id));
+    let model_metrics = detail.map(|detail| {
+        if app.metrics_range.is_multiple_of(METRIC_RANGES.len()) {
+            detail.model_metrics.as_slice()
+        } else {
+            app.range_tools
+                .get(&detail.tool.id)
+                .map(|(_, _, metrics)| metrics.as_slice())
+                .unwrap_or(&[])
+        }
+    });
+    let model_metrics_len = model_metrics.map_or(0, |metrics| metrics.len());
     let detail_h = detail.map_or_else(
         || if tools.is_empty() { 0 } else { 5 },
         |detail| {
@@ -18688,8 +18711,8 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
                         .any(|tool| tool.id == tools[index].id)
                 })
             });
-            5 + detail.model_metrics.len().min(4) as u16
-                + u16::from(detail.model_metrics.len() > 4)
+            5 + model_metrics_len.min(4) as u16
+                + u16::from(model_metrics_len > 4)
                 + u16::from(detail.model_blame_hold.is_some())
                 + u16::from(has_signal)
         },
@@ -18916,7 +18939,8 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
                 ),
             ]),
         ];
-        for slice in d.model_metrics.iter().take(4) {
+        let model_metrics = model_metrics.unwrap_or(&[]);
+        for slice in model_metrics.iter().take(4) {
             let identity = slice.model_used.as_deref().unwrap_or("unknown / legacy");
             lines.push(Line::from(format!(
                 "{} / {} / {} · n={} · success {} · validation {} · retries {}",
@@ -18929,10 +18953,10 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
                 pct(slice.retry_rate),
             )));
         }
-        if d.model_metrics.len() > 4 {
+        if model_metrics.len() > 4 {
             lines.push(Line::from(format!(
                 "{} additional serving-model slices omitted",
-                d.model_metrics.len() - 4
+                model_metrics.len() - 4
             )));
         }
         if let Some(hold) = &d.model_blame_hold {
@@ -32156,11 +32180,62 @@ mod tests {
         app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::NONE));
         assert!(app.metrics_since().is_some());
         // In the range the Tool made 4 calls, half of them good.
-        app.range_tools.insert("t".into(), (4, Some(0.5)));
+        app.range_tools
+            .insert("t".into(), (4, Some(0.5), Vec::new()));
         let screen = render(&mut app, 160, 30);
         assert!(screen.contains("24h (r)"), "{screen}");
         assert!(screen.contains("4 invocations"), "{screen}");
         assert!(screen.contains("50%"), "{screen}");
+    }
+
+    #[test]
+    fn metrics_view_displays_model_slices_for_the_selected_range() {
+        let mut app = test_app();
+        app.view = View::Metrics;
+        app.tools = vec![ToolInfo {
+            id: "t".into(),
+            name: "fetch_page".into(),
+            title: String::new(),
+            tags: Vec::new(),
+            pinned: false,
+            disabled: false,
+            description: String::new(),
+            retired: false,
+            current_version: 1,
+            capabilities: vec![],
+            memory_mb: 64,
+            invocations: 500,
+            success_rate: Some(0.99),
+            needs_attention: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+            last_used_at: None,
+            recent: String::new(),
+            author: "agent".into(),
+        }];
+        let mut detail = description_fixture_detail();
+        detail.tool.id = "t".into();
+        detail.model_metrics = vec![formless_protocol::ToolModelQualityInfo {
+            model_used: Some("all-time-model".into()),
+            ..Default::default()
+        }];
+        app.tool_detail = Some(detail);
+        app.metrics_range = 1;
+        app.range_tools.insert(
+            "t".into(),
+            (
+                4,
+                Some(0.5),
+                vec![formless_protocol::ToolModelQualityInfo {
+                    model_used: Some("ranged-model".into()),
+                    ..Default::default()
+                }],
+            ),
+        );
+
+        let screen = render(&mut app, 160, 30);
+        assert!(screen.contains("ranged-model"), "{screen}");
+        assert!(!screen.contains("all-time-model"), "{screen}");
     }
 
     #[test]

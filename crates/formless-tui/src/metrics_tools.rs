@@ -17,8 +17,11 @@ impl App {
             .map(|tool| {
                 let mut tool = tool.clone();
                 if ranged {
-                    let (calls, rate) =
-                        self.range_tools.get(&tool.id).copied().unwrap_or((0, None));
+                    let (calls, rate) = self
+                        .range_tools
+                        .get(&tool.id)
+                        .map(|(calls, rate, _)| (*calls, *rate))
+                        .unwrap_or((0, None));
                     tool.invocations = calls;
                     tool.success_rate = rate;
                 }
@@ -168,8 +171,10 @@ mod tests {
         let rows = app.metrics_rows();
         app.select_metrics_row(&rows, 1);
         app.metrics_range = 1;
-        app.range_tools.insert("tool-29".into(), (100, Some(0.5)));
-        app.range_tools.insert("tool-01".into(), (50, None));
+        app.range_tools
+            .insert("tool-29".into(), (100, Some(0.5), Vec::new()));
+        app.range_tools
+            .insert("tool-01".into(), (50, None, Vec::new()));
         let rows = app.metrics_rows();
         assert_eq!(rows[0].id, "tool-29");
         assert_eq!(rows[0].invocations, 100);
@@ -178,7 +183,8 @@ mod tests {
             app.metrics_tools.borrow().selected.as_deref(),
             Some("tool-01")
         );
-        app.range_tools.insert("tool-00".into(), (50, None));
+        app.range_tools
+            .insert("tool-00".into(), (50, None, Vec::new()));
         let rows = app.metrics_rows();
         assert_eq!(rows[1].id, "tool-00");
         assert_eq!(rows[2].id, "tool-01");
