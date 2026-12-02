@@ -2690,9 +2690,9 @@ None ship by default (principle 1).
 - **State and logs.** `McpServerInfo.state` is `disabled`, `ready`
   (running without a recorded error), `idle` (starts on first use),
   `failed` (the latest start, sync, or call failed) or `auth needed` (an
-  HTTP server has no stored login or returned a structured authentication
-  failure). The separate
-  `logged_in` flag reports whether OAuth credentials are stored.
+  HTTP server returned a structured authentication failure). The separate
+  `logged_in` flag reports whether OAuth credentials are stored; it does not
+  determine server state.
   `last_error_at` is the Unix timestamp in seconds;
   `last_error_http_status` records an HTTP failure status and
   `last_error_requires_auth` records a structured authentication error.

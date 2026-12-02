@@ -18561,8 +18561,6 @@ fn mcp_state(s: &McpServerInfo) -> &'static str {
         "failed"
     } else if s.running {
         "ready"
-    } else if s.transport == "http" && !s.logged_in {
-        "auth needed"
     } else {
         "idle"
     }
@@ -18620,15 +18618,31 @@ mod mcp_state_tests {
         stdio.last_error_requires_auth = true;
         assert_eq!(mcp_state(&stdio), "failed");
 
-        assert_eq!(mcp_state(&server("http")), "auth needed");
-
-        let mut static_header = server("http");
-        static_header.running = true;
-        assert_eq!(mcp_state(&static_header), "ready");
+        let mut disabled_auth = server("http");
+        disabled_auth.disabled = true;
+        disabled_auth.last_error = Some("authorization rejected".into());
+        disabled_auth.last_error_requires_auth = true;
+        assert_eq!(mcp_state(&disabled_auth), "disabled");
 
         let mut remote_failure = server("http");
         remote_failure.last_error = Some("server unavailable".into());
         assert_eq!(mcp_state(&remote_failure), "failed");
+    }
+
+    #[test]
+    fn public_http_without_oauth_is_idle_when_fresh_and_after_reap() {
+        let mut public = server("http");
+        assert!(!public.logged_in);
+        assert_eq!(mcp_state(&public), "idle");
+
+        public.running = true;
+        assert_eq!(mcp_state(&public), "ready");
+        public.running = false;
+        assert_eq!(mcp_state(&public), "idle");
+
+        let mut with_login = server("http");
+        with_login.logged_in = true;
+        assert_eq!(mcp_state(&with_login), "idle");
     }
 
     #[tokio::test]
