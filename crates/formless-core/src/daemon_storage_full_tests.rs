@@ -1,0 +1,191 @@
+use super::*;
+use std::path::PathBuf;
+
+struct TestDirectory(PathBuf);
+
+impl TestDirectory {
+    fn new() -> Self {
+        let path = std::env::temp_dir().join(format!(
+            "formless-daemon-storage-full-{}",
+            uuid::Uuid::new_v4()
+        ));
+        Self(path)
+    }
+}
+
+impl Drop for TestDirectory {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn sqlite_full_run_teardown_stays_gated_until_probe_succeeds() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let root = TestDirectory::new();
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    let db_file = paths.db_file();
+    let mut config = Config::default();
+    config.naming.enabled = false;
+    config.save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let (session_id, run_id) = daemon
+        .with_store(|store| {
+            let session = store.create_session(None)?;
+            let run_id = store.create_run(&session.id)?;
+            Ok((session.id, run_id))
+        })
+        .unwrap();
+    let page_count = daemon
+        .with_store(|store| store.limit_to_current_page_count_for_test())
+        .unwrap();
+
+    let (tx, mut events) = mpsc::channel(32);
+    daemon.subs.locked().push(Subscriber {
+        conn: 1,
+        tx: tx.into(),
+        filter: Arc::new(StdMutex::new(EventFilter::default())),
+        kick: CancellationToken::new(),
+        gaps: BTreeMap::new(),
+    });
+    let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    daemon.runs.locked().insert(
+        session_id.clone(),
+        RunCtl {
+            run_id: run_id.clone(),
+            cancel: cancel.clone(),
+            cancel_flag: cancel_flag.clone(),
+            steer_tx,
+            steering: Arc::new(Default::default()),
+            retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
+        },
+    );
+    let code = "x".repeat(1024 * 1024);
+    *daemon.run_step_test.locked() = Some(Box::new(move |daemon| {
+        daemon.with_store(|store| {
+            store.create_tool_version(
+                "storage-full-run-test",
+                "test",
+                "{}",
+                "{}",
+                &code,
+                &formless_runtime::Capabilities::default(),
+                256,
+                "builtin",
+            )?;
+            Ok(())
+        })
+    }));
+
+    daemon
+        .clone()
+        .run_loop_inner(
+            session_id.clone(),
+            run_id.clone(),
+            cancel.clone(),
+            cancel_flag.clone(),
+            steer_rx,
+        )
+        .await;
+
+    assert!(cancel.is_cancelled());
+    assert!(cancel_flag.load(Ordering::SeqCst));
+    assert!(daemon.runs.locked().is_empty());
+    let state = daemon.storage_full.locked().clone().unwrap();
+    assert!(state.affected_runs.contains_key(&run_id));
+    let mut saw_pause = false;
+    while let Ok(message) = events.try_recv() {
+        if matches!(
+            message,
+            ServerMessage::Event(Event::RunPaused {
+                session_id: event_session,
+                run_id: event_run,
+                error,
+                ..
+            }) if event_session == session_id
+                && event_run == run_id
+                && error.contains("disk full")
+        ) {
+            saw_pause = true;
+            break;
+        }
+    }
+    assert!(saw_pause);
+
+    let probe_error = daemon.ensure_storage_available().unwrap_err();
+    assert!(crate::storage::is_storage_full_error(&probe_error));
+    assert!(daemon.storage_full.locked().is_some());
+    let admission_error = daemon
+        .start_run_forecast(session_id.clone(), None)
+        .unwrap_err();
+    assert!(crate::storage::is_storage_full_error(&admission_error));
+    assert!(daemon.storage_full.locked().is_some());
+
+    daemon
+        .with_store(|store| store.set_max_page_count_for_test(page_count + 32))
+        .unwrap();
+    daemon.ensure_storage_available().unwrap();
+    assert!(daemon.storage_full.locked().is_none());
+    drop(daemon);
+
+    let reopened = Store::open(&db_file).unwrap();
+    let status = reopened.run_status(&run_id).unwrap();
+    let error = reopened.run_error(&run_id).unwrap();
+    assert_eq!(status.as_deref(), Some("paused"));
+    assert_eq!(
+        error.as_deref(),
+        Some(crate::storage::StorageFullError.to_string().as_str())
+    );
+    let integrity_conn = rusqlite::Connection::open(&db_file).unwrap();
+    let integrity: String = integrity_conn
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+}
+
+#[cfg(unix)]
+#[test]
+fn artifact_io_storage_full_error_latches_the_active_run() {
+    let root = TestDirectory::new();
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    let mut config = Config::default();
+    config.naming.enabled = false;
+    config.save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let (session_id, run_id) = daemon
+        .with_store(|store| {
+            let session = store.create_session(None)?;
+            let run_id = store.create_run(&session.id)?;
+            Ok((session.id, run_id))
+        })
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let (steer_tx, _) = mpsc::unbounded_channel();
+    daemon.runs.locked().insert(
+        session_id.clone(),
+        RunCtl {
+            run_id: run_id.clone(),
+            cancel: cancel.clone(),
+            cancel_flag: cancel_flag.clone(),
+            steer_tx,
+            steering: Arc::new(Default::default()),
+            retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
+        },
+    );
+
+    let error = daemon.latch_storage_full_error(
+        std::io::Error::from_raw_os_error(libc::ENOSPC).into(),
+        Some((&session_id, &run_id)),
+    );
+    assert!(crate::storage::is_storage_full_error(&error));
+    assert!(cancel.is_cancelled());
+    assert!(cancel_flag.load(Ordering::SeqCst));
+    assert!(daemon
+        .storage_full
+        .locked()
+        .as_ref()
+        .is_some_and(|state| state.affected_runs.contains_key(&run_id)));
+}

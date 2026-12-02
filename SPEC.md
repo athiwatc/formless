@@ -3803,6 +3803,11 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
   snapshots), artifacts, daemon and MCP logs, skills and backups, with the
   data folder's total. The report reuses measurements where path and category
   rules agree. Concurrent changes can affect counts within one report.
+- **Low disk space.** `formless doctor` warns when less than 1 GiB is free
+  on the data volume and names the largest consumers: `formless.db`,
+  `-wal`, artifacts, rotated logs and `.bak` files. A schema migration
+  refuses to start unless the required pre-migration backup has enough free
+  space; it never skips that backup.
 - **Clean-up.** `Gc {dry_run}` (`formless gc [--dry-run]`, TUI `/gc` then
   `/gc run`, web Clean up… which shows the dry run before "Free"):
   artifacts past their retention, `/rewind` payload beyond `run_files.*`
@@ -6820,8 +6825,7 @@ or an operating-system process sandbox.
   failure names the newest backup (a pre-migration `*.bak` beside the
   database or a daily one in `backups/`) and the `formless restore FILE`
   command, and leaves the file untouched. The §16 checklist at the top of
-  `crates/formless-core/tests/edge_cases.rs` maps each bullet to its test. **Disk full:** writes fail loudly;
-  the Run pauses; no partial Tool version is ever visible.
+  `crates/formless-core/tests/edge_cases.rs` maps each bullet to its test. **Disk full:** writes fail loudly; the typed storage-full condition is retained in memory, active Runs pause with a broadcast reason, and new Runs/jobs fail until a successful write probe. No partial Tool version is ever visible.
 - **Huge Tool output / huge file:** streamed to artifact (§9.6); context
   receives preview only. **JS infinite loop:** burns its own sandbox thread
   until user cancel (§6.1); daemon stays responsive.

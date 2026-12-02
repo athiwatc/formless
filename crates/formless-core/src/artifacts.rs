@@ -184,14 +184,14 @@ pub(crate) struct LiveEmitFile {
 }
 
 impl LiveEmitFile {
-    pub(crate) fn new(dir: &std::path::Path) -> std::result::Result<Self, String> {
+    pub(crate) fn new(dir: &std::path::Path) -> Result<Self> {
         let emitting = emitting_dir(dir);
         let path = emitting.join(format!("emit-{}.txt", uuid::Uuid::new_v4()));
-        let active_path = std::path::absolute(&path).map_err(|e| e.to_string())?;
+        let active_path = std::path::absolute(&path).context("resolve emitted artifact path")?;
         let mut live = live_emits()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        std::fs::create_dir_all(&emitting).map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&emitting).context("create emitted artifact directory")?;
         live.insert(active_path.clone());
         Ok(Self {
             path,
@@ -222,9 +222,9 @@ impl LiveEmitFile {
         Ok(())
     }
 
-    pub(crate) fn emit(&mut self, chunk: &str, cap: u64) -> std::result::Result<(), String> {
+    pub(crate) fn emit(&mut self, chunk: &str, cap: u64) -> Result<()> {
         use std::io::Write;
-        Self::check_limit(self.bytes, chunk, cap)?;
+        Self::check_limit(self.bytes, chunk, cap).map_err(anyhow::Error::msg)?;
         let _live = live_emits()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -232,9 +232,9 @@ impl LiveEmitFile {
             .create(true)
             .append(true)
             .open(&self.path)
-            .map_err(|e| e.to_string())?;
+            .context("open emitted artifact")?;
         file.write_all(chunk.as_bytes())
-            .map_err(|e| e.to_string())?;
+            .context("write emitted artifact")?;
         self.bytes += chunk.len() as i64;
         Ok(())
     }
