@@ -4,6 +4,7 @@ import { readFileSync } from "node:fs";
 import vm from "node:vm";
 
 const source = readFileSync(new URL("./web/app.js", import.meta.url), "utf8");
+const styles = readFileSync(new URL("./web/app.css", import.meta.url), "utf8");
 const page = readFileSync(new URL("./web/index.html", import.meta.url), "utf8");
 function fn(name) {
   const start = source.search(new RegExp("  (?:async )?function " + name + "\\("));
@@ -14,6 +15,15 @@ function fn(name) {
 test("lazy frontend imports are pinned to the page build", () => {
   assert.match(source, /import\("\.\/transport\.mjs\?v="\s*\+\s*BUILD_ID\)/);
   assert.match(source, /const MERMAID_SRC = "\/vendor\/mermaid\.min\.js\?v=" \+ BUILD_ID/);
+});
+
+test("update notices let navigation receive clicks while Reload stays interactive", () => {
+  const stack = styles.match(/\.notice-stack\s*\{([^}]*)\}/)?.[1];
+  const notices = styles.match(/\.notice-stack\s*>\s*\*\s*\{([^}]*)\}/)?.[1];
+  const reload = styles.match(/\.notice-stack\s+#update-reload\s*\{([^}]*)\}/)?.[1];
+  assert.match(stack, /pointer-events:\s*none/);
+  assert.match(notices, /pointer-events:\s*none/);
+  assert.match(reload, /pointer-events:\s*auto/);
 });
 
 test("Settings exposes the current web client build and protocol", () => {
