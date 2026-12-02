@@ -10,6 +10,9 @@ base64.workspace = true
 chrono.workspace = true
 directories.workspace = true
 crossterm = "0.28"
+icu_collator = "~2.3.0"
+icu_decimal = { version = "~2.3.0", features = ["alloc", "ryu"] }
+icu_locale_core = "~2.3.0"
 formless-core = { path = "../formless-core" }
 formless-protocol = { path = "../formless-protocol" }
 formless-runtime = { path = "../formless-runtime" }
@@ -18,6 +21,7 @@ qrcode = { version = "0.14", default-features = false }
 # Kitty takes PNG only: other image formats are transcoded (#881).
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp"] }
 ratatui = { version = "0.29", features = ["unstable-rendered-line-info"] }
+serde.workspace = true
 serde_json.workspace = true
 # Already locked; parse editor argv without invoking an implicit shell.
 shlex = "2"

@@ -73,6 +73,7 @@ pub fn affects(event: &Event, source: &str, target: &str) -> bool {
 }
 
 pub fn review_lines(basis: &BranchSummaryBasis, preview: &BranchSummaryPreview) -> Vec<String> {
+    use crate::i18n::{money, Money};
     use crate::text::escape_approval_controls as approval_text;
 
     let u = &preview.usage;
@@ -83,7 +84,7 @@ pub fn review_lines(basis: &BranchSummaryBasis, preview: &BranchSummaryPreview) 
         approval_text(&format!("Provider: {} · requested model: {} · served model: {}", if preview.provider.is_empty() { "unknown" } else { &preview.provider }, if preview.requested_model.is_empty() { "unknown" } else { &preview.requested_model }, if preview.served_model.is_empty() { "unknown" } else { &preview.served_model })).into_owned(),
         format!("Reported usage: {} input / {} output tokens · {} cached / {} cache-write · {}/{} requests reported", u.reported_prompt_tokens, u.reported_completion_tokens, u.reported_cached_tokens, u.reported_cache_write_tokens, u.reported_requests, u.requests),
         if u.usage_complete { "Usage coverage: complete".into() } else { "Usage coverage: incomplete or unknown; missing usage is not zero".into() },
-        match u.cost { Some(cost) => format!("Recorded cost: ${cost:.6}"), None => format!("Total cost: unknown · priced subtotal only: ${:.6}", u.priced_cost_subtotal) },
+        match u.cost { Some(cost) => format!("Recorded cost: {}", money(cost, Money::Report)), None => format!("Total cost: unknown · priced subtotal only: {}", money(u.priced_cost_subtotal, Money::Report)) },
         format!("Source projection: {}/{} messages and {}/{} bytes; {} messages and {} bytes omitted; {} messages truncated", p.included_messages, p.total_messages, p.included_bytes, p.total_bytes, p.omitted_messages, p.omitted_bytes, p.truncated_messages),
     ];
     if p.metadata_omitted {

@@ -4,6 +4,8 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 
 const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
+const moneyPolicy = readFileSync(new URL('./web/locale-policy.js', import.meta.url), 'utf8');
+const shared = JSON.parse(readFileSync(new URL('./locale-fixture.json', import.meta.url), 'utf8'));
 function fn(name) {
   const start = source.search(new RegExp('  (?:async )?function ' + name + '\\('));
   assert.ok(start >= 0, name);
@@ -15,8 +17,8 @@ function fixture(language = 'en', browser = 'en-US') {
     document: { documentElement: { lang: 'en' } },
   });
   const catalog = source.slice(source.indexOf('  const I18N ='), source.indexOf('  function uiLang()'));
-  vm.runInContext(catalog, c);
-  vm.runInContext(['uiLang', 'tr', 'uiLocale', 'uiFormat', 'uiFixed', 'uiMoney', 'applyLanguage', 'clock', 'humanBytes', 'usageText'].map(fn).join('\n'), c);
+  vm.runInContext(moneyPolicy + catalog, c);
+  vm.runInContext(['uiLang', 'tr', 'uiLocaleTag', 'uiLocale', 'uiFormat', 'uiFixed', 'uiMoney', 'compareListNames', 'compareSessions', 'visibleTools', 'applyLanguage', 'clock', 'relTime', 'humanBytes', 'usageText'].map(fn).join('\n'), c);
   return c;
 }
 
@@ -27,7 +29,8 @@ test('UI locale and HTML language follow explicit, Auto and fallback choices', (
   ]) {
     const c = fixture(language, browser);
     assert.equal(c.uiLang(), effective);
-    assert.equal(c.uiLocale(), `${effective === 'th' ? 'th-TH' : 'en-US'}-u-ca-gregory-nu-latn`);
+    const tag = language === 'auto' && browser === 'de-DE' ? 'de-DE' : effective === 'th' ? 'th-TH' : 'en-US';
+    assert.equal(c.uiLocale(), `${tag}-u-ca-gregory-nu-latn`);
     c.applyLanguage();
     assert.equal(c.document.documentElement.lang, effective);
     assert.equal(c.applyLanguage(), false, 'unchanged language does not trigger another full render');
@@ -35,6 +38,11 @@ test('UI locale and HTML language follow explicit, Auto and fallback choices', (
     assert.equal(c.applyLanguage(), true);
     assert.equal(c.document.documentElement.lang, c.uiLang());
   }
+  const c = fixture('en', 'de-DE');
+  assert.equal(c.applyLanguage(), true);
+  c.S.settings.tui.language = 'auto';
+  assert.equal(c.applyLanguage(), true, 'formatting changes even when the catalog stays English');
+  assert.equal(c.document.documentElement.lang, 'en');
 });
 
 test('first approval renders Thai guidance from the catalog and keeps command names literal', () => {
@@ -73,23 +81,50 @@ test('English and Thai dates use Gregorian years and Latin digits', () => {
     assert.equal(c.uiFormat(new Date('invalid')), '—');
     assert.equal(c.clock('invalid'), '');
   }
+  const c = fixture('th');
+  const previous = Date.now() - 3 * 86_400_000;
+  assert.equal(c.relTime(new Date(previous).toISOString()), '3 วันที่แล้ว');
 });
 
 test('numbers, fixed decimals, USD and small published prices share the UI formatter', () => {
-  for (const language of ['en', 'th']) {
-    const c = fixture(language);
-    const locale = language === 'th' ? 'th-TH-u-ca-gregory-nu-latn' : 'en-US-u-ca-gregory-nu-latn';
-    assert.equal(c.uiFormat(1234567), new Intl.NumberFormat(locale).format(1234567));
+  for (const [tag, expected] of Object.entries(shared.locales)) {
+    const c = fixture('auto', tag);
+    const locale = c.uiLocale();
+    assert.equal(c.uiFormat(shared.tokens), expected.number);
     assert.equal(c.uiFixed(1234.5, 2), new Intl.NumberFormat(locale, { minimumFractionDigits: 2, maximumFractionDigits: 2, useGrouping: false }).format(1234.5));
-    for (const value of [0, -1.25, 1234.56789]) {
-      assert.equal(c.uiMoney(value, 4), new Intl.NumberFormat(locale, { style: 'currency', currency: 'USD', minimumFractionDigits: 4, maximumFractionDigits: 4 }).format(value));
-    }
-    assert.ok(c.uiMoney(0.000001, null).includes('0.000001'));
+    assert.deepEqual(shared.amounts.map(([context, value]) => c.uiMoney(value, context)), expected.money, tag);
+    assert.ok(c.uiMoney(0.000001, 'price').includes(c.uiFormat(0.000001, { maximumFractionDigits: 6 })));
+    assert.equal(c.uiMoney(Infinity), '—');
     assert.equal(c.uiFormat(Infinity), '—');
     assert.equal(c.uiFormat(null), '—', 'unknown is never displayed as zero');
     assert.equal(c.humanBytes(1), '1 B');
     assert.ok(c.usageText({ steps: 2, prompt_tokens: 1200, completion_tokens: 3, cached_tokens: 0, cost: 0.25 }).includes(c.uiMoney(0.25)));
   }
+});
+
+test('Tools and Sessions use the shared fixture name order and deterministic ties', () => {
+  for (const [tag, expected] of Object.entries(shared.locales)) {
+    const c = fixture('auto', tag);
+    const sessions = shared.names.map((name, id) => ({ name, id }));
+    c.S.tools = sessions;
+    c.$ = () => ({ value: '' });
+    for (const key of ['name', 'used']) {
+      c.S.toolSort = { key, reverse: false };
+      assert.deepEqual(c.visibleTools().map(row => row.id), expected.order, tag + ': Tools, ' + key);
+    }
+    c.S.sessionSortByName = true;
+    assert.deepEqual(sessions.slice().sort(c.compareSessions).map(row => row.id), expected.order, tag + ': Sessions');
+    const pinned = { name: 'zzz', id: 'pin', pinned: true };
+    const archived = { name: 'aaa', id: 'archive', archived: true };
+    assert.deepEqual([archived, pinned, ...sessions].sort(c.compareSessions).map(row => row.id), ['pin', ...expected.order, 'archive']);
+  }
+});
+
+test('code fonts provide CJK and Thai fallbacks before the generic monospace family', () => {
+  const css = readFileSync(new URL('./web/app.css', import.meta.url), 'utf8');
+  const stack = css.match(/--mono: ([^;]+)/)?.[1];
+  assert.match(stack, /"Noto Sans Mono CJK [^"]+".*"Noto Sans Thai".*monospace$/);
+  assert.match(css, /\.chip \.targs\s*\{\s*font-family: var\(--mono\)/);
 });
 
 test('numeric DOM labels localize while machine attributes and source text stay unchanged', () => {
@@ -130,4 +165,5 @@ test('locale drift gate rejects bare calls and formatted numeric bypasses', () =
     assert.equal(bareLocaleCalls(stale).length, 1, stale);
   }
   assert.deepEqual(bareLocaleCalls('n.toLocaleString(uiLocale(), {})'), []);
+  assert.doesNotMatch(source, /\.name\.localeCompare\(/);
 });

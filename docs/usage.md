@@ -192,10 +192,11 @@ or run `formless config set tui.language th` for Thai. Use
 `formless config set tui.language en` for English or
 `formless config set tui.language auto` to follow the locale. Auto uses the
 first nonempty `LC_ALL`, `LC_MESSAGES`, then `LANG` value in the TUI, and the
-browser language on the web; Thai locales select Thai, otherwise English.
-Supported interface text and date/number formatting follow that choice, but
-catalog coverage is partial: untranslated strings and some daemon messages
-remain English. Web dates retain the Gregorian calendar and Latin digits.
+browser language on the web. Thai locales select Thai; German locales use
+German numbers, USD amounts, and name sorting with English interface text. Other locales
+fall back to US English. Catalog coverage is partial: untranslated strings and
+some daemon messages remain English. Dates retain the Gregorian calendar and
+Latin digits; displayed costs stay in USD.
 This setting does not translate agent answers; asking for answers in Thai is
 a separate preference. See [SPEC §10.8](../SPEC.md#108-language) for details.
 

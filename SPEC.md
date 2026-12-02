@@ -5410,12 +5410,16 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
 
 ### 10.8 Language
 
-- Web dates and numbers use the active UI language through one formatter:
-  English uses `en-US`, Thai uses `th-TH`, with the Gregorian calendar and
-  Latin digits pinned explicitly to match TUI/ISO years. Currency remains USD
-  and uses that locale's currency conventions. The document's `lang` follows
-  the effective UI language, including Auto and live settings changes. Machine
-  values (JSON, identifiers, form values and CSS coordinates) remain unlocalized.
+- Each client uses the same formatting locales: `en-US` for English,
+  `th-TH` for Thai, and `de-DE` for German in Auto (with English interface
+  strings). Other locales fall back to `en-US`. Dates retain the Gregorian
+  calendar and Latin digits. Full token counts use locale-specific digit
+  grouping; narrow summaries can abbreviate them. Currency remains USD and
+  uses locale-specific symbols and separators with precision shared across
+  clients. Tools and Sessions use locale-aware collation when sorted by name;
+  recent Sessions still come first by default. The web document's `lang`
+  follows the text catalog, including live settings changes. Machine values
+  (JSON, identifiers, form values and CSS coordinates) remain unlocalized.
 
 - UI strings live in catalogs keyed by the English text: the TUI's
   `i18n.rs` (`tr`) and the web's `I18N` table in `app.js` (`tr`). A
@@ -5427,9 +5431,8 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   the composer, its buttons and the run banners.
 - `tui.language` (`auto`, `en`, `th`) chooses it; `auto` follows the
   system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`) in the TUI and the
-  browser's language on the web. Message times use the language's day
-  and month names (`3 มี.ค. 14:02`), the web formats dates and numbers
-  with that locale, and token counts are digit-grouped.
+  browser's language on the web. Thai message times use Thai day and
+  month names (`3 มี.ค. 14:02`).
 - Agent answers are not translated; they are in whatever language the
   conversation is in.
 

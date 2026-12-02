@@ -75,6 +75,10 @@ function setup(names, extras = {}) {
     vm.runInContext(source.slice(start, end), context);
   }
   const implementations = names.includes('applyIncomingShare') ? [...names, 'applyIncomingShareRecord'] : names;
+  if (names.some(name => ['sessionComparisonText', 'branchSummaryReviewText', 'compareModelsCommand'].includes(name))) {
+    vm.runInContext(readFileSync(new URL('./web/locale-policy.js', import.meta.url), 'utf8'), context);
+    vm.runInContext(['uiLocaleTag', 'uiLocale', 'uiFormat', 'uiMoney'].map(fn).join('\n'), context);
+  }
   vm.runInContext([...new Set([...dependencies, ...implementations])].map(fn).join('\n'), context);
   return context;
 }

@@ -1,6 +1,9 @@
 //! Read-only Session presentation. Rows retain their original Session index so
 //! painting, selection, clicks and bulk actions all address the same identity.
-use crate::text;
+use crate::{
+    i18n::{money, Money},
+    text,
+};
 use formless_protocol::SessionInfo;
 use std::collections::{HashMap, HashSet};
 use unicode_segmentation::UnicodeSegmentation;
@@ -168,19 +171,19 @@ pub fn comparison_lines(comparison: &formless_protocol::SessionComparison) -> Ve
         ));
         lines.push(format!("  Usage coverage: {} · {} unallocated requests ({} input / {} output) · {} unknown Runs", if usage.usage_complete { "complete" } else { "incomplete; missing usage is not zero" }, usage.unallocated_requests, usage.unallocated_prompt_tokens, usage.unallocated_completion_tokens, usage.unknown_runs));
         lines.push(match usage.cost {
-            Some(cost) => format!("  Recorded branch cost: ${cost:.6}"),
+            Some(cost) => format!("  Recorded branch cost: {}", money(cost, Money::Report)),
             None => format!(
-                "  Total cost: unknown · priced allocated subtotal only: ${:.6}",
-                usage.priced_cost_subtotal
+                "  Total cost: unknown · priced allocated subtotal only: {}",
+                money(usage.priced_cost_subtotal, Money::Report)
             ),
         });
         if let Some([low, high]) = usage.known_records_cost_range {
-            lines.push(format!("  Observed priced rows allocation range only: ${low:.6}–${high:.6}; excludes missing usage and unpriced rows"));
+            lines.push(format!("  Observed priced rows allocation range only: {}–{}; excludes missing usage and unpriced rows", money(low, Money::Report), money(high, Money::Report)));
         }
         if usage.unallocated_requests > 0 {
             lines.push(format!(
-                "  Unallocated priced subtotal only: ${:.6}",
-                usage.unallocated_priced_cost_subtotal
+                "  Unallocated priced subtotal only: {}",
+                money(usage.unallocated_priced_cost_subtotal, Money::Report)
             ));
         }
         if usage.estimated_requests > 0 {
