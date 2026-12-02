@@ -1099,6 +1099,43 @@ fn capability_audit_counts_legacy_and_incomplete_evidence_without_proposing() {
 
 #[cfg(test)]
 #[test]
+fn optimiser_daily_attempt_allowance_excludes_capability_narrowing() {
+    let store = Store::open_in_memory().unwrap();
+    let caps = Capabilities::parse(&[]).unwrap();
+    let (tool, version) = store
+        .create_tool_version(
+            "attempt_allowance_fixture",
+            "",
+            "{}",
+            "{}",
+            "",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let candidate = CandidateData {
+        code: "function run(){return true;}".into(),
+        description: "fixture".into(),
+        input_schema: "{}".into(),
+        output_schema: "{}".into(),
+        capabilities: caps.to_specs(),
+        memory_mb: 64,
+    };
+    store
+        .create_attempt(&tool.id, version, &candidate, 0)
+        .unwrap();
+    let narrowing = store
+        .create_attempt(&tool.id, version, &candidate, 0)
+        .unwrap();
+    store
+        .set_attempt_kind(&narrowing, "capability_narrowing")
+        .unwrap();
+    assert_eq!(store.attempts_today(&tool.id).unwrap(), 1);
+}
+
+#[cfg(test)]
+#[test]
 fn invocation_served_models_are_exposed_in_tool_detail() {
     let store = Store::open_in_memory().unwrap();
     let caps = Capabilities::parse(&[]).unwrap();
@@ -2082,7 +2119,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 86;
+pub const SCHEMA_VERSION: i64 = 87;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -2390,7 +2427,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 84] = [
+const MIGRATIONS: [(i64, MigrationStep); 85] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -2796,6 +2833,13 @@ const MIGRATIONS: [(i64, MigrationStep); 84] = [
             "eligible INTEGER NOT NULL DEFAULT -1",
         )?;
         Ok(())
+    }),
+    (87, |c| {
+        add_column(
+            c,
+            "optimiser_attempts",
+            "attempt_kind TEXT NOT NULL DEFAULT 'repair'",
+        )
     }),
 ];
 
@@ -9761,6 +9805,17 @@ impl Store {
         Ok(id)
     }
 
+    pub fn set_attempt_kind(&self, id: &str, kind: &str) -> Result<()> {
+        if !matches!(kind, "repair" | "capability_narrowing") {
+            return Err(anyhow!("invalid optimiser attempt kind"));
+        }
+        self.ex(
+            "UPDATE optimiser_attempts SET attempt_kind=?2 WHERE id=?1",
+            params![id, kind],
+        )?;
+        Ok(())
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn update_attempt(
         &self,
@@ -9843,7 +9898,8 @@ impl Store {
     pub fn attempts_today(&self, tool_id: &str) -> Result<i64> {
         let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
         Ok(self.conn.query_row(
-            "SELECT COUNT(*) FROM optimiser_attempts WHERE tool_id=?1 AND created_at LIKE ?2",
+            "SELECT COUNT(*) FROM optimiser_attempts
+             WHERE tool_id=?1 AND created_at LIKE ?2 AND attempt_kind='repair'",
             params![tool_id, format!("{today}%")],
             |r| r.get(0),
         )?)

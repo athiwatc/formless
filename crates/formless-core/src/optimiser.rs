@@ -714,6 +714,7 @@ impl Daemon {
                         None,
                         0,
                         0,
+                        true,
                         cfg,
                     );
                 }
@@ -881,6 +882,7 @@ impl Daemon {
                 None,
                 0,
                 0,
+                !approvals.capability_narrowing,
                 &cfg,
             );
             return;
@@ -966,13 +968,15 @@ impl Daemon {
             memory_mb: version.memory_mb,
         };
         let attempt_id = self.with_store(|st| {
-            st.create_attempt_with_replay_snapshot(
+            let id = st.create_attempt_with_replay_snapshot(
                 tool_id,
                 expected_version,
                 &candidate,
                 0,
                 &snapshot.id,
-            )
+            )?;
+            st.set_attempt_kind(&id, "capability_narrowing")?;
+            Ok(id)
         })?;
         let replay_attempt_id = attempt_id.clone();
         let daemon = self.clone();
@@ -1017,6 +1021,7 @@ impl Daemon {
                 None,
                 0,
                 0,
+                !approvals.capability_narrowing,
                 cfg,
             );
             return;
@@ -1312,6 +1317,7 @@ impl Daemon {
                 Some(base_score),
                 total,
                 regressions,
+                !approvals.capability_narrowing,
                 cfg,
             );
         }
@@ -1500,11 +1506,15 @@ impl Daemon {
         }) {
             Ok(PromotionCommit::Applied(new_info, version)) => {
                 let _ = self.with_store(|st| {
-                    let _ = st.set_consecutive_failures(&info.id, 0);
-                    let _ = st.set_needs_attention(&info.id, false);
+                    if !approvals.capability_narrowing {
+                        let _ = st.set_consecutive_failures(&info.id, 0);
+                        let _ = st.set_needs_attention(&info.id, false);
+                    }
                     st.audit(author, "tool.promote", &format!("{} v{version}", info.name))
                 });
-                self.set_cooldown_now(&info.id, cfg);
+                if !approvals.capability_narrowing {
+                    self.set_cooldown_now(&info.id, cfg);
+                }
                 self.activity(&info.name, format!("promoted candidate as v{version}"));
                 self.broadcast(Event::ToolUpdated { tool: new_info });
             }
@@ -1538,6 +1548,7 @@ impl Daemon {
         base_score: Option<f64>,
         replay_total: i64,
         regressions: i64,
+        repair_failure: bool,
         cfg: &Config,
     ) {
         let _ = self.with_store(|st| {
@@ -1551,12 +1562,17 @@ impl Daemon {
                 regressions,
             )
         });
-        let (_, consec) = self
-            .with_store(|st| st.get_opt_state(&info.id))
-            .unwrap_or((None, 0));
-        let consec = consec + 1;
-        let _ = self.with_store(|st| st.set_consecutive_failures(&info.id, consec));
-        self.set_cooldown_now(&info.id, cfg);
+        let consec = if repair_failure {
+            let (_, consec) = self
+                .with_store(|st| st.get_opt_state(&info.id))
+                .unwrap_or((None, 0));
+            let consec = consec + 1;
+            let _ = self.with_store(|st| st.set_consecutive_failures(&info.id, consec));
+            self.set_cooldown_now(&info.id, cfg);
+            Some(consec)
+        } else {
+            None
+        };
         self.activity(&info.name, format!("candidate {status}: {detail}"));
         let _ = self.with_store(|st| {
             st.audit(
@@ -1565,7 +1581,7 @@ impl Daemon {
                 &format!("{}: {detail}", info.name),
             )
         });
-        if consec >= cfg.optimiser.give_up_after_failures as i64 {
+        if consec.is_some_and(|consec| consec >= cfg.optimiser.give_up_after_failures as i64) {
             let _ = self.with_store(|st| st.set_needs_attention(&info.id, true));
             let _ = self.with_store(|st| st.audit("optimiser", "tool.needs_attention", &info.name));
             self.activity(

@@ -560,12 +560,42 @@ async fn user_accepted_narrowing_replays_equal_candidate_and_keeps_rollback_vers
     let (base_version, proposal) =
         seed_narrowing_history(&f, "fs:read:/tmp/root", "fs:read:/tmp/root/file");
     assert_eq!(proposal, ["fs:read:/tmp/root/file"]);
+    let cfg = f.daemon.config().unwrap();
+    let failure_streak = (cfg.optimiser.give_up_after_failures as i64 - 1).max(0);
+    let cooldown_until = (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339();
+    f.daemon
+        .with_store(|st| {
+            st.set_consecutive_failures(&f.tool.id, failure_streak)?;
+            st.set_cooldown(&f.tool.id, Some(&cooldown_until))?;
+            st.set_needs_attention(&f.tool.id, false)
+        })
+        .unwrap();
     let attempt = f
         .daemon
         .begin_capability_narrowing(&f.tool.id, base_version, &proposal)
         .unwrap();
+    assert_eq!(
+        f.daemon
+            .with_store(|st| st.attempts_today(&f.tool.id))
+            .unwrap(),
+        0
+    );
     wait_for_attempt(&f, &attempt, "awaiting_approval").await;
     assert_eq!(f.version(), base_version);
+    assert_eq!(
+        f.daemon
+            .with_store(|st| st.get_opt_state(&f.tool.id))
+            .unwrap(),
+        (Some(cooldown_until.clone()), failure_streak)
+    );
+    assert!(
+        !f.daemon
+            .with_store(|st| st.get_tool_current(&f.tool.id))
+            .unwrap()
+            .unwrap()
+            .0
+            .needs_attention
+    );
     let evidence = f.detail(&attempt);
     assert_eq!(
         evidence["holdout"]["paired"]["reason"],
@@ -605,6 +635,20 @@ async fn user_accepted_narrowing_replays_equal_candidate_and_keeps_rollback_vers
         f.detail(&attempt)
     );
     assert_eq!(f.status(&attempt), "promoted");
+    assert_eq!(
+        f.daemon
+            .with_store(|st| st.get_opt_state(&f.tool.id))
+            .unwrap(),
+        (Some(cooldown_until), failure_streak)
+    );
+    assert!(
+        !f.daemon
+            .with_store(|st| st.get_tool_current(&f.tool.id))
+            .unwrap()
+            .unwrap()
+            .0
+            .needs_attention
+    );
     assert_eq!(f.detail(&attempt)["holdout"]["manual_acknowledged"], true);
     let detail = f
         .daemon
