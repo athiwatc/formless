@@ -106,7 +106,8 @@ try:
           __cronFixture.setPreviewHandler(async req => {
             if (req.type !== 'preview_schedule') throw new Error('unexpected request: ' + req.type);
             window.__previewScheduleRequests.push(req);
-            return {cron:req.schedule, next:['2026-12-02T00:00:00Z']};
+            if (req.schedule === '@unknown') throw new Error('invalid schedule: @unknown');
+            return {cron:req.schedule, next:['2026-11-01T01:30:00-04:00','2026-11-01T01:30:00-05:00']};
           });
         }''')
         page.get_by_role('button', name='New job', exact=True).click()
@@ -121,10 +122,18 @@ try:
         custom = body.get_by_label('Schedule: plain English or cron (minute hour day month weekday)', exact=True)
         for expr, expected in CASES:
             custom.fill(expr)
-            page.wait_for_function('''([expected, expression]) => {
-              const text=document.querySelector('#ask-body [aria-live="polite"]')?.textContent;
-              return text?.startsWith(`Runs ${expected} (${expression}) · Next:`);
-            }''', arg=[expected, expr.strip()])
+            if expr.strip() == '@unknown':
+                page.wait_for_function('''() => document.querySelector('#ask-body [aria-live="polite"]')?.textContent
+                  === 'Schedule preview failed: invalid schedule: @unknown' ''')
+                preview = body.locator('[aria-live="polite"]')
+                assert preview.get_attribute('role') == 'alert'
+                assert 'error' in preview.get_attribute('class').split()
+            else:
+                page.wait_for_function('''([expected, expression]) => {
+                  const text=document.querySelector('#ask-body [aria-live="polite"]')?.textContent;
+                  return text?.startsWith(`Runs ${expected} (${expression}) · Next: `)
+                    && text.endsWith('2026-11-01T01:30:00-04:00, 2026-11-01T01:30:00-05:00');
+                }''', arg=[expected, expr.strip()])
         requests = page.evaluate('window.__previewScheduleRequests')
         assert requests == [{'type': 'preview_schedule', 'schedule': expr.strip()} for expr, _ in CASES], requests
         print(f'PASS {len(CASES)} daemon-backed custom cron previews', flush=True)

@@ -573,12 +573,34 @@ mod schedule_tests {
     }
 
     #[test]
-    fn schedule_preview_first_run_matches_the_job_run_for_the_same_now() {
-        let now = Local.with_ymd_and_hms(2026, 1, 4, 8, 0, 0).unwrap();
-        for cron in ["* * * * *", "0 9 * * 1-5", "@daily", "0 0 29 2 *"] {
-            let preview = next_runs(cron, now, 3).unwrap();
-            let stored_next_run = first_run(Some(cron), None, now).unwrap();
-            assert_eq!(preview.first(), Some(&stored_next_run), "{cron}");
+    fn schedule_preview_first_run_matches_for_generated_times_around_boundaries() {
+        for (year, month, day) in [(2026, 1, 5), (2026, 3, 1), (2026, 11, 1), (2028, 2, 29)] {
+            for hour in [6, 10, 14, 18] {
+                for minute in [0, 17, 41] {
+                    let Some(target) = Local
+                        .with_ymd_and_hms(year, month, day, hour, minute, 0)
+                        .single()
+                    else {
+                        continue;
+                    };
+                    let weekday = target.weekday().num_days_from_sunday();
+                    let crons = [
+                        "* * * * *".to_string(),
+                        format!("{minute} {hour} * * *"),
+                        format!("{minute} {hour} * * {weekday}"),
+                        format!("{minute} {hour} {day} {month} *"),
+                        "@daily".to_string(),
+                    ];
+                    for cron in crons {
+                        for delta in [-1, 0, 1] {
+                            let now = target + Duration::seconds(delta);
+                            let preview = next_runs(&cron, now, 3).unwrap();
+                            let stored_next_run = first_run(Some(&cron), None, now).unwrap();
+                            assert_eq!(preview.first(), Some(&stored_next_run), "{cron} at {now}");
+                        }
+                    }
+                }
+            }
         }
     }
 

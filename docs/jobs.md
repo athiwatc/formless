@@ -29,7 +29,8 @@ formless jobs preview "0 9 * * 1-5" --json
 ```
 
 The daemon interprets the schedule and projects up to three times from its
-current local time. The preview leaves Jobs unchanged. A recurring schedule
+current local time. Projected timestamps use RFC3339 with the daemon's local
+offset. The preview leaves Jobs unchanged. A recurring schedule
 with no next occurrence returns `cron never matches`, the same error as
 `jobs add`; other checks, such as the prompt and target, can still make adding
 the Job fail. Use `jobs add --at` for one-shot times.

@@ -85,12 +85,12 @@ async function openCustomJobDialog(response) {
 test('custom job schedule preview shows the daemon cron and projected times', async () => {
   const result = await openCustomJobDialog({
     cron: '0 9 * * 1-5',
-    next: ['2026-11-02T09:00:00Z', '2026-11-03T09:00:00Z'],
+    next: ['2026-11-01T01:30:00-04:00', '2026-11-01T01:30:00-05:00'],
   });
   assert.deepEqual(result.requests, [{ type: 'preview_schedule', schedule: 'whenever' }]);
   assert.equal(result.submission.type, 'add_job');
   assert.match(result.preview.textContent, /human:0 9 \* \* 1-5 \(0 9 \* \* 1-5\)/);
-  assert.match(result.preview.textContent, /2026-11-02T09:00:00\.000Z, 2026-11-03T09:00:00\.000Z/);
+  assert.match(result.preview.textContent, /2026-11-01T01:30:00-04:00, 2026-11-01T01:30:00-05:00/);
   assert.equal(result.preview.className, 'muted');
 });
 

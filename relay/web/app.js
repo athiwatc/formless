@@ -8732,7 +8732,7 @@
           try {
             const result = await request({ type: "preview_schedule", schedule: s.cron });
             if (seq !== previewSeq) return;
-            const next = Array.isArray(result.next) ? result.next.map((time) => uiFormat(new Date(time))) : [];
+            const next = Array.isArray(result.next) ? result.next : [];
             preview.textContent = "Runs " + describeCron(result.cron) + " (" + result.cron + ")" + (next.length ? " · Next: " + next.join(", ") : "");
             preview.className = "muted";
             preview.setAttribute("role", "status");

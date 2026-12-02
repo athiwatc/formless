@@ -3901,9 +3901,10 @@ refresh a cache, nightly cleanup.
     intervals must divide 60 minutes or 24 hours evenly. Use explicit cron
     to schedule uneven gaps at particular clock times.
     `PreviewSchedule {schedule}` returns the cron and up to three projected
-    recurring times from the daemon's current local time. A cron with no next
-    occurrence returns the same `cron never matches` error as `AddJob`. The
-    web custom-schedule field displays this daemon preview or its error.
+    recurring times from the daemon's current local time, as RFC3339 timestamps
+    with their offsets. A cron with no next occurrence returns the same
+    `cron never matches` error as `AddJob`. The web custom-schedule field
+    displays these daemon timestamps unchanged or its error.
     `formless jobs add` prints the `next_run` returned with the stored Job,
     rather than making a second time-dependent preview. `formless jobs preview
     SCHEDULE [--json]` requests the same read-only preview without creating or
