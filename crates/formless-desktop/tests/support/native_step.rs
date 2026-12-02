@@ -196,8 +196,15 @@ fn native_step_truncation_stale_context_and_unknown_write_cannot_be_retried(
 ) {
     let (handle, shell) = open(cx, WIDE, 0, 0);
     begin(cx, handle, &shell, false);
-    step(cx, handle, |window, _| {
-        assert!(window.try_find("step-review-open").is_none())
+    step(cx, handle, |window, cx| {
+        assert!(window.try_find("step-review-open").is_some());
+        window.click("step-review-open", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("step-review-dialog").is_some());
+        assert_eq!(window.find("step-continue").disabled(), None);
+        assert_eq!(window.find("step-skip").disabled(), None);
+        assert_eq!(window.find("step-all").disabled(), None);
+        assert_eq!(window.find("step-edit").disabled(), Some(true));
     });
     let (handle, shell) = open(cx, WIDE, 0, 0);
     let id = begin(cx, handle, &shell, true);
