@@ -22,7 +22,7 @@ import { readFile } from "node:fs/promises";
 import { basename, dirname, extname, join, normalize, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
-import { PersistentStorage } from "./persistent-storage.mjs";
+import { checkPersistentDatabase, PersistentStorage } from "./persistent-storage.mjs";
 import { httpBoundary, upgradeBoundary } from "./dev-errors.mjs";
 import { LIMITS } from "./web/transport.mjs";
 import { verifyDaemonClaim } from "./daemon-claim.mjs";
@@ -405,6 +405,12 @@ async function handleUpgrade(req, socket) {
 export const server = createServer((req, res) => { void httpBoundary(req, res, handleHttp); });
 server.on("upgrade", (req, socket) => { void upgradeBoundary(req, socket, handleUpgrade); });
 if (main) {
+  try {
+    checkPersistentDatabase(database);
+  } catch (error) {
+    console.error("formless dev relay: persistent storage unavailable: " + error.message);
+    process.exit(1);
+  }
   server.on("error", (error) => {
     console.error("formless dev relay: " + (error.code === "EADDRINUSE"
       ? `port ${port} is already in use; pass --port <other>`

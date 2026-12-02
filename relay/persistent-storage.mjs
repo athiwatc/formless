@@ -1,6 +1,26 @@
-import { mkdirSync } from "node:fs";
-import { dirname } from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { DevStorage } from "./dev-storage.mjs";
+
+export function checkPersistentDatabase(database) {
+  if (database === ":memory:") return;
+  const parent = dirname(database);
+  mkdirSync(parent, { recursive: true });
+  const probeDirectory = mkdtempSync(join(parent, ".formless-relay-storage-"));
+  let probe;
+  try {
+    probe = new DatabaseSync(join(probeDirectory, "probe.sqlite"));
+    probe.exec("CREATE TABLE relay_storage_probe (id INTEGER PRIMARY KEY)");
+    probe.prepare("INSERT INTO relay_storage_probe DEFAULT VALUES").run();
+  } finally {
+    try {
+      probe?.close();
+    } finally {
+      rmSync(probeDirectory, { recursive: true, force: true });
+    }
+  }
+}
 
 function prepareDatabase(database) {
   if (database !== ":memory:") mkdirSync(dirname(database), { recursive: true });

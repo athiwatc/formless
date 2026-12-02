@@ -1,8 +1,11 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { once } from "node:events";
 import { createServer } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const script = fileURLToPath(new URL("./dev.mjs", import.meta.url));
@@ -70,4 +73,19 @@ test("an occupied port exits 1 with an actionable message and no stack trace", a
   const result = run([`--port=${port}`]);
   assert.equal(result.status, 1);
   assert.match(result.stderr, new RegExp(`port ${port} is already in use; pass --port <other>`));
+});
+
+test("unavailable persistent storage fails before the relay can report healthy", () => {
+  const directory = mkdtempSync(join(tmpdir(), "formless-relay-storage-unavailable-"));
+  try {
+    const blockedParent = join(directory, "not-a-directory");
+    writeFileSync(blockedParent, "fixture");
+    const result = run(["--port=0", "--database", join(blockedParent, "relay.sqlite")]);
+    assert.equal(result.status, 1);
+    assert.equal(result.stdout, "");
+    assert.match(result.stderr, /persistent storage unavailable:/);
+    assert.doesNotMatch(result.stderr, /\n\s+at |Unhandled|node:events/);
+  } finally {
+    rmSync(directory, { recursive: true, force: true });
+  }
 });
