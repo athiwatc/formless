@@ -14,10 +14,17 @@ struct StoredCredentials {
     relay_secret: Option<String>,
     provider_keys: Vec<(String, String)>,
     oauth_tokens: Vec<(config::AuthCfg, crate::auth::OAuthTokens)>,
+    mcp_oauth: Vec<(String, serde_json::Value)>,
 }
 
 fn stored_credentials(paths: &Paths) -> Result<StoredCredentials> {
     let file_config = Config::load_file_only(paths)?;
+    for server in file_config.mcp.servers.keys() {
+        anyhow::ensure!(
+            crate::mcp_auth::server_name_is_safe(server),
+            "MCP server name cannot be safely transferred as a stored credential: {server:?}"
+        );
+    }
     let mut oauth_tokens = Vec::new();
     let mut seen_token_files = std::collections::HashSet::new();
     for auth in std::iter::once(file_config.provider.auth.clone()).chain(
@@ -33,11 +40,21 @@ fn stored_credentials(paths: &Paths) -> Result<StoredCredentials> {
             oauth_tokens.push((auth, tokens));
         }
     }
+    let mcp_oauth = file_config
+        .mcp
+        .servers
+        .keys()
+        .filter_map(|server| {
+            crate::mcp_auth::stored_login_record(paths, server)
+                .map(|record| (server.clone(), record))
+        })
+        .collect();
     Ok(StoredCredentials {
         api_key: config::stored_api_key(paths),
         relay_secret: config::stored_relay_secret(paths),
         provider_keys: config::stored_provider_keys(paths)?,
         oauth_tokens,
+        mcp_oauth,
     })
 }
 
@@ -149,7 +166,8 @@ fn copy_profile_directory(
                     || (config_root
                         && (matches!(name_text.as_ref(), "api_key" | "relay_secret")
                             || name_text.starts_with("provider-key-")
-                            || name_text.starts_with("oauth_tokens-")))
+                            || name_text.starts_with("oauth_tokens-")
+                            || name_text.starts_with("mcp-oauth-")))
                     || matches!(
                         name_text.as_ref(),
                         "daemon.sock" | "daemon.log" | "daemon.lock"
@@ -369,6 +387,9 @@ fn write_credentials(
     for (auth, tokens) in &credentials.oauth_tokens {
         crate::auth::save_oauth_tokens(paths, auth, tokens)?;
     }
+    for (server, record) in &credentials.mcp_oauth {
+        crate::mcp_auth::save_login_record(paths, server, record)?;
+    }
     if rotate_relay {
         let secret = config::generate_relay_secret();
         config::save_relay_secret(paths, &secret)?;
@@ -408,6 +429,13 @@ fn delete_transfer_credentials(
             crate::auth::delete_oauth_tokens(paths, auth)
                 .into_iter()
                 .map(|error| format!("OAuth token store: {error}")),
+        );
+    }
+    for (server, _) in &credentials.mcp_oauth {
+        errors.extend(
+            crate::mcp_auth::delete_login_record(paths, server)
+                .into_iter()
+                .map(|error| format!("MCP server {server:?}: {error}")),
         );
     }
     errors
@@ -537,6 +565,11 @@ fn delete_old_credentials(paths: &Paths, credentials: &StoredCredentials) {
         let errors = crate::auth::delete_oauth_tokens(paths, auth);
         if !errors.is_empty() {
             tracing::warn!("could not fully remove renamed OAuth credential");
+        }
+    }
+    for (server, _) in &credentials.mcp_oauth {
+        if !crate::mcp_auth::delete_login_record(paths, server).is_empty() {
+            tracing::warn!("could not fully remove renamed MCP credential {server:?}");
         }
     }
 }
@@ -703,6 +736,29 @@ mod tests {
             .unwrap();
     }
 
+    fn save_keychain_only_mcp_login(paths: &Paths, server: &str) -> serde_json::Value {
+        let record = serde_json::json!({
+            "tokens": {
+                "access_token": "synthetic-mcp-access-token",
+                "refresh_token": "synthetic-mcp-refresh-token",
+                "token_type": "Bearer",
+            },
+            "client_id": "synthetic-mcp-client",
+            "token_url": "https://auth.invalid/token",
+            "resource": "https://mcp.invalid",
+            "server_url": "https://mcp.invalid",
+            "revocation_url": null,
+            "redirect_port": null,
+        });
+        crate::mcp_auth::save_login_record(paths, server, &record).unwrap();
+        remove_if_present(paths.config_dir.join(format!("mcp-oauth-{server}.json"))).unwrap();
+        assert_eq!(
+            crate::mcp_auth::stored_login_record(paths, server),
+            Some(record.clone())
+        );
+        record
+    }
+
     #[tokio::test]
     async fn default_clone_rekeys_stored_credentials_excludes_nested_profiles_and_runs() {
         let _env = crate::credential_env::EnvGuard::isolated();
@@ -735,6 +791,14 @@ mod tests {
         provider.auth.token_url = "https://auth.invalid/token".into();
         provider.auth.client_id = "synthetic-client".into();
         config.providers.insert("synthetic".into(), provider);
+        let mut mcp_server = crate::config::McpServerCfg::default();
+        mcp_server.transport = "http".into();
+        mcp_server.url = "https://mcp.invalid".into();
+        mcp_server.oauth_client_id = Some("synthetic-mcp-client".into());
+        config
+            .mcp
+            .servers
+            .insert("synthetic-mcp".into(), mcp_server);
         config.save(&source).unwrap();
         let auth = Config::load_file_only(&source).unwrap().providers["synthetic"]
             .auth
@@ -751,6 +815,12 @@ mod tests {
         };
         crate::auth::save_oauth_tokens(&source, &auth, &tokens).unwrap();
         config::save_relay_secret(&source, "synthetic-source-relay-secret").unwrap();
+        let mcp_login = save_keychain_only_mcp_login(&source, "synthetic-mcp");
+        std::fs::write(
+            source.config_dir.join("mcp-oauth-unconfigured.json"),
+            r#"{"access_token":"synthetic-unconfigured-token"}"#,
+        )
+        .unwrap();
         let source_store = Store::open(&source.db_file()).unwrap();
         let source_skill = source.data_dir.join("skills/synthetic-skill/v1");
         record_test_skill(
@@ -803,6 +873,10 @@ mod tests {
         assert!(!destination.data_dir.join("existing").exists());
         assert!(!destination.config_dir.join("existing").exists());
         assert!(!destination
+            .config_dir
+            .join("mcp-oauth-unconfigured.json")
+            .exists());
+        assert!(!destination
             .data_dir
             .join("fixture-data/.formless-profile-stage-stale")
             .exists());
@@ -817,6 +891,7 @@ mod tests {
         remove_if_present(destination.key_fallback_file()).unwrap();
         remove_if_present(destination.config_dir.join("provider-key-synthetic.json")).unwrap();
         remove_if_present(crate::auth::oauth_tokens_file(&destination, &auth)).unwrap();
+        remove_if_present(destination.config_dir.join("mcp-oauth-synthetic-mcp.json")).unwrap();
         assert_eq!(
             config::stored_api_key(&destination).as_deref(),
             Some("synthetic-default-key")
@@ -828,6 +903,14 @@ mod tests {
         assert_eq!(
             crate::auth::load_oauth_tokens(&destination, &auth),
             Some(tokens)
+        );
+        assert_eq!(
+            crate::mcp_auth::stored_login_record(&destination, "synthetic-mcp"),
+            Some(mcp_login.clone())
+        );
+        assert_eq!(
+            crate::mcp_auth::stored_login_record(&source, "synthetic-mcp"),
+            Some(mcp_login)
         );
         assert_ne!(
             config::stored_relay_secret(&destination),
@@ -944,7 +1027,17 @@ mod tests {
         let destination = base.named("artifact-rename-target").unwrap();
         std::fs::create_dir_all(&source.data_dir).unwrap();
         std::fs::create_dir_all(&source.config_dir).unwrap();
-        Config::default().save(&source).unwrap();
+        let mut config = Config::default();
+        let mut mcp_server = crate::config::McpServerCfg::default();
+        mcp_server.transport = "http".into();
+        mcp_server.url = "https://mcp.invalid".into();
+        mcp_server.oauth_client_id = Some("synthetic-mcp-client".into());
+        config
+            .mcp
+            .servers
+            .insert("synthetic-mcp".into(), mcp_server);
+        config.save(&source).unwrap();
+        let mcp_login = save_keychain_only_mcp_login(&source, "synthetic-mcp");
 
         let source_artifact = source.data_dir.join("artifacts/nested/recorded.txt");
         let payload = b"artifact survives rename";
@@ -991,6 +1084,16 @@ mod tests {
         .unwrap();
         let guard = source_gate.freeze_pair(destination_gate).unwrap();
         rename_profile(&source, &destination, &guard, &guard).unwrap();
+
+        remove_if_present(destination.config_dir.join("mcp-oauth-synthetic-mcp.json")).unwrap();
+        assert_eq!(
+            crate::mcp_auth::stored_login_record(&destination, "synthetic-mcp"),
+            Some(mcp_login)
+        );
+        assert_eq!(
+            crate::mcp_auth::stored_login_record(&source, "synthetic-mcp"),
+            None
+        );
 
         let destination_artifact = destination.data_dir.join("artifacts/nested/recorded.txt");
         let renamed_store = Store::open(&destination.db_file()).unwrap();
