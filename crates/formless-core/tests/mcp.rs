@@ -39,6 +39,7 @@ fn fake_mcp_server() {
         };
         let id = msg["id"].clone();
         let result = match msg["method"].as_str().unwrap_or_default() {
+            "initialize" if std::env::var_os("FL_FAKE_HANG_INITIALIZE").is_some() => continue,
             "initialize" => {
                 json!({"protocolVersion": "2025-06-18", "capabilities": {"tools": {"listChanged": true}}, "serverInfo": {"name": "fake"}})
             }
@@ -47,7 +48,7 @@ fn fake_mcp_server() {
                     json!({"name": "echo", "description": "Echo text back", "inputSchema": {"type": "object", "properties": {"text": {"type": "string"}}}, "annotations": {"readOnlyHint": true}}),
                     json!({"name": "env", "description": "Read an environment variable", "inputSchema": {"type": "object"}}),
                     json!({"name": "boom", "description": "Always fails", "inputSchema": {"type": "object"}, "annotations": {"destructiveHint": true}}),
-                    json!({"name": "slow", "description": "Takes forever", "inputSchema": {"type": "object"}}),
+                    json!({"name": "slow", "description": "Takes forever", "inputSchema": {"type": "object"}, "annotations": {"readOnlyHint": true}}),
                 ];
                 if extra {
                     tools.push(json!({"name": "extra.tool", "description": "Added later", "inputSchema": {"type": "object"}}));
@@ -74,6 +75,9 @@ fn fake_mcp_server() {
                         json!({"isError": true, "content": [{"type": "text", "text": "it broke"}]})
                     }
                     "slow" => {
+                        if std::env::var_os("FL_FAKE_HANG_SLOW").is_some() {
+                            continue;
+                        }
                         let send = send.clone();
                         std::thread::spawn(move || {
                             std::thread::sleep(std::time::Duration::from_secs(30));
@@ -385,6 +389,123 @@ async fn stdio_servers_list_call_cancel_restart_and_stay_isolated() {
     mcp.stop_all().await;
 }
 
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread")]
+async fn timed_out_mcp_call_is_classified_and_healthy_server_still_syncs() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcptimeout");
+    let (mut mcp, slow_log) = fake_server(&paths);
+    let mut slow = mcp.servers.remove("fake").unwrap();
+    slow.env.insert("FL_FAKE_HANG_SLOW".into(), "1".into());
+    slow.trusted = true;
+    let mut healthy = slow.clone();
+    healthy.env.remove("FL_FAKE_HANG_SLOW");
+    healthy.env.insert(
+        "FL_FAKE_LOG".into(),
+        paths
+            .data_dir
+            .join("healthy.log")
+            .to_string_lossy()
+            .into_owned(),
+    );
+    mcp.request_timeout_secs = 1;
+    mcp.servers = [("slow".into(), slow), ("healthy".into(), healthy)].into();
+    let mut config = formless_core::Config {
+        mcp,
+        ..Default::default()
+    };
+    config.security.secure = true;
+    config.save(&paths).unwrap();
+
+    let daemon = std::sync::Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    daemon
+        .handle(formless_protocol::Request::RestartMcpServer {
+            name: "slow".into(),
+        })
+        .await
+        .unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    store.approve_mcp_server("slow").unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        daemon.call_tool_direct(&session, "mcp__slow__slow", json!({})),
+    )
+    .await
+    .expect("stdio MCP call is bounded");
+    assert!(error.contains("request timed out"), "{error}");
+
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !std::fs::read_to_string(&slow_log)
+            .unwrap_or_default()
+            .contains("cancelled")
+        {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("timed-out request sends notifications/cancelled");
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    let tag: String = db
+        .query_row(
+            "SELECT tag FROM invocations ORDER BY rowid DESC LIMIT 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(tag, "mcp-timeout");
+
+    daemon
+        .handle(formless_protocol::Request::RestartMcpServer {
+            name: "healthy".into(),
+        })
+        .await
+        .unwrap();
+    store.approve_mcp_server("healthy").unwrap();
+    assert!(store
+        .get_tool_by_name("mcp__healthy__echo")
+        .unwrap()
+        .is_some());
+    let healthy = daemon
+        .call_tool_direct(&session, "mcp__healthy__echo", json!({"text": "healthy"}))
+        .await;
+    assert!(healthy.contains("healthy"), "{healthy}");
+}
+
+#[tokio::test]
+async fn initialize_request_timeout_is_bounded() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("mcpinit-timeout");
+    let (mut cfg, _) = fake_server(&paths);
+    let mut hanging = cfg.servers.remove("fake").unwrap();
+    hanging
+        .env
+        .insert("FL_FAKE_HANG_INITIALIZE".into(), "1".into());
+    let mut healthy = hanging.clone();
+    healthy.env.remove("FL_FAKE_HANG_INITIALIZE");
+    cfg.request_timeout_secs = 1;
+    cfg.servers = [("hanging".into(), hanging), ("healthy".into(), healthy)].into();
+
+    let manager = Manager::default();
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        manager.connection(&paths, &cfg, "hanging"),
+    )
+    .await
+    .expect("initialize request is bounded");
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("initialize request should time out"),
+    };
+    assert!(
+        error.is::<formless_core::mcp::RequestTimeout>(),
+        "{error:#}"
+    );
+
+    let healthy = manager.connection(&paths, &cfg, "healthy").await.unwrap();
+    assert_eq!(healthy.list_tools().await.unwrap()[0].name, "echo");
+}
+
 /// End to end: the daemon lists a configured server's tools into the
 /// registry at start, and an approved call runs on the server and is
 /// recorded as an Invocation.
@@ -467,7 +588,10 @@ fn answer(id: &Value, method: &str, params: &Value) -> Value {
             json!({"protocolVersion": "2025-06-18", "capabilities": {}, "serverInfo": {"name": "http"}})
         }
         "tools/list" => {
-            json!({"tools": [{"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}}]})
+            json!({"tools": [
+                {"name": "echo", "description": "Echo", "inputSchema": {"type": "object"}},
+                {"name": "slow", "description": "No response", "inputSchema": {"type": "object"}}
+            ]})
         }
         "tools/call" => json!({"content": [{"type": "text", "text": params["arguments"]["text"]}]}),
         _ => json!({}),
@@ -543,6 +667,78 @@ async fn streamable_http_servers_work() {
     assert_eq!(call_result(&r).unwrap(), json!("over http"), "503 retried");
 }
 
+#[tokio::test]
+async fn streamable_http_request_timeout_sends_cancellation() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{http::StatusCode, response::IntoResponse, routing::post, Json, Router};
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let cancelled = Arc::new(AtomicBool::new(false));
+    let app = Router::new().route(
+        "/mcp",
+        post({
+            let cancelled = cancelled.clone();
+            move |Json(msg): Json<Value>| {
+                let cancelled = cancelled.clone();
+                async move {
+                    if msg.get("id").is_none() {
+                        if msg["method"] == "notifications/cancelled" {
+                            cancelled.store(true, Ordering::SeqCst);
+                        }
+                        return StatusCode::ACCEPTED.into_response();
+                    }
+                    if msg["method"] == "tools/call" {
+                        return std::future::pending::<axum::response::Response>().await;
+                    }
+                    Json(answer(
+                        &msg["id"],
+                        msg["method"].as_str().unwrap(),
+                        &msg["params"],
+                    ))
+                    .into_response()
+                }
+            }
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = McpCfg {
+        request_timeout_secs: 1,
+        servers: [(
+            "web".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let paths = temp_paths("mcphttp-timeout");
+    let manager = Manager::default();
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        manager.call(&paths, &cfg, "web", "echo", json!({})),
+    )
+    .await
+    .expect("HTTP MCP call is bounded")
+    .unwrap_err();
+    assert!(
+        error.is::<formless_core::mcp::RequestTimeout>(),
+        "{error:#}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(1), async {
+        while !cancelled.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("HTTP transport receives notifications/cancelled");
+}
+
 /// Legacy HTTP+SSE: answers arrive on the GET event stream after the
 /// `endpoint` event; messages are POSTed to the announced endpoint.
 #[tokio::test]
@@ -554,9 +750,12 @@ async fn legacy_sse_servers_work() {
         routing::{get, post},
         Json, Router,
     };
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
     use tokio::sync::mpsc;
     type Tx = std::sync::Arc<tokio::sync::Mutex<Option<mpsc::UnboundedSender<String>>>>;
     let tx: Tx = Default::default();
+    let cancelled = Arc::new(AtomicBool::new(false));
     let app = Router::new()
         .route(
             "/mcp",
@@ -581,14 +780,28 @@ async fn legacy_sse_servers_work() {
         )
         .route(
             "/messages",
-            post(|State(tx): State<Tx>, Json(msg): Json<Value>| async move {
-                if msg.get("id").is_some() && msg.get("method").is_some() {
-                    let reply = answer(&msg["id"], msg["method"].as_str().unwrap(), &msg["params"]);
-                    if let Some(tx) = tx.lock().await.as_ref() {
-                        let _ = tx.send(format!("event: message\ndata: {reply}\n\n"));
+            post({
+                let cancelled = cancelled.clone();
+                move |State(tx): State<Tx>, Json(msg): Json<Value>| {
+                    let cancelled = cancelled.clone();
+                    async move {
+                        if msg["method"] == "notifications/cancelled" {
+                            cancelled.store(true, Ordering::SeqCst);
+                            return axum::http::StatusCode::ACCEPTED;
+                        }
+                        if msg.get("id").is_some() && msg.get("method").is_some() {
+                            if msg["method"] == "tools/call" && msg["params"]["name"] == "slow" {
+                                return axum::http::StatusCode::ACCEPTED;
+                            }
+                            let reply =
+                                answer(&msg["id"], msg["method"].as_str().unwrap(), &msg["params"]);
+                            if let Some(tx) = tx.lock().await.as_ref() {
+                                let _ = tx.send(format!("event: message\ndata: {reply}\n\n"));
+                            }
+                        }
+                        axum::http::StatusCode::ACCEPTED
                     }
                 }
-                axum::http::StatusCode::ACCEPTED
             }),
         )
         .with_state(tx);
@@ -596,6 +809,7 @@ async fn legacy_sse_servers_work() {
     let url = format!("http://{}/mcp", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     let cfg = McpCfg {
+        request_timeout_secs: 1,
         servers: [(
             "old".to_string(),
             McpServerCfg {
@@ -616,6 +830,87 @@ async fn legacy_sse_servers_work() {
         .await
         .unwrap();
     assert_eq!(call_result(&r).unwrap(), json!("legacy"));
+    let error = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        mcp.call(&paths, &cfg, "old", "slow", json!({})),
+    )
+    .await
+    .expect("legacy SSE request is bounded")
+    .unwrap_err();
+    assert!(
+        error.is::<formless_core::mcp::RequestTimeout>(),
+        "{error:#}"
+    );
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while !cancelled.load(Ordering::SeqCst) {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("legacy SSE receives notifications/cancelled");
+    let r = mcp
+        .call(
+            &paths,
+            &cfg,
+            "old",
+            "echo",
+            json!({"text": "after timeout"}),
+        )
+        .await
+        .unwrap();
+    assert_eq!(call_result(&r).unwrap(), json!("after timeout"));
+}
+
+#[tokio::test]
+async fn legacy_sse_endpoint_discovery_times_out() {
+    let _env = credential_env::EnvGuard::isolated();
+    use axum::{
+        http::StatusCode,
+        response::{sse::Event, IntoResponse, Sse},
+        routing::get,
+        Router,
+    };
+    use std::convert::Infallible;
+
+    let app = Router::new().route(
+        "/mcp",
+        get(|| async {
+            let events = futures_util::stream::pending::<Result<Event, Infallible>>();
+            Sse::new(events).into_response()
+        })
+        .post(|| async { StatusCode::METHOD_NOT_ALLOWED }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let cfg = McpCfg {
+        request_timeout_secs: 1,
+        servers: [(
+            "old".into(),
+            McpServerCfg {
+                transport: "http".into(),
+                url,
+                ..Default::default()
+            },
+        )]
+        .into(),
+        ..Default::default()
+    };
+    let paths = temp_paths("mcpsse-discovery-timeout");
+    let result = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        Manager::default().connection(&paths, &cfg, "old"),
+    )
+    .await
+    .expect("SSE endpoint discovery is bounded");
+    let error = match result {
+        Err(error) => error,
+        Ok(_) => panic!("SSE endpoint discovery should time out"),
+    };
+    assert!(
+        error.is::<formless_core::mcp::RequestTimeout>(),
+        "{error:#}"
+    );
 }
 
 /// MCP OAuth: discovery from the 401, dynamic registration, PKCE with the

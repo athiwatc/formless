@@ -16486,12 +16486,15 @@ impl Daemon {
                 let call = self
                     .mcp
                     .call(&self.paths, &cfg.mcp, &server, &tool, input.clone());
-                // Error classes (SPEC §7.9): the server could not be reached
-                // or died (`mcp-transport`) vs the tool reported an error
+                // Error classes (SPEC §7.9): request deadlines (`mcp-timeout`),
+                // server failures (`mcp-transport`), and reported tool errors
                 // (`mcp-tool-error`).
                 let outcome: std::result::Result<Value, (&str, String)> = tokio::select! {
                     _ = cancel.cancelled() => Err(("user-cancelled", "interrupted".to_string())),
                     r = call => match r {
+                        Err(e) if e.is::<crate::mcp::RequestTimeout>() => {
+                            Err(("mcp-timeout", format!("{e:#}")))
+                        }
                         Err(e) => Err(("mcp-transport", format!("{e:#}"))),
                         Ok(v) => crate::mcp::call_result(&v)
                             .map(|v| crate::mcp::untrusted(&server, v))

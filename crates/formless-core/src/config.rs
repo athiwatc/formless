@@ -1118,12 +1118,15 @@ pub struct McpCfg {
     /// Stop a server's process after this long without calls (it restarts
     /// on the next one).
     pub idle_secs: u64,
+    /// Maximum time to wait for one MCP request, including initialization.
+    pub request_timeout_secs: u64,
     pub servers: BTreeMap<String, McpServerCfg>,
 }
 impl Default for McpCfg {
     fn default() -> Self {
         Self {
             idle_secs: 300,
+            request_timeout_secs: 60,
             servers: BTreeMap::new(),
         }
     }
