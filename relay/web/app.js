@@ -9139,6 +9139,45 @@
       return null;
     }
   }
+  function sessionPageContainsAnchor(messages, anchor) {
+    return anchor?.candidates?.some(candidate => messages.some(message =>
+      (candidate.id && message.id === candidate.id) ||
+      (Number.isSafeInteger(candidate.seq) && message.seq === candidate.seq) ||
+      (candidate.live && readingStreamMatches(message, candidate.stream)))) || false;
+  }
+  async function loadBookmarkedSessionPage(options, anchor, isCurrent) {
+    let result = await loadSessionPage(options);
+    if (!isCurrent()) return null;
+    if (!result || !Array.isArray(result.messages)) return result;
+    let messages = result.messages;
+    let historyHasOlder = result.history_has_older === true;
+    let historyRevision = Number.isSafeInteger(result.history_revision) ? result.history_revision : null;
+    let historyReset = result.history_reset === true;
+    while (historyHasOlder && !sessionPageContainsAnchor(messages, anchor)) {
+      const beforeSeq = messages[0]?.seq;
+      if (!Number.isSafeInteger(beforeSeq)) break;
+      const page = await loadSessionPage(olderSessionPageOptions(options.id, beforeSeq, historyRevision));
+      if (!isCurrent()) return null;
+      if (!page || !Array.isArray(page.messages)) return page;
+      result = { ...result, ...page };
+      historyReset ||= page.history_reset === true;
+      if (page.history_reset === true) {
+        messages = page.messages;
+        historyHasOlder = page.history_has_older === true;
+        historyRevision = Number.isSafeInteger(page.history_revision) ? page.history_revision : null;
+        continue;
+      }
+      if (!page.messages.length) {
+        historyHasOlder = false;
+        break;
+      }
+      messages = mergeMessagePage(page.messages, messages);
+      historyHasOlder = page.history_has_older === true;
+      if (Number.isSafeInteger(page.history_revision)) historyRevision = page.history_revision;
+    }
+    return { ...result, messages, history_has_older: historyHasOlder, history_revision: historyRevision,
+      history_reset: historyReset };
+  }
   async function openSession(id, stay) {
     const sameSession = S.current === id;
     const full = sameSession && S.fullTranscriptReload === id;
@@ -9206,7 +9245,9 @@
     if (!sameSession) { S.step = null; renderStep(); }
     S.recap = null; S.recapRunId = null;
     const sessionRequest = sessionPageOptions(id, incremental, S.messages, S.historyRevision);
-    const r = await loadSessionPage(sessionRequest, { full: full || restoreBookmark });
+    const r = restoreBookmark
+      ? await loadBookmarkedSessionPage(sessionRequest, reading.anchor, () => seq === sessionSeq && S.current === id)
+      : await loadSessionPage(sessionRequest, { full });
     if (seq !== sessionSeq || S.current !== id) return;
     S.sessionSnapshot = null;
     S.sessionLoad = { id, status: r ? "loaded" : "failed" };

@@ -186,7 +186,7 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   const rows = Object.values(rowsBySession).flat();
   const fixture = captureFixture([], bounds);
   const c = fixture.context, box = c.$("transcript"), rowById = new Map(rows.map(row => [row.id, row]));
-  const mutationRecords = [], pending = new Map(), trace = [], pageRequests = [], fullRequests = [], transcriptRequests = [];
+  const mutationRecords = [], pending = new Map(), trace = [], pageRequests = [], fullRequests = [], transcriptRequests = [], pageSources = new Map();
   const fake = (tag, props = {}, ...kids) => {
     const node = { tag, props: props || {}, children: [], dataset: {}, hidden: false,
       open: !!props?.open, className: props?.class || "",
@@ -340,10 +340,31 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
     else return Promise.resolve({ used_tokens: 0, context_tokens: 1, runs: 0, total: {} });
     transcriptRequests.push({ ...request });
     record(`get_session:${request.id}`);
+    const source = pageSources.get(request.id);
+    if (request.type === "get_session_page" && source) {
+      const limit = Number.isSafeInteger(request.limit) ? request.limit : 100;
+      if (source.resetOnce && Number.isSafeInteger(request.before_seq)) {
+        source.resetOnce = false;
+        source.revision++;
+        const messages = source.messages.slice(-limit);
+        return Promise.resolve({ messages, session: { id: request.id }, queued_items: [],
+          history_has_older: messages[0]?.seq > source.messages[0]?.seq, history_revision: source.revision, history_reset: true });
+      }
+      const messages = Number.isSafeInteger(request.before_seq)
+        ? source.messages.filter(message => message.seq < request.before_seq).slice(-limit)
+        : Number.isSafeInteger(request.after_seq)
+          ? source.messages.filter(message => message.seq > request.after_seq).slice(0, limit)
+          : source.messages.slice(-limit);
+      return Promise.resolve({ messages, session: { id: request.id }, queued_items: [],
+        history_has_older: messages.length > 0 && messages[0].seq > source.messages[0].seq,
+        history_revision: source.revision, history_reset: false });
+    }
     return new Promise(resolve => pending.set(request.id, resolve));
   };
-  vm.runInContext([fn("sessionPageOptions"), fn("mergeMessagePage"), fn("mergeSessionPage"),
-    fn("resumeReadingFollow"), fn("scrollToBottom"), asyncFn("loadSessionPage"), "const TRANSCRIPT_PAGE_SIZE=100;"].join("\n"), c);
+  vm.runInContext([fn("sessionPageOptions"), fn("olderSessionPageOptions"), fn("mergeMessagePage"), fn("mergeSessionPage"),
+    fn("readingStreamMatches"), fn("sessionPageContainsAnchor"),
+    fn("settleReadingLayout"), fn("resumeReadingFollow"), fn("scrollToBottom"),
+    asyncFn("loadSessionPage"), asyncFn("loadBookmarkedSessionPage"), "const TRANSCRIPT_PAGE_SIZE=100;"].join("\n"), c);
   c.flushOutbox = () => Promise.resolve();
   c.isRunning = () => false;
   c.sessionSeq = 0;
@@ -370,6 +391,7 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   `, c);
   return {
     c, fixture, trace, pageRequests, fullRequests, transcriptRequests,
+    pageSource(id, messages, { revision = 0, resetOnce = false } = {}) { pageSources.set(id, { messages, revision, resetOnce }); },
     messages(id) { return rowsBySession[id].map((row, seq) => ({ id: row.id, seq,
       role: seq % 2 ? "assistant" : "user", content: row.id, meta: "{}",
       ...(id === "long" && seq === 234 ? { generated_by: "instructions" } : {}), created_at: "2026-11-24T19:00:00Z" })); },
@@ -548,7 +570,8 @@ test("bookmark restoration loads through latest and preserves access to latest w
   const longRows = makeRows("long", 5000, 100, 6, 24.34);
   const shortRows = makeRows("short", 84, 86, 65, 41.05);
   const freshRows = makeRows("fresh", 5000, 100, 0, 2);
-  const app = sessionLifecycleFixture({ long: longRows, short: shortRows, fresh: freshRows }, { top: 40, bottom: 100 });
+  const middleRows = makeRows("middle", 5000, 100, 2500, 24.34);
+  const app = sessionLifecycleFixture({ long: longRows, short: shortRows, fresh: freshRows, middle: middleRows }, { top: 40, bottom: 100 });
   const { c, fixture, trace } = app;
   const assertBookmark = (candidate, id, offset) => {
     assert.equal(candidate.id, id);
@@ -579,15 +602,16 @@ test("bookmark restoration loads through latest and preserves access to latest w
   fixture.saveAnchor();
   assertBookmark(fixture.capture().candidates[0], "short-065", 27.05);
 
+  app.pageSource("long", app.messages("long"), { revision: 0, resetOnce: true });
   const longLoad = c.openSession("long");
   assert.equal(c.S.current, "long");
   assert.equal(c.S.messages.length, 0);
   assert.equal(fixture.rootCount, 1);
   assertBookmark(fixture.savedAnchor("short").candidates[0], "short-065", 27.05);
-  assert.deepEqual(app.fullRequests.findLast(request => request.id === "long"), {
-    type: "get_session", id: "long",
+  assert.deepEqual(app.pageRequests.findLast(request => request.id === "long"), {
+    type: "get_session_page", id: "long", limit: 100,
   });
-  assert.equal(app.pageRequests.some(request => request.id === "long"), false);
+  assert.equal(app.fullRequests.some(request => request.id === "long"), false);
   const pendingLong = trace.findLast(entry => entry.phase === "get_session:long");
   assert.equal(pendingLong.status, "pending");
   assert.equal(pendingLong.anchor.top, 600);
@@ -612,12 +636,20 @@ test("bookmark restoration loads through latest and preserves access to latest w
   assert.equal(c.S.follow, false);
   assert.equal(c.reading.intentUntil, 100);
   c.performance.now = () => 200;
-  app.resolve("long");
   await longLoad;
   assert.equal(c.S.messages.length, 5000);
   assert.equal(c.S.messages[0].seq, 0);
   assert.equal(c.S.messages.at(-1).seq, 4999);
   assert.equal(c.S.messages.at(-1).id, "long-4999");
+  const longPages = app.pageRequests.filter(request => request.id === "long");
+  assert.equal(longPages.length, 51);
+  assert.equal(longPages[1].before_seq, 4900);
+  assert.equal(longPages[1].known_revision, 0);
+  assert.equal(longPages[2].before_seq, 4900);
+  assert.equal(longPages[2].known_revision, 1);
+  assert.equal(c.S.historyRevision, 1);
+  assert.equal(c.S.historyHasOlder, false);
+  assert.equal(app.eventCount, 0);
   assert.equal(fixture.capture().top, 600, JSON.stringify({ anchor: { top: c.reading.anchor?.top,
     candidates: c.reading.anchor?.candidates.map(({ id, block, offset }) => ({ id, block, offset })) },
     inputFrame: c.reading.inputFrame, intentUntil: c.reading.intentUntil, follow: c.S.follow,
@@ -661,6 +693,54 @@ test("bookmark restoration loads through latest and preserves access to latest w
   app.resolve("fresh", [], { history_has_older: true, history_revision: 0 });
   await reconnect;
   assert.equal(c.S.messages.length, 100);
+
+  c.reading.saved.set("middle", { follow: false, anchor: { top: 250000,
+    candidates: [{ id: "middle-2500", block: 1, offset: 24.34 }] } });
+  app.pageSource("middle", app.messages("middle"), { revision: 0 });
+  const middleLoad = c.openSession("middle");
+  await middleLoad;
+  const middlePages = app.pageRequests.filter(request => request.id === "middle");
+  assert.equal(middlePages.length, 25);
+  assert.equal(c.S.messages[0].seq, 2500);
+  assert.equal(c.S.messages.at(-1).seq, 4999);
+  assert.equal(c.S.historyHasOlder, true);
+  assert.equal(app.fullRequests.some(request => request.id === "middle"), false);
+});
+
+test("bookmark paging stops when navigation changes during an older-page request", async () => {
+  const makeRows = (id, count, stride, target, offset) => Array.from({ length: count }, (_, index) => {
+    const top = index * stride;
+    return { ...rect(top, top + 80), id: `${id}-${String(index).padStart(3, "0")}`,
+      blockOffset: index === target ? offset : 2 };
+  });
+  const longRows = makeRows("long", 5000, 100, 6, 24.34);
+  const shortRows = makeRows("short", 84, 86, 65, 41.05);
+  const app = sessionLifecycleFixture({ long: longRows, short: shortRows }, { top: 40, bottom: 100 });
+  const { c, fixture } = app;
+  c.S.messages = app.messages("long");
+  fixture.replaceRows(longRows);
+  c.renderHistory();
+  fixture.setFollow(false);
+  fixture.setScrollTop(600);
+  fixture.saveAnchor();
+
+  const shortLoad = c.openSession("short");
+  app.resolve("short");
+  await shortLoad;
+  const longLoad = c.openSession("long");
+  app.resolve("long", app.messages("long").slice(-100), { history_has_older: true, history_revision: 0 });
+  await new Promise(resolve => setImmediate(resolve));
+  const longRequests = () => app.pageRequests.filter(request => request.id === "long");
+  assert.equal(longRequests().length, 2);
+  assert.equal(longRequests()[1].before_seq, 4900);
+
+  const switchBack = c.openSession("short");
+  app.resolve("short");
+  await switchBack;
+  app.resolve("long", app.messages("long").slice(-200, -100), { history_has_older: true, history_revision: 0 });
+  await longLoad;
+  assert.equal(c.S.current, "short");
+  assert.equal(longRequests().length, 2);
 });
 
 test("same-session reload preserves expanded Message details and anchor through async row reflow", async () => {
