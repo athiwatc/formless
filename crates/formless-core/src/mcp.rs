@@ -914,10 +914,10 @@ pub fn sync_registry(store: &Store, server: &str, tools: &[McpTool]) -> Result<u
 }
 
 pub(crate) fn retire_registry_tools_for_server(store: &Store, server: &str) -> Result<usize> {
-    let prefix = registry_name(server, "");
+    let capability = format!("mcp:{server}");
     let mut retired = 0;
-    for tool in store.list_tools(false)? {
-        if tool.name.starts_with(&prefix) {
+    for tool in store.registry_tool_summaries(false)? {
+        if tool.author == "mcp" && tool.capabilities.iter().any(|cap| cap == &capability) {
             store.set_tool_retired(&tool.id, true)?;
             retired += 1;
         }

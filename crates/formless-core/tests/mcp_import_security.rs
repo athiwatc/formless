@@ -419,6 +419,59 @@ async fn importing_disabled_case_variant_preserves_other_servers_tools() {
 }
 
 #[tokio::test]
+async fn disabled_cleanup_uses_current_capability_with_old_registry_spelling() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, daemon, project) = fixture(&env);
+    let file = project.join(".cursor/mcp.json");
+    std::fs::write(
+        &file,
+        json!({"mcpServers":{"foo":{"command":"disabled-fixture-command"}}}).to_string(),
+    )
+    .unwrap();
+
+    let tool = |description: &str| McpTool {
+        name: "retained_tool".into(),
+        description: description.into(),
+        input_schema: json!({"type":"object", "properties":{}}),
+        annotations: json!({}),
+    };
+    let stored_name = formless_core::mcp::registry_name("Foo", "retained_tool");
+    let store = Store::open(&paths.db_file()).unwrap();
+    sync_registry(&store, "Foo", &[tool("synthetic original server binding")]).unwrap();
+    sync_registry(&store, "foo", &[tool("synthetic updated server binding")]).unwrap();
+    let (info, version) = store
+        .get_tool_by_name(&formless_core::mcp::registry_name("foo", "retained_tool"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(info.name, stored_name);
+    assert_eq!(version.capabilities, vec!["mcp:foo"]);
+    drop(store);
+
+    let candidate = candidate(&daemon, &project, "foo").await;
+    let imported = daemon
+        .handle(Request::ImportMcpCandidate {
+            candidate_id: candidate["candidate_id"].as_str().unwrap().into(),
+            skip_secrets: true,
+            allow_unresolved: false,
+            replace: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(imported["added"], "foo");
+
+    let store = Store::open(&paths.db_file()).unwrap();
+    let (info, version) = store
+        .get_tool_by_name(&formless_core::mcp::registry_name("foo", "retained_tool"))
+        .unwrap()
+        .unwrap();
+    assert!(info.retired);
+    assert_eq!(info.name, stored_name);
+    assert_eq!(version.capabilities, vec!["mcp:foo"]);
+    drop(store);
+    release(&env, &paths, daemon).await;
+}
+
+#[tokio::test]
 async fn unresolved_placeholders_require_an_explicit_import_confirmation() {
     let env = credential_env::EnvGuard::isolated();
     let (paths, daemon, project) = fixture(&env);
