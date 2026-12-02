@@ -349,11 +349,15 @@ without redesign.
   configure `[provider.auth]` (`mode`, `authorize_url`, `token_url`,
   public `client_id`, optional `scopes`, localhost `redirect_port`, and
   provider-specific extra authorize/token parameters), then run
-  `formless auth login [--provider NAME]` (default: `[provider]`; named
-  entries come from `[providers.NAME]`). `auth status` and `auth logout`
-  accept the same selector; unknown names fail explicitly. Login binds only
-  `http://127.0.0.1:<port>/callback`, uses a fresh `state` and S256 PKCE
-  verifier/challenge, exchanges the code at the configured token
+  `formless auth login [--provider NAME] [--no-browser]` (default:
+  `[provider]`; named entries come from `[providers.NAME]`). With
+  `--no-browser`, the CLI prints the authorization URL instead of requesting
+  an automatic browser open. Automatic mode withholds the URL; if the browser
+  does not appear, press Ctrl+C to cancel this waiting login before rerunning
+  with `--no-browser`. `auth status`
+  and `auth logout` accept the same selector; unknown names fail explicitly.
+  Login binds only `http://127.0.0.1:<port>/callback`, uses a fresh
+  `state` and S256 PKCE verifier/challenge, exchanges the code at the configured token
   endpoint, and stores tokens via keychain + a `0600`
   `oauth_tokens-<id>.json` fallback, one set per provider (`<id>` is
   derived from its `token_url` and `client_id`, so two OAuth providers
@@ -2682,7 +2686,10 @@ None ship by default (principle 1).
   same name is refused), reuses its registered client and callback port
   on the next login, is revoked on `mcp logout` when the authorization
   server names a revocation endpoint, and is deleted when the server is
-  removed.
+  removed. Normal login requests a browser open without printing the
+  authorization URL. If no browser appears, press Ctrl+C to cancel the
+  waiting login before rerunning `formless mcp login <server> --no-browser`.
+  This explicit manual mode prints the URL and waits for the loopback callback.
 - **Management** goes through the daemon (no client-only behaviour):
   `ListMcpServers`, `AddMcpServer {name, server}` (writes `config.toml`
   and lists the tools at once), `RemoveMcpServer` (its tools are retired,
@@ -3796,6 +3803,16 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
   pre-migration copies by their recorded timestamp (not schema version),
   and the database's free pages (VACUUM). Each row
   says how many items and bytes; a real run is audit-logged.
+  In the daemon, manual GC and backup return `BUSY` while a Run, Invocation,
+  or pending handle is active; maintenance serializes new Run admissions while
+  it runs. If the daemon is unreachable, the offline GC/backup fallback first
+  claims exclusive profile ownership and refuses to proceed if the daemon still
+  owns the profile. The database free-space row uses the freelist size measured
+  before cleanup in both dry-run and apply, so pages freed by deleting snapshot
+  payloads are not counted a second time on top of those payload bytes. Apply
+  checks the post-cleanup freelist separately to decide whether to VACUUM; the
+  daemon runs VACUUM on a secondary SQLite connection after releasing the
+  writer Store mutex.
 - **Backup verification and drills.** `formless backup list` lists daily,
   migration and pre-restore database snapshots with sizes and verification age;
   `backup list --json` returns stable machine-readable rows.
@@ -3820,10 +3837,24 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
   Pre-migration retention keeps two newest copies and any receipt-pinned recovery
   point, and prunes only after successfully verifying the newest copy; actual
   removals are logged and audited. Failed verification preserves older copies.
-- **Backups.** The daemon copies the database (`VACUUM INTO`, consistent
-  under WAL) to `<data>/backups/formless-<UTC time>.db` when the newest is
-  a day old (checked hourly), keeping `daemon.backups_keep` (7; 0 = none).
-  `formless backup` / `Backup` / TUI `/backup` take one now. These are
+- **Backups.** The daemon copies the database with SQLite's incremental online
+  backup API from a reader connection to
+  `<data>/backups/formless-<UTC time>.db`, keeping `daemon.backups_keep`
+  (7; 0 = none); the snapshot phase does not hold the writer Store mutex.
+  The destination is compacted off the live writer on a best-effort basis;
+  after compaction failure, the copy is retained only if normal verification
+  succeeds. Verification failure discards that candidate and preserves older
+  backups.
+  Automatic backups are checked hourly when the newest is a day old. An
+  overdue startup backup gets a short grace bounded by the configured idle
+  timeout, then retries; a `BUSY` deferral retries after the smaller of ten
+  seconds and one second less than the idle grace, with a one-second minimum.
+  The daemon stays active while that retry is pending. While a Run,
+  Invocation, or pending handle is active, automatic backup warns and defers,
+  and daemon-side manual backup returns `BUSY`. `formless backup` /
+  `Backup` / TUI `/backup` take one now. When the CLI operates offline under
+  exclusive profile ownership, its direct backup continues to use `VACUUM
+  INTO`. These are
   **database-only** snapshots: copy `artifacts/` and `skills/` separately if they
   are needed. `config.toml`, credential files and OS keyring entries are excluded.
   The database can still contain sensitive conversation and Tool data. A separate
@@ -5943,8 +5974,11 @@ previous headless Run's Session.
   `127.0.0.1` only (`StartWebUi`/`StopWebUi`), and the protocol runs over
   a same-origin WebSocket bridged to the local socket or pipe, without the
   relay crypto layer. It stops when the daemon exits.
-  - **Login:** the printed link carries a one-time random token in its
-    URL fragment, which the page exchanges for an `HttpOnly`,
+  - **Login:** the default mode requests an automatic browser open without
+    printing the link. If the browser does not appear, rerun
+    `formless web --no-open` to print it. The manual link carries a one-time
+    random token in its URL fragment, which the page exchanges for an
+    `HttpOnly`,
     `SameSite=Strict` session cookie. The link works once.
   - **Request checks:** every request must name `127.0.0.1:<port>` or
     `localhost:<port>` in `Host` (DNS-rebinding protection). The login

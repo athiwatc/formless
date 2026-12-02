@@ -82,6 +82,7 @@ pub mod tokens;
 pub mod tool_compatibility;
 pub mod tools;
 pub mod transcript;
+pub mod url_opener;
 pub mod user_commands;
 pub mod webui;
 #[cfg(windows)]

@@ -1338,6 +1338,9 @@ enum McpAction {
     Login {
         /// Configured remote MCP server name
         server: String,
+        /// Print the authorization URL without opening a browser
+        #[arg(long)]
+        no_browser: bool,
     },
     /// Delete a server's stored OAuth tokens
     Logout {
@@ -3467,39 +3470,53 @@ fn print_daemon_status(v: &serde_json::Value) {
     );
 }
 
-#[cfg(target_os = "macos")]
 fn open_browser(url: &str) -> bool {
-    std::process::Command::new("open")
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
+    formless_core::url_opener::open_url(url).is_ok()
 }
 
-#[cfg(target_os = "windows")]
-fn open_browser(url: &str) -> bool {
-    std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
+fn auth_login_browser_message(
+    url: &str,
+    no_browser: bool,
+    login_command: &str,
+    open: impl FnOnce(&str) -> bool,
+) -> String {
+    if no_browser {
+        format!("Open this URL to authorize Formless:\n{url}\nWaiting for the browser callback...")
+    } else if open(url) {
+        format!(
+            "Browser launch requested; waiting for the callback. If it does not open, press Ctrl+C to cancel this login, then rerun `{login_command} --no-browser` to display the authorization URL for manual use."
+        )
+    } else {
+        format!(
+            "Could not open a browser automatically; press Ctrl+C to cancel this login, then rerun `{login_command} --no-browser` to display the authorization URL for manual use."
+        )
+    }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn open_browser(url: &str) -> bool {
-    std::process::Command::new("xdg-open")
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
+fn mcp_login_browser_message(
+    url: &str,
+    no_browser: bool,
+    open: impl FnOnce(&str) -> bool,
+) -> String {
+    if no_browser {
+        format!(
+            "Open this URL to authorize Formless with the MCP server:\n{url}\nWaiting for the MCP authorization callback..."
+        )
+    } else if open(url) {
+        "Browser launch requested; waiting for the MCP authorization callback. If it does not open, press Ctrl+C to cancel this login, then rerun this command with `--no-browser` to display the authorization URL for manual use.".into()
+    } else {
+        "Could not open a browser automatically; press Ctrl+C to cancel this login, then rerun this command with `--no-browser` to display the authorization URL for manual use.".into()
+    }
 }
 
-#[cfg(not(any(unix, target_os = "windows")))]
-fn open_browser(_url: &str) -> bool {
-    false
+fn web_ui_browser_message(url: &str, no_open: bool, open: impl FnOnce(&str) -> bool) -> String {
+    if no_open {
+        format!("One-time link (works once):\n{url}")
+    } else if open(url) {
+        "Browser launch requested. If it does not open, rerun this command with `--no-open` to print the one-time link.".into()
+    } else {
+        "Could not open a browser automatically; rerun this command with `--no-open` to print the one-time link.".into()
+    }
 }
 
 const OAUTH_CONFIG_EXAMPLE: &str = "\
@@ -3555,15 +3572,10 @@ fn auth_cmd(paths: Paths, action: AuthAction) -> Result<()> {
                 return Err(error.context(OAUTH_CONFIG_EXAMPLE.to_string()));
             }
             let tokens = formless_core::auth::login_with_callback(&paths, &pcfg, |url| {
-                println!("Open this URL to authorize Formless:");
-                println!("{url}");
-                if no_browser {
-                    println!("Waiting for the browser callback...");
-                } else if open_browser(url) {
-                    println!("Browser opened; waiting for the callback...");
-                } else {
-                    println!("Could not open a browser automatically; open the URL manually.");
-                }
+                println!(
+                    "{}",
+                    auth_login_browser_message(url, no_browser, &login, open_browser)
+                );
             })?;
             println!("OAuth login complete.");
             println!(
@@ -4248,14 +4260,24 @@ fn storage_cmd(paths: &Paths, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn with_offline_profile_owner<T>(
+    paths: &Paths,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let _owner = formless_core::profile_lock::ProfileLock::owner(paths)?;
+    operation()
+}
+
 /// `formless gc [--dry-run] [--json]`.
 fn gc_cmd(paths: &Paths, dry_run: bool, json: bool) -> Result<()> {
     use formless_core::housekeeping::human_bytes;
     let r = if daemon_reachable(paths) {
         formless_tui::client::request_once(paths, Request::Gc { dry_run })?
     } else {
-        let store = formless_core::Store::open(&paths.db_file())?;
-        formless_core::housekeeping::gc(paths, &store, &Config::load(paths)?, dry_run)?
+        with_offline_profile_owner(paths, || {
+            let store = formless_core::Store::open(&paths.db_file())?;
+            formless_core::housekeeping::gc(paths, &store, &Config::load(paths)?, dry_run)
+        })?
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&r)?);
@@ -4317,10 +4339,15 @@ fn backup_cmd(paths: &Paths) -> Result<()> {
     let r = if daemon_reachable(paths) {
         formless_tui::client::request_once(paths, Request::Backup)?
     } else {
-        let store = formless_core::Store::open(&paths.db_file())?;
-        let keep = Config::load(paths)?.daemon.backups_keep.max(1);
-        let f = formless_core::housekeeping::backup(paths, &store, keep)?;
-        serde_json::json!({"file": f.display().to_string(), "bytes": formless_core::housekeeping::path_bytes(&f)})
+        with_offline_profile_owner(paths, || {
+            let store = formless_core::Store::open(&paths.db_file())?;
+            let keep = Config::load(paths)?.daemon.backups_keep.max(1);
+            let f = formless_core::housekeeping::backup(paths, &store, keep)?;
+            Ok(serde_json::json!({
+                "file": f.display().to_string(),
+                "bytes": formless_core::housekeeping::path_bytes(&f)
+            }))
+        })?
     };
     println!(
         "backed up: {} ({})",
@@ -6075,11 +6102,11 @@ fn web_cmd(paths: Paths, port: Option<u16>, no_open: bool, stop: bool) -> Result
     }
     let r = formless_tui::client::request_once(&paths, Request::StartWebUi { port })?;
     let url = r["url"].as_str().unwrap_or_default().to_string();
-    println!("Web UI on 127.0.0.1:{} (this link works once):", r["port"]);
-    println!("{url}");
-    if !no_open && !formless_core::docs::open_url(&url) {
-        println!("(could not open a browser; open the link above)");
-    }
+    println!("Web UI on 127.0.0.1:{}:", r["port"]);
+    println!(
+        "{}",
+        web_ui_browser_message(&url, no_open, formless_core::docs::open_url)
+    );
     Ok(())
 }
 
@@ -8480,15 +8507,17 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 exit_cli(1);
             }
         }
-        McpAction::Login { server } => {
+        McpAction::Login { server, no_browser } => {
             let scfg = cfg
                 .mcp
                 .servers
                 .get(&server)
                 .with_context(|| format!("no MCP server '{server}' in config.toml"))?;
             formless_core::mcp_auth::login(&paths, &server, scfg, |url| {
-                println!("Open this URL in a browser on this machine to authorize Formless:\n\n  {url}\n");
-                let _ = open_browser(url);
+                println!(
+                    "{}",
+                    mcp_login_browser_message(url, no_browser, open_browser)
+                );
             })?;
             println!("Logged in to '{server}'.");
         }
@@ -9935,6 +9964,155 @@ mod cli_doctor_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn automatic_auth_browser_failure_withholds_authorization_url() {
+        let url = "https://provider.example/authorize?state=fixture-secret&client_id=fixture";
+        let message = super::auth_login_browser_message(
+            url,
+            false,
+            "formless auth login --provider fixture",
+            |_| false,
+        );
+        assert_eq!(
+            message,
+            "Could not open a browser automatically; press Ctrl+C to cancel this login, then rerun `formless auth login --provider fixture --no-browser` to display the authorization URL for manual use."
+        );
+        assert!(!message.contains(url));
+        assert!(!message.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn automatic_auth_browser_success_does_not_claim_browser_opened() {
+        let url = "https://provider.example/authorize?state=fixture-secret";
+        let message = super::auth_login_browser_message(
+            url,
+            false,
+            "formless auth login --provider fixture",
+            |_| true,
+        );
+        assert_eq!(
+            message,
+            "Browser launch requested; waiting for the callback. If it does not open, press Ctrl+C to cancel this login, then rerun `formless auth login --provider fixture --no-browser` to display the authorization URL for manual use."
+        );
+        assert!(!message.contains(url));
+        assert!(!message.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn explicit_auth_no_browser_message_still_includes_authorization_url() {
+        let url = "https://provider.example/authorize?state=fixture-secret";
+        let mut opened = false;
+        let message = super::auth_login_browser_message(
+            url,
+            true,
+            "formless auth login --provider fixture",
+            |_| {
+                opened = true;
+                true
+            },
+        );
+        assert_eq!(
+            message,
+            format!(
+                "Open this URL to authorize Formless:\n{url}\nWaiting for the browser callback..."
+            )
+        );
+        assert!(!opened);
+    }
+
+    #[test]
+    fn automatic_mcp_browser_failure_withholds_authorization_url() {
+        let url = "https://mcp.example/authorize?state=fixture-secret&client_id=fixture";
+        let message = super::mcp_login_browser_message(url, false, |_| false);
+        assert_eq!(
+            message,
+            "Could not open a browser automatically; press Ctrl+C to cancel this login, then rerun this command with `--no-browser` to display the authorization URL for manual use."
+        );
+        assert!(!message.contains(url));
+        assert!(!message.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn automatic_mcp_browser_success_does_not_claim_browser_opened() {
+        let url = "https://mcp.example/authorize?state=fixture-secret";
+        let message = super::mcp_login_browser_message(url, false, |_| true);
+        assert_eq!(
+            message,
+            "Browser launch requested; waiting for the MCP authorization callback. If it does not open, press Ctrl+C to cancel this login, then rerun this command with `--no-browser` to display the authorization URL for manual use."
+        );
+        assert!(!message.contains(url));
+        assert!(!message.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn explicit_mcp_no_browser_message_includes_authorization_url() {
+        let url = "https://mcp.example/authorize?state=fixture-secret";
+        let mut opened = false;
+        let message = super::mcp_login_browser_message(url, true, |_| {
+            opened = true;
+            true
+        });
+        assert_eq!(
+            message,
+            format!("Open this URL to authorize Formless with the MCP server:\n{url}\nWaiting for the MCP authorization callback...")
+        );
+        assert!(!opened);
+    }
+
+    #[test]
+    fn mcp_login_no_browser_flag_is_supported() {
+        use clap::Parser;
+
+        let cli =
+            super::Cli::try_parse_from(["formless", "mcp", "login", "fixture", "--no-browser"])
+                .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Some(super::Cmd::Mcp {
+                action: super::McpAction::Login {
+                    server,
+                    no_browser: true
+                }
+            }) if server == "fixture"
+        ));
+    }
+
+    #[test]
+    fn automatic_web_ui_browser_failure_withholds_one_time_link() {
+        let url = "http://127.0.0.1:43123/#local=fixture-secret";
+        let message = super::web_ui_browser_message(url, false, |_| false);
+        assert_eq!(
+            message,
+            "Could not open a browser automatically; rerun this command with `--no-open` to print the one-time link."
+        );
+        assert!(!message.contains(url));
+        assert!(!message.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn explicit_web_ui_no_open_message_still_includes_one_time_link() {
+        let url = "http://127.0.0.1:43123/#local=fixture-secret";
+        let mut opened = false;
+        let message = super::web_ui_browser_message(url, true, |_| {
+            opened = true;
+            true
+        });
+        assert_eq!(message, format!("One-time link (works once):\n{url}"));
+        assert!(!opened);
+    }
+
+    #[test]
+    fn automatic_web_ui_browser_success_does_not_print_one_time_link() {
+        let url = "http://127.0.0.1:43123/#local=fixture-secret";
+        let message = super::web_ui_browser_message(url, false, |_| true);
+        assert_eq!(
+            message,
+            "Browser launch requested. If it does not open, rerun this command with `--no-open` to print the one-time link."
+        );
+        assert!(!message.contains(url));
+        assert!(!message.contains("fixture-secret"));
+    }
+
     fn override_fixture(id: &str, name: &str) -> super::SessionInfo {
         serde_json::from_value(serde_json::json!({
             "id": id,
