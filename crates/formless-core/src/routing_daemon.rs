@@ -27,8 +27,8 @@ impl Daemon {
         provider: &str,
         complex: bool,
     ) -> Result<String> {
-        // Callers resolve aliases once when constructing their target. Do not
-        // turn chained aliases into a different model here.
+        // Callers resolve aliases to a fixed point when constructing their
+        // target. Do not resolve an already-canonical model again here.
         if !ProviderCfg::is_auto_model(requested) {
             return Ok(requested.to_string());
         }

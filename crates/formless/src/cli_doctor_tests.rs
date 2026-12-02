@@ -33,6 +33,45 @@ fn naming_status_reports_auto_download_and_model_size() {
     assert!(status.contains("409 MiB"), "{status}");
 }
 
+#[test]
+fn doctor_reports_model_alias_cycles_without_a_configured_provider() {
+    let f = Fixture::new();
+    std::fs::write(
+        &f.paths.config_file(),
+        "[provider]\nbase_url = \"\"\nmodel = \"\"\n\n[provider.aliases]\nfast = \"middle\"\nmiddle = \"fast\"\n",
+    )
+    .unwrap();
+
+    let problems = super::doctor_report(&f.paths, true).unwrap();
+    let alias_problem = problems
+        .iter()
+        .find(|problem| problem.what.contains("invalid model aliases"))
+        .expect("doctor should report the invalid alias configuration");
+    assert!(
+        alias_problem.what.contains("cycle"),
+        "{}",
+        alias_problem.what
+    );
+    f.assert_no_provider_calls();
+}
+
+#[test]
+fn doctor_reports_aliases_shadowing_listed_custom_model_ids() {
+    let provider = formless_core::config::ProviderCfg {
+        aliases: [("custom-real-id".into(), "friendly".into())].into(),
+        ..Default::default()
+    };
+    let problem =
+        super::doctor_model_alias_problem("default", &provider, &["custom-real-id".into()])
+            .expect("doctor should reject aliases that shadow listed endpoint IDs");
+
+    assert!(
+        problem.what.contains("shadows a real model id"),
+        "{}",
+        problem.what
+    );
+}
+
 struct OwnedChild(Child);
 impl Drop for OwnedChild {
     fn drop(&mut self) {
