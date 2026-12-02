@@ -6643,6 +6643,11 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
   binding, schedule, overlap policy
   and delivery target, and Sessions with the same normalized name, model,
   reasoning effort, transcript metadata, checkpoints and portable plan history.
+  Each recurring job exports `cron` as its authoritative executable schedule
+  and may include `schedule_text`, the original schedule phrase. Import uses
+  `cron` for schedule validation, next-run calculation and duplicate identity,
+  preserves `schedule_text` when present, and falls back to `cron` when a
+  legacy bundle omits the optional field.
   An imported Session retains its source identity so re-import remains a skip
   after the local Session evolves; local Run provenance is not portable identity.
   A job's source Session ID is carried only for deduplication; imported jobs
