@@ -11388,10 +11388,10 @@ impl Daemon {
         toolreg::validate_name(&base)?;
         // Collision imports as a NEW tool, never overwrites versions (§7.8).
         let mut name = base.clone();
-        if self.with_store(|st| st.get_tool_by_name(&name))?.is_some() {
+        if self.with_store(|st| st.tool_info_by_name(&name))?.is_some() {
             name = format!("{base}_imported");
             let mut n = 2;
-            while self.with_store(|st| st.get_tool_by_name(&name))?.is_some() {
+            while self.with_store(|st| st.tool_info_by_name(&name))?.is_some() {
                 name = format!("{base}_imported{n}");
                 n += 1;
             }

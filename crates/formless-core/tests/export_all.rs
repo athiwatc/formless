@@ -17,6 +17,71 @@ fn temp_paths(tag: &str) -> Paths {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn import_collision_preserves_tool_with_missing_current_version() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("missing-current-import");
+    let root = paths.data_dir.parent().unwrap().to_path_buf();
+    let mut cfg = Config::default();
+    cfg.naming.enabled = false;
+    cfg.save(&paths).unwrap();
+
+    let store = Store::open(&paths.db_file()).unwrap();
+    let (existing, _) = store
+        .create_tool_version(
+            "missing_current_import_fixture",
+            "original Tool",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){}",
+            &Capabilities::default(),
+            64,
+            "test",
+        )
+        .unwrap();
+    drop(store);
+
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    let bundle = daemon
+        .handle(Request::ExportTool {
+            id: existing.id.clone(),
+        })
+        .await
+        .unwrap();
+    let connection = rusqlite::Connection::open(paths.db_file()).unwrap();
+    connection
+        .execute(
+            "UPDATE tools SET current_version=0 WHERE id=?1",
+            rusqlite::params![&existing.id],
+        )
+        .unwrap();
+    drop(connection);
+
+    let imported = daemon.handle(Request::ImportTool { bundle }).await.unwrap();
+    assert_eq!(imported["name"], "missing_current_import_fixture_imported");
+    assert_ne!(imported["id"], existing.id);
+    let connection = rusqlite::Connection::open(paths.db_file()).unwrap();
+    let current_version: i64 = connection
+        .query_row(
+            "SELECT current_version FROM tools WHERE id=?1",
+            rusqlite::params![&existing.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let original_versions: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM tool_versions WHERE tool_id=?1",
+            rusqlite::params![&existing.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(current_version, 0);
+    assert_eq!(original_versions, 1);
+    drop(connection);
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn everything_moves_to_a_new_machine_without_secrets() {
     let _env = credential_env::EnvGuard::isolated();
     let from = temp_paths("expall");
