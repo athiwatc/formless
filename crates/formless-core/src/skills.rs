@@ -313,7 +313,11 @@ pub fn script_flags(
     for rel in files {
         let path = Path::new(rel);
         let mut reasons = Vec::new();
-        if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
+        if let Some(extension) = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .and_then(|name| name.rsplit_once('.').map(|(_, extension)| extension))
+        {
             let extension = extension.to_ascii_lowercase();
             if EXTENSIONS.contains(&extension.as_str()) {
                 reasons.push(format!(

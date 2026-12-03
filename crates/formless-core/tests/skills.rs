@@ -93,6 +93,7 @@ fn executable_skill_classifier_reports_content_and_metadata_reasons() {
         ("fake-macho-fat32-reverse", b"\xbe\xba\xfe\xca".as_slice()),
         ("fake-pe", b"MZ".as_slice()),
         ("fake-wasm", b"\0asm".as_slice()),
+        (".sh", b"inert fixture data\n".as_slice()),
         ("Makefile", b"inert fixture data\n".as_slice()),
         ("hook.zsh", b"inert fixture data\n".as_slice()),
         ("hook.fish", b"inert fixture data\n".as_slice()),
@@ -154,6 +155,7 @@ fn executable_skill_classifier_reports_content_and_metadata_reasons() {
     assert_eq!(reasons("fake-wasm"), vec!["WebAssembly magic".to_string()]);
     assert_eq!(reasons("Makefile"), vec!["Makefile filename".to_string()]);
     for name in [
+        ".sh",
         "hook.zsh",
         "hook.fish",
         "plugin.php",
