@@ -624,7 +624,7 @@ fn remember_definition() -> Value {
                 "type": "object",
                 "properties": {
                     "text": {"type": "string"},
-                    "scope": {"type": "string", "description": "\"global\" (default) or \"project:<absolute path>\" for one project"}
+                    "scope": {"type": "string", "description": "\"global\" (default) or \"project:<absolute path>\" for one project; normalized before storage"}
                 },
                 "required": ["text"]
             }

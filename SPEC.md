@@ -2919,12 +2919,21 @@ suite cannot measure preferences.
 - **Store:** the `memories` table (schema v17) holds the text, scope,
   author (`agent`, `user`, `optimiser`), the source Session, an enabled
   flag, the created and updated times, and `last_used`.
-- **Injection:** a "User memory" block with the global notes, then the
-  project notes grouped as "When working in <path>:", each tagged with its
-  `[id]`. The block is part of the per-Session system prompt snapshot, so
-  it keeps the cache stable. A new note applies from the next Session, or
-  from this one after compaction, which adds a note to the chat that the
-  prompt changed. Disabled notes are left out.
+- **Scope labels:** `global` or `project:<absolute path>` in the host
+  platform's native path form. A label is at most 4096 characters and has no
+  whitespace or control characters. New writes normalize repeated/trailing
+  separators and `.`/`..` path segments, and use the canonical path when it
+  exists; that normalized value is used for deduplication. Reads normalize
+  legacy labels for display and grouping without rewriting stored rows.
+  Editing note text or its enabled flag does not rewrite a legacy scope;
+  an explicit scope edit stores the normalized label.
+- **Injection:** a "User memory" block whose JSON groups have a distinct
+  `scope` object and `notes` array (`id` and `text` fields), with global
+  notes first and project notes grouped by normalized path. Scope metadata
+  is separate from note content. The block is part of the per-Session
+  system prompt snapshot, so it keeps the cache stable. A new note applies
+  from the next Session, or from this one after compaction, which adds a
+  note to the chat that the prompt changed. Disabled notes are left out.
 - **Visible and editable.** Every agent write shows live in the chat
   (`remembered: …`, `already remembered (disabled): …`, `forgot: …`). Management uses `ListMemories`,
   `UpsertMemory` (add with no `id`, author `user`; or edit the text,

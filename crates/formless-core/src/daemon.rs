@@ -16473,7 +16473,7 @@ impl Daemon {
             .with_reader(|st| st.list_memories())
             .unwrap_or_default()
             .into_iter()
-            .filter(|m| m.enabled && prompt.contains(m.text.trim()))
+            .filter(|m| m.enabled && crate::memory::prompt_contains_memory(&prompt, m))
             .map(|m| m.id)
             .collect();
         if !ids.is_empty() {
