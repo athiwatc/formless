@@ -26,7 +26,7 @@ covers every visible root command, including `help`. Use `formless COMMAND --hel
 | `formless gc` | `--dry-run`, `--json` | Free reclaimable storage or preview what would be freed. |
 | `formless help` | Optional command path, such as `sessions show` | Print help for the CLI or a nested command. |
 | `formless import-all` | `FILE` | Add a portable setup bundle without overwriting existing entries. |
-| `formless jobs` | `list`, `add`, `run`, `options`, `history`, `enable`, `disable`, `rm` | Manage scheduled prompts, overlap and delivery options, and history. `add` and `run` accept `--json`; skipped manual runs exit 1. |
+| `formless jobs` | `list`, `add`, `run`, `options`, `history`, `enable`, `disable`, `rm` | Manage scheduled prompts, overlap and delivery options, and history. `add` and `run` accept `--json`; skipped or paused manual runs exit 1. |
 | `formless logs` | `--follow`, `--level`, `--since`, `--lines`, `--jsonl` | Read or follow the daemon log and rotated files. |
 | `formless main` | `backend [show [--json]\|set inherit\|set provider NAME [--model ID] [--effort LEVEL]\|set harness KIND [--acp-agent NAME]]` | Show or save the active profile's Main Chat backend. The bare `backend` command shows the saved choice and daemon inventory. |
 | `formless mcp` | `add`, `remove`, `list`, `test`, `login`, `logout`, `catalog`, `import`, `log`, `tools`, `tool`, `prompts`, `prompt` | Manage external MCP servers and inspect their tools/logs. |

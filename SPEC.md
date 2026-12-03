@@ -4013,8 +4013,9 @@ refresh a cache, nightly cleanup.
   web "Run now") fires a job at once under the same overlap rules; its
   schedule is unchanged. A successful manual retry records its outcome in
   history; it does not resume a paused schedule or clear its pause reason.
-  `formless jobs run ID --json` prints one `{id, status}` object. A skipped
-  manual firing exits with status 1 in both human and JSON modes.
+  `formless jobs run ID --json` prints one `{id, status}` object. A manual
+  firing exits with status 1 in both human and JSON modes unless a Run starts;
+  skipped and paused results therefore fail the command.
 - **Delivery:** `deliver` (`AddJob`, `SetJobOptions`; `jobs add --notify
   --to-file PATH --webhook URL`) sends the answer when the firing's Run
   ends: a desktop notification, a Markdown entry appended to a file,

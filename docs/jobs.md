@@ -131,8 +131,8 @@ formless jobs rm JOB_ID
 
 History shows recent firing outcomes and their Sessions. `disable` pauses future
 firings. `run` explicitly fires once now without enabling a paused schedule
-or changing it. A skipped manual firing exits with status 1 (including with
-`--json`, which prints `{ "id": "…", "status": "skipped: …" }` before
-exiting). `jobs add --json` prints the created Job, with any keep-alive warning,
+or changing it. A skipped or paused manual firing exits with status 1
+(including with `--json`, which prints the result before exiting).
+`jobs add --json` prints the created Job, with any keep-alive warning,
 as one JSON object. `rm` removes the schedule. The TUI's `/jobs` and the web
 Settings Jobs section also let you inspect, approve and manage Jobs.

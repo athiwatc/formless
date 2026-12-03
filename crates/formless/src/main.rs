@@ -7874,10 +7874,10 @@ fn job_delivery_summary(delivery: &serde_json::Value) -> String {
     }
 }
 
-fn job_run_was_skipped(result: &serde_json::Value) -> bool {
-    result["status"]
+fn job_run_failed(result: &serde_json::Value) -> bool {
+    !result["status"]
         .as_str()
-        .is_some_and(|status| status.starts_with("skipped:"))
+        .is_some_and(|status| status.starts_with("started in session "))
 }
 
 fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
@@ -8018,7 +8018,7 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
             } else {
                 println!("{id}: {}", r["status"].as_str().unwrap_or_default());
             }
-            if job_run_was_skipped(&r) {
+            if job_run_failed(&r) {
                 std::io::stdout().flush()?;
                 exit_cli(1);
             }
@@ -11665,14 +11665,20 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
     }
 
     #[test]
-    fn skipped_manual_job_runs_have_a_failure_exit_outcome() {
-        assert!(super::job_run_was_skipped(&serde_json::json!({
+    fn manual_job_run_fails_unless_a_run_started() {
+        assert!(super::job_run_failed(&serde_json::json!({
             "status": "skipped: the previous firing is still running"
         })));
-        assert!(!super::job_run_was_skipped(&serde_json::json!({
+        assert!(super::job_run_failed(&serde_json::json!({
+            "status": "paused: the target Session was deleted"
+        })));
+        assert!(super::job_run_failed(&serde_json::json!({
+            "status": "error: could not persist a pause"
+        })));
+        assert!(!super::job_run_failed(&serde_json::json!({
             "status": "started in session s"
         })));
-        assert!(!super::job_run_was_skipped(&serde_json::json!({})));
+        assert!(super::job_run_failed(&serde_json::json!({})));
     }
 
     #[test]
