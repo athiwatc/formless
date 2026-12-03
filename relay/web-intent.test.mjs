@@ -3497,6 +3497,52 @@ test('reconnect replaces with the last acknowledged endpoint when old subscripti
   assert.equal(frames[0].sub.endpoint, endpoint);
 });
 
+test('reconnect replaces the original relay endpoint and acknowledges the browser current subscription', async () => {
+  const oldEndpoint = 'https://fcm.googleapis.com/fixture/ready-relay';
+  const intermediateEndpoint = 'https://fcm.googleapis.com/fixture/ready-intermediate';
+  const endpoint = 'https://fcm.googleapis.com/fixture/ready-current';
+  const subscription = { endpoint, toJSON: () => ({ endpoint }) };
+  const frames = [], posted = [];
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-request') {
+        ports[0].postMessage({
+          state: 'ready', relayEndpoint: oldEndpoint, sourceEndpoint: intermediateEndpoint,
+          currentEndpoint: intermediateEndpoint, revision: 'ready-rotation',
+        });
+      } else posted.push(message);
+    } },
+    pushManager: { getSubscription: async () => subscription },
+  };
+  const c = setup([
+    'restorePushSubscription', 'registerRelayPush', 'pendingPushRotation', 'requestPushRotation', 'acknowledgePushRotation',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+
+  await c.restorePushSubscription(ws);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].previousEndpoint, oldEndpoint);
+  assert.equal(frames[0].sub.endpoint, endpoint);
+  c.S.pushRegistration.finish(ws, 'accepted');
+  await Promise.resolve();
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, 'formless-push-rotation-ack');
+  assert.equal(posted[0].endpoint, endpoint);
+});
+
 test('new subscription refusal clears a stale test disconnect result', () => {
   const endpoint = 'https://fcm.googleapis.com/new-device';
   const oldEndpoint = 'https://fcm.googleapis.com/old-device';

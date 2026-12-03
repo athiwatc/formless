@@ -501,6 +501,49 @@ test("an unacknowledged A-to-B-to-C rotation keeps A as the relay endpoint", asy
   assert.equal(records.get("pending").currentEndpoint, c.endpoint);
 });
 
+test("an accepted current subscription supersedes a stale ready rotation record", async () => {
+  const records = new Map([[
+    "pending",
+    {
+      state: "ready",
+      relayEndpoint: "https://fcm.googleapis.com/ready-a",
+      sourceEndpoint: "https://fcm.googleapis.com/ready-b",
+      currentEndpoint: "https://fcm.googleapis.com/ready-b",
+      revision: "ready-rotation",
+    },
+  ]]);
+  const current = { endpoint: "https://fcm.googleapis.com/ready-c" };
+  const listeners = workerListeners({
+    self: { registration: { pushManager: { getSubscription: async () => current } }, clients: { matchAll: async () => [] } },
+    indexedDB: pushRotationDatabase(records),
+  });
+  const source = { type: "window", url: "https://formless.example/" };
+  let lifetime;
+  const acknowledge = async endpoint => {
+    listeners.message({
+      data: { type: "formless-push-rotation-ack", endpoint },
+      source,
+      waitUntil: promise => { lifetime = promise; },
+    });
+    await lifetime;
+  };
+
+  const beforeStaleAck = { ...records.get("pending") };
+  await acknowledge("https://fcm.googleapis.com/ready-b");
+  assert.deepEqual(records.get("pending"), beforeStaleAck, "a non-current subscription acknowledgement stays rejected");
+
+  await acknowledge(current.endpoint);
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(records.get("pending")).filter(([key]) => key !== "revision")),
+    {
+      state: "acknowledged",
+      relayEndpoint: current.endpoint,
+      sourceEndpoint: current.endpoint,
+      currentEndpoint: current.endpoint,
+    },
+  );
+});
+
 test("turning off cancels pending recovery and prevents reconnect from restoring the subscription", async () => {
   const records = new Map();
   let current, online = false, subscribeCount = 0, lifetime, response;

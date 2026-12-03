@@ -230,7 +230,6 @@ function acknowledgePushSubscription(endpoint) {
     if (typeof endpoint !== "string" || subscription?.endpoint !== endpoint) return null;
     return updatePushRotation(current => {
       if (current?.state === "disabled" || current?.state === "pending") return undefined;
-      if (current?.state === "ready" && current.currentEndpoint !== endpoint) return undefined;
       return {
         state: "acknowledged",
         relayEndpoint: endpoint,
