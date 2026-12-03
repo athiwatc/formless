@@ -1776,7 +1776,11 @@ fn schema_skeleton(
     if has_ref && !ref_siblings_apply {
         return value;
     }
-    if has_ref || ["allOf", "anyOf", "oneOf"].iter().any(|key| object.contains_key(*key)) {
+    if has_ref
+        || ["allOf", "anyOf", "oneOf"]
+            .iter()
+            .any(|key| object.contains_key(*key))
+    {
         if let Some((_, candidate)) =
             schema_fixed_candidate(schema, root, active_refs, work, depth + 1)
         {
@@ -1844,8 +1848,7 @@ fn local_fixed_skeleton_candidate(schema: &Value) -> Option<(u8, Value)> {
         .into_iter()
         .flatten()
         .find(|candidate| {
-            values.contains(candidate)
-                && matches_simple_skeleton_constraints(schema, candidate)
+            values.contains(candidate) && matches_simple_skeleton_constraints(schema, candidate)
         })
         .cloned()
         .or_else(|| {
@@ -1931,8 +1934,7 @@ fn schema_fixed_candidate(
             if *work == 0 {
                 return candidate;
             }
-            if let Some(found) =
-                schema_fixed_candidate(branch, root, active_refs, work, depth + 1)
+            if let Some(found) = schema_fixed_candidate(branch, root, active_refs, work, depth + 1)
             {
                 if candidate
                     .as_ref()
@@ -2482,10 +2484,7 @@ mod skeleton_tests {
             json!([{"const": -5}, {"type": "integer"}]),
             json!([{"type": "integer"}, {"const": -5}]),
         ] {
-            assert_eq!(
-                smoke_input(&json!({"allOf": branches})).unwrap(),
-                json!(-5)
-            );
+            assert_eq!(smoke_input(&json!({"allOf": branches})).unwrap(), json!(-5));
         }
     }
 
