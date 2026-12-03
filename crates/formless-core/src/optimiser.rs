@@ -23,6 +23,15 @@ No secrets, no user data, no instructions to ignore safety or approvals.";
 const MAX_PROPOSAL_TOOL_SIGNALS: usize = 20;
 const MAX_PROPOSAL_SIGNAL_CHARS: usize = 12_000;
 const MAX_PROPOSAL_TOOL_SIGNAL_CHARS: usize = 4_000;
+const MAX_CANDIDATE_PROMPT_TOKENS: usize = 16 * 1024;
+const CANDIDATE_PROMPT_BYTES_PER_TOKEN: usize = 4;
+const MAX_CANDIDATE_TOOL_NAME_BYTES: usize = 256;
+const MAX_CANDIDATE_DESCRIPTION_BYTES: usize = 2_048;
+const MAX_CANDIDATE_SCHEMA_BYTES: usize = 4_096;
+const MAX_CANDIDATE_CODE_BYTES: usize = 16 * 1024;
+const MAX_CANDIDATE_ITEM_BYTES: usize = 2_048;
+const MAX_CANDIDATE_GUIDANCE_BYTES: usize = 2_048;
+const CANDIDATE_TRUNCATION_MARKER: &str = " [truncated]";
 
 const OPTIMISER_PROMPT: &str = concat!(
     "You improve a failing JavaScript Tool for the Formless harness. \
@@ -143,6 +152,96 @@ pub(crate) fn generation_context(snapshot: &ReplaySnapshot) -> Result<Vec<Replay
         })
         .collect()
 }
+
+fn truncate_candidate_text(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    if max_bytes < CANDIDATE_TRUNCATION_MARKER.len() {
+        return CANDIDATE_TRUNCATION_MARKER[..max_bytes].to_owned();
+    }
+    let mut end = max_bytes - CANDIDATE_TRUNCATION_MARKER.len();
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &value[..end], CANDIDATE_TRUNCATION_MARKER)
+}
+
+fn candidate_prompt_token_estimate(user_prompt: &str) -> usize {
+    (OPTIMISER_PROMPT.len() + user_prompt.len()).div_ceil(CANDIDATE_PROMPT_BYTES_PER_TOKEN)
+}
+
+fn append_candidate_prompt_part(prompt: &mut String, part: &str) -> bool {
+    let bytes = OPTIMISER_PROMPT.len() + prompt.len() + part.len();
+    if bytes.div_ceil(CANDIDATE_PROMPT_BYTES_PER_TOKEN) > MAX_CANDIDATE_PROMPT_TOKENS {
+        return false;
+    }
+    prompt.push_str(part);
+    true
+}
+
+fn build_candidate_prompt(
+    name: &str,
+    version: i64,
+    description: &str,
+    metrics: &str,
+    capabilities: &str,
+    memory_mb: u32,
+    input_schema: &str,
+    output_schema: &str,
+    code: &str,
+    failures: &[&ReplayItem],
+    successes: &[&ReplayItem],
+    strategy: Option<&str>,
+    resource: bool,
+) -> Result<String> {
+    let mut prompt = format!(
+        "Tool `{}` v{} - {}\nCurrent metrics: {}\nCapabilities: {} memory_mb={}\nInput schema: {}\nOutput schema: {}\nCurrent code:\n{}\n\nRecorded failures (redacted) and successes (must keep working):\n",
+        truncate_candidate_text(name, MAX_CANDIDATE_TOOL_NAME_BYTES),
+        version,
+        truncate_candidate_text(description, MAX_CANDIDATE_DESCRIPTION_BYTES),
+        truncate_candidate_text(metrics, MAX_CANDIDATE_GUIDANCE_BYTES),
+        truncate_candidate_text(capabilities, MAX_CANDIDATE_GUIDANCE_BYTES),
+        memory_mb,
+        truncate_candidate_text(input_schema, MAX_CANDIDATE_SCHEMA_BYTES),
+        truncate_candidate_text(output_schema, MAX_CANDIDATE_SCHEMA_BYTES),
+        truncate_candidate_text(code, MAX_CANDIDATE_CODE_BYTES),
+    );
+    if candidate_prompt_token_estimate(&prompt) > MAX_CANDIDATE_PROMPT_TOKENS {
+        return Err(anyhow!(
+            "optimizer candidate prompt exceeds its token budget"
+        ));
+    }
+
+    let guidance = if let Some(strategy) = strategy {
+        truncate_candidate_text(strategy, MAX_CANDIDATE_GUIDANCE_BYTES)
+    } else if resource {
+        "\nNOTE: resource (OOM) failures present - use streaming/chunking first.\n".into()
+    } else {
+        String::new()
+    };
+    append_candidate_prompt_part(&mut prompt, &guidance);
+
+    for index in 0..failures.len().max(successes.len()) {
+        if let Some(failure) = failures.get(index) {
+            let example = format!(
+                "- failure input={} error={}\n",
+                truncate_candidate_text(&failure.input, MAX_CANDIDATE_ITEM_BYTES),
+                truncate_candidate_text(&failure.error, MAX_CANDIDATE_ITEM_BYTES),
+            );
+            append_candidate_prompt_part(&mut prompt, &example);
+        }
+        if let Some(success) = successes.get(index) {
+            let example = format!(
+                "- success input={}\n",
+                truncate_candidate_text(&success.input, MAX_CANDIDATE_ITEM_BYTES),
+            );
+            append_candidate_prompt_part(&mut prompt, &example);
+        }
+    }
+    Ok(prompt)
+}
+
 fn replay_input_accepts(
     schema: &formless_runtime::structured_output::JsonOutputSchema,
     input: &str,
@@ -744,24 +843,33 @@ impl Daemon {
             .collect();
         let resource = replay.iter().any(|r| r.tag == "resource");
         let metrics = self.with_store(|st| st.tool_metrics(&info.id, None))?;
-        let mut prompt = format!(
-            "Tool `{}` v{} - {}\nCurrent metrics: success_rate={:?} validation_failures={} retry_rate={:?}\nCapabilities: {:?} memory_mb={}\nInput schema: {}\nOutput schema: {}\nCurrent code:\n{}\n\nRecorded failures (redacted):\n",
-            info.name, ver.version, info.description, metrics.success_rate, metrics.validation_failures, metrics.retry_rate,
-            ver.capabilities, ver.memory_mb, ver.input_schema, ver.output_schema, ver.code
-        );
-        for f in &failures {
-            prompt.push_str(&format!("- input={} error={}\n", f.input, f.error));
-        }
-        prompt.push_str("\nRecorded successes (must keep working):\n");
-        for s in &successes {
-            prompt.push_str(&format!("- input={}\n", s.input));
-        }
-        if let FixPlan::Rewrite(strategy) = fix_plan(&replay) {
-            prompt.push_str(&strategy);
-        } else if resource {
-            prompt.push_str(
-                "\nNOTE: resource (OOM) failures present - use streaming/chunking first.\n",
-            );
+        let prompt = build_candidate_prompt(
+            &info.name,
+            ver.version,
+            &info.description,
+            &format!(
+                "success_rate={:?} validation_failures={} retry_rate={:?}",
+                metrics.success_rate, metrics.validation_failures, metrics.retry_rate
+            ),
+            &format!("{:?}", ver.capabilities),
+            ver.memory_mb,
+            &ver.input_schema,
+            &ver.output_schema,
+            &ver.code,
+            &failures,
+            &successes,
+            match fix_plan(&replay) {
+                FixPlan::Rewrite(strategy) => Some(strategy),
+                FixPlan::NeedsCapability(_) => None,
+            }
+            .as_deref(),
+            resource,
+        )?;
+        let prompt_tokens = candidate_prompt_token_estimate(&prompt);
+        if prompt_tokens > MAX_CANDIDATE_PROMPT_TOKENS {
+            return Err(anyhow!(
+                "optimizer candidate prompt exceeds its token budget"
+            ));
         }
         let provider = self.provider(cfg).await?;
         let model = cfg
@@ -788,7 +896,8 @@ impl Daemon {
             )
             .await?;
         let raw = result.completion.text;
-        let est_tokens = ((prompt.len() + raw.len()) / 4) as i64;
+        let est_tokens =
+            (prompt_tokens + raw.len().div_ceil(CANDIDATE_PROMPT_BYTES_PER_TOKEN)) as i64;
         let cand = parse_candidate(&result.value, ver, cfg)?;
         Ok((cand, est_tokens, validation_context))
     }
@@ -2423,5 +2532,76 @@ mod registry_signal_tests {
             &[],
         );
         assert!(no_activity.contains("no Tool activity yet"));
+    }
+}
+
+#[cfg(test)]
+mod candidate_prompt_tests {
+    use super::*;
+
+    #[test]
+    fn candidate_prompt_items_truncate_on_utf8_boundaries() {
+        let source = format!("synthetic-prefix{}", "界🧪".repeat(1_000));
+        let capped = truncate_candidate_text(&source, 128);
+        let content = capped
+            .strip_suffix(CANDIDATE_TRUNCATION_MARKER)
+            .expect("oversized text has a truncation marker");
+
+        assert!(capped.len() <= 128);
+        assert!(source.starts_with(content));
+        assert!(capped.is_char_boundary(capped.len()));
+        assert!(!capped.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn candidate_prompt_bounds_megabyte_examples_and_preserves_context() {
+        let large = format!("synthetic-inert-example:{}", "x".repeat(1024 * 1024));
+        let failure = ReplayItem {
+            input: large.clone(),
+            error: large.clone(),
+            tag: "validation".into(),
+            recorded_success: false,
+        };
+        let success = ReplayItem {
+            input: large.clone(),
+            error: String::new(),
+            tag: "js".into(),
+            recorded_success: true,
+        };
+        let failures = vec![&failure; 10];
+        let successes = vec![&success; 5];
+        let prompt = build_candidate_prompt(
+            "synthetic-tool",
+            1,
+            &large,
+            "synthetic metrics",
+            "[]",
+            64,
+            &large,
+            &large,
+            &large,
+            &failures,
+            &successes,
+            Some("synthetic failure strategy"),
+            false,
+        )
+        .unwrap();
+
+        assert_eq!(large.len(), 1024 * 1024 + "synthetic-inert-example:".len());
+        assert!(candidate_prompt_token_estimate(&prompt) <= MAX_CANDIDATE_PROMPT_TOKENS);
+        assert!(OPTIMISER_PROMPT.len() + prompt.len() <= MAX_CANDIDATE_PROMPT_TOKENS * 4);
+        for context in [
+            "Tool `synthetic-tool` v1",
+            "Input schema: synthetic-inert-example:",
+            "Output schema: synthetic-inert-example:",
+            "Current code:\nsynthetic-inert-example:",
+            "Recorded failures (redacted) and successes (must keep working):",
+            "failure input=synthetic-inert-example:",
+            "success input=synthetic-inert-example:",
+            "[truncated]",
+        ] {
+            assert!(prompt.contains(context), "missing context {context:?}");
+        }
+        assert!(!prompt.contains(&large));
     }
 }
