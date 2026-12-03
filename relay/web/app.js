@@ -8922,6 +8922,12 @@
       case "audit":
         await loadAudit(false, true);
         break;
+      case "goals": {
+        const list = await request({ type: settingsLists[domain] }).catch(() => null);
+        if (!isSettingsConnection(connection)) return;
+        S.goals = list?.goals || [];
+        break;
+      }
       default: {
         const list = await request({ type: settingsLists[domain] }).catch(() => null);
         if (isSettingsConnection(connection)) S[domain] = list || (domain === "providers" ? { providers: [], roles: {} } : []);
