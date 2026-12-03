@@ -1258,6 +1258,17 @@ fn empty_line_resume(session_id: &str, state: &RunState) -> Option<Request> {
     })
 }
 
+fn send_plain_text(
+    sends: &std::cell::RefCell<crate::client::SendTracker>,
+    client: &DaemonClient,
+    session_id: String,
+    content: String,
+) {
+    sends
+        .borrow_mut()
+        .send(client, session_id, content, SendMode::Send);
+}
+
 fn plain_rating_message(rating: &str) -> &'static str {
     match rating {
         "good" => "Rated the latest Run good; /unrate clears it.",
@@ -1581,16 +1592,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
         match templates::expand(&templates, &text) {
             Ok(Some(expanded)) => {
                 // Do not redispatch a body beginning with slash or shell syntax.
-                sends.borrow_mut().send(
-                    &client,
-                    session.id.clone(),
-                    expanded,
-                    if run_state.running {
-                        SendMode::Steer
-                    } else {
-                        SendMode::Send
-                    },
-                );
+                send_plain_text(&sends, &client, session.id.clone(), expanded);
                 continue;
             }
             Err(error) => {
@@ -1786,16 +1788,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     .strip_prefix('/')
                     .filter(|m| m.starts_with('/'))
                     .unwrap_or(msg);
-                sends.borrow_mut().send(
-                    &client,
-                    session.id.clone(),
-                    msg.to_string(),
-                    if run_state.running {
-                        SendMode::Steer
-                    } else {
-                        SendMode::Send
-                    },
-                );
+                send_plain_text(&sends, &client, session.id.clone(), msg.to_string());
             }
         }
     }
@@ -2376,6 +2369,36 @@ mod tests {
         assert!(state.running);
         assert!(state.unfinished.is_none());
         assert!(empty_line_resume(&session.id, &state).is_none());
+    }
+
+    #[test]
+    fn active_plain_followups_use_send_mode_for_harness_queueing() {
+        let mut state = RunState::default();
+        let generation = state.generation;
+        let snapshot = serde_json::json!({
+            "running": true,
+            "latest_run": {"run_id": "active-run", "status": "running"},
+            "unfinished_run": null,
+            "plan": [],
+            "plan_state": null,
+            "last_recap": null
+        });
+        assert!(state.snapshot(generation, &snapshot, false).is_empty());
+        assert!(state.running);
+
+        let (client, sent) = crate::client::DaemonClient::recording();
+        let sends = std::cell::RefCell::new(crate::client::SendTracker::default());
+        send_plain_text(&sends, &client, "s".into(), "follow-up".into());
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::SendMessage {
+                session_id,
+                content,
+                mode: SendMode::Send,
+                ..
+            } if session_id == "s" && content == "follow-up"
+        ));
     }
 
     #[test]
