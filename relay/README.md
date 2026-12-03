@@ -220,6 +220,11 @@ On touch screens, long-press the blank action strip above a message to open its
 action menu; bubble text remains native-selectable. Session rows can be swiped
 to close the drawer without activating the row, and vertical list movement
 continues to scroll natively.
+The fixture hit-tests the intended text, checks that touch does not cancel it,
+and verifies that an explicitly created selection is preserved. Chromium on
+Linux does not create native text selection from touch hold-and-drag (even for
+plain HTML text), so the fixture does not claim that the touch gesture created
+a selection; verify native gesture selection on a supported device/browser.
 
 Live reduced-motion settings and OS preference changes run in Chromium and
 WebKit with `python relay/web-motion.browser-test.py /tmp/formless-motion-check`.

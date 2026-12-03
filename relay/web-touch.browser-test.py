@@ -112,10 +112,14 @@ try:
 
         def wait_for_scroll_settled(locator):
             locator.evaluate("""element=>new Promise(resolve=>{
-              let previous=element.scrollLeft;
+              let previousLeft=element.scrollLeft;
+              let previousTop=element.scrollTop;
               let stableSince=performance.now();
               const sample=now=>{
-                if(Math.abs(element.scrollLeft-previous)>0.5){previous=element.scrollLeft;stableSince=now;}
+                const left=element.scrollLeft,top=element.scrollTop;
+                if(Math.abs(left-previousLeft)>0.5||Math.abs(top-previousTop)>0.5){
+                  previousLeft=left;previousTop=top;stableSince=now;
+                }
                 if(now-stableSince>=200){resolve();return;}
                 requestAnimationFrame(sample);
               };
@@ -179,17 +183,32 @@ try:
         touch(cdp, "touchMove", scroll_start[0] + 8, scroll_start[1] - 120)
         touch(cdp, "touchEnd", scroll_start[0] + 8, scroll_start[1] - 120)
         mobile.wait_for_function('document.querySelector("#sessions").scrollTop > 0')
+        wait_for_scroll_settled(session_list)
+        check(session_list.evaluate("e=>e.scrollTop>0"), "session list remains scrolled after momentum settles")
         check(mobile.locator("#menu-btn").get_attribute("aria-expanded") == "true", "right drift followed by vertical movement keeps the drawer open")
         check(mobile.evaluate("window.__touchSessionRowClickCount===0"), "right drift followed by vertical list scrolling does not activate the session")
         mobile.evaluate("""()=>{
           document.removeEventListener('click',window.__touchSessionRowClickTracker);
           delete window.__touchSessionRowClickTracker;delete window.__touchSessionRowClickCount;
         }""")
+        check(mobile.evaluate("document.elementFromPoint(380,400)===document.querySelector('#sidebar-scrim')"), "settled scrim tap point hits the scrim")
+        mobile.evaluate("""()=>{
+          const scrim=document.querySelector('#sidebar-scrim');
+          window.__touchScrimClickCount=0;
+          window.__touchScrimClickTracker=e=>{if(e.target===scrim)window.__touchScrimClickCount++;};
+          scrim.addEventListener('click',window.__touchScrimClickTracker);
+        }""")
         touch(cdp, "touchStart", 380, 400)
         touch(cdp, "touchEnd", 380, 400)
         mobile.wait_for_function('document.querySelector("#menu-btn").getAttribute("aria-expanded")==="false"')
+        check(mobile.evaluate("window.__touchScrimClickCount===1"), "touching the scrim generates one scrim click")
         check(mobile.locator("#sidebar-scrim").is_hidden(), "tapping the scrim closes the drawer")
         check(mobile.evaluate('document.activeElement.id') == "menu-btn", "scrim dismissal returns focus to the drawer trigger")
+        mobile.evaluate("""()=>{
+          const scrim=document.querySelector('#sidebar-scrim');
+          scrim.removeEventListener('click',window.__touchScrimClickTracker);
+          delete window.__touchScrimClickTracker;delete window.__touchScrimClickCount;
+        }""")
 
         mobile.locator("#menu-btn").focus()
         mobile.keyboard.press("Enter")
@@ -248,18 +267,52 @@ try:
         check(mobile.locator(".popover").count() == 0, "vertical scrolling does not trigger the long-press menu")
 
         transcript.evaluate("e=>e.scrollTop=0")
+        wait_for_scroll_settled(transcript)
         text_bounds = mobile.evaluate("""()=>{
-          const text=document.querySelector('#touch-message .bubble').firstChild;
+          const bubble=document.querySelector('#touch-message .bubble');
+          const text=bubble.firstChild;
           const range=document.createRange();range.selectNodeContents(text);
-          const r=range.getBoundingClientRect();return {x:r.x,y:r.y,width:r.width,height:r.height};
+          const r=range.getBoundingClientRect(),x=r.x+Math.min(4,r.width/2),y=r.y+r.height/2;
+          const hit=document.elementFromPoint(x,y);
+          const caret=document.caretPositionFromPoint?.(x,y);
+          const caretRange=document.caretRangeFromPoint?.(x,y);
+          return {x,y,width:r.width,height:r.height,
+            isText:(caret?.offsetNode??caretRange?.startContainer)===text,
+            isMessageBubble:hit?.closest('#touch-message .bubble')===bubble,
+            isFiller:!!hit?.closest('#scroll-fixture')};
         }""")
-        tx, ty = text_bounds["x"] + 4, text_bounds["y"] + text_bounds["height"] / 2
+        tx, ty = text_bounds["x"], text_bounds["y"]
+        check(text_bounds["isText"] and text_bounds["isMessageBubble"] and not text_bounds["isFiller"], "settled interior touch point hits the intended message text, not the filler")
+        mobile.evaluate("""()=>{
+          const text=document.querySelector('#touch-message .bubble').firstChild;
+          const selection=getSelection(),range=document.createRange();
+          range.selectNodeContents(text);selection.removeAllRanges();selection.addRange(range);
+          window.__touchSelectionBefore={text:selection.toString(),anchorNode:selection.anchorNode,
+            anchorOffset:selection.anchorOffset,focusNode:selection.focusNode,focusOffset:selection.focusOffset};
+          window.__touchBubbleMovePrevented=null;
+          window.__touchBubbleMoveTracker=e=>{
+            const target=e.target instanceof Element?e.target:null;
+            if(target?.closest('#touch-message .bubble'))window.__touchBubbleMovePrevented=e.defaultPrevented;
+          };
+          document.addEventListener('touchmove',window.__touchBubbleMoveTracker,true);
+        }""")
         touch(cdp, "touchStart", tx, ty)
         mobile.wait_for_timeout(550)
         touch(cdp, "touchMove", tx + min(text_bounds["width"] - 8, 160), ty)
         touch(cdp, "touchEnd", tx + min(text_bounds["width"] - 8, 160), ty)
-        check(mobile.locator(".popover").count() == 0, "moving after a long touch preserves text-selection gestures")
-        check("Touch fixture" in mobile.evaluate("getSelection().toString()"), "touch text selection remains available on a phone viewport")
+        check(mobile.locator(".popover").count() == 0, "long touch and drag on bubble text do not open message actions")
+        check(mobile.evaluate("window.__touchBubbleMovePrevented===false"), "interior bubble text movement is not cancelled")
+        check(mobile.evaluate("""()=>{
+          const selection=getSelection(),before=window.__touchSelectionBefore;
+          return selection.toString()===before.text&&selection.anchorNode===before.anchorNode
+            &&selection.anchorOffset===before.anchorOffset&&selection.focusNode===before.focusNode
+            &&selection.focusOffset===before.focusOffset;
+        }"""), "touch hold-and-drag preserves an explicitly created interior text selection")
+        mobile.evaluate("""()=>{
+          document.removeEventListener('touchmove',window.__touchBubbleMoveTracker,true);
+          delete window.__touchBubbleMoveTracker;delete window.__touchBubbleMovePrevented;
+          delete window.__touchSelectionBefore;
+        }""")
 
         mobile.evaluate("getSelection().removeAllRanges()")
         edge_text = mobile.evaluate("""()=>{
@@ -276,22 +329,39 @@ try:
           };
           document.addEventListener('touchmove',window.__touchEdgeMoveTracker,true);
           const range=document.createRange();range.selectNodeContents(edgeText.firstChild);
-          const r=range.getBoundingClientRect();
-          const hit=document.elementFromPoint(24,r.y+r.height/2);
-          return {x:r.x,y:r.y,width:r.width,height:r.height,isText:hit?.closest('#touch-edge-text')===edgeText};
+          const r=range.getBoundingClientRect(),y=r.y+r.height/2;
+          const hit=document.elementFromPoint(24,y);
+          const caret=document.caretPositionFromPoint?.(24,y);
+          const caretRange=document.caretRangeFromPoint?.(24,y);
+          return {x:r.x,y,width:r.width,height:r.height,
+            isText:(caret?.offsetNode??caretRange?.startContainer)===edgeText.firstChild,
+            isEdgeText:hit?.closest('#touch-edge-text')===edgeText};
         }""")
-        check(edge_text["x"] <= 24 < edge_text["x"] + edge_text["width"] and edge_text["isText"], "selectable message text occupies the exact drawer edge threshold")
+        check(edge_text["x"] <= 24 < edge_text["x"] + edge_text["width"] and edge_text["isText"] and edge_text["isEdgeText"], "exact edge touch point hits the intended selectable message text")
+        mobile.evaluate("""()=>{
+          const text=document.querySelector('#touch-edge-text').firstChild;
+          const selection=getSelection(),range=document.createRange();
+          range.selectNodeContents(text);selection.removeAllRanges();selection.addRange(range);
+          window.__touchEdgeSelectionBefore={text:selection.toString(),anchorNode:selection.anchorNode,
+            anchorOffset:selection.anchorOffset,focusNode:selection.focusNode,focusOffset:selection.focusOffset};
+        }""")
         touch(cdp, "touchStart", 24, edge_text["y"] + edge_text["height"] / 2)
         mobile.wait_for_timeout(550)
         touch(cdp, "touchMove", 144, edge_text["y"] + edge_text["height"] / 2)
         touch(cdp, "touchEnd", 144, edge_text["y"] + edge_text["height"] / 2)
         check(mobile.evaluate("window.__touchEdgeMovePrevented === false"), "edge text long-hold and drag are not cancelled by drawer handling")
         check(mobile.locator("#menu-btn").get_attribute("aria-expanded") == "false", "dragging selectable text at the drawer edge does not open it")
-        check(len(mobile.evaluate("getSelection().toString()")) > 0, "text selection remains native at the drawer edge")
+        check(mobile.evaluate("""()=>{
+          const selection=getSelection(),before=window.__touchEdgeSelectionBefore;
+          return selection.toString()===before.text&&selection.anchorNode===before.anchorNode
+            &&selection.anchorOffset===before.anchorOffset&&selection.focusNode===before.focusNode
+            &&selection.focusOffset===before.focusOffset;
+        }"""), "touch hold-and-drag preserves an explicitly created edge text selection")
         mobile.evaluate("""()=>{
           document.removeEventListener('touchmove',window.__touchEdgeMoveTracker,true);
           document.querySelector('#touch-edge-text').remove();
           delete window.__touchEdgeMoveTracker;delete window.__touchEdgeMovePrevented;
+          delete window.__touchEdgeSelectionBefore;
         }""")
 
         transcript.evaluate("e=>e.scrollTop=0")
