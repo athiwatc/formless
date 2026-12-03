@@ -4584,11 +4584,13 @@
     const state = S.canvas;
     const page = state?.reviewed;
     if (!state || page?.version?.version_id !== versionId) return;
-    const headVersionId = state.headVersionId;
+    const headVersionId = state.remoteHead?.version_id || state.headVersionId;
     const head = versionId === headVersionId ? page : await act({
       type: "read_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId, version_id: headVersionId,
     });
-    if (!head || S.canvas !== state || state.headVersionId !== headVersionId || state.reviewed !== page) return;
+    if (!head || S.canvas !== state
+      || (state.remoteHead?.version_id || state.headVersionId) !== headVersionId
+      || state.reviewed !== page) return;
     state.diff = canvasDiff(page.content || "", head.content || "");
     renderCanvasPane();
   }

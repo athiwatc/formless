@@ -43,32 +43,62 @@ test('Canvas history diff marks harmless line changes', () => {
   assert.equal(flatten(result), ' intro\n-old text\n+new text\n outro');
 });
 
-test('Diff to head compares saved versions instead of the unsaved draft', async () => {
+test('Diff to head uses the newer remote head instead of the base or unsaved draft', async () => {
   const state = {
     sessionId: 'session',
     canvasId: 'canvas',
-    headVersionId: 'head-version',
+    headVersionId: 'base-version',
+    remoteHead: { version_id: 'remote-head' },
     content: 'unsaved draft',
-    reviewed: { version: { version_id: 'old-version' }, content: 'old saved text' },
+    reviewed: { version: { version_id: 'historical-version' }, content: 'historical saved text' },
   };
   const reads = [];
   let rendered = 0;
   context.S = { canvas: state };
   context.act = async request => {
     reads.push(request.version_id);
-    return { content: 'current saved head' };
+    return { content: 'newer remote saved head' };
   };
   context.renderCanvasPane = () => { rendered++; };
   vm.runInContext(fn('showCanvasDiff') + '\nthis.showCanvasDiff = showCanvasDiff;', context);
-  await context.showCanvasDiff('old-version');
+  await context.showCanvasDiff('historical-version');
 
   const flatten = value => typeof value === 'string'
     ? value
     : value.children.map(flatten).join('');
-  assert.deepEqual(reads, ['head-version']);
-  assert.equal(flatten(state.diff), '-old saved text\n+current saved head');
+  assert.deepEqual(reads, ['remote-head']);
+  assert.equal(flatten(state.diff), '-historical saved text\n+newer remote saved head');
   assert.equal(flatten(state.diff).includes('unsaved draft'), false);
+  assert.equal(flatten(state.diff).includes('base-version'), false);
   assert.equal(rendered, 1);
+});
+
+test('Diff to head discards a response for a remote head that changed while reading', async () => {
+  const state = {
+    sessionId: 'session',
+    canvasId: 'canvas',
+    headVersionId: 'base-version',
+    remoteHead: { version_id: 'remote-head-1' },
+    content: 'unsaved draft',
+    reviewed: { version: { version_id: 'historical-version' }, content: 'historical saved text' },
+    diff: null,
+  };
+  let finishRead;
+  let rendered = 0;
+  context.S = { canvas: state };
+  context.act = request => {
+    assert.equal(request.version_id, 'remote-head-1');
+    return new Promise(resolve => { finishRead = resolve; });
+  };
+  context.renderCanvasPane = () => { rendered++; };
+  vm.runInContext(fn('showCanvasDiff') + '\nthis.showCanvasDiff = showCanvasDiff;', context);
+  const pending = context.showCanvasDiff('historical-version');
+  state.remoteHead = { version_id: 'remote-head-2' };
+  finishRead({ content: 'stale remote head' });
+  await pending;
+
+  assert.equal(state.diff, null);
+  assert.equal(rendered, 0);
 });
 
 test('Canvas history diff handles large valid CSV documents without a huge argument spread', () => {
