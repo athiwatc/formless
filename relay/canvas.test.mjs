@@ -72,6 +72,40 @@ test('Canvas reload applies the remote head when the draft stayed unchanged', as
   assert.equal(rendered, 1);
 });
 
+test('Closing an expired dirty Canvas requires explicit discard and preserves edits on cancel', async () => {
+  const createCloseContext = answer => {
+    const state = { expired: true, dirty: true, content: 'harmless unsaved draft' };
+    const pane = { classList: { add() {} }, replaceChildren() {} };
+    const view = { classList: { remove() {} } };
+    const prompts = [];
+    let saves = 0;
+    const closeContext = vm.createContext({
+      S: { canvas: state },
+      ask: async options => { prompts.push(options); return answer; },
+      saveCanvas: async () => { saves++; return false; },
+      clearInterval() {},
+      $: id => id === 'view-chat' ? view : pane,
+    });
+    vm.runInContext(fn('closeCanvas') + '\nthis.closeCanvas = closeCanvas;', closeContext);
+    return { closeContext, state, prompts, get saves() { return saves; } };
+  };
+
+  const cancelled = createCloseContext(false);
+  assert.equal(await cancelled.closeContext.closeCanvas(), false);
+  assert.equal(cancelled.closeContext.S.canvas, cancelled.state);
+  assert.equal(cancelled.state.content, 'harmless unsaved draft');
+  assert.equal(cancelled.state.dirty, true);
+  assert.equal(cancelled.saves, 0);
+  assert.equal(cancelled.prompts[0].ok, 'Discard edits');
+  assert.equal(cancelled.prompts[0].cancelLabel, 'Keep editing');
+
+  const discarded = createCloseContext(true);
+  assert.equal(await discarded.closeContext.closeCanvas(), true);
+  assert.equal(discarded.closeContext.S.canvas, null);
+  assert.equal(discarded.state.dirty, false);
+  assert.equal(discarded.saves, 0);
+});
+
 test('Canvas history explains retention gaps and fully expired heads', () => {
   assert.equal(context.canvasHistoryNotice({ historyTruncated: true }), 'Older versions expired under artifact retention.');
   assert.equal(context.canvasHistoryNotice({ expired: true, historyTruncated: true }), 'Canvas history expired under artifact retention. Unsaved edits remain in this pane.');

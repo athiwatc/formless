@@ -4257,7 +4257,25 @@
 
   async function closeCanvas() {
     const state = S.canvas;
-    if (state && (state.dirty || state.saving)) {
+    if (state?.expired && (state.dirty || state.saving)) {
+      if (state.saving) {
+        try {
+          await state.saving;
+        } catch {}
+        if (S.canvas !== state) return false;
+      }
+      if (state.dirty) {
+        const discard = await ask({
+          title: "Canvas history has expired",
+          text: "This Canvas can no longer be saved. Discard its unsaved edits?",
+          ok: "Discard edits",
+          cancelLabel: "Keep editing",
+          danger: true,
+        });
+        if (!discard || S.canvas !== state) return false;
+        state.dirty = false;
+      }
+    } else if (state && (state.dirty || state.saving)) {
       const saved = await saveCanvas();
       if (!saved || S.canvas !== state) return false;
     }
