@@ -98,6 +98,15 @@ pub struct Store {
     description_notifications: std::sync::Mutex<(Vec<formless_protocol::DescriptionReview>, bool)>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CanvasArtifactRecord {
+    pub id: String,
+    pub path: String,
+    pub preview: String,
+    pub bytes: i64,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct ReplayItem {
     pub input: String,
@@ -8500,6 +8509,24 @@ impl Store {
             params![id, session_id, path, preview, bytes, now()],
         )?;
         Ok(id)
+    }
+
+    pub(crate) fn canvas_artifacts(&self, session_id: &str) -> Result<Vec<CanvasArtifactRecord>> {
+        let mut stmt = self.ps("SELECT id,path,preview,bytes,created_at FROM artifacts
+             WHERE session_id=?1 AND preview LIKE 'canvas:v1:%'
+             ORDER BY created_at,rowid")?;
+        let rows = stmt
+            .query_map([session_id], |row| {
+                Ok(CanvasArtifactRecord {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    preview: row.get(2)?,
+                    bytes: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     // --- Optimiser state (SPEC §8) ---

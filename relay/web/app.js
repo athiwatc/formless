@@ -232,6 +232,7 @@
     outboxFlushing: false,
     outboxFlushRequested: false,
     messages: [],
+    canvas: null,
     sessionLoad: null, // { id, status: pending | failed | loaded }
     streaming: "",
     thinking: "",
@@ -4169,6 +4170,7 @@
     const label = [name || "Tool", status, duration && "duration " + duration].filter(Boolean).join(" · ");
     const lines = logicalLineCount(content);
     const refs = artifactRefs(content);
+    const canvas = canvasRef(content);
     const chip = h("details", { class: "chip result" + (failed ? " failed" : "") },
       h("summary", null,
         h("span", { class: "tname" },
@@ -4178,9 +4180,18 @@
         lines > 1 ? h("span", { class: "sr-only" }, ", ") : null,
         lines > 1 ? h("span", { class: "tstat" }, lines + " lines") : null),
       payload(content));
-    if (!refs.length) return chip;
-    return h("div", null, chip, ...refs.map((id) =>
-      h("button", { class: "btn ghost small", type: "button", onclick: () => openArtifact(id) }, "Open full output")));
+    if (!refs.length && !canvas) return chip;
+    return h("div", null, chip,
+      ...refs.map((id) => h("button", { class: "btn ghost small", type: "button", onclick: () => openArtifact(id) }, "Open full output")),
+      ...(canvas ? [h("button", { class: "btn ghost small", type: "button", onclick: () => openCanvas(canvas.canvas_id) }, "Open canvas · " + canvas.name)] : []));
+  }
+  function canvasRef(text) {
+    try {
+      const result = JSON.parse(text);
+      const canvas = result?.canvas;
+      return typeof canvas?.canvas_id === "string" && typeof canvas?.version_id === "string"
+        ? canvas : null;
+    } catch (_) { return null; }
   }
   // Artifact ids in a tool result (mirrors formless_protocol::artifact_refs).
   function artifactRefs(text) {
@@ -4242,6 +4253,355 @@
     close.onclick = done;
     openDialog(viewer, { trigger, initialFocus: close, onDismiss: done });
     sync();
+  }
+
+  async function closeCanvas() {
+    const state = S.canvas;
+    if (state && (state.dirty || state.saving)) {
+      const saved = await saveCanvas();
+      if (!saved || S.canvas !== state) return false;
+    }
+    if (S.canvas !== state) return false;
+    if (state?.pollTimer) clearInterval(state.pollTimer);
+    S.canvas = null;
+    $("view-chat").classList.remove("canvas-open");
+    const pane = $("canvas-pane");
+    pane.classList.add("hidden");
+    pane.replaceChildren();
+    return true;
+  }
+
+  async function openCanvas(canvasId) {
+    if (!S.current) return;
+    if (!await closeCanvas() || S.canvas) return;
+    const sessionId = S.current;
+    const history = await act({ type: "canvas_history", session_id: sessionId, canvas_id: canvasId });
+    if (!history || S.current !== sessionId) return;
+    const head = history.versions?.find((version) => version.version_id === history.head_version_id);
+    if (!head) return;
+    const page = await act({ type: "read_canvas_version", session_id: sessionId, canvas_id: canvasId, version_id: head.version_id });
+    if (!page || S.current !== sessionId) return;
+    S.canvas = {
+      sessionId, canvasId, name: history.name, kind: history.kind, language: history.language,
+      headVersionId: head.version_id, versions: history.versions || [], content: page.content || "",
+      dirty: false, remoteHead: null, reviewed: null, diff: null, saving: null, pollTimer: null,
+      historyTruncated: history.history_truncated === true, expired: false,
+    };
+    renderCanvasPane();
+    $("view-chat").classList.add("canvas-open");
+    S.canvas.pollTimer = setInterval(() => refreshCanvasHead(), 1200);
+  }
+
+  async function openCanvasPicker() {
+    if (!S.current) return toast("Open a Session to browse its canvases", true);
+    const sessionId = S.current;
+    const result = await act({ type: "list_canvases", session_id: sessionId });
+    if (S.current !== sessionId) return;
+    if (!result) return;
+    const canvases = result.canvases || [];
+    if (!canvases.length) return toast("This Session has no canvases yet");
+    const trigger = document.activeElement;
+    let dialog;
+    const close = h("button", { class: "btn small", type: "button" }, "Close");
+    const done = () => closeDialog(dialog);
+    close.onclick = done;
+    const items = canvases.map((canvas) => h("button", {
+      class: "btn ghost canvas-pick", type: "button",
+      onclick: () => { done(); void openCanvas(canvas.canvas_id); },
+    }, canvas.name + " · v" + canvas.version + " · " + canvas.author));
+    dialog = h("div", { class: "backdrop", role: "dialog", "aria-modal": "true", "aria-label": "Session canvases" },
+      h("div", { class: "modal canvas-picker" }, h("h2", null, "Session canvases"), ...items,
+        h("div", { class: "modal-actions" }, close)));
+    openDialog(dialog, { trigger, initialFocus: items[0] || close, onDismiss: done });
+  }
+
+  function canvasPreview(panel, state, content) {
+    const preview = panel.querySelector(".canvas-preview");
+    if (!preview) return;
+    preview.replaceChildren();
+    if (state.kind === "html") {
+      const frame = h("iframe", {
+        class: "canvas-preview-frame", sandbox: "", title: "Sandboxed HTML canvas preview",
+        referrerpolicy: "no-referrer",
+      });
+      frame.srcdoc = "<!doctype html><meta charset=\"utf-8\"><meta http-equiv=\"Content-Security-Policy\" content=\"default-src 'none'; img-src data:; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'\">" + content;
+      preview.append(frame);
+    } else if (state.kind === "markdown") {
+      preview.append(markdown(content));
+    } else if (state.kind === "code") {
+      preview.append(codeBlock(content, state.language || ""));
+    } else if (state.kind === "mermaid") {
+      preview.append(markdown("```mermaid\n" + content + "\n```"));
+    } else {
+      preview.append(h("pre", { class: "diff" }, content));
+    }
+  }
+
+  function canvasDiff(before, after) {
+    if (before === after) return h("pre", { class: "canvas-diff" }, "No differences");
+    const left = before.split("\n");
+    const right = after.split("\n");
+    let prefix = 0;
+    while (prefix < left.length && prefix < right.length && left[prefix] === right[prefix]) prefix++;
+    let suffix = 0;
+    while (suffix < left.length - prefix && suffix < right.length - prefix
+      && left[left.length - 1 - suffix] === right[right.length - 1 - suffix]) suffix++;
+    const rows = [];
+    left.slice(0, prefix).forEach((line) => rows.push(h("span", null, " " + line)));
+    left.slice(prefix, left.length - suffix).forEach((line) => rows.push(h("span", { class: "tok-del" }, "-" + line)));
+    right.slice(prefix, right.length - suffix).forEach((line) => rows.push(h("span", { class: "tok-add" }, "+" + line)));
+    if (suffix) left.slice(-suffix).forEach((line) => rows.push(h("span", null, " " + line)));
+    return h("pre", { class: "canvas-diff" }, ...rows.flatMap((row, i) => i ? ["\n", row] : [row]));
+  }
+
+  function canvasReadWhileUnchanged(state, read) {
+    const content = state.content;
+    return Promise.resolve(read()).then((page) => state.content === content ? page : null);
+  }
+
+  function canvasHistoryNotice(state) {
+    if (state.expired) return "Canvas history expired under artifact retention. Unsaved edits remain in this pane.";
+    if (state.historyTruncated) return "Older versions expired under artifact retention.";
+    return null;
+  }
+
+  function renderCanvasPane() {
+    const state = S.canvas;
+    const pane = $("canvas-pane");
+    pane.replaceChildren();
+    if (!state) return;
+    pane.classList.remove("hidden");
+    const close = h("button", { class: "btn ghost small", type: "button", "aria-label": "Close Canvas pane", onclick: closeCanvas }, "Close");
+    const title = h("h2", null, state.name);
+    const status = h("span", { class: "muted", "aria-live": "polite" }, state.dirty ? "Unsaved edits" : "v" + (state.versions.find((version) => version.version_id === state.headVersionId)?.version || ""));
+    const editor = h("textarea", {
+      class: "canvas-editor", "aria-label": "Edit Canvas " + state.name, spellcheck: state.kind === "markdown",
+      oninput: (event) => {
+        state.content = event.target.value;
+        state.dirty = true;
+        status.textContent = "Unsaved edits";
+        canvasPreview(pane, state, state.content);
+      },
+      onblur: () => { if (state.dirty) void saveCanvas(); },
+      onkeydown: (event) => {
+        if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
+          event.preventDefault();
+          void saveCanvas();
+        }
+      },
+    });
+    editor.value = state.content;
+    const save = h("button", { class: "btn small primary", type: "button", onclick: () => saveCanvas() }, "Save");
+    const conflict = h("div", { class: "canvas-conflict", role: "alert", hidden: !state.remoteHead },
+      h("span", null, "A newer agent version arrived while you had unsaved edits."),
+      h("button", { class: "btn small", type: "button", onclick: () => keepCanvasEdits() }, "Save my edits as a new version"),
+      h("button", { class: "btn small", type: "button", onclick: () => reloadCanvasHead() }, "Reload agent version"));
+    const history = h("div", { class: "canvas-history", "aria-label": "Canvas version history" });
+    const historyNotice = canvasHistoryNotice(state);
+    for (const version of [...state.versions].reverse()) {
+      const when = uiFormat(new Date(version.created_at));
+      const row = h("div", { class: "canvas-history-item" },
+        h("button", { class: "btn ghost small", type: "button", title: "Review version " + version.version,
+          onclick: () => reviewCanvasVersion(version.version_id) }, "v" + version.version),
+        h("span", { class: "muted" }, version.author + " · " + when),
+        version.version_id === state.headVersionId ? null : h("button", {
+          class: "btn ghost small", type: "button", title: "Restore as a new head version",
+          onclick: () => restoreCanvasVersion(version.version_id),
+        }, "Restore"));
+      history.append(row);
+    }
+    const preview = h("div", { class: "canvas-preview", "aria-label": "Canvas preview" });
+    const review = state.reviewed ? h("section", { class: "canvas-review" },
+      h("div", { class: "canvas-pane-actions" },
+        h("strong", null, "Review v" + state.reviewed.version.version),
+        h("button", { class: "btn ghost small", type: "button", onclick: () => showCanvasDiff(state.reviewed.version.version_id) }, "Diff to head"),
+        state.reviewed.version.version_id === state.headVersionId ? null : h("button", {
+          class: "btn small", type: "button", onclick: () => restoreCanvasVersion(state.reviewed.version.version_id),
+        }, "Restore as new version")),
+      state.diff || h("pre", { class: "diff artifact-text" }, state.reviewed.content)) : null;
+    pane.append(
+      h("div", { class: "canvas-pane-head" }, title, status, close),
+      conflict,
+      editor,
+      h("div", { class: "canvas-pane-actions" }, save, h("span", { class: "muted" }, "Save on blur · Ctrl/⌘+S")),
+      h("h3", null, "Preview"), preview,
+      h("h3", null, "Version history"),
+      historyNotice ? h("p", { class: "muted", role: "status" }, historyNotice) : null,
+      history,
+      review,
+    );
+    canvasPreview(pane, state, state.content);
+  }
+
+  async function refreshCanvasHead() {
+    const state = S.canvas;
+    if (!state || state.sessionId !== S.current) return;
+    try {
+      const history = await request({ type: "canvas_history", session_id: state.sessionId, canvas_id: state.canvasId }, 10000);
+      if (S.canvas !== state) return;
+      const versions = history.versions || [];
+      const historyTruncated = history.history_truncated === true;
+      const historyChanged = historyTruncated !== state.historyTruncated
+        || JSON.stringify(versions.map((version) => version.version_id))
+          !== JSON.stringify(state.versions.map((version) => version.version_id));
+      const current = state.versions.find((version) => version.version_id === state.headVersionId);
+      state.versions = versions;
+      state.historyTruncated = historyTruncated;
+      if (state.reviewed && !versions.some((version) => version.version_id === state.reviewed.version.version_id)) {
+        state.reviewed = null;
+        state.diff = null;
+      }
+      if (history.head_version_id === state.headVersionId) {
+        if (historyChanged) renderCanvasPane();
+        return;
+      }
+      const next = versions.find((version) => version.version_id === history.head_version_id);
+      if (!next || (current && next.version <= current.version)) return;
+      if (state.dirty) {
+        state.remoteHead = next;
+        renderCanvasPane();
+      } else {
+        const page = await request({ type: "read_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId, version_id: next.version_id }, 10000);
+        if (S.canvas !== state || !page) return;
+        if (state.dirty) {
+          state.remoteHead = next;
+          const prompt = $("canvas-pane").querySelector(".canvas-conflict");
+          if (prompt) prompt.hidden = false;
+          return;
+        }
+        state.headVersionId = next.version_id;
+        state.content = page.content || "";
+        state.reviewed = null;
+        renderCanvasPane();
+      }
+    } catch (error) {
+      if (S.canvas === state && /Canvas not found in this Session/.test(error?.message || "")) {
+        state.expired = true;
+        renderCanvasPane();
+      }
+    }
+  }
+
+  async function saveCanvas() {
+    const state = S.canvas;
+    if (!state || !state.dirty) return;
+    if (state.saving) return state.saving;
+    const content = state.content;
+    const saving = (async () => {
+      const result = await act({
+        type: "save_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId,
+        expected_head_version_id: state.headVersionId, content,
+      });
+      if (S.canvas !== state || !result) return false;
+      if (result.conflict) {
+        state.remoteHead = result.current_head;
+        state.versions = [...state.versions.filter((version) => version.version_id !== result.current_head?.version_id), result.current_head].filter(Boolean);
+        if (state.sessionId === S.current) renderCanvasPane();
+        return false;
+      }
+      state.headVersionId = result.version.version_id;
+      state.versions = [...state.versions.filter((version) => version.version_id !== result.version.version_id), result.version];
+      state.dirty = state.content !== content;
+      state.remoteHead = null;
+      state.reviewed = null;
+      if (state.sessionId === S.current && result.message && !S.messages.some((message) => message.id === result.message.id)) {
+        S.messages.push(result.message);
+        renderHistory({ newContent: true });
+      }
+      if (state.sessionId === S.current) renderCanvasPane();
+      toast("Canvas version saved");
+      return !state.dirty;
+    })();
+    state.saving = saving;
+    try {
+      return await saving;
+    } finally {
+      if (state.saving === saving) state.saving = null;
+    }
+  }
+
+  async function keepCanvasEdits() {
+    const state = S.canvas;
+    if (!state?.remoteHead) return;
+    state.headVersionId = state.remoteHead.version_id;
+    state.remoteHead = null;
+    await saveCanvas();
+  }
+
+  async function reloadCanvasHead() {
+    const state = S.canvas;
+    if (!state?.remoteHead) return;
+    const next = state.remoteHead;
+    const page = await canvasReadWhileUnchanged(state, () => act({
+      type: "read_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId, version_id: next.version_id,
+    }));
+    if (!page || S.canvas !== state || state.content !== content) return;
+    state.headVersionId = next.version_id;
+    state.content = page.content || "";
+    state.dirty = false;
+    state.remoteHead = null;
+    state.reviewed = null;
+    renderCanvasPane();
+  }
+
+  async function reviewCanvasVersion(versionId) {
+    const state = S.canvas;
+    if (!state) return;
+    const page = await act({ type: "read_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId, version_id: versionId });
+    if (!page || S.canvas !== state) return;
+    state.reviewed = page;
+    state.diff = null;
+    renderCanvasPane();
+  }
+
+  async function showCanvasDiff(versionId) {
+    const state = S.canvas;
+    if (!state) return;
+    const page = await act({ type: "read_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId, version_id: versionId });
+    if (!page || S.canvas !== state) return;
+    state.reviewed = page;
+    state.diff = canvasDiff(page.content || "", state.content);
+    renderCanvasPane();
+  }
+
+  async function restoreCanvasVersion(versionId) {
+    const state = S.canvas;
+    if (!state) return;
+    if (state.dirty) {
+      return toast("Save or reload your edits before restoring a version", true);
+    }
+    const result = await act({
+      type: "save_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId,
+      expected_head_version_id: state.headVersionId, restore_from_version_id: versionId, content: "",
+    });
+    if (!result || S.canvas !== state) return;
+    if (result.conflict) {
+      state.remoteHead = result.current_head;
+      renderCanvasPane();
+      return;
+    }
+    state.versions = [...state.versions.filter((version) => version.version_id !== result.version.version_id), result.version];
+    if (state.dirty) {
+      state.remoteHead = result.version;
+      renderCanvasPane();
+      return toast("Restore created a new version; resolve your unsaved edits to continue", true);
+    }
+    const page = await act({ type: "read_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId, version_id: result.version.version_id });
+    if (!page || S.canvas !== state) return;
+    if (state.dirty) {
+      state.remoteHead = result.version;
+      renderCanvasPane();
+      return toast("Restore created a new version; resolve your unsaved edits to continue", true);
+    }
+    state.headVersionId = result.version.version_id;
+    state.content = page.content || "";
+    state.reviewed = null;
+    if (result.message && !S.messages.some((message) => message.id === result.message.id)) {
+      S.messages.push(result.message);
+      renderHistory({ newContent: true });
+    }
+    renderCanvasPane();
+    toast("Restored as a new Canvas version");
   }
 
   // ------------------------------------------------------- @ mentions
@@ -4820,6 +5180,7 @@
     return historyRender.loadNotice.node;
   }
   function renderHistory({ newContent = false } = {}) {
+    if (S.canvas && S.canvas.sessionId !== S.current) closeCanvas();
     const box = $("transcript");
     withTranscriptLayout(() => {
       if (historyRender.session !== S.current) {
@@ -11321,6 +11682,7 @@
   $("new-session").onclick = pickNewSession;
   $("import-session").onclick = importSession;
   $("fork-btn").onclick = () => forkSession(S.current);
+  $("canvas-list").onclick = () => openCanvasPicker();
   $("propose-topic").onclick = () => proposeTopic();
   $("export-session").onclick = () => pickExport(S.current);
   $("show-thinking").onchange = (e) => setThinking(e.target.checked);

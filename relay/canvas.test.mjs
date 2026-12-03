@@ -1,0 +1,84 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import test from 'node:test';
+import vm from 'node:vm';
+
+const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
+const fn = name => {
+  const start = source.search(new RegExp('  function ' + name + '\\('));
+  assert.ok(start >= 0, name);
+  const end = source.indexOf('\n  }', start) + 4;
+  assert.ok(end > start, name + ' terminator');
+  return source.slice(start, end);
+};
+
+const node = (tag, props, ...children) => ({ tag, props: props || {}, children });
+const context = vm.createContext({ h: node });
+vm.runInContext([
+  fn('canvasRef'),
+  fn('canvasDiff'),
+  fn('canvasPreview'),
+  fn('canvasReadWhileUnchanged'),
+  fn('canvasHistoryNotice'),
+  'this.canvasRef = canvasRef; this.canvasDiff = canvasDiff; this.canvasPreview = canvasPreview; this.canvasReadWhileUnchanged = canvasReadWhileUnchanged; this.canvasHistoryNotice = canvasHistoryNotice;',
+].join('\n'), context);
+
+test('Canvas tool results identify a versioned Canvas without accepting malformed output', () => {
+  const version = { canvas_id: 'canvas-id', version_id: 'version-id', name: 'Plan' };
+  assert.deepEqual(JSON.parse(JSON.stringify(context.canvasRef(JSON.stringify({ canvas: version })))), version);
+  assert.equal(context.canvasRef('{"canvas":{"canvas_id":"only-id"}}'), null);
+  assert.equal(context.canvasRef('not json'), null);
+});
+
+test('Canvas history diff marks harmless line changes', () => {
+  const result = context.canvasDiff('intro\nold text\noutro', 'intro\nnew text\noutro');
+  const flatten = value => typeof value === 'string'
+    ? value
+    : value.children.map(flatten).join('');
+  assert.equal(flatten(result), ' intro\n-old text\n+new text\n outro');
+});
+
+test('Canvas reload preserves edits made while its read is pending', async () => {
+  const state = { content: 'before reload' };
+  let finishRead;
+  const pending = context.canvasReadWhileUnchanged(state, () => new Promise(resolve => { finishRead = resolve; }));
+  state.content = 'new unsaved edit';
+  finishRead({ content: 'agent version' });
+  assert.equal(await pending, null);
+  assert.equal(state.content, 'new unsaved edit');
+});
+
+test('Canvas history explains retention gaps and fully expired heads', () => {
+  assert.equal(context.canvasHistoryNotice({ historyTruncated: true }), 'Older versions expired under artifact retention.');
+  assert.equal(context.canvasHistoryNotice({ expired: true, historyTruncated: true }), 'Canvas history expired under artifact retention. Unsaved edits remain in this pane.');
+  assert.equal(context.canvasHistoryNotice({}), null);
+});
+
+test('HTML Canvas preview is sandboxed and uses a restrictive document policy', () => {
+  let preview;
+  const htmlContext = vm.createContext({
+    h: node,
+    markdown: text => ({ kind: 'markdown', text }),
+    codeBlock: (text, language) => ({ kind: 'code', text, language }),
+  });
+  vm.runInContext(fn('canvasPreview') + '\nthis.canvasPreview = canvasPreview;', htmlContext);
+  preview = { children: [], replaceChildren() { this.children = []; }, append(child) { this.children.push(child); } };
+  htmlContext.canvasPreview({ querySelector: () => preview }, { kind: 'html' }, '<p>harmless preview</p>');
+  const frame = preview.children[0];
+  assert.equal(frame.tag, 'iframe');
+  assert.equal(frame.props.sandbox, '');
+  assert.equal(frame.props.title, 'Sandboxed HTML canvas preview');
+  assert.match(frame.srcdoc, /default-src 'none'/);
+  assert.match(frame.srcdoc, /<p>harmless preview<\/p>/);
+  assert.doesNotMatch(frame.srcdoc, /allow-scripts/);
+});
+
+test('Markdown and code Canvas previews use the existing renderers', () => {
+  const preview = { children: [], replaceChildren() { this.children = []; }, append(child) { this.children.push(child); } };
+  const calls = [];
+  context.markdown = text => { calls.push(['markdown', text]); return { kind: 'markdown' }; };
+  context.codeBlock = (text, language) => { calls.push(['code', text, language]); return { kind: 'code' }; };
+  context.canvasPreview({ querySelector: () => preview }, { kind: 'markdown' }, '# harmless');
+  context.canvasPreview({ querySelector: () => preview }, { kind: 'code', language: 'rust' }, 'fn main() {}');
+  assert.deepEqual(calls, [['markdown', '# harmless'], ['code', 'fn main() {}', 'rust']]);
+});

@@ -9,6 +9,7 @@ pub mod auth;
 pub mod backup_verification;
 mod budget;
 pub mod bundle_json;
+mod canvas;
 pub mod config;
 pub mod daemon;
 pub mod descriptions;
