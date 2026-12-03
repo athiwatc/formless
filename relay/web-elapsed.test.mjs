@@ -9,8 +9,8 @@ function fn(name) {
   return source.slice(start, source.indexOf('\n  }', start) + 4);
 }
 function fixture(language) {
-  const context = vm.createContext({ uiLang: () => language, tr: value => value });
-  vm.runInContext('Date.now = () => 2000000000000;\n' + ['uiLocale', 'uiFormat', 'elapsed', 'activityText'].map(fn).join('\n'), context);
+  const context = vm.createContext({ S: { settings: { tui: { language } } }, tr: value => value });
+  vm.runInContext('Date.now = () => 2000000000000;\n' + ['uiLocaleTag', 'uiLocale', 'uiFormat', 'elapsed', 'activityText'].map(fn).join('\n'), context);
   return context;
 }
 

@@ -24,6 +24,7 @@ use crate::daemon::Daemon;
 
 const INDEX: &str = include_str!("../../../relay/web/index.html");
 const APP_JS: &str = include_str!("../../../relay/web/app.js");
+const LOCALE_POLICY_JS: &str = include_str!("../../../relay/web/locale-policy.js");
 const TRANSPORT_JS: &str = include_str!("../../../relay/web/transport.mjs");
 const APP_CSS: &str = include_str!("../../../relay/web/app.css");
 const MERMAID: &str = include_str!("../../../relay/web/vendor/mermaid.min.js");
@@ -132,6 +133,10 @@ pub async fn start(daemon: Arc<Daemon>, port: u16) -> Result<Arc<WebUi>> {
         .route(
             "/app.js",
             get(|s, h| asset(s, h, "text/javascript", APP_JS)),
+        )
+        .route(
+            "/locale-policy.js",
+            get(|s, h| asset(s, h, "text/javascript", LOCALE_POLICY_JS)),
         )
         .route(
             "/transport.mjs",

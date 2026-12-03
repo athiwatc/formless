@@ -819,6 +819,7 @@
       "awaiting your answer": "รอคำตอบจากคุณ", "running": "กำลังทำงาน",
       "just now": "เมื่อกี้", "m ago": " นาทีที่แล้ว", "h ago": " ชม.ที่แล้ว", "d ago": " วันที่แล้ว",
       "Session": "เซสชัน", "Run control": "ควบคุมการทำงาน", "Tools": "เครื่องมือ",
+      "Sort by name": "เรียงตามชื่อ",
       "Integrations": "การเชื่อมต่อ", "Settings": "การตั้งค่า", "App": "แอป",
       "start a new Session, optionally from a template": "เริ่มเซสชันใหม่ (เลือกจากเทมเพลตได้)",
       "stop the current Run (Esc)": "หยุดการทำงานปัจจุบัน (Esc)",
@@ -830,9 +831,12 @@
     },
   };
   function uiLang() {
-    const set = S.settings && S.settings.tui && S.settings.tui.language;
-    const l = set && set !== "auto" ? set : (navigator.language || "en");
-    return String(l).toLowerCase().startsWith("th") ? "th" : "en";
+    return uiLocaleTag() === "th-TH" ? "th" : "en";
+  }
+  function uiLocaleTag() {
+    const setting = (S.settings?.tui?.language || "auto").trim().toLowerCase();
+    const language = setting === "auto" || !setting ? (navigator.language || "").split("-")[0].toLowerCase() : setting;
+    return language === "th" ? "th-TH" : language === "de" && (setting === "auto" || !setting) ? "de-DE" : "en-US";
   }
   /** `s` in the UI language (English when there is no translation). */
   function tr(s) {
@@ -841,7 +845,7 @@
   }
   /** Match the TUI/ISO calendar and digits, independently of browser defaults. */
   function uiLocale() {
-    return uiLang() === "th" ? "th-TH-u-ca-gregory-nu-latn" : "en-US-u-ca-gregory-nu-latn";
+    return uiLocaleTag() + "-u-ca-gregory-nu-latn";
   }
   /** The sole localized date/number formatter; machine values stay ASCII. */
   function uiFormat(value, options = {}) {
@@ -851,12 +855,19 @@
   function uiFixed(value, digits) {
     return uiFormat(value, { minimumFractionDigits: digits, maximumFractionDigits: digits, useGrouping: false });
   }
-  function uiMoney(value, digits = 3) {
-    return uiFormat(value, { style: "currency", currency: "USD", minimumFractionDigits: digits ?? 0, maximumFractionDigits: digits ?? 20 });
+  function uiMoney(value, context = "usage") {
+    const [min, max] = globalThis.formlessMoney[context];
+    return uiFormat(value, { style: "currency", currency: "USD", minimumFractionDigits: min, maximumFractionDigits: max });
+  }
+  function compareListNames(a, b) {
+    const locale = uiLocaleTag();
+    if (S.collation?.locale !== locale) S.collation = { locale, compare: new Intl.Collator(locale).compare };
+    return S.collation.compare(a.name, b.name) || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0);
   }
   function applyLanguage() {
-    const language = uiLang(), changed = document.documentElement.lang !== language;
-    document.documentElement.lang = language;
+    const locale = uiLocaleTag(), changed = S.appliedLocale !== locale;
+    S.appliedLocale = locale;
+    document.documentElement.lang = uiLang();
     return changed;
   }
   applyLanguage();
@@ -2041,9 +2052,9 @@
       lines.push(label + ": " + side.session.name + " (" + side.session.id + ")", "  " + usage.scope,
         "  Recorded: " + usage.recorded_prompt_tokens + " input / " + usage.recorded_completion_tokens + " output tokens · " + usage.recorded_cached_tokens + " cached / " + usage.recorded_cache_write_tokens + " cache-write · " + usage.requests + " requests",
         "  Usage coverage: " + (usage.usage_complete ? "complete" : "incomplete; missing usage is not zero") + " · " + usage.unallocated_requests + " unallocated requests (" + usage.unallocated_prompt_tokens + " input / " + usage.unallocated_completion_tokens + " output) · " + usage.unknown_runs + " unknown Runs",
-        usage.cost != null ? "  Recorded branch cost: " + uiMoney(usage.cost, 6) : "  Total cost: unknown · priced allocated subtotal only: " + uiMoney(usage.priced_cost_subtotal, 6));
-      if (usage.known_records_cost_range) lines.push("  Observed priced rows allocation range only: " + usage.known_records_cost_range.map(value => uiMoney(value, 6)).join("–") + "; excludes missing usage and unpriced rows");
-      if (usage.unallocated_requests) lines.push("  Unallocated priced subtotal only: " + uiMoney(usage.unallocated_priced_cost_subtotal, 6));
+        usage.cost != null ? "  Recorded branch cost: " + uiMoney(usage.cost, "report") : "  Total cost: unknown · priced allocated subtotal only: " + uiMoney(usage.priced_cost_subtotal, "report"));
+      if (usage.known_records_cost_range) lines.push("  Observed priced rows allocation range only: " + usage.known_records_cost_range.map(value => uiMoney(value, "report")).join("–") + "; excludes missing usage and unpriced rows");
+      if (usage.unallocated_requests) lines.push("  Unallocated priced subtotal only: " + uiMoney(usage.unallocated_priced_cost_subtotal, "report"));
       if (usage.estimated_requests) lines.push("  " + usage.estimated_requests + " request prices estimated from local prices");
       if ((usage.unpriced || []).length) lines.push("  Unpriced: " + usage.unpriced.join(", "));
       lines.push(...(usage.warnings || []).map(warning => "  Warning: " + warning));
@@ -2124,7 +2135,7 @@
       approvalText("Provider: " + (preview.provider || "unknown") + " · requested model: " + (preview.requested_model || "unknown") + " · served model: " + (preview.served_model || "unknown")),
       "Reported usage: " + usage.reported_prompt_tokens + " input / " + usage.reported_completion_tokens + " output tokens · " + usage.reported_cached_tokens + " cached / " + usage.reported_cache_write_tokens + " cache-write · " + usage.reported_requests + "/" + usage.requests + " requests reported",
       usage.usage_complete ? "Usage coverage: complete" : "Usage coverage: incomplete or unknown; missing usage is not zero",
-      usage.cost != null ? "Recorded cost: " + uiMoney(usage.cost, 6) : "Total cost: unknown · priced subtotal only: " + uiMoney(usage.priced_cost_subtotal, 6),
+      usage.cost != null ? "Recorded cost: " + uiMoney(usage.cost, "report") : "Total cost: unknown · priced subtotal only: " + uiMoney(usage.priced_cost_subtotal, "report"),
       "Source projection: " + projection.included_messages + "/" + projection.total_messages + " messages and " + projection.included_bytes + "/" + projection.total_bytes + " bytes; " + projection.omitted_messages + " messages and " + projection.omitted_bytes + " bytes omitted; " + projection.truncated_messages + " messages truncated"];
     if (projection.metadata_omitted) lines.push("Source metadata omitted from generation.");
     if (projection.attachment_bodies_omitted) lines.push("Attachment bodies omitted from generation.");
@@ -2183,10 +2194,11 @@
     note(applied.already_applied ? "This summary note was already inserted; no duplicate was added." : "Inserted one branch summary note; no Run was started.");
   }
 
-  function compareSessions(a, b) {
+  function compareSessions(a, b, byName = false) {
     // Match the daemon's ORDER BY archived, pinned DESC, updated_at DESC.
     const group = Number(!!a.archived) - Number(!!b.archived) || Number(!!b.pinned) - Number(!!a.pinned);
     if (group) return group;
+    if (byName) return compareListNames(a, b);
     const first = a.updated_at ?? "", second = b.updated_at ?? "";
     return first < second ? 1 : first > second ? -1 : 0;
   }
@@ -2241,7 +2253,14 @@
       return;
     }
     S.sessions.sort(compareSessions);
-    list.append(h("li", null, h("button", { type: "button", class: "btn small", "aria-pressed": String(!!S.sessionTree), onclick: () => { S.sessionTree = !S.sessionTree; renderSessions(); } }, S.sessionTree ? "Tree on" : "Tree off")));
+    const ordered = S.sessionSortByName ? [...S.sessions].sort((a, b) => compareSessions(a, b, true)) : S.sessions;
+    list.append(h("li", { class: "session-list-controls" },
+      h("button", { type: "button", class: "btn small", "aria-pressed": String(!!S.sessionTree), onclick: () => { S.sessionTree = !S.sessionTree; renderSessions(); } }, S.sessionTree ? "Tree on" : "Tree off"),
+      h("button", { type: "button", id: "session-name-sort", class: "btn small", "aria-pressed": String(!!S.sessionSortByName), onclick: () => {
+        S.sessionSortByName = !S.sessionSortByName;
+        renderSessions();
+        $("session-name-sort").focus();
+      } }, tr("Sort by name"))));
     // Tag chips filter the list (SPEC §10.4).
     const tags = [...new Set(S.sessions.flatMap((s) => s.tags || []))].sort();
     if (S.tagFilter && !tags.includes(S.tagFilter)) S.tagFilter = null;
@@ -2254,8 +2273,8 @@
     const tagged = (s) => !S.tagFilter || (s.tags || []).includes(S.tagFilter);
     // Archived Sessions sit in their own collapsible group at the end.
     const topicSessions = topicSessionIds();
-    const archived = S.sessions.filter((s) => (!topicSessions.size || !topicSessions.has(s.id)) && s.archived && tagged(s));
-    const active = S.sessions.filter((s) => (!topicSessions.size || !topicSessions.has(s.id)) && !s.archived && tagged(s));
+    const archived = ordered.filter((s) => (!topicSessions.size || !topicSessions.has(s.id)) && s.archived && tagged(s));
+    const active = ordered.filter((s) => (!topicSessions.size || !topicSessions.has(s.id)) && !s.archived && tagged(s));
     const appendRows = (visible) => {
       for (const row of sessionRows(S.sessions, visible, !!S.sessionTree)) {
         const s = row.session;
@@ -4507,7 +4526,7 @@
     const inferred = (field) => Array.isArray(m.inferred) && m.inferred.includes(field);
     const context = modelContextLabel(m.context);
     if (context !== null) parts.push(context);
-    if (m.input_price != null && m.output_price != null) parts.push(uiMoney(m.input_price, null) + "/" + uiMoney(m.output_price, null) + " per M");
+    if (m.input_price != null && m.output_price != null) parts.push(uiMoney(m.input_price, "price") + "/" + uiMoney(m.output_price, "price") + " per M");
     if (typeof m.vision === "boolean") parts.push((inferred("vision") ? "~" : "") + (m.vision ? "vision" : "no vision"));
     if (typeof m.tools === "boolean") parts.push((inferred("tools") ? "~" : "") + (m.tools ? "tools" : "no tools"));
     if (inferred("efforts")) parts.push(Array.isArray(m.efforts) && m.efforts.length === 0 ? "~no effort effect" : "~effort choices");
@@ -6408,7 +6427,7 @@
             h("td", null, r.trigger),
             h("td", { class: r.status === "failed" ? "error" : r.status === "skipped" ? "warn" : "" }, r.status),
             h("td", { class: "muted" }, secs(r)),
-            h("td", { class: "muted" }, r.cost != null ? uiMoney(r.cost, 3) : "—"),
+            h("td", { class: "muted" }, r.cost != null ? uiMoney(r.cost) : "—"),
             h("td", null, r.session_id ? h("button", { class: "btn ghost small", type: "button", onclick: () => openSession(r.session_id) }, "Open") : null),
             h("td", { class: "muted" }, r.detail || "")))))));
       }
@@ -7019,7 +7038,7 @@
     // Each column's natural order (names A→Z, numbers and dates biggest
     // first); a second click on the header reverses it.
     const by = {
-      name: (a, b) => a.name.localeCompare(b.name),
+      name: compareListNames,
       version: (a, b) => a.current_version - b.current_version,
       rate: (a, b) => (b.success_rate ?? -1) - (a.success_rate ?? -1),
       calls: (a, b) => b.invocations - a.invocations,
@@ -7033,7 +7052,7 @@
         const order = left < right ? -1 : left > right ? 1 : 0;
         return Number(!left) - Number(!right) ||
           (sort.reverse ? order : -order) ||
-          a.name.localeCompare(b.name) || a.id.localeCompare(b.id);
+          compareListNames(a, b);
       });
     }
     const cmp = by[sort.key];
@@ -7230,7 +7249,7 @@
       h("dt", null, "Cost per success"), h("dd", null, m.ms_per_success == null ? "-" : uiFixed(m.ms_per_success / 1000, 1) + "s · " + uiFormat(Math.round(m.tokens_per_success || 0)) + " tokens"),
       // The Tool's own model use (llm / agent), per call (SPEC §10.4).
       m.model_tokens_per_call == null ? null : [h("dt", null, "Model use"), h("dd", null, uiFormat(Math.round(m.model_tokens_per_call)) + " tokens" +
-        (m.model_cost_per_call == null ? " per call (unpriced)" : " · " + uiMoney(m.model_cost_per_call, 4) + " per call"))]);
+        (m.model_cost_per_call == null ? " per call (unpriced)" : " · " + uiMoney(m.model_cost_per_call, "estimate") + " per call"))]);
   }
 
   /** "Try it": a form from the Tool's input schema; runs it through the
@@ -9085,9 +9104,9 @@
     const k = (n) => (n >= 1000 ? uiFixed(n / 1000, 1) + "k" : uiFormat(n));
     let s = u.steps + " step" + (u.steps === 1 ? "" : "s") + " · " + k(u.prompt_tokens) + " in / " + k(u.completion_tokens) + " out";
     if (u.prompt_tokens > 0 && u.cached_tokens > 0) s += " · " + uiFormat(u.cached_tokens / u.prompt_tokens, { style: "percent", maximumFractionDigits: 0 }) + " cached";
-    if (u.cache_write_tokens > 0) s += " · " + u.cache_write_tokens + " written to cache";
+    if (u.cache_write_tokens > 0) s += " · " + uiFormat(u.cache_write_tokens) + " written to cache";
     if (u.cost == null && (u.unpriced || []).length) s += " · no price for " + u.unpriced.join(", ");
-    if (u.cost != null) s += " · " + uiMoney(u.cost, 3);
+    if (u.cost != null) s += " · " + uiMoney(u.cost);
     if (u.memories > 0) s += " · used " + u.memories + (u.memories === 1 ? " memory" : " memories");
     return s;
   }
@@ -10472,7 +10491,7 @@
             ? r.model + " → " + r.served_model.name + " (via " + r.served_model.via + ")" : r.model;
           const cols = ev.results.map((r) => h("div", { class: "compare-col" },
             h("h3", null, modelLabel(r)),
-            h("div", { class: "muted" }, r.status + " · " + uiFixed(r.duration_ms / 1000, 1) + "s · " + r.tokens + " tokens · " + r.steps + " steps" + (r.cost != null ? " · " + uiMoney(r.cost, 4) : "")),
+            h("div", { class: "muted" }, r.status + " · " + uiFixed(r.duration_ms / 1000, 1) + "s · " + uiFormat(r.tokens) + " tokens · " + r.steps + " steps" + (r.cost != null ? " · " + uiMoney(r.cost, "estimate") : "")),
             h("div", { class: "compare-answer" }, markdown(r.answer || "(no answer)")),
             h("button", { class: "btn small", type: "button", onclick: (e) => { closeDialog(e.currentTarget.closest(".backdrop")); openSession(r.session_id); } }, "Continue in this Session")));
           modal("Compare: " + ev.results.map(modelLabel).join(" vs "), h("div", { class: "compare" }, cols));
@@ -11734,10 +11753,12 @@
       const i = list.findIndex((t) => t.id === S.selectedTool);
       selectTool(list[Math.max(0, Math.min(list.length - 1, (i < 0 ? 0 : i + delta)))].id);
     } else {
-      const list = S.sessions;
-      if (!list.length) return;
-      const i = list.findIndex((s) => s.id === S.current);
-      openSession(list[Math.max(0, Math.min(list.length - 1, (i < 0 ? 0 : i + delta)))].id);
+      const ids = S.sessionSortByName
+        ? Array.from($("sessions").querySelectorAll("[data-session-id]"), (row) => row.dataset.sessionId)
+        : S.sessions.map((s) => s.id);
+      if (!ids.length) return;
+      const i = ids.indexOf(S.current);
+      openSession(ids[Math.max(0, Math.min(ids.length - 1, (i < 0 ? 0 : i + delta)))]);
     }
   }
   const SHORTCUTS = [

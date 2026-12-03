@@ -204,11 +204,14 @@ pub fn tools(tools: &[ToolInfo], f: &ListFilter) -> Vec<usize> {
             tools[b]
                 .last_used_at
                 .cmp(&tools[a].last_used_at)
-                .then_with(|| tools[a].name.cmp(&tools[b].name))
+                .then_with(|| crate::i18n::compare_names(&tools[a].name, &tools[b].name))
                 .then_with(|| tools[a].id.cmp(&tools[b].id))
         }),
         3 => idx.sort_by_key(|&i| std::cmp::Reverse(tools[i].invocations)),
-        _ => idx.sort_by(|&a, &b| tools[a].name.cmp(&tools[b].name)),
+        _ => idx.sort_by(|&a, &b| {
+            crate::i18n::compare_names(&tools[a].name, &tools[b].name)
+                .then_with(|| tools[a].id.cmp(&tools[b].id))
+        }),
     }
     if f.relevance() {
         idx.sort_by_key(|&i| std::cmp::Reverse(scores[i]));
@@ -276,7 +279,10 @@ pub fn sessions(sessions: &[SessionInfo], running: &HashSet<String>, f: &ListFil
         .collect();
     match f.sort % SESSION_SORTS.len() {
         1 => idx.sort_by(|&a, &b| sessions[b].created_at.cmp(&sessions[a].created_at)),
-        2 => idx.sort_by_key(|&i| sessions[i].name.to_lowercase()),
+        2 => idx.sort_by(|&a, &b| {
+            crate::i18n::compare_names(&sessions[a].name, &sessions[b].name)
+                .then_with(|| sessions[a].id.cmp(&sessions[b].id))
+        }),
         _ => idx.sort_by(|&a, &b| sessions[b].updated_at.cmp(&sessions[a].updated_at)),
     }
     if f.relevance() {
@@ -681,6 +687,59 @@ mod tests {
             last_used_at: None,
             recent: String::new(),
             author: "agent".into(),
+        }
+    }
+
+    #[test]
+    fn name_sorts_match_the_shared_locale_fixture() {
+        let fixture = crate::i18n::locale_fixture();
+        let names = fixture["names"].as_array().unwrap();
+        let tool_rows: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| {
+                let mut row = tool(name.as_str().unwrap(), None, 0, false);
+                row.id = i.to_string();
+                row
+            })
+            .collect();
+        let session_rows: Vec<_> = names
+            .iter()
+            .enumerate()
+            .map(|(i, name)| session(&i.to_string(), name.as_str().unwrap(), false, &[]))
+            .collect();
+        let session_filter = ListFilter {
+            sort: 2,
+            ..Default::default()
+        };
+        let used_filter = ListFilter {
+            sort: 2,
+            ..Default::default()
+        };
+        for (tag, entry) in fixture["locales"].as_object().unwrap() {
+            let expected: Vec<_> = entry["order"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|i| i.as_u64().unwrap() as usize)
+                .collect();
+            crate::i18n::with_system_locale(tag, || {
+                assert_eq!(
+                    tools(&tool_rows, &ListFilter::default()),
+                    expected,
+                    "{tag}: Tools by name"
+                );
+                assert_eq!(
+                    tools(&tool_rows, &used_filter),
+                    expected,
+                    "{tag}: Tools with tied usage dates"
+                );
+                assert_eq!(
+                    sessions(&session_rows, &HashSet::new(), &session_filter),
+                    expected,
+                    "{tag}: Sessions by name"
+                );
+            });
         }
     }
 

@@ -4727,7 +4727,12 @@ impl App {
                                     truncate_chars(&r.started_at.replace('T', " "), 16),
                                     r.trigger,
                                     r.status,
-                                    r.cost.map(|c| format!(" · ${c:.3}")).unwrap_or_default(),
+                                    r.cost
+                                        .map(|c| format!(
+                                            " · {}",
+                                            i18n::money(c, i18n::Money::Usage)
+                                        ))
+                                        .unwrap_or_default(),
                                     r.session_id
                                         .map(|s| format!(" · session {s}"))
                                         .unwrap_or_default(),
@@ -6542,7 +6547,11 @@ impl App {
                     self.vim_mode = cfg.tui.vim_mode;
                     self.show_timestamps = cfg.tui.timestamps;
                     self.animations = animations_enabled(cfg.tui.animations);
+                    let tool_id = self.selected_tool().map(|tool| tool.id.clone());
+                    let session_id = self.selected_session().map(|session| session.id.clone());
                     i18n::set(&cfg.tui.language);
+                    self.restore_tool_selection(tool_id.as_deref());
+                    self.restore_session_selection(session_id.as_deref());
                     self.hyperlinks = links::enabled(&cfg.tui.hyperlinks);
                     self.pane_widths = pane_widths(&cfg.tui.pane_widths);
                     // Rendered answers carry the old colours and options.
@@ -10978,6 +10987,13 @@ impl App {
         lists::tools(&self.tools, &self.tool_filter)
     }
 
+    fn restore_tool_selection(&mut self, selected: Option<&str>) {
+        let visible = self.visible_tools();
+        self.tool_idx = selected
+            .and_then(|id| visible.iter().position(|&i| self.tools[i].id == id))
+            .unwrap_or_else(|| self.tool_idx.min(visible.len().saturating_sub(1)));
+    }
+
     fn session_rows(&self) -> Vec<session_ui::SessionRow> {
         let visible = lists::sessions(&self.sessions, &self.running_sessions, &self.session_filter);
         session_ui::rows(&self.sessions, &visible, self.session_filter.tree)
@@ -15104,7 +15120,9 @@ fn compare_lines(results: &[formless_protocol::ComparisonResult], width: usize) 
             r.duration_ms as f64 / 1000.0,
             i18n::number(r.tokens),
             r.steps,
-            r.cost.map(|c| format!(" · ${c:.4}")).unwrap_or_default()
+            r.cost
+                .map(|c| format!(" · {}", i18n::money(c, i18n::Money::Estimate)))
+                .unwrap_or_default()
         )
     };
     let mut out: Vec<String> = results.iter().map(|r| format!("▍{}", head(r))).collect();
@@ -16971,7 +16989,7 @@ fn run_footers(app: &App) -> HashMap<usize, String> {
             .and_then(|u| u.cost)
             .filter(|_| latest.as_deref() == Some(run.run_id.as_str()));
         if let Some(c) = cost {
-            text.push_str(&format!(" · ${c:.2}"));
+            text.push_str(&format!(" · {}", i18n::money(c, i18n::Money::Usage)));
         }
         out.insert(i, text);
     }
@@ -18402,7 +18420,9 @@ fn usage_lines(app: &App, width: u16) -> Vec<Line<'static>> {
                 Span::raw(" ".repeat(bar_w.saturating_sub(cached + fresh + out) + 1)),
                 Span::raw(format!("{:>7} tok", short_count(total))),
                 Span::styled(
-                    r.cost.map(|c| format!("  ${c:.2}")).unwrap_or_default(),
+                    r.cost
+                        .map(|c| format!("  {}", i18n::money(c, i18n::Money::Usage)))
+                        .unwrap_or_default(),
                     fg(app.color, Color::Yellow),
                 ),
             ])];
@@ -18610,7 +18630,8 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
         let title = format!(
             " Tokens by {by} (b) · {} tok{} · ░cached / ▒fresh / █completion ",
             short_count(total),
-            cost.map(|c| format!(" · ${c:.2}")).unwrap_or_default()
+            cost.map(|c| format!(" · {}", i18n::money(c, i18n::Money::Usage)))
+                .unwrap_or_default()
         );
         // Days: the latest ones that fit; keys: the biggest.
         let mut lines = usage_lines(app, parts[2].width.saturating_sub(2));
@@ -20878,7 +20899,7 @@ fn usage_text(u: &formless_protocol::UsageInfo) -> String {
         ));
     }
     match u.cost {
-        Some(c) => s.push_str(&format!(" · ${c:.3}")),
+        Some(c) => s.push_str(&format!(" · {}", i18n::money(c, i18n::Money::Usage))),
         // Said, so a dollar limit that can't count it isn't a surprise (#809).
         None if !u.unpriced.is_empty() => {
             s.push_str(&format!(" · no price for {}", u.unpriced.join(", ")))
@@ -20908,7 +20929,10 @@ pub fn model_use_text(m: &formless_protocol::ToolMetricsInfo) -> String {
         format!("{tokens:.0}")
     };
     match m.model_cost_per_call {
-        Some(cost) => format!("{tokens} tok, ${cost:.4} per call"),
+        Some(cost) => format!(
+            "{tokens} tok, {} per call",
+            i18n::money(cost, i18n::Money::Estimate)
+        ),
         None => format!("{tokens} tok per call (unpriced)"),
     }
 }
@@ -22967,6 +22991,13 @@ mod tests {
                 .any(|l| l.contains("short") && l.contains("│ a longer answer here")),
             "{wide:?}"
         );
+        i18n::with_system_locale("de_DE.UTF-8", || {
+            let mut comparison = results[0].clone();
+            comparison.tokens = 1_234_567;
+            let rows = compare_lines(&[comparison], 100);
+            assert!(rows[0].contains("1.234.567 tokens"), "{rows:?}");
+            assert!(rows[0].contains("0,0012\u{a0}$"), "{rows:?}");
+        });
         let narrow = compare_lines(&results, 40);
         assert!(narrow.iter().any(|l| l == "── beta ──"));
         assert!(narrow
@@ -30014,7 +30045,7 @@ mod tests {
         assert_eq!(footers[&1], "✓ 2m14s · 7 steps · 3 tools");
         assert_eq!(
             footers[&3],
-            "■ interrupted after 12s · 1 step · 0 tools · $0.04"
+            "■ interrupted after 12s · 1 step · 0 tools · $0.040"
         );
         let screen = render(&mut app, 100, 30);
         assert!(screen.contains("✓ 2m14s · 7 steps · 3 tools"), "{screen}");
@@ -30767,6 +30798,69 @@ mod tests {
             app.drain_daemon();
             assert!(app.pager.is_none() && app.branch_summary.review.is_none());
             assert!(sent.try_recv().is_err());
+        }
+    }
+
+    #[test]
+    fn live_language_change_preserves_selected_tool_and_session_action_targets() {
+        for view in [View::Tools, View::Sessions] {
+            i18n::with_lang(i18n::Lang::En, || {
+                let mut app = test_app();
+                app.view = view;
+                app.session_filter.sort = lists::SESSION_SORTS
+                    .iter()
+                    .position(|&sort| sort == "name")
+                    .unwrap();
+                for (id, name) in [("apple", "apple"), ("thai", "กขค")] {
+                    let mut tool = description_fixture_detail().tool;
+                    tool.id = format!("tool-{id}");
+                    tool.name = name.into();
+                    app.tools.push(tool);
+                    app.sessions.push(
+                        serde_json::from_value(serde_json::json!({
+                            "id": format!("session-{id}"), "name": name,
+                            "created_at": "", "updated_at": "",
+                        }))
+                        .unwrap(),
+                    );
+                }
+                let (client, sent) = DaemonClient::recording();
+                app.client = Some(client);
+                assert_eq!(app.visible_tools(), [0, 1]);
+                assert_eq!(app.visible_sessions(), [0, 1]);
+                assert_eq!(app.selected_tool().unwrap().id, "tool-apple");
+                assert_eq!(app.selected_session().unwrap().id, "session-apple");
+
+                let mut cfg = Config::default();
+                cfg.set_key("tui.language", serde_json::json!("th"))
+                    .unwrap();
+                cfg.save(&app.paths).unwrap();
+                app.on_event(Event::SettingsChanged);
+
+                assert_eq!(app.visible_tools(), [1, 0]);
+                assert_eq!(app.visible_sessions(), [1, 0]);
+                assert_eq!(app.selected_tool().unwrap().id, "tool-apple");
+                assert_eq!(app.selected_session().unwrap().id, "session-apple");
+                app.key(key(KeyCode::Enter));
+                let requests: Vec<_> = sent
+                    .try_iter()
+                    .map(|line| {
+                        serde_json::from_str::<RequestEnvelope>(&line)
+                            .unwrap()
+                            .request
+                    })
+                    .collect();
+                if view == View::Tools {
+                    assert!(
+                        matches!(requests.as_slice(), [Request::GetTool { id }] if id == "tool-apple")
+                    );
+                } else {
+                    assert_eq!(app.current.as_deref(), Some("session-apple"));
+                    assert!(
+                        matches!(requests.last(), Some(Request::GetSession { id }) if id == "session-apple")
+                    );
+                }
+            });
         }
     }
 
@@ -32072,7 +32166,7 @@ mod tests {
         ];
         let screen = render(&mut app, 120, 40);
         assert!(
-            screen.contains("Tokens by day (b) · 2.0M tok · $1.75"),
+            screen.contains("Tokens by day (b) · 2.0M tok · $1.750"),
             "{screen}"
         );
         let day = screen
@@ -32097,7 +32191,7 @@ mod tests {
             screen.contains("░cached / ▒fresh / █completion"),
             "{screen}"
         );
-        assert!(screen.contains("1.5M tok  $1.25"), "{screen}");
+        assert!(screen.contains("1.5M tok  $1.250"), "{screen}");
         app.key(KeyEvent::new(KeyCode::Char('b'), KeyModifiers::NONE));
         app.usage_rows = vec![row("deepseek-flash", 10, 5, None)];
         let screen = render(&mut app, 120, 40);
