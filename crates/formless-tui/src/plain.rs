@@ -524,6 +524,7 @@ pub fn unfinished_run_text(value: &serde_json::Value) -> Option<String> {
 #[derive(Default)]
 struct RunState {
     generation: u64,
+    running: bool,
     run_id: Option<String>,
     recap: Option<RecordedRunRecap>,
     plan: Vec<PlanItem>,
@@ -535,6 +536,7 @@ impl RunState {
         match event {
             Event::RunStarted { run_id, .. } => {
                 self.generation = self.generation.wrapping_add(1);
+                self.running = true;
                 self.run_id = Some(run_id.clone());
                 self.recap = None;
                 self.unfinished = None;
@@ -572,6 +574,7 @@ impl RunState {
                     return false;
                 }
                 self.generation = self.generation.wrapping_add(1);
+                self.running = false;
                 self.unfinished = UnfinishedRun::from_value(
                     &serde_json::json!({"run_id":run_id,"status":"paused","error":error}),
                 );
@@ -581,6 +584,7 @@ impl RunState {
                     return false;
                 }
                 self.generation = self.generation.wrapping_add(1);
+                self.running = false;
                 match status.as_str() {
                     "interrupted" => {
                         self.unfinished = Some(UnfinishedRun {
@@ -622,9 +626,12 @@ impl RunState {
             };
         }
         let mut lines = Vec::new();
+        if let Some(running) = value["running"].as_bool() {
+            self.running = running;
+        }
         self.run_id = value["latest_run"]["run_id"].as_str().map(str::to_owned);
         if !explicit {
-            let unfinished = if value["running"] == true {
+            let unfinished = if self.running {
                 None
             } else {
                 UnfinishedRun::from_value(&value["unfinished_run"])
@@ -655,6 +662,63 @@ impl RunState {
         self.recap = recap;
         lines
     }
+}
+
+type PendingSnapshots = HashMap<u64, (String, u64, bool)>;
+
+fn request_session_snapshot(
+    client: &DaemonClient,
+    snapshots: &mut PendingSnapshots,
+    session_id: &str,
+    state: &RunState,
+    explicit: bool,
+) -> u64 {
+    let request_id = client.send(Request::GetSession {
+        id: session_id.to_owned(),
+    });
+    snapshots.insert(
+        request_id,
+        (session_id.to_owned(), state.generation, explicit),
+    );
+    request_id
+}
+
+fn apply_snapshot_response(
+    snapshots: &mut PendingSnapshots,
+    request_id: u64,
+    selected_session_id: &str,
+    ok: bool,
+    result: Option<&serde_json::Value>,
+    state: &mut RunState,
+) -> Vec<String> {
+    let Some((snapshot_session_id, generation, explicit)) = snapshots.remove(&request_id) else {
+        return Vec::new();
+    };
+    if !ok || snapshot_session_id != selected_session_id {
+        return Vec::new();
+    }
+    result
+        .map(|result| state.snapshot(generation, result, explicit))
+        .unwrap_or_default()
+}
+
+fn switch_plain_session(
+    client: &DaemonClient,
+    session: &mut SessionInfo,
+    selected: SessionInfo,
+    state: &mut RunState,
+    feedback: &mut PlainFeedback,
+    snapshots: &mut PendingSnapshots,
+) -> u64 {
+    *session = selected;
+    *state = RunState::default();
+    *feedback = PlainFeedback::default();
+    client.send(Request::Subscribe {
+        sessions: Some(vec![session.id.clone()]),
+        deltas: true,
+        client: Some("TUI (plain)".into()),
+    });
+    request_session_snapshot(client, snapshots, &session.id, state, false)
 }
 
 fn wait_response(
@@ -1188,9 +1252,9 @@ fn queue_result_lines(result: &serde_json::Value) -> Result<Vec<String>> {
     Ok(lines)
 }
 
-fn empty_line_resume(session_id: &str, running: bool, unfinished: bool) -> Option<Request> {
-    (!running && unfinished).then(|| Request::ResumeRun {
-        session_id: session_id.to_string(),
+fn empty_line_resume(session_id: &str, state: &RunState) -> Option<Request> {
+    (!state.running && state.unfinished.is_some()).then(|| Request::ResumeRun {
+        session_id: session_id.to_owned(),
     })
 }
 
@@ -1304,17 +1368,11 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
     let mut prompts: VecDeque<Prompt> = VecDeque::new();
     let mut reply_acks = ReplyAcks::default();
     let mut streaming = false;
-    let mut running = false;
     let mut feedback = PlainFeedback::default();
     let mut template_diagnostics = VecDeque::new();
     let mut run_state = RunState::default();
-    let mut snapshots = HashMap::new();
-    snapshots.insert(
-        client.send(Request::GetSession {
-            id: session.id.clone(),
-        }),
-        (session.id.clone(), run_state.generation, false),
-    );
+    let mut snapshots = PendingSnapshots::default();
+    request_session_snapshot(&client, &mut snapshots, &session.id, &run_state, false);
     let mut gap_refreshes: HashMap<u64, GapRefresh> = HashMap::new();
     loop {
         loop {
@@ -1337,17 +1395,18 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     }
                     say(&notice);
                 }
-                if let Some((snapshot_session, generation, explicit)) = snapshots.remove(id) {
-                    if *ok && snapshot_session == session.id {
-                        if let Some(result) = result {
-                            for text in run_state.snapshot(generation, result, explicit) {
-                                if std::mem::take(&mut streaming) {
-                                    println!();
-                                }
-                                say(&text);
-                            }
-                        }
+                for text in apply_snapshot_response(
+                    &mut snapshots,
+                    *id,
+                    &session.id,
+                    *ok,
+                    result.as_ref(),
+                    &mut run_state,
+                ) {
+                    if std::mem::take(&mut streaming) {
+                        println!();
                     }
+                    say(&text);
                 }
                 if let Some(kind) = gap_refreshes.remove(id) {
                     if *ok {
@@ -1383,11 +1442,8 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     gap_refreshes.insert(client.send(request), kind);
                 }
             }
-            match &ev {
-                Event::RunStarted { .. } => running = true,
-                Event::RunFinished { .. } | Event::RunPaused { .. } => running = false,
-                Event::SessionUpdated { session: updated } => session = updated.clone(),
-                _ => {}
+            if let Event::SessionUpdated { session: updated } = &ev {
+                session = updated.clone();
             }
             let text = feedback.notice(&ev, &mut streaming);
             if let Some(text) = text {
@@ -1529,7 +1585,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     &client,
                     session.id.clone(),
                     expanded,
-                    if running {
+                    if run_state.running {
                         SendMode::Steer
                     } else {
                         SendMode::Send
@@ -1602,9 +1658,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
         }
         match text.as_str() {
             "" => {
-                if let Some(request) =
-                    empty_line_resume(&session.id, running, run_state.unfinished.is_some())
-                {
+                if let Some(request) = empty_line_resume(&session.id, &run_state) {
                     let outcome = Config::load(&paths).and_then(|config| {
                         forecast_control_dispatch(
                             request,
@@ -1664,12 +1718,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 }
             }
             "/recap" => {
-                snapshots.insert(
-                    client.send(Request::GetSession {
-                        id: session.id.clone(),
-                    }),
-                    (session.id.clone(), run_state.generation, true),
-                );
+                request_session_snapshot(&client, &mut snapshots, &session.id, &run_state, true);
             }
             "/stop" => {
                 client.send(Request::InterruptRun {
@@ -1680,19 +1729,13 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 let s: SessionInfo = serde_json::from_value(wait(
                     client.send(Request::CreateSession { name: None }),
                 )?)?;
-                session = s;
-                run_state = RunState::default();
-                feedback = PlainFeedback::default();
-                client.send(Request::Subscribe {
-                    sessions: Some(vec![session.id.clone()]),
-                    deltas: true,
-                    client: Some("TUI (plain)".into()),
-                });
-                snapshots.insert(
-                    client.send(Request::GetSession {
-                        id: session.id.clone(),
-                    }),
-                    (session.id.clone(), run_state.generation, false),
+                switch_plain_session(
+                    &client,
+                    &mut session,
+                    s,
+                    &mut run_state,
+                    &mut feedback,
+                    &mut snapshots,
                 );
                 say(&format!("New Session: {}.", session.name));
             }
@@ -1716,19 +1759,13 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     .and_then(|n| list.get(n.wrapping_sub(1)))
                 {
                     Some(s) => {
-                        session = s.clone();
-                        run_state = RunState::default();
-                        feedback = PlainFeedback::default();
-                        client.send(Request::Subscribe {
-                            sessions: Some(vec![session.id.clone()]),
-                            deltas: true,
-                            client: Some("TUI (plain)".into()),
-                        });
-                        snapshots.insert(
-                            client.send(Request::GetSession {
-                                id: session.id.clone(),
-                            }),
-                            (session.id.clone(), run_state.generation, false),
+                        switch_plain_session(
+                            &client,
+                            &mut session,
+                            s.clone(),
+                            &mut run_state,
+                            &mut feedback,
+                            &mut snapshots,
                         );
                         say(&format!("Switched to {}.", session.name));
                     }
@@ -1753,7 +1790,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     &client,
                     session.id.clone(),
                     msg.to_string(),
-                    if running {
+                    if run_state.running {
                         SendMode::Steer
                     } else {
                         SendMode::Send
@@ -1762,7 +1799,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             }
         }
     }
-    if running {
+    if run_state.running {
         say("A Run is still working in the daemon; it will continue.");
     }
     Ok(())
@@ -2144,12 +2181,23 @@ mod tests {
 
     #[test]
     fn empty_enter_resumes_only_an_unfinished_idle_run() {
+        let mut state = RunState {
+            unfinished: Some(UnfinishedRun {
+                run_id: "r".into(),
+                status: "paused".into(),
+                error: String::new(),
+            }),
+            ..RunState::default()
+        };
         assert!(matches!(
-            empty_line_resume("s", false, true),
+            empty_line_resume("s", &state),
             Some(Request::ResumeRun { session_id }) if session_id == "s"
         ));
-        assert!(empty_line_resume("s", true, true).is_none());
-        assert!(empty_line_resume("s", false, false).is_none());
+        state.running = true;
+        assert!(empty_line_resume("s", &state).is_none());
+        state.running = false;
+        state.unfinished = None;
+        assert!(empty_line_resume("s", &state).is_none());
     }
 
     #[test]
@@ -2159,19 +2207,175 @@ mod tests {
             session_id: "s".into(),
             run_id: "r".into(),
         }));
+        assert!(state.running);
         assert!(state.accept(&Event::RunFinished {
             session_id: "s".into(),
             run_id: "r".into(),
             status: "interrupted".into(),
         }));
+        assert!(!state.running);
         assert_eq!(
             state.unfinished.as_ref().map(|run| run.status.as_str()),
             Some("interrupted")
         );
         assert!(matches!(
-            empty_line_resume("s", false, state.unfinished.is_some()),
+            empty_line_resume("s", &state),
             Some(Request::ResumeRun { session_id }) if session_id == "s"
         ));
+    }
+
+    #[test]
+    fn switching_to_paused_session_applies_its_snapshot_before_empty_enter() {
+        let (client, sent) = crate::client::DaemonClient::recording();
+        let mut session: SessionInfo = serde_json::from_value(serde_json::json!({
+            "id": "active",
+            "name": "active",
+            "created_at": "",
+            "updated_at": ""
+        }))
+        .unwrap();
+        let mut state = RunState::default();
+        assert!(state.accept(&Event::RunStarted {
+            session_id: "active".into(),
+            run_id: "active-run".into(),
+        }));
+        assert!(state.running);
+        let mut feedback = PlainFeedback::default();
+        let mut snapshots = PendingSnapshots::default();
+        let active_snapshot_id =
+            request_session_snapshot(&client, &mut snapshots, &session.id, &state, false);
+        let paused_snapshot_id = switch_plain_session(
+            &client,
+            &mut session,
+            serde_json::from_value(serde_json::json!({
+                "id": "paused",
+                "name": "paused",
+                "created_at": "",
+                "updated_at": ""
+            }))
+            .unwrap(),
+            &mut state,
+            &mut feedback,
+            &mut snapshots,
+        );
+        assert_eq!(session.id, "paused");
+        assert!(!state.running);
+
+        let requests: Vec<RequestEnvelope> = sent
+            .try_iter()
+            .map(|line| serde_json::from_str(&line).unwrap())
+            .collect();
+        assert_eq!(requests.len(), 3);
+        assert!(matches!(
+            &requests[0].request,
+            Request::GetSession { id } if id == "active"
+        ));
+        assert!(matches!(
+            &requests[1].request,
+            Request::Subscribe { sessions: Some(sessions), deltas: true, client: Some(client) }
+                if sessions == &["paused"] && client == "TUI (plain)"
+        ));
+        assert!(matches!(
+            &requests[2].request,
+            Request::GetSession { id } if id == "paused"
+        ));
+
+        let stale_active_snapshot = serde_json::json!({
+            "running": true,
+            "latest_run": {"run_id": "active-run", "status": "running"},
+            "unfinished_run": null,
+            "plan": []
+        });
+        assert!(apply_snapshot_response(
+            &mut snapshots,
+            active_snapshot_id,
+            &session.id,
+            true,
+            Some(&stale_active_snapshot),
+            &mut state,
+        )
+        .is_empty());
+        assert!(!state.running);
+
+        let paused_snapshot = serde_json::json!({
+            "running": false,
+            "latest_run": {"run_id": "paused-run", "status": "paused"},
+            "unfinished_run": {
+                "run_id": "paused-run",
+                "status": "paused",
+                "error": "paused for review"
+            },
+            "plan": []
+        });
+        apply_snapshot_response(
+            &mut snapshots,
+            paused_snapshot_id,
+            &session.id,
+            true,
+            Some(&paused_snapshot),
+            &mut state,
+        );
+        assert!(!state.running);
+        assert!(state.unfinished.is_some());
+        assert!(matches!(
+            empty_line_resume(&session.id, &state),
+            Some(Request::ResumeRun { session_id }) if session_id == "paused"
+        ));
+    }
+
+    #[test]
+    fn switching_to_running_session_never_enables_empty_enter_resume() {
+        let (client, _sent) = crate::client::DaemonClient::recording();
+        let mut session: SessionInfo = serde_json::from_value(serde_json::json!({
+            "id": "active",
+            "name": "active",
+            "created_at": "",
+            "updated_at": ""
+        }))
+        .unwrap();
+        let mut state = RunState::default();
+        assert!(state.accept(&Event::RunStarted {
+            session_id: "active".into(),
+            run_id: "active-run".into(),
+        }));
+        let mut feedback = PlainFeedback::default();
+        let mut snapshots = PendingSnapshots::default();
+        switch_plain_session(
+            &client,
+            &mut session,
+            serde_json::from_value(serde_json::json!({
+                "id": "running",
+                "name": "running",
+                "created_at": "",
+                "updated_at": ""
+            }))
+            .unwrap(),
+            &mut state,
+            &mut feedback,
+            &mut snapshots,
+        );
+        let running_snapshot = serde_json::json!({
+            "running": true,
+            "latest_run": {"run_id": "running-run", "status": "running"},
+            "unfinished_run": {
+                "run_id": "running-run",
+                "status": "paused",
+                "error": "stale stored metadata"
+            },
+            "plan": []
+        });
+        let request_id = *snapshots.keys().next().unwrap();
+        apply_snapshot_response(
+            &mut snapshots,
+            request_id,
+            &session.id,
+            true,
+            Some(&running_snapshot),
+            &mut state,
+        );
+        assert!(state.running);
+        assert!(state.unfinished.is_none());
+        assert!(empty_line_resume(&session.id, &state).is_none());
     }
 
     #[test]
