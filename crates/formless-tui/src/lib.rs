@@ -2088,9 +2088,8 @@ struct App {
     approval_code: Option<i64>,
     image_placed: Vec<images::Placed>,
     painted_images: Vec<images::Placed>,
-    /// Chat rows when the user scrolled away from the bottom, to count
-    /// what arrived since; and where the "new lines" badge was drawn
-    /// (row, first and last column) so a click can follow again.
+    /// Transcript rows, excluding focus-only hints, when scrolled away
+    /// from the bottom; and where the "new lines" badge was drawn.
     unseen_from: Option<usize>,
     new_badge: Option<(u16, u16, u16)>,
     /// Last listed running Invocations (for /kill and /drop by prefix).
@@ -17690,6 +17689,7 @@ struct ChatRender {
     lines: Vec<Line<'static>>,
     markdown_links: Vec<markdown::Link>,
     focus_line: Option<usize>,
+    focus_hint_lines: Vec<usize>,
     search_line: Option<usize>,
     search_nearby: bool,
     user_lines: Vec<usize>,
@@ -17703,6 +17703,7 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
     let mut lines: Vec<Line> = Vec::new();
     let mut markdown_links = Vec::new();
     let mut focus_line = None;
+    let mut focus_hint_lines = Vec::new();
     let mut search_line = None;
     let mut search_nearby = false;
     let search_target = app
@@ -17835,6 +17836,7 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
                     }
                 }
                 if focused {
+                    focus_hint_lines.push(lines.len());
                     lines.push(focus_hint(
                         app.color,
                         m.generated_by.is_none(),
@@ -17880,6 +17882,7 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
                     lines.push(Line::styled(format!("  {note}"), ui::dim(app.color)));
                 }
                 if focused {
+                    focus_hint_lines.push(lines.len());
                     lines.push(focus_hint(app.color, false, false));
                 }
                 if let Some(meta) = &m.meta {
@@ -17894,6 +17897,7 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
                         let result = results.get(&call.0).copied();
                         let mut block = tool_call_block(app, &call, result);
                         if focused && focus_actions {
+                            focus_hint_lines.push(lines.len() + 1);
                             block.insert(
                                 1,
                                 Line::styled(
@@ -18130,6 +18134,7 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
         lines,
         markdown_links,
         focus_line,
+        focus_hint_lines,
         search_line,
         search_nearby,
         user_lines,
@@ -18150,6 +18155,7 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus
         mut lines,
         markdown_links,
         focus_line,
+        focus_hint_lines,
         search_line,
         search_nearby,
         user_lines,
@@ -18202,10 +18208,11 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus
     // Ctrl+↑/↓) and find matches.
     let mut line_rows = Vec::with_capacity(lines.len());
     let mut row = 0;
-    for l in &lines {
+    let mut focus_hint_rows = 0;
+    for (line, l) in lines.iter().enumerate() {
         line_rows.push(row);
         // Most lines fit in one row; only wrap-measure the long ones.
-        row += if l.width() <= width as usize {
+        let line_height = if l.width() <= width as usize {
             1
         } else {
             Paragraph::new(l.clone())
@@ -18213,8 +18220,13 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus
                 .line_count(width)
                 .max(1)
         };
+        if focus_hint_lines.contains(&line) {
+            focus_hint_rows += line_height;
+        }
+        row += line_height;
     }
     let rows = row;
+    let unseen_rows = rows.saturating_sub(focus_hint_rows);
     let message_rows: Vec<(i64, usize)> = message_lines
         .iter()
         .filter_map(|(seq, line)| line_rows.get(*line).map(|row| (*seq, *row)))
@@ -18312,10 +18324,12 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus
     // Output that arrived while scrolled up (SPEC §10.2).
     match app.chat_scroll_top {
         None => app.unseen_from = None,
-        Some(_) if app.unseen_from.is_none() => app.unseen_from = Some(rows),
+        Some(_) if app.unseen_from.is_none() => app.unseen_from = Some(unseen_rows),
         Some(_) => {}
     }
-    let unseen = app.unseen_from.map_or(0, |from| rows.saturating_sub(from));
+    let unseen = app
+        .unseen_from
+        .map_or(0, |from| unseen_rows.saturating_sub(from));
     let mut block = ui::panel(" Chat ", app.color, Color::DarkGray);
     app.new_badge = None;
     if unseen > 0 {
@@ -25363,7 +25377,7 @@ mod tests {
                 (99_801..=99_900)
                     .map(|seq| {
                         let mut message = history_message("s1", seq, format!("seq-{seq:06}"));
-                        message.role = "assistant".into();
+                        message.role = if seq == 99_820 { "user" } else { "assistant" }.into();
                         message
                     })
                     .collect(),
@@ -25382,7 +25396,22 @@ mod tests {
             .position(|line| line.contains("seq-099901"))
             .expect("cached message remains visible after prepend");
         assert_eq!(after_row, before_row);
-        assert!(!after.contains("new lines · End"), "{after}");
+        assert!(!after.contains("new line"), "{after}");
+        let baseline_rows = app.chat_line_count;
+        assert_eq!(app.unseen_from, Some(baseline_rows));
+
+        app.call_focus = Some("msg:history-99820".into());
+        app.scroll_to_focus = true;
+        let focused = render(&mut app, 80, 20);
+        assert!(focused.contains("fork from here"), "{focused}");
+        assert_eq!(app.unseen_from, Some(baseline_rows));
+        assert!(!focused.contains("new line"), "{focused}");
+
+        let mut output = history_message("s1", 100_001, "actual new output".into());
+        output.role = "assistant".into();
+        app.messages.push(output);
+        let appended = render(&mut app, 80, 20);
+        assert!(appended.contains("new line"), "{appended}");
     }
 
     #[test]
