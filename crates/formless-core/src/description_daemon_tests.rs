@@ -207,6 +207,32 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     assert_eq!(live["enabled_tokens"], json!(listed_tokens));
     assert_eq!(live["find_tools_tokens"], json!(find_tools_tokens));
     assert!(find_tools_tokens > 0);
+    let session = daemon.with_store(|st| st.create_session(None)).unwrap().id;
+    let initial_session_definitions = daemon
+        .with_store(|st| toolreg::tool_definitions(st, Some(&session), 2))
+        .unwrap();
+    let search_only_name = crate::mcp::registry_name("private-server", "zz_hidden");
+    assert!(!initial_session_definitions
+        .iter()
+        .any(|definition| definition["function"]["name"] == search_only_name));
+    let search_only = live["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "zz_hidden")
+        .unwrap();
+    assert_eq!(search_only["listed_in_new_session_prefix"], false);
+    assert_eq!(search_only["reachable_via_find_tools"], true);
+    let disabled_search_only = daemon
+        .handle(Request::SetMcpToolEnabled {
+            name: "private-server".into(),
+            tool: "zz_hidden".into(),
+            enabled: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(disabled_search_only["sync_pending"], false);
+    assert_eq!(disabled_search_only["affected_sessions"], json!([]));
     let history = daemon
         .handle(Request::ListDescriptionReviews {
             kind: Some("mcp".into()),
@@ -263,7 +289,6 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
             .any(|flag| flag.contains("Instruction-shaped")));
         assert!(!metadata.text.chars().any(char::is_control));
     }
-    let session = daemon.with_store(|st| st.create_session(None)).unwrap().id;
     let before = daemon
         .with_store(|st| toolreg::tool_definitions(st, Some(&session), 2))
         .unwrap();

@@ -12,7 +12,7 @@ function fn(name) {
 
 const context = vm.createContext({});
 vm.runInContext(
-  ['mcpToolAccessLabel', 'mcpToolListingReported', 'mcpToolCostSummary', 'mcpToolDisableMessages'].map(fn).join('\n'),
+  ['mcpToolAccessLabel', 'mcpToolListingReported', 'mcpToolCostSummary', 'mcpToolCostBasis', 'mcpToolDisableMessages'].map(fn).join('\n'),
   context,
 );
 
@@ -52,6 +52,8 @@ test('MCP tool view distinguishes the fresh prefix from find_tools reachability'
       reachable_via_find_tools: true,
     }],
   }), true);
+  assert.equal(context.mcpToolCostBasis({ enabled_tokens: 21 }),
+    'Cost source not reported by this daemon.');
 });
 
 test('disabling an MCP tool reports each pinned Session and compaction timing', () => {
@@ -62,8 +64,20 @@ test('disabling an MCP tool reports each pinned Session and compaction timing', 
       { id: 's2', name: 'Review', tokens: 34 },
     ],
   })), [
-    "Session 'Draft' (s1) keeps ~55 tokens listed until its next compaction; the saving and de-listing take effect then. New Sessions reflect the change now.",
-    "Session 'Review' (s2) keeps ~34 tokens listed until its next compaction; the saving and de-listing take effect then. New Sessions reflect the change now.",
+    "Session 'Draft' (s1) retains ~55 tokens of this Tool's pinned definition until its next compaction. New Sessions reflect the availability change now; replacement filler may offset the prefix change.",
+    "Session 'Review' (s2) retains ~34 tokens of this Tool's pinned definition until its next compaction. New Sessions reflect the availability change now; replacement filler may offset the prefix change.",
+  ]);
+  assert.deepEqual(Array.from(context.mcpToolDisableMessages({
+    sync_pending: false,
+    affected_sessions: [],
+  })), [
+    'No active Session has this Tool pinned; new Sessions reflect the availability change now.',
+  ]);
+  assert.deepEqual(Array.from(context.mcpToolDisableMessages({
+    sync_pending: true,
+    affected_sessions: [],
+  })), [
+    'No active Session has this Tool pinned; availability changes for new Sessions after a successful MCP server sync.',
   ]);
   assert.deepEqual(Array.from(context.mcpToolDisableMessages({ enabled: false })), [
     'MCP sync and affected-Session status not reported by this daemon.',

@@ -14978,9 +14978,9 @@ fn mcp_tool_disable_messages(result: &serde_json::Value) -> Vec<String> {
     };
     if sessions.is_empty() {
         return vec![if sync_pending {
-            "No active Session listing was found; token savings and de-listing are pending a successful MCP server sync.".into()
+            "No active Session has this Tool pinned; availability changes for new Sessions after a successful MCP server sync.".into()
         } else {
-            "No active Session currently lists this Tool; new Sessions reflect the saving now."
+            "No active Session has this Tool pinned; new Sessions reflect the availability change now."
                 .into()
         }];
     }
@@ -14992,11 +14992,11 @@ fn mcp_tool_disable_messages(result: &serde_json::Value) -> Vec<String> {
             let tokens = session["tokens"].as_u64().unwrap_or(0);
             if sync_pending {
                 format!(
-                    "Session '{name}' ({id}) keeps ~{tokens} tokens listed; its saving and de-listing apply at its next compaction after a successful server sync."
+                    "Session '{name}' ({id}) retains ~{tokens} tokens of this Tool's pinned definition until its next compaction after a successful server sync. Replacement filler may offset the prefix change."
                 )
             } else {
                 format!(
-                    "Session '{name}' ({id}) keeps ~{tokens} tokens listed until its next compaction; the saving and de-listing take effect then. New Sessions reflect the change now."
+                    "Session '{name}' ({id}) retains ~{tokens} tokens of this Tool's pinned definition until its next compaction. New Sessions reflect the availability change now; replacement filler may offset the prefix change."
                 )
             }
         })
@@ -21090,11 +21090,25 @@ mod tests {
                 "sync_pending": false,
                 "affected_sessions": [{"id":"s1", "name":"Draft", "tokens":55}],
             })),
-            ["Session 'Draft' (s1) keeps ~55 tokens listed until its next compaction; the saving and de-listing take effect then. New Sessions reflect the change now."]
+            ["Session 'Draft' (s1) retains ~55 tokens of this Tool's pinned definition until its next compaction. New Sessions reflect the availability change now; replacement filler may offset the prefix change."]
         );
         assert_eq!(
             mcp_tool_disable_messages(&serde_json::json!({"enabled": false})),
             ["MCP sync and affected-Session status not reported by this daemon."]
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({
+                "sync_pending": false,
+                "affected_sessions": []
+            })),
+            ["No active Session has this Tool pinned; new Sessions reflect the availability change now."]
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({
+                "sync_pending": true,
+                "affected_sessions": []
+            })),
+            ["No active Session has this Tool pinned; availability changes for new Sessions after a successful MCP server sync."]
         );
     }
 

@@ -2716,7 +2716,8 @@ None ship by default (principle 1).
   button); the web shows Login (the `formless mcp login` command) for
   `auth needed`.
 - **Listing costs and access.** `ListMcpTools {name}` returns each live
-  server Tool's `enabled` state, `listed_in_new_session_prefix` and
+  server Tool and each still-active stored registry Tool omitted from the
+  server's latest listing, with its `enabled` state, `listed_in_new_session_prefix` and
   `reachable_via_find_tools` membership, and `tokens`. When a stored
   registry definition exists, `tokens` estimates that exact provider-facing
   `registry_definition` with the shared rough estimator; otherwise it uses
@@ -2731,10 +2732,12 @@ None ship by default (principle 1).
   `disabled_tools` and re-syncs the server, retiring (or restoring) the
   registry Tool. When disabling, its response includes `sync_pending` and
   `affected_sessions` with each non-archived Session's pinned definition cost.
-  After successful sync, new Sessions reflect the change immediately; an
-  existing Session keeps its pinned definition until its next actual
-  compaction, when the cached prefix is rebuilt. If sync is pending, new
-  Sessions do not reflect the change until sync succeeds. CLI, TUI, and web
+  After successful sync, new Sessions reflect the availability change
+  immediately; an existing Session keeps its pinned definition until its
+  next actual compaction, when the cached prefix is rebuilt. Replacement
+  filler may occupy freed prefix slots, so disabling a Tool does not guarantee
+  a net reduction in prefix tokens. If sync is pending, new Sessions do not
+  reflect the availability change until sync succeeds. CLI, TUI, and web
   report this timing and the affected Session costs.
 - **Catalog safety.** Every packaged stdio entry pins an exact npm/PyPI version.
   Catalog lists and Add review show its command/URL and warn that stdio entries

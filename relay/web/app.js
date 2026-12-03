@@ -8712,21 +8712,26 @@
       + " tokens; ~" + listing.find_tools_tokens
       + " tokens are reachable via find_tools but not listed in that prefix.";
   }
+  function mcpToolCostBasis(listing) {
+    return mcpToolListingReported(listing)
+      ? "Costs use the stored registry definition when available; otherwise they use the live definition."
+      : "Cost source not reported by this daemon.";
+  }
   function mcpToolDisableMessages(result) {
     if (typeof result.sync_pending !== "boolean" || !Array.isArray(result.affected_sessions)) {
       return ["MCP sync and affected-Session status not reported by this daemon."];
     }
     const sessions = Array.isArray(result.affected_sessions) ? result.affected_sessions : [];
     if (!sessions.length) return [result.sync_pending
-      ? "No active Session listing was found; token savings and de-listing are pending a successful MCP server sync."
-      : "No active Session currently lists this Tool; new Sessions reflect the saving now."];
+      ? "No active Session has this Tool pinned; availability changes for new Sessions after a successful MCP server sync."
+      : "No active Session has this Tool pinned; new Sessions reflect the availability change now."];
     return sessions.map((session) => {
       const name = session.name || "unnamed";
       const id = session.id || "unknown";
       const tokens = Number.isFinite(session.tokens) ? session.tokens : 0;
       return result.sync_pending
-        ? "Session '" + name + "' (" + id + ") keeps ~" + tokens + " tokens listed; its saving and de-listing apply at its next compaction after a successful server sync."
-        : "Session '" + name + "' (" + id + ") keeps ~" + tokens + " tokens listed until its next compaction; the saving and de-listing take effect then. New Sessions reflect the change now.";
+        ? "Session '" + name + "' (" + id + ") retains ~" + tokens + " tokens of this Tool's pinned definition until its next compaction after a successful server sync. Replacement filler may offset the prefix change."
+        : "Session '" + name + "' (" + id + ") retains ~" + tokens + " tokens of this Tool's pinned definition until its next compaction. New Sessions reflect the availability change now; replacement filler may offset the prefix change.";
     });
   }
 
@@ -8736,9 +8741,7 @@
     const r = await act({ type: "list_mcp_tools", name }, null, 60000);
     if (!r) return;
     const total = h("p", { class: "muted" }, mcpToolCostSummary(r));
-    const basis = h("p", { class: "muted" }, mcpToolListingReported(r)
-      ? "Costs use the stored registry definition when available; otherwise they use the live definition."
-      : "Cost source not reported by this daemon.");
+    const basis = h("p", { class: "muted" }, mcpToolCostBasis(r));
     let close;
     const rows = r.tools.map((t) => {
       const box = h("input", { type: "checkbox", "aria-label": "Enable " + t.name });
