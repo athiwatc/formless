@@ -449,8 +449,9 @@ enum Cmd {
         /// image handling as /attach)
         #[arg(long = "attach", value_name = "FILE")]
         attach: Vec<std::path::PathBuf>,
-        /// Pause the Run after this many steps (as /limit; overrides
-        /// limits.run_steps for this Run)
+        /// Pause after this many completed main-loop turns (as /limit;
+        /// overrides limits.run_steps). Retries, sub-agent turns, and
+        /// Tool-side model completions are excluded.
         #[arg(long, value_name = "N")]
         max_steps: Option<u32>,
         #[command(flatten)]
@@ -5231,10 +5232,10 @@ fn run_headless(
         }));
     }
     if max_steps.is_some() {
-        client.send(Request::SetStepLimit {
+        critical.insert(client.send(Request::SetStepLimit {
             session_id: session_id.clone(),
             max_steps,
-        });
+        }));
     }
     let mut sends = formless_tui::client::SendTracker::default();
     if cfg.limits.forecast_confirm_usd.is_some() {

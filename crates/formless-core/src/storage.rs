@@ -327,7 +327,7 @@ fn invocation_served_models_are_exposed_in_tool_detail() {
 
 #[cfg(test)]
 #[test]
-fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
+fn upgrade_paths_from_v80_v81_and_v82_reach_v85_and_preserve_data() {
     let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     for start_version in [80i64, 81, 82] {
@@ -387,6 +387,7 @@ fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
         assert!(has_col("jobs", "source_session_id"));
         assert!(has_col("invocations", "served_models"));
         assert!(has_col("subagents", "served_model"));
+        assert!(has_col("runs", "run_usd_parent_id"));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1276,7 +1277,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 85;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1584,7 +1585,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 83] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -1957,6 +1958,13 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, |c| {
+        add_column(
+            c,
+            "runs",
+            "run_usd_parent_id TEXT REFERENCES runs(id) ON DELETE SET NULL",
+        )
+    }),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -3752,6 +3760,30 @@ impl Store {
             )
             .ok())
     }
+    pub(crate) fn run_usd_parent(&self, run_id: &str) -> Result<Option<String>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT run_usd_parent_id FROM runs WHERE id=?1",
+                params![run_id],
+                |r| r.get::<_, Option<String>>(0),
+            )
+            .optional()?
+            .flatten())
+    }
+    pub(crate) fn set_run_usd_parent(&self, run_id: &str, parent: &str) -> Result<()> {
+        if run_id == parent {
+            return Err(anyhow!("a Run cannot carry its own prior spend"));
+        }
+        let changed = self.conn.execute(
+            "UPDATE runs SET run_usd_parent_id=?2 WHERE id=?1 AND session_id=(SELECT session_id FROM runs WHERE id=?2)",
+            params![run_id, parent],
+        )?;
+        if changed != 1 {
+            return Err(anyhow!("could not associate resumed Run with prior spend"));
+        }
+        Ok(())
+    }
     /// Record a built-in call: outcome and a short kind, never its input
     /// or output.
     pub fn record_builtin_call(
@@ -4325,6 +4357,31 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok((rows, steps))
+    }
+
+    pub(crate) fn run_usd_ancestor_ids(&self, run_id: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "WITH RECURSIVE ancestors(id) AS (
+               SELECT run_usd_parent_id FROM runs WHERE id=?1 AND run_usd_parent_id IS NOT NULL
+               UNION ALL
+               SELECT runs.run_usd_parent_id FROM runs JOIN ancestors ON runs.id=ancestors.id
+                 WHERE runs.run_usd_parent_id IS NOT NULL
+             )
+             SELECT id FROM ancestors",
+        )?;
+        let ancestors = stmt
+            .query_map(params![run_id], |r| r.get(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(ancestors)
+    }
+
+    pub(crate) fn run_usd_usage_rows(&self, run_id: &str) -> Result<Vec<ModelUsage>> {
+        let (mut rows, _) = self.usage_rows(None, Some(run_id))?;
+        for ancestor in self.run_usd_ancestor_ids(run_id)? {
+            let (mut ancestor_rows, _) = self.usage_rows(None, Some(&ancestor))?;
+            rows.append(&mut ancestor_rows);
+        }
+        Ok(rows)
     }
 
     /// Error of the immediately preceding Run only when it was explicitly

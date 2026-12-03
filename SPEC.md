@@ -1205,6 +1205,13 @@ automatically.
   replaces `limits.run_steps` for that Run and is cleared when the Run
   ends. Reaching it pauses the Run with the budget banner: `/resume`
   continues past it, `/abandon` stops. `/limit off` removes it.
+  A step is one successfully completed provider turn in the main agent loop;
+  retries within a request do not each add a step. Sub-agent turns and
+  Tool-side model completions are excluded, so this cap does not bound work
+  performed through those paths.
+  Resuming from a step-limit pause waives only `run_steps`; `run_usd`
+  continues to include spend from before the pause across later resume
+  continuations, and `daily_usd` remains in force.
 - **Live profile limits.** `limits.run_usd`, `limits.daily_usd` and
   `limits.run_steps` are re-read before each model step, including checks
   in nested completions and sub-agents. A setting edit applies to an

@@ -5321,7 +5321,7 @@ impl App {
                             };
                             self.notes.push(match result["max_steps"].as_u64() {
                                 Some(n) => format!(
-                                    "{which} stops after {n} steps (pauses: /resume continues, /abandon stops)"
+                                    "{which} stops after {n} main-loop turns (retries count once; sub-agent and Tool-side model completions are excluded; pauses: /resume continues, /abandon stops)"
                                 ),
                                 None => format!("no step limit for {which}"),
                             });
@@ -9037,7 +9037,7 @@ impl App {
                     n => match n.parse::<u32>() {
                         Ok(n) => Some(n),
                         Err(_) => {
-                            self.notes.push("usage: /limit N (steps) or /limit off".into());
+                            self.notes.push("usage: /limit N (main-loop turns; retries count once; sub-agent and Tool-side model completions are excluded) or /limit off".into());
                             return;
                         }
                     },
@@ -20942,6 +20942,18 @@ mod tests {
 
     mod render_snapshots {
         include!("render_snapshots.rs");
+    }
+
+    #[test]
+    fn step_limit_usage_explains_main_loop_counting_and_exclusions() {
+        let mut app = test_app();
+        app.input.set("/limit invalid");
+        app.key(key(KeyCode::Enter));
+        let help = app.notes.last().unwrap();
+        assert!(help.contains("main-loop turns"), "{help}");
+        assert!(help.contains("retries count once"), "{help}");
+        assert!(help.contains("sub-agent"), "{help}");
+        assert!(help.contains("Tool-side model completions"), "{help}");
     }
 
     #[test]

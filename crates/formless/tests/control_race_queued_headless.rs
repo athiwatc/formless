@@ -27,6 +27,12 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
+        Self::with_step_limit_rejection(false)
+    }
+    fn rejecting_step_limit() -> Self {
+        Self::with_step_limit_rejection(true)
+    }
+    fn with_step_limit_rejection(reject_step_limit: bool) -> Self {
         let root = tempfile::Builder::new()
             .prefix("fl-qh-")
             .tempdir_in("/tmp")
@@ -69,7 +75,7 @@ impl Fixture {
                         let session = exported.clone();
                         let events = emitted.clone();
                         peers.push(std::thread::spawn(move || {
-                            serve_peer(stream, stopped, session, events)
+                            serve_peer(stream, stopped, session, events, reject_step_limit)
                         }));
                     }
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -90,7 +96,14 @@ impl Fixture {
             server: Some(server),
         }
     }
-    fn run(&self, mode: &str, quiet: bool, file: bool, existing_session: bool) -> Output {
+    fn run(
+        &self,
+        mode: &str,
+        quiet: bool,
+        file: bool,
+        existing_session: bool,
+        max_steps: Option<u32>,
+    ) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_formless"));
         command.env_clear();
         for key in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
@@ -110,6 +123,9 @@ impl Fixture {
             .stderr(Stdio::piped());
         if existing_session {
             command.args(["--session", &self.session.id]);
+        }
+        if let Some(max_steps) = max_steps {
+            command.arg("--max-steps").arg(max_steps.to_string());
         }
         if quiet {
             command.arg("--quiet");
@@ -171,6 +187,7 @@ fn serve_peer(
     stop: Arc<AtomicBool>,
     session: formless_protocol::SessionInfo,
     events: Vec<Event>,
+    reject_step_limit: bool,
 ) {
     let deadline = Instant::now() + Duration::from_secs(15);
     let mut stream =
@@ -210,6 +227,14 @@ fn serve_peer(
                     continue;
                 }
                 Request::Subscribe { .. } => json!({}),
+                Request::SetStepLimit { .. } if reject_step_limit => {
+                    frame(
+                        &mut stream,
+                        ServerMessage::err(request.id, "fixture rejected --max-steps".into()),
+                    );
+                    return;
+                }
+                Request::SetStepLimit { .. } => json!({}),
                 Request::SendMessage { session_id, .. } => {
                     assert_eq!(session_id, session.id);
                     json!({"queued":true})
@@ -242,7 +267,7 @@ fn queued_headless_ack_has_no_target_run_or_answer_in_any_output_mode() {
                 let fixture = Fixture::new();
                 let output_path = fixture.root.path().join("answer.txt");
                 std::fs::write(&output_path, b"EXISTING_RESULT_FILE_964").unwrap();
-                let output = fixture.run(mode, quiet, file, true);
+                let output = fixture.run(mode, quiet, file, true, None);
                 assert_eq!(
                     output.status.code(),
                     Some(2),
@@ -280,9 +305,21 @@ fn queued_headless_ack_has_no_target_run_or_answer_in_any_output_mode() {
 #[test]
 fn rejected_session_creation_finishes_the_headless_run() {
     let fixture = Fixture::new();
-    let result = fixture.run("text", false, false, false);
+    let result = fixture.run("text", false, false, false, None);
     assert_eq!(result.status.code(), Some(2), "{result:?}");
     assert!(result.stdout.is_empty());
     assert!(String::from_utf8_lossy(&result.stderr).contains("fixture database is locked"));
     assert!(!fixture.paths.last_run_session_file().exists());
+}
+
+#[test]
+fn rejected_max_steps_is_reported_before_the_headless_run_continues() {
+    let fixture = Fixture::rejecting_step_limit();
+    let output = fixture.run("text", false, false, true, Some(1));
+    assert_eq!(output.status.code(), Some(2), "{output:?}");
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("fixture rejected --max-steps"),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
 }
