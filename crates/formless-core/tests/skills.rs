@@ -44,6 +44,14 @@ fn write_skill(dir: &std::path::Path, name: &str, body: &str) {
     std::fs::write(dir.join("bin/fake-elf"), b"\x7fELF").unwrap();
 }
 
+#[cfg(unix)]
+fn mark_inert_file_executable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    permissions.set_mode(permissions.mode() | 0o100);
+    std::fs::set_permissions(path, permissions).unwrap();
+}
+
 #[test]
 fn skill_md_frontmatter_is_parsed_and_validated() {
     let m = parse_skill_md(
@@ -79,6 +87,10 @@ fn executable_skill_classifier_reports_content_and_metadata_reasons() {
         ("run", b"#!\n".as_slice()),
         ("fake-elf", b"\x7fELF".as_slice()),
         ("fake-macho", b"\xfe\xed\xfa\xcf".as_slice()),
+        ("fake-macho-fat64", b"\xca\xfe\xba\xbf".as_slice()),
+        ("fake-macho-fat64-reverse", b"\xbf\xba\xfe\xca".as_slice()),
+        ("fake-macho-fat32", b"\xca\xfe\xba\xbe".as_slice()),
+        ("fake-macho-fat32-reverse", b"\xbe\xba\xfe\xca".as_slice()),
         ("fake-pe", b"MZ".as_slice()),
         ("fake-wasm", b"\0asm".as_slice()),
         ("Makefile", b"inert fixture data\n".as_slice()),
@@ -115,8 +127,30 @@ fn executable_skill_classifier_reports_content_and_metadata_reasons() {
         vec!["shebang header on first line".to_string()]
     );
     assert_eq!(reasons("fake-elf"), vec!["ELF magic".to_string()]);
-    assert_eq!(reasons("fake-macho"), vec!["Mach-O magic".to_string()]);
-    assert_eq!(reasons("fake-pe"), vec!["PE magic".to_string()]);
+    assert_eq!(
+        reasons("fake-macho"),
+        vec!["Mach-O native binary magic".to_string()]
+    );
+    assert_eq!(
+        reasons("fake-macho-fat64"),
+        vec!["Mach-O 64-bit universal signature (CAFEBABF)".to_string()]
+    );
+    assert_eq!(
+        reasons("fake-macho-fat64-reverse"),
+        vec!["Mach-O 64-bit universal signature (reverse CAFEBABF)".to_string()]
+    );
+    assert_eq!(
+        reasons("fake-macho-fat32"),
+        vec!["CAFEBABE signature (Mach-O universal or Java class)".to_string()]
+    );
+    assert_eq!(
+        reasons("fake-macho-fat32-reverse"),
+        vec!["Mach-O universal binary signature (reverse CAFEBABE)".to_string()]
+    );
+    assert_eq!(
+        reasons("fake-pe"),
+        vec!["DOS/PE signature (MZ)".to_string()]
+    );
     assert_eq!(reasons("fake-wasm"), vec!["WebAssembly magic".to_string()]);
     assert_eq!(reasons("Makefile"), vec!["Makefile filename".to_string()]);
     for name in [
@@ -407,6 +441,12 @@ fn skills_install_from_folder_zip_and_git_and_version() {
     let store = Store::open(&paths.db_file()).unwrap();
     let src = paths.data_dir.join("src/report-writer");
     write_skill(&src, "report-writer", "Step 1: read the sheet.");
+    #[cfg(unix)]
+    {
+        let mode_file = src.join("folder-mode.txt");
+        std::fs::write(&mode_file, b"inert permission fixture\n").unwrap();
+        mark_inert_file_executable(&mode_file);
+    }
 
     let v1 = install(&paths, &store, src.to_str().unwrap(), None, None, "user").unwrap();
     assert_eq!(
@@ -415,6 +455,24 @@ fn skills_install_from_folder_zip_and_git_and_version() {
         "installed disabled"
     );
     assert_eq!(v1.description, "Turn spreadsheets into tidy reports.");
+    #[cfg(unix)]
+    {
+        assert!(v1.script_flags.iter().any(|flag| {
+            flag.path == "folder-mode.txt"
+                && flag
+                    .reasons
+                    .iter()
+                    .any(|reason| reason == "executable permission bits")
+        }));
+        let installed = paths
+            .data_dir
+            .join("skills/report-writer/v1/folder-mode.txt");
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            std::fs::metadata(installed).unwrap().permissions().mode() & 0o111,
+            0
+        );
+    }
     store.set_skill_enabled("report-writer", true).unwrap();
     assert_eq!(
         read_file(&store, "report-writer", "reference.md").unwrap(),
@@ -485,6 +543,12 @@ fn skills_install_from_folder_zip_and_git_and_version() {
         "nested-skill",
         "From a nested directory.",
     );
+    #[cfg(unix)]
+    {
+        let mode_file = repo.join("skills/git-skill/git-mode.txt");
+        std::fs::write(&mode_file, b"inert permission fixture\n").unwrap();
+        mark_inert_file_executable(&mode_file);
+    }
     let git = |args: &[&str], dir: &std::path::Path| {
         let output = std::process::Command::new("git")
             .args(args)
@@ -547,6 +611,22 @@ fn skills_install_from_folder_zip_and_git_and_version() {
     assert_eq!(g.name, "git-skill");
     assert_eq!(g.source, source);
     assert_eq!((g.version, g.enabled, g.has_scripts), (1, false, true));
+    #[cfg(unix)]
+    {
+        assert!(g.script_flags.iter().any(|flag| {
+            flag.path == "git-mode.txt"
+                && flag
+                    .reasons
+                    .iter()
+                    .any(|reason| reason == "executable permission bits")
+        }));
+        let installed = paths.data_dir.join("skills/git-skill/v1/git-mode.txt");
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            std::fs::metadata(installed).unwrap().permissions().mode() & 0o111,
+            0
+        );
+    }
     assert_eq!(
         read_file(&store, "git-skill", "reference.md").unwrap(),
         "extra notes"
@@ -1110,13 +1190,17 @@ fn write_zip(path: &std::path::Path, entries: &[(String, Vec<u8>)]) {
     w.finish().unwrap();
 }
 
-#[cfg(unix)]
 #[test]
-fn zip_executable_permissions_are_retained_for_skill_review() {
+fn zip_executable_metadata_is_flagged_without_changing_file_permissions() {
     use std::io::Write;
     let (_fixture, paths) = temp_paths("zip-executable-mode");
     let archive = paths.data_dir.join("inert.zip");
     let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+    let skill_options = zip::write::SimpleFileOptions::default();
+    writer.start_file("SKILL.md", skill_options).unwrap();
+    writer
+        .write_all(b"---\nname: zip-evidence\ndescription: inert fixture\n---\n\nInert.\n")
+        .unwrap();
     let options = zip::write::SimpleFileOptions::default().unix_permissions(0o700);
     writer.start_file("metadata.txt", options).unwrap();
     writer.write_all(b"inert fixture data\n").unwrap();
@@ -1126,13 +1210,56 @@ fn zip_executable_permissions_are_retained_for_skill_review() {
     std::fs::create_dir_all(&extracted).unwrap();
     formless_core::skills::extract_zip(&archive, &extracted).unwrap();
     let files = formless_core::skills::files(&extracted).unwrap();
-    let flags = script_flags(&extracted, &files).unwrap();
-    assert_eq!(flags.len(), 1);
-    assert_eq!(flags[0].path, "metadata.txt");
+    assert!(script_flags(&extracted, &files).unwrap().is_empty());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(extracted.join("metadata.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+    }
+
+    let store = Store::open(&paths.db_file()).unwrap();
+    let info = install(
+        &paths,
+        &store,
+        archive.to_str().unwrap(),
+        None,
+        None,
+        "user",
+    )
+    .unwrap();
+    let zip_flag = info
+        .script_flags
+        .iter()
+        .find(|flag| flag.path == "metadata.txt")
+        .unwrap();
     assert_eq!(
-        flags[0].reasons,
-        vec!["executable permission bits".to_string()]
+        zip_flag.reasons,
+        vec!["executable permission bits in ZIP metadata".to_string()]
     );
+    let installed = paths.data_dir.join("skills/zip-evidence/v1");
+    let installed_files = formless_core::skills::files(&installed).unwrap();
+    assert!(script_flags(&installed, &installed_files)
+        .unwrap()
+        .contains(zip_flag));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(installed.join("metadata.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+    }
 }
 
 /// Archives are extracted in-process with caps enforced while writing:

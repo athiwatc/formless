@@ -2840,8 +2840,11 @@ Tools fill capability gaps; skills say how to use them well.
   (`GetSkill`, `formless skills show`) and enables it. Files are flagged when
   their extension or name indicates a script, their first line has a shebang,
   executable permission bits are set, or their content has ELF, Mach-O, PE or
-  WebAssembly magic; each flagged file shows the reason. These conservative
-  signals are not proof that other files are safe.
+  WebAssembly magic; each flagged file shows the reason. ZIP Unix-mode execute
+  bits are retained as review evidence only and are never applied to extracted
+  file permissions. The `CAFEBABE` prefix can identify either a Mach-O universal
+  binary or a Java class, and the `MZ` prefix is a DOS/PE signature, not proof of
+  a PE file. These conservative signals are not proof that other files are safe.
 - **Source selection:** existing local folders always copy working files,
   even when their name ends in `.git`; use an explicit `file://` URL to clone
   a local repository. Existing local ZIP files are extracted. Git URL schemes

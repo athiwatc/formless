@@ -300,14 +300,15 @@ pub fn script_flags(
     dir: &Path,
     files: &[String],
 ) -> Result<Vec<formless_protocol::SkillScriptFlag>> {
-    use std::io::Read;
-
     const EXTENSIONS: &[&str] = &[
         "py", "sh", "bash", "zsh", "fish", "csh", "ksh", "js", "mjs", "cjs", "jsx", "ts", "tsx",
         "rb", "pl", "pm", "php", "lua", "ps1", "psm1", "bat", "cmd", "vbs", "vbe", "tcl", "r",
         "groovy", "exe", "wasm", "jar",
     ];
 
+    let zip_executable_files = read_zip_executable_metadata(dir)?
+        .into_iter()
+        .collect::<std::collections::HashSet<_>>();
     let mut flags = Vec::new();
     for rel in files {
         let path = Path::new(rel);
@@ -337,7 +338,7 @@ pub fn script_flags(
         #[cfg(unix)]
         let metadata = std::fs::metadata(&file)?;
         let mut magic = [0u8; 4];
-        let n = std::fs::File::open(&file)?.read(&mut magic)?;
+        let n = read_prefix(&mut std::fs::File::open(&file)?, &mut magic)?;
         let magic = &magic[..n];
         if magic.starts_with(b"#!") {
             reasons.push("shebang header on first line".into());
@@ -349,6 +350,9 @@ pub fn script_flags(
                 reasons.push("executable permission bits".into());
             }
         }
+        if zip_executable_files.contains(rel) {
+            reasons.push("executable permission bits in ZIP metadata".into());
+        }
         let binary_reason = if magic.starts_with(b"\x7fELF") {
             Some("ELF magic")
         } else if matches!(
@@ -357,12 +361,18 @@ pub fn script_flags(
                 | [0xce, 0xfa, 0xed, 0xfe]
                 | [0xfe, 0xed, 0xfa, 0xcf]
                 | [0xcf, 0xfa, 0xed, 0xfe]
-                | [0xca, 0xfe, 0xba, 0xbe]
-                | [0xbe, 0xba, 0xfe, 0xca]
         ) {
-            Some("Mach-O magic")
+            Some("Mach-O native binary magic")
+        } else if magic == b"\xca\xfe\xba\xbe" {
+            Some("CAFEBABE signature (Mach-O universal or Java class)")
+        } else if magic == b"\xbe\xba\xfe\xca" {
+            Some("Mach-O universal binary signature (reverse CAFEBABE)")
+        } else if magic == b"\xca\xfe\xba\xbf" {
+            Some("Mach-O 64-bit universal signature (CAFEBABF)")
+        } else if magic == b"\xbf\xba\xfe\xca" {
+            Some("Mach-O 64-bit universal signature (reverse CAFEBABF)")
         } else if magic.starts_with(b"MZ") {
-            Some("PE magic")
+            Some("DOS/PE signature (MZ)")
         } else if magic.starts_with(b"\0asm") {
             Some("WebAssembly magic")
         } else {
@@ -379,6 +389,50 @@ pub fn script_flags(
         }
     }
     Ok(flags)
+}
+
+fn read_prefix(reader: &mut impl std::io::Read, prefix: &mut [u8]) -> std::io::Result<usize> {
+    let mut filled = 0;
+    while filled < prefix.len() {
+        match reader.read(&mut prefix[filled..]) {
+            Ok(0) => break,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(filled)
+}
+
+fn zip_executable_metadata_path(skill_dir: &Path) -> PathBuf {
+    let version = skill_dir
+        .file_name()
+        .map(|name| name.to_string_lossy())
+        .unwrap_or_default();
+    skill_dir.with_file_name(format!(".{version}.formless-zip-executable-metadata.json"))
+}
+
+fn read_zip_executable_metadata(skill_dir: &Path) -> Result<Vec<String>> {
+    let metadata_path = zip_executable_metadata_path(skill_dir);
+    match std::fs::read(metadata_path) {
+        Ok(bytes) => Ok(serde_json::from_slice(&bytes)?),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn write_zip_executable_metadata(skill_dir: &Path, files: &[String]) -> Result<()> {
+    let metadata_path = zip_executable_metadata_path(skill_dir);
+    if files.is_empty() {
+        match std::fs::remove_file(metadata_path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    } else {
+        std::fs::write(metadata_path, serde_json::to_vec(files)?)?;
+        Ok(())
+    }
 }
 
 /// What the agent is told about flagged Skill files (SPEC §7.10): they are
@@ -465,6 +519,10 @@ fn run(cmd: &mut std::process::Command, what: &str) -> Result<()> {
 /// would land outside `dest` (absolute, `..`) and links are refused by
 /// name (#856).
 pub fn extract_zip(archive: &Path, dest: &Path) -> Result<u64> {
+    extract_zip_with_exec_metadata(archive, dest).map(|(total, _)| total)
+}
+
+fn extract_zip_with_exec_metadata(archive: &Path, dest: &Path) -> Result<(u64, Vec<String>)> {
     use std::io::Read;
     let file =
         std::fs::File::open(archive).with_context(|| format!("open {}", archive.display()))?;
@@ -476,6 +534,7 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<u64> {
         );
     }
     let mut total = 0u64;
+    let mut zip_executable_files = Vec::new();
     for i in 0..zip.len() {
         let mut entry = zip.by_index(i)?;
         let name = entry
@@ -490,7 +549,7 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<u64> {
         let Some(rel) = entry.enclosed_name().filter(|_| !absolute) else {
             bail!("zip entry '{name}' would be written outside the skill folder");
         };
-        let out = dest.join(rel);
+        let out = dest.join(&rel);
         if entry.is_dir() {
             std::fs::create_dir_all(&out)?;
             continue;
@@ -510,21 +569,18 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<u64> {
                 MAX_BYTES / 1_000_000
             );
         }
-        #[cfg(unix)]
-        if let Some(mode) = entry.unix_mode().filter(|mode| mode & 0o111 != 0) {
-            use std::os::unix::fs::PermissionsExt;
-            let mut permissions = std::fs::metadata(&out)?.permissions();
-            permissions.set_mode(permissions.mode() | (mode & 0o111));
-            std::fs::set_permissions(&out, permissions)?;
+        if entry.unix_mode().is_some_and(|mode| mode & 0o111 != 0) {
+            zip_executable_files.push(rel.to_string_lossy().replace('\\', "/"));
         }
     }
-    Ok(total)
+    zip_executable_files.sort();
+    zip_executable_files.dedup();
+    Ok((total, zip_executable_files))
 }
 
 /// Fetch a source into a temporary directory: a local folder, a git URL
-/// (optionally at `git_ref`), or a `.zip`. Returns the staging dir; on
-/// failure nothing is left behind.
-fn stage(paths: &Paths, source: &str, git_ref: Option<&str>) -> Result<PathBuf> {
+/// (optionally at `git_ref`), or a `.zip`. On failure nothing is left behind.
+fn stage(paths: &Paths, source: &str, git_ref: Option<&str>) -> Result<(PathBuf, Vec<String>)> {
     let staging = paths
         .data_dir
         .join("skills")
@@ -532,7 +588,7 @@ fn stage(paths: &Paths, source: &str, git_ref: Option<&str>) -> Result<PathBuf> 
         .join(uuid::Uuid::new_v4().to_string());
     std::fs::create_dir_all(&staging)?;
     match fetch_into(&staging, source, git_ref) {
-        Ok(()) => Ok(staging),
+        Ok(zip_executable_files) => Ok((staging, zip_executable_files)),
         Err(e) => {
             let _ = std::fs::remove_dir_all(&staging);
             Err(e)
@@ -558,12 +614,13 @@ fn git_source(source: &str) -> Option<std::borrow::Cow<'_, str>> {
         .then_some(std::borrow::Cow::Borrowed(source))
 }
 
-fn fetch_into(staging: &Path, source: &str, git_ref: Option<&str>) -> Result<()> {
+fn fetch_into(staging: &Path, source: &str, git_ref: Option<&str>) -> Result<Vec<String>> {
     let local = Path::new(source);
     if local.is_dir() {
         copy_dir(local, staging)?;
+        Ok(Vec::new())
     } else if source.to_lowercase().ends_with(".zip") && local.is_file() {
-        extract_zip(local, staging)?;
+        extract_zip_with_exec_metadata(local, staging).map(|(_, files)| files)
     } else if let Some(git_source) = git_source(source) {
         let mut git = std::process::Command::new("git");
         git.args(["clone", "--depth", "1"]);
@@ -572,10 +629,10 @@ fn fetch_into(staging: &Path, source: &str, git_ref: Option<&str>) -> Result<()>
         }
         git.arg(git_source.as_ref()).arg(staging);
         run(&mut git, "git clone")?;
+        Ok(Vec::new())
     } else {
         bail!("skill source must be a folder, a .zip or a git URL: {source}");
     }
-    Ok(())
 }
 
 fn source_directory_name(
@@ -617,6 +674,7 @@ pub struct Staged {
     pub meta: SkillMeta,
     pub files: Vec<String>,
     source: String,
+    zip_executable_files: Vec<String>,
 }
 
 impl Drop for Staged {
@@ -642,7 +700,7 @@ fn prepare_inner(
     git_ref: Option<&str>,
     validate_directory_name: bool,
 ) -> Result<Staged> {
-    let staging = stage(paths, source, git_ref)?;
+    let (staging, archive_executable_files) = stage(paths, source, git_ref)?;
     let mut staged = Staged {
         staging: staging.clone(),
         root: staging.clone(),
@@ -653,6 +711,7 @@ fn prepare_inner(
         },
         files: Vec::new(),
         source: source.to_string(),
+        zip_executable_files: Vec::new(),
     };
     if let Some(sub) = subdir.filter(|s| !s.is_empty()) {
         if sub.split(['/', '\\']).any(|p| p == "..") {
@@ -683,6 +742,22 @@ fn prepare_inner(
             }
         }
     }
+    let selected_root = staged.root.strip_prefix(&staging)?.to_path_buf();
+    staged.zip_executable_files = archive_executable_files
+        .into_iter()
+        .filter_map(|path| {
+            let path = Path::new(&path);
+            let relative = if selected_root.as_os_str().is_empty() {
+                path
+            } else {
+                path.strip_prefix(&selected_root).ok()?
+            };
+            (!relative.as_os_str().is_empty())
+                .then(|| relative.to_string_lossy().replace('\\', "/"))
+        })
+        .collect();
+    staged.zip_executable_files.sort();
+    staged.zip_executable_files.dedup();
     staged.files = files(&staged.root)?;
     Ok(staged)
 }
@@ -706,6 +781,7 @@ pub fn commit(
         std::fs::remove_dir_all(&dest)?;
     }
     copy_dir(&staged.root, &dest)?;
+    write_zip_executable_metadata(&dest, &staged.zip_executable_files)?;
     let script_flags = script_flags(&dest, &files(&dest)?)?;
     let mut info = store.add_skill_version(
         &meta.name,
@@ -929,7 +1005,35 @@ pub fn read_file(store: &Store, name: &str, rel: &str) -> Result<String> {
 
 #[cfg(test)]
 mod source_tests {
-    use super::git_source;
+    use super::{git_source, read_prefix};
+    use std::io::Read;
+
+    struct OneByteReader<'a> {
+        bytes: &'a [u8],
+        position: usize,
+    }
+
+    impl Read for OneByteReader<'_> {
+        fn read(&mut self, output: &mut [u8]) -> std::io::Result<usize> {
+            if output.is_empty() || self.position == self.bytes.len() {
+                return Ok(0);
+            }
+            output[0] = self.bytes[self.position];
+            self.position += 1;
+            Ok(1)
+        }
+    }
+
+    #[test]
+    fn prefix_reader_handles_repeated_short_reads() {
+        let mut reader = OneByteReader {
+            bytes: b"\xca\xfe\xba\xbf",
+            position: 0,
+        };
+        let mut prefix = [0; 4];
+        assert_eq!(read_prefix(&mut reader, &mut prefix).unwrap(), 4);
+        assert_eq!(prefix, *b"\xca\xfe\xba\xbf");
+    }
 
     #[test]
     fn recognized_git_uri_schemes_normalize_only_the_scheme() {
