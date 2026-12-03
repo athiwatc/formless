@@ -1613,6 +1613,7 @@ async fn windows_last_background_completion_releases_completed_run_capture_witho
         result: StdMutex::new(None),
         delivered: AtomicBool::new(false),
         abandoned: Arc::new(AtomicBool::new(false)),
+        selection_changed: Arc::new(AtomicBool::new(false)),
         stalled_noted: AtomicBool::new(false),
         activity: Arc::new(AtomicU64::new(epoch_ms())),
         notify: tokio::sync::Notify::new(),
