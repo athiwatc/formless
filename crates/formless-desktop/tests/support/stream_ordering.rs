@@ -370,7 +370,6 @@ async fn exercise_step_handoff(
         .unwrap()
         .iter()
         .all(|event| event["step_id"].as_str() != Some(step.as_str())));
-    drop(client);
     drop(observer);
     let restored = if future_reader {
         Client::start_future_attempts_for_validation(fixture.endpoint.clone())
@@ -386,6 +385,7 @@ async fn exercise_step_handoff(
     until(&restored,"step-restored-client-inventory",|update| {
         matches!(step_inventory(&update),Some(formless_desktop::steps::Inventory::Snapshot(s)) if s.prompts.len()==1 && s.prompts[0].step_id==step)
     }).await;
+    drop(client);
     let mut observer = Observer::connect(&fixture.endpoint, &fixture.session).await;
     let after = snapshot(&mut observer, &fixture.session).await;
     assert_eq!(after["step_mode"], true);

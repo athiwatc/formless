@@ -624,6 +624,14 @@ enum Prompt {
         questions: Vec<Question>,
         answers: Vec<QuestionAnswer>,
     },
+    Step {
+        session_id: String,
+        id: String,
+        tool_name: String,
+        arguments: String,
+        index: usize,
+        count: usize,
+    },
 }
 
 /// Submission and application are distinct: an open prompt may have been
@@ -633,12 +641,18 @@ enum PendingReply {
     Approval(bool),
     Promotion,
     Question,
+    Step,
 }
 #[derive(Default)]
 struct ReplyAcks(HashMap<u64, PendingReply>);
 impl ReplyAcks {
     fn has_room(&self) -> bool {
         self.0.len() < 128
+    }
+    fn has_step(&self) -> bool {
+        self.0
+            .values()
+            .any(|reply| matches!(reply, PendingReply::Step))
     }
     fn insert(&mut self, request: u64, reply: PendingReply) {
         self.0.insert(request, reply);
@@ -655,18 +669,25 @@ impl ReplyAcks {
             PendingReply::Approval(_) => ("Approval decision", "resolved"),
             PendingReply::Promotion => ("Promotion decision", "resolved"),
             PendingReply::Question => ("Answer", "answered"),
+            PendingReply::Step => ("Step decision", "action"),
+        };
+        let accepted = if matches!(reply, PendingReply::Step) {
+            result.and_then(|v| v[field].as_str()).is_some()
+        } else {
+            result.and_then(|v| v[field].as_bool()) == Some(true)
         };
         Some(if !ok {
             format!(
                 "{kind} was not applied: {}",
                 display_text(error.unwrap_or("request failed"))
             )
-        } else if result.and_then(|v| v[field].as_bool()) == Some(true) {
+        } else if accepted {
             match reply {
                 PendingReply::Approval(true) => "Approved.".into(),
                 PendingReply::Approval(false) => "Denied.".into(),
                 PendingReply::Promotion => "Promotion decision accepted.".into(),
                 PendingReply::Question => "Answered.".into(),
+                PendingReply::Step => "Step decision accepted.".into(),
             }
         } else {
             format!("{kind} was not applied: the prompt was already closed, cancelled, or resolved elsewhere.")
@@ -700,8 +721,129 @@ fn remove_resolved_prompt(prompts: &mut VecDeque<Prompt>, ev: &Event) {
         (Prompt::Question { id, .. }, Event::UserQuestionClosed { question_id, .. }) => {
             id == question_id
         }
+        (Prompt::Step { id, .. }, Event::StepResolved { step_id, .. }) => id == step_id,
         _ => false,
     });
+}
+
+fn queue_step_prompt(
+    prompts: &mut VecDeque<Prompt>,
+    session_id: String,
+    id: String,
+    tool_name: String,
+    arguments: String,
+    index: usize,
+    count: usize,
+) -> bool {
+    if prompts
+        .iter()
+        .any(|prompt| matches!(prompt, Prompt::Step { id: existing, .. } if existing == &id))
+    {
+        return false;
+    }
+    prompts.push_back(Prompt::Step {
+        session_id,
+        id,
+        tool_name,
+        arguments,
+        index,
+        count,
+    });
+    true
+}
+
+fn restored_step_text(tool_name: &str, arguments: &str, index: usize, count: usize) -> String {
+    format!(
+        "Restored step {} of {}: Tool {tool_name} arguments (bounded preview): {arguments}. Type Enter or continue, edit <JSON>, skip, or all.",
+        index + 1,
+        count
+    )
+}
+
+fn restore_step_prompts(
+    prompts: &mut VecDeque<Prompt>,
+    session_id: &str,
+    result: &serde_json::Value,
+) -> Vec<String> {
+    prompts.retain(|prompt| {
+        !matches!(prompt, Prompt::Step { session_id: existing, .. } if existing == session_id)
+    });
+    let mut restored = Vec::new();
+    if let Some(steps) = result["pending_steps"]["prompts"].as_array() {
+        for step in steps {
+            if step["session_id"].as_str() != Some(session_id) {
+                continue;
+            }
+            let Some(step_id) = step["step_id"].as_str() else {
+                continue;
+            };
+            let tool_name = step["tool_name"].as_str().unwrap_or("Tool").to_string();
+            let arguments = step["arguments_preview"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let index = step["index"].as_u64().unwrap_or_default() as usize;
+            let count = step["count"].as_u64().unwrap_or_default() as usize;
+            if queue_step_prompt(
+                prompts,
+                session_id.to_string(),
+                step_id.to_string(),
+                tool_name.clone(),
+                arguments.clone(),
+                index,
+                count,
+            ) {
+                restored.push(restored_step_text(&tool_name, &arguments, index, count));
+            }
+        }
+    }
+    restored
+}
+
+fn advance_step_snapshot_revision(revision: &mut u64, event: &Event) {
+    if matches!(
+        event,
+        Event::StepPending { .. } | Event::StepResolved { .. }
+    ) {
+        *revision = revision.wrapping_add(1);
+    }
+}
+
+fn restore_step_snapshot_if_current(
+    prompts: &mut VecDeque<Prompt>,
+    session_id: &str,
+    result: &serde_json::Value,
+    snapshot_revision: u64,
+    current_revision: u64,
+) -> Option<Vec<String>> {
+    (snapshot_revision == current_revision)
+        .then(|| restore_step_prompts(prompts, session_id, result))
+}
+
+fn bypass_pending_prompt(text: &str) -> bool {
+    text == "/stop"
+}
+
+fn parse_step_reply(text: &str) -> Option<(String, Option<String>)> {
+    let text = text.trim();
+    if text.is_empty() || matches!(text, "c" | "continue") {
+        return Some(("continue".into(), None));
+    }
+    let mut parts = text.splitn(2, char::is_whitespace);
+    let command = parts.next()?;
+    let argument = parts.next().unwrap_or_default().trim();
+    match command {
+        "c" | "continue" if argument.is_empty() => Some(("continue".into(), None)),
+        "skip" if argument.is_empty() => Some(("skip".into(), None)),
+        "a" | "all" if argument.is_empty() => Some(("all".into(), None)),
+        "e" | "edit" => {
+            let value: serde_json::Value = serde_json::from_str(argument).ok()?;
+            value
+                .is_object()
+                .then(|| ("edit".into(), Some(argument.into())))
+        }
+        _ => None,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -779,6 +921,9 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
         {
             format!("{}Formless: {}", end_stream(streaming), message.content)
         }
+        Event::MessageAppended { message, .. } if message.role == "system-note" => {
+            format!("{}Note: {}", end_stream(streaming), message.content)
+        }
         // Scripted output is never silently wrong (#1096).
         Event::DeltasDropped { .. } => {
             eprintln!("\n[display fell behind: live text, reasoning or progress updates were skipped; final answers remain in the transcript; recorded usage and tool activity are refreshed when affected]");
@@ -790,6 +935,20 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
         Event::ToolCallFinished { tool_name, ok, .. } => format!(
             "Tool {}: {tool_name}{}.",
             if *ok { "finished" } else { "failed" }, call_label
+        ),
+        Event::StepPending {
+            tool_name,
+            arguments,
+            index,
+            count,
+            ..
+        } => format!(
+            "{}Step {} of {}: approve Tool {} with arguments {}. Type Enter or continue, edit <JSON>, skip, or all.",
+            end_stream(streaming),
+            index + 1,
+            count,
+            display_text(tool_name),
+            display_text(arguments)
         ),
         // A paused Run was already reported by RunPaused.
         Event::RunFinished { status, .. } if status == "paused" => return None,
@@ -997,6 +1156,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
         sessions: Some(vec![session.id.clone()]),
         deltas: true,
         client: Some("TUI (plain)".into()),
+        can_decide_steps: true,
     });
 
     let (line_tx, lines) = mpsc::channel::<String>();
@@ -1015,12 +1175,18 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
     let mut feedback = PlainFeedback::default();
     let mut template_diagnostics = VecDeque::new();
     let mut run_state = RunState::default();
+    let mut step_revision = 0u64;
     let mut snapshots = HashMap::new();
     snapshots.insert(
         client.send(Request::GetSession {
             id: session.id.clone(),
         }),
-        (session.id.clone(), run_state.generation, false),
+        (
+            session.id.clone(),
+            run_state.generation,
+            false,
+            step_revision,
+        ),
     );
     let mut gap_refreshes: HashMap<u64, GapRefresh> = HashMap::new();
     loop {
@@ -1044,7 +1210,9 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     }
                     say(&notice);
                 }
-                if let Some((snapshot_session, generation, explicit)) = snapshots.remove(id) {
+                if let Some((snapshot_session, generation, explicit, snapshot_revision)) =
+                    snapshots.remove(id)
+                {
                     if *ok && snapshot_session == session.id {
                         if let Some(result) = result {
                             for text in run_state.snapshot(generation, result, explicit) {
@@ -1052,6 +1220,30 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                                     println!();
                                 }
                                 say(&text);
+                            }
+                            if let Some(restored) = restore_step_snapshot_if_current(
+                                &mut prompts,
+                                &session.id,
+                                result,
+                                snapshot_revision,
+                                step_revision,
+                            ) {
+                                for text in restored {
+                                    say(&text);
+                                }
+                            } else {
+                                let request = client.send(Request::GetSession {
+                                    id: session.id.clone(),
+                                });
+                                snapshots.insert(
+                                    request,
+                                    (
+                                        session.id.clone(),
+                                        run_state.generation,
+                                        explicit,
+                                        step_revision,
+                                    ),
+                                );
                             }
                         }
                     }
@@ -1085,6 +1277,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             if !run_state.accept(&ev) {
                 continue;
             }
+            advance_step_snapshot_revision(&mut step_revision, &ev);
             for (kind, request) in gap_requests(&ev) {
                 if !gap_refreshes.values().any(|pending| *pending == kind) {
                     gap_refreshes.insert(client.send(request), kind);
@@ -1136,6 +1329,25 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                         answers: Vec::new(),
                     });
                 }
+                Event::StepPending {
+                    session_id,
+                    step_id,
+                    tool_name,
+                    arguments,
+                    index,
+                    count,
+                    ..
+                } => {
+                    queue_step_prompt(
+                        &mut prompts,
+                        session_id,
+                        step_id,
+                        tool_name,
+                        arguments,
+                        index,
+                        count,
+                    );
+                }
                 _ => {}
             }
         }
@@ -1145,81 +1357,101 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             Err(mpsc::RecvTimeoutError::Disconnected) => break,
         };
         let text = line.trim().to_string();
-        // A waiting approval or question takes the next line.
-        if let Some(p) = prompts.front_mut() {
-            match p {
-                Prompt::Approval { id, promotion } => {
-                    let choice = text.to_lowercase();
-                    let (approved, scope) = match choice.as_str() {
-                        "y" | "yes" => (true, ApprovalScope::Always),
-                        "o" | "once" if !*promotion => (true, ApprovalScope::Once),
-                        "s" | "session" if !*promotion => (true, ApprovalScope::Session),
-                        "h" | "hour" if !*promotion => (true, ApprovalScope::Hour),
-                        "n" | "no" => (false, ApprovalScope::Always),
-                        _ => {
-                            say("Please type y, o, s, h or n.");
+        // A waiting prompt takes the next line; /stop always
+        // reaches the Run control below.
+        if !bypass_pending_prompt(&text) {
+            if let Some(p) = prompts.front_mut() {
+                match p {
+                    Prompt::Step { id, .. } => {
+                        if reply_acks.has_step() {
+                            say("A step decision is still awaiting daemon confirmation.");
                             continue;
                         }
-                    };
-                    if !reply_acks.has_room() {
-                        say("Too many prompt replies await confirmation; wait before replying again.");
-                        continue;
-                    }
-                    let request = if *promotion {
-                        client.send(Request::PromotionDecision {
-                            promotion_id: id.clone(),
-                            approved,
-                        })
-                    } else {
-                        client.send(Request::ApprovalDecision {
-                            remember_denial: Default::default(),
-                            paths: Default::default(),
-                            approval_id: id.clone(),
-                            approved,
-                            scope,
-                        })
-                    };
-                    reply_acks.insert(
-                        request,
-                        if *promotion {
-                            PendingReply::Promotion
-                        } else {
-                            PendingReply::Approval(approved)
-                        },
-                    );
-                    say("Decision sent; awaiting daemon confirmation.");
-                    prompts.pop_front();
-                }
-                Prompt::Question {
-                    id,
-                    questions,
-                    answers,
-                } => {
-                    if answers.len() + 1 == questions.len() && !reply_acks.has_room() {
-                        say("Too many prompt replies await confirmation; wait before replying again.");
-                        continue;
-                    }
-                    let answer = questions[answers.len()].parse_reply(&text);
-                    answers.push(answer);
-                    if answers.len() < questions.len() {
-                        say(&question_text(
-                            &questions[answers.len()],
-                            answers.len() + 1,
-                            questions.len(),
-                        ));
-                    } else {
-                        let request = client.send(Request::AnswerQuestion {
-                            question_id: id.clone(),
-                            answer: QuestionAnswer::summary_of(answers),
-                            answers: std::mem::take(answers),
+                        let Some((action, arguments)) = parse_step_reply(&text) else {
+                            say("For a step, press Enter or type continue, edit <JSON>, skip, or all.");
+                            continue;
+                        };
+                        let request = client.send(Request::StepDecision {
+                            step_id: id.clone(),
+                            action,
+                            arguments,
                         });
-                        reply_acks.insert(request, PendingReply::Question);
-                        say("Answer sent; awaiting daemon confirmation.");
+                        reply_acks.insert(request, PendingReply::Step);
+                        say("Step decision sent; awaiting daemon confirmation.");
+                    }
+                    Prompt::Approval { id, promotion } => {
+                        let choice = text.to_lowercase();
+                        let (approved, scope) = match choice.as_str() {
+                            "y" | "yes" => (true, ApprovalScope::Always),
+                            "o" | "once" if !*promotion => (true, ApprovalScope::Once),
+                            "s" | "session" if !*promotion => (true, ApprovalScope::Session),
+                            "h" | "hour" if !*promotion => (true, ApprovalScope::Hour),
+                            "n" | "no" => (false, ApprovalScope::Always),
+                            _ => {
+                                say("Please type y, o, s, h or n.");
+                                continue;
+                            }
+                        };
+                        if !reply_acks.has_room() {
+                            say("Too many prompt replies await confirmation; wait before replying again.");
+                            continue;
+                        }
+                        let request = if *promotion {
+                            client.send(Request::PromotionDecision {
+                                promotion_id: id.clone(),
+                                approved,
+                            })
+                        } else {
+                            client.send(Request::ApprovalDecision {
+                                remember_denial: Default::default(),
+                                paths: Default::default(),
+                                approval_id: id.clone(),
+                                approved,
+                                scope,
+                            })
+                        };
+                        reply_acks.insert(
+                            request,
+                            if *promotion {
+                                PendingReply::Promotion
+                            } else {
+                                PendingReply::Approval(approved)
+                            },
+                        );
+                        say("Decision sent; awaiting daemon confirmation.");
                         prompts.pop_front();
                     }
+                    Prompt::Question {
+                        id,
+                        questions,
+                        answers,
+                    } => {
+                        if answers.len() + 1 == questions.len() && !reply_acks.has_room() {
+                            say("Too many prompt replies await confirmation; wait before replying again.");
+                            continue;
+                        }
+                        let answer = questions[answers.len()].parse_reply(&text);
+                        answers.push(answer);
+                        if answers.len() < questions.len() {
+                            say(&question_text(
+                                &questions[answers.len()],
+                                answers.len() + 1,
+                                questions.len(),
+                            ));
+                        } else {
+                            let request = client.send(Request::AnswerQuestion {
+                                question_id: id.clone(),
+                                answer: QuestionAnswer::summary_of(answers),
+                                answers: std::mem::take(answers),
+                            });
+                            reply_acks.insert(request, PendingReply::Question);
+                            say("Answer sent; awaiting daemon confirmation.");
+                            prompts.pop_front();
+                        }
+                    }
                 }
+                continue;
             }
-            continue;
         }
         let templates = templates::load(&paths, &session);
         for note in crate::user_commands_ui::diagnostic_notes(&templates, &mut template_diagnostics)
@@ -1297,7 +1529,12 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     client.send(Request::GetSession {
                         id: session.id.clone(),
                     }),
-                    (session.id.clone(), run_state.generation, true),
+                    (
+                        session.id.clone(),
+                        run_state.generation,
+                        true,
+                        step_revision,
+                    ),
                 );
             }
             "/stop" => {
@@ -1309,19 +1546,27 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 let s: SessionInfo = serde_json::from_value(wait(
                     client.send(Request::CreateSession { name: None }),
                 )?)?;
+                step_revision = step_revision.wrapping_add(1);
                 session = s;
                 run_state = RunState::default();
                 feedback = PlainFeedback::default();
+                prompts.retain(|prompt| !matches!(prompt, Prompt::Step { .. }));
                 client.send(Request::Subscribe {
                     sessions: Some(vec![session.id.clone()]),
                     deltas: true,
                     client: Some("TUI (plain)".into()),
+                    can_decide_steps: true,
                 });
                 snapshots.insert(
                     client.send(Request::GetSession {
                         id: session.id.clone(),
                     }),
-                    (session.id.clone(), run_state.generation, false),
+                    (
+                        session.id.clone(),
+                        run_state.generation,
+                        false,
+                        step_revision,
+                    ),
                 );
                 say(&format!("New Session: {}.", session.name));
             }
@@ -1345,19 +1590,27 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     .and_then(|n| list.get(n.wrapping_sub(1)))
                 {
                     Some(s) => {
+                        step_revision = step_revision.wrapping_add(1);
                         session = s.clone();
                         run_state = RunState::default();
                         feedback = PlainFeedback::default();
+                        prompts.retain(|prompt| !matches!(prompt, Prompt::Step { .. }));
                         client.send(Request::Subscribe {
                             sessions: Some(vec![session.id.clone()]),
                             deltas: true,
                             client: Some("TUI (plain)".into()),
+                            can_decide_steps: true,
                         });
                         snapshots.insert(
                             client.send(Request::GetSession {
                                 id: session.id.clone(),
                             }),
-                            (session.id.clone(), run_state.generation, false),
+                            (
+                                session.id.clone(),
+                                run_state.generation,
+                                false,
+                                step_revision,
+                            ),
                         );
                         say(&format!("Switched to {}.", session.name));
                     }
@@ -1840,6 +2093,120 @@ mod tests {
             question_text(&q, 1, 2),
             "Question 1 of 2: Which db?\n  1. Postgres, relational\nType an option number or your own answer."
         );
+    }
+
+    #[test]
+    fn pending_steps_restore_for_the_selected_session_and_accept_plain_replies() {
+        let mut prompts = VecDeque::from([Prompt::Approval {
+            id: "approval".into(),
+            promotion: false,
+        }]);
+        let result = serde_json::json!({
+            "pending_steps": {"prompts": [
+                {
+                    "session_id": "other",
+                    "step_id": "other-step",
+                    "tool_name": "ignored",
+                    "arguments_preview": "{}",
+                    "index": 0,
+                    "count": 1
+                },
+                {
+                    "session_id": "selected",
+                    "step_id": "step-1",
+                    "tool_name": "fetch",
+                    "arguments_preview": "{\"query\":",
+                    "index": 1,
+                    "count": 3
+                }
+            ]}
+        });
+
+        let notices = restore_step_prompts(&mut prompts, "selected", &result);
+        assert_eq!(notices.len(), 1);
+        assert!(notices[0].contains("bounded preview"));
+        assert!(matches!(prompts.front(), Some(Prompt::Approval { .. })));
+        assert!(matches!(
+            prompts.back(),
+            Some(Prompt::Step {
+                session_id,
+                id,
+                tool_name,
+                arguments,
+                index: 1,
+                count: 3
+            }) if session_id == "selected"
+                && id == "step-1"
+                && tool_name == "fetch"
+                && arguments == "{\"query\":"
+        ));
+        assert_eq!(parse_step_reply(""), Some(("continue".into(), None)));
+        assert_eq!(parse_step_reply("s"), None);
+        assert_eq!(parse_step_reply("skip"), Some(("skip".into(), None)));
+        assert_eq!(parse_step_reply("a"), Some(("all".into(), None)));
+        assert_eq!(
+            parse_step_reply("e {\"query\":\"full\"}"),
+            Some(("edit".into(), Some("{\"query\":\"full\"}".into())))
+        );
+        assert_eq!(parse_step_reply("e []"), None);
+        assert_eq!(parse_step_reply("unknown"), None);
+        assert!(bypass_pending_prompt("/stop"));
+        assert!(!bypass_pending_prompt("skip"));
+    }
+
+    #[test]
+    fn resolved_step_fences_stale_get_session_snapshot() {
+        let mut prompts = VecDeque::from([Prompt::Step {
+            session_id: "selected".into(),
+            id: "step-1".into(),
+            tool_name: "fetch".into(),
+            arguments: "{}".into(),
+            index: 0,
+            count: 1,
+        }]);
+        let snapshot = serde_json::json!({
+            "pending_steps": { "prompts": [{
+                "session_id": "selected",
+                "step_id": "step-1",
+                "tool_name": "fetch",
+                "arguments_preview": "{}",
+                "index": 0,
+                "count": 1
+            }] }
+        });
+        let mut revision = 0;
+        let snapshot_revision = revision;
+        let resolved = Event::StepResolved {
+            session_id: "selected".into(),
+            step_id: "step-1".into(),
+        };
+        advance_step_snapshot_revision(&mut revision, &resolved);
+        remove_resolved_prompt(&mut prompts, &resolved);
+
+        assert!(restore_step_snapshot_if_current(
+            &mut prompts,
+            "selected",
+            &snapshot,
+            snapshot_revision,
+            revision
+        )
+        .is_none());
+        assert!(prompts.is_empty());
+    }
+
+    #[test]
+    fn step_pending_text_escapes_terminal_controls() {
+        let event = Event::StepPending {
+            session_id: "s".into(),
+            run_id: "r".into(),
+            step_id: "step".into(),
+            tool_name: "bad\u{1b}[31m".into(),
+            arguments: "{\"x\":\"\u{1b}[2J\"}".into(),
+            index: 0,
+            count: 1,
+        };
+        let text = format_event(&event, &mut false, "").unwrap();
+        assert!(!text.contains('\u{1b}'));
     }
 }
 

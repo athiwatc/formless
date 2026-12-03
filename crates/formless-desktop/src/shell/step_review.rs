@@ -31,11 +31,8 @@ impl Shell {
         let crate::steps::Inventory::Snapshot(snapshot) = &self.client_steps else {
             return None;
         };
-        if snapshot.more || snapshot.prompts.len() != 1 {
-            return None;
-        }
-        let prompt = &snapshot.prompts[0];
-        if !model::complete(prompt) {
+        let prompt = snapshot.prompts.first()?;
+        if !model::decision_ready(prompt) {
             return None;
         }
         let client = self.client.as_ref()?;
@@ -360,15 +357,17 @@ impl Shell {
         let enabled = self.step_review_current(panel)
             && !self.client.as_ref().unwrap().step_status().blocked()
             && !matches!(self.client.as_ref().unwrap().step_status(),Status::Finished{action,outcome:model::Outcome::Accepted} if action.prompt.step_id==panel.prompt.step_id);
+        let complete_prompt = model::complete(&panel.prompt);
         let status=match &panel.observed {Status::Idle=>"No decision has been queued.",Status::Reserved(_)=>"Revalidating this exact prompt; decision not yet written.",Status::Sent(_)=>"Decision may have been written; waiting for its receipt. Do not retry.",Status::Finished{outcome:model::Outcome::Accepted,..}=>"Decision accepted by the daemon. This is not proof of Tool execution or success; normal security approvals still apply.",Status::Finished{outcome:model::Outcome::Rejected(e),..}=>e,Status::Finished{outcome:model::Outcome::Unknown,..}=>"Decision outcome unknown. It may already have applied. Native Step decisions are blocked for this client; inspect Formless TUI. No retry was sent."};
         let mut body=v_flex().id("step-review-body").test_support().flex_1().min_h_0().overflow_y_scroll().track_scroll(&panel.scroll).gap_2()
             .child(readable("step-review-identity",format!("Session {}\nRun {}\nStep {}\nTool {} · call {} of {}",panel.prompt.session_id,panel.prompt.run_id,panel.prompt.step_id,panel.prompt.tool_name,panel.prompt.index+1,panel.prompt.count)))
-            .child(readable("step-review-scope","Review the complete original arguments below. Step decisions do not grant security approval. Continue uses the original arguments; Edit and continue uses your JSON object. Step off continues this call and disables Step pauses for this Session until enabled again. No decision is retried after connection loss."))
+            .child(readable("step-review-scope","Step decisions do not grant security approval. Continue uses the original arguments; Edit and continue uses your JSON object. Step off continues this call and disables Step pauses for this Session until enabled again. No decision is retried after connection loss."))
             .child(readable("step-original-arguments",panel.prompt.arguments_preview.clone()).text_sm())
+            .when(!complete_prompt, |body| body.child(readable("step-truncated-preview","This bounded preview is not the complete original arguments. Continue, skip, or Step off; editing is unavailable.")))
             .child(div().id("step-copy-anchor").test_support().anchor_scroll(Some(panel.controls[0].1.clone())).child(Button::new("step-copy-original").track_focus(&panel.controls[0].0).label("Copy original").disabled(!self.step_review_current(panel)).on_click(cx.listener(|this,_,_,cx|{if let Some(panel)=&this.step_panel{if this.step_review_current(panel){cx.write_to_clipboard(ClipboardItem::new_string(panel.prompt.arguments_preview.clone()));}}}))))
             .child(div().id("step-copy-edited-anchor").test_support().anchor_scroll(Some(panel.controls[1].1.clone())).child(Button::new("step-copy-edited").track_focus(&panel.controls[1].0).label("Copy edited").on_click(cx.listener(|this,_,_,cx|{if let Some(panel)=&this.step_panel{if this.client.as_ref().is_some_and(|c|c.instance()==panel.instance){cx.write_to_clipboard(ClipboardItem::new_string(panel.input.read(cx).value().to_string()));}}}))))
             .child(readable("step-edit-label","Edited arguments · JSON object · 4 KiB limit"))
-            .child(div().id("step-input-anchor").test_support().anchor_scroll(Some(panel.input_anchor.clone())).child(Textarea::new(&panel.input).aria_label("Edited Step arguments").disabled(!enabled).w_full().on_paste(move|item,_,cx|{if item.text().is_some_and(|s|s.len()>STEP_PREVIEW_BYTES){if let Some(shell)=weak.upgrade(){shell.update(cx,|this,cx|{if let Some(panel)=&mut this.step_panel{panel.notice=Some("Paste not added: edited arguments are limited to 4 KiB.".into());cx.notify();}});}true}else{false}})));
+            .child(div().id("step-input-anchor").test_support().anchor_scroll(Some(panel.input_anchor.clone())).child(Textarea::new(&panel.input).aria_label("Edited Step arguments").disabled(!enabled || !complete_prompt).w_full().on_paste(move|item,_,cx|{if item.text().is_some_and(|s|s.len()>STEP_PREVIEW_BYTES){if let Some(shell)=weak.upgrade(){shell.update(cx,|this,cx|{if let Some(panel)=&mut this.step_panel{panel.notice=Some("Paste not added: edited arguments are limited to 4 KiB.".into());cx.notify();}});}true}else{false}})));
         for (index, (id, label, choice)) in [
             ("step-continue", "Continue original", Some(Choice::Continue)),
             ("step-skip", "Skip this call", Some(Choice::Skip)),
@@ -381,7 +380,7 @@ impl Shell {
             let button = Button::new(id)
                 .track_focus(&panel.controls[index + 2].0)
                 .label(label)
-                .disabled(!enabled)
+                .disabled(!enabled || (id == "step-edit" && !complete_prompt))
                 .on_click(cx.listener(move |this, _, window, cx| {
                     if let Some(choice) = &choice {
                         this.submit_step_review(choice.clone(), window, cx);

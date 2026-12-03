@@ -849,6 +849,7 @@ struct EventFilter {
     main_chat_backend: bool,
     /// What the client calls itself, shown to the others on its Sessions.
     label: Option<String>,
+    can_decide_steps: bool,
 }
 
 impl Default for EventFilter {
@@ -859,6 +860,7 @@ impl Default for EventFilter {
             transcript_attempts: false,
             main_chat_backend: false,
             label: None,
+            can_decide_steps: false,
         }
     }
 }
@@ -1186,6 +1188,14 @@ fn current_client() -> Option<(u64, String)> {
 }
 
 impl EventFilter {
+    fn can_decide_steps_for(&self, session_id: &str) -> bool {
+        self.can_decide_steps
+            && self
+                .sessions
+                .as_ref()
+                .is_none_or(|sessions| sessions.contains(session_id))
+    }
+
     fn wants(&self, ev: &Event) -> bool {
         match ev {
             Event::MainChatBackendChanged { .. } => self.main_chat_backend,
@@ -1957,6 +1967,76 @@ impl Daemon {
         let mut subs = self.subs.locked();
         subs.retain(|sub| !sub.tx.is_closed());
         subs.len()
+    }
+
+    fn resolve_step_waiters(&self, session_id: &str, action: &str) {
+        let waiters = {
+            let mut waiters = self.step_waiters.locked();
+            let ids: Vec<_> = waiters
+                .iter()
+                .filter(|(_, waiter)| waiter.prompt.session_id == session_id)
+                .map(|(id, _)| id.clone())
+                .collect();
+            ids.into_iter()
+                .filter_map(|id| waiters.remove(&id))
+                .collect::<Vec<_>>()
+        };
+        for waiter in waiters {
+            let _ = waiter.decision.send((action.into(), None));
+        }
+    }
+
+    fn resolve_unattended_step_waiters(&self) {
+        let mut subs = self.subs.locked();
+        subs.retain(|sub| !sub.tx.is_closed());
+        let mut waiters = self.step_waiters.locked();
+        let ids: Vec<_> = waiters
+            .iter()
+            .filter(|(_, waiter)| {
+                !subs.iter().any(|sub| {
+                    sub.filter
+                        .locked()
+                        .can_decide_steps_for(&waiter.prompt.session_id)
+                })
+            })
+            .map(|(id, _)| id.clone())
+            .collect();
+        let resolved = ids
+            .into_iter()
+            .filter_map(|id| waiters.remove(&id))
+            .collect::<Vec<_>>();
+        drop(waiters);
+        drop(subs);
+        for waiter in resolved {
+            let _ = waiter.decision.send(("orphan_skip".into(), None));
+        }
+    }
+
+    fn note_step_mode_bypass(&self, session_id: &str) {
+        self.record_step_mode_note(
+            session_id,
+            "Step mode was bypassed for this Run because no step-capable client was attached.",
+        );
+    }
+
+    fn note_orphaned_step(&self, session_id: &str) {
+        self.record_step_mode_note(
+            session_id,
+            "A pending step was skipped because no step-capable client remained attached; later Tool calls bypass step pauses while no step-capable client is attached.",
+        );
+    }
+
+    fn record_step_mode_note(&self, session_id: &str, note: &str) {
+        match self.with_store(|store| store.append_message(session_id, "system-note", note)) {
+            Ok(message) => self.broadcast(Event::MessageAppended {
+                session_id: session_id.to_string(),
+                message,
+            }),
+            Err(_) => self.broadcast(Event::Note {
+                session_id: Some(session_id.to_string()),
+                text: note.to_string(),
+            }),
+        }
     }
 
     /// Current settings. config.toml is parsed again only when its
@@ -6141,6 +6221,10 @@ impl Daemon {
                 } else {
                     set.remove(&session_id);
                 }
+                drop(set);
+                if !on {
+                    self.resolve_step_waiters(&session_id, "all");
+                }
                 Ok(json!({"session_id": session_id, "on": on}))
             }
             Request::DisableStepModeIfIdle { session_id } => {
@@ -8574,6 +8658,7 @@ impl Daemon {
         // until a final text answer (SPEC §5.2). Context is rebuilt from the
         // DB each iteration, so steered messages join at step boundaries.
         let mut reminded_pending = false;
+        let mut unattended_step_note_written = false;
         // Once per step: an answer that refuses for lack of access, before
         // any Tool was used, is sent back with a nudge to build the Tool.
         let mut nudged_refusal = false;
@@ -9153,7 +9238,13 @@ impl Daemon {
             // Step mode (SPEC §5.9): the user sees each call first.
             let mut result = result;
             let skipped = self
-                .step_gate(session_id, run_id, &mut result.tool_calls, cancel)
+                .step_gate(
+                    session_id,
+                    run_id,
+                    &mut result.tool_calls,
+                    cancel,
+                    &mut unattended_step_note_written,
+                )
                 .await?;
             // Persist the assistant tool-call turn, execute calls, persist results.
             let calls_json: Vec<Value> = result
@@ -9256,8 +9347,7 @@ impl Daemon {
                     let started = std::time::Instant::now();
                     let (text, is_error, correction) = if skip {
                         (
-                            "skipped: the user chose not to run this call (step mode). \
-                             Continue without its result, or ask them."
+                            "skipped at the Step gate; this call was not run. Continue without its result."
                                 .to_string(),
                             true,
                             None,
@@ -9637,19 +9727,33 @@ impl Daemon {
         run_id: &str,
         calls: &mut [ToolCall],
         cancel: &CancellationToken,
+        unattended_note_written: &mut bool,
     ) -> Result<std::collections::HashSet<String>> {
         let mut skipped = std::collections::HashSet::new();
         let count = calls.len();
         for (index, tc) in calls.iter_mut().enumerate() {
             let mode_on = self.step_sessions.locked().contains(session_id);
-            if !mode_on || self.subscriber_count() == 0 {
+            if !mode_on {
                 break;
             }
             let (step_id, prompt, rx) = {
-                // Serialize this second mode read and waiter registration with
-                // conditional Step-off without holding mode while taking the subscriber lock.
+                // Serialize waiter registration with Step-off and client detach.
                 let mode = self.step_sessions.locked();
                 if !mode.contains(session_id) {
+                    break;
+                }
+                let mut subs = self.subs.locked();
+                subs.retain(|sub| !sub.tx.is_closed());
+                let can_decide = subs
+                    .iter()
+                    .any(|sub| sub.filter.locked().can_decide_steps_for(session_id));
+                if !can_decide {
+                    drop(subs);
+                    drop(mode);
+                    if !*unattended_note_written {
+                        self.note_step_mode_bypass(session_id);
+                        *unattended_note_written = true;
+                    }
                     break;
                 }
                 let step_id = uuid::Uuid::new_v4().to_string();
@@ -9666,6 +9770,7 @@ impl Daemon {
                 self.step_waiters
                     .locked()
                     .insert(step_id.clone(), step_inventory::Waiter::new(&prompt, tx));
+                drop(subs);
                 (step_id, prompt, rx)
             };
             let waiting = step_inventory::Waiting {
@@ -9683,7 +9788,7 @@ impl Daemon {
                 return Err(anyhow!("interrupted"));
             };
             match action.as_str() {
-                "skip" => {
+                "skip" | "orphan_skip" => {
                     skipped.insert(tc.id.clone());
                 }
                 "edit" => {
@@ -9695,6 +9800,10 @@ impl Daemon {
                     self.step_sessions.locked().remove(session_id);
                 }
                 _ => {}
+            }
+            if action == "orphan_skip" && !*unattended_note_written {
+                self.note_orphaned_step(session_id);
+                *unattended_note_written = true;
             }
         }
         Ok(skipped)
@@ -17684,6 +17793,7 @@ impl Daemon {
                         sessions,
                         deltas,
                         client: label,
+                        can_decide_steps,
                     } = env.request
                     {
                         if relay_memory.is_some()
@@ -17706,12 +17816,14 @@ impl Daemon {
                                 transcript_attempts: false,
                                 main_chat_backend: f.main_chat_backend,
                                 label: label.or(f.label.take()),
+                                can_decide_steps,
                             };
                             before
                         };
                         // Both the Sessions it left and the ones it joined.
                         let now = filter.locked().sessions.clone().unwrap_or_default();
                         self.broadcast_clients(before.union(&now));
+                        self.resolve_unattended_step_waiters();
                         ServerMessage::ok(env.id, json!({"subscribed": true, "conn": conn}))
                     } else if is_control(&env.request) {
                         if let Request::InterruptRun { session_id } = &env.request {
@@ -17807,6 +17919,7 @@ impl Daemon {
         drop(work_tx);
         // Gone from its Sessions: tell the clients still there.
         self.subs.locked().retain(|sub| sub.conn != conn);
+        self.resolve_unattended_step_waiters();
         let left = filter.locked().sessions.take().unwrap_or_default();
         self.broadcast_clients(&left);
         // A kicked client gets nothing more: stop its work now. Otherwise
@@ -20344,6 +20457,7 @@ fn is_control(req: &Request) -> bool {
             | Request::CancelInvocation { .. }
             | Request::AbandonInvocation { .. }
             | Request::ApprovalDecision { .. }
+            | Request::StepDecision { .. }
             | Request::PromotionDecision { .. }
             | Request::AnswerQuestion { .. }
             | Request::HarnessPermissionDecision { .. }

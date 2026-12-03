@@ -56,6 +56,10 @@ async fn delayed_pre_run_status_cannot_restore_paused_controls_over_live_prefix(
                 Request::Ping => {
                     json!({"min_protocol":1,"max_protocol":1,"features":["future_transcript_attempts_v1"]})
                 }
+                Request::Subscribe {
+                    can_decide_steps: true,
+                    ..
+                } => json!({"subscribed":true,"conn":1}),
                 Request::SubscribeTranscriptAttempts { .. } => {
                     json!({"subscribed":true,"mode":"future_attempts_only_v1"})
                 }

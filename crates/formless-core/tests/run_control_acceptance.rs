@@ -59,6 +59,7 @@ impl Client {
                 sessions: None,
                 deltas: true,
                 client: Some("race-acceptance".into()),
+                can_decide_steps: false,
             })
             .await;
         client

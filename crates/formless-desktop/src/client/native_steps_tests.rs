@@ -3,6 +3,24 @@ use crate::step_decision::{self as model, Choice, Outcome, Status};
 use formless_protocol::{PendingStep, PendingSteps};
 use serde_json::json;
 fn setup(choice: Choice) -> (Engine, Arc<model::Ledger>, model::Dispatch) {
+    setup_with_prompt(
+        choice,
+        PendingStep {
+            session_id: "s".into(),
+            run_id: "r".into(),
+            step_id: "p".into(),
+            tool_name: "tool".into(),
+            arguments_preview: "{}".into(),
+            arguments_bytes: 2,
+            index: 0,
+            count: 1,
+        },
+    )
+}
+fn setup_with_prompt(
+    choice: Choice,
+    prompt: PendingStep,
+) -> (Engine, Arc<model::Ledger>, model::Dispatch) {
     let instance = uuid::Uuid::new_v4();
     let mut e = Engine {
         instance,
@@ -21,16 +39,7 @@ fn setup(choice: Choice) -> (Engine, Arc<model::Ledger>, model::Dispatch) {
             generation: 2,
             epoch: 7,
             operation: uuid::Uuid::new_v4(),
-            prompt: PendingStep {
-                session_id: "s".into(),
-                run_id: "r".into(),
-                step_id: "p".into(),
-                tool_name: "tool".into(),
-                arguments_preview: "{}".into(),
-                arguments_bytes: 2,
-                index: 0,
-                count: 1,
-            },
+            prompt,
             choice,
         })
         .unwrap();
@@ -119,6 +128,52 @@ fn changed_foreign_missing_or_truncated_prompt_never_queues_a_decision() {
             }
         ));
     }
+}
+
+#[test]
+fn truncated_preview_can_continue_without_authorizing_an_edit() {
+    let preview = "x".repeat(formless_protocol::STEP_PREVIEW_BYTES);
+    let (mut e, ledger, d) = setup_with_prompt(
+        Choice::Continue,
+        PendingStep {
+            session_id: "s".into(),
+            run_id: "r".into(),
+            step_id: "p".into(),
+            tool_name: "tool".into(),
+            arguments_preview: preview,
+            arguments_bytes: formless_protocol::STEP_PREVIEW_BYTES + 1,
+            index: 0,
+            count: 2,
+        },
+    );
+    let request = e.outgoing.pop_front().unwrap();
+    let mut current = baseline(&d);
+    current["pending_steps"]["prompts"][0]["count"] = json!(2);
+    current["pending_steps"]["more"] = json!(true);
+    current["pending_steps"]["prompts"]
+        .as_array_mut()
+        .unwrap()
+        .push(json!({
+            "session_id": "s",
+            "run_id": "r",
+            "step_id": "next",
+            "tool_name": "tool",
+            "arguments_preview": "{}",
+            "arguments_bytes": 2,
+            "index": 1,
+            "count": 2
+        }));
+    e.receive(ServerMessage::ok(request.id, current)).unwrap();
+    assert!(matches!(
+        e.outgoing.pop_front().map(|request| request.request),
+        Some(Request::StepDecision { action, arguments: None, .. }) if action == "continue"
+    ));
+    assert!(matches!(ledger.status(), Status::Reserved(_)));
+
+    let mut edit = d.action().clone();
+    edit.choice = Choice::Edit("{}".into());
+    assert!(!edit.valid(), "truncated previews are not editable");
+    assert!(Arc::new(model::Ledger::default()).reserve(edit).is_err());
 }
 #[test]
 fn stale_context_and_cancelled_validation_reads_retire_without_a_write() {

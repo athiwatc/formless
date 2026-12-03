@@ -66,6 +66,7 @@ mod tests {
         std::fs::write(global.join("workflow.md"), "Global $ARGUMENTS").unwrap();
         std::fs::write(global.join("help.md"), "---\ndescription: not closed").unwrap();
         std::fs::write(global.join("exit.md"), "---\ndescription: not closed").unwrap();
+        std::fs::write(global.join("stop.md"), "Stop template").unwrap();
         let mut session: SessionInfo = serde_json::from_value(
             serde_json::json!({"id":"s", "name":"Plain", "created_at":"", "updated_at":""}),
         )
@@ -83,7 +84,7 @@ mod tests {
                 Some(format!("{project} a  b"))
             );
             assert_eq!(expand(&snapshot, "/literal").unwrap(), Some("/quit".into()));
-            for builtin in ["/help", "/exit", "/quit", "/switch 1"] {
+            for builtin in ["/help", "/exit", "/quit", "/stop", "/switch 1"] {
                 assert_eq!(expand(&snapshot, builtin).unwrap(), None);
             }
             assert_eq!(expand(&snapshot, "//workflow literal").unwrap(), None);

@@ -303,6 +303,7 @@ async fn future_server_queue_saturation_disconnects_and_recovers_canonically() {
             sessions: Some(vec![fixture.session.clone()]),
             deltas: false,
             client: None,
+            can_decide_steps: false,
         })
         .await;
     let proxy = Proxy::start(&fixture, Fault::ServerRead).await;

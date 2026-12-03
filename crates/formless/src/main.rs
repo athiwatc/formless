@@ -5199,6 +5199,7 @@ fn run_headless(
         sessions: Some(vec![session_id.clone()]),
         deltas: true,
         client: Some("CLI".into()),
+        can_decide_steps: false,
     });
     // Requests on one connection run in order: the folder and model are
     // set and the attachments stored before the message.

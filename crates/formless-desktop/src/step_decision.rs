@@ -33,6 +33,11 @@ impl Choice {
     }
 }
 pub fn complete(prompt: &PendingStep) -> bool {
+    prompt.arguments_bytes == prompt.arguments_preview.len()
+        && prompt.arguments_bytes <= STEP_PREVIEW_BYTES
+        && decision_ready(prompt)
+}
+pub fn decision_ready(prompt: &PendingStep) -> bool {
     if [
         prompt.session_id.len(),
         prompt.run_id.len(),
@@ -44,9 +49,7 @@ pub fn complete(prompt: &PendingStep) -> bool {
     {
         return false;
     }
-    if prompt.arguments_bytes != prompt.arguments_preview.len()
-        || prompt.arguments_bytes > STEP_PREVIEW_BYTES
-    {
+    if prompt.arguments_preview.len() > STEP_PREVIEW_BYTES {
         return false;
     }
     let Ok(value) = serde_json::to_value(PendingSteps {
@@ -72,7 +75,9 @@ pub struct Action {
 }
 impl Action {
     pub fn valid(&self) -> bool {
-        complete(&self.prompt) && self.choice.validate().is_ok()
+        decision_ready(&self.prompt)
+            && self.choice.validate().is_ok()
+            && (!matches!(&self.choice, Choice::Edit(_)) || complete(&self.prompt))
     }
     pub fn request(&self) -> Request {
         Request::StepDecision {
