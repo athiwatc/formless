@@ -243,6 +243,199 @@ async fn terminal_status_write_failure_finishes_run_as_paused() {
     assert_eq!(integrity, "ok");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn storage_full_after_terminal_write_persists_paused_and_remains_resumable() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let root = TestDirectory::new();
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    let reopen_paths = paths.clone();
+    let db_file = paths.db_file();
+    let mut config = Config::default();
+    config.naming.enabled = false;
+    config.save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let (session_id, run_id) = daemon
+        .with_store(|store| {
+            let session = store.create_session(None)?;
+            store.append_message(&session.id, "user", "resume this run")?;
+            let run_id = store.create_run(&session.id)?;
+            Ok((session.id, run_id))
+        })
+        .unwrap();
+
+    let (tx, mut events) = mpsc::channel(32);
+    daemon.subs.locked().push(Subscriber {
+        conn: 1,
+        tx: tx.into(),
+        filter: Arc::new(StdMutex::new(EventFilter::default())),
+        kick: CancellationToken::new(),
+        gaps: BTreeMap::new(),
+    });
+    let (steer_tx, steer_rx) = mpsc::unbounded_channel();
+    let cancel = CancellationToken::new();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    daemon.runs.locked().insert(
+        session_id.clone(),
+        RunCtl {
+            run_id: run_id.clone(),
+            cancel: cancel.clone(),
+            cancel_flag: cancel_flag.clone(),
+            steer_tx,
+            steering: Arc::new(Default::default()),
+            retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
+        },
+    );
+    *daemon.run_step_test.locked() = Some(Box::new(|_| Ok(())));
+
+    let weak = Arc::downgrade(&daemon);
+    let session_for_hook = session_id.clone();
+    let run_for_hook = run_id.clone();
+    let terminal_write_observed = Arc::new(AtomicBool::new(false));
+    let observed = terminal_write_observed.clone();
+    let status_page_count = Arc::new(StdMutex::new(None));
+    let saved_page_count = status_page_count.clone();
+    *daemon.run_terminal_status_recorded_test.locked() = Some(Arc::new(move || {
+        let daemon = weak.upgrade().unwrap();
+        assert_eq!(
+            daemon
+                .with_reader(|store| store.run_status(&run_for_hook))
+                .unwrap()
+                .as_deref(),
+            Some("completed")
+        );
+        let page_count = daemon
+            .with_store(|store| {
+                store.fail_run_status_update_with_full_pages_for_test(&run_for_hook)
+            })
+            .unwrap();
+        *saved_page_count
+            .lock()
+            .unwrap_or_else(|error| error.into_inner()) = Some(page_count);
+        daemon.remember_storage_full(
+            &anyhow::Error::new(crate::storage::StorageFullError),
+            Some((&session_for_hook, &run_for_hook)),
+        );
+        observed.store(true, Ordering::SeqCst);
+    }));
+
+    daemon
+        .clone()
+        .run_loop_inner(
+            session_id.clone(),
+            run_id.clone(),
+            cancel,
+            cancel_flag,
+            steer_rx,
+        )
+        .await;
+
+    assert!(terminal_write_observed.load(Ordering::SeqCst));
+    let page_count = status_page_count
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+        .unwrap();
+    assert!(daemon
+        .storage_full
+        .locked()
+        .as_ref()
+        .is_some_and(|state| state.terminal_pause_runs.contains(&run_id)));
+    assert_eq!(
+        daemon
+            .with_reader(|store| store.run_status(&run_id))
+            .unwrap()
+            .as_deref(),
+        Some("completed"),
+        "the corrective paused write is intentionally forced to fail"
+    );
+    let mut finished_status = None;
+    while let Ok(message) = events.try_recv() {
+        if let ServerMessage::Event(Event::RunFinished {
+            session_id: event_session,
+            run_id: event_run,
+            status,
+        }) = message
+        {
+            if event_session == session_id && event_run == run_id {
+                finished_status = Some(status);
+            }
+        }
+    }
+    assert_eq!(finished_status.as_deref(), Some("paused"));
+
+    let probe_error = daemon.ensure_storage_available().unwrap_err();
+    assert!(crate::storage::is_storage_full_error(&probe_error));
+    assert!(daemon.storage_full.locked().is_some());
+    daemon
+        .with_store(|store| store.restore_run_status_update_after_full_pages_for_test(page_count))
+        .unwrap();
+    assert!(daemon.ensure_storage_available().unwrap());
+    assert!(daemon.storage_full.locked().is_none());
+    drop(daemon);
+
+    let reopened = Store::open(&db_file).unwrap();
+    assert_eq!(
+        reopened.run_status(&run_id).unwrap().as_deref(),
+        Some("paused")
+    );
+    let expected_reason = crate::storage::StorageFullError.to_string();
+    assert_eq!(
+        reopened.run_error(&run_id).unwrap().as_deref(),
+        Some(expected_reason.as_str())
+    );
+    let integrity_conn = rusqlite::Connection::open(&db_file).unwrap();
+    let integrity: String = integrity_conn
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+    drop(integrity_conn);
+    drop(reopened);
+
+    let resumed_daemon = Arc::new(Daemon::new(reopen_paths).unwrap());
+    let (tx, mut resumed_events) = mpsc::channel(32);
+    resumed_daemon.subs.locked().push(Subscriber {
+        conn: 2,
+        tx: tx.into(),
+        filter: Arc::new(StdMutex::new(EventFilter::default())),
+        kick: CancellationToken::new(),
+        gaps: BTreeMap::new(),
+    });
+    *resumed_daemon.run_step_test.locked() = Some(Box::new(|_| Ok(())));
+    assert_eq!(
+        resumed_daemon
+            .handle(Request::ResumeRun {
+                session_id: session_id.clone(),
+            })
+            .await
+            .unwrap(),
+        json!({"started":true})
+    );
+    let resumed_run = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let ServerMessage::Event(Event::RunFinished {
+                session_id: event_session,
+                run_id: event_run,
+                status,
+            }) = resumed_events.recv().await.unwrap()
+            {
+                if event_session == session_id {
+                    assert_ne!(event_run, run_id);
+                    assert_eq!(status, "completed");
+                    break event_run;
+                }
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        resumed_daemon
+            .with_reader(|store| store.run_status(&resumed_run))
+            .unwrap()
+            .as_deref(),
+        Some("completed")
+    );
+}
+
 #[tokio::test]
 async fn storage_recovery_preserves_abandoned_and_completed_runs() {
     let root = TestDirectory::new();

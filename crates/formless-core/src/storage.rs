@@ -3946,7 +3946,12 @@ impl Store {
     pub(crate) fn abandon_resumable_runs(&self, session: &str) -> Result<usize> {
         Ok(self.conn.execute("UPDATE runs SET status='abandoned',updated_at=?2 WHERE session_id=?1 AND status IN ('paused','interrupted')",params![session,now()])?)
     }
-    pub(crate) fn pause_run_for_storage_full(&self, run_id: &str, reason: &str) -> Result<()> {
+    pub(crate) fn pause_run_for_storage_full(
+        &self,
+        run_id: &str,
+        reason: &str,
+        terminal_pause: bool,
+    ) -> Result<()> {
         let status: Option<String> = self
             .conn
             .query_row(
@@ -3955,7 +3960,9 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
-        if matches!(status.as_deref(), Some("running" | "paused")) {
+        if matches!(status.as_deref(), Some("running" | "paused"))
+            || (terminal_pause && status.as_deref() == Some("completed"))
+        {
             self.set_run_error(run_id, reason)?;
             self.set_run_status(run_id, "paused")?;
         }

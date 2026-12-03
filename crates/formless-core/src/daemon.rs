@@ -1522,6 +1522,8 @@ pub struct Daemon {
     #[cfg(test)]
     run_publication_test: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
+    run_terminal_status_recorded_test: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
     run_final_decision_test: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     run_step_test: StdMutex<Option<RunStepTest>>,
@@ -1705,6 +1707,7 @@ struct StorageFullState {
     reason: String,
     affected_runs: HashMap<String, String>,
     notified_runs: std::collections::HashSet<String>,
+    terminal_pause_runs: HashSet<String>,
 }
 
 impl Daemon {
@@ -1840,6 +1843,8 @@ impl Daemon {
             panic_in_finish_tail: AtomicBool::new(false),
             #[cfg(test)]
             run_publication_test: StdMutex::new(None),
+            #[cfg(test)]
+            run_terminal_status_recorded_test: StdMutex::new(None),
             #[cfg(test)]
             run_final_decision_test: StdMutex::new(None),
             #[cfg(test)]
@@ -2633,10 +2638,15 @@ impl Daemon {
                 (
                     session_id.clone(),
                     run.run_id.clone(),
+                    run.steering.clone(),
                     run.cancel.clone(),
                     run.cancel_flag.clone(),
                 )
             })
+            .collect();
+        let active_ids: HashSet<_> = active
+            .iter()
+            .map(|(session_id, run_id, _, _, _)| (session_id.clone(), run_id.clone()))
             .collect();
         let mut cancels = Vec::new();
         let mut events = Vec::new();
@@ -2646,10 +2656,14 @@ impl Daemon {
             reason: reason.clone(),
             affected_runs: HashMap::new(),
             notified_runs: std::collections::HashSet::new(),
+            terminal_pause_runs: HashSet::new(),
         });
         storage.generation = storage.generation.saturating_add(1);
         storage.reason = reason.clone();
-        for (session_id, run_id, cancel, cancel_flag) in active {
+        for (session_id, run_id, steering, cancel, cancel_flag) in active {
+            if !steering.mark_storage_full() {
+                continue;
+            }
             storage
                 .affected_runs
                 .insert(run_id.clone(), session_id.clone());
@@ -2664,16 +2678,18 @@ impl Daemon {
             cancels.push((cancel, cancel_flag));
         }
         if let Some((session_id, run_id)) = current_run {
-            storage
-                .affected_runs
-                .insert(run_id.to_string(), session_id.to_string());
-            if storage.notified_runs.insert(run_id.to_string()) {
-                events.push(Event::RunPaused {
-                    session_id: session_id.to_string(),
-                    run_id: run_id.to_string(),
-                    error: reason,
-                    explained: None,
-                });
+            if !active_ids.contains(&(session_id.to_string(), run_id.to_string())) {
+                storage
+                    .affected_runs
+                    .insert(run_id.to_string(), session_id.to_string());
+                if storage.notified_runs.insert(run_id.to_string()) {
+                    events.push(Event::RunPaused {
+                        session_id: session_id.to_string(),
+                        run_id: run_id.to_string(),
+                        error: reason,
+                        explained: None,
+                    });
+                }
             }
         }
         drop(state);
@@ -2709,6 +2725,34 @@ impl Daemon {
             .is_some_and(|state| state.notified_runs.contains(run_id))
     }
 
+    fn finish_run_storage_status(&self, session_id: &str, run_id: &str) -> bool {
+        let steering = self
+            .runs
+            .locked()
+            .get(session_id)
+            .filter(|run| run.run_id == run_id)
+            .map(|run| run.steering.clone());
+        let mut storage = self.storage_full.locked();
+        let storage_paused = steering.map_or_else(
+            || {
+                storage
+                    .as_ref()
+                    .is_some_and(|state| state.notified_runs.contains(run_id))
+            },
+            |steering| steering.finish_terminal(),
+        );
+        if storage_paused {
+            if let Some(state) = storage.as_mut() {
+                if state.notified_runs.contains(run_id)
+                    && state.terminal_pause_runs.insert(run_id.to_string())
+                {
+                    state.generation = state.generation.saturating_add(1);
+                }
+            }
+        }
+        storage_paused
+    }
+
     fn ensure_storage_available(&self) -> Result<bool> {
         let snapshot = self.storage_full.locked().clone();
         let Some(snapshot) = snapshot else {
@@ -2724,7 +2768,11 @@ impl Daemon {
         if let Err(error) = self.with_store(|store| {
             store.transaction(|store| {
                 for (run_id, _) in &snapshot.affected_runs {
-                    store.pause_run_for_storage_full(run_id, &snapshot.reason)?;
+                    store.pause_run_for_storage_full(
+                        run_id,
+                        &snapshot.reason,
+                        snapshot.terminal_pause_runs.contains(run_id),
+                    )?;
                 }
                 Ok(())
             })
@@ -8099,9 +8147,14 @@ impl Daemon {
         self.finish_run_file_capture(&session_id, &run_id);
         if final_status != "paused" {
             self.record_run_status(&session_id, &run_id, final_status);
-            if self.storage_full_run_notified(&run_id) {
-                final_status = "paused";
+            #[cfg(test)]
+            if let Some(hook) = self.run_terminal_status_recorded_test.locked().take() {
+                hook();
             }
+        }
+        if self.finish_run_storage_status(&session_id, &run_id) && final_status != "paused" {
+            final_status = "paused";
+            self.record_run_status(&session_id, &run_id, final_status);
         }
         let final_status = self.topic_orchestrator_ended(&session_id, &run_id, final_status);
         // Persist the exact terminal snapshot before a new Run or Resume can
