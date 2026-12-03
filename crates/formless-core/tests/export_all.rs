@@ -817,3 +817,37 @@ async fn session_bound_jobs_reimport_without_duplicates() {
             && !job.enabled
     }));
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn invalid_provider_import_does_not_persist_or_corrupt_configuration() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("invalid-provider-import");
+    Config::default().save(&paths).unwrap();
+    let original = std::fs::read(paths.config_file()).unwrap();
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+
+    let mut incoming = Config::default();
+    let mut invalid_provider = formless_core::config::ProviderCfg::default();
+    invalid_provider.context_tokens = 0;
+    incoming
+        .providers
+        .insert("invalid".into(), invalid_provider);
+    let error = daemon
+        .handle(Request::ImportAll {
+            bundle: json!({
+                "format":"formless.all/1",
+                "config":incoming,
+            }),
+        })
+        .await
+        .unwrap_err();
+    assert!(error.to_string().contains("context_tokens"), "{error:#}");
+
+    assert_eq!(std::fs::read(paths.config_file()).unwrap(), original);
+    assert!(!Config::load_file_only(&paths)
+        .unwrap()
+        .providers
+        .contains_key("invalid"));
+    drop(daemon);
+    std::fs::remove_dir_all(paths.data_dir.parent().unwrap()).unwrap();
+}

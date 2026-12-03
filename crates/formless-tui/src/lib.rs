@@ -25841,7 +25841,7 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = test_app();
         let mut cfg = Config::default();
-        cfg.naming.model = "not-in-catalog".into();
+        cfg.naming.model.clear();
         cfg.save(&app.paths).unwrap();
         app.open_view(View::Settings);
 

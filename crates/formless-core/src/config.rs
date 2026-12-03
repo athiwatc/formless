@@ -223,20 +223,8 @@ pub struct LimitsCfg {
     /// Model steps of one Run.
     pub run_steps: Option<u64>,
     /// Ask before sending when a priced historical p90 forecast exceeds this.
-    #[serde(default, deserialize_with = "forecast_threshold")]
+    #[serde(default)]
     pub forecast_confirm_usd: Option<f64>,
-}
-
-fn forecast_threshold<'de, D: serde::Deserializer<'de>>(
-    d: D,
-) -> std::result::Result<Option<f64>, D::Error> {
-    let value = Option::<f64>::deserialize(d)?;
-    if value.is_some_and(|v| !v.is_finite() || v < 0.0) {
-        return Err(serde::de::Error::custom(
-            "forecast_confirm_usd must be finite and nonnegative",
-        ));
-    }
-    Ok(value)
 }
 
 /// One Role (SPEC §4.5).
@@ -635,6 +623,82 @@ impl Config {
         Ok(())
     }
 
+    /// Validate and canonicalize configuration values before they reach consumers.
+    pub fn validate(&mut self) -> Result<()> {
+        validate_provider_config(&mut self.provider, "provider")?;
+        for (name, provider) in &mut self.providers {
+            validate_provider_config(provider, &format!("providers.{name}"))?;
+        }
+
+        normalize_choice(
+            "memory.confirm_writes",
+            "memory.confirm_writes",
+            &mut self.memory.confirm_writes,
+        )?;
+        normalize_choice("tools.search", "tools.search", &mut self.tools.search)?;
+        normalize_choice("tui.notify", "tui.notify", &mut self.tui.notify)?;
+        normalize_choice("tui.hyperlinks", "tui.hyperlinks", &mut self.tui.hyperlinks)?;
+        normalize_choice("tui.theme", "tui.theme", &mut self.tui.theme)?;
+        normalize_choice(
+            "tui.inline_images",
+            "tui.inline_images",
+            &mut self.tui.inline_images,
+        )?;
+        normalize_choice("tui.on_start", "tui.on_start", &mut self.tui.on_start)?;
+        normalize_choice("tui.language", "tui.language", &mut self.tui.language)?;
+        normalize_choice("naming.model", "naming.model", &mut self.naming.model)?;
+
+        for (index, hook) in self.hooks.iter_mut().enumerate() {
+            normalize_choice(
+                "hooks[].event",
+                &format!("hooks[{index}].event"),
+                &mut hook.event,
+            )?;
+        }
+        for (name, server) in &mut self.mcp.servers {
+            if server.transport.is_empty() {
+                server.transport = "stdio".into();
+            }
+            normalize_choice(
+                "mcp.servers.*.transport",
+                &format!("mcp.servers.{name}.transport"),
+                &mut server.transport,
+            )?;
+        }
+
+        validate_optional_nonnegative_finite("limits.daily_usd", self.limits.daily_usd)?;
+        validate_optional_nonnegative_finite("limits.run_usd", self.limits.run_usd)?;
+        validate_optional_nonnegative_finite(
+            "limits.forecast_confirm_usd",
+            self.limits.forecast_confirm_usd,
+        )?;
+        validate_fraction(
+            "metrics.trigger_success_below",
+            self.metrics.trigger_success_below,
+        )?;
+        validate_fraction("tools.task_quality_bar", self.tools.task_quality_bar)?;
+        validate_fraction("tools.task_explore_rate", self.tools.task_explore_rate)?;
+        validate_fraction("skills.min_success_rate", self.skills.min_success_rate)?;
+        if let Some(value) = self.compaction.trigger_fraction {
+            validate_positive_fraction("compaction.trigger_fraction", value)?;
+        }
+        if self.optimiser.promotion_margin_points > 100 {
+            anyhow::bail!(
+                "optimiser.promotion_margin_points must be <= 100; found {}",
+                self.optimiser.promotion_margin_points
+            );
+        }
+        if self.tools.default_memory_mb > self.tools.max_memory_mb {
+            anyhow::bail!(
+                "tools.default_memory_mb must be <= tools.max_memory_mb ({}); found {}",
+                self.tools.max_memory_mb,
+                self.tools.default_memory_mb
+            );
+        }
+        self.optimiser.validate_replay()?;
+        Ok(())
+    }
+
     pub(crate) fn provider_cfg_ref(&self, name: Option<&str>) -> Result<&ProviderCfg> {
         match name.filter(|n| !n.is_empty() && *n != DEFAULT_PROVIDER) {
             None => Ok(&self.provider),
@@ -901,13 +965,15 @@ pub fn is_model_setting(key: &str) -> bool {
 /// Settings clients may change through the daemon (`SetSetting`): exact
 /// keys, or whole sections ending in '.'. Credentials, the endpoint, extra
 /// headers, the relay, MCP servers and hooks stay file-only.
-/// Settable keys whose value must be one of a few strings (null always
-/// resets to the default).
+/// Configuration keys whose value must be one of a few strings.
 pub const CHOICES: &[(&str, &[&str])] = &[
     ("provider.api_style", &["chat", "responses", "anthropic"]),
     ("provider.tool_mode", &["native", "prompt"]),
+    ("provider.auth.mode", &["api_key", "oauth"]),
+    ("provider.image_detail", &["auto", "low", "high"]),
     ("provider.cache_key", &["session", "off"]),
     ("provider.cache_control", &["auto", "on", "off"]),
+    ("tools.search", &["bm25", "keyword"]),
     ("memory.confirm_writes", &["never", "sensitive", "always"]),
     ("tui.notify", &["off", "bell", "desktop"]),
     ("tui.hyperlinks", &["auto", "on", "off"]),
@@ -918,7 +984,118 @@ pub const CHOICES: &[(&str, &[&str])] = &[
     ("tui.inline_images", &["auto", "off"]),
     ("tui.on_start", &["last", "new", "picker"]),
     ("tui.language", &["auto", "en", "th"]),
+    ("hooks[].event", &["pre_tool", "post_tool", "run_end"]),
+    ("mcp.servers.*.transport", &["stdio", "http"]),
 ];
+
+fn choice_values(key: &str) -> Option<Vec<&'static str>> {
+    if key == "naming.model" {
+        return Some(
+            std::iter::once("")
+                .chain(crate::namer::MODELS.iter().map(|model| model.id))
+                .collect(),
+        );
+    }
+    CHOICES
+        .iter()
+        .find(|(setting, _)| *setting == key)
+        .map(|(_, choices)| choices.to_vec())
+}
+
+fn normalize_choice(key: &str, display_key: &str, value: &mut String) -> Result<()> {
+    let raw = value.clone();
+    let normalized = raw.trim().to_ascii_lowercase();
+    let choices = choice_values(key).context("unknown configuration choice")?;
+    if let Some(choice) = choices
+        .iter()
+        .find(|choice| choice.eq_ignore_ascii_case(&normalized))
+    {
+        *value = (*choice).to_string();
+        return Ok(());
+    }
+    let accepted = if key == "naming.model" {
+        format!("empty or one of: {}", choices[1..].join(", "))
+    } else {
+        format!("one of: {}", choices.join(", "))
+    };
+    anyhow::bail!("{display_key} has invalid value {raw:?}; expected {accepted}");
+}
+
+fn validate_fraction(key: &str, value: f64) -> Result<()> {
+    if !value.is_finite() || !(0.0..=1.0).contains(&value) {
+        anyhow::bail!("{key} must be finite and in [0, 1]; found {value}");
+    }
+    Ok(())
+}
+
+fn validate_positive_fraction(key: &str, value: f64) -> Result<()> {
+    if !value.is_finite() || value <= 0.0 || value > 1.0 {
+        anyhow::bail!("{key} must be finite and in (0, 1]; found {value}");
+    }
+    Ok(())
+}
+
+fn validate_nonnegative_finite(key: &str, value: f64) -> Result<()> {
+    if !value.is_finite() || value < 0.0 {
+        anyhow::bail!("{key} must be finite and >= 0; found {value}");
+    }
+    Ok(())
+}
+
+fn validate_optional_nonnegative_finite(key: &str, value: Option<f64>) -> Result<()> {
+    if let Some(value) = value {
+        validate_nonnegative_finite(key, value)?;
+    }
+    Ok(())
+}
+
+fn validate_provider_config(provider: &mut ProviderCfg, prefix: &str) -> Result<()> {
+    for (setting, key, value) in [
+        ("provider.api_style", "api_style", &mut provider.api_style),
+        ("provider.tool_mode", "tool_mode", &mut provider.tool_mode),
+        ("provider.auth.mode", "auth.mode", &mut provider.auth.mode),
+        (
+            "provider.image_detail",
+            "image_detail",
+            &mut provider.image_detail,
+        ),
+        ("provider.cache_key", "cache_key", &mut provider.cache_key),
+        (
+            "provider.cache_control",
+            "cache_control",
+            &mut provider.cache_control,
+        ),
+    ] {
+        normalize_choice(setting, &format!("{prefix}.{key}"), value)?;
+    }
+
+    validate_fraction(
+        &format!("{prefix}.routing_quality_bar"),
+        provider.routing_quality_bar,
+    )?;
+    if provider.context_tokens == 0 {
+        anyhow::bail!("{prefix}.context_tokens must be >= 1; found 0");
+    }
+    for (model, tokens) in &provider.model_context_tokens {
+        if *tokens == 0 {
+            anyhow::bail!("{prefix}.model_context_tokens.{model} must be >= 1; found {tokens}");
+        }
+    }
+    for (model, price) in &provider.prices {
+        for (field, value) in [("input", price.input), ("output", price.output)] {
+            validate_nonnegative_finite(&format!("{prefix}.prices.{model}.{field}"), value)?;
+        }
+        validate_optional_nonnegative_finite(
+            &format!("{prefix}.prices.{model}.cached_input"),
+            price.cached_input,
+        )?;
+        validate_optional_nonnegative_finite(
+            &format!("{prefix}.prices.{model}.cache_write_input"),
+            price.cache_write_input,
+        )?;
+    }
+    Ok(())
+}
 
 /// SPEC §13's settings table is the one description of every key; the
 /// daemon serves it to clients (`GetSettings.docs`).
@@ -1886,19 +2063,31 @@ impl OptimiserCfg {
     /// Invalid statistical settings never make the automatic gate easier.
     pub fn validate_replay(&self) -> Result<()> {
         if !(2..=512).contains(&self.replay_pool_limit) {
-            anyhow::bail!("optimiser.replay_pool_limit must be 2..=512");
+            anyhow::bail!(
+                "optimiser.replay_pool_limit must be 2..=512; found {}",
+                self.replay_pool_limit
+            );
         }
         if !(10..=90).contains(&self.replay_holdout_percent) {
-            anyhow::bail!("optimiser.replay_holdout_percent must be 10..=90");
+            anyhow::bail!(
+                "optimiser.replay_holdout_percent must be 10..=90; found {}",
+                self.replay_holdout_percent
+            );
         }
         if !(2..=512).contains(&self.replay_min_holdout) {
-            anyhow::bail!("optimiser.replay_min_holdout must be 2..=512");
+            anyhow::bail!(
+                "optimiser.replay_min_holdout must be 2..=512; found {}",
+                self.replay_min_holdout
+            );
         }
         if !self.replay_significance.is_finite()
             || self.replay_significance <= 0.0
             || self.replay_significance > 0.05
         {
-            anyhow::bail!("optimiser.replay_significance must be finite and in (0, 0.05]");
+            anyhow::bail!(
+                "optimiser.replay_significance must be finite and in (0, 0.05]; found {}",
+                self.replay_significance
+            );
         }
         Ok(())
     }
@@ -2385,10 +2574,11 @@ impl Config {
                 )
             })
             .collect();
-        let choices: serde_json::Map<String, serde_json::Value> = CHOICES
-            .iter()
-            .filter(|(key, _)| values.contains_key(*key))
-            .map(|(key, choices)| ((*key).into(), serde_json::json!(choices)))
+        let choices: serde_json::Map<String, serde_json::Value> = values
+            .keys()
+            .filter_map(|key| {
+                choice_values(key).map(|choices| (key.clone(), serde_json::json!(choices)))
+            })
             .collect();
         let naming_spec = self.naming.spec();
         let naming_installed = naming_spec.is_some_and(|spec| spec.installed(paths));
@@ -2506,8 +2696,9 @@ impl Config {
     }
 
     pub fn load(paths: &Paths) -> Result<Self> {
-        let mut cfg = Self::load_file_only(paths)?;
+        let mut cfg = Self::load_file_only_with_migration(paths)?.0;
         cfg.apply_env()?;
+        cfg.validate()?;
         Ok(cfg)
     }
     pub fn load_from(file: &Path) -> Result<Self> {
@@ -2518,6 +2709,7 @@ impl Config {
         }
         let mut cfg = Self::default();
         cfg.apply_env()?;
+        cfg.validate()?;
         Ok(cfg)
     }
 
@@ -2534,19 +2726,23 @@ impl Config {
             cfg.naming.auto_download && !cfg.naming.auto_download_migration_done;
         cfg.naming.migrate_auto_download();
         cfg.apply_env()?;
+        cfg.validate()?;
         Ok((cfg, unmarked_auto_download))
     }
     /// The config file alone, without `FORMLESS_*` environment overrides.
     /// This read-only load never persists the in-memory naming migration.
     pub fn load_file_only(paths: &Paths) -> Result<Self> {
-        Self::load_file_only_with_migration(paths).map(|(cfg, _)| cfg)
+        let (mut cfg, _) = Self::load_file_only_with_migration(paths)?;
+        cfg.validate()?;
+        Ok(cfg)
     }
 
     /// Persist the naming consent migration for an active-profile startup or
     /// explicit config edit. Diagnostics and profile scans should use the
     /// read-only `load` methods instead.
     pub fn persist_naming_download_migration(paths: &Paths) -> Result<bool> {
-        let (cfg, migrated) = Self::load_file_only_with_migration(paths)?;
+        let (mut cfg, migrated) = Self::load_file_only_with_migration(paths)?;
+        cfg.validate()?;
         if migrated {
             if let Err(error) = cfg.save_inner(paths, false) {
                 tracing::warn!("could not persist naming download-consent migration: {error:#}");
@@ -2588,10 +2784,15 @@ impl Config {
                 "'{key}' cannot be changed this way; edit config.toml on the daemon's machine"
             );
         }
-        if let Some((_, allowed)) = CHOICES.iter().find(|(k, _)| *k == key) {
-            let ok = value.is_null() || value.as_str().is_some_and(|v| allowed.contains(&v));
-            if !ok {
-                anyhow::bail!("'{key}' must be one of: {}", allowed.join(", "));
+        if value.is_null()
+            && !SETTING_MAPS.iter().any(|root| {
+                key.strip_prefix(root)
+                    .is_some_and(|suffix| suffix.starts_with('.') && suffix.len() > 1)
+            })
+        {
+            let schema = serde_json::to_value(documented_shape())?;
+            if documented_value(&schema, key).is_none() {
+                anyhow::bail!("unknown setting '{key}'");
             }
         }
         let mut doc = toml::Value::try_from(&*self)?;
@@ -2626,6 +2827,7 @@ impl Config {
                     .with_context(|| format!("unknown setting '{key}'"))?;
             }
         }
+        next.validate()?;
         *self = next;
         Ok(())
     }
@@ -2680,7 +2882,9 @@ impl Config {
         if self.daemon.log_keep > crate::logs::MAX_LOG_KEEP {
             anyhow::bail!("daemon.log_keep must be between 0 and 64");
         }
-        self.save_inner(paths, true)
+        let mut validated = self.clone();
+        validated.validate()?;
+        validated.save_inner(paths, true)
     }
 
     fn save_inner(&self, paths: &Paths, discard_setup_draft: bool) -> Result<()> {
