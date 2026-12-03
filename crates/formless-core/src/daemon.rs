@@ -15031,10 +15031,7 @@ impl Daemon {
         let body = crate::skills::skill_body(&std::fs::read_to_string(dir.join("SKILL.md"))?)?;
         let all_files = crate::skills::files(&dir)?;
         let script_flags = crate::skills::script_flags(&dir, &all_files)?;
-        let files: Vec<String> = all_files
-            .into_iter()
-            .filter(|f| f != "SKILL.md")
-            .collect();
+        let files: Vec<String> = all_files.into_iter().filter(|f| f != "SKILL.md").collect();
         let mut out = json!({
             "name": skill.name,
             "version": skill.version,

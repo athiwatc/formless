@@ -780,7 +780,10 @@ async fn the_agent_loads_enabled_skills() {
         loaded["scripts"],
         serde_json::json!(["SKILL.md", "bin/fake-elf", "scripts/run"])
     );
-    assert_eq!(loaded["script_flags"], info["script_flags"]);
+    assert_eq!(
+        loaded["script_flags"],
+        serde_json::to_value(&info.script_flags).unwrap()
+    );
     assert!(loaded["scripts_note"]
         .as_str()
         .unwrap()
