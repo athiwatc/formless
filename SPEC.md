@@ -1285,6 +1285,16 @@ pasting paths.
   files retain credential classification. This convention does not certify their contents;
   credential ancestors, resolved secret targets, protected profile/key sources
   and configured sensitive-path rules still take precedence.
+- **Message budgets and references.** The daemon advertises its attachment
+  limits in Status, pending-attachment inventories, and upload replies. Defaults
+  are 10 attachments per message, 50 MiB combined source bytes, 20 MiB per file,
+  and an 8 MiB inline raster-image threshold. Held attachments and active upload
+  reservations count toward the message budget. Clients check daemon-reported
+  limits before reading whole files; the daemon also enforces the same limits
+  when accepting each attachment. A count or combined-size violation uses the
+  same error everywhere: `attachment budget exceeded: a message may contain at most {count} attachments and {bytes} bytes total`.
+  Raster images above the inline threshold are retained as references and
+  identified with an attach-time warning.
 - **Image capability guess.** `provider.model_meta[model].vision` overrides
   `provider.vision`; if both are unset, image-part preparation and the TUI
   attachment warning share the model-name heuristic.

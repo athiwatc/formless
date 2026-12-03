@@ -155,6 +155,86 @@ fn inventory_preflight_keeps_send_disabled_until_waiting_attachments_finish(
 }
 
 #[gpui_kit::test]
+fn attachment_intakes_wait_for_the_active_inventory_refresh(cx: &mut TestAppContext) {
+    let (handle, shell) = setup(cx);
+    step(cx, handle, |window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.attach_paths(vec!["/first.txt".into()], cx);
+            shell.attach_paths(vec!["/second.txt".into()], cx);
+        });
+        let first = queued(&shell, cx).pop().unwrap();
+        assert!(matches!(
+            first.intake,
+            Intake::Paths(ref paths) if paths == &[std::path::PathBuf::from("/first.txt")]
+        ));
+        assert!(queued(&shell, cx).is_empty());
+        complete(
+            &shell,
+            first,
+            vec![file("first", "first.txt", "text/plain")],
+            window,
+            cx,
+        );
+        let second = queued(&shell, cx).pop().unwrap();
+        assert!(matches!(
+            second.intake,
+            Intake::Paths(ref paths) if paths == &[std::path::PathBuf::from("/second.txt")]
+        ));
+        complete(
+            &shell,
+            second,
+            vec![
+                file("first", "first.txt", "text/plain"),
+                file("second", "second.txt", "text/plain"),
+            ],
+            window,
+            cx,
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn attachment_inline_reference_warning_is_shown_after_successful_staging(cx: &mut TestAppContext) {
+    let (handle, shell) = setup(cx);
+    step(cx, handle, |window, cx| {
+        shell.update(cx, |shell, cx| {
+            shell.attach_paths(vec!["/large.png".into()], cx)
+        });
+        let operation = queued(&shell, cx).pop().unwrap();
+        let (client, connection) = shell.read(cx).client_identity().unwrap();
+        let id = operation.session_id.clone();
+        let warning = formless_protocol::AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 8,
+            max_file_bytes: 8,
+            inline_image_bytes: 1,
+        }
+        .image_reference_warning();
+        let pending = Report::decode(&id, json!({"session_id":id,"attachments":[]})).unwrap();
+        shell.update(cx, |shell, cx| {
+            shell.apply_client_update(
+                Update::AttachmentStaged(Outcome {
+                    client,
+                    connection,
+                    operation: operation.id,
+                    session_id: id,
+                    errors: vec![warning.clone()],
+                    pending: Ok(pending),
+                }),
+                window,
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        assert!(window
+            .find("composer-notice")
+            .value()
+            .unwrap()
+            .contains(&warning));
+    });
+}
+
+#[gpui_kit::test]
 fn successful_attach_clears_only_its_earlier_attachment_notice(cx: &mut TestAppContext) {
     let (handle, shell) = setup(cx);
     step(cx, handle, |window, cx| {
