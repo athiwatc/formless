@@ -1,8 +1,8 @@
 use anyhow::{anyhow, Context, Result};
 use formless_protocol::{
-    MessageInfo, ModuleInfo, PromptProposalInfo, SearchHit, SessionInfo, SubagentInfo,
-    TemplateInfo, ToolInfo, ToolMetricsInfo, ToolSummary, ToolVersionInfo, TopicAttemptInfo,
-    TopicFeatureInfo, TopicInfo,
+    MessageInfo, ModuleInfo, PromptProposalInfo, ResumeBriefSections, SearchHit, SessionInfo,
+    SubagentInfo, TemplateInfo, ToolInfo, ToolMetricsInfo, ToolSummary, ToolVersionInfo,
+    TopicAttemptInfo, TopicFeatureInfo, TopicInfo,
 };
 use formless_runtime::Capabilities;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -24,6 +24,10 @@ mod pin_batch_tests;
 #[path = "run_id_lookup_tests.rs"]
 mod run_id_lookup_tests;
 
+#[cfg(test)]
+#[path = "resume_brief_storage_tests.rs"]
+mod resume_brief_storage_tests;
+
 #[path = "short_ids.rs"]
 mod short_ids;
 use short_ids::insert_short_id;
@@ -41,6 +45,15 @@ pub type GroupedUsage = (
     Option<f64>,
     bool,
 );
+
+#[derive(Debug, Clone)]
+pub(crate) struct StoredResumeBrief {
+    pub generated: ResumeBriefSections,
+    pub correction: Option<ResumeBriefSections>,
+    pub pinned: bool,
+    pub generated_at: Option<String>,
+    pub last_viewed_at: Option<String>,
+}
 
 #[path = "storage_forecast.rs"]
 mod forecast_storage;
@@ -327,10 +340,10 @@ fn invocation_served_models_are_exposed_in_tool_detail() {
 
 #[cfg(test)]
 #[test]
-fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
+fn upgrade_paths_from_v80_through_v84_reach_v85_and_preserve_data() {
     let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    for start_version in [80i64, 81, 82] {
+    for start_version in [80i64, 81, 82, 83, 84] {
         let path = dir.join(format!("v{start_version}.db"));
         {
             let conn = Connection::open(&path).unwrap();
@@ -360,6 +373,11 @@ fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
             .query_row("PRAGMA user_version", [], |r| r.get(0))
             .unwrap();
         assert_eq!(version, SCHEMA_VERSION, "from v{start_version}");
+        let has_resume_briefs: i64 = store
+            .conn
+            .query_row("SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='session_resume_briefs'", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(has_resume_briefs, 1, "from v{start_version}");
         if start_version >= 81 {
             let sid: String = store
                 .conn
@@ -1276,7 +1294,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 85;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1584,7 +1602,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 83] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -1957,6 +1975,19 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, |c| {
+        Ok(c.execute_batch(
+            "CREATE TABLE session_resume_briefs (
+           session_id TEXT PRIMARY KEY NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+           generated TEXT NOT NULL,
+           correction TEXT,
+           pinned INTEGER NOT NULL DEFAULT 0 CHECK(pinned IN (0,1)),
+           generated_at TEXT,
+           last_viewed_at TEXT,
+           updated_at TEXT NOT NULL
+         );",
+        )?)
+    }),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -5566,6 +5597,74 @@ impl Store {
         )?;
         Ok(id)
     }
+
+    pub(crate) fn resume_brief(&self, session_id: &str) -> Result<Option<StoredResumeBrief>> {
+        let row = self.conn.query_row(
+            "SELECT generated,correction,pinned,generated_at,last_viewed_at FROM session_resume_briefs WHERE session_id=?1",
+            params![session_id],
+            |r| Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, bool>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, Option<String>>(4)?,
+            )),
+        ).optional()?;
+        row.map(
+            |(generated, correction, pinned, generated_at, last_viewed_at)| {
+                Ok(StoredResumeBrief {
+                    generated: serde_json::from_str(&generated)?,
+                    correction: correction
+                        .map(|value| serde_json::from_str(&value))
+                        .transpose()?,
+                    pinned,
+                    generated_at,
+                    last_viewed_at,
+                })
+            },
+        )
+        .transpose()
+    }
+
+    pub(crate) fn save_resume_brief_generation(
+        &self,
+        session_id: &str,
+        sections: &ResumeBriefSections,
+    ) -> Result<()> {
+        self.ex(
+            "INSERT INTO session_resume_briefs(session_id,generated,correction,pinned,generated_at,last_viewed_at,updated_at) VALUES(?1,?2,NULL,0,?3,NULL,?3) ON CONFLICT(session_id) DO UPDATE SET generated=excluded.generated,generated_at=excluded.generated_at,updated_at=excluded.updated_at",
+            params![session_id, serde_json::to_string(sections)?, now()],
+        ).map(|_| ())
+    }
+
+    pub(crate) fn set_resume_brief_correction(
+        &self,
+        session_id: &str,
+        sections: Option<&ResumeBriefSections>,
+        pinned: bool,
+    ) -> Result<()> {
+        let correction = sections.map(serde_json::to_string).transpose()?;
+        self.ex(
+            "INSERT INTO session_resume_briefs(session_id,generated,correction,pinned,generated_at,last_viewed_at,updated_at) VALUES(?1,?2,?3,?4,NULL,NULL,?5) ON CONFLICT(session_id) DO UPDATE SET correction=excluded.correction,pinned=excluded.pinned,updated_at=excluded.updated_at",
+            params![session_id, serde_json::to_string(&ResumeBriefSections::default())?, correction, pinned, now()],
+        ).map(|_| ())
+    }
+
+    pub(crate) fn mark_resume_brief_viewed(&self, session_id: &str, viewed_at: &str) -> Result<()> {
+        self.ex(
+            "INSERT INTO session_resume_briefs(session_id,generated,correction,pinned,generated_at,last_viewed_at,updated_at) VALUES(?1,?2,NULL,0,NULL,?3,?3) ON CONFLICT(session_id) DO UPDATE SET last_viewed_at=excluded.last_viewed_at,updated_at=excluded.updated_at",
+            params![session_id, serde_json::to_string(&ResumeBriefSections::default())?, viewed_at],
+        ).map(|_| ())
+    }
+
+    pub(crate) fn latest_checkpoint_created_at(&self, session_id: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row(
+            "SELECT created_at FROM checkpoints WHERE session_id=?1 ORDER BY up_to_seq DESC,created_at DESC LIMIT 1",
+            params![session_id],
+            |r| r.get(0),
+        ).optional()?)
+    }
+
     pub fn latest_checkpoint(&self, session_id: &str) -> Result<Option<(String, i64)>> {
         Ok(self
             .latest_checkpoint_record(session_id)?
@@ -9440,11 +9539,27 @@ impl ContextCache {
         context_tokens: u32,
         trigger_fraction: f64,
     ) -> Result<BuiltContext> {
-        let system_prompt =
+        let mut system_prompt =
             crate::main_topic_suggestions::system_prompt(store, session_id, system_prompt)?;
         let (checkpoint, summary, up_to) = store
             .latest_checkpoint_record(session_id)?
             .unwrap_or_default();
+        let mut system_prompt = system_prompt.into_owned();
+        if !summary.is_empty() {
+            if let Some(brief) = store.resume_brief(session_id)? {
+                let mut sections = brief
+                    .correction
+                    .as_ref()
+                    .unwrap_or(&brief.generated)
+                    .clone();
+                sections.pending_handles = brief.generated.pending_handles.clone();
+                let framed =
+                    crate::provenance::frame("session_resume_brief", &[], &sections.render());
+                system_prompt.push_str(&format!(
+                    "\n\nStructured session resume brief (verbatim data):\n{framed}"
+                ));
+            }
+        }
         let key = (
             store.rewrites.load(std::sync::atomic::Ordering::SeqCst),
             checkpoint.clone(),

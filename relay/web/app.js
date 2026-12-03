@@ -232,6 +232,7 @@
     outboxFlushing: false,
     outboxFlushRequested: false,
     messages: [],
+    resumeBrief: null,
     sessionLoad: null, // { id, status: pending | failed | loaded }
     streaming: "",
     thinking: "",
@@ -4691,7 +4692,7 @@
   // Stable keyed wrappers retain selection, focus and disclosure state while
   // later messages arrive. Only an edited message's own body is rebuilt.
   const rendered = new Map();
-  const historyRender = { session: undefined, turns: new Map(), live: null, welcome: null, banner: null };
+  const historyRender = { session: undefined, turns: new Map(), live: null, welcome: null, banner: null, resumeBrief: null };
   function reconcileChildren(parent, wanted) {
     const wantedSet = new Set(wanted);
     let child = parent.firstChild;
@@ -4827,6 +4828,69 @@
     }
     return historyRender.loadNotice.node;
   }
+  function resumeBriefNode(snapshot) {
+    const key = JSON.stringify(snapshot);
+    if (historyRender.resumeBrief?.key === key) return historyRender.resumeBrief.node;
+    const sections = snapshot.sections || {};
+    const fields = [
+      ["goal", "Goal"], ["done", "Done"], ["in_progress", "In progress"],
+      ["blocked_on", "Blocked on"], ["next_step", "Next step"],
+      ["open_questions", "Open questions"], ["key_decisions", "Key decisions"],
+      ["pending_handles", "Live pending handles"], ["artifacts", "Artifacts"],
+      ["last_verified_state", "Last verified state"],
+    ];
+    const renderedSections = fields.map(([key, title]) => h("section", { class: "resume-brief-section" },
+      h("h3", null, title), h("pre", { class: "resume-brief-content" }, sections[key] || "None recorded.")));
+    const lastRun = snapshot.last_run;
+    const endedAt = lastRun?.ended_at && !Number.isNaN(Date.parse(lastRun.ended_at))
+      ? uiFormat(new Date(lastRun.ended_at)) : "an unknown time";
+    const runLine = lastRun
+      ? (lastRun.status === "running"
+        ? "Run still running for " + (lastRun.age || "an unknown time")
+        : "Last Run ended at " + endedAt + " (" + (lastRun.age || "an unknown time") + " ago)") +
+        " — " + (lastRun.reason || "stop reason not recorded")
+      : "No Run recorded.";
+    const inputs = {};
+    const editFields = fields.map(([key, title]) => {
+      const area = h("textarea", { rows: key === "pending_handles" ? 2 : 3, "aria-label": title }, sections[key] || "None recorded.");
+      if (key === "pending_handles") area.disabled = true;
+      inputs[key] = area;
+      return h("label", { class: "resume-brief-edit-field" },
+        key === "pending_handles" ? title + " (live state)" : title, area);
+    });
+    const pin = h("input", { type: "checkbox", checked: !!snapshot.pinned });
+    const edit = h("details", { class: "resume-brief-edit" },
+      h("summary", null, "Edit or pin corrections"),
+      h("p", { class: "muted" }, "Saved corrections remain active across Runs and compactions until reset."),
+      ...editFields,
+      h("label", { class: "resume-brief-pin" }, pin, " Pin this correction"),
+      h("div", { class: "resume-brief-actions" },
+        h("button", { class: "btn small primary", type: "button", onclick: async () => {
+          const sessionId = S.current;
+          const saved = await act({ type: "update_resume_brief", session_id: sessionId,
+            sections: Object.fromEntries(fields.filter(([field]) => field !== "pending_handles").map(([field]) => [field, inputs[field].value])), pinned: pin.checked }, "Resume brief saved");
+          if (saved && S.current === sessionId && S.resumeBrief?.session_id === sessionId) {
+            const pending = S.resumeBrief.sections?.pending_handles;
+            S.resumeBrief = { ...S.resumeBrief, sections: { ...saved.sections, pending_handles: pending || saved.sections.pending_handles }, pinned: saved.pinned, has_correction: saved.has_correction };
+            renderHistory();
+          }
+        } }, "Save correction"),
+        h("button", { class: "btn small", type: "button", onclick: async () => {
+          const sessionId = S.current;
+          const saved = await act({ type: "update_resume_brief", session_id: sessionId, sections: null, pinned: false }, "Resume brief reset");
+          if (saved && S.current === sessionId && S.resumeBrief?.session_id === sessionId) {
+            const pending = S.resumeBrief.sections?.pending_handles;
+            S.resumeBrief = { ...S.resumeBrief, sections: { ...saved.sections, pending_handles: pending || saved.sections.pending_handles }, pinned: false, has_correction: false };
+            renderHistory();
+          }
+        } }, "Reset to generated")));
+    const node = h("section", { class: "resume-brief", "aria-label": "Session resume brief" },
+      h("div", { class: "resume-brief-heading" },
+        h("h2", null, "Session resume brief"), h("p", { class: "muted" }, runLine)),
+      h("div", { class: "resume-brief-sections" }, ...renderedSections), edit);
+    historyRender.resumeBrief = { key, node };
+    return node;
+  }
   function renderHistory({ newContent = false } = {}) {
     const box = $("transcript");
     withTranscriptLayout(() => {
@@ -4836,11 +4900,13 @@
         historyRender.live = null;
         historyRender.welcome = null;
         historyRender.banner = null;
+        historyRender.resumeBrief = null;
         rendered.clear();
       }
       const wanted = [];
       const loadNotice = sessionLoadNotice();
       if (loadNotice) wanted.push(loadNotice);
+      const resumeBrief = S.resumeBrief?.visible ? resumeBriefNode(S.resumeBrief) : null;
       if (!S.current || (!S.messages.length && !isRunning() && !loadNotice)) {
         historyRender.turns.clear();
         rendered.clear();
@@ -4849,6 +4915,7 @@
           if (!historyRender.banner) historyRender.banner = h("div", { class: "banner" }, "The daemon is offline. Start formless on your machine; this page reconnects automatically.");
           wanted.push(historyRender.banner);
         }
+        if (resumeBrief) wanted.push(resumeBrief);
         wanted.push(historyRender.welcome);
         if (S.current) {
           if (!historyRender.live) historyRender.live = h("div", { id: "live", class: "turn", "data-live-root": S.current });
@@ -4861,6 +4928,7 @@
         if (!historyRender.banner) historyRender.banner = h("div", { class: "banner" }, "The daemon is offline. Start formless on your machine; this page reconnects automatically.");
         wanted.push(historyRender.banner);
       }
+      if (resumeBrief) wanted.push(resumeBrief);
       const lastUser = [...S.messages].reverse().find((m) => m.role === "user" && m.generated_by == null);
       const lastAnswer = [...S.messages].reverse().find((m) => m.role === "assistant" && m.content);
       const active = new Set(), messageIds = new Set();
@@ -5901,6 +5969,16 @@
   function scrollToBottom(force) {
     if (force) resumeReadingFollow();
     settleReadingLayout();
+  }
+  function revealResumeBrief() {
+    const brief = S.resumeBrief;
+    if (S.view !== "chat" || !brief?.visible || brief.session_id !== S.current) return false;
+    S.follow = false;
+    setReadingAdjustment(0);
+    invalidateReadingRoots();
+    writeReadingTop(0);
+    reading.anchor = captureReadingAnchor();
+    return true;
   }
   function readingInput(direction, duration = 1200) {
     if (S.sessionLoad?.id === S.current && S.sessionLoad.status === "pending" && !S.messages.length) return;
@@ -9164,6 +9242,10 @@
   }
   function applySessionLiveState(id, result, liveEvents) {
     if (typeof result.running !== "boolean" || !Array.isArray(result.pending_events)) return;
+    const nextBrief = result.resume_brief || null;
+    const previouslyVisible = S.resumeBrief?.session_id === id && S.resumeBrief.visible;
+    S.resumeBrief = nextBrief && previouslyVisible && !nextBrief.visible
+      ? { ...nextBrief, visible: true } : nextBrief;
     if (result.running) S.running.add(id); else S.running.delete(id);
     // Reduce authoritative global attention plus racing events as data. Replaying
     // onEvent would notify twice and erase already-received streaming text.
@@ -9231,6 +9313,7 @@
     const seq = ++sessionSeq;
     closeSidebar();
     S.current = id;
+    S.resumeBrief = null;
     S.sessionLoad = { id, status: "pending" };
     const snapshot = S.sessionSnapshot = { events: [] };
     if (!sameSession) {
@@ -9278,7 +9361,7 @@
     S.plan = []; S.planState = null; renderPlan();
     if (!sameSession) { S.step = null; renderStep(); }
     S.recap = null; S.recapRunId = null;
-    const r = await act({ type: "get_session", id });
+    const r = await act({ type: "get_session_and_mark_viewed", id });
     if (seq !== sessionSeq || S.current !== id) return;
     S.sessionSnapshot = null;
     S.sessionLoad = { id, status: r ? "loaded" : "failed" };
@@ -9325,6 +9408,7 @@
     }
     if (!isRunning()) S.activity = null;
     renderAll();
+    if (S.resumeBrief?.visible) revealResumeBrief();
     void flushOutbox();
   }
   async function newSession() {

@@ -30,7 +30,7 @@ impl App {
             let id = tour.session_id.clone();
             if !self.is_current(&id) {
                 self.switch_session(id.clone());
-                self.request(Pending::GetSession, Request::GetSession { id });
+                self.request(Pending::GetSession, Request::GetSessionAndMarkViewed { id });
             } else {
                 self.refresh_tour();
             }

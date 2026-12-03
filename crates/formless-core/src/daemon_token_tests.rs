@@ -526,6 +526,192 @@ async fn compaction_alias_uses_real_model_ratio_for_condensing_and_chunking() {
 }
 
 #[tokio::test]
+async fn successive_compactions_refresh_generated_brief_and_preserve_session_correction() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let app = axum::Router::new().route(
+        "/chat/completions",
+        axum::routing::post(|| async {
+            axum::Json(json!({"choices":[{"message":{"content":"synthetic checkpoint summary"},"finish_reason":"stop"}],
+                "usage":{"prompt_tokens":64,"completion_tokens":8}}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = Server(Some(tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    })));
+    let (_root, paths, mut cfg, daemon, sid) = fixture(&env, &base, "chat");
+    cfg.compaction.server_side = false;
+    cfg.save(&paths).unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    let other = store
+        .create_session(Some("synthetic other topic".into()))
+        .unwrap();
+    store
+        .append_message(&sid, "user", "original synthetic goal")
+        .unwrap();
+    store
+        .set_session_plan(
+            &sid,
+            &[formless_protocol::PlanItem {
+                content: "original progress".into(),
+                status: "in_progress".into(),
+            }],
+        )
+        .unwrap();
+    daemon
+        .handle(Request::GetSession { id: sid.clone() })
+        .await
+        .unwrap();
+    assert!(store
+        .resume_brief(&sid)
+        .unwrap()
+        .unwrap()
+        .last_viewed_at
+        .is_none());
+    let correction = formless_protocol::ResumeBriefSections {
+        goal: "user-corrected goal".into(),
+        done: "user-corrected done".into(),
+        in_progress: "user-corrected progress".into(),
+        blocked_on: "None recorded.".into(),
+        next_step: "user-corrected next step".into(),
+        open_questions: "None recorded.".into(),
+        key_decisions: "user decision".into(),
+        pending_handles: "None recorded.".into(),
+        artifacts: "None recorded.".into(),
+        last_verified_state: "user verification note".into(),
+    };
+    daemon
+        .handle(Request::UpdateResumeBrief {
+            session_id: sid.clone(),
+            sections: Some(correction.clone()),
+            pinned: true,
+        })
+        .await
+        .unwrap();
+    let provider = daemon.provider(&cfg).await.unwrap();
+
+    for (goal, progress, next) in [
+        (
+            "synthetic goal before first compaction",
+            "progress before first compaction",
+            "verify first compaction",
+        ),
+        (
+            "synthetic goal before second compaction",
+            "progress before second compaction",
+            "verify second compaction",
+        ),
+    ] {
+        let user = store.append_message(&sid, "user", goal).unwrap();
+        store
+            .set_session_plan(
+                &sid,
+                &[
+                    formless_protocol::PlanItem {
+                        content: progress.into(),
+                        status: "in_progress".into(),
+                    },
+                    formless_protocol::PlanItem {
+                        content: next.into(),
+                        status: "pending".into(),
+                    },
+                ],
+            )
+            .unwrap();
+        daemon
+            .compact(&provider, &cfg, &sid, "model", 100_000, user.seq, None)
+            .await
+            .unwrap();
+        let saved = store.resume_brief(&sid).unwrap().unwrap();
+        assert_eq!(saved.generated.goal, goal);
+        assert_eq!(saved.generated.in_progress, progress);
+        assert_eq!(saved.generated.next_step, next);
+        assert_eq!(saved.correction.as_ref().unwrap(), &correction);
+        assert!(saved.pinned);
+        let snapshot = daemon
+            .handle(Request::GetSession { id: sid.clone() })
+            .await
+            .unwrap();
+        assert_eq!(
+            snapshot["resume_brief"]["sections"]["goal"],
+            correction.goal
+        );
+        assert_eq!(
+            snapshot["resume_brief"]["sections"]["in_progress"],
+            correction.in_progress
+        );
+        assert_eq!(snapshot["resume_brief"]["pinned"], true);
+    }
+
+    store
+        .append_message(&other.id, "user", "session-b-only synthetic goal")
+        .unwrap();
+    let other_snapshot = daemon
+        .handle(Request::GetSession {
+            id: other.id.clone(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        other_snapshot["resume_brief"]["sections"]["goal"],
+        "session-b-only synthetic goal"
+    );
+    let (context, _, _) = ContextCache::default()
+        .build(&store, &sid, "synthetic system prompt", 100_000, 0.8)
+        .unwrap();
+    let system = context[0]["content"].as_str().unwrap();
+    let saved = store.resume_brief(&sid).unwrap().unwrap();
+    let mut expected_sections = correction.clone();
+    expected_sections.pending_handles = saved.generated.pending_handles;
+    let brief_frame =
+        crate::provenance::frame("session_resume_brief", &[], &expected_sections.render());
+    let brief_at = system
+        .find(&brief_frame)
+        .expect("correction reaches the next model");
+    let summary_at = system
+        .find("synthetic checkpoint summary")
+        .expect("checkpoint summary follows");
+    assert!(brief_at < summary_at);
+    assert!(!system.contains("session-b-only synthetic goal"));
+    rusqlite::Connection::open(paths.db_file())
+        .unwrap()
+        .execute(
+            "UPDATE checkpoints SET created_at='2000-01-01T00:00:00Z' WHERE session_id=?1",
+            [&sid],
+        )
+        .unwrap();
+    let background = daemon
+        .handle(Request::GetSession { id: sid.clone() })
+        .await
+        .unwrap();
+    assert_eq!(background["resume_brief"]["visible"], true);
+    assert!(store
+        .resume_brief(&sid)
+        .unwrap()
+        .unwrap()
+        .last_viewed_at
+        .is_none());
+    let attached = daemon
+        .handle(Request::GetSessionAndMarkViewed { id: sid.clone() })
+        .await
+        .unwrap();
+    assert_eq!(attached["resume_brief"]["visible"], true);
+    assert!(store
+        .resume_brief(&sid)
+        .unwrap()
+        .unwrap()
+        .last_viewed_at
+        .is_some());
+    let refresh = daemon
+        .handle(Request::GetSession { id: sid.clone() })
+        .await
+        .unwrap();
+    assert_eq!(refresh["resume_brief"]["visible"], false);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn advisory_calibration_failure_does_not_lose_usage_or_fail_the_completion() {
     let env = crate::credential_env::EnvGuard::isolated();
     let app = axum::Router::new().route(

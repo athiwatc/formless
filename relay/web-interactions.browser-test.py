@@ -36,7 +36,7 @@ HOOK = r"""
       if (reply.error) throw Object.assign(new Error(reply.error), {daemonResponse:!!reply.daemon});
       return reply;
     }
-    if (req.type === "get_session") return { session:S.sessions.find(s=>s.id===req.id), messages:[] };
+    if (["get_session", "get_session_and_mark_viewed"].includes(req.type)) return { session:S.sessions.find(s=>s.id===req.id), messages:[] };
     if (req.type === "session_usage") return {runs:0,total:{steps:0,prompt_tokens:0,completion_tokens:0}};
     if (req.type === "list_approvals") return F.grants;
     if (req.type === "revoke_grant") {
@@ -165,7 +165,7 @@ class Quiet(http.server.SimpleHTTPRequestHandler):
 
 
 def calls(page, kind):
-    return page.evaluate('type => __interaction.calls.filter(call => call.type === type)', kind)
+    return page.evaluate('type => __interaction.calls.filter(call => call.type === type || (type === "get_session" && call.type === "get_session_and_mark_viewed"))', kind)
 
 
 def keyboard(page):

@@ -36,7 +36,7 @@ args=parser.parse_args()
 hook=r'''
   const fixturePending=[];
   request=async()=>({});
-  act=async req=>req.type==='get_session'?new Promise(resolve=>fixturePending.push({id:req.id,resolve})):null;
+  act=async req=>['get_session','get_session_and_mark_viewed'].includes(req.type)?new Promise(resolve=>fixturePending.push({id:req.id,resolve})):null;
   window.__fixture={
     setup(){ $('pair').classList.add('hidden');$('app').classList.remove('hidden');S.view='chat';S.daemonOnline=true;
       S.sessions=['A','B'].map(id=>({id,name:'Fixture '+id,updated_at:'2026-11-01T00:00:00Z'})); },
