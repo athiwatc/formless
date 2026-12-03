@@ -34,17 +34,23 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     let (_fixture, daemon) = Fixture::daemon(&env, cfg.clone());
     let remote: Arc<StdMutex<String>> =
         Arc::new(StdMutex::new("Returns a private inventory count".into()));
+    let remote_name: Arc<StdMutex<String>> = Arc::new(StdMutex::new("count".into()));
+    let missing_tool: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
     let model_requests: Arc<StdMutex<Vec<Value>>> = Arc::default();
     let app=axum::Router::new()
-        .route("/mcp",axum::routing::post({let remote=remote.clone();move |axum::Json(request):axum::Json<Value>|{let remote=remote.clone();async move {
+        .route("/mcp",axum::routing::post({let remote=remote.clone();let remote_name=remote_name.clone();let missing_tool=missing_tool.clone();move |axum::Json(request):axum::Json<Value>|{let remote=remote.clone();let remote_name=remote_name.clone();let missing_tool=missing_tool.clone();async move {
             if request["id"].is_null(){return axum::http::StatusCode::ACCEPTED.into_response();}
             let result=match request["method"].as_str().unwrap_or_default(){
                 "initialize"=>json!({"protocolVersion":request["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"private fixture","version":"1"}}),
-                "tools/list"=>json!({"tools":[
-                    {"name":"count","description":remote.locked().clone(),"inputSchema":{"type":"object"}},
-                    {"name":"other","description":"Another private fixture tool","inputSchema":{"type":"object"}},
-                    {"name":"zz_hidden","description":"A private fixture tool outside the prefix","inputSchema":{"type":"object"}}
-                ]}),
+                "tools/list"=>{
+                    let tools=vec![
+                    json!({"name":remote_name.locked().clone(),"description":remote.locked().clone(),"inputSchema":{"type":"object"}}),
+                    json!({"name":"other","description":"Another private fixture tool","inputSchema":{"type":"object"}}),
+                    json!({"name":"zz_hidden","description":"A private fixture tool outside the prefix","inputSchema":{"type":"object"}})
+                    ];
+                    let missing=missing_tool.locked().clone();
+                    json!({"tools":tools.into_iter().filter(|tool| missing.as_deref()!=tool["name"].as_str()).collect::<Vec<_>>()})
+                },
                 other=>panic!("unexpected MCP method {other}"),
             };
             axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
@@ -71,6 +77,7 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     );
     *remote.locked() = hostile.clone();
     let name = crate::mcp::registry_name("private-server", "count");
+    *missing_tool.locked() = Some("other".into());
     let unsynced = daemon
         .handle(Request::ListMcpTools {
             name: "private-server".into(),
@@ -99,6 +106,33 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     assert_eq!(unsynced_count["tokens"], json!(initial_tokens));
     assert_ne!(initial_tokens, live_tokens);
     assert_eq!(initial_info.current_version, 1);
+    let (other_info, other_version) = daemon
+        .with_store(|st| {
+            Ok(st
+                .get_tool_by_name(&crate::mcp::registry_name("private-server", "other"))?
+                .unwrap())
+        })
+        .unwrap();
+    let other_definition = toolreg::registry_definition(&other_info, &other_version);
+    let other_tokens = crate::storage::estimate_tokens(&other_definition.to_string());
+    let missing_other = unsynced["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "other")
+        .unwrap();
+    assert_eq!(missing_other["tokens"], json!(other_tokens));
+    assert_eq!(missing_other["listed_in_new_session_prefix"], true);
+    let reported_prefix_tokens: usize = unsynced["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|tool| tool["listed_in_new_session_prefix"] == true)
+        .map(|tool| tool["tokens"].as_u64().unwrap() as usize)
+        .sum();
+    assert_eq!(unsynced["enabled_tokens"], json!(reported_prefix_tokens));
+    assert!(reported_prefix_tokens >= other_tokens);
+    *missing_tool.locked() = None;
     let restarted = daemon
         .handle(Request::RestartMcpServer {
             name: "private-server".into(),
