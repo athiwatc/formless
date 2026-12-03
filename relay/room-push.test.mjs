@@ -75,7 +75,7 @@ test("ready push refusals preserve the connection and keep storage within capaci
   assert.equal(daemon.closed, null);
 });
 
-test("subscription rotation replaces its old endpoint when the device cap is full", async t => {
+test("same-device lineage replaces only its old endpoint at the device cap", async t => {
   const fixture = roomFixture(env);
   t.after(() => fixture.close());
   const { room, socket, storage } = fixture;
@@ -93,11 +93,27 @@ test("subscription rotation replaces its old endpoint when the device cap is ful
   const next = subscription("rotation-new");
   const oldKey = await room.subKey(old.endpoint);
   const nextKey = await room.subKey(next.endpoint);
+  const unrelated = [];
   await storage.put(oldKey, old);
   for (let index = 0; index < 9; index++) {
     const other = subscription("other-" + index);
-    await storage.put(await room.subKey(other.endpoint), other);
+    const key = await room.subKey(other.endpoint);
+    unrelated.push([key, other]);
+    await storage.put(key, other);
   }
+
+  await room.webSocketMessage(browser, JSON.stringify({
+    relay: "push_subscribe",
+    errorAck: "push_error",
+    sub: next,
+  }));
+  assert.deepEqual(controls(browser).at(-1), { relay: "push_error", reason: "capacity", operation: "subscribe" });
+  await ackControls(room, browser);
+  const withoutLineage = await storage.list({ prefix: "push:" });
+  assert.equal(withoutLineage.size, 10);
+  assert.equal(withoutLineage.has(oldKey), true);
+  assert.equal(withoutLineage.has(nextKey), false);
+  for (const [key, other] of unrelated) assert.deepEqual(await storage.get(key), other);
 
   await room.webSocketMessage(browser, JSON.stringify({
     relay: "push_subscribe",
@@ -111,7 +127,43 @@ test("subscription rotation replaces its old endpoint when the device cap is ful
   assert.equal(stored.size, 10);
   assert.equal(stored.has(oldKey), false);
   assert.deepEqual(await storage.get(nextKey), next);
+  for (const [key, other] of unrelated) assert.deepEqual(await storage.get(key), other);
   assert.equal(browser.closed, null);
+});
+
+test("a client without ready ownership cannot replace a subscription by naming its endpoint", async t => {
+  const fixture = roomFixture(env);
+  t.after(() => fixture.close());
+  const { room, socket, storage } = fixture;
+  const daemon = socket(), browser = socket();
+  room.admit(daemon, "daemon", true, "", true);
+  await ackControls(room, daemon);
+  room.admit(browser, "client", true, "fixture");
+  await ackControls(room, daemon);
+  await ackControls(room, browser);
+
+  const old = subscription("owned-old");
+  const next = subscription("unowned-next");
+  const oldKey = await room.subKey(old.endpoint);
+  const nextKey = await room.subKey(next.endpoint);
+  await storage.put(oldKey, old);
+  for (let index = 0; index < 9; index++) {
+    const other = subscription("owned-other-" + index);
+    await storage.put(await room.subKey(other.endpoint), other);
+  }
+  const before = await storage.list({ prefix: "push:" });
+
+  await room.webSocketMessage(browser, JSON.stringify({
+    relay: "push_subscribe",
+    errorAck: "push_error",
+    previousEndpoint: old.endpoint,
+    sub: next,
+  }));
+  const stored = await storage.list({ prefix: "push:" });
+  assert.equal(stored.size, before.size);
+  assert.equal(stored.has(oldKey), true);
+  assert.equal(stored.has(nextKey), false);
+  for (const [key, sub] of before) assert.deepEqual(await storage.get(key), sub);
 });
 
 test("test push reports each service outcome without exposing endpoint tokens", async t => {

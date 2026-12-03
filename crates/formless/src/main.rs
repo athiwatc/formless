@@ -3165,9 +3165,9 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
         delete_relay_secret, ensure_relay_secret, generate_relay_secret, load_relay_secret,
         save_relay_secret,
     };
-    let mut cfg = Config::load(&paths)?;
     match action {
         RelayAction::Enable { url, rotate } => {
+            let mut cfg = Config::load_file_only(&paths)?;
             let secret = if rotate {
                 let s = generate_relay_secret();
                 save_relay_secret(&paths, &s)?;
@@ -3197,6 +3197,7 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
             Ok(())
         }
         RelayAction::Disable { forget } => {
+            let mut cfg = Config::load_file_only(&paths)?;
             cfg.relay.enabled = false;
             cfg.save(&paths)?;
             if forget {
@@ -3213,6 +3214,7 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
             Ok(())
         }
         RelayAction::Status { qr, json } => {
+            let cfg = Config::load(&paths)?;
             if json {
                 let running = daemon_reachable(&paths);
                 let devices = if running {
