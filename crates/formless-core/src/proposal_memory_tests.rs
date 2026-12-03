@@ -195,6 +195,32 @@ fn toggling_proposal_memory_detaches_it_from_rollback() {
 }
 
 #[test]
+fn no_op_enabled_update_preserves_proposal_ownership_for_rollback_cleanup() {
+    let store = Store::open_in_memory().unwrap();
+    let proposal = measured_memory_proposal(&store, "Remember the project uses Rust");
+    store
+        .set_proposal_status(&proposal.id, "applied")
+        .unwrap()
+        .unwrap();
+    let memory_id = proposal_memory_id(&store, &proposal.id).unwrap();
+
+    store
+        .update_memory(&memory_id, None, None, Some(true))
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        proposal_memory_id(&store, &proposal.id),
+        Some(memory_id.clone())
+    );
+    store
+        .set_proposal_status(&proposal.id, "rolled_back")
+        .unwrap()
+        .unwrap();
+
+    assert!(store.get_memory(&memory_id).unwrap().is_none());
+}
+
+#[test]
 fn rolling_back_v18_migrated_memory_ignores_its_legacy_dedup_key() {
     let store = Store::open_in_memory().unwrap();
     let proposal = measured_memory_proposal(&store, "  Élan   uses  Rust  ");

@@ -7929,6 +7929,9 @@ impl Store {
         } else {
             cur.text.clone()
         };
+        let detach_proposal = stored_text != cur.text
+            || scope != cur.scope
+            || enabled.unwrap_or(cur.enabled) != cur.enabled;
         self.transaction(|st| {
             let duplicate: Option<String> = st
                 .conn
@@ -7944,14 +7947,15 @@ impl Store {
                 );
             }
             st.ex(
-                "UPDATE memories SET text=?2, dedup_key=?3, scope=?4, enabled=?5, updated_at=?6, proposal_id=NULL WHERE id=?1",
+                "UPDATE memories SET text=?2, dedup_key=?3, scope=?4, enabled=?5, updated_at=?6, proposal_id=CASE WHEN ?7 THEN NULL ELSE proposal_id END WHERE id=?1",
                 params![
                     id,
                     stored_text,
                     dedup_key,
                     scope,
                     enabled.unwrap_or(cur.enabled),
-                    now()
+                    now(),
+                    detach_proposal
                 ],
             )?;
             st.get_memory(id)
