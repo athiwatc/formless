@@ -5125,7 +5125,13 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   Human-readable file labels escape terminal controls and directional formatting;
   JSON retains the original metadata path strings.
   Plain mode uses the current Session working directory and preserves built-in
-  precedence, including its `/exit` and `/switch` aliases. Expanded bodies are
+  precedence, including its `/exit` and `/switch` aliases. It also handles
+  `/retry [--model X]`, `/limit N|off`, `/good [comment]`, `/bad [comment]`,
+  `/unrate` and list-only `/queue`; `/help` lists these controls. An empty line
+  resumes a paused or interrupted Run. When forecast confirmation is required,
+  plain `/retry` and empty-line resume show the estimate and dispatch only after
+  an explicit `y` or `yes`; other responses cancel. `/good` and `/bad` rate the
+  Session's latest Run. Expanded bodies are
   sent as literal message text and never redispatched as slash commands; `//`
   remains the raw slash-text escape. Invalid-template invocations report the
   current filename and reason even after a diagnostic note was dismissed.
@@ -5874,11 +5880,14 @@ previous headless Run's Session.
   picks what is printed:
   - `text` (default): the answer streams, progress on stderr;
   - `final`: only the last answer, on stdout when the Run ends, with
-    progress on stderr only when it's a terminal;
+    ordinary progress on stderr only when it's a terminal;
   - `json`: one `{session_id, status, answer, result, error}` object at the end;
     `answer` retains its text form. `result` carries the validated JSON value
     on a successful schema Run and is null otherwise;
   - `jsonl-events`: every event, one per line; `--json` is the same for a Run.
+  Text and final modes write provider retry reason, wait, attempt and Ctrl-C
+  guidance to stderr unless `--quiet`; final retains this retry-only notice
+  when stderr is redirected. JSON output and JSON event output are unchanged.
   - With `--estimate`, `text` prints the human forecast and `json` prints one
     forecast object. `--json` is an alias for the forecast object in this
     mode. `final` and `jsonl-events` are usage errors for estimates.
@@ -6310,7 +6319,11 @@ platform APIs leave the feature inactive and do not retry automatically.
     client made up. Settings reports notifications as on only after the
     room acknowledges the subscription; a refusal explains the reason,
     including a full device list, invalid subscription, or push not being
-    configured on the relay.
+    configured on the relay. At the ten-device limit, a request without a
+    safely identified previous subscription is refused without evicting any
+    entry. Settings explains that the subscription was not added, no other
+    device was removed, and—if this is a rotation—the previous subscription
+    could not be identified for safe replacement.
   - When an approval or `ask_user` question starts waiting, the daemon
     sends the relay `{"relay":"push"}` immediately, then coalesces further
     attention during the 30-second gap into one trailing push when the gap
@@ -6321,6 +6334,13 @@ platform APIs leave the feature inactive and do not retry automatically.
     opt-in with the relay's VAPID key and re-registers it after the current
     authenticated relay handshake; it never asks permission again. The room
     replaces the previous endpoint during rotation, even at the device cap.
+    After `push_subscribed`, the app records the acknowledged endpoint in the
+    origin's service-worker storage while push remains opted in. If a browser
+    supplies a new subscription without the old one, this same-device lineage
+    identifies the prior endpoint for replacement; reconnect also uses it if
+    the event was not processed before the app opened. The lineage is cleared
+    on opt-out or Forget. If no acknowledged lineage is available, the client
+    does not guess an endpoint or remove another device.
     If no app window is open, the service worker retains the pending rotation
     until the next authenticated app connection. A failed VAPID-key lookup
     leaves the old subscription intact and retries the pending rotation on a
