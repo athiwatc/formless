@@ -5394,25 +5394,25 @@ impl Daemon {
                     let mut registry_tools = std::collections::HashMap::new();
                     for (info, version) in st.current_tools()? {
                         if info.name.to_ascii_lowercase().starts_with(&server_prefix) {
-                            registry_tools.insert(info.name.clone(), (info, version));
+                            registry_tools.insert(info.name.to_ascii_lowercase(), (info, version));
                         }
                     }
                     for tool in &tools {
                         let registry_name = crate::mcp::registry_name(&name, &tool.name);
                         if let Some((info, version)) = st.get_tool_by_name(&registry_name)? {
-                            registry_tools.insert(info.name.clone(), (info, version));
+                            registry_tools.insert(info.name.to_ascii_lowercase(), (info, version));
                         }
                     }
                     Ok((listed, findable, registry_tools))
                 })?;
                 let live_registry_names: std::collections::HashSet<String> = tools
                     .iter()
-                    .map(|tool| crate::mcp::registry_name(&name, &tool.name))
+                    .map(|tool| crate::mcp::registry_name(&name, &tool.name).to_ascii_lowercase())
                     .collect();
                 let mut list = Vec::with_capacity(tools.len() + registry_tools.len());
                 for tool in &tools {
                     let registry_name = crate::mcp::registry_name(&name, &tool.name);
-                    let stored = registry_tools.get(&registry_name);
+                    let stored = registry_tools.get(&registry_name.to_ascii_lowercase());
                     let canonical_name = stored
                         .map(|(info, _)| info.name.as_str())
                         .unwrap_or(&registry_name);

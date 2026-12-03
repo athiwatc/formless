@@ -76,6 +76,7 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         "界".repeat(1100)
     );
     *remote.locked() = hostile.clone();
+    *remote_name.locked() = "Count".into();
     let name = crate::mcp::registry_name("private-server", "count");
     *missing_tool.locked() = Some("other".into());
     let unsynced = daemon
@@ -88,7 +89,7 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         .as_array()
         .unwrap()
         .iter()
-        .find(|tool| tool["name"] == "count")
+        .find(|tool| tool["name"] == "Count")
         .unwrap();
     let (initial_info, initial_version) = daemon
         .with_store(|st| Ok(st.get_tool_by_name(&name)?.unwrap()))
@@ -104,6 +105,7 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     let live_tokens = crate::storage::estimate_tokens(&live_definition.to_string());
     assert_eq!(unsynced_count["description"], live_description.text);
     assert_eq!(unsynced_count["tokens"], json!(initial_tokens));
+    assert_eq!(unsynced_count["listed_in_new_session_prefix"], true);
     assert_ne!(initial_tokens, live_tokens);
     assert_eq!(initial_info.current_version, 1);
     let (other_info, other_version) = daemon
@@ -133,6 +135,7 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     assert_eq!(unsynced["enabled_tokens"], json!(reported_prefix_tokens));
     assert!(reported_prefix_tokens >= other_tokens);
     *missing_tool.locked() = None;
+    *remote_name.locked() = "count".into();
     let restarted = daemon
         .handle(Request::RestartMcpServer {
             name: "private-server".into(),
@@ -147,6 +150,7 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         .await
         .unwrap();
     let expected = descriptions::screen(&hostile);
+    assert_eq!(live["tools"][0]["name"], "count");
     assert_eq!(live["tools"][0]["description"], expected.text);
     assert_eq!(live["tools"][0]["description_review"], json!(expected));
     let (tool, version) = daemon
@@ -177,11 +181,12 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     let mut listed_tokens = 0;
     let mut find_tools_tokens = 0;
     for listed in live["tools"].as_array().unwrap() {
-        let registry_name =
+        let remote_registry_name =
             crate::mcp::registry_name("private-server", listed["name"].as_str().unwrap());
         let (info, version) = daemon
-            .with_store(|st| Ok(st.get_tool_by_name(&registry_name)?.unwrap()))
+            .with_store(|st| Ok(st.get_tool_by_name(&remote_registry_name)?.unwrap()))
             .unwrap();
+        let registry_name = info.name.clone();
         let definition = toolreg::registry_definition(&info, &version);
         let tokens = crate::storage::estimate_tokens(&definition.to_string());
         assert_eq!(listed["tokens"], json!(tokens));
