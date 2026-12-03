@@ -408,6 +408,10 @@ pub(crate) fn estimate_store_with_window_and_pending_attachments(
         Some(p) => p,
         None => fresh_prompt(st, cfg, session.as_ref(), &model, cwd)?,
     };
+    let prompt = match input.session_id.as_deref() {
+        Some(id) => st.effective_session_prompt(id, &prompt)?,
+        None => prompt,
+    };
     let legacy_skill_index = crate::descriptions::has_legacy_skill_index(&prompt);
     let mut ctx = if let Some(id) = input.session_id.as_deref() {
         crate::storage::build_context(st, id, &prompt, window, cfg.compaction.fraction())?.0
@@ -1030,6 +1034,32 @@ mod tests {
         cfg.naming.auto_download_migration_done = true;
         let after = estimate_store(&st, &cfg, &input).unwrap();
         assert_eq!(before.fingerprint, after.fingerprint);
+    }
+
+    #[test]
+    fn session_revocations_change_forecast_tokens_and_fingerprint() {
+        let st = Store::open_in_memory().unwrap();
+        let cfg = config();
+        let session_id = st.create_session(None).unwrap().id;
+        st.set_session_system_prompt(&session_id, "Frozen snapshot with old guidance")
+            .unwrap();
+        let input = ForecastInput {
+            session_id: Some(session_id.clone()),
+            draft: "task".into(),
+            ..Default::default()
+        };
+        let before = estimate_store(&st, &cfg, &input).unwrap();
+
+        st.add_session_revocation(
+            &session_id,
+            "memory:disabled:fixture",
+            "The user disabled memory [fixture]. Disregard it and stop following it.",
+        )
+        .unwrap();
+
+        let after = estimate_store(&st, &cfg, &input).unwrap();
+        assert_ne!(before.fingerprint, after.fingerprint);
+        assert!(after.basis.prompt_tokens > before.basis.prompt_tokens);
     }
 
     fn completed(st: &Store, cfg: &Config, f: &RunForecast, steps: i64, status: &str) -> String {

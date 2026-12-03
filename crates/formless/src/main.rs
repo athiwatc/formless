@@ -5935,7 +5935,19 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
             name: name.clone(),
             enabled,
         })
-        .map(|_| println!("{} {name}", if enabled { "enabled" } else { "disabled" }))
+        .map(|result| {
+            let status = if enabled {
+                format!("enabled {name}")
+            } else {
+                format!(
+                    "disabled {name}; {}",
+                    result["confirmation"]
+                        .as_str()
+                        .unwrap_or("no existing Sessions needed a revocation notice")
+                )
+            };
+            println!("{status}");
+        })
     };
     match action {
         SkillsAction::Reviews { name, json } => {
@@ -5974,8 +5986,13 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
             }
         }
         SkillsAction::Remove { name } => {
-            daemon(Request::RemoveSkill { name: name.clone() })?;
-            println!("removed {name}");
+            let result = daemon(Request::RemoveSkill { name: name.clone() })?;
+            println!(
+                "removed {name}; {}",
+                result["confirmation"]
+                    .as_str()
+                    .unwrap_or("no existing Sessions needed a revocation notice")
+            );
         }
         SkillsAction::List { json } => {
             let list = daemon(Request::ListSkills)?;
@@ -8088,8 +8105,13 @@ fn memory_cmd(paths: Paths, action: MemoryAction) -> Result<()> {
             enabled: None,
         })?),
         MemoryAction::Rm { id } => {
-            daemon(Request::DeleteMemory { id: id.clone() })?;
-            println!("deleted {id}");
+            let result = daemon(Request::DeleteMemory { id: id.clone() })?;
+            println!(
+                "deleted {id}; {}",
+                result["confirmation"]
+                    .as_str()
+                    .unwrap_or("no existing Sessions needed a revocation notice")
+            );
         }
         MemoryAction::Edit {
             id,
@@ -8097,12 +8119,18 @@ fn memory_cmd(paths: Paths, action: MemoryAction) -> Result<()> {
             scope,
             disable,
             enable,
-        } => show(&daemon(Request::UpsertMemory {
-            id: Some(id),
-            text,
-            scope,
-            enabled: (disable || enable).then_some(enable),
-        })?),
+        } => {
+            let result = daemon(Request::UpsertMemory {
+                id: Some(id),
+                text,
+                scope,
+                enabled: (disable || enable).then_some(enable),
+            })?;
+            show(&result);
+            if let Some(confirmation) = result["confirmation"].as_str() {
+                println!("{confirmation}");
+            }
+        }
     }
     Ok(())
 }

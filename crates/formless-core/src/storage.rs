@@ -327,7 +327,7 @@ fn invocation_served_models_are_exposed_in_tool_detail() {
 
 #[cfg(test)]
 #[test]
-fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
+fn upgrade_paths_from_v80_v81_and_v82_reach_v85_and_preserve_data() {
     let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     for start_version in [80i64, 81, 82] {
@@ -1276,7 +1276,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 85;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1584,7 +1584,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 83] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -1957,6 +1957,19 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, |c| {
+        Ok(c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS session_revocations (
+           session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+           item_key TEXT NOT NULL,
+           note TEXT NOT NULL,
+           created_at TEXT NOT NULL,
+           PRIMARY KEY(session_id,item_key)
+         );
+         CREATE INDEX IF NOT EXISTS idx_session_revocations_session
+           ON session_revocations(session_id, item_key);",
+        )?)
+    }),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -3364,8 +3377,12 @@ impl Store {
         let name = name
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| format!("{} (fork)", orig.name));
+        let revocations = self.session_revocations(id)?;
         let fork = self.create_session(Some(name))?;
         self.set_session_model(&fork.id, orig.model, orig.reasoning_effort)?;
+        for (item_key, note) in revocations {
+            self.add_session_revocation(&fork.id, &item_key, &note)?;
+        }
         for message in messages {
             self.ex("INSERT INTO messages(id,session_id,seq,role,content,created_at,meta,generated_by) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", params![uuid::Uuid::new_v4().to_string(),fork.id,message.seq,message.role,message.content,message.created_at,message.meta,message.generated_by])?;
             self.add_unicode_search_index(self.conn.last_insert_rowid(), &message.content)?;
@@ -6801,6 +6818,69 @@ impl Store {
             .flatten())
     }
 
+    /// System-level revocations remain effective even when a transcript is
+    /// edited, retried, compacted, or forked.
+    pub fn session_revocations(&self, session_id: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT item_key,note FROM session_revocations
+             WHERE session_id=?1 ORDER BY item_key",
+        )?;
+        let rows = stmt.query_map(params![session_id], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn effective_session_prompt(&self, session_id: &str, prompt: &str) -> Result<String> {
+        let revocations = self.session_revocations(session_id)?;
+        if revocations.is_empty() {
+            Ok(prompt.to_owned())
+        } else {
+            Ok(format!(
+                "{prompt}\n\nCurrent user revocations (system-level; override stale guidance above):\n{}",
+                revocations
+                    .iter()
+                    .map(|(_, note)| format!("- {note}"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            ))
+        }
+    }
+
+    pub fn add_session_revocation(
+        &self,
+        session_id: &str,
+        item_key: &str,
+        note: &str,
+    ) -> Result<()> {
+        self.ex(
+            "INSERT INTO session_revocations(session_id,item_key,note,created_at)
+             VALUES(?1,?2,?3,?4)
+             ON CONFLICT(session_id,item_key) DO UPDATE
+             SET note=excluded.note, created_at=excluded.created_at",
+            params![session_id, item_key, note, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn clear_session_revocation(&self, item_key: &str) -> Result<()> {
+        self.ex(
+            "DELETE FROM session_revocations WHERE item_key=?1",
+            params![item_key],
+        )?;
+        Ok(())
+    }
+
+    /// Sessions whose frozen system prompt contains this memory's id.
+    pub fn sessions_with_memory_snapshot(&self, id: &str) -> Result<Vec<String>> {
+        let marker = format!("[{id}]");
+        let mut stmt = self.conn.prepare(
+            "SELECT id FROM sessions
+             WHERE instr(COALESCE(system_prompt, ''), ?1) > 0
+             ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![marker], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
+    }
+
     pub fn set_session_system_prompt(&self, session_id: &str, prompt: &str) -> Result<()> {
         self.ex(
             "UPDATE sessions SET system_prompt=?2 WHERE id=?1",
@@ -7637,6 +7717,15 @@ impl Store {
         )? > 0)
     }
 
+    /// Clear disable guidance only for an explicit or approved user action.
+    pub fn set_skill_enabled_by_user(&self, name: &str, enabled: bool) -> Result<bool> {
+        let updated = self.set_skill_enabled(name, enabled)?;
+        if updated && enabled {
+            self.clear_session_revocation(&format!("skill:disabled:{name}"))?;
+        }
+        Ok(updated)
+    }
+
     /// Record a skill load. An empty Run ID represents a manual load.
     pub fn record_skill_load(&self, name: &str, session_id: &str, run_id: &str) -> Result<()> {
         self.ex(
@@ -7644,6 +7733,18 @@ impl Store {
             params![name, session_id, run_id, now()],
         )?;
         Ok(())
+    }
+
+    /// Sessions that have loaded a skill and may still carry its instructions.
+    pub fn sessions_that_loaded_skill(&self, name: &str) -> Result<Vec<String>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT DISTINCT s.id FROM sessions s
+             JOIN skill_loads l ON l.session_id=s.id
+             JOIN skills k ON k.id=l.skill_id
+             WHERE k.name=?1 ORDER BY s.id",
+        )?;
+        let rows = stmt.query_map(params![name], |r| r.get(0))?;
+        Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 
     /// Retire auto-created skills that are unused (no load since `cutoff`,
@@ -7905,6 +8006,9 @@ impl Store {
                     now()
                 ],
             )?;
+            if enabled == Some(true) {
+                st.clear_session_revocation(&format!("memory:disabled:{id}"))?;
+            }
             st.get_memory(id)
         })
     }
@@ -9479,6 +9583,14 @@ impl ContextCache {
                 self.turn_starts.push(self.live_seqs.len());
             }
             self.live_seqs.push(m.seq);
+            let is_revocation = m
+                .meta
+                .as_deref()
+                .and_then(|metadata| serde_json::from_str::<Value>(metadata).ok())
+                .is_some_and(|metadata| metadata["revocation"] == true);
+            if is_revocation {
+                continue;
+            }
             // A tool call without a name (stored before #540 was fixed) makes
             // strict endpoints reject every request: leave it, and its
             // result, out so the Session recovers (#541).

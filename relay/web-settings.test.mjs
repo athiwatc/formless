@@ -105,6 +105,32 @@ test('adding an existing disabled memory reports that it remains off', async () 
   assert.equal(c.errors.at(-1), 'Already remembered (disabled); it remains off until you explicitly enable it.');
 });
 
+test('revocation management actions show the daemon session confirmation', async () => {
+  const calls = [], toasts = [];
+  const confirmation = 'Revocation takes effect in 1 active Session now; other Sessions receive the change on their next Session/compaction.';
+  const c = vm.createContext({
+    request: async req => { calls.push(req); return { sessions_notified: 1, confirmation }; },
+    toast: text => toasts.push(text),
+    note: () => {},
+  });
+  vm.runInContext(fn('act'), c);
+  await c.act({ type: 'set_skill_enabled', name: 'revocable-skill', enabled: false }, 'Disabled revocable-skill');
+  await c.act({ type: 'delete_memory', id: 'memory-1' }, 'Deleted');
+  assert.deepEqual(calls.map(req => req.type), ['set_skill_enabled', 'delete_memory']);
+  assert.deepEqual(toasts, [
+    'Disabled revocable-skill · ' + confirmation,
+    'Deleted · ' + confirmation,
+  ]);
+});
+
+test('editing memory shows the daemon revocation confirmation', async () => {
+  const c = fixture();
+  const confirmation = 'Revocation takes effect in 1 active Session now; other Sessions receive the change on their next Session/compaction.';
+  c.ask = async () => ({ id: 'memory-1', enabled: true, confirmation });
+  await c.editMemory({ id: 'memory-1', text: 'Old fixture note' });
+  assert.equal(c.errors.at(-1), 'Saved · ' + confirmation);
+});
+
 test('enabling naming auto-download asks consent before saving', async () => {
   const c = fixture();
   let prompt;
