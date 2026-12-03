@@ -621,12 +621,7 @@ mod tests {
             &mut input,
             &mut output,
             prompt_line,
-            |_, _| {
-                Ok((
-                    vec!["main".into(), "cheap".into()],
-                    listed_prices.clone(),
-                ))
-            },
+            |_, _| Ok((vec!["main".into(), "cheap".into()], listed_prices.clone())),
             |_, _, model| {
                 assert_eq!(model, "main");
                 Ok(ProbeResult {
