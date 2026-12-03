@@ -10581,6 +10581,21 @@ mod tests {
     }
 
     #[test]
+    fn doctor_does_not_create_a_database_for_a_fresh_profile() {
+        let root = tempfile::tempdir().unwrap();
+        let paths =
+            formless_core::Paths::from_dirs(root.path().join("data"), root.path().join("config"))
+                .unwrap();
+        assert!(!paths.db_file().exists());
+
+        let report = super::doctor_json(&paths).unwrap();
+
+        assert!(!paths.db_file().exists());
+        assert_eq!(report["db_present"], false);
+        assert!(report["run_files"].is_null());
+    }
+
+    #[test]
     fn run_file_coverage_stays_on_stderr_in_shipped_cli_fixture() {
         let output = std::process::Command::new(std::env::current_exe().unwrap())
             .args([
