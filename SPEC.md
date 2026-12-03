@@ -3609,6 +3609,23 @@ such as `read_file`, `read_text_file` and `file_read`.
   fails to parse keeps its id when the id is readable. Removing or
   renaming anything is a new protocol version (rules in
   `formless-protocol`).
+- `GetSession` remains the complete transcript snapshot for existing clients.
+  `GetSessionPage` is the additive web path: `after_seq` returns only later
+  messages, `before_seq` returns a bounded older page, and `limit` without a
+  cursor returns the newest page. Pages remain in transcript order and report
+  `history_has_older` and `history_revision`; a reconnect may provide its known
+  revision, and a mismatch returns `history_reset` with only the newest bounded
+  page so stale edits/deletions are discarded without resending unchanged history.
+  The web starts at the tail and fetches older pages as the reader scrolls
+  upward. Restoring a saved bookmark also walks bounded older pages until its
+  primary anchor is available, retaining newer pages and preserving the
+  visible reading-block anchor.
+  A reconnect retains loaded messages and asks
+  only for messages after the last loaded sequence. `GetToolsSnapshot`,
+  `GetSettingsSnapshot`, and `GetProposalsSnapshot` accept an opaque
+  `known_version` and omit `value` when the current version is unchanged;
+  otherwise they return the new `version` and full `value`. Existing list and
+  settings requests retain their original response shapes.
 - A client whose protocol version is outside the daemon's range **refuses to
   attach** with a clear message (no silent incompatibility) that points to
   `formless daemon restart`. Restart uses protocol shutdown. If an incompatible
