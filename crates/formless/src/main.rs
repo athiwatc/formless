@@ -45,6 +45,7 @@ mod update_http;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use formless_core::capability::cap_family;
 use formless_core::daemon::{daemon_reachable, Daemon};
 use formless_core::provider::probe_blocking;
 use formless_core::{Config, Paths};
@@ -1515,11 +1516,6 @@ enum ApprovalsAction {
         #[arg(long)]
         json: bool,
     },
-}
-
-/// A Capability's family: "fs" for fs:read:/x, "net" for net:host.
-fn cap_family(cap: &str) -> &str {
-    cap.split(':').next().unwrap_or(cap)
 }
 
 fn approvals_cmd(paths: &Paths, action: ApprovalsAction) -> Result<()> {

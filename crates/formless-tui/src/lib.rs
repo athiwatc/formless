@@ -60,6 +60,7 @@ use crossterm::terminal::{
 };
 use crossterm::ExecutableCommand;
 use formless_core::auth::has_provider_credential;
+use formless_core::capability::cap_family;
 use formless_core::config::Config;
 use formless_core::daemon::ensure_daemon;
 use formless_core::onboarding::{load as load_seen, Seen};
@@ -14140,12 +14141,6 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App, focus: Option<keys::ChatFoc
         spans.push(Span::styled(tip, ui::dim(app.color)));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-/// Whether a note reports a problem (it stays until dismissed).
-/// A Capability's family: "fs" for fs:read:/x, "net" for net:host.
-fn cap_family(cap: &str) -> &str {
-    cap.split(':').next().unwrap_or(cap)
 }
 
 /// The central approvals list (SPEC §10.3), optionally one family.
