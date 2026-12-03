@@ -6527,12 +6527,14 @@ impl Daemon {
         let target = self.target(cfg, session_id, None).await?;
         let main_model =
             self.resolve_model_named(&target.model, cfg, target.provider.name(), false)?;
-        let utility_model = target
-            .provider
-            .settings()
+        let provider_cfg = cfg.provider_cfg_ref(Some(target.provider.name()))?;
+        let utility_model = provider_cfg
             .utility_model
             .as_deref()
-            .map(|model| self.resolve_model_named(model, cfg, target.provider.name(), false))
+            .map(|model| {
+                let model = provider_cfg.resolve_alias(model);
+                self.resolve_model_named(&model, cfg, target.provider.name(), false)
+            })
             .transpose()?;
         let task_provider = if utility_model
             .as_deref()
@@ -17401,11 +17403,11 @@ impl Daemon {
                     .filter(|m| m.seq > prev_up_to && m.seq <= compact_up_to),
             ))
         })?;
-        let configured_utility_model = provider
-            .settings()
+        let provider_cfg = cfg.provider_cfg_ref(Some(provider.name()))?;
+        let configured_utility_model = provider_cfg
             .utility_model
             .as_deref()
-            .map(|utility| provider.settings().resolve_alias(utility));
+            .map(|utility| provider_cfg.resolve_alias(utility));
         let utility_model = if cfg.compaction.model.is_none() {
             configured_utility_model.clone()
         } else {
@@ -21581,7 +21583,11 @@ mod internal_usage_tests {
         );
         let mut config = Config::default();
         config.provider.model = "main".into();
-        config.provider.utility_model = Some("utility".into());
+        config
+            .provider
+            .aliases
+            .insert("utility-alias".into(), "utility".into());
+        config.provider.utility_model = Some("utility-alias".into());
         config.provider.fallback_models = vec!["main".into()];
         let price = |input, output| crate::config::ModelPrice {
             input,
@@ -21867,7 +21873,7 @@ mod internal_usage_tests {
                         .as_str()
                         .is_some_and(|content| content.contains("Part 1 of "));
                     seen.lock().unwrap().push((model.clone(), first_part));
-                    if model == "utility" && first_part {
+                    if model == "utility-alias" || (model == "utility" && first_part) {
                         (
                             StatusCode::SERVICE_UNAVAILABLE,
                             AxumJson(json!({"error": "offline model failure"})),
@@ -21886,11 +21892,19 @@ mod internal_usage_tests {
         );
         let mut config = Config::default();
         config.provider.model = "main".into();
-        config.provider.utility_model = Some("utility".into());
-        config.provider.fallback_models = vec!["utility".into()];
+        config
+            .provider
+            .aliases
+            .insert("utility-alias".into(), "utility".into());
+        config.provider.utility_model = Some("utility-alias".into());
+        config.provider.fallback_models = vec!["utility-alias".into()];
         config.compaction.server_side = false;
         let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
-        let provider = daemon.provider(&cfg).await.unwrap();
+        let provider = daemon
+            .provider(&cfg)
+            .await
+            .unwrap()
+            .resolved_dispatch("main");
         let (session_id, last) = daemon
             .with_store(|store| {
                 let session_id = store.create_session(None)?.id;
