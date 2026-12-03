@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Check Jobs/Memory Settings table containment and filtering with shipped UI."""
+"""Check Jobs/Goals/Memory Settings table containment and filtering with shipped UI."""
 import argparse
 import functools
 import http.server
@@ -29,7 +29,7 @@ def expose(route):
     hook = r"""
     window.__settings1652 = payload => {
       $("pair").classList.add("hidden"); $("app").classList.remove("hidden"); S.view="settings"; renderChrome(); renderView();
-      S.jobs=payload.jobs; S.memories=payload.memories; S.local=true; renderSettings();
+      S.jobs=payload.jobs; S.goals=payload.goals; S.memories=payload.memories; S.local=true; renderSettings();
     };
 """
     route.fulfill(status=200, content_type="text/javascript", body=source[:end] + hook + source[end:])
@@ -38,6 +38,8 @@ def expose(route):
 payload = dict(
     jobs=[dict(id="job-long",prompt="uniquejob_ไทย_日本語_" * 60,author="user",enabled=False,approved=True),
           dict(id="job-short",prompt="short job",author="user",enabled=False,approved=True)],
+    goals=[dict(id="goal-long",title="uniquegoal_தமிழ்_日本語_" * 60,
+                acceptance_criteria="Completion criteria",status="open",session_ids=[],job_ids=[],subtasks=[])],
     memories=[dict(id="memory-long",text="uniquememory_ไทย_日本語_" * 60,scope="user",author="user",enabled=True),
               dict(id="memory-short",text="short memory",scope="user",author="user",enabled=False)],
 )
@@ -59,9 +61,10 @@ try:
                 page.evaluate("size => document.documentElement.style.fontSize=size+'px'", font)
                 page.evaluate("value => __settings1652(value)", payload)
                 sections=page.locator('.settings-records')
-                assert sections.count()==2
+                assert sections.count()==3
                 assert sections.nth(0).locator('.record-prose').all_text_contents()[0].startswith(payload['jobs'][0]['prompt'])
-                assert sections.nth(1).locator('.record-prose').all_text_contents()[0].startswith(payload['memories'][0]['text'])
+                assert sections.nth(1).locator('.record-prose').all_text_contents()[0].startswith(payload['goals'][0]['title'])
+                assert sections.nth(2).locator('.record-prose').all_text_contents()[0].startswith(payload['memories'][0]['text'])
                 geometry=page.evaluate("""() => {
                   const view=document.querySelector('#view-settings');
                   const bounds=view.getBoundingClientRect();
@@ -93,12 +96,12 @@ try:
                     button.evaluate("el => el.scrollIntoView({block:'nearest',inline:'nearest'})")
                     button.focus()
                     assert button.evaluate("""el => {const r=el.getBoundingClientRect(),w=el.closest('.table-wrap').getBoundingClientRect();return el===document.activeElement && r.left>=w.left-1 && r.right<=w.right+1;}"""), button.evaluate("el => JSON.stringify({text:el.textContent,button:el.getBoundingClientRect().toJSON(),wrapper:el.closest('.table-wrap').getBoundingClientRect().toJSON(),scroll:el.closest('.table-wrap').scrollLeft})")
-                for query, expected in [('uniquejob',(1,0)),('uniquememory',(0,1)),('short',(1,1)),('',(2,2))]:
+                for query, expected in [('uniquejob',(1,0,0)),('uniquegoal',(0,1,0)),('uniquememory',(0,0,1)),('short',(1,0,1)),('',(2,1,2))]:
                     page.locator('#settings-filter').fill(query)
                     counts=page.evaluate("""() => [...document.querySelectorAll('.settings-records')].map(section => [...section.querySelectorAll('tbody > tr')].filter(row=>!row.classList.contains('hidden')).length)""")
                     assert counts==list(expected), (query,counts,expected)
                 page.screenshot(path=str(args.out / f"settings-{width}-{font}.png"))
-                print(f"PASS Settings Jobs/Memory {width}px / root {font}px", flush=True)
+                print(f"PASS Settings Jobs/Goals/Memory {width}px / root {font}px", flush=True)
                 page.close()
         browser.close()
 finally:

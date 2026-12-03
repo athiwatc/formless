@@ -27,6 +27,18 @@ pub(super) fn secondary(destination: Destination, row: &crate::pages::Row) -> Op
                 text("next_run")
             }
         ),
+        Destination::Goals | Destination::SessionGoals => format!(
+            "{} · {} subtasks",
+            value
+                .get("acceptance_criteria")
+                .and_then(serde_json::Value::as_str)
+                .filter(|criteria| !criteria.is_empty())
+                .unwrap_or("No acceptance criteria"),
+            value
+                .get("subtasks")
+                .and_then(serde_json::Value::as_array)
+                .map_or(0, Vec::len)
+        ),
         Destination::Memory => format!(
             "Scope: {}",
             if text("scope").is_empty() {

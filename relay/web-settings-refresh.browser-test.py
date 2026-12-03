@@ -14,10 +14,10 @@ ROOT = Path(__file__).resolve().parent
 BACKGROUND = ["get_settings", "status", "list_description_reviews"]
 LISTS = [
     "list_mcp_servers", "list_providers", "list_harness_changes", "list_relay_clients",
-    "list_skills", "list_memories", "list_jobs",
+    "list_skills", "list_memories", "list_jobs", "list_goals",
 ]
 HOOK = """
-  let calls = [], held = [], active = new Map(), maximum = 0, holdType = null, connection = 0;
+  let calls = [], commands = [], held = [], active = new Map(), maximum = 0, holdType = null, connection = 0;
   const settings = {tui: { language: 'th', animations: false, notify: 'off' }};
   const head = {cursor: 'audit-head', action: 'head', actor: 'fixture'};
   const tail = {cursor: 'audit-tail', action: 'tail', actor: 'fixture'};
@@ -30,8 +30,13 @@ HOOK = """
     active.set(conn, count);
     maximum = Math.max(maximum, count);
     calls.push(type);
+    commands.push(command);
     const response = {get_settings: settings, list_description_reviews: [review],
-      status: {pid: 42}, list_providers: {providers: [], roles: {}}, list_audit: []};
+      status: {pid: 42}, list_providers: {providers: [], roles: {}}, list_audit: [],
+      list_goals: {goals: [{id: 'fixture-goal',
+        title: command.session_id ? 'Session-only goal' : 'Global-only goal',
+        status: 'open', acceptance_criteria: '', session_ids: [], job_ids: [],
+        subtasks: [{title: 'completed synthetic subtask', status: 'done', due_at: '2000-01-01'}]}]}};
     const result = type === holdType
       ? new Promise((resolve, reject) => { holdType = null; held.push({resolve, reject}); })
       : Promise.resolve(response[type] ?? []);
@@ -42,6 +47,7 @@ HOOK = """
       $('pair').classList.add('hidden');
       $('app').classList.remove('hidden');
       S.view = 'chat';
+      S.sessions = [{id: 'session-1', name: 'Session One', archived: false}];
       S.auditPages = 2;
       S.audit = [head, tail];
       this.connect();
@@ -65,10 +71,12 @@ HOOK = """
     settle(index, result) { held[index].resolve(result); },
     reject(index) { held[index].reject(new Error('fixture timeout')); },
     heldCount: () => held.length,
-    reset() { calls = []; maximum = 0; },
+    reset() { calls = []; commands = []; maximum = 0; },
     snapshot: () => ({calls, maximum, serverCount: S.mcpServers?.length, reviewCount: S.descriptionReviews?.length,
       status: S.status?.pid, notes: S.notes.map(note => note.text),
-      auditPages: S.auditPages, audit: S.audit.map(entry => entry.cursor)}),
+      auditPages: S.auditPages, audit: S.audit.map(entry => entry.cursor),
+      goalRequests: commands.filter(command => command.type === 'list_goals').map(command => command.session_id || null),
+      sessionGoalCount: S.sessionGoals?.length}),
   };
 """
 
@@ -112,6 +120,18 @@ def exercise(page, url, app):
     assert result["calls"] == BACKGROUND + LISTS, result["calls"]
     assert result["auditPages"] == 2 and result["audit"] == ["audit-head", "audit-tail"]
 
+    page.get_by_label("Filter Goals by Session").select_option("session-1")
+    expect(page.get_by_text("Session-only goal", exact=True)).to_be_visible()
+    expect(page.get_by_text("done", exact=True)).to_be_visible()
+    expect(page.get_by_text("overdue", exact=True)).to_have_count(0)
+    expect(page.get_by_text("Global-only goal", exact=True)).to_have_count(0)
+    result = after_requests(page)
+    assert result["goalRequests"][-1] == "session-1"
+    assert result["sessionGoalCount"] == 1
+    page.get_by_label("Filter Goals by Session").select_option("")
+    expect(page.get_by_text("Global-only goal", exact=True)).to_be_visible()
+    expect(page.get_by_text("Session-only goal", exact=True)).to_have_count(0)
+
     # A local mutation's continuation and its broadcast may overlap.
     page.evaluate("""() => {
       const f = __settingsRefreshFixture;
@@ -131,6 +151,15 @@ def exercise(page, url, app):
     assert result["calls"].count("list_memories") == 2
     assert result["calls"].count("list_providers") == 1
     assert "list_audit" not in result["calls"]
+
+    page.evaluate("""() => {
+      const f = __settingsRefreshFixture;
+      f.reset();
+      f.events('goals_changed');
+    }""")
+    result = after_requests(page)
+    assert result["calls"] == BACKGROUND + ["list_goals"]
+    assert result["maximum"] == 1
 
     # Leaving the view stops the remaining Settings-only lists from dispatching.
     page.evaluate("""() => {

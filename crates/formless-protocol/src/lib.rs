@@ -621,6 +621,7 @@ pub const FEATURES: &[&str] = &[
     REVIEWED_SEND_MODE_FEATURE,
     REVIEWED_STEER_RUN_FEATURE,
     TOPIC_ORCHESTRATION_FEATURE,
+    "shared_goals_v1",
     MAIN_CHAT_BACKEND_FEATURE,
     IDLE_STEP_OFF_FEATURE,
     USAGE_BY_DAY_UTC_OFFSET_FEATURE,
@@ -1862,6 +1863,38 @@ pub struct JobRunInfo {
     pub started_at: String,
     #[serde(default)]
     pub finished_at: Option<String>,
+}
+
+/// A durable goal shared only with explicitly linked Sessions and jobs.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GoalInfo {
+    pub id: String,
+    pub title: String,
+    pub acceptance_criteria: String,
+    /// `open` or `closed`.
+    pub status: String,
+    pub subtasks: Vec<GoalSubtaskInfo>,
+    pub session_ids: Vec<String>,
+    pub job_ids: Vec<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+/// An ordered, dependency-aware part of a durable Goal.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct GoalSubtaskInfo {
+    pub id: String,
+    pub goal_id: String,
+    pub title: String,
+    /// `todo`, `doing`, `blocked`, or `done`.
+    pub status: String,
+    pub dependencies: Vec<String>,
+    pub due_at: Option<String>,
+    pub run_id: Option<String>,
+    pub invocation_id: Option<String>,
+    pub artifact_id: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
 }
 
 /// A built-in's measured use (SPEC §8.8).
@@ -3629,6 +3662,45 @@ pub enum Request {
     },
     /// Scheduled jobs (SPEC §9.7).
     ListJobs,
+    /// Durable Goals, globally or for a Session's explicit Session/job links (SPEC §5.8.1).
+    ListGoals {
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        include_closed: bool,
+    },
+    /// Create/edit/link Goals and their subtasks (SPEC §5.8.1).
+    /// `action` is one of `create`, `update`, `close`, `link_session`,
+    /// `link_job`, `add_subtask`, or `update_subtask`.
+    ManageGoal {
+        action: String,
+        #[serde(default)]
+        session_id: Option<String>,
+        #[serde(default)]
+        target_session_id: Option<String>,
+        #[serde(default)]
+        goal_id: Option<String>,
+        #[serde(default)]
+        subtask_id: Option<String>,
+        #[serde(default)]
+        job_id: Option<String>,
+        #[serde(default)]
+        title: Option<String>,
+        #[serde(default)]
+        acceptance_criteria: Option<String>,
+        #[serde(default)]
+        status: Option<String>,
+        #[serde(default)]
+        dependencies: Option<Vec<String>>,
+        #[serde(default)]
+        due_at: Option<String>,
+        #[serde(default)]
+        run_id: Option<String>,
+        #[serde(default)]
+        invocation_id: Option<String>,
+        #[serde(default)]
+        artifact_id: Option<String>,
+    },
     /// Add a job as the user (approved): `cron` for recurring (a cron
     /// expression or plain English, "every weekday at 9am"), else `at`.
     AddJob {
@@ -4447,6 +4519,8 @@ pub enum Event {
     MemoryUpdated,
     /// Scheduled jobs changed (SPEC §9.7).
     JobsChanged,
+    /// Durable Goals or subtasks changed (SPEC §5.8.1).
+    GoalsChanged,
     /// A stalled Invocation is active again (clears the stall flag).
     InvocationActivity {
         #[serde(default)]
@@ -4525,6 +4599,7 @@ impl Event {
             | Event::SkillsChanged
             | Event::MemoryUpdated
             | Event::JobsChanged
+            | Event::GoalsChanged
             | Event::UserQuestionClosed { .. }
             | Event::HarnessPermissionClosed { .. }
             | Event::ToolUpdated { .. }

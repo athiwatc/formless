@@ -179,6 +179,13 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd("usage", "", "tokens and cost of this Session", Session),
     cmd(
+        "goals",
+        "",
+        "list open Goals linked to this Session (or globally when none is selected)",
+        Session,
+    ),
+    cmd("goals all", "", "list all open Goals globally", Session),
+    cmd(
         "pager diagram",
         "[N]",
         "a Mermaid diagram at full size (←/→ scroll)",

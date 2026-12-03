@@ -7878,6 +7878,52 @@
             } }, "Delete")))))))
         : h("p", { class: "muted" }, "None yet. The agent can also schedule_run."),
       h("div", { class: "detail-actions" }, h("button", { class: "btn small", type: "button", onclick: () => newJob() }, "New job"))));
+    const goalDueOverdue = (dueAt) => {
+      if (!dueAt) return false;
+      const value = /^\d{4}-\d{2}-\d{2}$/.test(dueAt) ? dueAt + "T23:59:59.999" : dueAt;
+      const timestamp = Date.parse(value);
+      return Number.isFinite(timestamp) && timestamp < Date.now();
+    };
+    const goalSessionScope = S.goalSessionScope || "";
+    const goals = goalSessionScope ? (S.sessionGoals || []) : (S.goals || []);
+    const goalSessionSelect = h("select", { "aria-label": "Filter Goals by Session" },
+      h("option", { value: "", selected: !goalSessionScope }, "All Sessions"),
+      (S.sessions || []).filter((session) => !session.archived).map((session) =>
+        h("option", { value: session.id, selected: session.id === goalSessionScope }, session.name)));
+    goalSessionSelect.addEventListener("change", async () => {
+      S.goalSessionScope = goalSessionSelect.value;
+      if (!S.goalSessionScope) {
+        S.sessionGoals = null;
+      } else {
+        const sessionId = S.goalSessionScope;
+        const result = await request({ type: "list_goals", session_id: sessionId }).catch(() => null);
+        if (S.goalSessionScope === sessionId) S.sessionGoals = result?.goals || [];
+      }
+      renderSettings();
+    });
+    grid.append(h("section", { class: "settings-records" },
+      h("div", { class: "settings-record-heading" }, h("h3", null, goalSessionScope ? "Open Goals · Session" : "Open Goals"), goalSessionSelect),
+      goals.length ? h("div", { class: "table-wrap" }, h("table", { class: "table" },
+        h("tbody", null, goals.map((goal) => h("tr", null,
+          h("td", { class: "record-prose" }, h("strong", null, goal.title),
+            goal.acceptance_criteria ? h("div", null, goal.acceptance_criteria) : null,
+            h("div", { class: "muted" }, "Sessions: " + (goal.session_ids || []).join(", ") + " · Jobs: " + (goal.job_ids || []).join(", ")),
+            (goal.subtasks || []).length ? h("ul", null, goal.subtasks.map((subtask) => {
+              const overdue = subtask.status !== "done" && goalDueOverdue(subtask.due_at);
+              return h("li", null,
+                h("strong", { class: subtask.status === "blocked" ? "error" : overdue ? "warning" : "" },
+                  subtask.status + (overdue ? " · overdue" : "")),
+                " · ", subtask.title,
+                subtask.due_at ? h("span", { class: "muted" }, " · due " + subtask.due_at) : null);
+            })) : null),
+          h("td", null,
+            h("button", { class: "btn small danger", type: "button", onclick: async () => {
+              if (await ask({ title: "Close this Goal?", text: goal.title, ok: "Close" })) {
+                await act({ type: "manage_goal", action: "close", goal_id: goal.id }, "Closed");
+                refreshSettings();
+              }
+            } }, "Close")))))))
+        : h("p", { class: "muted" }, "No open Goals.")));
     const memories = S.memories || [];
     grid.append(h("section", { class: "settings-records" }, h("h3", null, "Memory"),
       h("p", { class: "muted" }, "Notes the agent keeps about your preferences; they go into new sessions' prompts."),
@@ -8980,6 +9026,7 @@
     skills: "list_skills",
     memories: "list_memories",
     jobs: "list_jobs",
+    goals: "list_goals",
   };
   const settingsBackground = ["settings", "status", "descriptionReviews"];
   const settingsDomains = [...settingsBackground, ...Object.keys(settingsLists), "audit"];
@@ -8991,7 +9038,17 @@
     return settingsConnectionReady() && connection?.ws === S.ws && connection?.channel === S.channel;
   }
   function refreshSettings() {
-    return requestSettingsRefresh(settingsDomains);
+    const refresh = requestSettingsRefresh(settingsDomains);
+    const sessionId = S.goalSessionScope;
+    if (sessionId) {
+      request({ type: "list_goals", session_id: sessionId }).then((result) => {
+        if (S.goalSessionScope === sessionId) {
+          S.sessionGoals = result.goals || [];
+          if (S.view === "settings") renderSettings();
+        }
+      }).catch(() => {});
+    }
+    return refresh;
   }
   function requestSettingsRefresh(domains) {
     if (!settingsConnectionReady()) return Promise.resolve();
@@ -9054,6 +9111,12 @@
       case "audit":
         await loadAudit(false, true);
         break;
+      case "goals": {
+        const list = await request({ type: settingsLists[domain] }).catch(() => null);
+        if (!isSettingsConnection(connection)) return;
+        S.goals = list?.goals || [];
+        break;
+      }
       default: {
         const list = await request({ type: settingsLists[domain] }).catch(() => null);
         if (isSettingsConnection(connection)) S[domain] = list || (domain === "providers" ? { providers: [], roles: {} } : []);
@@ -10742,6 +10805,9 @@
         break;
       case "jobs_changed":
         requestSettingsRefresh([...settingsBackground, "jobs", "harness", "audit"]);
+        break;
+      case "goals_changed":
+        requestSettingsRefresh([...settingsBackground, "goals"]);
         break;
       case "subagent_started":
         if (here) {

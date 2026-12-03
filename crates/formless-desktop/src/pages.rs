@@ -32,6 +32,8 @@ impl Page {
             | Destination::Skills
             | Destination::Memory
             | Destination::Jobs
+            | Destination::Goals
+            | Destination::SessionGoals
             | Destination::Proposals => {
                 let values = value.as_array().ok_or("Expected a list from the daemon")?;
                 values

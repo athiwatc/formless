@@ -327,10 +327,10 @@ fn invocation_served_models_are_exposed_in_tool_detail() {
 
 #[cfg(test)]
 #[test]
-fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
+fn draft_goal_schema_fits_disposable_combined_upgrades_without_renumbering() {
     let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
-    for start_version in [80i64, 81, 82] {
+    for start_version in [80i64, 81, 82, 84] {
         let path = dir.join(format!("v{start_version}.db"));
         {
             let conn = Connection::open(&path).unwrap();
@@ -387,6 +387,23 @@ fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
         assert!(has_col("jobs", "source_session_id"));
         assert!(has_col("invocations", "served_models"));
         assert!(has_col("subagents", "served_model"));
+        goal_storage::create_goal_schema_draft(&store.conn).unwrap();
+        for table in ["goals", "goal_sessions", "goal_jobs", "goal_subtasks"] {
+            let exists: bool = store
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name=?1)",
+                    [table],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert!(exists, "draft Goal table {table} from v{start_version}");
+        }
+        let draft_version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(draft_version, SCHEMA_VERSION, "draft from v{start_version}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -9324,6 +9341,19 @@ pub fn build_context(
 #[path = "plan_context.rs"]
 mod plan_context;
 
+#[path = "goal_storage.rs"]
+mod goal_storage;
+
+#[cfg(test)]
+impl Store {
+    pub(crate) fn apply_goal_schema_draft_for_test(&self) -> Result<()> {
+        goal_storage::create_goal_schema_draft(&self.conn)
+    }
+}
+
+#[path = "goal_context.rs"]
+mod goal_context;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SteerCandidate {
     pub(crate) id: String,
@@ -9543,11 +9573,13 @@ impl ContextCache {
                 }
             }
         }
-        // Plan state is read on every projection, outside the cached base and
-        // persisted prompt. Forecasts, compaction and dispatch share this path.
+        // Plan and Goal state are read on every projection, outside the cached
+        // base and persisted prompt. Forecasts and dispatch share this path.
         let mut context = self.ctx.clone();
         let mut tokens: usize = self.tokens.iter().sum();
-        if plan_context::append(store, session_id, &mut context)? {
+        let has_plan = plan_context::append(store, session_id, &mut context)?;
+        let has_goals = goal_context::append(store, session_id, &mut context)?;
+        if has_plan || has_goals {
             let projected = crate::provenance::project(&context[..1]);
             tokens = tokens
                 .saturating_sub(self.tokens.first().copied().unwrap_or(0))
