@@ -352,6 +352,7 @@ enum Pending {
     UpdateModule,
     ListSessions,
     GetSession,
+    GetSessionAndMarkViewed,
     TopicCapability {
         epoch: u64,
     },
@@ -3029,7 +3030,10 @@ impl App {
         if let Some(c) = &self.client {
             let state_read = match &req {
                 Request::GetSession { id } | Request::GetSessionAndMarkViewed { id }
-                    if matches!(kind, Pending::GetSession) =>
+                    if matches!(
+                        &kind,
+                        Pending::GetSession | Pending::GetSessionAndMarkViewed
+                    ) =>
                 {
                     Some((id.clone(), self.run_state_revision))
                 }
@@ -3604,7 +3608,7 @@ impl App {
                                     if let Some(first) = self.start_session() {
                                         self.switch_session(first.id.clone());
                                         self.request(
-                                            Pending::GetSession,
+                                            Pending::GetSessionAndMarkViewed,
                                             Request::GetSessionAndMarkViewed { id: first.id },
                                         );
                                     } else {
@@ -3686,7 +3690,7 @@ impl App {
                                 self.switch_session(s.id.clone());
                                 self.sessions.insert(0, s.clone());
                                 self.request(
-                                    Pending::GetSession,
+                                    Pending::GetSessionAndMarkViewed,
                                     Request::GetSessionAndMarkViewed { id: s.id },
                                 );
                                 self.view = View::Chat;
@@ -5363,7 +5367,8 @@ impl App {
                                 Err(e) => self.notes.push(format!("export failed: {e}")),
                             }
                         }
-                        Pending::GetSession => {
+                        kind @ (Pending::GetSession | Pending::GetSessionAndMarkViewed) => {
+                            let attach_snapshot = matches!(kind, Pending::GetSessionAndMarkViewed);
                             if state_read.as_ref().is_some_and(|(session, _)| {
                                 self.current.as_deref() != Some(session.as_str())
                             }) {
@@ -5403,7 +5408,7 @@ impl App {
                                         });
                                     }
                                     let search_jump = self.search_jump.take();
-                                    self.follow_chat_bottom();
+                                    self.set_session_snapshot_scroll(attach_snapshot);
                                     self.search_jump = search_jump;
                                     self.loaded_search_jump(id);
                                 }
@@ -5965,6 +5970,20 @@ impl App {
     fn follow_chat_bottom(&mut self) {
         self.search_jump = None;
         self.chat_scroll_top = None;
+    }
+
+    fn set_session_snapshot_scroll(&mut self, attach: bool) {
+        if attach {
+            self.chat_scroll_top = if self
+                .resume_brief
+                .as_ref()
+                .is_some_and(|brief| brief["visible"] == true)
+            {
+                Some(0)
+            } else {
+                None
+            };
+        }
     }
 
     fn is_current(&self, session_id: &str) -> bool {
@@ -10579,7 +10598,7 @@ impl App {
                         self.switch_session(hit.session_id.clone());
                         self.start_search_jump(hit.clone());
                         self.request(
-                            Pending::GetSession,
+                            Pending::GetSessionAndMarkViewed,
                             Request::GetSessionAndMarkViewed { id: hit.session_id },
                         );
                         if self
@@ -10681,7 +10700,7 @@ impl App {
                     if let Some(s) = self.selected_session().cloned() {
                         self.switch_session(s.id.clone());
                         self.request(
-                            Pending::GetSession,
+                            Pending::GetSessionAndMarkViewed,
                             Request::GetSessionAndMarkViewed { id: s.id },
                         );
                         self.view = View::Chat;
@@ -10862,7 +10881,7 @@ impl App {
                                 self.jump_to = Some(call.created_at);
                                 self.switch_session(id.clone());
                                 self.request(
-                                    Pending::GetSession,
+                                    Pending::GetSessionAndMarkViewed,
                                     Request::GetSessionAndMarkViewed { id },
                                 );
                                 self.view = View::Chat;
@@ -16411,7 +16430,10 @@ impl App {
                 if let Some(&i) = matches.get(sel.min(matches.len().saturating_sub(1))) {
                     let id = self.sessions[i].id.clone();
                     self.switch_session(id.clone());
-                    self.request(Pending::GetSession, Request::GetSessionAndMarkViewed { id });
+                    self.request(
+                        Pending::GetSessionAndMarkViewed,
+                        Request::GetSessionAndMarkViewed { id },
+                    );
                     self.view = View::Chat;
                 }
             }
@@ -23355,6 +23377,32 @@ mod tests {
         app.scroll_chat_up(5);
         app.follow_chat_bottom();
         assert_eq!(app.chat_scroll_top, None);
+    }
+
+    #[test]
+    fn session_snapshot_scroll_reveals_brief_only_on_attachment() {
+        let mut app = test_app();
+        app.chat_scroll_top = Some(27);
+        app.resume_brief = Some(serde_json::json!({"visible": true}));
+        app.set_session_snapshot_scroll(false);
+        assert_eq!(
+            app.chat_scroll_top,
+            Some(27),
+            "background refresh preserves position"
+        );
+        app.set_session_snapshot_scroll(true);
+        assert_eq!(
+            app.chat_scroll_top,
+            Some(0),
+            "eligible attach starts at the brief"
+        );
+        app.chat_scroll_top = Some(42);
+        app.resume_brief = Some(serde_json::json!({"visible": false}));
+        app.set_session_snapshot_scroll(true);
+        assert_eq!(
+            app.chat_scroll_top, None,
+            "attach without a brief follows the tail"
+        );
     }
 
     #[test]

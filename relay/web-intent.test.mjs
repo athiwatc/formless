@@ -1005,7 +1005,9 @@ test('clearing search invalidates an in-flight reply', async () => {
 test('opening Session clears old messages and merges live appended messages into snapshot', async () => {
   const wait = deferred();
   const noop = () => {};
-  const c = setup(['openSession','saveDraft', 'onEvent'], { applySessionLiveState: noop, notifyFor: noop, renderComposer: noop,
+  const revealed = [];
+  const c = setup(['openSession','saveDraft', 'onEvent'], { applySessionLiveState: (_id, result) => { c.S.resumeBrief = result.resume_brief; }, notifyFor: noop, renderComposer: noop,
+    revealResumeBrief: () => revealed.push(c.S.current),
     act: request => { assert.deepEqual({ ...request }, { type: 'get_session_and_mark_viewed', id: 'B' }); return wait.promise; }, request: async () => ({}), prefs: memoryPrefs(),
     rendered: new Map(), closeSidebar: noop, renderHistory: noop, renderRunTools: noop, renderStatus: noop,
     renderQueue: noop, renderPlan: noop, renderStep: noop, renderRunBanner: noop, renderAll: noop, isRunning: () => false });
@@ -1014,8 +1016,28 @@ test('opening Session clears old messages and merges live appended messages into
   const a = c.openSession('B'); assert.equal(c.S.messages.length, 0);
   c.onEvent({ type: 'message_appended', session_id: 'B', message: { id: 'duplicate', role: 'user' } });
   c.onEvent({ type: 'message_appended', session_id: 'B', message: { id: 'live', role: 'user' } });
-  wait.resolve({ messages: [{ id: 'snapshot' }, { id: 'duplicate' }] }); await a;
+  wait.resolve({ resume_brief: { session_id: 'B', visible: true }, messages: [{ id: 'snapshot' }, { id: 'duplicate' }] }); await a;
   assert.deepEqual(Array.from(c.S.messages, m => m.id), ['snapshot', 'duplicate', 'live']);
+  assert.deepEqual(revealed, ['B']);
+});
+test('eligible brief reveal pins the attachment to the transcript top; hidden briefs retain tailing', () => {
+  const calls = [], anchor = { top: 0, candidates: [] };
+  const c = setup(['revealResumeBrief'], {
+    S: { current: 'A', view: 'chat', follow: true, resumeBrief: { session_id: 'A', visible: true } },
+    reading: { anchor: null }, setReadingAdjustment: value => calls.push(['offset', value]),
+    invalidateReadingRoots: () => calls.push(['invalidate']), writeReadingTop: value => calls.push(['top', value]),
+    captureReadingAnchor: () => anchor,
+  });
+  assert.equal(c.revealResumeBrief(), true);
+  assert.equal(c.S.follow, false);
+  assert.equal(c.reading.anchor, anchor);
+  assert.ok(calls.some(([kind, value]) => kind === 'top' && value === 0));
+  c.S.resumeBrief.visible = false;
+  c.S.follow = true;
+  calls.length = 0;
+  assert.equal(c.revealResumeBrief(), false);
+  assert.equal(c.S.follow, true);
+  assert.deepEqual(calls, []);
 });
 test('resume-brief save and reset cannot update a different session after awaiting', async () => {
   const findButton = (node, label) => {

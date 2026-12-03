@@ -192,7 +192,10 @@ impl App {
         self.view = View::Chat;
         if self.current.as_deref() != Some(id.as_str()) {
             self.switch_session(id.clone());
-            self.request(Pending::GetSession, Request::GetSessionAndMarkViewed { id });
+            self.request(
+                Pending::GetSessionAndMarkViewed,
+                Request::GetSessionAndMarkViewed { id },
+            );
         }
     }
 

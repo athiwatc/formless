@@ -5962,6 +5962,16 @@
     if (force) resumeReadingFollow();
     settleReadingLayout();
   }
+  function revealResumeBrief() {
+    const brief = S.resumeBrief;
+    if (S.view !== "chat" || !brief?.visible || brief.session_id !== S.current) return false;
+    S.follow = false;
+    setReadingAdjustment(0);
+    invalidateReadingRoots();
+    writeReadingTop(0);
+    reading.anchor = captureReadingAnchor();
+    return true;
+  }
   function readingInput(direction, duration = 1200) {
     if (S.sessionLoad?.id === S.current && S.sessionLoad.status === "pending" && !S.messages.length) return;
     reading.writeTop = null;
@@ -9209,6 +9219,7 @@
     }
     if (!isRunning()) S.activity = null;
     renderAll();
+    if (S.resumeBrief?.visible) revealResumeBrief();
     void flushOutbox();
   }
   async function newSession() {
