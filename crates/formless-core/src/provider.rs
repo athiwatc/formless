@@ -115,6 +115,25 @@ pub(crate) fn summarize_prompt(max_output_tokens: Option<u64>) -> String {
     }
 }
 
+fn summary_output_limit_parameter(cfg: &ProviderCfg, model: &str) -> &'static str {
+    if cfg.anthropic() {
+        "max_tokens"
+    } else if cfg.responses() {
+        "max_output_tokens"
+    } else {
+        let resolved = cfg.resolve_alias(model).to_ascii_lowercase();
+        let family = resolved.rsplit('/').next().unwrap_or(&resolved);
+        if ["gpt-5", "o1", "o3", "o4"]
+            .iter()
+            .any(|prefix| model_family(family, prefix))
+        {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        }
+    }
+}
+
 fn url(base: &str, path: &str) -> String {
     format!("{}/{path}", base.trim_end_matches('/'))
 }
@@ -2823,11 +2842,7 @@ impl Provider {
                 json!({"model": model, "messages": messages, "stream": false})
             };
             if let Some(limit) = max_output_tokens {
-                if self.cfg.responses() {
-                    body["max_output_tokens"] = json!(limit);
-                } else {
-                    body["max_tokens"] = json!(limit);
-                }
+                body[summary_output_limit_parameter(&self.cfg, model)] = json!(limit);
             }
             dispatch.post_chat_served(&mut body, effort).await?
         };
@@ -6816,6 +6831,95 @@ mod tests {
         )
         .unwrap();
         (provider, seen, server)
+    }
+
+    async fn summary_provider(
+        api_style: &'static str,
+        model: &str,
+        extra_body: std::collections::BTreeMap<String, Value>,
+    ) -> (
+        Provider,
+        Arc<std::sync::Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let (path, response) = match api_style {
+            "anthropic" => (
+                "/messages",
+                json!({"content":[{"type":"text","text":"summary"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":2}}),
+            ),
+            "responses" => (
+                "/responses",
+                json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"summary"}]}],"usage":{"input_tokens":4,"output_tokens":2}}),
+            ),
+            _ => (
+                "/chat/completions",
+                json!({"choices":[{"message":{"content":"summary"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}),
+            ),
+        };
+        let app = axum::Router::new().route(
+            path,
+            axum::routing::post({
+                let seen = seen.clone();
+                move |axum::Json(body): axum::Json<Value>| {
+                    let seen = seen.clone();
+                    let response = response.clone();
+                    async move {
+                        seen.lock().unwrap().push(body);
+                        axum::Json(response)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let provider = Provider::new(
+            ProviderCfg {
+                base_url: format!("http://{address}"),
+                model: model.to_string(),
+                api_style: api_style.into(),
+                extra_body,
+                max_retries: 0,
+                ..Default::default()
+            },
+            "test-key".into(),
+        )
+        .unwrap();
+        (provider, seen, server)
+    }
+
+    #[tokio::test]
+    async fn chat_summaries_use_max_completion_tokens_for_gpt5() {
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        let (provider, seen, server) = summary_provider(
+            "chat",
+            "gpt-5",
+            std::collections::BTreeMap::new(),
+        )
+        .await;
+
+        provider
+            .summarize_with_output_limit("history", "gpt-5", 32)
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests[0]["max_completion_tokens"], 32);
+        assert!(requests[0].get("max_tokens").is_none());
+        drop(requests);
+        server.abort();
+
+        let cfg = ProviderCfg::default();
+        for model in ["o1", "o1-mini", "o3", "o4"] {
+            assert_eq!(
+                summary_output_limit_parameter(&cfg, model),
+                "max_completion_tokens"
+            );
+        }
     }
 
     #[tokio::test]
