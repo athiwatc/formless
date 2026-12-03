@@ -966,6 +966,9 @@ mark.find { background: var(--accent-soft); color: inherit; border-radius: 0.187
   .msg:has(> .msg-menu) { padding-top: 2.75rem; }
   #status-model { min-width: 2.75rem; min-height: 2.75rem; }
 }
+@media (pointer: coarse) and (orientation: landscape) and (max-height: 26rem) {
+  #transcript > .turn:has(.stream-tail) { margin-bottom: 0; }
+}
 @media (hover: none) {
   .copy { opacity: 1; }
   .codeblock > .copy { position: static; display: table; margin: 0.25rem 0.25rem 0 auto; }
