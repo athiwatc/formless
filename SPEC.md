@@ -628,10 +628,18 @@ than growing the map or losing an in-flight probe.
 - 429 / 5xx / dropped stream: automatic retry with exponential backoff,
   bounded (default 5 attempts). Exhaustion ⇒ the Run **pauses** and the error
   is surfaced in the TUI; a Run never silently fails.
-  Before each wait the daemon sends `ProviderRetrying {reason, wait_secs,
-  attempt, max_attempts}`, and the TUI and web activity line count it down
-  (`rate limited · retrying in 8s (2/5) · Esc to stop`); Esc interrupts
-  the Run, including a wait in progress.
+  Before each wait the daemon sends `ProviderRetrying` with an absolute
+  `retry_at_ms` deadline, the failed `model`, and `attempt` of
+  `max_attempts` (`wait_secs` remains for older clients). The model names the
+  failed attempt; the next logical request may re-enter failover and target a
+  different model. The TUI and web count down to the deadline, name the failed
+  model, show `retrying…`
+  for at most 30 seconds after expiry, and clear it on the next provider
+  outcome (`rate limited · retrying in 8s (2/5) · failed model gpt-4o · Esc to stop`);
+  `GetSession` includes the current retry event while a Run is active, so a
+  reconnect restores the same deadline and model; the daemon clears that
+  snapshot on the next provider outcome. Esc interrupts the Run, including a
+  wait in progress.
   Re-sending a dropped stream starts fresh assembly state for that attempt:
   content, reasoning, tool calls and their fragment modes, Responses call
   indexes, partial SSE fields, usage, truncation and stop reasons are discarded
@@ -5517,6 +5525,11 @@ source; online URLs remain on `main`.
 - Compaction is **visible** (notice in chat; checkpoint shown in Session
   detail) — never silent — and persisted in SQLite so resumed Sessions
   continue exactly.
+- `CompactionNotice.run_id` identifies the Run only when a run-bound
+  daemon-side summarizer succeeds, including a daemon-side fallback after
+  server-side compaction fails. It is absent for detached/manual compaction
+  and successful server-side compaction. Clients clear retry activity only
+  when this ID matches the retry's Run.
 
 ## 12. CLI
 
