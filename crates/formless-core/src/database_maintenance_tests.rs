@@ -273,6 +273,87 @@ async fn live_external_reader_does_not_stall_chat_reads_writes_or_run_admission(
     let _ = std::fs::remove_dir_all(root);
 }
 
+#[test]
+fn external_writer_skips_maintenance_promptly_and_restores_nondefault_timeout() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let (root, paths) = fixture_paths("fl-database-external-writer");
+    Config::default().save(&paths).unwrap();
+    let daemon = Daemon::new(paths.clone()).unwrap();
+    let session_id = daemon
+        .with_store(|store| Ok(store.create_session(None)?.id))
+        .unwrap();
+    grow_wal(&paths, &session_id, 1);
+
+    let external_writer = rusqlite::Connection::open(paths.db_file()).unwrap();
+    external_writer.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    external_writer
+        .execute(
+            "INSERT INTO messages(id,session_id,seq,role,content,created_at) \
+             VALUES(?1,?2,999,'user','external writer fixture','')",
+            rusqlite::params![uuid::Uuid::new_v4().to_string(), session_id],
+        )
+        .unwrap();
+
+    let (stats, elapsed, restored_timeout) = daemon
+        .with_store(|store| {
+            store.set_busy_timeout_millis(3_200)?;
+            let started = Instant::now();
+            let stats = store.maintenance_checkpoint_with_hook(true, |connection| {
+                let timeout_ms: i64 =
+                    connection.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+                assert_eq!(timeout_ms, 0, "all maintenance SQL is nonblocking");
+                Ok(())
+            })?;
+            Ok((stats, started.elapsed(), store.busy_timeout_millis()?))
+        })
+        .unwrap();
+    external_writer.execute_batch("ROLLBACK;").unwrap();
+
+    assert!(
+        stats.maintenance_busy,
+        "external writer skips maintenance work"
+    );
+    assert!(
+        elapsed < Duration::from_secs(1),
+        "maintenance did not wait for the ordinary SQLite timeout: {elapsed:?}"
+    );
+    assert_eq!(restored_timeout, 3_200);
+
+    drop(external_writer);
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn maintenance_checkpoint_restores_nondefault_timeout_after_sqlite_error() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let (root, paths) = fixture_paths("fl-database-maintenance-error");
+    Config::default().save(&paths).unwrap();
+    let daemon = Daemon::new(paths.clone()).unwrap();
+
+    let result = daemon.with_store(|store| {
+        store.set_busy_timeout_millis(1_379)?;
+        store.maintenance_checkpoint_with_hook(true, |connection| {
+            let timeout_ms: i64 =
+                connection.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+            assert_eq!(timeout_ms, 0, "maintenance timeout is scoped before SQL");
+            connection.execute_batch("THIS IS NOT VALID SQL;")?;
+            Ok(())
+        })
+    });
+
+    assert!(result.is_err(), "the injected SQLite error propagates");
+    assert_eq!(
+        daemon
+            .with_store(|store| store.busy_timeout_millis())
+            .unwrap(),
+        1_379
+    );
+
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(root);
+}
+
 #[tokio::test]
 async fn configured_cache_caps_evict_least_recently_used_entries() {
     let _env = crate::credential_env::EnvGuard::isolated();

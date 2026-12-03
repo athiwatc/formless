@@ -3733,9 +3733,11 @@ such as `read_file`, `read_text_file` and `file_read`.
  - **Idle database maintenance.** Hourly, the daemon passively checkpoints
    the WAL without waiting for readers. It runs `PRAGMA optimize` and truncates
    the WAL only when no Run, Invocation or pending handle is active and no
-   daemon reader connection is in use. The maintenance log reports checkpointed
-   WAL bytes, freelist pages and cache counts; maintenance-side SQLite busy
-   results are not returned to clients.
+   daemon reader connection is in use. The checkpoint, optimize and statistics
+   phase uses a zero busy timeout, then restores the ordinary connection timeout.
+   SQLite busy/locked results skip the remaining best-effort maintenance; they
+   are logged, not returned to clients. The maintenance log reports checkpointed
+   WAL bytes, freelist pages and cache counts.
  - **The Sessions list is one scan:** `sessions.message_count`, `preview` and
    `last_run_status` are columns kept true by triggers on `messages` and
    `runs` (schema v39, backfilled from the rows that existed) instead of

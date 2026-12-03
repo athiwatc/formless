@@ -18362,9 +18362,10 @@ impl Daemon {
             budget_keys_after,
             truncate_attempted = stats.truncate_attempted,
             truncate_busy = stats.truncate_busy,
+            maintenance_busy = stats.maintenance_busy,
             "database maintenance"
         );
-        Ok(stats.truncate_attempted && !stats.truncate_busy)
+        Ok(stats.truncate_attempted && !stats.maintenance_busy)
     }
 
     async fn optimize_message_search_pass(
