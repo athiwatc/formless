@@ -455,12 +455,14 @@ pub fn retire_tool_definition() -> Value {
         "type": "function",
         "function": {
             "name": RETIRE_TOOL,
-            "description": "Retire a Tool: instantly uncallable everywhere, data retained, restorable by the user. State your reason.",
+            "description": "Retire a Tool: instantly uncallable everywhere, data retained, restorable by the user. If the result reports dependents and requires_confirmation, inspect the impact and call again with confirm=true, the returned confirmation_token, and a meaningful reason.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "name": {"type": "string"},
-                    "reason": {"type": "string"}
+                    "reason": {"type": "string"},
+                    "confirm": {"type": "boolean", "default": false, "description": "Confirm retirement after reviewing an impact result that requires_confirmation."},
+                    "confirmation_token": {"type": "string", "description": "One-use token returned by the prior impact preview; required when confirming a Tool with dependents."}
                 },
                 "required": ["name", "reason"]
             }
@@ -952,6 +954,39 @@ pub fn code_dependencies(code: &str) -> (Vec<String>, Vec<String>) {
         list.dedup();
     }
     (tools, modules)
+}
+
+/// Literal shared `store` namespaces declared with an options object's `ns`.
+/// Dynamic namespace expressions are intentionally not guessed.
+pub fn store_namespace_dependencies(code: &str) -> Vec<String> {
+    let mut namespaces = Vec::new();
+    for (index, _) in code.match_indices("ns") {
+        let before = code[..index].chars().next_back();
+        if before.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$') {
+            continue;
+        }
+        let rest = code[index + 2..].trim_start();
+        let Some(rest) = rest.strip_prefix(':').map(str::trim_start) else {
+            continue;
+        };
+        let Some(quote) = rest
+            .chars()
+            .next()
+            .filter(|ch| matches!(ch, '\'' | '"' | '`'))
+        else {
+            continue;
+        };
+        let Some(end) = rest[1..].find(quote) else {
+            continue;
+        };
+        let name = &rest[1..1 + end];
+        if !name.is_empty() && !name.contains("${") {
+            namespaces.push(name.to_string());
+        }
+    }
+    namespaces.sort();
+    namespaces.dedup();
+    namespaces
 }
 
 /// Tags as stored: lowercase, without `#`, letters, digits, `-` and `_`

@@ -234,7 +234,7 @@ impl View {
     }
 }
 
-#[derive(Clone, PartialEq)]
+#[derive(Clone)]
 enum Pending {
     MainBackendSubscription,
     QuestionAnswer {
@@ -350,6 +350,12 @@ enum Pending {
     UndoRegistry,
     GetModule,
     UpdateModule,
+    RegistryImpact {
+        mutation: Request,
+        confirmed: bool,
+        always_confirm: bool,
+        instruction: String,
+    },
     ListSessions,
     GetSession,
     TopicCapability {
@@ -552,6 +558,134 @@ struct RollbackPick {
     tool_id: String,
     idx: usize,
     armed_version: Option<i64>,
+}
+
+struct LifecycleImpactReview {
+    preview: RegistryImpactPreview,
+    instruction: String,
+    scroll: usize,
+}
+
+fn registry_impact_summary(preview: &RegistryImpactPreview) -> String {
+    let mut lines = vec![format!(
+        "Impact preview: {} {}",
+        preview.name,
+        format!("{:?}", preview.action).to_lowercase()
+    )];
+    lines.push(format!("Dependent Tools: {}", preview.dependents.len()));
+    for dependent in &preview.dependents {
+        let paths = dependent
+            .paths
+            .iter()
+            .enumerate()
+            .map(|(index, path)| {
+                registry_impact_path(
+                    path,
+                    dependent
+                        .path_provenance
+                        .get(index)
+                        .map(Vec::as_slice)
+                        .unwrap_or_default(),
+                    &dependent.derived_from,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let versions = dependent
+            .versions
+            .iter()
+            .map(|version| format!("v{version}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        lines.push(format!(
+            "{}{}{}{}",
+            dependent.name,
+            if versions.is_empty() {
+                String::new()
+            } else {
+                format!(" ({versions})")
+            },
+            if paths.is_empty() {
+                String::new()
+            } else {
+                format!(" · {paths}")
+            },
+            if paths.is_empty() && !dependent.derived_from.is_empty() {
+                format!(" · {}", dependent.derived_from.join(", "))
+            } else {
+                String::new()
+            }
+        ));
+    }
+    lines.push(format!("Affected Sessions: {}", preview.sessions.len()));
+    for session in &preview.sessions {
+        lines.push(format!(
+            "{} · listed: {} · pinned: {}",
+            session.name,
+            session.listed_tools.join(", "),
+            session.pinned_tools.join(", ")
+        ));
+    }
+    if !preview.recent_invocations.is_empty() {
+        lines.push(format!(
+            "Invocations (last 30 days): {}",
+            preview
+                .recent_invocations
+                .iter()
+                .map(|entry| format!("{} {}", entry.count, entry.tool))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    }
+    for namespace in &preview.store_namespaces {
+        lines.push(format!(
+            "Store {}: {} keys, {} bytes{}{}",
+            namespace.name,
+            namespace.key_count,
+            namespace.bytes,
+            if namespace.deleted {
+                " · deleted by purge"
+            } else {
+                " · retained"
+            },
+            if namespace.used_by.is_empty() {
+                String::new()
+            } else {
+                format!(" · used by {}", namespace.used_by.join(", "))
+            }
+        ));
+    }
+    lines.join("\n")
+}
+
+fn registry_impact_path(
+    path: &[String],
+    provenance: &[Vec<String>],
+    fallback: &[String],
+) -> String {
+    let path_text = path.join(" → ");
+    let edge_sources = provenance
+        .iter()
+        .enumerate()
+        .filter_map(|(index, sources)| {
+            Some(format!(
+                "{}→{}: {}",
+                path.get(index)?,
+                path.get(index + 1)?,
+                sources.join("+")
+            ))
+        })
+        .collect::<Vec<_>>();
+    let source_text = if edge_sources.is_empty() {
+        fallback.join(", ")
+    } else {
+        edge_sources.join("; ")
+    };
+    if source_text.is_empty() {
+        path_text
+    } else {
+        format!("{path_text} [{source_text}]")
+    }
 }
 
 /// `/model`: pick a model and reasoning effort for the current Session,
@@ -1936,6 +2070,7 @@ struct App {
     jump_to: Option<String>,
     /// Open rollback version picker (Tools view, `b`).
     rollback_pick: Option<RollbackPick>,
+    lifecycle_review: Option<LifecycleImpactReview>,
     /// The `/model` picker (SPEC §17).
     model_overlay: Option<ModelOverlay>,
     /// The `@` file-completion popup (SPEC §5.6).
@@ -2065,6 +2200,8 @@ struct App {
     purge_arm: Option<String>,
     /// A Tool others call, waiting for a second `x` to retire it.
     retire_arm: Option<String>,
+    /// A Tool with dependent calls, waiting for a second `/tooloff`.
+    tooloff_arm: Option<String>,
     /// The last deleted Session, restorable with /undo while its window lasts.
     last_deleted: Option<(String, String)>,
     /// Open artifact viewer (/open).
@@ -2087,6 +2224,7 @@ struct App {
     module_detail: Option<ModuleDetail>,
     /// A module others load, waiting for a second delete.
     module_delete_arm: Option<String>,
+    module_rollback_arm: Option<(String, i64)>,
     /// AI-written summaries of what approvals' Tools do, by approval id.
     approval_summaries: HashMap<String, String>,
     /// Batch positions of held calls, by approval id (SPEC §5.2) …
@@ -2312,6 +2450,7 @@ impl App {
             call_idx: None,
             jump_to: None,
             rollback_pick: None,
+            lifecycle_review: None,
             model_overlay: None,
             mention: None,
             pending_send: None,
@@ -2384,6 +2523,7 @@ impl App {
             promotions: std::collections::VecDeque::new(),
             purge_arm: None,
             retire_arm: None,
+            tooloff_arm: None,
             last_deleted: None,
             pager: None,
             delete_arm: None,
@@ -2396,6 +2536,7 @@ impl App {
             modules: Vec::new(),
             module_detail: None,
             module_delete_arm: None,
+            module_rollback_arm: None,
             approval_summaries: HashMap::new(),
             approval_batches: HashMap::new(),
             approval_scopes: HashMap::new(),
@@ -2722,7 +2863,7 @@ impl App {
         // A list requested before the missing-Session reply can still contain
         // that Session. Only a fresh list may choose the replacement target.
         self.pending
-            .retain(|_, kind| *kind != Pending::ListSessions);
+            .retain(|_, kind| !matches!(kind, Pending::ListSessions));
         let pending = &self.pending;
         self.pending_since
             .retain(|request, _| pending.contains_key(request));
@@ -3023,6 +3164,124 @@ impl App {
         self.send_request(kind, req);
     }
 
+    fn preview_registry_impact(
+        &mut self,
+        id: String,
+        target: RegistryImpactTarget,
+        action: RegistryImpactAction,
+        mutation: Request,
+        confirmed: bool,
+        always_confirm: bool,
+        instruction: String,
+    ) {
+        self.cancel_pending_registry_impact();
+        if !confirmed {
+            self.lifecycle_review = None;
+        }
+        self.request(
+            Pending::RegistryImpact {
+                mutation,
+                confirmed,
+                always_confirm,
+                instruction,
+            },
+            Request::PreviewRegistryImpact { id, target, action },
+        );
+    }
+
+    fn cancel_pending_registry_impact(&mut self) {
+        let ids = self
+            .pending
+            .iter()
+            .filter_map(|(id, pending)| {
+                matches!(pending, Pending::RegistryImpact { .. }).then_some(*id)
+            })
+            .collect::<Vec<_>>();
+        for id in ids {
+            self.pending.remove(&id);
+            self.pending_since.remove(&id);
+        }
+    }
+
+    fn cancel_registry_impact(&mut self) {
+        self.cancel_pending_registry_impact();
+        self.lifecycle_review = None;
+        self.retire_arm = None;
+        self.purge_arm = None;
+        self.tooloff_arm = None;
+        self.module_delete_arm = None;
+        self.module_rollback_arm = None;
+        self.rollback_pick = None;
+    }
+
+    fn arm_registry_impact(&mut self, mutation: &Request) {
+        match mutation {
+            Request::RetireTool { id } => self.retire_arm = Some(id.clone()),
+            Request::PurgeTool { id } => self.purge_arm = Some(id.clone()),
+            Request::SetToolDisabled { id, disabled: true } => self.tooloff_arm = Some(id.clone()),
+            Request::RollbackTool { id, version } => {
+                if let Some(pick) = self
+                    .rollback_pick
+                    .as_mut()
+                    .filter(|pick| &pick.tool_id == id)
+                {
+                    pick.armed_version = Some(*version);
+                }
+            }
+            Request::DeleteModule { id } => self.module_delete_arm = Some(id.clone()),
+            Request::RollbackModule { id, version } => {
+                self.module_rollback_arm = Some((id.clone(), *version))
+            }
+            _ => {}
+        }
+    }
+
+    fn clear_registry_impact_arms(&mut self, mutation: &Request) {
+        match mutation {
+            Request::RetireTool { id } => {
+                if self.retire_arm.as_deref() == Some(id) {
+                    self.retire_arm = None;
+                }
+            }
+            Request::PurgeTool { id } => {
+                if self.purge_arm.as_deref() == Some(id) {
+                    self.purge_arm = None;
+                }
+            }
+            Request::SetToolDisabled { id, disabled: true } => {
+                if self.tooloff_arm.as_deref() == Some(id) {
+                    self.tooloff_arm = None;
+                }
+            }
+            Request::RollbackTool { id, .. } => {
+                if self
+                    .rollback_pick
+                    .as_ref()
+                    .is_some_and(|pick| &pick.tool_id == id)
+                {
+                    self.rollback_pick = None;
+                }
+            }
+            Request::DeleteModule { id } => {
+                if self.module_delete_arm.as_deref() == Some(id) {
+                    self.module_delete_arm = None;
+                }
+            }
+            Request::RollbackModule { id, version } => {
+                if self
+                    .module_rollback_arm
+                    .as_ref()
+                    .is_some_and(|(armed_id, armed_version)| {
+                        armed_id == id && armed_version == version
+                    })
+                {
+                    self.module_rollback_arm = None;
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn send_request(&mut self, kind: Pending, req: Request) {
         if let Some(c) = &self.client {
             let state_read = match &req {
@@ -3190,7 +3449,7 @@ impl App {
         // Forget all its request identities so a late reply cannot decrement
         // the waiting count of a later message's attachment stage.
         self.pending
-            .retain(|_, kind| *kind != Pending::MentionAttach);
+            .retain(|_, kind| !matches!(kind, Pending::MentionAttach));
         let pending = &self.pending;
         self.pending_since
             .retain(|request, _| pending.contains_key(request));
@@ -3806,6 +4065,35 @@ impl App {
                                 self.request(Pending::GetModule, Request::GetModule { id });
                             }
                         }
+                        Pending::RegistryImpact {
+                            mutation,
+                            confirmed,
+                            always_confirm,
+                            instruction,
+                        } => match serde_json::from_value::<RegistryImpactPreview>(result) {
+                            Ok(preview) => {
+                                self.notes.push(registry_impact_summary(&preview));
+                                if confirmed || (!always_confirm && preview.dependents.is_empty()) {
+                                    self.lifecycle_review = None;
+                                    self.clear_registry_impact_arms(&mutation);
+                                    self.fire(mutation);
+                                } else {
+                                    self.lifecycle_review = Some(LifecycleImpactReview {
+                                        preview: preview.clone(),
+                                        instruction: instruction.clone(),
+                                        scroll: 0,
+                                    });
+                                    self.arm_registry_impact(&mutation);
+                                    self.notes.push(instruction);
+                                }
+                            }
+                            Err(error) => {
+                                self.lifecycle_review = None;
+                                self.notes.push(format!(
+                                    "could not read lifecycle impact preview: {error}"
+                                ));
+                            }
+                        },
                         Pending::UpdateTool => {
                             let name = result["tool"]["name"]
                                 .as_str()
@@ -5632,20 +5920,41 @@ impl App {
                 })
             }
             KeyCode::Enter if pick.armed_version == Some(version) => {
-                self.fire(Request::RollbackTool {
-                    id: pick.tool_id,
-                    version,
-                });
-                self.notes.push(format!("rolled {name} back to v{version}"));
+                self.preview_registry_impact(
+                    pick.tool_id.clone(),
+                    RegistryImpactTarget::Tool,
+                    RegistryImpactAction::Rollback,
+                    Request::RollbackTool {
+                        id: pick.tool_id,
+                        version,
+                    },
+                    true,
+                    true,
+                    format!("Rolling {name} back to v{version} after the updated preview."),
+                );
+                self.notes
+                    .push(format!("rollback preview confirmed for {name} v{version}"));
                 None
             }
             KeyCode::Enter => {
                 self.invalidate_rollback_viewport();
+                self.preview_registry_impact(
+                    pick.tool_id.clone(),
+                    RegistryImpactTarget::Tool,
+                    RegistryImpactAction::Rollback,
+                    Request::RollbackTool {
+                        id: pick.tool_id.clone(),
+                        version,
+                    },
+                    false,
+                    true,
+                    format!("press Enter again to roll {name} back to v{version}"),
+                );
                 self.notes.push(format!(
-                    "press Enter again to roll {name} back to v{version}"
+                    "previewing impact before rollback of {name} v{version}"
                 ));
                 Some(RollbackPick {
-                    armed_version: Some(version),
+                    armed_version: None,
                     ..pick
                 })
             }
@@ -8175,12 +8484,26 @@ impl App {
                 match self.tools.iter().find(|t| t.name == name) {
                     Some(t) => {
                         let (id, disabled) = (t.id.clone(), !t.disabled);
-                        self.notes.push(if disabled {
-                            format!("Switched off {name}: the agent can't find or call it (/tooloff {name} again switches it on).")
+                        if disabled {
+                            let confirmed = self.tooloff_arm.as_deref() == Some(&id);
+                            if confirmed {
+                                self.tooloff_arm = None;
+                            }
+                            self.preview_registry_impact(
+                                id.clone(),
+                                RegistryImpactTarget::Tool,
+                                RegistryImpactAction::Disable,
+                                Request::SetToolDisabled { id, disabled: true },
+                                confirmed,
+                                false,
+                                format!("Repeat /tooloff {name} to confirm switching it off."),
+                            );
                         } else {
+                            self.notes.push(
                             format!("Switched on {name}.")
-                        });
-                        self.fire(Request::SetToolDisabled { id, disabled });
+                            );
+                            self.fire(Request::SetToolDisabled { id, disabled });
+                        }
                     }
                     None => self
                         .notes
@@ -9998,6 +10321,33 @@ impl App {
         if key.kind == KeyEventKind::Release {
             return;
         }
+        if key.code == KeyCode::Esc {
+            let review_open = self.lifecycle_review.is_some();
+            self.cancel_registry_impact();
+            if review_open {
+                return;
+            }
+        }
+        if let Some(review) = self.lifecycle_review.as_mut() {
+            let scroll_by: Option<isize> = match key.code {
+                KeyCode::Up if key.modifiers.is_empty() => Some(-1),
+                KeyCode::Down if key.modifiers.is_empty() => Some(1),
+                KeyCode::PageUp if key.modifiers.is_empty() => Some(-8),
+                KeyCode::PageDown if key.modifiers.is_empty() => Some(8),
+                _ => None,
+            };
+            if let Some(amount) = scroll_by {
+                if amount < 0 {
+                    review.scroll = review.scroll.saturating_sub(amount.unsigned_abs());
+                } else {
+                    review.scroll = review
+                        .scroll
+                        .saturating_add(amount as usize)
+                        .min(u16::MAX as usize);
+                }
+                return;
+            }
+        }
         if key
             .modifiers
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
@@ -10762,214 +11112,219 @@ impl App {
                 KeyCode::Esc => self.view = View::Chat,
                 _ => {}
             },
-            View::Tools => match key.code {
-                KeyCode::Up => self.tool_idx = self.tool_idx.saturating_sub(1),
-                KeyCode::Down => {
-                    self.tool_idx =
-                        (self.tool_idx + 1).min(self.visible_tools().len().saturating_sub(1))
-                }
-                KeyCode::Enter => {
-                    if let Some(call) = self.selected_call() {
-                        self.open_call(&call);
-                    } else if let Some(tool) = self.selected_tool().cloned() {
-                        self.request_tool(tool.id);
+            View::Tools => {
+                match key.code {
+                    KeyCode::Up => self.tool_idx = self.tool_idx.saturating_sub(1),
+                    KeyCode::Down => {
+                        self.tool_idx =
+                            (self.tool_idx + 1).min(self.visible_tools().len().saturating_sub(1))
                     }
-                }
-                KeyCode::Char('c') => {
-                    let f = &mut self.tool_filter;
-                    f.group = (f.group + 1) % lists::TOOL_GROUPS.len();
-                    f.collapsed.clear();
-                    self.tool_idx = 0;
-                }
-                KeyCode::Char('z') => {
-                    let group = self
-                        .selected_tool()
-                        .and_then(|t| lists::tool_group(t, self.tool_filter.group));
-                    if let Some(g) = group {
-                        self.tool_filter.collapsed.insert(g);
-                        self.tool_idx = self
-                            .tool_idx
-                            .min(self.visible_tools().len().saturating_sub(1));
-                    }
-                }
-                KeyCode::Char('Z') => self.tool_filter.collapsed.clear(),
-                KeyCode::Char('t') => {
-                    if let Some(tool) = self.selected_tool().cloned() {
-                        match self.tool_detail.clone().filter(|d| d.tool.id == tool.id) {
-                            Some(d) => self.start_run_editor(&d),
-                            None => self
-                                .request(Pending::RunToolInput, Request::GetTool { id: tool.id }),
+                    KeyCode::Enter => {
+                        if let Some(call) = self.selected_call() {
+                            self.open_call(&call);
+                        } else if let Some(tool) = self.selected_tool().cloned() {
+                            self.request_tool(tool.id);
                         }
                     }
-                }
-                KeyCode::Char('[') | KeyCode::Char(']') => {
-                    let n = self
-                        .tool_detail
-                        .as_ref()
-                        .filter(|d| Some(&d.tool.id) == self.selected_tool().map(|t| &t.id))
-                        .map_or(0, |d| d.recent_calls.len());
-                    self.call_idx = match (self.call_idx, key.code == KeyCode::Char(']')) {
-                        _ if n == 0 => None,
-                        (None, true) => Some(0),
-                        (Some(i), true) => Some((i + 1).min(n - 1)),
-                        (Some(0), false) | (None, false) => None,
-                        (Some(i), false) => Some(i - 1),
-                    };
-                }
-                KeyCode::Char('D') | KeyCode::Char('S') => {
-                    let mode = if key.code == KeyCode::Char('D') {
-                        EditMode::Description
-                    } else {
-                        EditMode::Schemas
-                    };
-                    if let Some(tool) = self.selected_tool().cloned() {
-                        match self.tool_detail.clone().filter(|d| d.tool.id == tool.id) {
-                            Some(d) => self.start_spec_editor(&d, mode),
-                            None => self
-                                .notes
-                                .push("open the Tool's detail first (Enter)".into()),
+                    KeyCode::Char('c') => {
+                        let f = &mut self.tool_filter;
+                        f.group = (f.group + 1) % lists::TOOL_GROUPS.len();
+                        f.collapsed.clear();
+                        self.tool_idx = 0;
+                    }
+                    KeyCode::Char('z') => {
+                        let group = self
+                            .selected_tool()
+                            .and_then(|t| lists::tool_group(t, self.tool_filter.group));
+                        if let Some(g) = group {
+                            self.tool_filter.collapsed.insert(g);
+                            self.tool_idx = self
+                                .tool_idx
+                                .min(self.visible_tools().len().saturating_sub(1));
                         }
                     }
-                }
-                KeyCode::Char('J') => {
-                    if let Some(call) = self.selected_call() {
-                        match call.session_id {
-                            Some(id) if self.sessions.iter().any(|s| s.id == id) => {
-                                self.jump_to = Some(call.created_at);
-                                self.switch_session(id.clone());
-                                self.request(Pending::GetSession, Request::GetSession { id });
-                                self.view = View::Chat;
-                            }
-                            _ => self.notes.push("that call's Session is gone".into()),
-                        }
-                    }
-                }
-                KeyCode::Char('e') => {
-                    if let Some(tool) = self.selected_tool().cloned() {
-                        self.request(Pending::ExportTool, Request::ExportTool { id: tool.id });
-                    }
-                }
-                KeyCode::Char('E') => {
-                    if let Some(tool) = self.selected_tool().cloned() {
-                        match &self.tool_detail {
-                            Some(d) if d.tool.id == tool.id => {
-                                let version = d
-                                    .versions
-                                    .iter()
-                                    .find(|v| v.version == tool.current_version)
-                                    .or_else(|| d.versions.last());
-                                let review_base_version = version.map(|v| v.version);
-                                let code = version.map(|v| v.code.clone()).unwrap_or_default();
-                                let chars: Vec<char> = code.chars().collect();
-                                let cursor = chars.len();
-                                self.editor_generation = self.editor_generation.wrapping_add(1);
-                                self.editor = Some(EditorState {
-                                    viewport: Default::default(),
-                                    draft: None,
-                                    original: None,
-                                    confirm_exit: false,
-                                    review_base_version,
-                                    vim: vim::Vim::default(),
-                                    tool_id: tool.id.clone(),
-                                    name: tool.name.clone(),
-                                    chars,
-                                    cursor,
-                                    mode: EditMode::Code,
-                                });
-                            }
-                            _ => {
-                                self.request_tool(tool.id);
-                                self.notes
-                                    .push("loading Tool detail; press E again to edit".into());
+                    KeyCode::Char('Z') => self.tool_filter.collapsed.clear(),
+                    KeyCode::Char('t') => {
+                        if let Some(tool) = self.selected_tool().cloned() {
+                            match self.tool_detail.clone().filter(|d| d.tool.id == tool.id) {
+                                Some(d) => self.start_run_editor(&d),
+                                None => self.request(
+                                    Pending::RunToolInput,
+                                    Request::GetTool { id: tool.id },
+                                ),
                             }
                         }
                     }
-                }
-                KeyCode::Char('i') => {
-                    self.import_mode = Some(ImportKind::Tool);
-                    self.view = View::Chat;
-                    self.notes
-                        .push("Type a tool bundle file path, then Enter.".into());
-                }
-                KeyCode::Char('o') => {
-                    let tool_id = self.selected_tool().map(|t| t.id.clone());
-                    self.fire(Request::RunOptimiser { tool_id });
-                    self.notes.push("optimiser started".into());
-                }
-                KeyCode::Char('x') => {
-                    if let Some(tool) = self.selected_tool().cloned() {
-                        let dependents = self.dependents_of(&tool.id);
-                        if tool.retired {
-                            self.fire(Request::RestoreTool { id: tool.id });
-                        } else if !dependents.is_empty()
-                            && self.retire_arm.as_deref() != Some(&tool.id)
-                        {
-                            // Others call it: their calls would fail (SPEC §10.4).
-                            self.notes.push(format!(
-                                "{} is used by {}; their calls to it will fail. Press x again to retire it.",
-                                tool.name,
-                                dependents.join(", ")
-                            ));
-                            self.retire_arm = Some(tool.id);
+                    KeyCode::Char('[') | KeyCode::Char(']') => {
+                        let n = self
+                            .tool_detail
+                            .as_ref()
+                            .filter(|d| Some(&d.tool.id) == self.selected_tool().map(|t| &t.id))
+                            .map_or(0, |d| d.recent_calls.len());
+                        self.call_idx = match (self.call_idx, key.code == KeyCode::Char(']')) {
+                            _ if n == 0 => None,
+                            (None, true) => Some(0),
+                            (Some(i), true) => Some((i + 1).min(n - 1)),
+                            (Some(0), false) | (None, false) => None,
+                            (Some(i), false) => Some(i - 1),
+                        };
+                    }
+                    KeyCode::Char('D') | KeyCode::Char('S') => {
+                        let mode = if key.code == KeyCode::Char('D') {
+                            EditMode::Description
                         } else {
-                            self.retire_arm = None;
-                            self.fire(Request::RetireTool { id: tool.id });
-                        }
-                    }
-                }
-                KeyCode::Char('b') => {
-                    if let Some(tool) = self.selected_tool().cloned() {
-                        match &self.tool_detail {
-                            Some(d) if d.tool.id == tool.id && d.versions.len() > 1 => {
-                                // Start on the version before the current one.
-                                let idx = d
-                                    .versions
-                                    .iter()
-                                    .position(|v| v.version == tool.current_version)
-                                    .unwrap_or(d.versions.len() - 1)
-                                    .saturating_sub(1);
-                                self.invalidate_rollback_viewport();
-                                self.rollback_pick = Some(RollbackPick {
-                                    tool_id: tool.id,
-                                    idx,
-                                    armed_version: None,
-                                });
-                            }
-                            Some(d) if d.tool.id == tool.id => self
-                                .notes
-                                .push(format!("{} has only one version", tool.name)),
-                            _ => {
-                                self.request_tool(tool.id);
-                                self.notes
-                                    .push("loading versions… press b again to pick one".into());
+                            EditMode::Schemas
+                        };
+                        if let Some(tool) = self.selected_tool().cloned() {
+                            match self.tool_detail.clone().filter(|d| d.tool.id == tool.id) {
+                                Some(d) => self.start_spec_editor(&d, mode),
+                                None => self
+                                    .notes
+                                    .push("open the Tool's detail first (Enter)".into()),
                             }
                         }
                     }
-                }
-                KeyCode::Char('p') => {
-                    if let Some(tool) = self.selected_tool().cloned() {
-                        if self.purge_arm.as_deref() == Some(&tool.id) {
-                            self.purge_arm = None;
-                            self.fire(Request::PurgeTool { id: tool.id });
-                        } else {
-                            self.notes
-                                .push(match self.dependents_of(&tool.id) {
-                                    d if d.is_empty() => {
-                                        format!("press p again to PURGE {} permanently", tool.name)
-                                    }
-                                    d => format!(
-                                        "{} is used by {}; press p again to PURGE it permanently anyway",
-                                        tool.name,
-                                        d.join(", ")
+                    KeyCode::Char('J') => {
+                        if let Some(call) = self.selected_call() {
+                            match call.session_id {
+                                Some(id) if self.sessions.iter().any(|s| s.id == id) => {
+                                    self.jump_to = Some(call.created_at);
+                                    self.switch_session(id.clone());
+                                    self.request(Pending::GetSession, Request::GetSession { id });
+                                    self.view = View::Chat;
+                                }
+                                _ => self.notes.push("that call's Session is gone".into()),
+                            }
+                        }
+                    }
+                    KeyCode::Char('e') => {
+                        if let Some(tool) = self.selected_tool().cloned() {
+                            self.request(Pending::ExportTool, Request::ExportTool { id: tool.id });
+                        }
+                    }
+                    KeyCode::Char('E') => {
+                        if let Some(tool) = self.selected_tool().cloned() {
+                            match &self.tool_detail {
+                                Some(d) if d.tool.id == tool.id => {
+                                    let version = d
+                                        .versions
+                                        .iter()
+                                        .find(|v| v.version == tool.current_version)
+                                        .or_else(|| d.versions.last());
+                                    let review_base_version = version.map(|v| v.version);
+                                    let code = version.map(|v| v.code.clone()).unwrap_or_default();
+                                    let chars: Vec<char> = code.chars().collect();
+                                    let cursor = chars.len();
+                                    self.editor_generation = self.editor_generation.wrapping_add(1);
+                                    self.editor = Some(EditorState {
+                                        viewport: Default::default(),
+                                        draft: None,
+                                        original: None,
+                                        confirm_exit: false,
+                                        review_base_version,
+                                        vim: vim::Vim::default(),
+                                        tool_id: tool.id.clone(),
+                                        name: tool.name.clone(),
+                                        chars,
+                                        cursor,
+                                        mode: EditMode::Code,
+                                    });
+                                }
+                                _ => {
+                                    self.request_tool(tool.id);
+                                    self.notes
+                                        .push("loading Tool detail; press E again to edit".into());
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('i') => {
+                        self.import_mode = Some(ImportKind::Tool);
+                        self.view = View::Chat;
+                        self.notes
+                            .push("Type a tool bundle file path, then Enter.".into());
+                    }
+                    KeyCode::Char('o') => {
+                        let tool_id = self.selected_tool().map(|t| t.id.clone());
+                        self.fire(Request::RunOptimiser { tool_id });
+                        self.notes.push("optimiser started".into());
+                    }
+                    KeyCode::Char('x') => {
+                        if let Some(tool) = self.selected_tool().cloned() {
+                            if tool.retired {
+                                self.fire(Request::RestoreTool { id: tool.id });
+                            } else {
+                                let confirmed = self.retire_arm.as_deref() == Some(&tool.id);
+                                if confirmed {
+                                    self.retire_arm = None;
+                                }
+                                self.preview_registry_impact(
+                                    tool.id.clone(),
+                                    RegistryImpactTarget::Tool,
+                                    RegistryImpactAction::Retire,
+                                    Request::RetireTool {
+                                        id: tool.id.clone(),
+                                    },
+                                    confirmed,
+                                    false,
+                                    format!(
+                                        "Press x again to retire {} after reviewing the impact.",
+                                        tool.name
                                     ),
-                                });
-                            self.purge_arm = Some(tool.id);
+                                );
+                            }
                         }
                     }
+                    KeyCode::Char('b') => {
+                        if let Some(tool) = self.selected_tool().cloned() {
+                            match &self.tool_detail {
+                                Some(d) if d.tool.id == tool.id && d.versions.len() > 1 => {
+                                    // Start on the version before the current one.
+                                    let idx = d
+                                        .versions
+                                        .iter()
+                                        .position(|v| v.version == tool.current_version)
+                                        .unwrap_or(d.versions.len() - 1)
+                                        .saturating_sub(1);
+                                    self.invalidate_rollback_viewport();
+                                    self.rollback_pick = Some(RollbackPick {
+                                        tool_id: tool.id,
+                                        idx,
+                                        armed_version: None,
+                                    });
+                                }
+                                Some(d) if d.tool.id == tool.id => self
+                                    .notes
+                                    .push(format!("{} has only one version", tool.name)),
+                                _ => {
+                                    self.request_tool(tool.id);
+                                    self.notes
+                                        .push("loading versions… press b again to pick one".into());
+                                }
+                            }
+                        }
+                    }
+                    KeyCode::Char('p') => {
+                        if let Some(tool) = self.selected_tool().cloned() {
+                            let confirmed = self.purge_arm.as_deref() == Some(&tool.id);
+                            if confirmed {
+                                self.purge_arm = None;
+                            }
+                            self.preview_registry_impact(
+                            tool.id.clone(),
+                            RegistryImpactTarget::Tool,
+                            RegistryImpactAction::Purge,
+                            Request::PurgeTool { id: tool.id.clone() },
+                            confirmed,
+                            true,
+                            format!("Press p again to PURGE {} permanently after reviewing the impact.", tool.name),
+                        );
+                        }
+                    }
+                    KeyCode::Esc => self.view = View::Chat,
+                    _ => {}
                 }
-                KeyCode::Esc => self.view = View::Chat,
-                _ => {}
-            },
+            }
             _ => self.input_key(key),
         }
     }
@@ -11160,27 +11515,45 @@ impl App {
                 .and_then(|v| v.trim_start_matches('v').parse().ok())
             {
                 Some(version) => {
-                    self.request(
-                        Pending::UpdateModule,
-                        Request::RollbackModule { id: m.id, version },
+                    let confirmed = self.module_rollback_arm.as_ref().is_some_and(
+                        |(armed_id, armed_version)| armed_id == &m.id && *armed_version == version,
+                    );
+                    if confirmed {
+                        self.module_rollback_arm = None;
+                    }
+                    self.preview_registry_impact(
+                        m.id.clone(),
+                        RegistryImpactTarget::Module,
+                        RegistryImpactAction::Rollback,
+                        Request::RollbackModule {
+                            id: m.id.clone(),
+                            version,
+                        },
+                        confirmed,
+                        false,
+                        format!(
+                            "Repeat /module {name} rollback {version} after reviewing the impact."
+                        ),
                     );
                 }
                 None => self
                     .notes
                     .push(format!("/module {name} rollback N, with a version number")),
             },
-            ("delete", Some(d)) => {
-                if !d.used_by.is_empty() && self.module_delete_arm.as_deref() != Some(&m.id) {
-                    self.notes.push(format!(
-                        "{name} is loaded by {}; they will fail. Repeat /module {name} delete to delete it.",
-                        d.used_by.join(", ")
-                    ));
-                    self.module_delete_arm = Some(m.id);
-                } else {
+            ("delete", Some(_)) => {
+                let confirmed = self.module_delete_arm.as_deref() == Some(&m.id);
+                if confirmed {
                     self.module_delete_arm = None;
-                    self.fire(Request::DeleteModule { id: m.id });
-                    self.notes.push(format!("Deleted module {name}."));
                 }
+                self.preview_registry_impact(
+                    m.id.clone(),
+                    RegistryImpactTarget::Module,
+                    RegistryImpactAction::Delete,
+                    Request::DeleteModule { id: m.id },
+                    confirmed,
+                    false,
+                    format!("Repeat /module {name} delete after reviewing the impact."),
+                );
             }
             (_, None) => {
                 self.open_view(View::Tools);
@@ -11295,15 +11668,6 @@ impl App {
                 .notes
                 .push(format!("Could not save onboarding preferences ({error})")),
         }
-    }
-
-    /// Tools whose code calls this one, from its loaded detail.
-    fn dependents_of(&self, tool_id: &str) -> Vec<String> {
-        self.tool_detail
-            .as_ref()
-            .filter(|d| d.tool.id == tool_id)
-            .map(|d| d.used_by.clone())
-            .unwrap_or_default()
     }
 
     /// `/tool NAME`: the Tools view with that Tool selected and its detail.
@@ -12821,6 +13185,7 @@ fn draw_app_frame(f: &mut Frame, app: &mut App) {
         pager_view::draw(f, p, app.color);
     }
     external_editor_ui::draw_confirmation(f, app);
+    let lifecycle_review_visible = draw_lifecycle_impact_review(f, app);
     // Dismissing a modal in an input burst must wait for an unobscured
     // frame before the list can receive wheel events.
     if app.list_wheel_blocked() {
@@ -12828,6 +13193,14 @@ fn draw_app_frame(f: &mut Frame, app: &mut App) {
     }
     if let Some(target) = rollback.filter(|target| target.is_visible(f.buffer_mut())) {
         app.rollback_visible_version.set(Some(target.version));
+    } else if lifecycle_review_visible {
+        if let Some(version) = app
+            .rollback_pick
+            .as_ref()
+            .and_then(|pick| pick.armed_version)
+        {
+            app.rollback_visible_version.set(Some(version));
+        }
     }
 }
 
@@ -14538,6 +14911,43 @@ fn draw_quit_confirm(f: &mut Frame, app: &App) {
 
 /// Recent notes as toasts in the top-right corner of `area`, newest at
 /// the bottom; errors in red until dismissed.
+fn draw_lifecycle_impact_review(f: &mut Frame, app: &App) -> bool {
+    let Some(review) = app.lifecycle_review.as_ref() else {
+        return false;
+    };
+    let area = f.area();
+    if area.width == 0 || area.height == 0 {
+        return false;
+    }
+    let width = area.width.saturating_sub(4).min(96).max(1);
+    let height = area.height.saturating_sub(4).max(1);
+    let rect = Rect::new(
+        area.x + area.width.saturating_sub(width) / 2,
+        area.y + area.height.saturating_sub(height) / 2,
+        width,
+        height,
+    );
+    let content = format!(
+        "{}\n\n{}",
+        review.instruction,
+        registry_impact_summary(&review.preview)
+    );
+    let block =
+        ui::panel(" Lifecycle impact review ", app.color, Color::Yellow).title_bottom(ui::hint(
+            "↑/↓/PgUp/PgDn scroll · repeat action to confirm · Esc cancel",
+            app.color,
+        ));
+    let inner = block.inner(rect);
+    let paragraph = Paragraph::new(content).wrap(Wrap { trim: false });
+    let max_scroll = paragraph
+        .line_count(inner.width)
+        .saturating_sub(usize::from(inner.height));
+    let scroll = review.scroll.min(max_scroll).min(u16::MAX as usize) as u16;
+    f.render_widget(Clear, rect);
+    f.render_widget(paragraph.block(block).scroll((scroll, 0)), rect);
+    true
+}
+
 fn draw_toasts(f: &mut Frame, area: Rect, app: &App) {
     if app.toasts.is_empty() || area.width < 20 || area.height < 4 {
         return;
@@ -21095,6 +21505,7 @@ mod tests {
             call_idx: None,
             jump_to: None,
             rollback_pick: None,
+            lifecycle_review: None,
             model_overlay: None,
             mention: None,
             pending_send: None,
@@ -21168,6 +21579,7 @@ mod tests {
             promotions: std::collections::VecDeque::new(),
             purge_arm: None,
             retire_arm: None,
+            tooloff_arm: None,
             last_deleted: None,
             pager: None,
             delete_arm: None,
@@ -21180,6 +21592,7 @@ mod tests {
             modules: Vec::new(),
             module_detail: None,
             module_delete_arm: None,
+            module_rollback_arm: None,
             approval_summaries: HashMap::new(),
             approval_batches: HashMap::new(),
             approval_scopes: HashMap::new(),
@@ -31687,14 +32100,117 @@ mod tests {
         app.tool_detail.as_mut().unwrap().used_by = vec!["summarise_page".into()];
         let screen = render(&mut app, 100, 30);
         assert!(screen.contains("used by summarise_page"), "{screen}");
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
         app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        let first_preview: RequestEnvelope =
+            serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            first_preview.request,
+            Request::PreviewRegistryImpact {
+                target: RegistryImpactTarget::Tool,
+                action: RegistryImpactAction::Retire,
+                ..
+            }
+        ));
+        assert_eq!(app.retire_arm, None);
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::PreviewRegistryImpact {
+                action: RegistryImpactAction::Retire,
+                ..
+            }
+        ));
+        assert_eq!(app.retire_arm, None);
+        reply
+            .send(ServerMessage::Response {
+                id: first_preview.id,
+                ok: true,
+                result: Some(serde_json::json!({
+                    "target":"tool", "action":"retire", "id":"t", "name":"fetch_page",
+                    "dependents":[{"id":"caller", "name":"summarise_page", "versions":[1],
+                        "paths":[["summarise_page", "fetch_page"]],
+                        "path_provenance":[[["code_reference"]]], "derived_from":["code_reference"]}],
+                    "sessions":[], "recent_invocations":[], "store_namespaces":[]
+                })),
+                error: None,
+            })
+            .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.retire_arm, None);
+        assert!(sent.try_recv().is_err());
+        reply
+            .send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                result: Some(serde_json::json!({
+                    "target":"tool", "action":"retire", "id":"t", "name":"fetch_page",
+                    "dependents":[{"id":"caller", "name":"summarise_page", "versions":[1],
+                        "paths":[["summarise_page", "fetch_page"]],
+                        "path_provenance":[[["code_reference"]]], "derived_from":["code_reference"]}],
+                    "sessions":[], "recent_invocations":[], "store_namespaces":[]
+                })),
+                error: None,
+            })
+            .unwrap();
+        app.drain_daemon();
         assert!(
             app.notes.last().unwrap().contains("Press x again"),
             "{:?}",
             app.notes.last()
         );
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("Dependent Tools: 1")));
+        assert!(app.notes.iter().any(|note| note.contains("v1")));
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("summarise_page→fetch_page: code_reference")));
         assert_eq!(app.retire_arm.as_deref(), Some("t"));
+        let review = render(&mut app, 100, 30);
+        assert!(review.contains("Lifecycle impact review"), "{review}");
+        assert!(
+            review.contains("Press x again to retire fetch_page after reviewing the impact."),
+            "{review}"
+        );
+        assert!(review.contains("Dependent Tools: 1"), "{review}");
+        assert!(review.contains("v1"), "{review}");
+        assert!(
+            review.contains("summarise_page→fetch_page: code_reference"),
+            "{review}"
+        );
         app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        let confirmation: RequestEnvelope =
+            serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            confirmation.request,
+            Request::PreviewRegistryImpact {
+                action: RegistryImpactAction::Retire,
+                ..
+            }
+        ));
+        reply
+            .send(ServerMessage::Response {
+                id: confirmation.id,
+                ok: true,
+                result: Some(serde_json::json!({
+                    "target":"tool", "action":"retire", "id":"t", "name":"fetch_page",
+                    "dependents":[{"id":"caller", "name":"summarise_page", "versions":[1],
+                        "paths":[["summarise_page", "fetch_page"]], "derived_from":["code_reference"]}],
+                    "sessions":[], "recent_invocations":[], "store_namespaces":[]
+                })),
+                error: None,
+            })
+            .unwrap();
+        app.drain_daemon();
+        let mutation: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(mutation.request, Request::RetireTool { ref id } if id == "t"));
         assert_eq!(app.retire_arm, None);
         app.tool_detail.as_mut().unwrap().used_by.clear();
         app.key(KeyEvent::new(KeyCode::Char('t'), KeyModifiers::NONE));
@@ -31744,6 +32260,124 @@ mod tests {
             .lines
             .iter()
             .any(|l| l.contains("\"title\": \"Example\"")));
+    }
+
+    #[test]
+    fn lifecycle_confirmation_escape_cancels_in_flight_mutation() {
+        let mut app = test_app();
+        app.view = View::Tools;
+        app.tools = vec![ToolInfo {
+            id: "t".into(),
+            name: "fetch_page".into(),
+            title: String::new(),
+            tags: Vec::new(),
+            pinned: false,
+            disabled: false,
+            description: String::new(),
+            retired: false,
+            current_version: 1,
+            capabilities: vec![],
+            memory_mb: 64,
+            invocations: 0,
+            success_rate: None,
+            needs_attention: false,
+            created_at: String::new(),
+            updated_at: String::new(),
+            last_used_at: None,
+            recent: String::new(),
+            author: "agent".into(),
+        }];
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        let preview: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let dependents = (0..20)
+            .map(|index| {
+                let name = format!("caller_{index:02}");
+                serde_json::json!({
+                    "id":name, "name":name, "versions":[1,2],
+                    "paths":[[name, "fetch_page"]],
+                    "path_provenance":[[["code_reference"]]],
+                    "derived_from":["code_reference"]
+                })
+            })
+            .collect::<Vec<_>>();
+        let impact = serde_json::json!({
+            "target":"tool", "action":"retire", "id":"t", "name":"fetch_page",
+            "dependents":dependents,
+            "sessions":[{"id":"session-fixture", "name":"fixture-session", "listed_tools":["caller_19"],
+                "pinned_tools":["caller_19"]}],
+            "recent_invocations":[{"tool":"caller_19", "count":7}],
+            "store_namespaces":[{"name":"shared:fixture", "key_count":12, "bytes":345,
+                "deleted":false, "used_by":["caller_19"]}]
+        });
+        reply
+            .send(ServerMessage::Response {
+                id: preview.id,
+                ok: true,
+                result: Some(impact.clone()),
+                error: None,
+            })
+            .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.retire_arm.as_deref(), Some("t"));
+        assert_eq!(app.view, View::Tools);
+        assert!(!app.multi_pane);
+        let top = render(&mut app, 80, 24);
+        assert!(top.contains("Lifecycle impact review"), "{top}");
+        assert!(top.contains("Dependent Tools: 20"), "{top}");
+        assert!(top.contains("caller_00"), "{top}");
+        assert!(
+            !top.contains("caller_19"),
+            "the long preview should scroll: {top}"
+        );
+
+        for _ in 0..12 {
+            app.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
+        }
+        let bottom = render(&mut app, 80, 24);
+        for expected in [
+            "caller_19",
+            "fixture-session",
+            "7 caller_19",
+            "shared:fixture: 12 keys, 345 bytes",
+        ] {
+            assert!(bottom.contains(expected), "missing {expected:?}: {bottom}");
+        }
+        for _ in 0..12 {
+            app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
+        }
+        assert!(render(&mut app, 80, 24).contains("caller_00"));
+
+        app.key(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::NONE));
+        let confirmation: RequestEnvelope =
+            serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            confirmation.request,
+            Request::PreviewRegistryImpact {
+                action: RegistryImpactAction::Retire,
+                ..
+            }
+        ));
+        app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert_eq!(app.retire_arm, None);
+        assert!(app.lifecycle_review.is_none());
+        reply
+            .send(ServerMessage::Response {
+                id: confirmation.id,
+                ok: true,
+                result: Some(impact),
+                error: None,
+            })
+            .unwrap();
+        app.drain_daemon();
+        assert!(
+            sent.try_recv().is_err(),
+            "cancelled preview must not mutate"
+        );
     }
 
     #[test]
