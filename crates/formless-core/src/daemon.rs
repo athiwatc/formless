@@ -15029,7 +15029,9 @@ impl Daemon {
             })
         })?;
         let body = crate::skills::skill_body(&std::fs::read_to_string(dir.join("SKILL.md"))?)?;
-        let files: Vec<String> = crate::skills::files(&dir)?
+        let all_files = crate::skills::files(&dir)?;
+        let script_flags = crate::skills::script_flags(&dir, &all_files)?;
+        let files: Vec<String> = all_files
             .into_iter()
             .filter(|f| f != "SKILL.md")
             .collect();
@@ -15042,7 +15044,6 @@ impl Daemon {
             "instructions": body,
             "files": files,
         });
-        let script_flags = crate::skills::script_flags(&dir, &files)?;
         if !script_flags.is_empty() {
             let scripts: Vec<&str> = script_flags.iter().map(|flag| flag.path.as_str()).collect();
             out["scripts"] = json!(scripts);

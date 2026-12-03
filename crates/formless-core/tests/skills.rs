@@ -745,7 +745,9 @@ async fn the_agent_loads_enabled_skills() {
     let store = Store::open(&paths.db_file()).unwrap();
     let src = paths.data_dir.join("src/report-writer");
     write_skill(&src, "report-writer", "Step 1: read the sheet.");
-    install(&paths, &store, src.to_str().unwrap(), None, None, "user").unwrap();
+    #[cfg(unix)]
+    mark_inert_file_executable(&src.join("SKILL.md"));
+    let info = install(&paths, &store, src.to_str().unwrap(), None, None, "user").unwrap();
     let session = store.create_session(None).unwrap().id;
     let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
     let call = |name: &'static str, args: serde_json::Value| {
@@ -776,7 +778,7 @@ async fn the_agent_loads_enabled_skills() {
     // Bundled scripts are listed with how (not) to run them.
     assert_eq!(
         loaded["scripts"],
-        serde_json::json!(["bin/fake-elf", "scripts/run"])
+        serde_json::json!(["SKILL.md", "bin/fake-elf", "scripts/run"])
     );
     assert_eq!(loaded["script_flags"], info["script_flags"]);
     assert!(loaded["scripts_note"]
