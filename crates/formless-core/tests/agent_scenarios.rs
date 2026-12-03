@@ -8,6 +8,8 @@
 //! rounded up; machine paths, timestamps and IDs are normalized first. These
 //! estimates are not tokenizer measurements.
 mod common;
+#[path = "support/provider_wire.rs"]
+mod provider_wire;
 
 use common::Scenario;
 use formless_protocol::{Request, SendMode};
