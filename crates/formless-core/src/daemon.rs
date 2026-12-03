@@ -12699,7 +12699,23 @@ impl Daemon {
 
     /// The smoke test of the save gate (SPEC §7.1): the draft runs in the
     /// stubbed sandbox on a schema-valid synthetic input. `Ok(Some(note))` when
-    /// input generation or a stubbed effect makes the result inconclusive.
+    /// input generation or a stubbed result makes the check inconclusive.
+    fn smoke_output_validation_note(
+        schema: &Value,
+        output: &Value,
+        after_stub: bool,
+    ) -> Result<Option<String>> {
+        if let Err(error) = toolreg::validate_smoke_output(schema, output) {
+            if after_stub {
+                return Ok(Some(format!(
+                    "inconclusive (output did not match output_schema after a stubbed effect: {error}); call the Tool or test_tool it with real input"
+                )));
+            }
+            return Err(anyhow!("smoke test failed: {error}"));
+        }
+        Ok(None)
+    }
+
     async fn smoke_gate(
         &self,
         d: &ToolDraft,
@@ -12733,12 +12749,11 @@ impl Daemon {
         // synthetic input, not user work.
         let limit = std::time::Duration::from_secs(cfg.tools.smoke_timeout_secs.max(1));
         let note = match execute_bounded(req, Arc::new(formless_runtime::GuardedNoHostOps(crate::sensitive_reads::policy(&self.paths, &cfg.security, &self.sensitive_anchors).map_err(|e| anyhow!(e))?)), cancel, limit).await {
-            Bounded::Done(Ok(out)) => {
-                if let Err(error) = toolreg::validate_smoke_output(&d.output_schema, &out.output) {
-                    return Err(anyhow!("smoke test failed: {error}"));
-                }
-                None
-            }
+            Bounded::Done(Ok(out)) => Self::smoke_output_validation_note(
+                &d.output_schema,
+                &out.output,
+                out.after_stub,
+            )?,
             Bounded::Done(Err(e)) if e.after_stub && e.kind != ExecErrorKind::Resource => Some(format!(
                 "inconclusive (failed after a stubbed effect: {}); call the Tool or test_tool it with real input",
                 e.message.lines().next().unwrap_or_default()
@@ -12755,9 +12770,8 @@ impl Daemon {
     }
 
     /// Create a Tool version through the validation gate (SPEC §7.1).
-    /// Returns a note when the smoke test was inconclusive: the Tool failed
-    /// only after a stubbed effect (fake fetch body, unbound input scope,
-    /// ...), which says more about the stub than about the Tool.
+    /// Returns a note when input generation or a result depending on a stubbed
+    /// effect is inconclusive.
     async fn create_tool_as(
         self: &Arc<Self>,
         args: &Value,
@@ -19787,6 +19801,24 @@ pub(crate) fn tool_result_meta(
         meta["elapsed_ms"] = json!(elapsed_ms);
     }
     meta.to_string()
+}
+
+#[cfg(test)]
+#[test]
+fn smoke_output_mismatch_after_stub_is_inconclusive() {
+    let schema = json!({"type": "string", "minLength": 1});
+    let note = Daemon::smoke_output_validation_note(&schema, &json!(""), true)
+        .unwrap()
+        .unwrap();
+    assert!(note.contains("inconclusive"));
+    assert!(note.contains("output_schema"));
+
+    let error = Daemon::smoke_output_validation_note(&schema, &json!(""), false).unwrap_err();
+    assert!(error.to_string().contains("smoke test failed"));
+    assert_eq!(
+        Daemon::smoke_output_validation_note(&schema, &json!("ok"), true).unwrap(),
+        None
+    );
 }
 
 #[cfg(test)]

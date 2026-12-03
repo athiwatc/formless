@@ -2044,13 +2044,14 @@ pattern (§4.4).
   `input_schema`. Generation uses schema values and local schema composition;
   the generated input is validated before the Tool runs, and an input that
   cannot be generated validly makes the smoke result **inconclusive**. A
-  successful run's output must validate against the full `output_schema` or
-  creation is rejected. The
-  smoke test is conclusive only until the Tool is first handed a stub (a
-  stubbed fetch/process/llm/agent/env/clipboard result, `tools.call`, or
-  an input-bound scope it cannot bind): a failure after that point is
-  reported as **inconclusive** and the Tool is saved, since the fake data
-  rather than the Tool may be at fault. Failures before any stub, and
+  successful run's output must validate against the full `output_schema`; a
+  mismatch rejects creation unless the Tool was first handed stubbed data, in
+  which case it is **inconclusive**. The smoke test is conclusive only until
+  the Tool is first handed a stub (a stubbed fetch/process/llm/agent/env/
+  clipboard result, `tools.call`, or an input-bound scope it cannot bind): a
+  failure or output mismatch after that point is reported as **inconclusive**
+  and the Tool is saved, since the fake data rather than the Tool may be at
+  fault. Failures before any stub, and
   denials of undeclared Capabilities, still reject.
 - **Schema compatibility.** Every new Tool version is structurally classified
   against the currently selected immutable version before persistence. Input
