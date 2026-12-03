@@ -95,7 +95,7 @@ fn rolling_back_deduplicated_proposals_in_either_order_preserves_memory_until_la
 }
 
 #[test]
-fn applying_and_rolling_back_duplicate_user_memory_does_not_change_the_note() {
+fn proposal_application_preserves_duplicate_user_memory_state() {
     for enabled in [true, false] {
         let store = Store::open_in_memory().unwrap();
         let user_memory = store
@@ -112,20 +112,32 @@ fn applying_and_rolling_back_duplicate_user_memory_does_not_change_the_note() {
         };
         let proposal = measured_memory_proposal(&store, "remember  the project uses rust");
 
-        store
-            .set_proposal_status(&proposal.id, "applied")
-            .unwrap()
-            .unwrap();
-        assert_eq!(
-            serde_json::to_value(store.get_memory(&user_memory.id).unwrap().unwrap()).unwrap(),
-            serde_json::to_value(&user_memory).unwrap()
-        );
-        assert_eq!(proposal_memory_id(&store, &proposal.id), None);
+        if enabled {
+            store
+                .set_proposal_status(&proposal.id, "applied")
+                .unwrap()
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(store.get_memory(&user_memory.id).unwrap().unwrap()).unwrap(),
+                serde_json::to_value(&user_memory).unwrap()
+            );
+            assert_eq!(proposal_memory_id(&store, &proposal.id), None);
 
-        store
-            .set_proposal_status(&proposal.id, "rolled_back")
-            .unwrap()
-            .unwrap();
+            store
+                .set_proposal_status(&proposal.id, "rolled_back")
+                .unwrap()
+                .unwrap();
+        } else {
+            let error = store
+                .set_proposal_status(&proposal.id, "applied")
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("disabled note"), "{error}");
+            assert_eq!(
+                store.get_proposal(&proposal.id).unwrap().unwrap().status,
+                "measured"
+            );
+        }
         assert_eq!(
             serde_json::to_value(store.get_memory(&user_memory.id).unwrap().unwrap()).unwrap(),
             serde_json::to_value(&user_memory).unwrap()
@@ -144,7 +156,7 @@ fn rolling_back_an_edited_proposal_memory_preserves_it_while_its_creator_is_appl
         .unwrap();
     let memory_id = proposal_memory_id(&store, &creator.id).unwrap();
     store
-        .update_memory(&memory_id, Some("beta"), None, Some(false))
+        .update_memory(&memory_id, Some("beta"), None, None)
         .unwrap()
         .unwrap();
     assert_eq!(proposal_memory_id(&store, &creator.id), None);
@@ -165,7 +177,7 @@ fn rolling_back_an_edited_proposal_memory_preserves_it_while_its_creator_is_appl
     );
     let edited = store.get_memory(&memory_id).unwrap().unwrap();
     assert_eq!(edited.text, "beta");
-    assert!(!edited.enabled);
+    assert!(edited.enabled);
     assert_eq!(proposal_memory_id(&store, &creator.id), None);
 }
 

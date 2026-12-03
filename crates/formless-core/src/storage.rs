@@ -6381,15 +6381,28 @@ impl Store {
                             crate::memory::MAX_OPTIMISER_CHARS,
                         )?;
                         let dedup_key = crate::memory::dedup_key(&p.content);
-                        let texts = {
-                            let mut stmt =
-                                st.conn.prepare("SELECT text FROM memories WHERE scope='global'")?;
-                            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                        let notes = {
+                            let mut stmt = st
+                                .conn
+                                .prepare("SELECT text,enabled FROM memories WHERE scope='global'")?;
+                            let rows = stmt.query_map([], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                            })?;
                             rows.collect::<rusqlite::Result<Vec<_>>>()?
                         };
-                        let exists = texts
+                        let matches_disabled = notes
                             .iter()
-                            .any(|text| crate::memory::dedup_key(text) == dedup_key);
+                            .any(|(text, enabled)| {
+                                !enabled && crate::memory::dedup_key(text) == dedup_key
+                            });
+                        if matches_disabled {
+                            anyhow::bail!(
+                                "memory proposal matches an existing disabled note; enable or edit that note before applying the proposal"
+                            );
+                        }
+                        let exists = notes
+                            .iter()
+                            .any(|(text, _)| crate::memory::dedup_key(text) == dedup_key);
                         if !exists {
                             let (m, created) =
                                 st.add_memory(&p.content, "global", "optimiser", None)?;

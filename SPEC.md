@@ -2533,8 +2533,9 @@ pattern (§4.4).
   proposes one short learned-guidance addendum (kind `prompt`) from Tool
   metrics/failure patterns (user preferences belong to user memory,
   §7.11). Memory-kind proposals from older builds become optimiser memory
-  notes when applied. A matching note satisfies the proposal without being
-  modified or linked, whether enabled or disabled. Rollback removes a
+  notes when applied. A matching enabled note satisfies the proposal without
+  being modified or linked; a matching disabled note blocks application until
+  the user enables or edits it. Rollback removes a
   proposal-created note only after no other matching memory proposal remains
   applied, preserving pre-existing notes and shared proposal memories. Changes
   to a proposal-created note's text, scope, or enabled state detach it from
@@ -2970,8 +2971,9 @@ suite cannot measure preferences.
 - Every change is audit-logged and broadcasts `MemoryUpdated`.
 - Optimiser notes (author `optimiser`, up to 800 characters) come from
   applied memory-kind proposals (§8). Schema v18 migrated applicable applied
-  proposals into notes linked to their proposal IDs. A matching note satisfies
-  a proposal without being modified or linked, whether enabled or disabled.
+  proposals into notes linked to their proposal IDs. A matching enabled note
+  satisfies a proposal without being modified or linked; a matching disabled
+  note blocks application until the user enables or edits it.
   Rollback removes a proposal-created note only after no other matching memory
   proposal remains applied, preserving pre-existing notes and shared proposal
   memories. Changes to a proposal-created note's text, scope, or enabled state
