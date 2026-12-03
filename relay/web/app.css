@@ -260,7 +260,7 @@ h3 { font-size: 0.9375rem; margin: 1.375rem 0 0.5rem; }
 .chat-view.canvas-open > #topic-context { grid-column: 1; grid-row: 2; }
 .chat-view.canvas-open > .transcript { grid-column: 1; grid-row: 3; }
 .chat-view.canvas-open > #composer { grid-column: 1; grid-row: 4; }
-.canvas-pane { grid-column: 2; grid-row: 1 / 5; min-width: 0; min-height: 0; overflow: auto; border-left: 1px solid var(--line); background: var(--panel); padding: 0.75rem; display: flex; flex-direction: column; gap: 0.6rem; }
+.canvas-pane { grid-column: 2; grid-row: 2 / 5; min-width: 0; min-height: 0; overflow: auto; border-left: 1px solid var(--line); background: var(--panel); padding: 0.75rem; display: flex; flex-direction: column; gap: 0.6rem; }
 .canvas-pane.hidden { display: none; }
 .canvas-pane-head, .canvas-pane-actions, .canvas-conflict { display: flex; align-items: center; gap: 0.5rem; flex-wrap: wrap; }
 .canvas-pane-head h2 { flex: 1; min-width: 0; overflow-wrap: anywhere; margin: 0; font-size: 1rem; }

@@ -4438,6 +4438,10 @@
     pane.replaceChildren();
     if (!state) return;
     pane.classList.remove("hidden");
+    const switchDocument = h("button", {
+      class: "btn ghost small", type: "button", "aria-label": "Switch Canvas document",
+      onclick: () => openCanvasPicker(),
+    }, "Switch document");
     const close = h("button", { class: "btn ghost small", type: "button", "aria-label": "Close Canvas pane", onclick: closeCanvas }, "Close");
     const title = h("h2", null, state.name);
     const status = h("span", { class: "muted", "aria-live": "polite" }, state.dirty ? "Unsaved edits" : "v" + (state.versions.find((version) => version.version_id === state.headVersionId)?.version || ""));
@@ -4471,7 +4475,7 @@
     const preview = h("div", { class: "canvas-preview", "aria-label": "Canvas preview" });
     const reviewRegion = h("div", { class: "canvas-review-region" });
     for (const child of [
-      h("div", { class: "canvas-pane-head" }, title, status, close),
+      h("div", { class: "canvas-pane-head" }, title, status, switchDocument, close),
       conflict,
       editor,
       h("div", { class: "canvas-pane-actions" }, save, h("span", { class: "muted" }, "Save on blur · Ctrl/⌘+S")),

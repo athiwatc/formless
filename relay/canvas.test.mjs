@@ -4,6 +4,7 @@ import test from 'node:test';
 import vm from 'node:vm';
 
 const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
+const styles = readFileSync(new URL('./web/app.css', import.meta.url), 'utf8');
 const fn = name => {
   const start = source.search(new RegExp('  (?:async )?function ' + name + '\\('));
   assert.ok(start >= 0, name);
@@ -60,7 +61,7 @@ test('Diff to head uses the newer remote head instead of the base or unsaved dra
     reads.push(request.version_id);
     return { content: 'newer remote saved head' };
   };
-  context.renderCanvasPane = () => { rendered++; };
+  context.renderCanvasReview = () => { rendered++; };
   vm.runInContext(fn('showCanvasDiff') + '\nthis.showCanvasDiff = showCanvasDiff;', context);
   await context.showCanvasDiff('historical-version');
 
@@ -91,7 +92,7 @@ test('Diff to head discards a response for a remote head that changed while read
     assert.equal(request.version_id, 'remote-head-1');
     return new Promise(resolve => { finishRead = resolve; });
   };
-  context.renderCanvasPane = () => { rendered++; };
+  context.renderCanvasReview = () => { rendered++; };
   vm.runInContext(fn('showCanvasDiff') + '\nthis.showCanvasDiff = showCanvasDiff;', context);
   const pending = context.showCanvasDiff('historical-version');
   state.remoteHead = { version_id: 'remote-head-2' };
@@ -110,6 +111,120 @@ test('Canvas history diff handles large valid CSV documents without a huge argum
   assert.equal(result.children.length, count * 4 - 1);
   assert.equal(result.children[0].children[0], '-0,old');
   assert.equal(result.children.at(-1).children[0], '+' + (count - 1) + ',new');
+});
+
+test('Open Canvas pane can switch documents through the session picker', async () => {
+  const state = {
+    sessionId: 'session',
+    canvasId: 'first',
+    name: 'First',
+    kind: 'code',
+    language: '',
+    headVersionId: 'first-version',
+    versions: [{ version_id: 'first-version', version: 1, author: 'user', created_at: '2025-01-01T00:00:00Z' }],
+    content: 'first document',
+    dirty: false,
+    remoteHead: null,
+    reviewed: null,
+    diff: null,
+    saving: null,
+    historyTruncated: false,
+    expired: false,
+  };
+  const findClass = (root, className) => {
+    if (root?.props?.class === className) return root;
+    for (const child of root?.children || []) {
+      if (child && typeof child === 'object') {
+        const match = findClass(child, className);
+        if (match) return match;
+      }
+    }
+    return null;
+  };
+  const pane = {
+    children: [],
+    hidden: true,
+    classList: {
+      remove() { pane.hidden = false; },
+      add() { pane.hidden = true; },
+    },
+    replaceChildren(...children) { this.children = children; },
+    append(child) { this.children.push(child); },
+    querySelector(selector) { return findClass(this, selector.slice(1)); },
+  };
+  const documents = [
+    { canvas_id: 'first', name: 'First', version: 1, author: 'user' },
+    { canvas_id: 'second', name: 'Second', version: 3, author: 'agent' },
+  ];
+  let dialog;
+  let closedDialog;
+  let openedCanvas;
+  let closeCalls = 0;
+  const pickerContext = vm.createContext({
+    S: { current: 'session', canvas: state },
+    $: () => pane,
+    h: node,
+    uiFormat: value => String(value),
+    canvasHistoryNotice: () => '',
+    canvasPreview() {},
+    closeCanvas: async () => { closeCalls++; },
+    openCanvas: canvasId => { openedCanvas = canvasId; },
+    act: async request => {
+      assert.equal(request.type, 'list_canvases');
+      assert.equal(request.session_id, 'session');
+      return { canvases: documents };
+    },
+    document: { activeElement: null },
+    openDialog: opened => { dialog = opened; },
+    closeDialog: closed => { closedDialog = closed; },
+  });
+  vm.runInContext([
+    fn('renderCanvasHistory'),
+    fn('renderCanvasReview'),
+    fn('renderCanvasPane'),
+    fn('openCanvasPicker'),
+    'this.renderCanvasPane = renderCanvasPane;',
+  ].join('\n'), pickerContext);
+
+  pickerContext.renderCanvasPane();
+  const findButton = (root, label) => {
+    if (root?.tag === 'button' && root.children.includes(label)) return root;
+    for (const child of root?.children || []) {
+      if (child && typeof child === 'object') {
+        const match = findButton(child, label);
+        if (match) return match;
+      }
+    }
+    return null;
+  };
+  const switchButton = findButton(pane, 'Switch document');
+  assert.ok(switchButton);
+  assert.equal(pane.hidden, false);
+  pickerContext.document.activeElement = switchButton;
+  await switchButton.props.onclick();
+  assert.ok(dialog);
+  assert.equal(closeCalls, 0);
+  assert.equal(pane.hidden, false);
+
+  const pickButtons = [];
+  const collectPicks = root => {
+    if (root?.props?.class === 'btn ghost canvas-pick') pickButtons.push(root);
+    for (const child of root?.children || []) {
+      if (child && typeof child === 'object') collectPicks(child);
+    }
+  };
+  collectPicks(dialog);
+  assert.equal(pickButtons.length, 2);
+  pickButtons[1].props.onclick();
+  assert.equal(closedDialog, dialog);
+  assert.equal(openedCanvas, 'second');
+});
+
+test('Canvas pane leaves the wide chat toolbar row accessible and stays full-screen when narrow', () => {
+  const paneRule = styles.match(/\.canvas-pane\s*\{([^}]*)\}/)?.[1] || '';
+  assert.match(paneRule, /grid-row:\s*2\s*\/\s*5/);
+  const narrowRule = styles.match(/@media\s*\(max-width:\s*55rem\)\s*\{([\s\S]*?)\n\}/)?.[1] || '';
+  assert.match(narrowRule, /\.chat-view\.canvas-open\s*>\s*\.canvas-pane\s*\{[^}]*grid-row:\s*1\s*\/\s*3/);
 });
 
 test('Canvas reload preserves edits made while its read is pending', async () => {
@@ -354,7 +469,12 @@ test('Canvas pane does not append absent optional children as literal null text'
     canvasHistoryNotice: context.canvasHistoryNotice,
     canvasPreview() {},
   });
-  vm.runInContext(fn('renderCanvasPane') + '\nthis.renderCanvasPane = renderCanvasPane;', renderContext);
+  vm.runInContext([
+    fn('renderCanvasHistory'),
+    fn('renderCanvasReview'),
+    fn('renderCanvasPane'),
+    'this.renderCanvasPane = renderCanvasPane;',
+  ].join('\n'), renderContext);
   renderContext.renderCanvasPane();
   assert.equal(pane.children.includes('null'), false);
   assert.ok(pane.children.length > 0);
