@@ -1335,6 +1335,70 @@ pub struct ToolMetricsInfo {
     pub model_cost_per_call: Option<f64>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolFailureImpact {
+    pub tool_id: String,
+    pub tool_name: String,
+    pub failures: i64,
+    pub first_seen: String,
+    pub last_seen: String,
+    pub status: String,
+    #[serde(default)]
+    pub cleared_at: Option<String>,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolFailureSignatureInfo {
+    pub id: String,
+    pub error_class: String,
+    pub target: String,
+    pub message_template: String,
+    pub environmental: bool,
+    pub first_seen: String,
+    pub last_seen: String,
+    pub failures: i64,
+    pub affected_tools: Vec<ToolFailureImpact>,
+    pub affected_sessions: Vec<String>,
+    pub example: String,
+    pub status: String,
+    #[serde(default)]
+    pub duration_ms: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FailureSignatureInvocationInfo {
+    pub invocation_id: String,
+    pub tool_id: String,
+    pub tool_name: String,
+    #[serde(default)]
+    pub session_id: Option<String>,
+    pub outcome: String,
+    pub created_at: String,
+    pub error: String,
+}
+
+pub const FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE: usize = 100;
+
+/// A bounded page of redacted Invocation history for a failure signature.
+///
+/// next_cursor is the last returned event ID when another page is available.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct FailureSignatureInvocationPage {
+    pub invocations: Vec<FailureSignatureInvocationInfo>,
+    pub next_cursor: Option<i64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolFailureHoldInfo {
+    pub signature_id: String,
+    pub error_class: String,
+    pub target: String,
+    pub example: String,
+    pub release_condition: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OptimiserAttemptInfo {
     pub id: String,
@@ -2525,6 +2589,9 @@ pub struct ToolDetail {
     pub tool: ToolInfo,
     pub versions: Vec<ToolVersionInfo>,
     pub metrics: ToolMetricsInfo,
+    /// Environmental failure signatures currently holding candidate generation.
+    #[serde(default)]
+    pub failure_holds: Vec<ToolFailureHoldInfo>,
     #[serde(default)]
     pub optimiser_attempts: Vec<OptimiserAttemptInfo>,
     /// Metrics of each version, as (version, metrics).
@@ -3393,6 +3460,17 @@ pub enum Request {
         /// Metrics range); None = all history.
         #[serde(default)]
         since: Option<String>,
+    },
+    /// Cross-Tool failure signatures retained from redacted Invocations.
+    ListFailureSignatures,
+    /// Underlying failed and recovery Invocations for one signature. Events
+    /// are returned oldest first in pages of
+    /// FAILURE_SIGNATURE_INVOCATION_PAGE_SIZE; pass next_cursor to continue.
+    ListFailureSignatureInvocations {
+        signature_id: String,
+        /// Exclusive event-ID cursor; omitted for the first page.
+        #[serde(default)]
+        cursor: Option<i64>,
     },
     /// Browsers connected through the relay right now (SPEC §12).
     ListRelayClients,
@@ -5844,6 +5922,51 @@ mod pending_attachment_inventory_wire_tests {
     }
 }
 
+#[cfg(test)]
+mod failure_signature_history_wire_tests {
+    use super::*;
+
+    #[test]
+    fn invocation_history_request_and_page_round_trip_additively() {
+        let request = Request::ListFailureSignatureInvocations {
+            signature_id: "sig-a".into(),
+            cursor: Some(100),
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({
+                "type": "list_failure_signature_invocations",
+                "signature_id": "sig-a",
+                "cursor": 100
+            })
+        );
+        let legacy = serde_json::from_value::<Request>(serde_json::json!({
+            "type": "list_failure_signature_invocations",
+            "signature_id": "sig-a"
+        }))
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(legacy).unwrap(),
+            serde_json::json!({
+                "type": "list_failure_signature_invocations",
+                "signature_id": "sig-a",
+                "cursor": null
+            })
+        );
+        let page = FailureSignatureInvocationPage {
+            invocations: Vec::new(),
+            next_cursor: Some(200),
+        };
+        assert_eq!(
+            serde_json::from_value::<FailureSignatureInvocationPage>(
+                serde_json::to_value(&page).unwrap()
+            )
+            .unwrap(),
+            page
+        );
+    }
+}
 #[cfg(test)]
 mod reviewed_attachment_send_tests {
     use super::*;

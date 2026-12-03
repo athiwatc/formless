@@ -412,6 +412,11 @@ enum Pending {
     ListTools,
     ListModules,
     ListModelStats,
+    ListFailureSignatures,
+    FailureSignatureInvocations {
+        signature_id: String,
+        cursor: i64,
+    },
     ListProposals,
     UpdateTool,
     GetTool {
@@ -1919,6 +1924,9 @@ struct App {
     tool_filter: lists::ListFilter,
     list_page_rows: std::cell::Cell<[Option<usize>; 5]>,
     tool_detail: Option<ToolDetail>,
+    failure_signatures: Vec<formless_protocol::ToolFailureSignatureInfo>,
+    failure_signature_index: usize,
+    failure_signature_next_page: Option<(String, i64)>,
     /// The Metrics view's range (`METRIC_RANGES`), and per-Tool (calls,
     /// success rate) in it.
     /// The Proposal shown in the pager for review (`a`/`r` decide).
@@ -2303,6 +2311,9 @@ impl App {
             tool_filter: lists::ListFilter::default(),
             list_page_rows: std::cell::Cell::new([None; 5]),
             tool_detail: None,
+            failure_signatures: Vec::new(),
+            failure_signature_index: 0,
+            failure_signature_next_page: None,
             metrics_range: 0,
             metrics_tools: Default::default(),
             reviewing: None,
@@ -3718,6 +3729,42 @@ impl App {
                         Pending::ListModelStats => {
                             if let Ok(v) = serde_json::from_value::<Vec<ModelStatInfo>>(result) {
                                 self.model_stats = v;
+                            }
+                        }
+                        Pending::ListFailureSignatures => {
+                            if let Ok(v) = serde_json::from_value::<
+                                Vec<formless_protocol::ToolFailureSignatureInfo>,
+                            >(result)
+                            {
+                                self.failure_signatures = v;
+                                self.failure_signature_index = self
+                                    .failure_signature_index
+                                    .min(self.failure_signatures.len().saturating_sub(1));
+                            }
+                        }
+                        Pending::FailureSignatureInvocations { signature_id, .. } => {
+                            if let Ok(page) = serde_json::from_value::<
+                                formless_protocol::FailureSignatureInvocationPage,
+                            >(result)
+                            {
+                                if !self
+                                    .failure_signatures
+                                    .get(self.failure_signature_index)
+                                    .is_some_and(|info| info.id == signature_id)
+                                {
+                                    continue;
+                                }
+                                let info = self
+                                    .failure_signatures
+                                    .iter()
+                                    .find(|info| info.id == signature_id);
+                                self.failure_signature_next_page =
+                                    page.next_cursor.map(|cursor| (signature_id, cursor));
+                                self.pager = Some(failure_signature_pager(
+                                    info,
+                                    &page.invocations,
+                                    page.next_cursor,
+                                ));
                             }
                         }
                         Pending::ListProposals => {
@@ -10072,6 +10119,21 @@ impl App {
         }
         // Reviewing a Proposal: decide from the same screen.
         if self.pager.is_some() {
+            if key.code == KeyCode::Char('n') {
+                if let Some((signature_id, cursor)) = self.failure_signature_next_page.take() {
+                    self.request(
+                        Pending::FailureSignatureInvocations {
+                            signature_id: signature_id.clone(),
+                            cursor,
+                        },
+                        Request::ListFailureSignatureInvocations {
+                            signature_id,
+                            cursor: Some(cursor),
+                        },
+                    );
+                    return;
+                }
+            }
             if let Some(id) = self.reviewing.clone() {
                 let decision = match key.code {
                     KeyCode::Char('a') => Some(true),
@@ -10103,6 +10165,7 @@ impl App {
         if let Some(p) = &mut self.pager {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                 self.pager = None;
+                self.failure_signature_next_page = None;
                 self.branch_summary.clear();
             } else {
                 p.viewport.key(key.code);
@@ -10586,6 +10649,30 @@ impl App {
                 } else if key.code == KeyCode::Char('b') {
                     self.usage_by = (self.usage_by + 1) % USAGE_BY.len();
                     self.load_metrics();
+                } else if key.code == KeyCode::Char('[') && !self.failure_signatures.is_empty() {
+                    self.failure_signature_index = self
+                        .failure_signature_index
+                        .checked_sub(1)
+                        .unwrap_or(self.failure_signatures.len() - 1);
+                } else if key.code == KeyCode::Char(']') && !self.failure_signatures.is_empty() {
+                    self.failure_signature_index =
+                        (self.failure_signature_index + 1) % self.failure_signatures.len();
+                } else if key.code == KeyCode::Char('i') {
+                    if let Some(signature) =
+                        self.failure_signatures.get(self.failure_signature_index)
+                    {
+                        self.failure_signature_next_page = None;
+                        self.request(
+                            Pending::FailureSignatureInvocations {
+                                signature_id: signature.id.clone(),
+                                cursor: 0,
+                            },
+                            Request::ListFailureSignatureInvocations {
+                                signature_id: signature.id.clone(),
+                                cursor: None,
+                            },
+                        );
+                    }
                 } else if key.code == KeyCode::Char('m') && !self.model_stats.is_empty() {
                     self.pager = Some(model_metrics_pager(&self.model_stats, self.color));
                 }
@@ -16495,6 +16582,10 @@ impl App {
             },
         );
         self.request(
+            Pending::ListFailureSignatures,
+            Request::ListFailureSignatures,
+        );
+        self.request(
             Pending::RunMetrics,
             Request::RunMetrics {
                 limit: Some(200),
@@ -18565,6 +18656,95 @@ fn model_metrics_pager(stats: &[formless_protocol::ModelStatInfo], color: bool) 
     }
 }
 
+fn failure_signature_pager(
+    info: Option<&formless_protocol::ToolFailureSignatureInfo>,
+    events: &[formless_protocol::FailureSignatureInvocationInfo],
+    next_cursor: Option<i64>,
+) -> Pager {
+    let mut lines = Vec::new();
+    if let Some(info) = info {
+        lines.extend([
+            format!("Signature: {}", info.id),
+            format!(
+                "{} · {} · {} failures · {} · {}",
+                info.error_class,
+                info.target,
+                info.failures,
+                info.status,
+                if info.environmental {
+                    "environmental"
+                } else {
+                    "code-shaped"
+                }
+            ),
+            format!(
+                "First seen: {} · Last seen: {}",
+                info.first_seen, info.last_seen
+            ),
+            format!(
+                "Tools: {}",
+                info.affected_tools
+                    .iter()
+                    .map(|tool| {
+                        format!(
+                            "{} ({}, {}, {})",
+                            tool.tool_name,
+                            tool.failures,
+                            tool.status,
+                            tool.duration_ms
+                                .map(|duration| format!("{duration}ms"))
+                                .unwrap_or_else(|| "active".into())
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+            format!("Sessions: {}", info.affected_sessions.join(", ")),
+            format!(
+                "Duration: {}",
+                info.duration_ms
+                    .map(|duration| format!("{duration}ms"))
+                    .unwrap_or_else(|| "active".into())
+            ),
+            format!("Redacted example: {}", truncate_chars(&info.example, 500)),
+            String::new(),
+            "Underlying Invocations".into(),
+        ]);
+    }
+    if events.is_empty() {
+        lines.push("No matching Invocations.".into());
+    }
+    for event in events {
+        lines.push(format!(
+            "{} · {} · {} · {} · {}",
+            event.invocation_id,
+            event.tool_name,
+            event.session_id.as_deref().unwrap_or("no Session"),
+            event.outcome,
+            event.created_at
+        ));
+        if !event.error.is_empty() {
+            lines.push(format!("  {}", truncate_chars(&event.error, 500)));
+        }
+    }
+    if let Some(cursor) = next_cursor {
+        lines.push(format!(
+            "More history available · press n for next page (event ID {cursor})."
+        ));
+    }
+    let signature = info
+        .map(|info| info.id.get(..12).unwrap_or(&info.id))
+        .unwrap_or("unknown");
+    Pager {
+        title: format!("Failure signature {signature} · Invocations"),
+        lines,
+        top: 0,
+        left: 0,
+        viewport: Default::default(),
+        styled: Vec::new(),
+    }
+}
+
 fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
     app.record_list_capacity(View::Metrics, 0);
     let tools = app.metrics_rows();
@@ -18574,21 +18754,36 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
         .as_ref()
         .filter(|detail| selected.is_some_and(|index| tools[index].id == detail.tool.id));
     let detail_h = if tools.is_empty() { 0 } else { 5 };
-    let builtins_h = if app.builtin_stats.is_empty() {
+    let mut builtins_h = if app.builtin_stats.is_empty() {
         0
     } else {
         app.builtin_stats.len().min(8) as u16 + 3
     };
     let usage_stride = if theme::redundant(app.color) { 2 } else { 1 };
-    let usage_h = app.usage_rows.len().clamp(1, 10) as u16 * usage_stride + 2;
+    let mut usage_h = app.usage_rows.len().clamp(1, 10) as u16 * usage_stride + 2;
     let hint_h = u16::from(!app.model_stats.is_empty() && area.height > 0);
     let content = Rect {
         height: area.height.saturating_sub(hint_h),
         ..area
     };
+    let failure_rows = app.failure_signatures.len().min(3) as u16;
+    let mut failure_space = content
+        .height
+        .saturating_sub(5 + detail_h + usage_h + builtins_h);
+    let mut failures_h = if failure_rows == 0 || failure_space < 4 {
+        0
+    } else {
+        (failure_rows * 2 + 2).min(failure_space)
+    };
+    if failure_rows > 0 && failures_h == 0 {
+        builtins_h = 0;
+        usage_h = usage_h.min(5);
+        failure_space = content.height.saturating_sub(5 + detail_h + usage_h);
+        failures_h = (failure_rows * 2 + 2).min(failure_space);
+    }
     let routing_h = model_preview_height(
         content.height,
-        5 + detail_h + usage_h + builtins_h,
+        5 + detail_h + usage_h + builtins_h + failures_h,
         app.model_stats.len(),
     );
     let parts = Layout::vertical([
@@ -18597,6 +18792,7 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
         Constraint::Length(usage_h),
         Constraint::Length(routing_h),
         Constraint::Length(builtins_h),
+        Constraint::Length(failures_h),
     ])
     .split(content);
     {
@@ -18671,6 +18867,81 @@ fn draw_metrics(f: &mut Frame, area: Rect, app: &App) {
             .column_spacing(2)
             .block(ui::panel(" Built-ins ", app.color, Color::Green)),
             parts[4],
+        );
+    }
+    if failures_h > 0 {
+        let visible = app
+            .failure_signatures
+            .len()
+            .min((parts[5].height.saturating_sub(2) / 2) as usize);
+        let start = app
+            .failure_signature_index
+            .saturating_sub(visible.saturating_sub(1))
+            .min(app.failure_signatures.len().saturating_sub(visible));
+        let active = app
+            .failure_signatures
+            .iter()
+            .filter(|signature| signature.status == "active")
+            .count();
+        let mut lines = Vec::new();
+        for (index, signature) in app
+            .failure_signatures
+            .iter()
+            .enumerate()
+            .skip(start)
+            .take(visible)
+        {
+            let tools = signature
+                .affected_tools
+                .iter()
+                .map(|tool| tool.tool_name.as_str())
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sessions = signature
+                .affected_sessions
+                .iter()
+                .take(3)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ");
+            let summary = Line::raw(format!(
+                "{} {} · {} · {} failures · {} · Tools: {}",
+                signature.error_class,
+                signature.target,
+                signature.status,
+                signature.failures,
+                signature
+                    .duration_ms
+                    .map(|duration| format!("{duration}ms"))
+                    .unwrap_or_else(|| "active".into()),
+                tools
+            ));
+            let detail = Line::raw(format!(
+                "  Sessions: {} · {}–{} · Example: {}",
+                if sessions.is_empty() {
+                    "—"
+                } else {
+                    &sessions
+                },
+                signature.first_seen,
+                signature.last_seen,
+                truncate_chars(&signature.example, 100)
+            ));
+            let style = if index == app.failure_signature_index {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            lines.push(summary.style(style));
+            lines.push(detail.style(style));
+        }
+        f.render_widget(
+            Paragraph::new(lines).block(ui::panel(
+                format!(" Failure signatures · {active} active · [ ] select · i Invocations "),
+                app.color,
+                Color::Red,
+            )),
+            parts[5],
         );
     }
     let rows: Vec<Row> = tools
@@ -19097,6 +19368,18 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                     label("model use"),
                     Span::styled(model_use_text(m), fg(app.color, Color::Magenta)),
                 ]));
+            }
+            for hold in &d.failure_holds {
+                lines.push(Line::styled(
+                    format!(
+                        "held: signature {} ({}) · {} · resumes after {}",
+                        hold.signature_id.get(..12).unwrap_or(&hold.signature_id),
+                        hold.error_class,
+                        hold.target,
+                        hold.release_condition
+                    ),
+                    bold_fg(app.color, Color::Yellow),
+                ));
             }
             if !d.attention.is_empty() {
                 lines.push(Line::raw(""));
@@ -21086,6 +21369,9 @@ mod tests {
             tool_filter: lists::ListFilter::default(),
             list_page_rows: std::cell::Cell::new([None; 5]),
             tool_detail: None,
+            failure_signatures: Vec::new(),
+            failure_signature_index: 0,
+            failure_signature_next_page: None,
             metrics_range: 0,
             metrics_tools: Default::default(),
             reviewing: None,
@@ -31649,6 +31935,7 @@ mod tests {
         app.tool_detail = Some(ToolDetail {
             description_review: Default::default(),
             description_reviews: Vec::new(),
+            failure_holds: vec![],
             tool,
             versions: vec![ToolVersionInfo {
                 version: 1,
@@ -32219,6 +32506,7 @@ mod tests {
         app.tool_detail = Some(ToolDetail {
             description_review: Default::default(),
             description_reviews: Vec::new(),
+            failure_holds: vec![],
             tool,
             versions: vec![],
             metrics: Default::default(),
@@ -33651,6 +33939,122 @@ mod tests {
         assert!(screen.contains("24h (r)"), "{screen}");
         assert!(screen.contains("forecast vs actual (f"), "{screen}");
     }
+
+    #[test]
+    fn metrics_lists_failure_signatures_and_opens_their_invocations() {
+        let mut app = test_app();
+        app.view = View::Metrics;
+        let signature = formless_protocol::ToolFailureSignatureInfo {
+            id: "sig-host-403".into(),
+            error_class: "host-403".into(),
+            target: "api.example.test".into(),
+            message_template: "HTTP 403".into(),
+            environmental: true,
+            first_seen: "2025-01-01T00:00:00Z".into(),
+            last_seen: "2025-01-02T00:00:00Z".into(),
+            failures: 2,
+            affected_tools: vec![formless_protocol::ToolFailureImpact {
+                tool_id: "tool-a".into(),
+                tool_name: "catalog".into(),
+                failures: 2,
+                first_seen: "2025-01-01T00:00:00Z".into(),
+                last_seen: "2025-01-02T00:00:00Z".into(),
+                status: "active".into(),
+                cleared_at: None,
+                duration_ms: None,
+            }],
+            affected_sessions: vec!["session-a".into(), "session-b".into()],
+            example: "HTTP 403 from https://api.example.test".into(),
+            status: "active".into(),
+            duration_ms: None,
+        };
+        let mut second = signature.clone();
+        second.id = "sig-type-error".into();
+        second.error_class = "type-error".into();
+        app.failure_signatures = vec![signature.clone(), second];
+        let screen = render(&mut app, 120, 40);
+        assert!(screen.contains("Failure signatures"), "{screen}");
+        assert!(screen.contains("host-403"), "{screen}");
+        assert!(screen.contains("catalog"), "{screen}");
+        assert!(screen.contains("session-a"), "{screen}");
+        assert!(screen.contains("HTTP 403"), "{screen}");
+        app.key(key(KeyCode::Char(']')));
+        assert_eq!(app.failure_signature_index, 1);
+        let event = formless_protocol::FailureSignatureInvocationInfo {
+            invocation_id: "invocation-a".into(),
+            tool_id: "tool-a".into(),
+            tool_name: "catalog".into(),
+            session_id: Some("session-a".into()),
+            outcome: "failure".into(),
+            created_at: "2025-01-02T00:00:00Z".into(),
+            error: "HTTP 403 from https://api.example.test".into(),
+        };
+        let pager = failure_signature_pager(Some(&signature), &[event], Some(100));
+        assert!(pager.title.contains("sig-host-403"));
+        assert!(pager.lines.iter().any(|line| line.contains("invocation-a")));
+        assert!(pager.lines.iter().any(|line| line.contains("session-a")));
+        assert!(pager.lines.iter().any(|line| line.contains("HTTP 403")));
+        assert!(pager
+            .lines
+            .iter()
+            .any(|line| line.contains("press n for next page")));
+    }
+
+    #[test]
+    fn failure_signatures_remain_visible_with_crowded_metrics_at_standard_size() {
+        let mut app = test_app();
+        app.view = View::Metrics;
+        app.usage_rows = (0..10)
+            .map(|index| UsageRow {
+                key: format!("day-{index}"),
+                prompt_tokens: 10,
+                completion_tokens: 5,
+                cached_tokens: 2,
+                cost: None,
+            })
+            .collect();
+        app.builtin_stats = (0..8)
+            .map(|index| formless_protocol::BuiltinStatInfo {
+                name: format!("builtin-{index}"),
+                calls: 1,
+                failures: 0,
+                kinds: Default::default(),
+                avg_ms: 1.0,
+                total_ms: 1.0,
+            })
+            .collect();
+        app.failure_signatures = ["http_403", "network_unreachable"]
+            .into_iter()
+            .enumerate()
+            .map(
+                |(index, error_class)| formless_protocol::ToolFailureSignatureInfo {
+                    id: format!("sig-{index}"),
+                    error_class: error_class.into(),
+                    target: "api.example.test".into(),
+                    message_template: error_class.into(),
+                    environmental: true,
+                    first_seen: "2025-01-01T00:00:00Z".into(),
+                    last_seen: "2025-01-02T00:00:00Z".into(),
+                    failures: 1,
+                    affected_tools: Vec::new(),
+                    affected_sessions: Vec::new(),
+                    example: error_class.into(),
+                    status: "active".into(),
+                    duration_ms: None,
+                },
+            )
+            .collect();
+
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("Failure signatures"), "{screen}");
+        assert!(screen.contains("http_403"), "{screen}");
+        app.key(key(KeyCode::Char(']')));
+        assert_eq!(app.failure_signature_index, 1);
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("Failure signatures"), "{screen}");
+        assert!(screen.contains("network_unreachable"), "{screen}");
+    }
+
     #[test]
     fn tool_detail_shows_retained_use_or_a_dash_for_missing_history() {
         let mut app = test_app();
@@ -33674,10 +34078,36 @@ mod tests {
         assert_eq!(last_use_line(&app), "Last used —");
     }
 
+    #[test]
+    fn tool_detail_shows_an_active_failure_signature_hold() {
+        let mut app = test_app();
+        let mut detail = description_fixture_detail();
+        detail.failure_holds = vec![formless_protocol::ToolFailureHoldInfo {
+            signature_id: "sig-host-403-abcdef".into(),
+            error_class: "host-403".into(),
+            target: "api.example.test".into(),
+            example: "HTTP 403".into(),
+            release_condition: "matching success through this Tool and target".into(),
+        }];
+        app.tool_detail = Some(detail);
+        let lines = tool_detail_lines(&app)
+            .into_iter()
+            .map(|line| line.to_string())
+            .collect::<Vec<_>>();
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("held: signature sig-host-4")));
+        assert!(lines.iter().any(|line| line.contains("host-403")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("resumes after matching success")));
+    }
+
     pub(super) fn description_fixture_detail() -> ToolDetail {
         ToolDetail {
             description_review: formless_core::descriptions::screen("Plain inventory reader"),
             description_reviews: vec![],
+            failure_holds: vec![],
             tool: ToolInfo {
                 id: "private-reader".into(),
                 name: "reader".into(),

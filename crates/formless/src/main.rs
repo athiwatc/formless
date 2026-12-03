@@ -801,6 +801,18 @@ enum ToolsAction {
         #[arg(long)]
         show_pinned: bool,
     },
+    /// Group recurring Invocation failures across Tools and Sessions
+    Failures {
+        /// Print machine-readable JSON instead of a table
+        #[arg(long)]
+        json: bool,
+        /// Show Invocation history for a signature ID or unique prefix
+        #[arg(long, value_name = "ID")]
+        signature: Option<String>,
+        /// Exclusive Invocation event-ID cursor from the previous page
+        #[arg(long)]
+        cursor: Option<i64>,
+    },
     /// Switch a Tool off: hidden from the agent and uncallable, nothing else changes
     Disable {
         /// Tool name or ID
@@ -1909,6 +1921,23 @@ impl std::error::Error for Usage {}
 /// A [`Usage`] error to return with `?` or `Err(...)`.
 fn usage(msg: impl Into<String>) -> anyhow::Error {
     Usage(msg.into()).into()
+}
+
+fn failure_signature_by_prefix<'a>(
+    signatures: &'a [formless_protocol::ToolFailureSignatureInfo],
+    prefix: &str,
+) -> anyhow::Result<&'a formless_protocol::ToolFailureSignatureInfo> {
+    let matches = signatures
+        .iter()
+        .filter(|entry| entry.id.starts_with(prefix))
+        .collect::<Vec<_>>();
+    if matches.len() != 1 {
+        return Err(usage(format!(
+            "failure signature prefix matched {} entries (provide a unique ID prefix)",
+            matches.len()
+        )));
+    }
+    Ok(matches[0])
 }
 
 /// Exit 2 for usage mistakes, ours or the daemon's (an unknown id, a bad
@@ -8839,6 +8868,104 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
             }
             Ok(())
         }
+        ToolsAction::Failures {
+            json,
+            signature,
+            cursor,
+        } => {
+            if signature.is_none() && cursor.is_some() {
+                return Err(usage("--cursor requires --signature"));
+            }
+            if cursor.is_some_and(|event_id| event_id < 0) {
+                return Err(usage("--cursor must be a nonnegative event ID"));
+            }
+            let signatures: Vec<formless_protocol::ToolFailureSignatureInfo> =
+                serde_json::from_value(request_once(&paths, Request::ListFailureSignatures)?)?;
+            if let Some(prefix) = signature {
+                let entry = failure_signature_by_prefix(&signatures, &prefix)?;
+                let page: formless_protocol::FailureSignatureInvocationPage =
+                    serde_json::from_value(request_once(
+                        &paths,
+                        Request::ListFailureSignatureInvocations {
+                            signature_id: entry.id.clone(),
+                            cursor,
+                        },
+                    )?)?;
+                if json {
+                    println!("{}", serde_json::to_string_pretty(&page)?);
+                } else if page.invocations.is_empty() {
+                    println!("No Invocation history for this failure signature.");
+                } else {
+                    let mut table =
+                        Table::new(&["INVOCATION", "TOOL", "SESSION", "OUTCOME", "SEEN", "ERROR"]);
+                    for entry in page.invocations {
+                        table.row(vec![
+                            c(entry.invocation_id),
+                            c(entry.tool_name),
+                            c(entry.session_id.unwrap_or_else(|| "-".into())),
+                            c(entry.outcome),
+                            c(entry.created_at),
+                            c(entry.error),
+                        ]);
+                    }
+                    table.print();
+                }
+                if !json {
+                    if let Some(next_cursor) = page.next_cursor {
+                        println!(
+                            "More history available: rerun with --signature {} --cursor {next_cursor}.",
+                            entry.id
+                        );
+                    }
+                }
+                return Ok(());
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&signatures)?);
+            } else if signatures.is_empty() {
+                println!("No failure signatures recorded.");
+            } else {
+                let mut table = Table::new(&[
+                    "ID",
+                    "STATUS",
+                    "CLASS",
+                    "TARGET",
+                    "FAILURES",
+                    "TOOLS",
+                    "SESSIONS",
+                    "FIRST SEEN",
+                    "LAST SEEN",
+                    "EXAMPLE",
+                    "DURATION",
+                ]);
+                for entry in signatures {
+                    let tools = entry
+                        .affected_tools
+                        .iter()
+                        .map(|tool| format!("{} ({})", tool.tool_name, tool.failures))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    table.row(vec![
+                        c(entry.id.get(..12).unwrap_or(&entry.id).to_string()),
+                        c(entry.status),
+                        c(entry.error_class),
+                        c(entry.target),
+                        c(entry.failures.to_string()),
+                        c(tools),
+                        c(entry.affected_sessions.join(", ")),
+                        c(entry.first_seen),
+                        c(entry.last_seen),
+                        c(entry.example),
+                        c(entry
+                            .duration_ms
+                            .map(|ms| format!("{ms}ms"))
+                            .unwrap_or_else(|| "-".into())),
+                    ]);
+                }
+                table.print();
+            }
+            Ok(())
+        }
         ToolsAction::Export { name, all, output } => {
             let bundle = if all {
                 request_once(&paths, Request::ExportTools)?
@@ -9388,6 +9515,15 @@ fn print_tool_detail(d: &formless_protocol::ToolDetail) {
     }
     for reason in &d.attention {
         println!("attention:    {reason}");
+    }
+    for hold in &d.failure_holds {
+        println!(
+            "held: signature {} · {} · {} · resumes after {}",
+            hold.signature_id.get(..12).unwrap_or(&hold.signature_id),
+            hold.error_class,
+            hold.target,
+            hold.release_condition
+        );
     }
     print!("{}", cli_tool_detail::history(d));
     if let Some(v) = d.versions.iter().find(|v| v.version == t.current_version) {
@@ -10898,6 +11034,42 @@ mod tests {
         .into();
         assert_eq!(super::exit_code(&not_found), 2);
         assert_eq!(super::exit_code(&anyhow::anyhow!("disk full")), 1);
+    }
+
+    #[test]
+    fn failure_signature_prefix_mistakes_are_usage_errors() {
+        let signature = |id: &str| formless_protocol::ToolFailureSignatureInfo {
+            id: id.into(),
+            error_class: "http_403".into(),
+            target: "api.example.test".into(),
+            message_template: "HTTP 403".into(),
+            environmental: true,
+            first_seen: "2025-01-01T00:00:00Z".into(),
+            last_seen: "2025-01-01T00:00:00Z".into(),
+            failures: 1,
+            affected_tools: Vec::new(),
+            affected_sessions: Vec::new(),
+            example: "HTTP 403".into(),
+            status: "active".into(),
+            duration_ms: None,
+        };
+        let signatures = [signature("sig-a"), signature("sig-ab")];
+        assert_eq!(
+            super::exit_code(&super::failure_signature_by_prefix(&[], "missing").unwrap_err()),
+            2
+        );
+        assert_eq!(
+            super::exit_code(
+                &super::failure_signature_by_prefix(&signatures, "sig-a").unwrap_err()
+            ),
+            2
+        );
+        assert_eq!(
+            super::failure_signature_by_prefix(&signatures, "sig-ab")
+                .unwrap()
+                .id,
+            "sig-ab"
+        );
     }
 
     /// The upgrade command names the install script that exists in the
