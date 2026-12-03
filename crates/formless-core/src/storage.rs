@@ -6376,25 +6376,46 @@ impl Store {
             if let Some(p) = p.as_ref().filter(|p| p.kind == "memory") {
                 match status {
                     "applied" => {
-                        let (m, created) =
-                            st.add_memory(&p.content, "global", "optimiser", None)?;
-                        if !created && !m.enabled {
-                            anyhow::bail!(
-                                "memory proposal matches an existing disabled note; enable or edit that note before applying the proposal"
-                            );
-                        }
-                        if created {
-                            st.ex(
-                                "UPDATE memories SET proposal_id=?2 WHERE id=?1",
-                                params![m.id, p.id],
-                            )?;
+                        crate::memory::validate_len(
+                            &p.content,
+                            crate::memory::MAX_OPTIMISER_CHARS,
+                        )?;
+                        let dedup_key = crate::memory::dedup_key(&p.content);
+                        let exists: bool = st.conn.query_row(
+                            "SELECT EXISTS(SELECT 1 FROM memories WHERE scope='global' AND dedup_key=?1)",
+                            params![dedup_key],
+                            |row| row.get(0),
+                        )?;
+                        if !exists {
+                            let (m, created) =
+                                st.add_memory(&p.content, "global", "optimiser", None)?;
+                            if created {
+                                st.ex(
+                                    "UPDATE memories SET proposal_id=?2 WHERE id=?1",
+                                    params![m.id, p.id],
+                                )?;
+                            }
                         }
                     }
                     "rolled_back" => {
-                        st.conn.execute(
-                            "DELETE FROM memories WHERE proposal_id=?1",
-                            params![p.id],
-                        )?;
+                        let dedup_key = crate::memory::dedup_key(&p.content);
+                        let still_applied = {
+                            let mut stmt = st.conn.prepare(
+                                "SELECT content FROM prompt_proposals WHERE kind='memory' AND status='applied'",
+                            )?;
+                            let contents = stmt
+                                .query_map([], |row| row.get::<_, String>(0))?
+                                .collect::<rusqlite::Result<Vec<_>>>()?;
+                            contents
+                                .iter()
+                                .any(|content| crate::memory::dedup_key(content) == dedup_key)
+                        };
+                        if !still_applied {
+                            st.ex(
+                                "DELETE FROM memories WHERE scope='global' AND author='optimiser' AND proposal_id IS NOT NULL AND dedup_key=?1",
+                                params![dedup_key],
+                            )?;
+                        }
                     }
                     _ => {}
                 }
@@ -11630,6 +11651,9 @@ mod thinking_metadata_tests;
 #[cfg(test)]
 #[path = "applied_proposal_read_tests.rs"]
 mod applied_proposal_read_tests;
+#[cfg(test)]
+#[path = "proposal_memory_tests.rs"]
+mod proposal_memory_tests;
 
 #[cfg(test)]
 #[path = "pending_attachment_inventory_storage_tests.rs"]
