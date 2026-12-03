@@ -10094,9 +10094,13 @@
     "[role='button']", "[role='link']", "[role^='menuitem']", "[role='option']",
     "[role='checkbox']", "[role='radio']", "[role='switch']", "[role='tab']",
     "[role='textbox']", "[role='combobox']", "[role='listbox']",
-    "[tabindex]:not([tabindex^='-'])", "[draggable='true']", "iframe",
-    "audio[controls]", "video[controls]",
+    "[draggable='true']", "iframe", "audio[controls]", "video[controls]",
   ].join(", ");
+  function drawerGestureTargetAllowed(target, mode) {
+    if (target.closest(".msg[data-message-id] .bubble")) return false;
+    if (mode === "close" && target.closest("#sessions .session-open")) return true;
+    return !target.closest(drawerGestureExcludedTargets);
+  }
   function startDrawerGesture(e) {
     drawerGesture = null;
     if (e.touches.length !== 1 || activeDialog()) {
@@ -10104,15 +10108,17 @@
     }
     const touch = e.changedTouches[0];
     const target = e.target instanceof Element ? e.target : null;
-    if (!touch || !target || target.closest(drawerGestureExcludedTargets)) return;
+    if (!touch || !target) return;
     const sidebar = $("sidebar");
     if (S.view !== "chat" || getComputedStyle(sidebar).position !== "absolute") return;
     const open = sidebar.classList.contains("open");
     if (open && sidebar.contains(target)) {
+      if (!drawerGestureTargetAllowed(target, "close")) return;
       drawerGesture = { identifier: touch.identifier, mode: "close", x: touch.clientX, y: touch.clientY, claimed: false };
       return;
     }
-    if (!open && !target.closest(".codeblock, .md pre, .md table, .md-table, .diagram-view")) {
+    if (!open && drawerGestureTargetAllowed(target, "open")
+        && !target.closest(".codeblock, .md pre, .md table, .md-table, .diagram-view")) {
       const safeLeft = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--safe-left")) || 0;
       const edge = Math.min(48, Math.max(24, safeLeft + 12));
       if (touch.clientX <= edge) {

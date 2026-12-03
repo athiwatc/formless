@@ -26,7 +26,7 @@ def expose(route):
     end = source.rfind("\n})();")
     assert end > 0
     hook = r'''
-    window.__touch814={S,renderChrome,openSidebar,closeSidebar,messageBody,codeBlock,h};
+    window.__touch814={S,renderChrome,renderSessions,openSidebar,closeSidebar,messageBody,codeBlock,h};
     act=async()=>[];request=async()=>[];
     '''
     route.fulfill(status=200, content_type="text/javascript", body=source[:end] + hook + source[end:])
@@ -48,10 +48,17 @@ def install_fixture(page, mobile):
     page.evaluate("""(mobile)=>{
       const d=__touch814;
       d.S.view='chat';d.S.current='touch-fixture';d.S.local=true;d.S.channel={local:true};
-      d.S.ws={readyState:1};d.S.daemonOnline=true;d.S.messages=[];d.S.sessions=[];
+      d.S.ws={readyState:1};d.S.daemonOnline=true;d.S.messages=[];
+      d.S.sessions=Array.from({length:24},(_,i)=>({
+        id:i===0?'touch-fixture':`touch-session-${i+1}`,name:`Touch session ${i+1}`,
+        updated_at:new Date(1700000000000-i*1000).toISOString(),message_count:1,
+        pinned:i===0,archived:false,tags:[],last_run_status:null,
+      }));
+      d.S.running=new Set();d.S.marked=new Set();
       document.querySelector('#pair').classList.add('hidden');
       document.querySelector('#app').classList.remove('hidden');
       d.renderChrome();
+      d.renderSessions();
       const message=d.messageBody({id:'touch-fixture-message',role:'assistant',content:'Touch fixture message text selection',meta:'{}',seq:1},node=>{
         node.append(d.h('div',{class:'bubble'},'Touch fixture message text selection'));
       });
@@ -116,6 +123,10 @@ try:
             })""")
 
         cdp = mobile_context.new_cdp_session(mobile)
+        check(mobile.evaluate("""()=>{
+          const target=document.elementFromPoint(2,400);
+          return target?.closest('#transcript')===document.querySelector('#transcript') && !target.closest('.msg, button, a[href], input, textarea, select');
+        }"""), "edge-open fixture starts on the blank transcript gutter")
         touch(cdp, "touchStart", 2, 400)
         for point in ((8, 400), (18, 401), (44, 402), (112, 405)):
             touch(cdp, "touchMove", *point)
@@ -132,9 +143,22 @@ try:
             && box.left<=180&&box.right>180&&box.top<=400&&box.bottom>400
             && !sidebar.getAnimations().some(animation=>animation.playState==='running');
         }""")
-        swipe(cdp, (180, 400), (70, 405), steps=22)
+        session_row = mobile.locator("#sessions .session-open").first
+        row_box = session_row.bounding_box()
+        check(row_box is not None, "open drawer fixture contains populated session rows")
+        row_start = (row_box["x"] + row_box["width"] / 2, row_box["y"] + row_box["height"] / 2)
+        mobile.evaluate("""()=>{
+          window.__touchSessionRowClickCount=0;
+          window.__touchSessionRowClickTracker=e=>{
+            const target=e.target instanceof Element?e.target:null;
+            if(target?.closest('#sessions .session-open'))window.__touchSessionRowClickCount++;
+          };
+          document.addEventListener('click',window.__touchSessionRowClickTracker);
+        }""")
+        swipe(cdp, row_start, (row_start[0] - 110, row_start[1] + 5), steps=22)
         mobile.wait_for_function('document.querySelector("#menu-btn").getAttribute("aria-expanded")==="false"')
         check(mobile.locator("#sidebar-scrim").is_hidden(), "leftward drawer swipe closes it")
+        check(mobile.evaluate("window.__touchSessionRowClickCount===0"), "closing swipe on a session row does not activate the row")
 
         mobile.locator("#menu-btn").tap()
         check(mobile.locator("#sidebar").is_visible(), "menu button still opens the drawer by touch")
