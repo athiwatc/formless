@@ -1855,10 +1855,16 @@ fn schema_local_skeleton(
                         .find(|value| matches_simple_skeleton_constraints(schema, value))
                         .or_else(|| values.first())
                         .cloned()
-                })
+            })
         })
     });
-    let seed = fixed_value.clone().or(hinted.clone());
+    if let Some(fixed_value) = fixed_value {
+        return fixed_value;
+    }
+    if let Some(Value::Object(hint)) = hinted.as_ref() {
+        return Value::Object(hint.clone());
+    }
+    let seed = hinted.clone();
     let ty = schema_type(schema, seed.as_ref());
     let mut value = match ty {
         "object" => {
@@ -1948,14 +1954,8 @@ fn schema_local_skeleton(
         "boolean" => json!(false),
         _ => Value::Null,
     };
-    if let Some(fixed_value) = fixed_value {
-        value = fixed_value;
-    } else if let Some(preferred) = hinted {
-        value = if value.is_object() && preferred.is_object() {
-            overlay_skeleton_hint(value, preferred, work)
-        } else {
-            preferred
-        };
+    if let Some(preferred) = hinted {
+        value = preferred;
     }
     apply_skeleton_constraints(
         schema,
@@ -2149,29 +2149,6 @@ fn matches_simple_skeleton_constraints(schema: &Value, value: &Value) -> bool {
     true
 }
 
-fn overlay_skeleton_hint(base: Value, hint: Value, work: &mut usize) -> Value {
-    if *work == 0 {
-        return base;
-    }
-    *work -= 1;
-    match (base, hint) {
-        (Value::Object(mut base), Value::Object(hint)) => {
-            for (key, value) in hint {
-                if *work == 0 {
-                    break;
-                }
-                if let Some(existing) = base.remove(&key) {
-                    base.insert(key, overlay_skeleton_hint(existing, value, work));
-                } else {
-                    base.insert(key, value);
-                }
-            }
-            Value::Object(base)
-        }
-        (_, hint) => hint,
-    }
-}
-
 fn merge_skeletons(base: Value, overlay: Value, work: &mut usize) -> Value {
     if *work == 0 {
         return base;
@@ -2344,6 +2321,38 @@ mod skeleton_tests {
         let input = smoke_input(&schema).unwrap();
         assert_eq!(input["defaulted"], json!({"count": -5, "text": "a"}));
         assert_eq!(input["sampled"], json!({"count": -7, "text": "b"}));
+    }
+
+    #[test]
+    fn object_hints_do_not_gain_optional_generated_properties() {
+        let schema = json!({
+            "type": "object",
+            "required": ["defaulted", "sampled"],
+            "properties": {
+                "defaulted": {
+                    "type": "object",
+                    "default": {"a": 1},
+                    "maxProperties": 1,
+                    "properties": {
+                        "a": {"type": "integer", "default": 1},
+                        "b": {"type": "integer", "default": 2}
+                    }
+                },
+                "sampled": {
+                    "type": "object",
+                    "examples": [{"a": 1}],
+                    "maxProperties": 1,
+                    "properties": {
+                        "a": {"type": "integer", "default": 1},
+                        "b": {"type": "integer", "default": 2}
+                    }
+                }
+            }
+        });
+
+        let input = smoke_input(&schema).unwrap();
+        assert_eq!(input["defaulted"], json!({"a": 1}));
+        assert_eq!(input["sampled"], json!({"a": 1}));
     }
 
     #[test]
