@@ -4535,7 +4535,7 @@
     const page = await canvasReadWhileUnchanged(state, () => act({
       type: "read_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId, version_id: next.version_id,
     }));
-    if (!page || S.canvas !== state || state.content !== content) return;
+    if (!page || S.canvas !== state) return;
     state.headVersionId = next.version_id;
     state.content = page.content || "";
     state.dirty = false;

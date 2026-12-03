@@ -5,7 +5,7 @@ import vm from 'node:vm';
 
 const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
 const fn = name => {
-  const start = source.search(new RegExp('  function ' + name + '\\('));
+  const start = source.search(new RegExp('  (?:async )?function ' + name + '\\('));
   assert.ok(start >= 0, name);
   const end = source.indexOf('\n  }', start) + 4;
   assert.ok(end > start, name + ' terminator');
@@ -46,6 +46,30 @@ test('Canvas reload preserves edits made while its read is pending', async () =>
   finishRead({ content: 'agent version' });
   assert.equal(await pending, null);
   assert.equal(state.content, 'new unsaved edit');
+});
+
+test('Canvas reload applies the remote head when the draft stayed unchanged', async () => {
+  const state = {
+    content: 'draft', remoteHead: { version_id: 'version-2' },
+    sessionId: 'session', canvasId: 'canvas',
+  };
+  let rendered = 0;
+  const reloadContext = vm.createContext({
+    S: { canvas: state },
+    act: async request => {
+      assert.equal(request.version_id, 'version-2');
+      return { content: 'agent version' };
+    },
+    canvasReadWhileUnchanged: context.canvasReadWhileUnchanged,
+    renderCanvasPane: () => { rendered++; },
+  });
+  vm.runInContext(fn('reloadCanvasHead') + '\nthis.reloadCanvasHead = reloadCanvasHead;', reloadContext);
+  await reloadContext.reloadCanvasHead();
+  assert.equal(state.headVersionId, 'version-2');
+  assert.equal(state.content, 'agent version');
+  assert.equal(state.dirty, false);
+  assert.equal(state.remoteHead, null);
+  assert.equal(rendered, 1);
 });
 
 test('Canvas history explains retention gaps and fully expired heads', () => {
