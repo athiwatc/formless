@@ -12,7 +12,12 @@ const fn = name => {
   return source.slice(start, end);
 };
 
-const node = (tag, props, ...children) => ({ tag, props: props || {}, children });
+const node = (tag, props, ...children) => ({
+  tag,
+  props: props || {},
+  children,
+  append(...kids) { for (const kid of kids) this.children.push(kid); },
+});
 const context = vm.createContext({ h: node });
 vm.runInContext([
   fn('canvasRef'),
@@ -36,6 +41,16 @@ test('Canvas history diff marks harmless line changes', () => {
     ? value
     : value.children.map(flatten).join('');
   assert.equal(flatten(result), ' intro\n-old text\n+new text\n outro');
+});
+
+test('Canvas history diff handles large valid CSV documents without a huge argument spread', () => {
+  const count = 40000;
+  const before = Array.from({ length: count }, (_, i) => \`\${i},old\`).join('\n');
+  const after = Array.from({ length: count }, (_, i) => \`\${i},new\`).join('\n');
+  const result = context.canvasDiff(before, after);
+  assert.equal(result.children.length, count * 4 - 1);
+  assert.equal(result.children[0].children[0], '-0,old');
+  assert.equal(result.children.at(-1).children[0], \`+\${count - 1},new\`);
 });
 
 test('Canvas reload preserves edits made while its read is pending', async () => {

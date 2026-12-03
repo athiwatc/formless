@@ -4364,12 +4364,18 @@
     let suffix = 0;
     while (suffix < left.length - prefix && suffix < right.length - prefix
       && left[left.length - 1 - suffix] === right[right.length - 1 - suffix]) suffix++;
-    const rows = [];
-    left.slice(0, prefix).forEach((line) => rows.push(h("span", null, " " + line)));
-    left.slice(prefix, left.length - suffix).forEach((line) => rows.push(h("span", { class: "tok-del" }, "-" + line)));
-    right.slice(prefix, right.length - suffix).forEach((line) => rows.push(h("span", { class: "tok-add" }, "+" + line)));
-    if (suffix) left.slice(-suffix).forEach((line) => rows.push(h("span", null, " " + line)));
-    return h("pre", { class: "canvas-diff" }, ...rows.flatMap((row, i) => i ? ["\n", row] : [row]));
+    const result = h("pre", { class: "canvas-diff" });
+    let hasRow = false;
+    const appendRow = row => {
+      if (hasRow) result.append("\n");
+      result.append(row);
+      hasRow = true;
+    };
+    for (let i = 0; i < prefix; i++) appendRow(h("span", null, " " + left[i]));
+    for (let i = prefix; i < left.length - suffix; i++) appendRow(h("span", { class: "tok-del" }, "-" + left[i]));
+    for (let i = prefix; i < right.length - suffix; i++) appendRow(h("span", { class: "tok-add" }, "+" + right[i]));
+    for (let i = left.length - suffix; i < left.length; i++) appendRow(h("span", null, " " + left[i]));
+    return result;
   }
 
   function canvasReadWhileUnchanged(state, read) {
