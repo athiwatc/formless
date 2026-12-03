@@ -256,8 +256,8 @@ const TH: &[(&str, &str)] = &[
         "ย้อนการแก้ไขไฟล์ของงานล่าสุด (ไฟล์เดียวหรือทั้งหมด)",
     ),
     (
-        "step mode: pause before each Tool call (Enter run, e edit, s skip)",
-        "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือแต่ละครั้ง (Enter ทำ, e แก้, s ข้าม)",
+        "step mode: pause before each main Run Tool call; calls within Tools aren't paused (Enter run, e edit, s skip)",
+        "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือใน Run หลักแต่ละครั้ง; ไม่หยุดการเรียกภายในเครื่องมือ (Enter ทำ, e แก้, s ข้าม)",
     ),
     (
         "the same prompt on two models, side by side with time and cost",

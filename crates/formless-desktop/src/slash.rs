@@ -252,7 +252,7 @@ pub const COMMANDS: &[Entry] = &[
     entry!(
         "step",
         "",
-        "step mode: pause before each Tool call (Enter run, e edit, s skip)",
+        "step mode: pause before each main Run Tool call; calls within Tools aren't paused (Enter run, e edit, s skip)",
         Command::ToggleStepMode,
         None
     ),

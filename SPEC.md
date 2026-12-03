@@ -1860,7 +1860,9 @@ pasting paths.
 ### 5.9 Step mode
 
 - `/step` (`SetStepMode {session_id, on}`; `GetSession.step_mode`) makes
-  the Session's Runs stop before each Tool call. The daemon broadcasts
+  each Run stop before dispatching each Tool call returned by the main model
+  loop. Calls made within a Tool's execution are not separately paused. The
+  daemon broadcasts
   `StepPending {step_id, tool_name, arguments, index, count}` and waits
   for `StepDecision {step_id, action, arguments?}`: `continue` runs it,
   `edit` runs it with new arguments (a JSON object, also stored on the
