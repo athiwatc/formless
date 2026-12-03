@@ -89,7 +89,8 @@ formless jobs options JOB_ID --json
 ```
 
 Change options after creation. Delivery flags update only their named target,
-preserving other targets; `--clear-delivery` removes all delivery targets.
+preserving other targets; concurrent edits are merged against the latest saved
+targets. `--clear-delivery` removes all delivery targets.
 
 ```sh
 formless jobs options JOB_ID --overlap queue

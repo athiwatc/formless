@@ -7818,46 +7818,42 @@ fn format_job_history_duration(started_at: &str, finished_at: Option<&str>) -> S
     }
 }
 
-fn job_delivery_after_edit(
-    current: &serde_json::Value,
+fn job_delivery_patch(
     clear: bool,
     notify: Option<bool>,
     file: Option<Option<String>>,
     webhook: Option<Option<String>>,
-) -> serde_json::Value {
-    let mut delivery = if clear {
-        serde_json::Map::new()
-    } else {
-        current.as_object().cloned().unwrap_or_default()
-    };
+) -> Option<serde_json::Value> {
+    if clear {
+        return Some(serde_json::json!({}));
+    }
+    let mut patch = serde_json::Map::new();
     if let Some(enabled) = notify {
-        if enabled {
-            delivery.insert("notify".into(), true.into());
-        } else {
-            delivery.remove("notify");
-        }
+        patch.insert(
+            "notify".into(),
+            if enabled {
+                serde_json::Value::Bool(true)
+            } else {
+                serde_json::Value::Null
+            },
+        );
     }
     if let Some(file) = file {
-        match file {
-            Some(file) => {
-                delivery.insert("file".into(), file.into());
-            }
-            None => {
-                delivery.remove("file");
-            }
-        }
+        patch.insert(
+            "file".into(),
+            file.map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null),
+        );
     }
     if let Some(webhook) = webhook {
-        match webhook {
-            Some(webhook) => {
-                delivery.insert("webhook".into(), webhook.into());
-            }
-            None => {
-                delivery.remove("webhook");
-            }
-        }
+        patch.insert(
+            "webhook".into(),
+            webhook
+                .map(serde_json::Value::String)
+                .unwrap_or(serde_json::Value::Null),
+        );
     }
-    serde_json::Value::Object(delivery)
+    (!patch.is_empty()).then_some(serde_json::Value::Object(patch))
 }
 
 fn job_delivery_summary(delivery: &serde_json::Value) -> String {
@@ -8039,21 +8035,6 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
             clear_delivery,
             json,
         } => {
-            let jobs = daemon(Request::ListJobs)?;
-            let job = jobs
-                .as_array()
-                .into_iter()
-                .flatten()
-                .find(|job| job["id"] == id)
-                .cloned()
-                .with_context(|| format!("no job '{id}'"))?;
-            let update_delivery = notify
-                || no_notify
-                || to_file.is_some()
-                || clear_file
-                || webhook.is_some()
-                || clear_webhook
-                || clear_delivery;
             let file = to_file
                 .map(|file| {
                     Some(
@@ -8065,29 +8046,32 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                 })
                 .or_else(|| clear_file.then_some(None));
             let webhook = webhook.map(Some).or_else(|| clear_webhook.then_some(None));
-            let updated = if overlap.is_some() || update_delivery {
-                let deliver = update_delivery.then(|| {
-                    job_delivery_after_edit(
-                        &job["deliver"],
-                        clear_delivery,
-                        if notify {
-                            Some(true)
-                        } else if no_notify {
-                            Some(false)
-                        } else {
-                            None
-                        },
-                        file,
-                        webhook,
-                    )
-                });
+            let deliver = job_delivery_patch(
+                clear_delivery,
+                if notify {
+                    Some(true)
+                } else if no_notify {
+                    Some(false)
+                } else {
+                    None
+                },
+                file,
+                webhook,
+            );
+            let updated = if overlap.is_some() || deliver.is_some() {
                 daemon(Request::SetJobOptions {
                     id: id.clone(),
                     overlap,
                     deliver,
                 })?
             } else {
-                job
+                let jobs = daemon(Request::ListJobs)?;
+                jobs.as_array()
+                    .into_iter()
+                    .flatten()
+                    .find(|job| job["id"] == id)
+                    .cloned()
+                    .with_context(|| format!("no job '{id}'"))?
             };
             if json {
                 println!("{}", serde_json::to_string_pretty(&updated)?);
@@ -11642,26 +11626,27 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
     }
 
     #[test]
-    fn job_options_edit_preserves_unspecified_targets_and_clears_requested_ones() {
-        let current = serde_json::json!({
-            "notify": true,
-            "file": "/tmp/results.md",
-            "webhook": "https://example.invalid/hook",
-            "future": "preserved"
-        });
-        let edited = super::job_delivery_after_edit(&current, false, Some(false), Some(None), None);
+    fn job_options_edits_send_only_changed_targets() {
         assert_eq!(
-            edited,
-            serde_json::json!({
+            super::job_delivery_patch(false, Some(false), Some(None), None),
+            Some(serde_json::json!({"notify": null, "file": null}))
+        );
+        assert_eq!(
+            super::job_delivery_patch(false, None, None, Some(None)),
+            Some(serde_json::json!({"webhook": null}))
+        );
+        assert_eq!(
+            super::job_delivery_patch(true, None, None, None),
+            Some(serde_json::json!({}))
+        );
+        assert_eq!(super::job_delivery_patch(false, None, None, None), None);
+        assert_eq!(
+            super::job_delivery_summary(&serde_json::json!({
                 "webhook": "https://example.invalid/hook",
                 "future": "preserved"
-            })
+            })),
+            "webhook configured"
         );
-        assert_eq!(
-            super::job_delivery_after_edit(&edited, true, None, None, None),
-            serde_json::json!({})
-        );
-        assert_eq!(super::job_delivery_summary(&edited), "webhook configured");
     }
 
     #[test]

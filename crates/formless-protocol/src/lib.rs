@@ -3659,7 +3659,7 @@ pub enum Request {
         #[serde(default)]
         limit: Option<usize>,
     },
-    /// Change a job's overlap policy or delivery (`deliver: null` clears).
+    /// Change overlap and patch delivery targets; `{}` clears all, and null target values remove them.
     SetJobOptions {
         id: String,
         #[serde(default)]

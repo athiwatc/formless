@@ -3995,8 +3995,9 @@ refresh a cache, nightly cleanup.
   firings are skipped. Skips are recorded in the history and audit-logged
   `job.skip`.
   `SetJobOptions {id, overlap, deliver}` changes supplied options without
-  changing omitted ones. A supplied delivery object replaces the target set;
-  an empty object clears it. `formless jobs options ID` reads the current
+  changing omitted ones. A delivery object patches named targets atomically
+  against the latest saved set: null values remove named targets, and an empty
+  object clears all targets. `formless jobs options ID` reads the current
   overlap and delivery settings and can change either setting or individual
   delivery targets after creation. Its `--json` output contains the complete
   Job, including exact delivery targets.
