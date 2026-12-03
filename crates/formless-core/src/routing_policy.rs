@@ -55,6 +55,17 @@ pub enum Reason {
     ColdStart,
     LegacyScore,
 }
+impl Reason {
+    pub fn kind(self) -> &'static str {
+        match self {
+            Self::KnownUsd => "known_usd",
+            Self::UnpricedEffort => "unpriced_effort",
+            Self::Explore => "explore",
+            Self::ColdStart => "cold_start",
+            Self::LegacyScore => "legacy_score",
+        }
+    }
+}
 #[derive(Debug, Clone, PartialEq)]
 pub struct Choice {
     pub model: String,
@@ -301,7 +312,7 @@ fn choose(
     Ok(Some(Choice {
         model: picked.clone(),
         reason,
-        explanation: json!({"picked":picked,"reason":rule,"candidates":rows,"token_basis":if qualifiers.iter().all(|s|s.total_tokens.is_some()){"complete"}else{"unknown counters: shared latency-only fallback"}}),
+        explanation: json!({"picked":picked,"reason":rule,"reason_kind":reason.kind(),"candidates":rows,"token_basis":if qualifiers.iter().all(|s|s.total_tokens.is_some()){"complete"}else{"unknown counters: shared latency-only fallback"}}),
     }))
 }
 pub fn select_auto(cfg: &ProviderCfg, stats: &[Stat], complex: bool) -> Result<Option<Choice>> {
@@ -647,5 +658,93 @@ mod tests {
         );
         assert!(window_start(now, 0).is_err());
         assert!(select_task(&config(), &[], &[], 0, 0.8, false).is_err());
+    }
+
+    #[test]
+    fn selector_reason_tracks_the_branch_for_randomized_stats() {
+        let cfg = config();
+        let candidates = cfg.routing_models.clone();
+        let mut seed = 0x1052_u64;
+        let mut next = || {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            seed
+        };
+
+        for _ in 0..256 {
+            let stats = candidates
+                .iter()
+                .map(|model| {
+                    let samples = (next() % 16) as i64;
+                    let good = (next() % (samples as u64 + 1)) as i64;
+                    Stat {
+                        model: model.clone(),
+                        samples,
+                        good,
+                        total_ms: (next() % 30_000) as f64,
+                        total_tokens: (next() % 2 == 0).then(|| (next() % 40_000) as f64),
+                        usd: (next() % 2 == 0).then(|| (next() % 10_000) as f64 / 1000.0),
+                    }
+                })
+                .collect::<Vec<_>>();
+            let explore = next() % 2 == 0;
+            let task = select_task(&cfg, &candidates, &stats, 8, 0.7, explore)
+                .unwrap()
+                .unwrap();
+            let qualified = stats
+                .iter()
+                .filter(|stat| stat.qualifies(8, 0.7))
+                .collect::<Vec<_>>();
+            let under_sampled = candidates.iter().any(|model| {
+                stats
+                    .iter()
+                    .find(|stat| stat.model == *model)
+                    .unwrap()
+                    .samples
+                    < 8
+            });
+            let expected_task_reason = if explore && under_sampled {
+                Reason::Explore
+            } else if qualified.is_empty() {
+                Reason::ColdStart
+            } else if qualified
+                .iter()
+                .any(|stat| stat.usd_per_success().is_some())
+            {
+                Reason::KnownUsd
+            } else {
+                Reason::UnpricedEffort
+            };
+            assert_eq!(task.reason, expected_task_reason);
+            assert_eq!(task.explanation["reason_kind"], task.reason.kind());
+            assert_eq!(task.explanation["picked"], task.model);
+            assert!(task.explanation["candidates"].is_array());
+
+            let auto = select_auto(&cfg, &stats, false).unwrap().unwrap();
+            let auto_qualified = stats
+                .iter()
+                .filter(|stat| stat.qualifies(cfg.routing_min_samples, cfg.routing_quality_bar))
+                .collect::<Vec<_>>();
+            let legacy = best_legacy(&candidates, &stats).unwrap();
+            let expected_auto_reason = if stats
+                .iter()
+                .find(|stat| stat.model == legacy)
+                .is_some_and(|stat| stat.samples < cfg.routing_min_samples)
+            {
+                Reason::Explore
+            } else if auto_qualified.is_empty() {
+                Reason::LegacyScore
+            } else if auto_qualified
+                .iter()
+                .any(|stat| stat.usd_per_success().is_some())
+            {
+                Reason::KnownUsd
+            } else {
+                Reason::UnpricedEffort
+            };
+            assert_eq!(auto.reason, expected_auto_reason);
+            assert_eq!(auto.explanation["reason_kind"], auto.reason.kind());
+            assert_eq!(auto.explanation["picked"], auto.model);
+            assert!(auto.explanation["candidates"].is_array());
+        }
     }
 }

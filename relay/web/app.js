@@ -8683,6 +8683,30 @@
     openDialog(dialog, { ...options, initialFocus: close, onDismiss: done });
     return done;
   }
+  function openRoutingSession(sessionId, closeRouting) {
+    closeRouting();
+    return openSession(sessionId);
+  }
+  async function showRoutingRun(sessionId, runId, closeRouting) {
+    const trigger = document.activeElement;
+    closeRouting();
+    await openSession(sessionId, true);
+    const run = await act({ type: "get_run", run_id: runId });
+    if (!run) return;
+    const rows = [
+      ["Session", run.session_id],
+      ["Run", run.run_id],
+      ["Status", run.status],
+      ["Started", run.created_at],
+      ["Steps", run.steps],
+      ["Prompt tokens", run.prompt_tokens],
+      ["Completion tokens", run.completion_tokens],
+    ];
+    modal("Run " + runId.slice(0, 8), h("table", { class: "table" },
+      h("tbody", null, rows.map(([label, value]) =>
+        h("tr", null, h("td", null, label), h("td", null, value == null ? "—" : String(value)))))),
+    { trigger });
+  }
   // An MCP server's stderr tail (SPEC §7.9).
   async function showMcpLog(name) {
     const trigger = document.activeElement;
@@ -9716,8 +9740,16 @@
       const list = await act({ type: "routing_decisions" });
       if (!list) return;
       if (!list.length) return note("no routing decisions yet (provider.model = \"auto\" or Roles with candidates)");
-      modal("Routing decisions", h("div", null, list.map((d) => h("section", null,
+      let closeRouting;
+      closeRouting = modal("Routing decisions", h("div", null, list.map((d) => h("section", null,
         h("h3", null, (d.kind || "") + " → " + d.picked), h("p", { class: "muted" }, relTime(d.at) + " · " + d.reason),
+        d.session_id ? h("p", null, h("button", { class: "btn ghost small", type: "button", onclick: () => openRoutingSession(d.session_id, closeRouting) }, "Session " + d.session_id.slice(0, 8)),
+          d.run_id ? h("button", { class: "btn ghost small", type: "button", onclick: () => showRoutingRun(d.session_id, d.run_id, closeRouting) }, "Run " + d.run_id.slice(0, 8)) : null) : null,
+        d.requested ? h("p", { class: "muted" }, "requested: " + d.requested + " → " + d.picked) : null,
+        d.served_model ? h("p", { class: "muted" }, "served: " + d.served_model + (d.failover ? " (failover)" : "")) : null,
+        d.error_class ? h("p", { class: "muted" }, "provider error: " + d.error_class) : null,
+        d.run_status ? h("p", { class: "muted" }, "outcome: " + d.run_status) : null,
+        d.rating ? h("p", { class: "muted" }, "rating: " + d.rating) : null,
         h("table", { class: "table" }, h("tbody", null, (d.candidates || []).map((c) => h("tr", { class: c.model === d.picked ? "" : "muted" },
           h("td", null, (c.model === d.picked ? "▸ " : "") + c.model), h("td", { class: "num" }, c.samples + " samples"),
           h("td", { class: "num" }, c.good_rate != null ? uiFormat(c.good_rate, { style: "percent", maximumFractionDigits: 0 }) + " good" : c.score != null ? "score " + uiFixed(c.score, 2) : ""),

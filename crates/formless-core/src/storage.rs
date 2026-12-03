@@ -327,7 +327,7 @@ fn invocation_served_models_are_exposed_in_tool_detail() {
 
 #[cfg(test)]
 #[test]
-fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
+fn upgrade_paths_from_v80_v81_and_v82_reach_v86_and_preserve_data() {
     let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     for start_version in [80i64, 81, 82] {
@@ -387,6 +387,7 @@ fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
         assert!(has_col("jobs", "source_session_id"));
         assert!(has_col("invocations", "served_models"));
         assert!(has_col("subagents", "served_model"));
+        assert!(has_col("routing_decisions", "run_id"));
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -1276,7 +1277,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 86;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1584,7 +1585,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 84] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -1957,6 +1958,55 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, |c| {
+        Ok(c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS routing_decisions (
+               id TEXT PRIMARY KEY,
+               created_at_ms INTEGER NOT NULL,
+               session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE ON UPDATE CASCADE,
+               run_id TEXT REFERENCES runs(id) ON DELETE CASCADE ON UPDATE CASCADE,
+               kind TEXT NOT NULL,
+               requested_model TEXT,
+               picked TEXT NOT NULL,
+               served_model TEXT,
+               failover INTEGER CHECK(failover IS NULL OR failover IN (0,1)),
+               run_status TEXT,
+               success INTEGER CHECK(success IS NULL OR success IN (0,1)),
+               rating TEXT NOT NULL DEFAULT '',
+               error_class TEXT,
+               payload TEXT NOT NULL
+             );
+             CREATE INDEX IF NOT EXISTS routing_decisions_created ON routing_decisions(created_at_ms DESC);
+             CREATE INDEX IF NOT EXISTS routing_decisions_run ON routing_decisions(run_id, created_at_ms DESC);
+             CREATE TRIGGER IF NOT EXISTS routing_decisions_run_status
+             AFTER UPDATE OF status ON runs
+             WHEN NEW.status IN ('completed','paused','interrupted','failed','error','abandoned')
+             BEGIN
+               UPDATE routing_decisions SET run_status=NEW.status,
+                 success=CASE WHEN NEW.status='completed' THEN 1 ELSE 0 END
+               WHERE run_id=NEW.id;
+             END;
+             CREATE TRIGGER IF NOT EXISTS routing_decisions_run_rating
+             AFTER UPDATE OF rating ON runs
+             BEGIN
+               UPDATE routing_decisions SET rating=COALESCE(NEW.rating,'')
+               WHERE run_id=NEW.id;
+             END;",
+        )?)
+    }),
+    (86, |c| {
+        Ok(c.execute_batch(
+            "DROP TRIGGER IF EXISTS routing_decisions_run_status;
+             CREATE TRIGGER routing_decisions_run_status
+             AFTER UPDATE OF status ON runs
+             WHEN NEW.status IN ('completed','paused','interrupted','failed','error','abandoned','resumed')
+             BEGIN
+               UPDATE routing_decisions SET run_status=NEW.status,
+                 success=CASE WHEN NEW.status='completed' THEN 1 ELSE 0 END
+               WHERE run_id=NEW.id;
+             END;",
+        )?)
+    }),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -4826,6 +4876,7 @@ impl Store {
                 params![run_id],
             )?;
         }
+        self.record_routing_rating(&run_id, rating)?;
         Ok(Some(run_id))
     }
 
@@ -4839,6 +4890,13 @@ impl Store {
             "INSERT INTO run_forecasts(run_id,forecast) VALUES(?1,?2)",
             params![run_id, serde_json::to_string(forecast)?],
         )?;
+        if let Some(decision) = &forecast.routing_decision {
+            self.record_routing_decision(
+                forecast.basis.session_id.as_deref(),
+                Some(run_id),
+                decision.clone(),
+            )?;
+        }
         Ok(())
     }
     pub fn recorded_forecasts(&self) -> Result<Vec<(String, formless_protocol::RunForecast)>> {
@@ -5070,6 +5128,7 @@ impl Store {
              end_message_seq=CASE WHEN end_message_seq IS NULL AND status='running' AND ?2 IN ('completed','paused','interrupted','failed','abandoned') THEN (SELECT COALESCE(MAX(seq),0) FROM messages WHERE session_id=runs.session_id) ELSE end_message_seq END WHERE id=?1",
             params![run_id, status, now()],
         )?;
+        self.record_routing_run_outcome(run_id, status)?;
         Ok(())
     }
     pub fn create_subagent(
