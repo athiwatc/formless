@@ -66,7 +66,7 @@ function setup(names, extras = {}) {
     vm.runInContext(['currentRunTarget', 'ensureRunTarget'].map(fn).join('\n'), context);
   }
   const storageFunctions = ['outboxStorageKey','draftStorageKey','attachmentStorageKey','sessionCacheKey','outboxLockName','sessionStorageKey','loadDraft','normalizeTextareaValue','sharedSlashDraftKey','sharedSlashDraftValue','rememberSharedSlashDraft','clearSharedSlashDraft','clearEditedSharedSlashDraft','isSharedSlashDraft','shareSendBlocked','clearShareAttachmentFailure','resolveFailedSharedFiles','clearSubmittedDraft','loadOutbox','saveDraft','restoreDraft','persistOutbox','hasOutboxLock','withOutboxLock','refreshOutbox','activateStorageScope','loadAttachmentInventory','saveAttachmentInventory','refreshAttachmentInventory','fetchFreshAttachmentInventory','enqueueOutbox','canFlushOutbox','discardOutbox','flushOutbox','onStorage'];
-  const dependencies = [...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
+  const dependencies = [...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview'] : []), ...(names.some(name => ['pushOn', 'restorePushSubscription'].includes(name)) ? ['pushReplacementEndpoint'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
   if (names.includes('showNextAsk')) vm.runInContext(source.slice(source.indexOf('  let askResolve'), source.indexOf('  /** Promise-based prompt')), context);
   if (names.includes('renderApproval') || names.includes('branchSummaryReviewText')) {
     const start = source.indexOf('  const BIDI =');
@@ -3541,6 +3541,98 @@ test('reconnect replaces the original relay endpoint and acknowledges the browse
   assert.equal(posted.length, 1);
   assert.equal(posted[0].type, 'formless-push-rotation-ack');
   assert.equal(posted[0].endpoint, endpoint);
+});
+
+test('Retry replaces the original relay endpoint so Turn off preserves unrelated subscriptions', async () => {
+  const relayEndpoint = 'https://push.invalid/fixture/acknowledged-a';
+  const intermediateEndpoint = 'https://push.invalid/fixture/intermediate-b';
+  const currentEndpoint = 'https://push.invalid/fixture/current-c';
+  const subscription = {
+    endpoint: currentEndpoint,
+    toJSON: () => ({ endpoint: currentEndpoint }),
+    async unsubscribe() { current = null; return true; },
+  };
+  const rotation = {
+    state: 'ready', relayEndpoint, sourceEndpoint: intermediateEndpoint,
+    currentEndpoint: intermediateEndpoint, revision: 'ready-rotation',
+  };
+  const unrelatedEndpoints = Array.from({ length: 8 }, (_, index) => `https://push.invalid/fixture/unrelated-${index}`);
+  const relaySubscriptions = new Map([[relayEndpoint, { endpoint: relayEndpoint }]]);
+  for (const endpoint of unrelatedEndpoints) relaySubscriptions.set(endpoint, { endpoint });
+  const frames = [];
+  let current = subscription, c;
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-enable') {
+        ports[0].postMessage({ enabled: true, record: rotation });
+      } else if (message.type === 'formless-push-rotation-ack' && message.endpoint === current?.endpoint) {
+        Object.assign(rotation, {
+          state: 'acknowledged', relayEndpoint: message.endpoint,
+          sourceEndpoint: message.endpoint, currentEndpoint: message.endpoint,
+        });
+      } else if (message.type === 'formless-push-rotation-cancel') {
+        Object.assign(rotation, {
+          state: 'disabled',
+          relayEndpoint: rotation.relayEndpoint || message.endpoint || null,
+          sourceEndpoint: rotation.sourceEndpoint || message.endpoint || null,
+          currentEndpoint: rotation.currentEndpoint || message.endpoint || null,
+        });
+        ports[0].postMessage(rotation);
+      } else if (message.type === 'formless-push-rotation-cancel-complete') {
+        Object.assign(rotation, { relayEndpoint: null, sourceEndpoint: null, currentEndpoint: null });
+        ports[0].postMessage(rotation);
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const ws = {
+    readyState: 1, addEventListener() {}, removeEventListener() {},
+    send: frame => {
+      const request = JSON.parse(frame);
+      frames.push(request);
+      if (request.relay === 'push_subscribe') {
+        if (request.previousEndpoint) relaySubscriptions.delete(request.previousEndpoint);
+        relaySubscriptions.set(request.sub.endpoint, request.sub);
+        c.S.pushRegistration.finish(ws, 'accepted');
+      } else if (request.relay === 'push_unsubscribe') {
+        relaySubscriptions.delete(request.endpoint);
+        c.S.pushRemovalAck?.(ws, request.id, true);
+      }
+    },
+  };
+  c = setup([
+    'pushOn', 'pushOff', 'registerRelayPush', 'enablePushRotation', 'requestPushRotation', 'acknowledgePushRotation',
+    'cancelPendingPushTest', 'removePushSubscription', 'cancelPendingPushRotation', 'completePushRotationCancellation',
+    'browserPushSubscription', 'boundedPushCleanup', 'removeRelayPush',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_CANCEL_MS: 5000,
+    PUSH_CLEANUP_MS: 1500,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    crypto: webcrypto,
+    renderView() {}, note() {}, toast() {},
+  });
+  Object.assign(c.S, { ws, room: 'room', relayReady: true, view: 'settings' });
+
+  await c.pushOn(subscription);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(rotation.relayEndpoint, currentEndpoint, 'the accepted Retry acknowledges the browser current subscription');
+  await c.pushOff(subscription);
+
+  assert.equal(relaySubscriptions.has(relayEndpoint), false, 'Turn off removes the original relay endpoint');
+  assert.equal(relaySubscriptions.has(currentEndpoint), false, 'Turn off removes the current relay endpoint');
+  assert.equal(relaySubscriptions.size, unrelatedEndpoints.length, 'only unrelated subscriptions remain');
+  for (const endpoint of unrelatedEndpoints) assert.equal(relaySubscriptions.has(endpoint), true, 'unrelated subscriptions stay registered');
+  assert.equal(frames[0].previousEndpoint, relayEndpoint, 'Retry replaces only this device’s last acknowledged endpoint');
 });
 
 test('new subscription refusal clears a stale test disconnect result', () => {

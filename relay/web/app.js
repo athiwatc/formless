@@ -8086,18 +8086,28 @@
     const b = atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4));
     return Uint8Array.from(b, (c) => c.charCodeAt(0));
   }
+  function pushReplacementEndpoint(rotation, sub) {
+    if (rotation?.state === "ready") return rotation.relayEndpoint;
+    if (rotation?.state === "acknowledged" && rotation.currentEndpoint !== sub.endpoint) return rotation.currentEndpoint;
+    return null;
+  }
   async function pushOn(existing) {
     if (S.forgetting || S.pushRemoval || S.pushEnabling) return;
     S.pushEnabling = true;
     try {
       if (existing) {
+        let rotation = null;
         if ("serviceWorker" in navigator) {
           const reg = await navigator.serviceWorker.getRegistration();
-          if (reg && !(await enablePushRotation(reg))?.enabled) throw new Error("Couldn't enable notification recovery in this browser.");
+          if (reg) {
+            const enabled = await enablePushRotation(reg);
+            if (!enabled?.enabled) throw new Error("Couldn't enable notification recovery in this browser.");
+            rotation = enabled.record;
+          }
         }
         if (S.forgetting || S.pushRemoval) return;
         S.pushOptOut = false;
-        registerRelayPush(S.ws, existing, true);
+        registerRelayPush(S.ws, existing, true, pushReplacementEndpoint(rotation, existing));
         return;
       }
       if ((await Notification.requestPermission()) !== "granted") return toast("Notifications are blocked for this site.", true);
@@ -8187,11 +8197,7 @@
       if (["pending", "unavailable"].includes(pendingRotation?.state)) return;
       const sub = await reg.pushManager.getSubscription();
       if (sub && canRestore()) {
-        const replaceEndpoint = pendingRotation?.state === "ready"
-          ? pendingRotation.relayEndpoint
-          : pendingRotation?.state === "acknowledged" && pendingRotation.currentEndpoint !== sub.endpoint
-            ? pendingRotation.currentEndpoint
-            : null;
+        const replaceEndpoint = pushReplacementEndpoint(pendingRotation, sub);
         if (S.pushRefusal?.room === room && S.pushRefusal?.endpoint === sub.endpoint && !replaceEndpoint) return;
         const pending = S.pushRegistration;
         if (pending?.socket === ws && pending.endpoint !== sub.endpoint) {
