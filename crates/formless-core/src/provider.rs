@@ -905,14 +905,26 @@ impl ChatTerminal {
     }
 }
 
+fn response_served_model(value: &Value) -> Option<&str> {
+    value
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|model| !model.trim().is_empty())
+}
+
 async fn completed_json(
     resp: reqwest::Response,
-    permit: BreakerPermit,
+    mut permit: BreakerPermit,
     context: &'static str,
 ) -> Result<Value> {
     match resp.json::<Value>().await {
         Ok(value) => {
             permit.success();
+            if let (Some(model), Some(accounting)) =
+                (response_served_model(&value), permit.accounting.as_mut())
+            {
+                accounting.model = model.to_string();
+            }
             if value.get("error").is_none_or(Value::is_null) && value["status"] != "failed" {
                 if let Some(routing) = permit.accounting.as_ref().and_then(|a| a.routing.as_ref()) {
                     routing.returned();
@@ -2019,6 +2031,22 @@ impl Provider {
         scoped
     }
 
+    pub(crate) fn without_fallback_models(&self) -> Self {
+        let mut scoped = self.clone();
+        scoped.cfg.fallback_models.clear();
+        scoped
+    }
+
+    pub(crate) fn without_fallback_model(&self, model: &str) -> Self {
+        let excluded = self.cfg.resolve_alias(model);
+        let mut scoped = self.clone();
+        scoped
+            .cfg
+            .fallback_models
+            .retain(|fallback| self.cfg.resolve_alias(fallback) != excluded);
+        scoped
+    }
+
     /// Name this provider as it is configured.
     pub fn with_name(mut self, name: &str) -> Self {
         self.name = name.to_string();
@@ -2404,6 +2432,14 @@ impl Provider {
     pub async fn list_model_prices(&self) -> Result<HashMap<String, crate::config::ModelPrice>> {
         let body = self.models_body().await?;
         Ok(parse_model_prices(&body, &chrono::Utc::now().to_rfc3339()))
+    }
+
+    pub async fn list_models_with_prices(
+        &self,
+    ) -> Result<(Vec<String>, HashMap<String, crate::config::ModelPrice>)> {
+        let body = self.models_body().await?;
+        let prices = parse_model_prices(&body, &chrono::Utc::now().to_rfc3339());
+        Ok((parse_models(&body), prices))
     }
 
     pub async fn list_models_with_windows(&self) -> Result<(Vec<String>, HashMap<String, u32>)> {
@@ -5593,6 +5629,14 @@ async fn probe_tools(
 pub fn list_models_blocking(cfg: &ProviderCfg, api_key: &str) -> Result<Vec<String>> {
     let rt = tokio::runtime::Runtime::new()?;
     rt.block_on(Provider::new(cfg.clone(), api_key.to_string())?.list_models())
+}
+
+pub fn list_models_with_prices_blocking(
+    cfg: &ProviderCfg,
+    api_key: &str,
+) -> Result<(Vec<String>, HashMap<String, crate::config::ModelPrice>)> {
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(Provider::new(cfg.clone(), api_key.to_string())?.list_models_with_prices())
 }
 
 /// Whether the endpoint serves repeated prompt prefixes from a cache: the

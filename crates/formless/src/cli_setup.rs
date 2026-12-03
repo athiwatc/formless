@@ -12,7 +12,7 @@ pub(super) fn run(paths: &Paths) -> Result<()> {
         &mut input,
         &mut output,
         read_hidden_line,
-        formless_core::provider::list_models_blocking,
+        formless_core::provider::list_models_with_prices_blocking,
         formless_core::provider::probe_blocking,
     )
 }
@@ -29,7 +29,13 @@ where
     R: BufRead,
     W: Write,
     H: FnMut(&mut R, &mut W, &str) -> Result<String>,
-    L: FnMut(&formless_core::config::ProviderCfg, &str) -> Result<Vec<String>>,
+    L: FnMut(
+        &formless_core::config::ProviderCfg,
+        &str,
+    ) -> Result<(
+        Vec<String>,
+        std::collections::HashMap<String, formless_core::config::ModelPrice>,
+    )>,
     P: FnMut(
         &formless_core::config::ProviderCfg,
         &str,
@@ -100,11 +106,11 @@ where
     cfg.provider.api_style = preset.api_style.to_owned();
     cfg.provider.model = preset.default_model.to_owned();
 
-    let models = match list_models(&cfg.provider, &api_key) {
-        Ok(models) => models,
+    let (models, listed_prices) = match list_models(&cfg.provider, &api_key) {
+        Ok(catalog) => catalog,
         Err(_) => {
             writeln!(output, "Could not list models; enter a model ID manually.")?;
-            Vec::new()
+            (Vec::new(), Default::default())
         }
     };
     if models.is_empty() {
@@ -130,7 +136,27 @@ where
     )?;
     let model = select_model(&selection, &models, &preset.default_model)?;
     cfg.provider.model = model.clone();
+    if let Some(suggestion) = cfg
+        .provider
+        .utility_model_suggestion(&model, &models, &listed_prices)
+    {
+        writeln!(
+            output,
+            "A lower-cost utility model is available: {}. It serves compaction, approval summaries, skill distillation and prompt proposals unless a task-specific model is set.",
+            crate::table::cell_text(&suggestion)
+        )?;
+        let utility_selection = prompt_line(
+            input,
+            output,
+            "Utility model number or model ID (Enter to skip)",
+        )?;
+        if !utility_selection.is_empty() {
+            cfg.provider.utility_model =
+                Some(select_model(&utility_selection, &models, &suggestion)?);
+        }
+    }
 
+    cfg.provider.prices.extend(listed_prices);
     writeln!(output, "Probing {}...", crate::table::cell_text(&model))?;
     let verdict = match probe(&cfg.provider, &api_key, &model) {
         Ok(verdict) if verdict.tool_calling => verdict,
@@ -336,7 +362,10 @@ mod tests {
                 assert_eq!(provider.base_url, "https://api.openai.com/v1");
                 assert_eq!(key, "private-setup-test-key");
                 listed.store(true, Ordering::SeqCst);
-                Ok(vec!["gpt-5".into(), "custom-model".into()])
+                Ok((
+                    vec!["gpt-5".into(), "custom-model".into()],
+                    Default::default(),
+                ))
             },
             |provider, key, model| {
                 assert_eq!(provider.preset.as_deref(), Some("openai"));
@@ -384,7 +413,7 @@ mod tests {
             &mut input,
             &mut output,
             prompt_line,
-            |_, _| Ok(vec!["gpt-5".into()]),
+            |_, _| Ok((vec!["gpt-5".into()], Default::default())),
             |_, _, _| Err(anyhow::anyhow!("fixture probe failure")),
         );
 
@@ -455,7 +484,7 @@ mod tests {
             &mut input,
             &mut output,
             prompt_line,
-            |_, _| Ok(vec![malicious.into()]),
+            |_, _| Ok((vec![malicious.into()], Default::default())),
             |_, _, _| Err(anyhow::anyhow!("bad\u{1b}[31merr")),
         );
 
@@ -465,5 +494,62 @@ mod tests {
         assert!(!output.contains('\u{202e}'), "{output:?}");
         assert!(output.contains("\\u{1b}[2J"), "{output:?}");
         assert!(output.contains("\\u{202e}"), "{output:?}");
+    }
+
+    #[test]
+    fn setup_suggests_and_saves_a_cheaper_utility_model_from_the_listing() {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, _cleanup) = ephemeral_paths(root.path(), "utility");
+        let mut input = io::Cursor::new(b"1\nprivate-setup-test-key\n1\n2\n".to_vec());
+        let mut output = Vec::new();
+        let retrieved_at = chrono::Utc::now().to_rfc3339();
+        let prices = std::collections::HashMap::from([
+            (
+                "main".into(),
+                config::ModelPrice {
+                    input: 10.0,
+                    output: 20.0,
+                    cached_input: None,
+                    cache_write_input: None,
+                    retrieved_at: Some(retrieved_at.clone()),
+                },
+            ),
+            (
+                "cheap".into(),
+                config::ModelPrice {
+                    input: 2.0,
+                    output: 4.0,
+                    cached_input: None,
+                    cache_write_input: None,
+                    retrieved_at: Some(retrieved_at),
+                },
+            ),
+        ]);
+
+        run_with(
+            &paths,
+            &mut input,
+            &mut output,
+            prompt_line,
+            |_, _| Ok((vec!["main".into(), "cheap".into()], prices.clone())),
+            |_, _, model| {
+                assert_eq!(model, "main");
+                Ok(ProbeResult {
+                    models: vec!["main".into()],
+                    streaming: true,
+                    tool_calling: true,
+                    prompt_fallback: false,
+                })
+            },
+        )
+        .unwrap();
+
+        let cfg = Config::load_file_only(&paths).unwrap();
+        assert_eq!(cfg.provider.utility_model.as_deref(), Some("cheap"));
+        assert!(cfg.provider.prices["cheap"].retrieved_at.is_some());
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("A lower-cost utility model is available: cheap"));
+        assert!(output
+            .contains("compaction, approval summaries, skill distillation and prompt proposals"));
     }
 }

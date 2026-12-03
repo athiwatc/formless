@@ -291,6 +291,7 @@ pub fn documented_shape() -> Config {
         },
     );
     p.fallback_models.push(s("m"));
+    p.utility_model = Some(s("utility"));
     p.routing_models.push(s("m"));
     p.routing_fast_models.push(s("m"));
     p.routing_strong_models.push(s("m"));
@@ -1005,6 +1006,7 @@ pub const ON_TUI_START: &[&str] = &["tui.on_start", "tui.screen_reader"];
 
 pub const SETTABLE: &[&str] = &[
     "provider.model",
+    "provider.utility_model",
     "provider.reasoning_effort",
     "provider.context_tokens",
     "provider.model_context_tokens",
@@ -1350,6 +1352,8 @@ pub struct ProviderCfg {
     /// `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` from the environment.
     pub proxy: String,
     pub model: String,
+    /// Model for daemon background tasks when their task-specific model is unset.
+    pub utility_model: Option<String>,
     pub reasoning_effort: Option<String>,
     pub context_tokens: u32,
     pub model_context_tokens: HashMap<String, u32>,
@@ -1507,6 +1511,7 @@ impl Default for ProviderCfg {
             api_key_header: None,
             proxy: String::new(),
             model: String::new(),
+            utility_model: None,
             reasoning_effort: None,
             context_tokens: 128_000,
             model_context_tokens: HashMap::new(),
@@ -1539,6 +1544,54 @@ impl Default for ProviderCfg {
     }
 }
 impl ProviderCfg {
+    /// Task-specific choices take precedence over the shared background model.
+    pub fn background_model<'a>(
+        &'a self,
+        task_model: Option<&'a str>,
+        main_model: &'a str,
+    ) -> &'a str {
+        task_model
+            .or(self.utility_model.as_deref())
+            .unwrap_or(main_model)
+    }
+
+    /// Choose a listed model whose imported endpoint price is at most half
+    /// the main model's price for both input and output tokens.
+    pub fn utility_model_suggestion(
+        &self,
+        main_model: &str,
+        listed_models: &[String],
+        prices: &HashMap<String, ModelPrice>,
+    ) -> Option<String> {
+        let main_id = self.resolve_alias(main_model);
+        let main = prices
+            .get(&main_id)
+            .filter(|price| price.retrieved_at.is_some())?;
+        if !main.input.is_finite() || !main.output.is_finite() {
+            return None;
+        }
+        listed_models
+            .iter()
+            .filter_map(|listed| {
+                let model_id = self.resolve_alias(listed);
+                if model_id == main_id {
+                    return None;
+                }
+                let price = prices
+                    .get(&model_id)
+                    .filter(|price| price.retrieved_at.is_some())?;
+                (price.input.is_finite()
+                    && price.output.is_finite()
+                    && price.input <= main.input * 0.5
+                    && price.output <= main.output * 0.5)
+                    .then(|| (listed.clone(), price.input + price.output))
+            })
+            .min_by(|(a_id, a_cost), (b_id, b_cost)| {
+                a_cost.total_cmp(b_cost).then_with(|| a_id.cmp(b_id))
+            })
+            .map(|(model, _)| model)
+    }
+
     /// No capability probe is performed. Defaults are deliberately exact and
     /// transport-specific; custom gateways require an explicit override.
     pub fn accepts_audio_input(&self, model: &str) -> bool {
@@ -2451,6 +2504,7 @@ impl Config {
             "provider": {
                 "base_url": self.provider.base_url,
                 "model": self.provider.model,
+                "utility_model": self.provider.utility_model,
                 "auto_test_models": self.provider.auto_test_models,
                 "reasoning_effort": self.provider.reasoning_effort,
                 "api_style": self.provider.api_style,
@@ -3733,6 +3787,45 @@ mod model_alias_tests {
             Some(2.0)
         );
         assert_eq!(provider.price_entry_for("fast").unwrap().0, "fast");
+    }
+
+    #[test]
+    fn utility_model_precedence_and_price_suggestion_use_listed_endpoint_prices() {
+        let mut provider = ProviderCfg::default();
+        assert_eq!(provider.background_model(None, "main"), "main");
+        provider.utility_model = Some("utility".into());
+        assert_eq!(provider.background_model(None, "main"), "utility");
+        assert_eq!(
+            provider.background_model(Some("specific"), "main"),
+            "specific"
+        );
+
+        let retrieved_at = chrono::Utc::now().to_rfc3339();
+        let price = |input, output| ModelPrice {
+            input,
+            output,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: Some(retrieved_at.clone()),
+        };
+        let prices = HashMap::from([
+            ("main".into(), price(10.0, 20.0)),
+            ("cheap".into(), price(2.0, 4.0)),
+            ("input-only".into(), price(2.0, 15.0)),
+            ("not-listed".into(), price(0.1, 0.1)),
+        ]);
+        let listed = vec!["main".into(), "cheap".into(), "input-only".into()];
+        assert_eq!(
+            provider.utility_model_suggestion("main", &listed, &prices),
+            Some("cheap".into())
+        );
+
+        let mut unreported = prices.clone();
+        unreported.get_mut("cheap").unwrap().retrieved_at = None;
+        assert_eq!(
+            provider.utility_model_suggestion("main", &listed, &unreported),
+            None
+        );
     }
 
     #[test]

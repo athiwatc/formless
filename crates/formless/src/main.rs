@@ -4446,6 +4446,24 @@ fn doctor_model_alias_problem(
     })
 }
 
+fn doctor_utility_model_recommendation(
+    name: &str,
+    provider: &formless_core::config::ProviderCfg,
+) -> Option<(String, String)> {
+    if provider.utility_model.is_some() {
+        return None;
+    }
+    let listed_models: Vec<String> = provider.prices.keys().cloned().collect();
+    let model =
+        provider.utility_model_suggestion(&provider.model, &listed_models, &provider.prices)?;
+    let setting = if name == "default" {
+        "provider.utility_model".to_string()
+    } else {
+        format!("providers.{name:?}.utility_model")
+    };
+    Some((setting, model))
+}
+
 fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
     // `quiet`: only the problems (for --json and bug reports).
     macro_rules! say {
@@ -4490,6 +4508,17 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
     ) {
         if let Some(problem) = doctor_model_alias_problem(name, provider, &[]) {
             problems.push(problem);
+        }
+        if let Some(model) = provider.utility_model.as_deref() {
+            let model = crate::table::cell_text(model);
+            say!(
+                "background utility model ({name}): {model} serves compaction, approval summaries, skill distillation and prompt proposals unless a task-specific model is set"
+            );
+        } else if let Some((setting, model)) = doctor_utility_model_recommendation(name, provider) {
+            let model = crate::table::cell_text(&model);
+            say!(
+                "utility model suggestion ({name}): {model} is at least 50% cheaper for input and output than the main model in cached endpoint prices; set {setting} to use it for compaction, approval summaries, skill distillation and prompt proposals unless a task-specific model is set"
+            );
         }
     }
     for (name, role) in &cfg.roles {
