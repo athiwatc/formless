@@ -9,6 +9,89 @@ use crate::{
 };
 use std::collections::{BTreeMap, HashMap};
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct RoutingGc {
+    pub calls: u64,
+    pub tasks: u64,
+    pub links: u64,
+    pub fully_orphaned_links: u64,
+    pub payload_bytes: u64,
+    pub link_id_bytes: u64,
+}
+
+impl RoutingGc {
+    pub fn items(self) -> u64 {
+        self.calls + self.tasks + self.links
+    }
+
+    pub fn logical_bytes(self) -> u64 {
+        self.payload_bytes + self.link_id_bytes
+    }
+}
+
+#[derive(Default)]
+struct RoutingRetentionPlan {
+    calls: Vec<String>,
+    tasks: Vec<String>,
+    links: Vec<(String, String)>,
+    fully_orphaned_links: u64,
+    payload_bytes: u64,
+    link_id_bytes: u64,
+}
+
+impl RoutingRetentionPlan {
+    fn summary(&self) -> RoutingGc {
+        RoutingGc {
+            calls: self.calls.len() as u64,
+            tasks: self.tasks.len() as u64,
+            links: self.links.len() as u64,
+            fully_orphaned_links: self.fully_orphaned_links,
+            payload_bytes: self.payload_bytes,
+            link_id_bytes: self.link_id_bytes,
+        }
+    }
+}
+
+fn retention_cutoffs(cfg: &crate::Config, now_ms: i64) -> Result<(String, bool)> {
+    let now = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now_ms)
+        .ok_or_else(|| anyhow::anyhow!("routing retention time is out of range"))?;
+    let mut cutoffs = BTreeMap::new();
+    for (provider, pcfg) in std::iter::once((crate::config::DEFAULT_PROVIDER, &cfg.provider)).chain(
+        cfg.providers
+            .iter()
+            .filter(|(name, _)| {
+                !name.is_empty() && name.as_str() != crate::config::DEFAULT_PROVIDER
+            })
+            .map(|(name, pcfg)| (name.as_str(), pcfg)),
+    ) {
+        let Some(retention_days) = pcfg.routing_retention_days else {
+            continue;
+        };
+        if retention_days == 0 {
+            if provider == crate::config::DEFAULT_PROVIDER {
+                anyhow::bail!("provider.routing_retention_days must be positive when set");
+            }
+            anyhow::bail!("providers.{provider}.routing_retention_days must be positive when set");
+        }
+        let days = retention_days.max(pcfg.routing_window_days);
+        let cutoff = crate::routing_policy::window_start(now, days)?.timestamp_millis();
+        cutoffs.insert(provider.to_owned(), cutoff);
+    }
+    let enabled = !cutoffs.is_empty();
+    Ok((serde_json::to_string(&cutoffs)?, enabled))
+}
+
+const EXPIRED_TASKS_CTE: &str = "WITH limits AS (
+ SELECT key AS provider, CAST(value AS INTEGER) AS cutoff FROM json_each(?1)),
+ expired_tasks AS (
+ SELECT t.id FROM routing_tasks t JOIN limits l ON l.provider=t.provider
+ WHERE t.final=1 AND
+ CASE WHEN json_valid(t.payload) THEN
+   CASE WHEN json_type(t.payload,'$.routing_recorded_at_ms')='integer'
+     THEN MAX(t.finished_at_ms,json_extract(t.payload,'$.routing_recorded_at_ms'))
+     ELSE t.finished_at_ms END
+ ELSE t.finished_at_ms END < l.cutoff)";
+
 pub(super) const SCHEMA: &str = "
 CREATE TABLE routing_calls (
  id TEXT PRIMARY KEY, finished_at_ms INTEGER NOT NULL,
@@ -23,6 +106,18 @@ CREATE TABLE routing_call_tasks (
  call_id TEXT NOT NULL, task_id TEXT NOT NULL, PRIMARY KEY(call_id,task_id));
 CREATE INDEX routing_calls_for_task ON routing_call_tasks(task_id,call_id);
 ";
+
+fn routing_payload<T: serde::Serialize>(record: &T, recorded_at_ms: i64) -> Result<String> {
+    let mut payload = serde_json::to_value(record)?;
+    let object = payload
+        .as_object_mut()
+        .ok_or_else(|| anyhow::anyhow!("routing receipt payload must be an object"))?;
+    object.insert(
+        "routing_recorded_at_ms".into(),
+        serde_json::json!(recorded_at_ms),
+    );
+    Ok(payload.to_string())
+}
 fn eligible(record: &Record) -> Option<(&Identity, bool)> {
     if record.truncated {
         return None;
@@ -152,6 +247,138 @@ fn accumulate(
     stat.usd = stat.usd.zip(cost.usd).map(|(a, b)| a + b);
 }
 impl Store {
+    pub(crate) fn routing_receipt_usage(&self) -> Result<serde_json::Value> {
+        let table = |sql: &str| -> Result<(i64, i64)> {
+            Ok(self
+                .conn
+                .query_row(sql, [], |row| Ok((row.get(0)?, row.get(1)?)))?)
+        };
+        let (calls, call_payload_bytes) = table(
+            "SELECT COUNT(*),COALESCE(SUM(length(CAST(payload AS BLOB))),0) FROM routing_calls",
+        )?;
+        let (tasks, task_payload_bytes) = table(
+            "SELECT COUNT(*),COALESCE(SUM(length(CAST(payload AS BLOB))),0) FROM routing_tasks",
+        )?;
+        let (links, link_id_bytes) = table(
+            "SELECT COUNT(*),COALESCE(SUM(length(CAST(call_id AS BLOB))+length(CAST(task_id AS BLOB))),0) FROM routing_call_tasks",
+        )?;
+        Ok(serde_json::json!({
+            "calls": {"rows": calls, "payload_bytes": call_payload_bytes},
+            "tasks": {"rows": tasks, "payload_bytes": task_payload_bytes},
+            "links": {"rows": links, "id_bytes": link_id_bytes},
+        }))
+    }
+
+    pub(crate) fn routing_receipt_gc(
+        &self,
+        cfg: &crate::Config,
+        now_ms: i64,
+        dry_run: bool,
+    ) -> Result<RoutingGc> {
+        let (cutoffs, retention_enabled) = retention_cutoffs(cfg, now_ms)?;
+        if dry_run {
+            return self
+                .read_transaction(|store| store.routing_retention_plan(&cutoffs, retention_enabled))
+                .map(|plan| plan.summary());
+        }
+        self.transaction(|store| {
+            let plan = store.routing_retention_plan(&cutoffs, retention_enabled)?;
+            store.delete_routing_retention_plan(&plan)?;
+            Ok(plan.summary())
+        })
+    }
+
+    fn routing_retention_plan(
+        &self,
+        cutoffs: &str,
+        retention_enabled: bool,
+    ) -> Result<RoutingRetentionPlan> {
+        let mut plan = RoutingRetentionPlan::default();
+        let task_sql = format!(
+            "{EXPIRED_TASKS_CTE} SELECT t.id,length(CAST(t.payload AS BLOB)) FROM routing_tasks t JOIN expired_tasks e ON e.id=t.id ORDER BY t.id"
+        );
+        let mut tasks = self.ps(&task_sql)?;
+        for row in tasks.query_map([cutoffs], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })? {
+            let (id, bytes) = row?;
+            plan.tasks.push(id);
+            plan.payload_bytes = plan.payload_bytes.saturating_add(bytes.max(0) as u64);
+        }
+
+        let link_sql = format!(
+            "{EXPIRED_TASKS_CTE} SELECT l.call_id,l.task_id,
+             length(CAST(l.call_id AS BLOB))+length(CAST(l.task_id AS BLOB)),
+             (NOT EXISTS(SELECT 1 FROM routing_calls c WHERE c.id=l.call_id)
+                AND NOT EXISTS(SELECT 1 FROM routing_tasks t WHERE t.id=l.task_id))
+             FROM routing_call_tasks l
+             WHERE EXISTS(SELECT 1 FROM expired_tasks e WHERE e.id=l.task_id)
+                OR (?2=1
+                    AND NOT EXISTS(SELECT 1 FROM routing_calls c WHERE c.id=l.call_id)
+                    AND NOT EXISTS(SELECT 1 FROM routing_tasks t WHERE t.id=l.task_id))
+             ORDER BY l.call_id,l.task_id"
+        );
+        let mut links = self.ps(&link_sql)?;
+        for row in links.query_map(params![cutoffs, retention_enabled], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, bool>(3)?,
+            ))
+        })? {
+            let (call_id, task_id, bytes, orphan) = row?;
+            plan.links.push((call_id, task_id));
+            if orphan {
+                plan.fully_orphaned_links += 1;
+            }
+            plan.link_id_bytes = plan.link_id_bytes.saturating_add(bytes.max(0) as u64);
+        }
+
+        let call_sql = format!(
+            "{EXPIRED_TASKS_CTE}
+             SELECT c.id,length(CAST(c.payload AS BLOB)) FROM routing_calls c
+             JOIN limits l ON l.provider=c.provider
+             WHERE CASE WHEN json_valid(c.payload) THEN
+               CASE WHEN json_type(c.payload,'$.routing_recorded_at_ms')='integer'
+                 THEN MAX(c.finished_at_ms,json_extract(c.payload,'$.routing_recorded_at_ms'))
+                 ELSE c.finished_at_ms END
+             ELSE c.finished_at_ms END < l.cutoff
+             AND NOT EXISTS(
+               SELECT 1 FROM routing_call_tasks lnk
+               LEFT JOIN routing_tasks t ON t.id=lnk.task_id
+               WHERE lnk.call_id=c.id
+                 AND (t.id IS NULL
+                   OR NOT EXISTS(SELECT 1 FROM expired_tasks e WHERE e.id=t.id)))
+             ORDER BY c.id"
+        );
+        let mut calls = self.ps(&call_sql)?;
+        for row in calls.query_map([cutoffs], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })? {
+            let (id, bytes) = row?;
+            plan.calls.push(id);
+            plan.payload_bytes = plan.payload_bytes.saturating_add(bytes.max(0) as u64);
+        }
+        Ok(plan)
+    }
+
+    fn delete_routing_retention_plan(&self, plan: &RoutingRetentionPlan) -> Result<()> {
+        for (call_id, task_id) in &plan.links {
+            self.ex(
+                "DELETE FROM routing_call_tasks WHERE call_id=?1 AND task_id=?2",
+                params![call_id, task_id],
+            )?;
+        }
+        for id in &plan.calls {
+            self.ex("DELETE FROM routing_calls WHERE id=?1", params![id])?;
+        }
+        for id in &plan.tasks {
+            self.ex("DELETE FROM routing_tasks WHERE id=?1", params![id])?;
+        }
+        Ok(())
+    }
+
     /// Current provider-scoped choice and the windowed evidence used to pick it.
     pub fn routing_auto_choice(
         &self,
@@ -208,12 +435,13 @@ impl Store {
     /// Called with a detached serialized batch. Callbacks never hold this Store
     /// or execute SQL; an error leaves the caller's exact receipts retryable.
     pub(crate) fn record_routing(&self, receipts: &[Receipt]) -> Result<()> {
+        let recorded_at_ms = chrono::Utc::now().timestamp_millis();
         self.transaction(|st| {
             for receipt in receipts {
                 match receipt {
                     Receipt::Call(record)=> {
                         let identity=eligible(record).map(|(id,_)|id);
-                        st.ex("INSERT OR IGNORE INTO routing_calls(id,finished_at_ms,provider,endpoint,model,payload) VALUES(?1,?2,?3,?4,?5,?6)",params![record.id,record.finished_at_ms,identity.map(|i|&i.provider),identity.map(|i|&i.endpoint),identity.map(|i|&i.model),serde_json::to_string(record)?])?;
+                        st.ex("INSERT OR IGNORE INTO routing_calls(id,finished_at_ms,provider,endpoint,model,payload) VALUES(?1,?2,?3,?4,?5,?6)",params![record.id,record.finished_at_ms,identity.map(|i|&i.provider),identity.map(|i|&i.endpoint),identity.map(|i|&i.model),routing_payload(record, recorded_at_ms)?])?;
                         for task_id in &record.task_ids {
                             st.ex("INSERT OR IGNORE INTO routing_call_tasks(call_id,task_id) VALUES(?1,?2)",params![record.id,task_id])?;
                         }
@@ -221,7 +449,7 @@ impl Store {
                     Receipt::Task(event)=>{
                         let (record,finalized)=match event{Event::Closed(r)=>(r,false),Event::Final(r)=>(r,true)};
                         let identity=record.responsible.as_ref();
-                        st.ex("INSERT INTO routing_tasks(id,finished_at_ms,role,provider,endpoint,model,final,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET finished_at_ms=excluded.finished_at_ms,role=excluded.role,provider=excluded.provider,endpoint=excluded.endpoint,model=excluded.model,final=excluded.final,payload=excluded.payload WHERE routing_tasks.final=0 AND excluded.final=1",params![record.id,record.finished_at_ms,record.role,identity.map(|i|&i.provider),identity.map(|i|&i.endpoint),identity.map(|i|&i.model),finalized,serde_json::to_string(record)?])?;
+                        st.ex("INSERT INTO routing_tasks(id,finished_at_ms,role,provider,endpoint,model,final,payload) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(id) DO UPDATE SET finished_at_ms=excluded.finished_at_ms,role=excluded.role,provider=excluded.provider,endpoint=excluded.endpoint,model=excluded.model,final=excluded.final,payload=excluded.payload WHERE routing_tasks.final=0 AND excluded.final=1",params![record.id,record.finished_at_ms,record.role,identity.map(|i|&i.provider),identity.map(|i|&i.endpoint),identity.map(|i|&i.model),finalized,routing_payload(record, recorded_at_ms)?])?;
                     }
                 }
             }
@@ -903,6 +1131,694 @@ mod tests {
             .model,
             "premium"
         );
+    }
+
+    #[test]
+    fn routing_usage_counts_utf8_payloads_and_link_ids() {
+        let st = Store::open_in_memory().unwrap();
+        let cfg = crate::Config::default();
+        let mut call = record(
+            &cfg,
+            "模型",
+            Some(0.01),
+            chrono::Utc::now().timestamp_millis(),
+        );
+        call.id = "呼び出し".into();
+        call.task_ids = vec!["task-雪".into()];
+        let task = task_record(&call, "task-雪");
+        st.record_routing(&[
+            Receipt::Call(call.clone()),
+            Receipt::Task(Event::Final(task)),
+        ])
+        .unwrap();
+
+        let call_payload: String = st
+            .conn
+            .query_row(
+                "SELECT payload FROM routing_calls WHERE id=?1",
+                [&call.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let task_payload: String = st
+            .conn
+            .query_row(
+                "SELECT payload FROM routing_tasks WHERE id='task-雪'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let usage = st.routing_receipt_usage().unwrap();
+        assert_eq!(usage["calls"]["rows"], 1);
+        assert_eq!(usage["calls"]["payload_bytes"], call_payload.len() as u64);
+        assert!(call_payload.len() > call_payload.chars().count());
+        assert_eq!(usage["tasks"]["rows"], 1);
+        assert_eq!(usage["tasks"]["payload_bytes"], task_payload.len() as u64);
+        assert_eq!(
+            usage["links"]["id_bytes"],
+            (call.id.len() + "task-雪".len()) as u64
+        );
+        assert_eq!(st.content_bytes().unwrap()["routing"], usage);
+    }
+
+    #[test]
+    fn gc_preview_and_collection_preserve_windows_and_task_dependencies() {
+        let root = std::env::temp_dir().join(format!("fl-routing-gc-{}", uuid::Uuid::new_v4()));
+        let paths = crate::Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let st = Store::open(&paths.db_file()).unwrap();
+        let mut cfg = crate::Config::default();
+
+        let day_ms = 86_400_000i64;
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let active_at = now_ms - 45 * day_ms;
+        let old_at = now_ms - 100 * day_ms;
+        let old_recorded_at = now_ms - 120 * day_ms;
+
+        let mut active_call = record(&cfg, "active", Some(0.01), old_at);
+        active_call.task_ids = vec!["active-task".into()];
+        let mut active_task = task_record(&active_call, "active-task");
+        active_task.started_at_ms = active_at - 100;
+        active_task.finished_at_ms = active_at;
+        let active_direct_call = record(&cfg, "active-direct", Some(0.015), active_at);
+        legacy(&st, "active-task");
+        st.record_routing(&[
+            Receipt::Call(active_call.clone()),
+            Receipt::Call(active_direct_call.clone()),
+            Receipt::Task(Event::Final(active_task)),
+        ])
+        .unwrap();
+
+        let mut expired_call = record(&cfg, "expired", Some(0.02), old_at);
+        expired_call.task_ids = vec!["expired-task".into()];
+        let expired_task = task_record(&expired_call, "expired-task");
+        legacy(&st, "expired-task");
+        st.record_routing(&[
+            Receipt::Call(expired_call.clone()),
+            Receipt::Task(Event::Final(expired_task)),
+        ])
+        .unwrap();
+
+        let stale_call = record(&cfg, "stale", Some(0.03), old_at);
+        st.record_routing(&[Receipt::Call(stale_call.clone())])
+            .unwrap();
+
+        let delayed_call = record(&cfg, "delayed", Some(0.031), old_at);
+        st.record_routing(&[Receipt::Call(delayed_call.clone())])
+            .unwrap();
+
+        let mut incomplete_call = record(&cfg, "incomplete", Some(0.04), old_at);
+        incomplete_call.task_ids = vec!["incomplete-task".into()];
+        let incomplete_task = task_record(&incomplete_call, "incomplete-task");
+        st.record_routing(&[
+            Receipt::Call(incomplete_call.clone()),
+            Receipt::Task(Event::Closed(incomplete_task)),
+        ])
+        .unwrap();
+
+        let mut late_call = record(&cfg, "late", Some(0.05), old_at);
+        late_call.task_ids = vec!["late-task".into()];
+        let late_task = task_record(&late_call, "late-task");
+        st.record_routing(&[Receipt::Task(Event::Closed(late_task.clone()))])
+            .unwrap();
+        st.conn
+            .execute(
+                "UPDATE routing_tasks SET payload=json_set(payload,'$.routing_recorded_at_ms',?1) WHERE id='late-task'",
+                [old_recorded_at],
+            )
+            .unwrap();
+        st.record_routing(&[Receipt::Call(late_call.clone())])
+            .unwrap();
+        st.record_routing(&[Receipt::Task(Event::Final(late_task))])
+            .unwrap();
+        legacy(&st, "late-task");
+
+        let unknown_provider = crate::config::ProviderCfg::default();
+        let unknown_identity = Identity::new("unknown", &unknown_provider, "unknown-model");
+        let mut unknown_call = record(&cfg, "unknown-model", Some(0.06), old_at);
+        unknown_call.task_ids = vec!["unknown-task".into()];
+        if let Outcome::Success(identity) = &mut unknown_call.outcome {
+            *identity = unknown_identity.clone();
+        }
+        for attempt in &mut unknown_call.attempts {
+            attempt.identity = unknown_identity.clone();
+        }
+        let unknown_task = task_record(&unknown_call, "unknown-task");
+        st.record_routing(&[
+            Receipt::Call(unknown_call.clone()),
+            Receipt::Task(Event::Final(unknown_task)),
+        ])
+        .unwrap();
+
+        let conn = rusqlite::Connection::open(paths.db_file()).unwrap();
+        let backdate = |table: &str, id: &str, recorded_at_ms: i64| {
+            conn.execute(
+                &format!("UPDATE {table} SET payload=json_set(payload,'$.routing_recorded_at_ms',?1) WHERE id=?2"),
+                rusqlite::params![recorded_at_ms, id],
+            )
+            .unwrap();
+        };
+        backdate("routing_calls", &active_call.id, old_at - day_ms);
+        backdate("routing_calls", &active_direct_call.id, active_at - day_ms);
+        backdate("routing_tasks", "active-task", active_at - day_ms);
+        backdate("routing_calls", &expired_call.id, old_recorded_at);
+        backdate("routing_tasks", "expired-task", old_recorded_at);
+        backdate("routing_calls", &stale_call.id, old_recorded_at);
+        backdate("routing_calls", &incomplete_call.id, old_recorded_at);
+        backdate("routing_tasks", "incomplete-task", old_recorded_at);
+        conn.execute(
+            "INSERT INTO routing_call_tasks(call_id,task_id) VALUES('missing-call','missing-task')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO routing_call_tasks(call_id,task_id) VALUES('missing-call','active-task')",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let disabled = crate::housekeeping::gc_at(&paths, &st, &cfg, true, now_ms).unwrap();
+        let disabled_routing = disabled["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "routing receipts")
+            .unwrap();
+        assert_eq!(disabled_routing["calls"], 0);
+        assert_eq!(disabled_routing["tasks"], 0);
+        assert_eq!(disabled_routing["links"], 0);
+        assert_eq!(disabled_routing["fully_orphaned_links"], 0);
+        assert!(st.routing_task_final_persisted("expired-task").unwrap());
+        assert_eq!(
+            st.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM routing_call_tasks WHERE call_id='missing-call' AND task_id='missing-task'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            1,
+            "disabled retention leaves even fully orphaned links untouched"
+        );
+        let disabled_collection =
+            crate::housekeeping::gc_at(&paths, &st, &cfg, false, now_ms).unwrap();
+        let disabled_collection_row = disabled_collection["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "routing receipts")
+            .unwrap();
+        assert_eq!(disabled_collection_row["links"], 0);
+        assert_eq!(disabled_collection_row["fully_orphaned_links"], 0);
+        assert_eq!(
+            st.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM routing_call_tasks WHERE call_id='missing-call' AND task_id='missing-task'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            1,
+            "disabled collection also leaves fully orphaned links untouched"
+        );
+
+        cfg.provider.routing_window_days = 30;
+        let window_now = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now_ms).unwrap();
+        assert!(st
+            .routing_call_stats(&cfg, "default", window_now)
+            .unwrap()
+            .is_empty());
+        cfg.provider.routing_window_days = 60;
+        let calls_before = st.routing_call_stats(&cfg, "default", window_now).unwrap();
+        let tasks_before = st
+            .routing_task_stats(&cfg, "worker", "default", window_now)
+            .unwrap();
+        assert_eq!(calls_before.iter().map(|stat| stat.samples).sum::<i64>(), 1);
+        assert_eq!(tasks_before.iter().map(|stat| stat.samples).sum::<i64>(), 1);
+        cfg.provider.routing_retention_days = Some(7);
+
+        let preview = crate::housekeeping::gc_at(&paths, &st, &cfg, true, now_ms).unwrap();
+        let route_preview = preview["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "routing receipts")
+            .unwrap();
+        assert_eq!(route_preview["calls"], 2);
+        assert_eq!(route_preview["tasks"], 1);
+        assert_eq!(route_preview["links"], 2);
+        assert_eq!(route_preview["fully_orphaned_links"], 1);
+        assert!(route_preview["logical_bytes"].as_u64().unwrap() > 0);
+        assert_eq!(route_preview["bytes"], 0);
+        assert!(st.routing_task_final_persisted("expired-task").unwrap());
+
+        let collected = crate::housekeeping::gc_at(&paths, &st, &cfg, false, now_ms).unwrap();
+        let route_collected = collected["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "routing receipts")
+            .unwrap();
+        assert_eq!(route_preview["calls"], route_collected["calls"]);
+        assert_eq!(route_preview["tasks"], route_collected["tasks"]);
+        assert_eq!(route_preview["links"], route_collected["links"]);
+        assert_eq!(
+            route_preview["fully_orphaned_links"],
+            route_collected["fully_orphaned_links"]
+        );
+        assert_eq!(
+            route_preview["logical_bytes"],
+            route_collected["logical_bytes"]
+        );
+
+        let exists = |table: &str, id: &str| -> bool {
+            st.conn
+                .query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1)"),
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert!(!exists("routing_calls", &expired_call.id));
+        assert!(!exists("routing_calls", &stale_call.id));
+        assert!(exists("routing_calls", &delayed_call.id));
+        assert!(!exists("routing_tasks", "expired-task"));
+        assert!(exists("routing_tasks", "active-task"));
+        assert!(exists("routing_calls", &active_call.id));
+        assert!(exists("routing_calls", &active_direct_call.id));
+        assert!(exists("routing_tasks", "incomplete-task"));
+        assert!(exists("routing_calls", &incomplete_call.id));
+        assert!(exists("routing_tasks", "late-task"));
+        assert!(exists("routing_calls", &late_call.id));
+        assert!(exists("routing_tasks", "unknown-task"));
+        assert!(exists("routing_calls", &unknown_call.id));
+        assert!(st
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM routing_call_tasks WHERE call_id='missing-call' AND task_id='active-task')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
+        assert!(st.routing_task_final_persisted("late-task").unwrap());
+        assert_eq!(
+            st.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM task_stats WHERE id='expired-task'",
+                    [],
+                    |row| row.get::<_, i64>(0)
+                )
+                .unwrap(),
+            1,
+            "routing collection must preserve independent task statistics"
+        );
+        assert_eq!(
+            st.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM routing_call_tasks WHERE call_id='missing-call' AND task_id='missing-task'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            0,
+            "fully orphaned links are removed only when retention is enabled"
+        );
+        assert_eq!(
+            st.routing_call_stats(&cfg, "default", window_now).unwrap(),
+            calls_before
+        );
+        assert_eq!(
+            st.routing_task_stats(&cfg, "worker", "default", window_now)
+                .unwrap(),
+            tasks_before
+        );
+
+        drop(st);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gc_preserves_call_before_task_across_delayed_close_final_and_retries() {
+        let root =
+            std::env::temp_dir().join(format!("fl-routing-unresolved-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = crate::Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let st = Store::open(&paths.db_file()).unwrap();
+        let mut cfg = crate::Config::default();
+        cfg.provider.routing_window_days = 7;
+        cfg.provider.routing_retention_days = Some(7);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let day_ms = 24 * 60 * 60 * 1000;
+        let old_at = now_ms - 60 * day_ms;
+
+        let mut call = record(&cfg, "delayed-model", Some(0.1), old_at);
+        call.task_ids = vec!["late-task".into()];
+        st.record_routing(&[Receipt::Call(call.clone())]).unwrap();
+        st.conn
+            .execute(
+                "UPDATE routing_calls SET payload=json_set(payload,'$.routing_recorded_at_ms',?1) WHERE id=?2",
+                rusqlite::params![old_at, call.id],
+            )
+            .unwrap();
+        st.record_routing(&[Receipt::Call(call.clone())]).unwrap();
+        assert_eq!(
+            st.conn
+                .query_row(
+                    "SELECT json_extract(payload,'$.routing_recorded_at_ms') FROM routing_calls WHERE id=?1",
+                    [&call.id],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            old_at,
+            "retrying an existing call batch does not duplicate or refresh its receipt"
+        );
+
+        let preview = crate::housekeeping::gc_at(&paths, &st, &cfg, true, now_ms).unwrap();
+        let preview_row = preview["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "routing receipts")
+            .unwrap();
+        assert_eq!(preview_row["calls"], 0);
+        assert_eq!(preview_row["tasks"], 0);
+        assert_eq!(preview_row["links"], 0);
+        let collected = crate::housekeeping::gc_at(&paths, &st, &cfg, false, now_ms).unwrap();
+        let collected_row = collected["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "routing receipts")
+            .unwrap();
+        assert_eq!(preview_row["calls"], collected_row["calls"]);
+        assert_eq!(preview_row["tasks"], collected_row["tasks"]);
+        assert_eq!(preview_row["links"], collected_row["links"]);
+        assert_eq!(
+            preview_row["fully_orphaned_links"],
+            collected_row["fully_orphaned_links"]
+        );
+        assert!(st
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM routing_calls WHERE id=?1)",
+                [&call.id],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
+        assert!(st
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM routing_call_tasks WHERE call_id=?1 AND task_id='late-task')",
+                [&call.id],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap());
+
+        let task = task_record(&call, "late-task");
+        st.record_routing(&[
+            Receipt::Call(call.clone()),
+            Receipt::Task(Event::Closed(task.clone())),
+        ])
+        .unwrap();
+        st.conn
+            .execute(
+                "UPDATE routing_tasks SET payload=json_set(payload,'$.routing_recorded_at_ms',?1) WHERE id='late-task'",
+                [old_at],
+            )
+            .unwrap();
+        st.record_routing(&[
+            Receipt::Call(call.clone()),
+            Receipt::Task(Event::Closed(task.clone())),
+        ])
+        .unwrap();
+        assert_eq!(
+            st.conn
+                .query_row(
+                    "SELECT json_extract(payload,'$.routing_recorded_at_ms') FROM routing_tasks WHERE id='late-task'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            old_at,
+            "retrying an existing closed batch does not refresh its receipt"
+        );
+        let after_close = crate::housekeeping::gc_at(&paths, &st, &cfg, false, now_ms).unwrap();
+        let after_close_row = after_close["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "routing receipts")
+            .unwrap();
+        assert_eq!(after_close_row["calls"], 0);
+        assert_eq!(after_close_row["tasks"], 0);
+        assert_eq!(after_close_row["links"], 0);
+
+        st.record_routing(&[
+            Receipt::Call(call.clone()),
+            Receipt::Task(Event::Final(task.clone())),
+        ])
+        .unwrap();
+        let final_recorded_at = st
+            .conn
+            .query_row(
+                "SELECT json_extract(payload,'$.routing_recorded_at_ms') FROM routing_tasks WHERE id='late-task'",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap();
+        st.record_routing(&[
+            Receipt::Call(call.clone()),
+            Receipt::Task(Event::Final(task)),
+        ])
+        .unwrap();
+        assert_eq!(
+            st.conn
+                .query_row(
+                    "SELECT json_extract(payload,'$.routing_recorded_at_ms') FROM routing_tasks WHERE id='late-task'",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            final_recorded_at,
+            "retrying an existing final batch is idempotent"
+        );
+        let after_final = crate::housekeeping::gc_at(&paths, &st, &cfg, false, now_ms).unwrap();
+        let after_final_row = after_final["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "routing receipts")
+            .unwrap();
+        assert_eq!(after_final_row["calls"], 0);
+        assert_eq!(after_final_row["tasks"], 0);
+        assert_eq!(after_final_row["links"], 0);
+        assert_eq!(
+            st.conn
+                .query_row("SELECT COUNT(*) FROM routing_calls", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            st.conn
+                .query_row("SELECT COUNT(*) FROM routing_tasks", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            st.conn
+                .query_row("SELECT COUNT(*) FROM routing_call_tasks", [], |row| row
+                    .get::<_, i64>(0))
+                .unwrap(),
+            1
+        );
+        assert!(st.routing_task_final_persisted("late-task").unwrap());
+
+        drop(st);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gc_uses_per_provider_windows_and_strict_call_and_task_cutoffs() {
+        let root =
+            std::env::temp_dir().join(format!("fl-routing-providers-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = crate::Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let st = Store::open(&paths.db_file()).unwrap();
+        let mut cfg = crate::Config::default();
+        cfg.provider.routing_window_days = 7;
+        cfg.provider.routing_retention_days = Some(7);
+        let long_provider = crate::config::ProviderCfg {
+            routing_window_days: 30,
+            routing_retention_days: Some(7),
+            ..Default::default()
+        };
+        cfg.providers.insert("long".into(), long_provider.clone());
+        let long_identity = Identity::new("long", &long_provider, "long-model");
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now_ms).unwrap();
+        let short_cutoff = crate::routing_policy::window_start(now, 7)
+            .unwrap()
+            .timestamp_millis();
+        let day_ms = 24 * 60 * 60 * 1000;
+        let middle_at = now_ms - 15 * day_ms;
+
+        let old_call = record(&cfg, "old-model", Some(0.1), short_cutoff - 1);
+        let exact_call = record(&cfg, "exact-model", Some(0.1), short_cutoff);
+        let mut exact_call = exact_call;
+        exact_call.task_ids = vec!["exact-task".into()];
+        let mut expired_task_call = record(&cfg, "expired-task-model", Some(0.1), short_cutoff - 1);
+        expired_task_call.task_ids = vec!["expired-task".into()];
+        let mut long_call = record(&cfg, "long-model", Some(0.1), middle_at);
+        if let Outcome::Success(identity) = &mut long_call.outcome {
+            *identity = long_identity.clone();
+        }
+        for attempt in &mut long_call.attempts {
+            attempt.identity = long_identity.clone();
+        }
+        let mut cross_provider_call = record(&cfg, "cross-model", Some(0.1), middle_at);
+        cross_provider_call.task_ids = vec!["long-task".into()];
+
+        let exact_task = task_record(&exact_call, "exact-task");
+        let expired_task = task_record(&expired_task_call, "expired-task");
+        let mut long_task = task_record(&cross_provider_call, "long-task");
+        long_task.responsible = Some(long_identity);
+        st.record_routing(&[
+            Receipt::Call(old_call.clone()),
+            Receipt::Call(exact_call.clone()),
+            Receipt::Call(expired_task_call.clone()),
+            Receipt::Call(long_call.clone()),
+            Receipt::Call(cross_provider_call.clone()),
+            Receipt::Task(Event::Final(exact_task)),
+            Receipt::Task(Event::Final(expired_task)),
+            Receipt::Task(Event::Final(long_task)),
+        ])
+        .unwrap();
+        for id in ["exact-task", "expired-task", "long-task"] {
+            legacy(&st, id);
+        }
+        let backdate = |table: &str, id: &str, at: i64| {
+            st.conn
+                .execute(
+                    &format!("UPDATE {table} SET payload=json_set(payload,'$.routing_recorded_at_ms',?1) WHERE id=?2"),
+                    rusqlite::params![at, id],
+                )
+                .unwrap();
+        };
+        backdate("routing_calls", &old_call.id, short_cutoff - 1);
+        backdate("routing_calls", &exact_call.id, short_cutoff);
+        backdate("routing_calls", &expired_task_call.id, short_cutoff - 1);
+        backdate("routing_calls", &long_call.id, middle_at);
+        backdate("routing_calls", &cross_provider_call.id, middle_at);
+        backdate("routing_tasks", "exact-task", short_cutoff);
+        backdate("routing_tasks", "expired-task", short_cutoff - 1);
+        backdate("routing_tasks", "long-task", middle_at);
+
+        let default_calls = st.routing_call_stats(&cfg, "default", now).unwrap();
+        let long_calls = st.routing_call_stats(&cfg, "long", now).unwrap();
+        let default_tasks = st
+            .routing_task_stats(&cfg, "worker", "default", now)
+            .unwrap();
+        let long_tasks = st.routing_task_stats(&cfg, "worker", "long", now).unwrap();
+        assert_eq!(
+            default_calls.iter().map(|stat| stat.samples).sum::<i64>(),
+            1,
+            "the default provider's exact cutoff is active"
+        );
+        assert_eq!(
+            long_calls.iter().map(|stat| stat.samples).sum::<i64>(),
+            1,
+            "the long provider uses its 30-day window"
+        );
+        assert_eq!(
+            default_tasks.iter().map(|stat| stat.samples).sum::<i64>(),
+            1
+        );
+        assert_eq!(
+            long_tasks.iter().map(|stat| stat.samples).sum::<i64>(),
+            1,
+            "role evidence for long uses the same provider window retention protects"
+        );
+        cfg.tools.task_min_samples = 1;
+        let long_candidates = vec!["long-model".to_string()];
+        let long_choice = st
+            .routing_role_choice(&cfg, "worker", "long", &long_candidates, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(long_choice.explanation["window_days"], 30);
+
+        let preview = crate::housekeeping::gc_at(&paths, &st, &cfg, true, now_ms).unwrap();
+        let preview_row = preview["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "routing receipts")
+            .unwrap();
+        assert_eq!(preview_row["calls"], 2);
+        assert_eq!(preview_row["tasks"], 1);
+        assert_eq!(preview_row["links"], 1);
+        assert_eq!(preview_row["fully_orphaned_links"], 0);
+        let collected = crate::housekeeping::gc_at(&paths, &st, &cfg, false, now_ms).unwrap();
+        let collected_row = collected["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "routing receipts")
+            .unwrap();
+        assert_eq!(preview_row["calls"], collected_row["calls"]);
+        assert_eq!(preview_row["tasks"], collected_row["tasks"]);
+        assert_eq!(preview_row["links"], collected_row["links"]);
+        assert_eq!(
+            preview_row["fully_orphaned_links"],
+            collected_row["fully_orphaned_links"]
+        );
+
+        let exists = |table: &str, id: &str| -> bool {
+            st.conn
+                .query_row(
+                    &format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id=?1)"),
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap()
+        };
+        assert!(!exists("routing_calls", &old_call.id));
+        assert!(!exists("routing_calls", &expired_task_call.id));
+        assert!(!exists("routing_tasks", "expired-task"));
+        assert!(exists("routing_calls", &exact_call.id));
+        assert!(exists("routing_tasks", "exact-task"));
+        assert!(exists("routing_calls", &long_call.id));
+        assert!(exists("routing_tasks", "long-task"));
+        assert!(exists("routing_calls", &cross_provider_call.id));
+        assert_eq!(
+            st.routing_call_stats(&cfg, "default", now).unwrap(),
+            default_calls
+        );
+        assert_eq!(
+            st.routing_call_stats(&cfg, "long", now).unwrap(),
+            long_calls
+        );
+        assert_eq!(
+            st.routing_task_stats(&cfg, "worker", "default", now)
+                .unwrap(),
+            default_tasks
+        );
+        assert_eq!(
+            st.routing_task_stats(&cfg, "worker", "long", now).unwrap(),
+            long_tasks
+        );
+        assert_eq!(
+            st.routing_role_choice(&cfg, "worker", "long", &long_candidates, false)
+                .unwrap()
+                .unwrap()
+                .explanation["window_days"],
+            30
+        );
+
+        drop(st);
+        std::fs::remove_dir_all(root).unwrap();
     }
 }
 
