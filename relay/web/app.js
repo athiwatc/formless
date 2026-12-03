@@ -824,7 +824,7 @@
       "stop the current Run (Esc)": "หยุดการทำงานปัจจุบัน (Esc)",
       "continue an interrupted or paused Run": "ทำงานต่อจากที่ถูกขัดจังหวะหรือหยุดไว้",
       "the files the last Run changed, with diffs": "ไฟล์ที่งานล่าสุดแก้ไข พร้อมส่วนที่เปลี่ยน",
-      "step mode: pause before each main Run Tool call; calls within Tools aren't paused": "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือใน Run หลักแต่ละครั้ง; ไม่หยุดการเรียกภายในเครื่องมือ",
+      "step mode: pause before top-level Tool calls only": "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือระดับบนสุดเท่านั้น",
       "the same prompt on two models, side by side with time and cost": "ถามคำถามเดียวกันกับสองโมเดล เทียบคำตอบ เวลา และค่าใช้จ่าย",
       "clean up: shows what it frees first": "ล้างข้อมูล: แสดงก่อนว่าจะคืนพื้นที่เท่าไร",
     },
@@ -9741,7 +9741,7 @@
     { name: "summarise-branch", args: "SOURCE_SESSION", group: "Session", desc: "generate a branch summary for review, then insert one note here", run: summariseBranchCommand },
     { name: "compare", args: "SESSION_A SESSION_B", group: "Session", desc: "compare stored branch messages and recorded usage (no model call)", run: compareSessionsCommand },
     { name: "compare-models", args: "MODEL_A MODEL_B [PROMPT]", group: "Run control", desc: "the same prompt on two models, side by side with time and cost", run: compareModelsCommand },
-    { name: "step", group: "Run control", desc: "step mode: pause before each main Run Tool call; calls within Tools aren't paused", run: async () => {
+    { name: "step", group: "Run control", desc: "step mode: pause before top-level Tool calls only", run: async () => {
       S.stepMode = !S.stepMode;
       if (await act({ type: "set_step_mode", session_id: S.current, on: S.stepMode })) note(S.stepMode ? "step mode on: pauses before each main Run Tool call; calls within Tools aren't paused" : "step mode off");
     } },

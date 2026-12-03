@@ -256,7 +256,7 @@ pub const COMMANDS: &[Command] = &[
     cmd(
         "step",
         "",
-        "step mode: pause before each main Run Tool call; calls within Tools aren't paused (Enter run, e edit, s skip)",
+        "step mode: pause before top-level Tool calls only (Enter run, e edit, s skip)",
         Run,
     ),
     cmd(
