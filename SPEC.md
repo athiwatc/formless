@@ -1452,9 +1452,10 @@ pasting paths.
 - **Touch controls (web).** Coarse-pointer interactive targets are at least
   44 CSS pixels in each axis without changing fine-pointer sizing. The Sessions
   drawer opens with a horizontal edge swipe from a blank, noninteractive edge
-  surface and closes with a leftward swipe from a blank, noninteractive drawer
-  surface or a tap on its scrim. Message text and interactive or editable
-  controls do not start drawer gestures; vertical movement remains native
+  surface and closes with a leftward swipe in the drawer, including from a
+  Session row, or a tap on its scrim. A recognized row swipe does not activate
+  the row; controls such as its checkbox and menu remain interactive. Message
+  text does not start drawer gestures, and vertical movement remains native
   scroll. Long-pressing the blank action strip above a message opens its action
   menu, while long-press and drag on bubble text remain available for native
   text selection. Code Copy and other hover-revealed controls remain visible

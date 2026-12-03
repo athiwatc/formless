@@ -49,11 +49,11 @@ def install_fixture(page, mobile):
       const d=__touch814;
       d.S.view='chat';d.S.current='touch-fixture';d.S.local=true;d.S.channel={local:true};
       d.S.ws={readyState:1};d.S.daemonOnline=true;d.S.messages=[];
-      d.S.sessions=Array.from({length:24},(_,i)=>({
+      d.S.sessions=mobile?Array.from({length:24},(_,i)=>({
         id:i===0?'touch-fixture':`touch-session-${i+1}`,name:`Touch session ${i+1}`,
         updated_at:new Date(1700000000000-i*1000).toISOString(),message_count:1,
         pinned:i===0,archived:false,tags:[],last_run_status:null,
-      }));
+      })):[];
       d.S.running=new Set();d.S.marked=new Set();
       document.querySelector('#pair').classList.add('hidden');
       document.querySelector('#app').classList.remove('hidden');
@@ -162,6 +162,29 @@ try:
 
         mobile.locator("#menu-btn").tap()
         check(mobile.locator("#sidebar").is_visible(), "menu button still opens the drawer by touch")
+        mobile.wait_for_function("""()=>{
+          const sidebar=document.querySelector('#sidebar');
+          return getComputedStyle(sidebar).visibility==='visible'
+            && getComputedStyle(sidebar).transform==='none'
+            && !sidebar.getAnimations().some(animation=>animation.playState==='running');
+        }""")
+        session_list = mobile.locator("#sessions")
+        session_list.evaluate("e=>e.scrollTop=0")
+        scroll_row = mobile.locator("#sessions .session-open").first
+        scroll_box = scroll_row.bounding_box()
+        scroll_start = (scroll_box["x"] + scroll_box["width"] / 2, scroll_box["y"] + scroll_box["height"] / 2)
+        touch(cdp, "touchStart", *scroll_start)
+        touch(cdp, "touchMove", scroll_start[0] + 8, scroll_start[1])
+        touch(cdp, "touchMove", scroll_start[0] + 8, scroll_start[1] - 40)
+        touch(cdp, "touchMove", scroll_start[0] + 8, scroll_start[1] - 120)
+        touch(cdp, "touchEnd", scroll_start[0] + 8, scroll_start[1] - 120)
+        mobile.wait_for_function('document.querySelector("#sessions").scrollTop > 0')
+        check(mobile.locator("#menu-btn").get_attribute("aria-expanded") == "true", "right drift followed by vertical movement keeps the drawer open")
+        check(mobile.evaluate("window.__touchSessionRowClickCount===0"), "right drift followed by vertical list scrolling does not activate the session")
+        mobile.evaluate("""()=>{
+          document.removeEventListener('click',window.__touchSessionRowClickTracker);
+          delete window.__touchSessionRowClickTracker;delete window.__touchSessionRowClickCount;
+        }""")
         touch(cdp, "touchStart", 380, 400)
         touch(cdp, "touchEnd", 380, 400)
         mobile.wait_for_function('document.querySelector("#menu-btn").getAttribute("aria-expanded")==="false"')

@@ -217,8 +217,9 @@ regressions run with `python relay/web-touch.browser-test.py`. It uses local
 disposable fixtures in Chromium; its mobile viewport and touch input emulation
 do not replace a physical-device test.
 On touch screens, long-press the blank action strip above a message to open its
-action menu; bubble text remains native-selectable, and drawer gestures ignore
-message text and interactive or editable controls.
+action menu; bubble text remains native-selectable. Session rows can be swiped
+to close the drawer without activating the row, and vertical list movement
+continues to scroll natively.
 
 Live reduced-motion settings and OS preference changes run in Chromium and
 WebKit with `python relay/web-motion.browser-test.py /tmp/formless-motion-check`.

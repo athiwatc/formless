@@ -10143,6 +10143,11 @@
       return;
     }
     if (!drawerGesture.claimed && Math.abs(dx) >= 4 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+      const usefulDirection = drawerGesture.mode === "open" ? dx > 0 : dx < 0;
+      if (!usefulDirection) {
+        drawerGesture = null;
+        return;
+      }
       drawerGesture.claimed = true;
     }
     if (drawerGesture.claimed && e.cancelable) e.preventDefault();
