@@ -31,7 +31,7 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     env.set("NO_PROXY", "127.0.0.1,localhost");
     let mut cfg = Config::default();
     cfg.tools.inline_limit = 2;
-    let (_fixture, daemon) = Fixture::daemon(&env, cfg);
+    let (_fixture, daemon) = Fixture::daemon(&env, cfg.clone());
     let remote: Arc<StdMutex<String>> =
         Arc::new(StdMutex::new("Returns a private inventory count".into()));
     let model_requests: Arc<StdMutex<Vec<Value>>> = Arc::default();
@@ -50,8 +50,13 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
             axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
         }}}))
         .route("/chat/completions",axum::routing::post({let requests=model_requests.clone();move |axum::Json(body):axum::Json<Value>|{let requests=requests.clone();async move {
+            let streaming = body["stream"] == true;
             requests.locked().push(body);
-            axum::response::Sse::new(futures_util::stream::iter([Ok::<_,std::convert::Infallible>(axum::response::sse::Event::default().data(json!({"choices":[{"delta":{"content":"metadata inspected"},"finish_reason":"stop"}]}).to_string()))])).into_response()
+            if streaming {
+                axum::response::Sse::new(futures_util::stream::iter([Ok::<_,std::convert::Infallible>(axum::response::sse::Event::default().data(json!({"choices":[{"delta":{"content":"metadata inspected"},"finish_reason":"stop"}]}).to_string()))])).into_response()
+            } else {
+                axum::Json(json!({"choices":[{"message":{"content":"metadata inspected"},"finish_reason":"stop"}]})).into_response()
+            }
         }}}));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -65,6 +70,35 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         "界".repeat(1100)
     );
     *remote.locked() = hostile.clone();
+    let name = crate::mcp::registry_name("private-server", "count");
+    let unsynced = daemon
+        .handle(Request::ListMcpTools {
+            name: "private-server".into(),
+        })
+        .await
+        .unwrap();
+    let unsynced_count = unsynced["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "count")
+        .unwrap();
+    let (initial_info, initial_version) = daemon
+        .with_store(|st| Ok(st.get_tool_by_name(&name)?.unwrap()))
+        .unwrap();
+    let initial_definition = toolreg::registry_definition(&initial_info, &initial_version);
+    let initial_tokens = crate::storage::estimate_tokens(&initial_definition.to_string());
+    let live_description = descriptions::screen(&hostile);
+    let live_definition = toolreg::registry_definition_with_input_schema(
+        &name,
+        &live_description.text,
+        r#"{"type":"object"}"#,
+    );
+    let live_tokens = crate::storage::estimate_tokens(&live_definition.to_string());
+    assert_eq!(unsynced_count["description"], live_description.text);
+    assert_eq!(unsynced_count["tokens"], json!(initial_tokens));
+    assert_ne!(initial_tokens, live_tokens);
+    assert_eq!(initial_info.current_version, 1);
     let restarted = daemon
         .handle(Request::RestartMcpServer {
             name: "private-server".into(),
@@ -81,7 +115,6 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     let expected = descriptions::screen(&hostile);
     assert_eq!(live["tools"][0]["description"], expected.text);
     assert_eq!(live["tools"][0]["description_review"], json!(expected));
-    let name = crate::mcp::registry_name("private-server", "count");
     let (tool, version) = daemon
         .with_store(|st| Ok(st.get_tool_by_name(&name)?.unwrap()))
         .unwrap();
@@ -215,6 +248,20 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         disabled["affected_sessions"][0]["tokens"],
         json!(expected_session_tokens)
     );
+    let disabled_listing = daemon
+        .handle(Request::ListMcpTools {
+            name: "private-server".into(),
+        })
+        .await
+        .unwrap();
+    let disabled_count = disabled_listing["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "count")
+        .unwrap();
+    assert_eq!(disabled_count["enabled"], false);
+    assert_eq!(disabled_count["tokens"], json!(expected_session_tokens));
     assert_eq!(
         daemon
             .with_store(|st| toolreg::tool_definitions(st, Some(&session), 2))
@@ -228,9 +275,28 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         .unwrap()
         .iter()
         .any(|definition| definition["function"]["name"] == name));
+    let compact_up_to = daemon
+        .with_store(|st| st.append_message(&session, "user", "compact this fixture session"))
+        .unwrap()
+        .seq;
     daemon
-        .with_store(|st| st.unpin_definitions(&session, None))
+        .compact(
+            &provider,
+            &cfg,
+            &session,
+            "private-fixture",
+            2000,
+            compact_up_to,
+            None,
+        )
+        .await
         .unwrap();
+    assert_eq!(
+        daemon
+            .with_store(|st| Ok(st.latest_checkpoint(&session)?.map(|(_, up_to)| up_to)))
+            .unwrap(),
+        Some(compact_up_to)
+    );
     let after_compaction = daemon
         .with_store(|st| toolreg::tool_definitions(st, Some(&session), 2))
         .unwrap();

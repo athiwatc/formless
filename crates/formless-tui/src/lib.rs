@@ -323,6 +323,7 @@ enum Pending {
     SendMcpPrompt,
     McpLog,
     McpTools,
+    McpToolToggle,
     McpCatalog,
     McpAdded,
     /// `/mcp import [NAME]`: list the candidates, or add `mcp_import_pick`.
@@ -4882,9 +4883,10 @@ impl App {
                                 .flatten()
                                 .map(|t| {
                                     format!(
-                                        "{} {:<32} ~{:>5} tokens  {}",
+                                        "{} {:<32} {:<14} ~{:>5} tokens  {}",
                                         if t["enabled"] == true { "●" } else { "○" },
                                         t["name"].as_str().unwrap_or_default(),
+                                        mcp_tool_access_label(t),
                                         t["tokens"],
                                         t["description"]
                                             .as_str()
@@ -4902,10 +4904,7 @@ impl App {
                                 lines.extend(description_review_text(&metadata, &[]));
                             }
                             lines.push(String::new());
-                            lines.push(format!(
-                                "Enabled tools cost ~{} tokens per request. /mcp tool {name} TOOL on|off",
-                                result["enabled_tokens"]
-                            ));
+                            lines.push(mcp_tool_cost_summary(&result, &name));
                             self.pager = Some(Pager {
                                 title: format!("MCP {name} tools"),
                                 lines,
@@ -4914,6 +4913,19 @@ impl App {
                                 viewport: Default::default(),
                                 styled: Vec::new(),
                             });
+                        }
+                        Pending::McpToolToggle => {
+                            let name = result["name"].as_str().unwrap_or_default().to_string();
+                            let tool = result["tool"].as_str().unwrap_or_default();
+                            let enabled = result["enabled"] == true;
+                            self.notes.push(format!(
+                                "{name}: {tool} is {}",
+                                if enabled { "on" } else { "off" }
+                            ));
+                            if !enabled {
+                                self.notes.extend(mcp_tool_disable_messages(&result));
+                            }
+                            self.request(Pending::McpTools, Request::ListMcpTools { name });
                         }
                         Pending::McpCatalog => {
                             let mut lines = Vec::new();
@@ -8781,12 +8793,14 @@ impl App {
                 let words: Vec<&str> = cmd["mcp tool ".len()..].split_whitespace().collect();
                 match words.as_slice() {
                     [name, tool, state @ ("on" | "off")] => {
-                        self.fire(Request::SetMcpToolEnabled {
-                            name: name.to_string(),
-                            tool: tool.to_string(),
-                            enabled: *state == "on",
-                        });
-                        self.notes.push(format!("{name}: {tool} turned {state}"));
+                        self.request(
+                            Pending::McpToolToggle,
+                            Request::SetMcpToolEnabled {
+                                name: name.to_string(),
+                                tool: tool.to_string(),
+                                enabled: *state == "on",
+                            },
+                        );
                     }
                     _ => self.notes.push("usage: /mcp tool SERVER TOOL on|off".into()),
                 }
@@ -14910,6 +14924,55 @@ fn files_pager_lines(files: &[formless_protocol::RunFileInfo], untracked: bool) 
     out
 }
 
+fn mcp_tool_access_label(tool: &serde_json::Value) -> &'static str {
+    if tool["enabled"] != true {
+        "off"
+    } else if tool["listed_in_new_session_prefix"] == true {
+        "fresh Session"
+    } else if tool["reachable_via_find_tools"] == true {
+        "find_tools"
+    } else {
+        "unavailable"
+    }
+}
+
+fn mcp_tool_cost_summary(listing: &serde_json::Value, server: &str) -> String {
+    format!(
+        "Fresh Session MCP prefix: ~{} tokens; ~{} tokens are reachable via find_tools but not listed in that prefix. Costs use the stored registry definition when available; otherwise the live definition. /mcp tool {server} TOOL on|off",
+        listing["enabled_tokens"], listing["find_tools_tokens"]
+    )
+}
+
+fn mcp_tool_disable_messages(result: &serde_json::Value) -> Vec<String> {
+    let sync_pending = result["sync_pending"] == true;
+    let sessions = result["affected_sessions"].as_array();
+    let Some(sessions) = sessions.filter(|sessions| !sessions.is_empty()) else {
+        return vec![if sync_pending {
+            "No active Session listing was found; token savings and de-listing are pending a successful MCP server sync.".into()
+        } else {
+            "No active Session currently lists this Tool; new Sessions reflect the saving now."
+                .into()
+        }];
+    };
+    sessions
+        .iter()
+        .map(|session| {
+            let name = session["name"].as_str().unwrap_or("unnamed");
+            let id = session["id"].as_str().unwrap_or("unknown");
+            let tokens = session["tokens"].as_u64().unwrap_or(0);
+            if sync_pending {
+                format!(
+                    "Session '{name}' ({id}) keeps ~{tokens} tokens listed; its saving and de-listing apply at its next compaction after a successful server sync."
+                )
+            } else {
+                format!(
+                    "Session '{name}' ({id}) keeps ~{tokens} tokens listed until its next compaction; the saving and de-listing take effect then. New Sessions reflect the change now."
+                )
+            }
+        })
+        .collect()
+}
+
 /// The `/status` pager: the daemon and what it is using (SPEC §9.3).
 fn status_lines(v: &serde_json::Value) -> Vec<String> {
     use formless_core::housekeeping::human_bytes;
@@ -20939,6 +21002,40 @@ mod credential_env;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_tool_listing_reports_prefix_search_and_delayed_savings() {
+        assert_eq!(
+            mcp_tool_access_label(&serde_json::json!({
+                "enabled": true,
+                "listed_in_new_session_prefix": true,
+                "reachable_via_find_tools": true,
+            })),
+            "fresh Session"
+        );
+        assert_eq!(
+            mcp_tool_access_label(&serde_json::json!({
+                "enabled": true,
+                "listed_in_new_session_prefix": false,
+                "reachable_via_find_tools": true,
+            })),
+            "find_tools"
+        );
+        assert_eq!(
+            mcp_tool_cost_summary(
+                &serde_json::json!({"enabled_tokens": 21, "find_tools_tokens": 34}),
+                "docs"
+            ),
+            "Fresh Session MCP prefix: ~21 tokens; ~34 tokens are reachable via find_tools but not listed in that prefix. Costs use the stored registry definition when available; otherwise the live definition. /mcp tool docs TOOL on|off"
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({
+                "sync_pending": false,
+                "affected_sessions": [{"id":"s1", "name":"Draft", "tokens":55}],
+            })),
+            ["Session 'Draft' (s1) keeps ~55 tokens listed until its next compaction; the saving and de-listing take effect then. New Sessions reflect the change now."]
+        );
+    }
 
     mod render_snapshots {
         include!("render_snapshots.rs");

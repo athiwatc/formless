@@ -8121,7 +8121,7 @@ fn mcp_tool_access_label(tool: &Value) -> &'static str {
 
 fn mcp_tool_cost_summary(listing: &Value) -> String {
     format!(
-        "Fresh Session MCP prefix: ~{} tokens; ~{} tokens are reachable via find_tools but not listed in that prefix.",
+        "Fresh Session MCP prefix: ~{} tokens; ~{} tokens are reachable via find_tools but not listed in that prefix. Costs use the stored registry definition when available; otherwise the live definition.",
         listing["enabled_tokens"], listing["find_tools_tokens"]
     )
 }
@@ -8183,7 +8183,7 @@ mod mcp_tool_listing_output_tests {
                 "enabled_tokens": 21,
                 "find_tools_tokens": 34,
             })),
-            "Fresh Session MCP prefix: ~21 tokens; ~34 tokens are reachable via find_tools but not listed in that prefix."
+            "Fresh Session MCP prefix: ~21 tokens; ~34 tokens are reachable via find_tools but not listed in that prefix. Costs use the stored registry definition when available; otherwise the live definition."
         );
         assert_eq!(
             mcp_tool_disable_messages(&serde_json::json!({

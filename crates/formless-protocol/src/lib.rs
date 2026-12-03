@@ -3256,13 +3256,16 @@ pub enum Request {
     },
     /// A server's tools with whether each is enabled, listed in a fresh
     /// Session prefix, or reachable through `find_tools`, and its estimated
-    /// definition cost (starts the server). `enabled_tokens` counts only
-    /// listed definitions; `find_tools_tokens` counts reachable tools omitted
-    /// from that prefix.
+    /// definition cost (starts the server). Costs use the stored registry
+    /// definition when available, otherwise the live definition. Membership
+    /// reflects the registry, not unsynced live metadata. `enabled_tokens`
+    /// counts only listed definitions; `find_tools_tokens` counts reachable
+    /// tools omitted from that prefix.
     ListMcpTools {
         name: String,
     },
-    /// Turn one of a server's tools on or off (`disabled_tools`).
+    /// Turn one of a server's tools on or off (`disabled_tools`). Disabling
+    /// also reports pending sync and affected Sessions' pinned costs.
     SetMcpToolEnabled {
         name: String,
         tool: String,

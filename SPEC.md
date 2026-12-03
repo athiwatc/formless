@@ -2715,13 +2715,27 @@ None ship by default (principle 1).
   log (`formless mcp log NAME`, TUI `/mcp log NAME` in the pager, web Log
   button); the web shows Login (the `formless mcp login` command) for
   `auth needed`.
-- **Turning tools off.** `ListMcpTools {name}` lists a server's tools with
-  whether each is on and its approximate token cost in the tool list
-  (definition JSON ÷ 4), plus the total for the enabled ones.
-  `SetMcpToolEnabled {name, tool, enabled}` edits `disabled_tools`, and the
-  re-sync retires (or brings back) the registry Tool. CLI `formless mcp
-  tools NAME` / `mcp tool NAME TOOL --on|--off`; TUI `/mcp tools NAME`,
-  `/mcp tool NAME TOOL on|off`; web Tools dialog with checkboxes.
+- **Listing costs and access.** `ListMcpTools {name}` returns each live
+  server Tool's `enabled` state, `listed_in_new_session_prefix` and
+  `reachable_via_find_tools` membership, and `tokens`. When a stored
+  registry definition exists, `tokens` estimates that exact provider-facing
+  `registry_definition` with the shared rough estimator; otherwise it uses
+  the live definition so disabled or not-yet-registered Tools retain a useful
+  estimate. Membership comes from the registry, so live metadata changed
+  since the last sync does not change what a Session lists. `enabled_tokens`
+  sums only enabled definitions in a fresh Session prefix;
+  `find_tools_tokens` sums enabled Tools reachable through `find_tools` but
+  omitted from that prefix. CLI `formless mcp tools NAME`, TUI
+  `/mcp tools NAME`, and the web Tools dialog show these distinctions.
+- **Turning tools off.** `SetMcpToolEnabled {name, tool, enabled}` edits
+  `disabled_tools` and re-syncs the server, retiring (or restoring) the
+  registry Tool. When disabling, its response includes `sync_pending` and
+  `affected_sessions` with each non-archived Session's pinned definition cost.
+  After successful sync, new Sessions reflect the change immediately; an
+  existing Session keeps its pinned definition until its next actual
+  compaction, when the cached prefix is rebuilt. If sync is pending, new
+  Sessions do not reflect the change until sync succeeds. CLI, TUI, and web
+  report this timing and the affected Session costs.
 - **Catalog safety.** Every packaged stdio entry pins an exact npm/PyPI version.
   Catalog lists and Add review show its command/URL and warn that stdio entries
   download and run registry code on first use; Add requires explicit execution

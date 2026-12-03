@@ -5379,30 +5379,44 @@ impl Daemon {
                 }
                 let conn = self.mcp.connection(&self.paths, &cfg.mcp, &name).await?;
                 let tools = conn.list_tools().await?;
-                let (listed_names, findable_names) = self.with_reader(|st| {
-                    let listed = toolreg::tool_definitions(st, None, cfg.tools.inline_limit)?
-                        .into_iter()
-                        .filter_map(|definition| {
-                            definition["function"]["name"].as_str().map(str::to_owned)
-                        })
-                        .collect::<std::collections::HashSet<_>>();
-                    let findable = toolreg::search_tools_with(st, "", usize::MAX, "keyword")?
-                        .into_iter()
-                        .map(|tool| tool.name)
-                        .collect::<std::collections::HashSet<_>>();
-                    Ok((listed, findable))
-                })?;
+                let (listed_names, findable_names, registry_definitions) =
+                    self.with_reader(|st| {
+                        let listed = toolreg::tool_definitions(st, None, cfg.tools.inline_limit)?
+                            .into_iter()
+                            .filter_map(|definition| {
+                                definition["function"]["name"].as_str().map(str::to_owned)
+                            })
+                            .collect::<std::collections::HashSet<_>>();
+                        let findable = toolreg::search_tools_with(st, "", usize::MAX, "keyword")?
+                            .into_iter()
+                            .map(|tool| tool.name)
+                            .collect::<std::collections::HashSet<_>>();
+                        let mut definitions = std::collections::HashMap::new();
+                        for tool in &tools {
+                            let registry_name = crate::mcp::registry_name(&name, &tool.name);
+                            if let Some((info, version)) = st.get_tool_by_name(&registry_name)? {
+                                definitions.insert(
+                                    registry_name,
+                                    toolreg::registry_definition(&info, &version),
+                                );
+                            }
+                        }
+                        Ok((listed, findable, definitions))
+                    })?;
                 let list: Vec<Value> = tools
                     .iter()
                     .map(|t| {
                         let registry_name = crate::mcp::registry_name(&name, &t.name);
                         let enabled = !server.disabled_tools.contains(&t.name);
                         let description = crate::descriptions::screen(&t.description);
-                        let def = toolreg::registry_definition_with_input_schema(
+                        let live_definition = toolreg::registry_definition_with_input_schema(
                             &registry_name,
                             &description.text,
                             &t.input_schema.to_string(),
                         );
+                        let definition = registry_definitions
+                            .get(&registry_name)
+                            .unwrap_or(&live_definition);
                         let listed = enabled && listed_names.contains(&registry_name);
                         let findable = enabled && findable_names.contains(&registry_name);
                         json!({
@@ -5412,7 +5426,7 @@ impl Daemon {
                             "enabled": enabled,
                             "listed_in_new_session_prefix": listed,
                             "reachable_via_find_tools": findable,
-                            "tokens": crate::storage::estimate_tokens(&def.to_string()),
+                            "tokens": crate::storage::estimate_tokens(&definition.to_string()),
                         })
                     })
                     .collect();
