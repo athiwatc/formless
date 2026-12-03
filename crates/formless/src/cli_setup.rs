@@ -156,7 +156,16 @@ where
         }
     }
 
-    cfg.provider.prices.extend(listed_prices);
+    for (model, price) in listed_prices {
+        if !cfg
+            .provider
+            .prices
+            .get(&model)
+            .is_some_and(|saved| saved.retrieved_at.is_none())
+        {
+            cfg.provider.prices.insert(model, price);
+        }
+    }
     writeln!(output, "Probing {}...", crate::table::cell_text(&model))?;
     let verdict = match probe(&cfg.provider, &api_key, &model) {
         Ok(verdict) if verdict.tool_calling => verdict,
@@ -551,5 +560,89 @@ mod tests {
         assert!(output.contains("A lower-cost utility model is available: cheap"));
         assert!(output
             .contains("compaction, approval summaries, skill distillation and prompt proposals"));
+    }
+
+    #[test]
+    fn setup_preserves_saved_manual_prices_when_utility_selection_is_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        let (paths, _cleanup) = ephemeral_paths(root.path(), "manual-prices");
+        let manual = config::ModelPrice {
+            input: 17.0,
+            output: 31.0,
+            cached_input: Some(8.0),
+            cache_write_input: None,
+            retrieved_at: None,
+        };
+        let mut saved = Config::default();
+        saved
+            .provider
+            .prices
+            .insert("manual-model".into(), manual.clone());
+        saved.save(&paths).unwrap();
+
+        let retrieved_at = chrono::Utc::now().to_rfc3339();
+        let listed_prices = std::collections::HashMap::from([
+            (
+                "main".into(),
+                config::ModelPrice {
+                    input: 10.0,
+                    output: 20.0,
+                    cached_input: None,
+                    cache_write_input: None,
+                    retrieved_at: Some(retrieved_at.clone()),
+                },
+            ),
+            (
+                "cheap".into(),
+                config::ModelPrice {
+                    input: 2.0,
+                    output: 4.0,
+                    cached_input: None,
+                    cache_write_input: None,
+                    retrieved_at: Some(retrieved_at.clone()),
+                },
+            ),
+            (
+                "manual-model".into(),
+                config::ModelPrice {
+                    input: 1.0,
+                    output: 2.0,
+                    cached_input: None,
+                    cache_write_input: None,
+                    retrieved_at: Some(retrieved_at),
+                },
+            ),
+        ]);
+        let mut input = io::Cursor::new(b"1\nprivate-setup-test-key\n1\n\n".to_vec());
+        let mut output = Vec::new();
+
+        run_with(
+            &paths,
+            &mut input,
+            &mut output,
+            prompt_line,
+            |_, _| {
+                Ok((
+                    vec!["main".into(), "cheap".into()],
+                    listed_prices.clone(),
+                ))
+            },
+            |_, _, model| {
+                assert_eq!(model, "main");
+                Ok(ProbeResult {
+                    models: vec!["main".into()],
+                    streaming: true,
+                    tool_calling: true,
+                    prompt_fallback: false,
+                })
+            },
+        )
+        .unwrap();
+
+        let cfg = Config::load_file_only(&paths).unwrap();
+        assert_eq!(cfg.provider.utility_model, None);
+        assert_eq!(cfg.provider.prices["manual-model"], manual);
+        assert!(cfg.provider.prices["main"].retrieved_at.is_some());
+        assert!(cfg.provider.prices["cheap"].retrieved_at.is_some());
     }
 }
