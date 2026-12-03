@@ -182,6 +182,7 @@ test('Canvas pane does not append absent optional children as literal null text'
     $: () => pane,
     h: node,
     uiFormat: value => String(value),
+    closeCanvas() {},
     canvasHistoryNotice: context.canvasHistoryNotice,
     canvasPreview() {},
   });
