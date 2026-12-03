@@ -151,6 +151,7 @@ pub enum Destination {
     Memory,
     Jobs,
     Goals,
+    SessionGoals,
     Metrics,
     Proposals,
     Settings,
@@ -164,7 +165,7 @@ pub enum Destination {
 
 impl Destination {
     /// Persistent navigation order, matching the TUI's view order.
-    pub const NAVIGATION: [Destination; 11] = [
+    pub const NAVIGATION: [Destination; 12] = [
         Destination::Chat,
         Destination::Sessions,
         Destination::Settings,
@@ -174,6 +175,7 @@ impl Destination {
         Destination::Memory,
         Destination::Jobs,
         Destination::Goals,
+        Destination::SessionGoals,
         Destination::Metrics,
         Destination::Proposals,
     ];
@@ -188,6 +190,7 @@ impl Destination {
             Destination::Memory => "Memory",
             Destination::Jobs => "Jobs",
             Destination::Goals => "Goals",
+            Destination::SessionGoals => "Session Goals",
             Destination::Metrics => "Metrics",
             Destination::Proposals => "Proposals",
             Destination::Settings => "Settings",
@@ -945,8 +948,8 @@ mod tests {
         let mut all = Destination::NAVIGATION.to_vec();
         all.push(Destination::Search);
         all.push(Destination::ProfileSearch);
-        assert_eq!(all.len(), 12);
-        assert_eq!(all.iter().collect::<HashSet<_>>().len(), 12);
+        assert_eq!(all.len(), 14);
+        assert_eq!(all.iter().collect::<HashSet<_>>().len(), 14);
         assert_eq!(
             Destination::NAVIGATION.map(Destination::label),
             [
@@ -958,6 +961,8 @@ mod tests {
                 "Skills",
                 "Memory",
                 "Jobs",
+                "Goals",
+                "Session Goals",
                 "Metrics",
                 "Proposals"
             ]

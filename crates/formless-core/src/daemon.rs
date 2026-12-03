@@ -21255,15 +21255,44 @@ mod internal_usage_tests {
     async fn compaction_daemon(
         _env: &crate::credential_env::EnvGuard,
         reply: Value,
-    ) -> (Arc<Daemon>, Arc<std::sync::atomic::AtomicUsize>, String) {
+    ) -> (
+        Arc<Daemon>,
+        Arc<std::sync::atomic::AtomicUsize>,
+        String,
+        Arc<StdMutex<Vec<Value>>>,
+    ) {
+        use axum::response::IntoResponse;
+
         let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let seen = calls.clone();
+        let requests = Arc::new(StdMutex::new(Vec::new()));
+        let captured = requests.clone();
         let app = axum::Router::new().route(
             "/chat/completions",
-            axum::routing::post(move || {
-                seen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            axum::routing::post(move |axum::Json(request): axum::Json<Value>| {
+                seen.fetch_add(1, Ordering::SeqCst);
+                captured.lock().unwrap().push(request.clone());
                 let reply = reply.clone();
-                async move { axum::Json(reply) }
+                async move {
+                    if request["stream"].as_bool().unwrap_or(false) {
+                        let content = reply["choices"][0]["message"]["content"]
+                            .as_str()
+                            .unwrap_or_default();
+                        let finish_reason = reply["choices"][0]["finish_reason"]
+                            .as_str()
+                            .unwrap_or("stop");
+                        let event = json!({
+                            "choices": [{
+                                "delta": {"content": content},
+                                "finish_reason": finish_reason
+                            }]
+                        });
+                        let body = format!("data: {event}\n\ndata: [DONE]\n\n");
+                        ([("content-type", "text/event-stream")], body).into_response()
+                    } else {
+                        axum::Json(reply).into_response()
+                    }
+                }
             }),
         );
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -21288,7 +21317,128 @@ mod internal_usage_tests {
         let sid = daemon
             .with_store(|st| Ok(st.create_session(None)?.id))
             .unwrap();
-        (daemon, calls, sid)
+        (daemon, calls, sid, requests)
+    }
+
+    fn projected_goal_block(content: &str) -> &str {
+        content
+            .split_once("Persistent shared Goals (exact stored data; resume without rewriting):\n")
+            .map(|(_, block)| block.trim())
+            .unwrap_or("")
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn daemon_compaction_preserves_the_exact_goal_projection() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let reply = json!({"choices": [{"message": {"content": "Synthetic conversation summary"}, "finish_reason": "stop"}]});
+        let (daemon, _, sid, _) = compaction_daemon(&_env, reply).await;
+        let (before, last) = daemon
+            .with_store(|st| {
+                st.apply_goal_schema_draft_for_test()?;
+                st.create_goal(
+                    &sid,
+                    "Synthetic exact Goal title",
+                    "Acceptance stays byte exact",
+                )?;
+                st.append_message(&sid, "user", "Synthetic transcript to compact")?;
+                let last = st
+                    .append_message(&sid, "assistant", "Synthetic response")?
+                    .seq;
+                let messages = st.list_messages(&sid)?;
+                let input = compaction_text(messages.iter());
+                anyhow::ensure!(
+                    !input.contains("Synthetic exact Goal title")
+                        && !input.contains("Acceptance stays byte exact"),
+                    "Goal projection leaked into transcript compaction input"
+                );
+                let (context, _, _) = ContextCache::default().build(
+                    st,
+                    &sid,
+                    "Synthetic system prompt",
+                    128_000,
+                    0.75,
+                )?;
+                Ok((context[0]["content"].as_str().unwrap().to_owned(), last))
+            })
+            .unwrap();
+        let block_before = projected_goal_block(&before).to_owned();
+        assert!(block_before.contains("Synthetic exact Goal title"));
+        assert!(block_before.contains("Acceptance stays byte exact"));
+
+        let cfg = daemon.config().unwrap();
+        let provider = daemon.provider(&cfg).await.unwrap();
+        daemon
+            .compact(&provider, &cfg, &sid, "m", 100_000, last, None)
+            .await
+            .unwrap();
+
+        let paths = daemon.paths.clone();
+        drop(daemon);
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let (after, checkpoint) = daemon
+            .with_store(|st| {
+                let (context, _, _) = ContextCache::default().build(
+                    st,
+                    &sid,
+                    "Synthetic system prompt",
+                    128_000,
+                    0.75,
+                )?;
+                Ok((
+                    context[0]["content"].as_str().unwrap().to_owned(),
+                    st.latest_checkpoint(&sid)?,
+                ))
+            })
+            .unwrap();
+        assert!(checkpoint.is_some());
+        assert_eq!(projected_goal_block(&after), block_before);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn scheduled_job_projects_its_linked_goal_into_the_first_run_request() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let reply = json!({"choices": [{"message": {"content": "Synthetic job response"}, "finish_reason": "stop"}]});
+        let (daemon, _, sid, requests) = compaction_daemon(&_env, reply).await;
+        let job = daemon
+            .with_store(|st| {
+                st.apply_goal_schema_draft_for_test()?;
+                let goal = st.create_goal(
+                    &sid,
+                    "Synthetic scheduled Goal",
+                    "Job run must retain these criteria",
+                )?;
+                let job = st.create_job(
+                    "Synthetic scheduled job prompt",
+                    Some(&sid),
+                    None,
+                    "2099-01-01T00:00:00Z",
+                    true,
+                    "user",
+                )?;
+                st.link_goal_job(&goal.id, &job.id)?;
+                Ok(job)
+            })
+            .unwrap();
+
+        let status = daemon.fire_job(&job, "schedule", 0).await.unwrap();
+        assert!(status.contains(&sid));
+        let run = daemon
+            .with_store(|st| Ok(st.job_runs(&job.id, 1)?.remove(0)))
+            .unwrap();
+        assert_eq!(run.session_id.as_deref(), Some(sid.as_str()));
+        let request = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                if let Some(request) = requests.lock().unwrap().first().cloned() {
+                    return request;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("scheduled job did not reach the mock provider");
+        let request = serde_json::to_string(&request).unwrap();
+        assert!(request.contains("Synthetic scheduled Goal"));
+        assert!(request.contains("Job run must retain these criteria"));
     }
 
     /// A summary cut off at the output limit, or empty, makes no
@@ -21300,7 +21450,7 @@ mod internal_usage_tests {
             json!({"choices": [{"message": {"content": "half a summ"}, "finish_reason": "length"}]}),
             json!({"choices": [{"message": {"content": "  "}, "finish_reason": "stop"}]}),
         ] {
-            let (daemon, _, sid) = compaction_daemon(&_env, reply).await;
+            let (daemon, _, sid, _) = compaction_daemon(&_env, reply).await;
             let last = daemon
                 .with_store(|st| {
                     st.append_message(&sid, "user", "hello")?;
@@ -21331,7 +21481,7 @@ mod internal_usage_tests {
         let _env = crate::credential_env::EnvGuard::isolated();
         let ok =
             json!({"choices": [{"message": {"content": "## Goal\nx"}, "finish_reason": "stop"}]});
-        let (daemon, calls, sid) = compaction_daemon(&_env, ok).await;
+        let (daemon, calls, sid, _) = compaction_daemon(&_env, ok).await;
         let last = daemon
             .with_store(|st| {
                 let mut last = 0;

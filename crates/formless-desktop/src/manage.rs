@@ -37,6 +37,10 @@ pub fn list_request(destination: Destination) -> Option<Request> {
             session_id: None,
             include_closed: false,
         },
+        Destination::SessionGoals => Request::ListGoals {
+            session_id: None,
+            include_closed: false,
+        },
         _ => return None,
     })
 }
@@ -269,7 +273,7 @@ pub(crate) fn projection(
                 },
             )
         }
-        Destination::Goals => {
+        Destination::Goals | Destination::SessionGoals => {
             let subtasks = value
                 .get("subtasks")
                 .and_then(Value::as_array)
@@ -280,17 +284,18 @@ pub(crate) fn projection(
                 .any(|subtask| subtask.get("status").and_then(Value::as_str) == Some("blocked"));
             let now = chrono::Utc::now();
             let overdue = subtasks.iter().any(|subtask| {
-                subtask
-                    .get("due_at")
-                    .and_then(Value::as_str)
-                    .is_some_and(|due| {
-                        chrono::DateTime::parse_from_rfc3339(due)
-                            .map(|date| date.with_timezone(&chrono::Utc) < now)
-                            .unwrap_or_else(|_| {
-                                chrono::NaiveDate::parse_from_str(due, "%Y-%m-%d")
-                                    .is_ok_and(|date| date < now.date_naive())
-                            })
-                    })
+                subtask.get("status").and_then(Value::as_str) != Some("done")
+                    && subtask
+                        .get("due_at")
+                        .and_then(Value::as_str)
+                        .is_some_and(|due| {
+                            chrono::DateTime::parse_from_rfc3339(due)
+                                .map(|date| date.with_timezone(&chrono::Utc) < now)
+                                .unwrap_or_else(|_| {
+                                    chrono::NaiveDate::parse_from_str(due, "%Y-%m-%d")
+                                        .is_ok_and(|date| date < now.date_naive())
+                                })
+                        })
             });
             actions.push(action(
                 "Close",
@@ -452,6 +457,18 @@ mod tests {
             Request::ManageGoal { action, goal_id: Some(id), .. }
                 if action == "close" && id == "goal-1"
         ));
+    }
+
+    #[test]
+    fn completed_overdue_subtasks_are_not_reported_as_overdue() {
+        let value = json!({
+            "id":"goal-1",
+            "title":"Release",
+            "subtasks":[{"status":"done","due_at":"2000-01-01"}]
+        });
+        let (_, status, _) = projection(Destination::Goals, &value).unwrap();
+        assert_eq!(status.as_deref(), Some("open"));
+        assert!(list_request(Destination::SessionGoals).is_some());
     }
 
     #[test]

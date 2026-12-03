@@ -327,7 +327,7 @@ fn invocation_served_models_are_exposed_in_tool_detail() {
 
 #[cfg(test)]
 #[test]
-fn upgrade_paths_from_v80_v81_v82_and_v84_reach_draft_v85_and_preserve_data() {
+fn draft_goal_schema_fits_disposable_combined_upgrades_without_renumbering() {
     let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
     std::fs::create_dir_all(&dir).unwrap();
     for start_version in [80i64, 81, 82, 84] {
@@ -387,7 +387,7 @@ fn upgrade_paths_from_v80_v81_v82_and_v84_reach_draft_v85_and_preserve_data() {
         assert!(has_col("jobs", "source_session_id"));
         assert!(has_col("invocations", "served_models"));
         assert!(has_col("subagents", "served_model"));
-        goal_storage::migrate_v85(&store.conn).unwrap();
+        goal_storage::create_goal_schema_draft(&store.conn).unwrap();
         for table in ["goals", "goal_sessions", "goal_jobs", "goal_subtasks"] {
             let exists: bool = store
                 .conn
@@ -397,14 +397,13 @@ fn upgrade_paths_from_v80_v81_v82_and_v84_reach_draft_v85_and_preserve_data() {
                     |row| row.get(0),
                 )
                 .unwrap();
-            assert!(exists, "draft v85 table {table} from v{start_version}");
+            assert!(exists, "draft Goal table {table} from v{start_version}");
         }
-        store.conn.execute_batch("PRAGMA user_version=85;").unwrap();
         let draft_version: i64 = store
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(draft_version, 85, "draft v85 from v{start_version}");
+        assert_eq!(draft_version, SCHEMA_VERSION, "draft from v{start_version}");
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -9344,6 +9343,13 @@ mod plan_context;
 
 #[path = "goal_storage.rs"]
 mod goal_storage;
+
+#[cfg(test)]
+impl Store {
+    pub(crate) fn apply_goal_schema_draft_for_test(&self) -> Result<()> {
+        goal_storage::create_goal_schema_draft(&self.conn)
+    }
+}
 
 #[path = "goal_context.rs"]
 mod goal_context;

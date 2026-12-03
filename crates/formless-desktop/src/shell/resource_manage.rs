@@ -27,7 +27,7 @@ pub(super) fn secondary(destination: Destination, row: &crate::pages::Row) -> Op
                 text("next_run")
             }
         ),
-        Destination::Goals => format!(
+        Destination::Goals | Destination::SessionGoals => format!(
             "{} · {} subtasks",
             value
                 .get("acceptance_criteria")

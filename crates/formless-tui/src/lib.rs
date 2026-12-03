@@ -4735,17 +4735,20 @@ impl App {
                                     ));
                                 }
                                 for subtask in goal.subtasks {
-                                    let overdue = subtask.due_at.as_deref().is_some_and(|due| {
-                                        chrono::DateTime::parse_from_rfc3339(due)
-                                            .map(|date| {
-                                                date.with_timezone(&chrono::Utc)
-                                                    < chrono::Utc::now()
-                                            })
-                                            .unwrap_or_else(|_| {
-                                                chrono::NaiveDate::parse_from_str(due, "%Y-%m-%d")
+                                    let overdue = subtask.status != "done"
+                                        && subtask.due_at.as_deref().is_some_and(|due| {
+                                            chrono::DateTime::parse_from_rfc3339(due)
+                                                .map(|date| {
+                                                    date.with_timezone(&chrono::Utc)
+                                                        < chrono::Utc::now()
+                                                })
+                                                .unwrap_or_else(|_| {
+                                                    chrono::NaiveDate::parse_from_str(
+                                                        due, "%Y-%m-%d",
+                                                    )
                                                     .is_ok_and(|date| date < today)
-                                            })
-                                    });
+                                                })
+                                        });
                                     self.notes.push(format!(
                                         "  - [{}{}] {}{}",
                                         subtask.status,

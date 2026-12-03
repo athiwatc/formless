@@ -4,7 +4,8 @@ use formless_protocol::{GoalInfo, GoalSubtaskInfo};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::collections::{HashMap, HashSet};
 
-pub(super) fn migrate_v85(conn: &Connection) -> Result<()> {
+#[cfg(test)]
+pub(super) fn create_goal_schema_draft(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS goals (
            id TEXT PRIMARY KEY,
@@ -82,11 +83,31 @@ fn validate_due_at(due_at: Option<&str>) -> Result<()> {
 }
 
 impl Store {
+    fn goal_schema_available(&self) -> Result<bool> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+             WHERE type='table' AND name IN ('goals','goal_sessions','goal_jobs','goal_subtasks')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count == 4)
+    }
+
+    fn require_goal_schema(&self) -> Result<()> {
+        if !self.goal_schema_available()? {
+            bail!("Persistent Goals are unavailable on this database until a merged migration is assigned and released");
+        }
+        Ok(())
+    }
+
     pub fn list_goals(
         &self,
         session_id: Option<&str>,
         include_closed: bool,
     ) -> Result<Vec<GoalInfo>> {
+        if !self.goal_schema_available()? {
+            return Ok(Vec::new());
+        }
         let mut stmt = self.conn.prepare_cached(
             "SELECT g.id,g.title,g.acceptance_criteria,g.status,g.created_at,g.updated_at
              FROM goals g
@@ -113,10 +134,23 @@ impl Store {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        rows.into_iter().map(|row| self.load_goal(row)).collect()
+        let current_topic = session_id.map(|id| self.goal_topic_scope(id)).transpose()?;
+        let mut goals = Vec::new();
+        for row in rows {
+            if let Some(current_topic) = current_topic.as_ref() {
+                if self.linked_goal_topic_scope(&row.0)?.as_ref() != Some(current_topic) {
+                    continue;
+                }
+            }
+            goals.push(self.load_goal(row)?);
+        }
+        Ok(goals)
     }
 
     pub fn get_goal(&self, id: &str) -> Result<Option<GoalInfo>> {
+        if !self.goal_schema_available()? {
+            return Ok(None);
+        }
         let row = self
             .conn
             .query_row(
@@ -197,24 +231,30 @@ impl Store {
     fn list_goal_links(&self, table: &str, column: &str, goal_id: &str) -> Result<Vec<String>> {
         let sql = format!("SELECT {column} FROM {table} WHERE goal_id=?1 ORDER BY {column}");
         let mut stmt = self.conn.prepare_cached(&sql)?;
-        Ok(stmt
+        let links = stmt
             .query_map(params![goal_id], |row| row.get(0))?
-            .collect::<rusqlite::Result<Vec<_>>>()?)
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(links)
     }
 
     fn goal_topic(&self, goal_id: &str) -> Result<HashSet<String>> {
+        self.linked_goal_topic_scope(goal_id)?
+            .context("Goal has no linked Session or its linked Sessions crossed Topic scopes")
+    }
+
+    fn linked_goal_topic_scope(&self, goal_id: &str) -> Result<Option<HashSet<String>>> {
         let session_ids = self.list_goal_links("goal_sessions", "session_id", goal_id)?;
         let mut expected: Option<HashSet<String>> = None;
         for session_id in session_ids {
             let topic = self.goal_topic_scope(&session_id)?;
             if let Some(known) = expected.as_ref() {
                 if known != &topic {
-                    bail!("Goal links cannot cross Topic boundaries");
+                    return Ok(None);
                 }
             }
             expected.get_or_insert(topic);
         }
-        expected.context("Goal has no linked Session")
+        Ok(expected)
     }
 
     fn goal_topic_scope(&self, session_id: &str) -> Result<HashSet<String>> {
@@ -222,9 +262,10 @@ impl Store {
             "SELECT id FROM topics WHERE topic_session_id=?1
              UNION SELECT topic_id FROM topic_attempts WHERE conversation_session_id=?1",
         )?;
-        Ok(stmt
+        let topics = stmt
             .query_map(params![session_id], |row| row.get(0))?
-            .collect::<rusqlite::Result<HashSet<_>>>()?)
+            .collect::<rusqlite::Result<HashSet<_>>>()?;
+        Ok(topics)
     }
 
     fn ensure_goal_session(&self, goal_id: &str, session_id: &str) -> Result<()> {
@@ -241,6 +282,10 @@ impl Store {
         if !linked {
             bail!("Goal is not explicitly linked to this Session");
         }
+        let current_topic = self.goal_topic_scope(session_id)?;
+        if self.linked_goal_topic_scope(goal_id)?.as_ref() != Some(&current_topic) {
+            bail!("Goal is not available from a Session in a different Topic scope");
+        }
         Ok(())
     }
 
@@ -250,6 +295,7 @@ impl Store {
         title: &str,
         acceptance_criteria: &str,
     ) -> Result<GoalInfo> {
+        self.require_goal_schema()?;
         valid_text("title", title)?;
         let created_at = now();
         let id = uuid::Uuid::new_v4().to_string();
@@ -286,6 +332,7 @@ impl Store {
         acceptance_criteria: Option<&str>,
         status: Option<&str>,
     ) -> Result<GoalInfo> {
+        self.require_goal_schema()?;
         if let Some(title) = title {
             valid_text("title", title)?;
         }
@@ -318,6 +365,7 @@ impl Store {
     }
 
     pub fn link_goal_session(&self, goal_id: &str, session_id: &str) -> Result<GoalInfo> {
+        self.require_goal_schema()?;
         self.transaction(|store| {
             if store.get_goal(goal_id)?.is_none() {
                 bail!("Goal not found");
@@ -354,6 +402,7 @@ impl Store {
     }
 
     pub fn link_goal_job(&self, goal_id: &str, job_id: &str) -> Result<GoalInfo> {
+        self.require_goal_schema()?;
         self.transaction(|store| {
             if store.get_goal(goal_id)?.is_none() {
                 bail!("Goal not found");
@@ -407,6 +456,7 @@ impl Store {
         dependencies: &[String],
         due_at: Option<&str>,
     ) -> Result<GoalInfo> {
+        self.require_goal_schema()?;
         valid_text("subtask title", title)?;
         validate_due_at(due_at)?;
         let id = uuid::Uuid::new_v4().to_string();
@@ -446,6 +496,7 @@ impl Store {
         invocation_id: Option<&str>,
         artifact_id: Option<&str>,
     ) -> Result<GoalInfo> {
+        self.require_goal_schema()?;
         if let Some(title) = title {
             valid_text("subtask title", title)?;
         }
@@ -664,10 +715,32 @@ impl Store {
 mod tests {
     use super::*;
     use crate::storage::ContextCache;
+    use std::path::{Path, PathBuf};
+
+    struct TestDirectory(PathBuf);
+
+    impl TestDirectory {
+        fn new() -> Self {
+            let path =
+                std::env::temp_dir().join(format!("formless-goals-{}", uuid::Uuid::new_v4()));
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn path(&self) -> &Path {
+            &self.0
+        }
+    }
+
+    impl Drop for TestDirectory {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
 
     fn store_at(path: &std::path::Path) -> Store {
         let store = Store::open(path).unwrap();
-        migrate_v85(&store.conn).unwrap();
+        create_goal_schema_draft(&store.conn).unwrap();
         store
     }
 
@@ -679,9 +752,21 @@ mod tests {
         context[0]["content"].as_str().unwrap().to_owned()
     }
 
+    fn goal_block(prompt: &str) -> &str {
+        prompt
+            .split_once("Persistent shared Goals (exact stored data; resume without rewriting):\n")
+            .map(|(_, block)| block.trim())
+            .unwrap_or("")
+    }
+
+    fn projected_goals(prompt: &str) -> serde_json::Value {
+        let frame: serde_json::Value = serde_json::from_str(goal_block(prompt)).unwrap();
+        serde_json::from_str(frame["content"].as_str().unwrap()).unwrap()
+    }
+
     #[test]
     fn linked_sessions_and_job_run_keep_exact_goals_after_restart_and_compaction() {
-        let directory = tempfile::tempdir().unwrap();
+        let directory = TestDirectory::new();
         let path = directory.path().join("goals.sqlite");
         let title = "  Persistent Goal λ  ";
         let criteria = "Exact acceptance bytes:\n  keep this line — ✓";
@@ -690,6 +775,7 @@ mod tests {
         let session_b;
         let job_session;
         let expected;
+        let mut blocks_before_compaction = Vec::new();
         {
             let store = store_at(&path);
             session_a = store.create_session(Some("synthetic A".into())).unwrap().id;
@@ -699,9 +785,18 @@ mod tests {
                 .unwrap()
                 .id;
 
-            let goal = store.create_goal(&session_a, title, criteria).unwrap();
+            let goal = store
+                .create_goal(&session_a, "Initial synthetic Goal", "Initial criteria")
+                .unwrap();
             goal_id = goal.id.clone();
+            assert!(store
+                .list_goals(Some(&session_b), false)
+                .unwrap()
+                .is_empty());
             store.link_goal_session(&goal_id, &session_b).unwrap();
+            store
+                .update_goal(Some(&session_b), &goal_id, Some(title), None, None)
+                .unwrap();
             let first = store
                 .add_goal_subtask(Some(&session_a), &goal_id, "Verified result", &[], None)
                 .unwrap()
@@ -828,7 +923,6 @@ mod tests {
                     "user",
                 )
                 .unwrap();
-            store.link_goal_job(&goal_id, &job.id).unwrap();
             store
                 .job_run_start(
                     &job.id,
@@ -837,6 +931,14 @@ mod tests {
                     "running",
                     "synthetic",
                 )
+                .unwrap();
+            assert!(store
+                .list_goals(Some(&job_session), false)
+                .unwrap()
+                .is_empty());
+            store.link_goal_job(&goal_id, &job.id).unwrap();
+            store
+                .update_goal(Some(&job_session), &goal_id, None, Some(criteria), None)
                 .unwrap();
             assert!(!store
                 .list_goals(Some(&session_b), false)
@@ -849,6 +951,12 @@ mod tests {
                 .any(|goal| goal.id == goal_id));
 
             for session_id in [&session_a, &session_b, &job_session] {
+                let before = context_for(&store, session_id);
+                let before_block = goal_block(&before).to_owned();
+                let before_goals = projected_goals(&before);
+                assert_eq!(before_goals.as_array().unwrap().len(), 1);
+                assert_eq!(before_goals[0]["acceptance_criteria"], criteria);
+                assert_eq!(before_goals[0]["title"], title);
                 let message = store
                     .append_message(session_id, "user", "Synthetic pre-compaction transcript")
                     .unwrap();
@@ -859,8 +967,9 @@ mod tests {
                 store
                     .save_checkpoint(session_id, "Synthetic compacted summary", message.seq)
                     .unwrap();
-                assert!(context_for(&store, session_id).contains(title));
-                assert!(context_for(&store, session_id).contains(criteria));
+                let after = context_for(&store, session_id);
+                assert_eq!(goal_block(&after), before_block);
+                blocks_before_compaction.push(before_block);
             }
             expected = store.get_goal(&goal_id).unwrap().unwrap();
             let cleared = expected
@@ -887,14 +996,21 @@ mod tests {
         let resumed = store.get_goal(&goal_id).unwrap().unwrap();
         assert_eq!(resumed, expected);
         let expected_bytes = serde_json::to_string(&expected).unwrap();
-        for session_id in [&session_a, &session_b, &job_session] {
+        for (index, session_id) in [&session_a, &session_b, &job_session]
+            .into_iter()
+            .enumerate()
+        {
             assert_eq!(
                 serde_json::to_string(&store.list_goals(Some(session_id), false).unwrap()[0])
                     .unwrap(),
                 expected_bytes
             );
             let context = context_for(&store, session_id);
-            assert!(context.contains(&expected_bytes));
+            assert_eq!(
+                projected_goals(&context)[0],
+                serde_json::to_value(&expected).unwrap()
+            );
+            assert_eq!(goal_block(&context), blocks_before_compaction[index]);
         }
         let mut cache = ContextCache::default();
         let (before_close, _, _) = cache
@@ -915,7 +1031,7 @@ mod tests {
     #[test]
     fn goal_links_cannot_cross_topic_scopes() {
         let store = Store::open_in_memory().unwrap();
-        migrate_v85(&store.conn).unwrap();
+        create_goal_schema_draft(&store.conn).unwrap();
         let topic_a = store.create_session(Some("topic A".into())).unwrap();
         let topic_b = store.create_session(Some("topic B".into())).unwrap();
         for (id, session) in [("topic-a", &topic_a.id), ("topic-b", &topic_b.id)] {
@@ -958,5 +1074,109 @@ mod tests {
             )
             .unwrap();
         assert!(store.link_goal_job(&goal.id, &same_topic_job.id).is_ok());
+        store
+            .conn
+            .execute(
+                "UPDATE jobs SET session_id=?2 WHERE id=?1",
+                params![same_topic_job.id, topic_b.id],
+            )
+            .unwrap();
+        assert!(store
+            .list_goals(Some(&topic_b.id), false)
+            .unwrap()
+            .is_empty());
+        assert!(store
+            .update_goal(
+                Some(&topic_b.id),
+                &goal.id,
+                Some("must not cross"),
+                None,
+                None
+            )
+            .is_err());
+
+        let linked = store
+            .create_session(Some("linked before move".into()))
+            .unwrap();
+        let moved = store
+            .create_session(Some("moved into Topic".into()))
+            .unwrap();
+        let moved_goal = store.create_goal(&linked.id, "Session move", "").unwrap();
+        store.link_goal_session(&moved_goal.id, &moved.id).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO topics(id,name,workspace_kind,source_session_id,topic_session_id,status,created_at,updated_at)
+                 VALUES('topic-moved','moved','directory',?1,?1,'running',?2,?2)",
+                params![moved.id, now()],
+            )
+            .unwrap();
+        assert!(store.list_goals(Some(&moved.id), false).unwrap().is_empty());
+        assert!(store
+            .update_goal(
+                Some(&moved.id),
+                &moved_goal.id,
+                Some("must not cross"),
+                None,
+                None
+            )
+            .is_err());
+
+        let attempt_session = store
+            .create_session(Some("topic attempt conversation".into()))
+            .unwrap();
+        let timestamp = now();
+        store
+            .conn
+            .execute(
+                "INSERT INTO topic_features(id,topic_id,source_message_id,source_seq,request,status,created_at,updated_at)
+                 VALUES('feature-attempt','topic-a','source-message',1,'synthetic feature','open',?1,?1)",
+                params![timestamp],
+            )
+            .unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO topic_attempts(id,topic_id,feature_id,step_title,access,harness_kind,inputs,outputs,status,conversation_session_id,capability_hash,created_at,updated_at)
+                 VALUES('attempt-topic-a','topic-a','feature-attempt','synthetic step','read','test','[]','[]','running',?1,'hash',?2,?2)",
+                params![attempt_session.id, timestamp],
+            )
+            .unwrap();
+        let attempt_goal = store
+            .create_goal(&topic_a.id, "Topic-attempt Goal", "")
+            .unwrap();
+        store
+            .link_goal_session(&attempt_goal.id, &attempt_session.id)
+            .unwrap();
+        assert!(store
+            .list_goals(Some(&attempt_session.id), false)
+            .unwrap()
+            .iter()
+            .any(|listed| listed.id == attempt_goal.id));
+    }
+
+    #[test]
+    fn old_schema_keeps_context_readable_and_reports_goal_mutations_unavailable() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(Some("old-schema".into())).unwrap();
+        assert!(store.list_goals(None, false).unwrap().is_empty());
+        assert!(store.get_goal("not-created").unwrap().is_none());
+        let (context, _, _) = crate::storage::build_context(
+            &store,
+            &session.id,
+            "synthetic system prompt",
+            128_000,
+            0.75,
+        )
+        .unwrap();
+        assert!(!context[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Persistent shared Goals"));
+        let error = store
+            .create_goal(&session.id, "unavailable", "")
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("Persistent Goals are unavailable"));
     }
 }

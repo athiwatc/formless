@@ -1,4 +1,4 @@
-use super::storage::Store;
+use crate::storage::Store;
 use anyhow::{bail, Context, Result};
 use serde_json::{json, Value};
 
@@ -119,4 +119,80 @@ pub(super) fn manage_goal(store: &Store, session_id: Option<&str>, args: &Value)
         _ => bail!("unsupported Goal action '{action}'"),
     };
     Ok(serde_json::to_value(result)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn builtin_goal_management_works_from_linked_session_and_job_run() {
+        let store = Store::open_in_memory().unwrap();
+        store.apply_goal_schema_draft_for_test().unwrap();
+        let session_a = store.create_session(Some("synthetic A".into())).unwrap();
+        let session_b = store.create_session(Some("synthetic B".into())).unwrap();
+        let job_session = store
+            .create_session(Some("synthetic job Run".into()))
+            .unwrap();
+        let created = manage_goal(
+            &store,
+            Some(&session_a.id),
+            &json!({"action":"create","title":"Initial","acceptance_criteria":"criteria"}),
+        )
+        .unwrap();
+        let goal_id = created["id"].as_str().unwrap().to_owned();
+        assert!(manage_goal(
+            &store,
+            Some(&session_b.id),
+            &json!({"action":"update","goal_id":goal_id.clone(),"title":"unlinked"})
+        )
+        .is_err());
+        manage_goal(
+            &store,
+            Some(&session_a.id),
+            &json!({"action":"link_session","goal_id":goal_id.clone(),"target_session_id":session_b.id.clone()}),
+        )
+        .unwrap();
+        manage_goal(
+            &store,
+            Some(&session_b.id),
+            &json!({"action":"update","goal_id":goal_id.clone(),"title":"Edited from B"}),
+        )
+        .unwrap();
+
+        let job = store
+            .create_job(
+                "synthetic scheduled prompt",
+                None,
+                None,
+                "2099-01-01T00:00:00Z",
+                true,
+                "user",
+            )
+            .unwrap();
+        store
+            .job_run_start(
+                &job.id,
+                Some(&job_session.id),
+                "scheduled",
+                "running",
+                "synthetic",
+            )
+            .unwrap();
+        manage_goal(
+            &store,
+            Some(&session_b.id),
+            &json!({"action":"link_job","goal_id":goal_id.clone(),"job_id":job.id.clone()}),
+        )
+        .unwrap();
+        manage_goal(
+            &store,
+            Some(&job_session.id),
+            &json!({"action":"update","goal_id":goal_id,"acceptance_criteria":"Edited from job Run"}),
+        )
+        .unwrap();
+        let listed = manage_goal(&store, Some(&job_session.id), &json!({"action":"list"})).unwrap();
+        assert_eq!(listed[0]["title"], "Edited from B");
+        assert_eq!(listed[0]["acceptance_criteria"], "Edited from job Run");
+    }
 }

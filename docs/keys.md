@@ -87,6 +87,8 @@ Type `/` in the TUI or the web composer; the same commands work in both (a few a
 | `/open path FILE[:LINE]` | open a file the chat mentions in $EDITOR |
 | `/copy [N \| code [N]]` | copy the last answer, the Nth message from the bottom, or a code block |
 | `/usage` | tokens and cost of this Session |
+| `/goals` | list open Goals linked to this Session (or globally when none is selected) |
+| `/goals all` | list all open Goals globally |
 | `/pager diagram [N]` | a Mermaid diagram at full size (←/→ scroll) |
 | `/open diagram [N]` | open a Mermaid diagram's source in mermaid.live |
 | `/pager code [N]` | open a code block unwrapped with line numbers (←/→ scroll) |
@@ -193,8 +195,6 @@ Type `/` in the TUI or the web composer; the same commands work in both (a few a
 | `/memory on ID` | use a memory again |
 | `/memory off ID` | stop using a memory |
 | `/memory used` | memories reportedly carried by the latest Run |
-| `/goals` | list open Goals linked to this Session (or globally when none is selected) |
-| `/goals all` | list all open Goals globally |
 | `/jobs [enable\|disable\|run\|history\|rm ID]` | list scheduled jobs, or act on one |
 | `/jobs enable ID` | enable (approve) a job |
 | `/jobs disable ID` | pause a job |

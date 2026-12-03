@@ -235,6 +235,14 @@ enum Cmd {
         #[arg(long)]
         json: bool,
     },
+    /// Read and manage durable shared Goals
+    #[command(
+        after_help = "Examples:\n  formless goals list\n  formless goals list --session SESSION_ID\n  formless goals create --session SESSION_ID \"Prepare the release\""
+    )]
+    Goals {
+        #[command(subcommand)]
+        action: GoalsAction,
+    },
     /// Load a file from `formless export-all` (adds; never overwrites)
     ImportAll {
         /// Path to a bundle produced by export-all
@@ -247,14 +255,6 @@ enum Cmd {
     Jobs {
         #[command(subcommand)]
         action: JobsAction,
-    },
-    /// Read and manage durable shared Goals
-    #[command(
-        after_help = "Examples:\n  formless goals list\n  formless goals list --session SESSION_ID\n  formless goals create --session SESSION_ID \"Prepare the release\""
-    )]
-    Goals {
-        #[command(subcommand)]
-        action: GoalsAction,
     },
     /// Show the daemon log (daemon.log and its rotated files)
     Logs {
@@ -1218,61 +1218,96 @@ enum JobsAction {
 enum GoalsAction {
     /// List open Goals globally or for one explicitly linked Session
     List {
+        /// Limit results to Goals linked to this Session
         #[arg(long)]
         session: Option<String>,
+        /// Include Goals that are closed
         #[arg(long)]
         include_closed: bool,
+        /// Print machine-readable JSON instead of human-readable output
         #[arg(long)]
         json: bool,
     },
     /// Create a Goal and link its creating Session
     Create {
+        /// Session that creates and owns this Goal
         #[arg(long)]
         session: String,
+        /// Goal title
         title: String,
+        /// Acceptance criteria stored with the Goal
         #[arg(long, default_value = "")]
         acceptance_criteria: String,
     },
     /// Edit Goal fields
     Update {
+        /// Goal ID
         id: String,
+        /// Replacement Goal title
         #[arg(long)]
         title: Option<String>,
+        /// Replacement acceptance criteria
         #[arg(long)]
         acceptance_criteria: Option<String>,
+        /// Goal status: open or closed
         #[arg(long, value_parser = ["open", "closed"])]
         status: Option<String>,
     },
     /// Archive a Goal from prompts
-    Close { id: String },
+    Close {
+        /// Goal ID
+        id: String,
+    },
     /// Explicitly link a Goal to another Session in the same Topic scope
-    LinkSession { id: String, session: String },
+    LinkSession {
+        /// Goal ID
+        id: String,
+        /// Session ID to link
+        session: String,
+    },
     /// Explicitly link a Goal to a scheduled Job
-    LinkJob { id: String, job: String },
+    LinkJob {
+        /// Goal ID
+        id: String,
+        /// Scheduled Job ID to link
+        job: String,
+    },
     /// Add a dependency-aware subtask
     AddSubtask {
+        /// Parent Goal ID
         id: String,
+        /// Subtask title
         title: String,
+        /// Comma-separated prerequisite subtask IDs
         #[arg(long, value_delimiter = ',')]
         dependencies: Vec<String>,
+        /// Optional due date in YYYY-MM-DD format
         #[arg(long)]
         due_at: Option<String>,
     },
     /// Edit a subtask, including its satisfying Run, Invocation, and artifact
     UpdateSubtask {
+        /// Subtask ID
         subtask_id: String,
+        /// Replacement subtask title
         #[arg(long)]
         title: Option<String>,
+        /// Subtask status: todo, doing, blocked, or done
         #[arg(long, value_parser = ["todo", "doing", "blocked", "done"])]
         status: Option<String>,
+        /// Replacement comma-separated prerequisite subtask IDs
         #[arg(long, value_delimiter = ',')]
         dependencies: Option<Vec<String>>,
+        /// Replacement due date in YYYY-MM-DD format, or an empty value to clear
         #[arg(long)]
         due_at: Option<String>,
+        /// Run that satisfied this subtask
         #[arg(long)]
         run_id: Option<String>,
+        /// Invocation that satisfied this subtask
         #[arg(long)]
         invocation_id: Option<String>,
+        /// Artifact produced for this subtask
         #[arg(long)]
         artifact_id: Option<String>,
     },
@@ -8090,7 +8125,8 @@ fn goals_cmd(paths: Paths, action: GoalsAction) -> Result<()> {
                     println!("  acceptance: {}", goal.acceptance_criteria);
                 }
                 for subtask in goal.subtasks {
-                    let overdue = subtask.due_at.as_deref().is_some_and(goal_subtask_overdue);
+                    let overdue = subtask.status != "done"
+                        && subtask.due_at.as_deref().is_some_and(goal_subtask_overdue);
                     println!(
                         "  - [{}{}] {}{}",
                         subtask.status,
