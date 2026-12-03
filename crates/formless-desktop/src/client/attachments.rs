@@ -7,7 +7,6 @@ use std::collections::VecDeque;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
-pub const MAX_FILE_BYTES: usize = 20 * 1024 * 1024;
 const MAX_IMAGE_DIMENSION: u32 = 16_384;
 const MAX_DECODE_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -21,58 +20,101 @@ pub fn clipboard_image_name(number: u64, mime: &str) -> String {
     format!("pasted-image-{number}.{extension}")
 }
 
-#[derive(Default)]
-struct ClipboardPng(Cursor<Vec<u8>>);
+struct ClipboardPng {
+    cursor: Cursor<Vec<u8>>,
+    max_bytes: u64,
+    exceeded: bool,
+}
+
+impl ClipboardPng {
+    fn new(max_bytes: u64) -> Self {
+        Self {
+            cursor: Cursor::new(Vec::new()),
+            max_bytes,
+            exceeded: false,
+        }
+    }
+}
 
 impl Write for ClipboardPng {
     fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-        if self.0.position().saturating_add(bytes.len() as u64) > MAX_FILE_BYTES as u64 {
+        if self.cursor.position().saturating_add(bytes.len() as u64) > self.max_bytes {
+            self.exceeded = true;
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidData,
-                "Clipboard PNG is larger than 20 MiB",
+                "clipboard PNG exceeds its advertised attachment budget",
             ));
         }
-        self.0.write(bytes)
+        self.cursor.write(bytes)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
-        self.0.flush()
+        self.cursor.flush()
     }
 }
 
 impl Seek for ClipboardPng {
     fn seek(&mut self, position: SeekFrom) -> std::io::Result<u64> {
-        self.0.seek(position)
+        self.cursor.seek(position)
     }
 }
 
-pub fn clipboard_bytes(bytes: &[u8], mime: &str) -> Result<(Vec<u8>, String), String> {
-    if bytes.len() > MAX_FILE_BYTES {
-        return Err("Cannot attach clipboard image: file is larger than 20 MiB".into());
+pub fn clipboard_bytes(
+    bytes: &[u8],
+    mime: &str,
+    limits: AttachmentLimits,
+    current_count: usize,
+    current_bytes: u64,
+) -> Result<(Vec<u8>, String), String> {
+    if limits.exceeds_budget(current_count, current_bytes, 1, 0) {
+        return Err(limits.budget_error());
+    }
+    if bytes.len() as u64 > limits.max_file_bytes {
+        return Err(format!(
+            "Cannot attach clipboard image: file is larger than {}",
+            size_limit(limits.max_file_bytes)
+        ));
     }
     if matches!(
         mime,
         "image/png" | "image/jpeg" | "image/gif" | "image/webp"
     ) {
+        if limits.exceeds_budget(current_count, current_bytes, 1, bytes.len() as u64) {
+            return Err(limits.budget_error());
+        }
         return Ok((bytes.to_vec(), mime.into()));
     }
+    let remaining = limits.max_total_bytes.saturating_sub(current_bytes);
+    let max_output_bytes = limits.max_file_bytes.min(remaining);
+    let output_error = if remaining <= limits.max_file_bytes {
+        limits.budget_error()
+    } else {
+        format!(
+            "Cannot attach clipboard image: file is larger than {}",
+            size_limit(limits.max_file_bytes)
+        )
+    };
     let format = image::guess_format(bytes)
         .map_err(|error| format!("Could not convert clipboard image to PNG: {error}"))?;
-    let convert = || -> Result<Vec<u8>, image::ImageError> {
+    let convert = || -> Result<Vec<u8>, String> {
         let mut reader = image::ImageReader::with_format(Cursor::new(bytes), format);
         let mut limits = image::Limits::default();
         limits.max_image_width = Some(MAX_IMAGE_DIMENSION);
         limits.max_image_height = Some(MAX_IMAGE_DIMENSION);
         limits.max_alloc = Some(MAX_DECODE_BYTES);
         reader.limits(limits);
-        let decoded = reader.decode()?;
-        let mut output = ClipboardPng::default();
-        decoded.write_to(&mut output, image::ImageFormat::Png)?;
-        Ok(output.0.into_inner())
+        let decoded = reader
+            .decode()
+            .map_err(|error| format!("Could not convert clipboard image to PNG: {error}"))?;
+        let mut output = ClipboardPng::new(max_output_bytes);
+        let encoded = decoded.write_to(&mut output, image::ImageFormat::Png);
+        if output.exceeded {
+            return Err(output_error.clone());
+        }
+        encoded.map_err(|error| format!("Could not convert clipboard image to PNG: {error}"))?;
+        Ok(output.cursor.into_inner())
     };
-    convert()
-        .map(|bytes| (bytes, "image/png".into()))
-        .map_err(|error| format!("Could not convert clipboard image to PNG: {error}"))
+    convert().map(|bytes| (bytes, "image/png".into()))
 }
 
 #[derive(Debug)]
@@ -134,11 +176,9 @@ struct File {
 }
 
 fn size_limit(max_bytes: u64) -> String {
-    if max_bytes == MAX_FILE_BYTES as u64 {
-        "20 MiB".into()
-    } else {
-        format!("{max_bytes} bytes")
-    }
+    usize::try_from(max_bytes)
+        .map(crate::memory::format_bytes)
+        .unwrap_or_else(|_| format!("{max_bytes} bytes"))
 }
 
 fn read_path(
@@ -158,7 +198,7 @@ fn read_path(
             path.display()
         ));
     }
-    let max_file_bytes = limits.max_file_bytes.min(MAX_FILE_BYTES as u64);
+    let max_file_bytes = limits.max_file_bytes;
     if metadata.len() > max_file_bytes {
         return Err(format!(
             "Cannot attach {}: file is larger than {}",
@@ -193,7 +233,7 @@ fn read_path(
     let mut bytes = Vec::new();
     let remaining = limits.max_total_bytes.saturating_sub(current_bytes);
     let read_limit = max_file_bytes.min(remaining);
-    file.take(read_limit + 1)
+    file.take(read_limit.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
     if bytes.len() as u64 > max_file_bytes {
@@ -223,6 +263,12 @@ enum Source {
     Bytes(File),
 }
 #[derive(Debug)]
+struct ClipboardInput {
+    number: u64,
+    bytes: Vec<u8>,
+    mime: String,
+}
+#[derive(Debug)]
 enum Phase {
     Preflight,
     Begin,
@@ -236,6 +282,7 @@ enum Phase {
 pub(super) struct Work {
     outcome: Outcome,
     sources: VecDeque<Source>,
+    clipboard: Option<ClipboardInput>,
     file: Option<File>,
     phase: Phase,
     limits: Option<AttachmentLimits>,
@@ -252,6 +299,9 @@ pub(super) struct ClipboardJob {
     number: u64,
     bytes: Vec<u8>,
     mime: String,
+    limits: AttachmentLimits,
+    current_count: usize,
+    current_bytes: u64,
 }
 
 pub(super) struct ConvertedClipboard {
@@ -266,9 +316,22 @@ impl ClipboardJob {
 
     fn convert_with(
         self,
-        convert: impl FnOnce(&[u8], &str) -> Result<(Vec<u8>, String), String>,
+        convert: impl FnOnce(
+            &[u8],
+            &str,
+            AttachmentLimits,
+            usize,
+            u64,
+        ) -> Result<(Vec<u8>, String), String>,
     ) -> ConvertedClipboard {
-        let file = convert(&self.bytes, &self.mime).map(|(bytes, mime)| File {
+        let file = convert(
+            &self.bytes,
+            &self.mime,
+            self.limits,
+            self.current_count,
+            self.current_bytes,
+        )
+        .map(|(bytes, mime)| File {
             name: clipboard_image_name(self.number, &mime),
             bytes,
             mime: Some(mime),
@@ -292,6 +355,7 @@ impl Engine {
                 pending: Err("Pending attachments were not refreshed".into()),
             },
             sources: VecDeque::new(),
+            clipboard: None,
             file: None,
             phase: Phase::Refresh,
             limits: None,
@@ -328,13 +392,11 @@ impl Engine {
                 bytes,
                 mime,
             } => {
-                self.attachment_conversions.push_back(ClipboardJob {
-                    work,
+                work.clipboard = Some(ClipboardInput {
                     number,
                     bytes,
                     mime,
                 });
-                return;
             }
             Intake::Detach { id } => {
                 work.phase = Phase::Detach;
@@ -364,11 +426,11 @@ impl Engine {
             Ok(file) => work.sources.push_back(Source::Bytes(file)),
             Err(error) => work.outcome.errors.push(error),
         }
-        self.preflight_attachments(work);
+        self.next_attachment(work);
     }
 
     fn preflight_attachments(&mut self, mut work: Box<Work>) {
-        if work.sources.is_empty() {
+        if work.sources.is_empty() && work.clipboard.is_none() {
             self.next_attachment(work);
             return;
         }
@@ -406,8 +468,7 @@ impl Engine {
                             work.current_bytes,
                             1,
                             file.bytes.len() as u64,
-                        ) && file.bytes.len() as u64
-                            <= limits.max_file_bytes.min(MAX_FILE_BYTES as u64) =>
+                        ) && file.bytes.len() as u64 <= limits.max_file_bytes =>
                     {
                         Ok(file)
                     }
@@ -424,7 +485,7 @@ impl Engine {
                     Some(limits) => Err(format!(
                         "{} is larger than {}",
                         file.name,
-                        size_limit(limits.max_file_bytes.min(MAX_FILE_BYTES as u64))
+                        size_limit(limits.max_file_bytes)
                     )),
                     None => Err(
                         "Attachment budget is unavailable; update the daemon or use Formless TUI."
@@ -433,7 +494,7 @@ impl Engine {
                 },
             };
             match file {
-                Ok(file) if file.bytes.len() <= MAX_FILE_BYTES => {
+                Ok(file) => {
                     let request = Request::AttachBegin {
                         session_id: work.outcome.session_id.clone(),
                         name: file.name.clone(),
@@ -447,10 +508,6 @@ impl Engine {
                     self.request(request, Pending::Attachment(work));
                     return;
                 }
-                Ok(file) => work
-                    .outcome
-                    .errors
-                    .push(format!("{} is larger than 20 MiB", file.name)),
                 Err(error) => work.outcome.errors.push(error),
             }
         }
@@ -471,7 +528,7 @@ impl Engine {
                 upload_id: work.upload.clone(),
             }
         } else {
-            let end = (work.offset + work.chunk).min(file.bytes.len());
+            let end = work.offset.saturating_add(work.chunk).min(file.bytes.len());
             let data_b64 =
                 base64::engine::general_purpose::STANDARD.encode(&file.bytes[work.offset..end]);
             work.offset = end;
@@ -512,10 +569,37 @@ impl Engine {
                     work.current_count = report.rows.len();
                     work.current_bytes = current_bytes;
                     work.outcome.pending = Ok(report);
+                    if let Some(clipboard) = work.clipboard.take() {
+                        if limits.exceeds_budget(work.current_count, current_bytes, 1, 0) {
+                            work.outcome.errors.push(limits.budget_error());
+                            self.next_attachment(work);
+                            return;
+                        }
+                        if clipboard.bytes.len() as u64 > limits.max_file_bytes {
+                            work.outcome.errors.push(format!(
+                                "Cannot attach clipboard image: file is larger than {}",
+                                size_limit(limits.max_file_bytes)
+                            ));
+                            self.next_attachment(work);
+                            return;
+                        }
+                        let current_count = work.current_count;
+                        self.attachment_conversions.push_back(ClipboardJob {
+                            work,
+                            number: clipboard.number,
+                            bytes: clipboard.bytes,
+                            mime: clipboard.mime,
+                            limits,
+                            current_count,
+                            current_bytes,
+                        });
+                        return;
+                    }
                 }
                 Err(error) => {
                     work.outcome.errors.push(error);
                     work.sources.clear();
+                    work.clipboard = None;
                 }
             }
             self.next_attachment(work);
@@ -547,7 +631,7 @@ impl Engine {
                     work.chunk = value["chunk_bytes"]
                         .as_u64()
                         .and_then(|n| usize::try_from(n).ok())
-                        .filter(|n| *n > 0 && *n <= MAX_FILE_BYTES)
+                        .filter(|n| *n > 0)
                         .ok_or("Invalid upload chunk size")?;
                     if value["max_bytes"]
                         .as_u64()
@@ -626,13 +710,15 @@ mod tests {
     #[tokio::test]
     async fn daemon_replies_are_processed_while_clipboard_conversion_is_pending() {
         let mut e = engine(Intake::Refresh);
-        let operation = Operation::clipboard_image(
+        let clipboard_operation = Operation::clipboard_image(
             "chosen".into(),
             1,
             solid_tiff(128, 128),
             "image/tiff".into(),
         );
-        e.command(Command::StageAttachments(operation));
+        e.command(Command::StageAttachments(clipboard_operation));
+        assert!(refreshed(&mut e).pending.unwrap().rows.is_empty());
+        preflight(&mut e, default_limits(), Vec::new());
         let job = e
             .attachment_conversions
             .pop_front()
@@ -640,22 +726,22 @@ mod tests {
         let (entered, started) = tokio::sync::oneshot::channel();
         let (release, wait) = std::sync::mpsc::channel();
         let worker = tokio::task::spawn_blocking(move || {
-            job.convert_with(|bytes, mime| {
+            job.convert_with(|bytes, mime, limits, count, total| {
                 entered.send(()).unwrap();
                 wait.recv_timeout(std::time::Duration::from_secs(10))
                     .unwrap();
-                clipboard_bytes(bytes, mime)
+                clipboard_bytes(bytes, mime, limits, count, total)
             })
         });
         started.await.unwrap();
         assert!(!worker.is_finished());
+        e.command(Command::StageAttachments(operation(Intake::Refresh)));
         assert!(refreshed(&mut e).pending.unwrap().rows.is_empty());
         assert!(e.outgoing.is_empty());
         assert!(!worker.is_finished());
         e.active = Some("another-session".into());
         release.send(()).unwrap();
         e.complete_clipboard_conversion(worker.await.unwrap());
-        preflight(&mut e, default_limits(), Vec::new());
         assert!(
             matches!(&e.outgoing.front().unwrap().request, Request::AttachBegin { session_id, name, mime: Some(mime), .. } if session_id == "chosen" && name == "pasted-image-1.png" && mime == "image/png")
         );
@@ -672,6 +758,7 @@ mod tests {
                 vec![],
                 "image/png".into(),
             )));
+            preflight(&mut e, default_limits(), Vec::new());
             let converted = e.attachment_conversions.pop_front().unwrap().convert();
             match stale_owner {
                 0 => e.connection += 1,
@@ -694,8 +781,9 @@ mod tests {
         );
         let mut e = engine(operation.intake);
         preflight(&mut e, default_limits(), Vec::new());
+        convert_clipboard(&mut e);
         assert!(
-            matches!(reply(&mut e, Ok(json!({"upload_id":"upload", "chunk_bytes":MAX_FILE_BYTES, "max_bytes":MAX_FILE_BYTES}))), Request::AttachBegin { name, mime: Some(mime), .. } if name == "pasted-image-4.png" && mime == "image/png")
+            matches!(reply(&mut e, Ok(json!({"upload_id":"upload", "chunk_bytes":1024, "max_bytes":default_limits().max_file_bytes}))), Request::AttachBegin { name, mime: Some(mime), .. } if name == "pasted-image-4.png" && mime == "image/png")
         );
         let Request::AttachChunk { data_b64, .. } = reply(&mut e, Err("chunk rejected")) else {
             panic!("encoded PNG chunk");
@@ -716,6 +804,8 @@ mod tests {
             "image/tiff".into(),
         );
         let mut e = engine(operation.intake);
+        preflight(&mut e, default_limits(), Vec::new());
+        convert_clipboard(&mut e);
         assert!(refreshed(&mut e).errors[0].contains("convert clipboard image"));
     }
 
@@ -770,16 +860,17 @@ mod tests {
     #[test]
     fn compressed_4k_tiff_uses_separate_decode_and_upload_limits() {
         let tiff = solid_tiff(4096, 4096);
-        assert!(tiff.len() < MAX_FILE_BYTES);
+        let limits = limits(10, 4 * 1024 * 1024, 1024 * 1024, 64 * 1024);
+        assert!(tiff.len() as u64 <= limits.max_file_bytes);
         let dimensions = image::ImageReader::new(Cursor::new(&tiff))
             .with_guessed_format()
             .unwrap()
             .into_dimensions()
             .unwrap();
-        assert!(u64::from(dimensions.0) * u64::from(dimensions.1) * 3 > MAX_FILE_BYTES as u64);
-        let (png, mime) = clipboard_bytes(&tiff, "image/tiff").unwrap();
+        assert!(u64::from(dimensions.0) * u64::from(dimensions.1) * 3 > limits.max_file_bytes);
+        let (png, mime) = clipboard_bytes(&tiff, "image/tiff", limits, 0, 0).unwrap();
         assert_eq!(mime, "image/png");
-        assert!(png.len() < MAX_FILE_BYTES);
+        assert!(png.len() as u64 <= limits.max_file_bytes);
         assert_eq!(
             image::ImageReader::new(Cursor::new(&png))
                 .with_guessed_format()
@@ -788,25 +879,38 @@ mod tests {
                 .unwrap(),
             (4096, 4096)
         );
-        assert!(clipboard_bytes(&solid_tiff(MAX_IMAGE_DIMENSION + 128, 1), "image/tiff").is_err());
+        assert!(clipboard_bytes(
+            &solid_tiff(MAX_IMAGE_DIMENSION + 128, 1),
+            "image/tiff",
+            limits,
+            0,
+            0
+        )
+        .is_err());
     }
 
     #[test]
-    fn clipboard_upload_limits_reject_input_and_encoded_output_over_twenty_mib() {
-        let oversized = vec![0; MAX_FILE_BYTES + 1];
-        for mime in ["image/png", "image/tiff"] {
-            assert!(clipboard_bytes(&oversized, mime)
-                .unwrap_err()
-                .contains("larger than 20 MiB"));
-        }
-        let mut png = ClipboardPng::default();
-        png.seek(SeekFrom::Start(MAX_FILE_BYTES as u64)).unwrap();
-        assert!(png
-            .write_all(&[0])
+    fn clipboard_output_respects_advertised_file_and_total_limits() {
+        let source = solid_tiff(128, 128);
+        let generous = limits(2, 1024 * 1024, 1024 * 1024, 1);
+        let (png, _) = clipboard_bytes(&source, "image/tiff", generous, 0, 0).unwrap();
+        let exact_total = limits(2, png.len() as u64, source.len() as u64, 1);
+        assert!(clipboard_bytes(&source, "image/tiff", exact_total, 0, 0).is_ok());
+        let too_small_total = limits(2, png.len() as u64 - 1, source.len() as u64, 1);
+        assert_eq!(
+            clipboard_bytes(&source, "image/tiff", too_small_total, 0, 0).unwrap_err(),
+            too_small_total.budget_error()
+        );
+
+        let file_limit = limits(2, 16, 8, 1);
+        assert!(clipboard_bytes(&[0; 9], "image/png", file_limit, 0, 0)
             .unwrap_err()
-            .to_string()
-            .contains("larger than 20 MiB"));
-        assert!(png.0.get_ref().is_empty());
+            .contains("8 bytes"));
+        let mut output = ClipboardPng::new(8);
+        output.seek(SeekFrom::Start(8)).unwrap();
+        assert!(output.write_all(&[0]).is_err());
+        assert!(output.exceeded);
+        assert!(output.cursor.get_ref().is_empty());
     }
 
     #[test]
@@ -817,7 +921,8 @@ mod tests {
             .write_to(&mut encoded, image::ImageFormat::Ico)
             .unwrap();
         for mime in ["image/ico", "image/x-icon", "image/vnd.microsoft.icon"] {
-            let (png, mime) = clipboard_bytes(encoded.get_ref(), mime).unwrap();
+            let (png, mime) =
+                clipboard_bytes(encoded.get_ref(), mime, default_limits(), 0, 0).unwrap();
             assert_eq!(mime, "image/png");
             assert_eq!(image::guess_format(&png).unwrap(), image::ImageFormat::Png);
             assert_eq!(
@@ -832,7 +937,7 @@ mod tests {
         let frames = b"encoded animation frames and metadata must not be decoded or flattened";
         for mime in ["image/gif", "image/webp"] {
             assert_eq!(
-                clipboard_bytes(frames, mime).unwrap(),
+                clipboard_bytes(frames, mime, default_limits(), 0, 0).unwrap(),
                 (frames.to_vec(), mime.into())
             );
         }
@@ -847,7 +952,8 @@ mod tests {
         ] {
             let mut encoded = Cursor::new(Vec::new());
             original.write_to(&mut encoded, format).unwrap();
-            let (png, mime) = clipboard_bytes(encoded.get_ref(), mime).unwrap();
+            let (png, mime) =
+                clipboard_bytes(encoded.get_ref(), mime, default_limits(), 0, 0).unwrap();
             assert_eq!(mime, "image/png");
             assert!(png.starts_with(b"\x89PNG"));
             assert_eq!(
@@ -857,14 +963,16 @@ mod tests {
         }
         for mime in ["image/png", "image/jpeg"] {
             assert_eq!(
-                clipboard_bytes(b"encoded", mime).unwrap(),
+                clipboard_bytes(b"encoded", mime, default_limits(), 0, 0).unwrap(),
                 (b"encoded".to_vec(), mime.into())
             );
         }
-        assert!(clipboard_bytes(b"broken", "image/tiff")
-            .unwrap_err()
-            .contains("convert clipboard image"));
-        assert!(clipboard_bytes(b"", "image/svg+xml").is_err());
+        assert!(
+            clipboard_bytes(b"broken", "image/tiff", default_limits(), 0, 0)
+                .unwrap_err()
+                .contains("convert clipboard image")
+        );
+        assert!(clipboard_bytes(b"", "image/svg+xml", default_limits(), 0, 0).is_err());
     }
     use crate::client::{Command, ServerMessage};
     use serde_json::json;
@@ -898,7 +1006,7 @@ mod tests {
         envelope.request
     }
     fn begin() -> Value {
-        json!({"upload_id":"upload", "chunk_bytes":3, "max_bytes":MAX_FILE_BYTES})
+        json!({"upload_id":"upload", "chunk_bytes":3, "max_bytes":default_limits().max_file_bytes})
     }
     fn begin_with_limit(max_file_bytes: u64) -> Value {
         json!({"upload_id":"upload", "chunk_bytes":128, "max_bytes":max_file_bytes})
@@ -917,7 +1025,7 @@ mod tests {
         }
     }
     fn default_limits() -> AttachmentLimits {
-        limits(10, 50 * 1024 * 1024, MAX_FILE_BYTES as u64, 8 * 1024 * 1024)
+        limits(10, 4 * 1024 * 1024, 1024 * 1024, 64 * 1024)
     }
     fn inventory(limits: AttachmentLimits, attachments: Vec<Value>) -> Value {
         json!({"session_id":"chosen", "attachments":attachments, "attachment_limits":limits})
@@ -930,6 +1038,11 @@ mod tests {
             reply(engine, Ok(inventory(limits, attachments))),
             Request::ListPendingAttachments { session_id } if session_id == "chosen"
         ));
+    }
+    fn convert_clipboard(engine: &mut Engine) {
+        while let Some(job) = engine.attachment_conversions.pop_front() {
+            engine.complete_clipboard_conversion(job.convert());
+        }
     }
     fn bytes(data: &[u8]) -> Intake {
         Intake::Bytes {
@@ -1012,7 +1125,9 @@ mod tests {
             } else if phase == "bad chunk" {
                 reply(
                     &mut e,
-                    Ok(json!({"upload_id":"upload","chunk_bytes":0,"max_bytes":MAX_FILE_BYTES})),
+                    Ok(
+                        json!({"upload_id":"upload","chunk_bytes":0,"max_bytes":default_limits().max_file_bytes}),
+                    ),
                 );
             } else {
                 reply(&mut e, Ok(begin()));
@@ -1159,6 +1274,7 @@ mod tests {
         let op = Operation::clipboard_image("chosen".into(), 2, vec![1], "image/webp".into());
         let mut e = engine(op.intake);
         preflight(&mut e, default_limits(), Vec::new());
+        convert_clipboard(&mut e);
         assert!(
             matches!(reply(&mut e,Err("no session")), Request::AttachBegin{name,mime:Some(mime),..} if name=="pasted-image-2.webp" && mime=="image/webp")
         );

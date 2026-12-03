@@ -176,8 +176,41 @@ impl Shell {
             ClipboardEntry::Image(image) => Some(image),
             _ => None,
         }) {
-            if image.bytes().len() > client::attachments::MAX_FILE_BYTES {
-                self.attachment_notice("Cannot attach clipboard image: file is larger than 20 MiB");
+            let Some(report) = self.attachments.pending.as_ref() else {
+                self.attachment_notice(
+                    "Attachment limits are unavailable; refresh pending attachments before pasting images.",
+                );
+                cx.notify();
+                return true;
+            };
+            let Some(limits) = report.attachment_limits() else {
+                self.attachment_notice(
+                    "Attachment limits are unavailable; refresh pending attachments before pasting images.",
+                );
+                cx.notify();
+                return true;
+            };
+            let Some(current_bytes) = report
+                .rows
+                .iter()
+                .try_fold(0u64, |total, row| total.checked_add(row.bytes))
+            else {
+                self.attachment_notice(limits.budget_error());
+                cx.notify();
+                return true;
+            };
+            if limits.exceeds_budget(report.rows.len(), current_bytes, 1, 0) {
+                self.attachment_notice(limits.budget_error());
+                cx.notify();
+                return true;
+            }
+            if image.bytes().len() as u64 > limits.max_file_bytes {
+                let limit = usize::try_from(limits.max_file_bytes)
+                    .map(crate::memory::format_bytes)
+                    .unwrap_or_else(|_| format!("{} bytes", limits.max_file_bytes));
+                self.attachment_notice(format!(
+                    "Cannot attach clipboard image: file is larger than {limit}"
+                ));
                 cx.notify();
                 return true;
             }

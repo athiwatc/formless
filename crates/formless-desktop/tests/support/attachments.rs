@@ -337,7 +337,7 @@ fn oversized_clipboard_images_are_rejected_before_copy_or_conversion(cx: &mut Te
     for format in [gpui_kit::ImageFormat::Png, gpui_kit::ImageFormat::Tiff] {
         cx.write_to_clipboard(ClipboardItem::new_image(&gpui_kit::Image::from_bytes(
             format,
-            vec![0; formless_desktop::client::attachments::MAX_FILE_BYTES + 1],
+            vec![0; 4097],
         )));
         step(cx, handle, |window, cx| window.press(&chord("v"), cx));
         cx.run_until_parked();
@@ -347,7 +347,7 @@ fn oversized_clipboard_images_are_rejected_before_copy_or_conversion(cx: &mut Te
                 .find("composer-notice")
                 .value()
                 .unwrap()
-                .contains("larger than 20 MiB"));
+                .contains("larger than 4.0 KiB"));
             assert!(queued(&shell, cx).is_empty());
             assert!(shell.read(cx).draft(cx).is_empty());
         });
@@ -464,7 +464,16 @@ fn complete(
     let (client, connection) = shell.read(cx).client_identity().unwrap();
     let pending = Report::decode(
         &operation.session_id,
-        json!({"session_id":operation.session_id,"attachments":files}),
+        json!({
+            "session_id":operation.session_id,
+            "attachments":files,
+            "attachment_limits": {
+                "max_count": 10,
+                "max_total_bytes": 16384,
+                "max_file_bytes": 4096,
+                "inline_image_bytes": 1024
+            }
+        }),
     )
     .unwrap();
     shell.update(cx, |shell, cx| {
