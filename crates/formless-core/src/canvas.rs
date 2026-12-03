@@ -41,27 +41,46 @@ struct UserSave {
     queue_followup: bool,
 }
 
-fn metadata(record: &CanvasArtifactRecord) -> Result<Metadata> {
-    serde_json::from_str(
-        record
-            .preview
-            .strip_prefix(MARKER)
-            .context("invalid Canvas artifact marker")?,
-    )
-    .context("invalid Canvas artifact metadata")
+fn metadata(record: &CanvasArtifactRecord) -> Option<Metadata> {
+    let metadata = serde_json::from_str::<Metadata>(record.preview.strip_prefix(MARKER)?).ok()?;
+    let path_extension = std::path::Path::new(&record.path)
+        .extension()
+        .and_then(|extension| extension.to_str())?;
+    let version_has_parent = if metadata.version == 1 {
+        metadata.parent_version_id.is_none()
+    } else {
+        metadata
+            .parent_version_id
+            .as_deref()
+            .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+    };
+    (uuid::Uuid::parse_str(&record.id).is_ok()
+        && uuid::Uuid::parse_str(&metadata.canvas_id).is_ok()
+        && metadata.version > 0
+        && version_has_parent
+        && metadata
+            .restored_from_version_id
+            .as_deref()
+            .is_none_or(|id| uuid::Uuid::parse_str(id).is_ok())
+        && matches!(metadata.author.as_str(), "agent" | "user")
+        && validate_name(&metadata.name).is_ok()
+        && validate_kind(&metadata.kind).is_ok()
+        && validate_language(metadata.language.as_deref()).is_ok()
+        && path_extension == extension(&metadata.kind))
+    .then_some(metadata)
 }
 
 fn records(store: &Store, session_id: &str) -> Result<Vec<Record>> {
-    store
+    Ok(store
         .canvas_artifacts(session_id)?
-        .iter()
-        .map(|artifact| {
-            Ok(Record {
-                artifact: artifact.clone(),
-                metadata: metadata(artifact)?,
+        .into_iter()
+        .filter_map(|artifact| {
+            Some(Record {
+                metadata: metadata(&artifact)?,
+                artifact,
             })
         })
-        .collect()
+        .collect())
 }
 
 fn version_info(record: &Record) -> CanvasVersionInfo {
@@ -545,6 +564,32 @@ mod tests {
         let meta: Value = serde_json::from_str(message.unwrap().meta.as_deref().unwrap()).unwrap();
         assert_eq!(meta["canvas_id"], first.canvas_id);
         assert_eq!(meta["canvas_version_id"], edited.version_id);
+    }
+
+    #[test]
+    fn canvas_listing_ignores_ordinary_and_malformed_canvas_previews() {
+        let (_directory, paths, store, session) = fixture();
+        let artifact_dir = paths.data_dir.join("artifacts");
+        let ordinary = artifact_dir.join(format!("skill-{}.txt", uuid::Uuid::new_v4()));
+        store
+            .save_artifact(
+                Some(&session),
+                &ordinary.to_string_lossy(),
+                "canvas:v1:harmless ordinary preview",
+                28,
+            )
+            .unwrap();
+        let malformed = artifact_dir.join(format!("canvas-{}.md", uuid::Uuid::new_v4()));
+        store
+            .save_artifact(
+                Some(&session),
+                &malformed.to_string_lossy(),
+                "canvas:v1:harmless malformed metadata",
+                31,
+            )
+            .unwrap();
+
+        assert_eq!(list(&store, &session).unwrap()["canvases"], json!([]));
     }
 
     #[test]

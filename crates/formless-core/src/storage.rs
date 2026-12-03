@@ -8515,7 +8515,7 @@ impl Store {
         let mut stmt = self.ps("SELECT id,path,preview,bytes,created_at FROM artifacts
              WHERE session_id=?1 AND preview LIKE 'canvas:v1:%'
              ORDER BY created_at,rowid")?;
-        let rows = stmt
+        let mut rows = stmt
             .query_map([session_id], |row| {
                 Ok(CanvasArtifactRecord {
                     id: row.get(0)?,
@@ -8526,6 +8526,27 @@ impl Store {
                 })
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.retain(|artifact| {
+            let path = std::path::Path::new(&artifact.path);
+            if self
+                .artifact_root
+                .as_deref()
+                .is_some_and(|root| path.parent() != Some(root))
+            {
+                return false;
+            }
+            let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            let Some(stem) = filename.strip_prefix("canvas-") else {
+                return false;
+            };
+            let Some((id, extension)) = stem.rsplit_once('.') else {
+                return false;
+            };
+            uuid::Uuid::parse_str(id).is_ok()
+                && matches!(extension, "md" | "html" | "mmd" | "csv" | "txt")
+        });
         Ok(rows)
     }
 
