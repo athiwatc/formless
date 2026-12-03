@@ -5379,26 +5379,62 @@ impl Daemon {
                 }
                 let conn = self.mcp.connection(&self.paths, &cfg.mcp, &name).await?;
                 let tools = conn.list_tools().await?;
+                let (listed_names, findable_names) = self.with_reader(|st| {
+                    let listed = toolreg::tool_definitions(st, None, cfg.tools.inline_limit)?
+                        .into_iter()
+                        .filter_map(|definition| {
+                            definition["function"]["name"].as_str().map(str::to_owned)
+                        })
+                        .collect::<std::collections::HashSet<_>>();
+                    let findable = toolreg::search_tools_with(st, "", usize::MAX, "keyword")?
+                        .into_iter()
+                        .map(|tool| tool.name)
+                        .collect::<std::collections::HashSet<_>>();
+                    Ok((listed, findable))
+                })?;
                 let list: Vec<Value> = tools
                     .iter()
                     .map(|t| {
-                        // What the tool costs in every request's tool list.
-                        let def = json!({"name": t.name, "description": t.description, "parameters": t.input_schema});
+                        let registry_name = crate::mcp::registry_name(&name, &t.name);
+                        let enabled = !server.disabled_tools.contains(&t.name);
+                        let description = crate::descriptions::screen(&t.description);
+                        let def = toolreg::registry_definition_with_input_schema(
+                            &registry_name,
+                            &description.text,
+                            &t.input_schema.to_string(),
+                        );
+                        let listed = enabled && listed_names.contains(&registry_name);
+                        let findable = enabled && findable_names.contains(&registry_name);
                         json!({
                             "name": t.name,
-                            "description": crate::descriptions::screen(&t.description).text,
-                            "description_review": crate::descriptions::screen(&t.description),
-                            "enabled": !server.disabled_tools.contains(&t.name),
-                            "tokens": def.to_string().len().div_ceil(4),
+                            "description": description.text,
+                            "description_review": description,
+                            "enabled": enabled,
+                            "listed_in_new_session_prefix": listed,
+                            "reachable_via_find_tools": findable,
+                            "tokens": crate::storage::estimate_tokens(&def.to_string()),
                         })
                     })
                     .collect();
                 let enabled_tokens: usize = list
                     .iter()
-                    .filter(|t| t["enabled"] == true)
+                    .filter(|t| t["listed_in_new_session_prefix"] == true)
                     .map(|t| t["tokens"].as_u64().unwrap_or(0) as usize)
                     .sum();
-                Ok(json!({"name": name, "tools": list, "enabled_tokens": enabled_tokens}))
+                let find_tools_tokens: usize = list
+                    .iter()
+                    .filter(|t| {
+                        t["reachable_via_find_tools"] == true
+                            && t["listed_in_new_session_prefix"] != true
+                    })
+                    .map(|t| t["tokens"].as_u64().unwrap_or(0) as usize)
+                    .sum();
+                Ok(json!({
+                    "name": name,
+                    "tools": list,
+                    "enabled_tokens": enabled_tokens,
+                    "find_tools_tokens": find_tools_tokens,
+                }))
             }
             Request::SetMcpToolEnabled {
                 name,
@@ -5422,11 +5458,41 @@ impl Daemon {
                     "mcp.tool_disable"
                 };
                 let _ = self.with_store(|st| st.audit("user", action, &format!("{name}: {tool}")));
-                let tools = self.sync_mcp_server(&cfg, &name).await;
+                let server_disabled = cfg
+                    .mcp
+                    .servers
+                    .get(&name)
+                    .is_none_or(|server| server.disabled);
+                let sync_result = self.sync_mcp_server(&cfg, &name).await;
+                let sync_pending = server_disabled || sync_result.is_err();
                 self.mcp
-                    .set_error(&name, tools.as_ref().err().map(|e| format!("{e:#}")));
+                    .set_error(&name, sync_result.as_ref().err().map(|e| format!("{e:#}")));
                 self.broadcast(Event::McpServersChanged);
-                Ok(json!({"name": name, "tool": tool, "enabled": enabled}))
+                let mut result = json!({"name": name, "tool": tool, "enabled": enabled});
+                if !enabled {
+                    let registry_name = crate::mcp::registry_name(&name, &tool);
+                    let affected_sessions = self.with_reader(|st| {
+                        let Some((info, _)) = st.get_tool_by_name(&registry_name)? else {
+                            return Ok(Vec::<Value>::new());
+                        };
+                        let mut sessions = Vec::new();
+                        for session in st.list_sessions()?.into_iter().filter(|s| !s.archived) {
+                            if let Some((_, definition)) =
+                                st.pinned_definition(&session.id, &info.id)?
+                            {
+                                sessions.push(json!({
+                                    "id": session.id,
+                                    "name": session.name,
+                                    "tokens": crate::storage::estimate_tokens(&definition),
+                                }));
+                            }
+                        }
+                        Ok(sessions)
+                    })?;
+                    result["sync_pending"] = json!(sync_pending);
+                    result["affected_sessions"] = json!(affected_sessions);
+                }
+                Ok(result)
             }
             Request::McpCatalog => {
                 let cfg = self.config()?;

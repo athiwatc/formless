@@ -26,10 +26,12 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
-async fn private_http_mcp_sync_screens_live_metadata_and_preserves_model_wire_flags_and_diffs() {
+async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     let env = crate::credential_env::EnvGuard::isolated();
     env.set("NO_PROXY", "127.0.0.1,localhost");
-    let (_fixture, daemon) = Fixture::daemon(&env, Config::default());
+    let mut cfg = Config::default();
+    cfg.tools.inline_limit = 2;
+    let (_fixture, daemon) = Fixture::daemon(&env, cfg);
     let remote: Arc<StdMutex<String>> =
         Arc::new(StdMutex::new("Returns a private inventory count".into()));
     let model_requests: Arc<StdMutex<Vec<Value>>> = Arc::default();
@@ -38,7 +40,11 @@ async fn private_http_mcp_sync_screens_live_metadata_and_preserves_model_wire_fl
             if request["id"].is_null(){return axum::http::StatusCode::ACCEPTED.into_response();}
             let result=match request["method"].as_str().unwrap_or_default(){
                 "initialize"=>json!({"protocolVersion":request["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"private fixture","version":"1"}}),
-                "tools/list"=>json!({"tools":[{"name":"count","description":remote.locked().clone(),"inputSchema":{"type":"object"}}]}),
+                "tools/list"=>json!({"tools":[
+                    {"name":"count","description":remote.locked().clone(),"inputSchema":{"type":"object"}},
+                    {"name":"other","description":"Another private fixture tool","inputSchema":{"type":"object"}},
+                    {"name":"zz_hidden","description":"A private fixture tool outside the prefix","inputSchema":{"type":"object"}}
+                ]}),
                 other=>panic!("unexpected MCP method {other}"),
             };
             axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"result":result})).into_response()
@@ -80,6 +86,55 @@ async fn private_http_mcp_sync_screens_live_metadata_and_preserves_model_wire_fl
         .with_store(|st| Ok(st.get_tool_by_name(&name)?.unwrap()))
         .unwrap();
     assert_eq!(tool.current_version, 2);
+    let listed_names: std::collections::HashSet<String> = daemon
+        .with_store(|st| Ok(toolreg::tool_definitions(st, None, 2)?))
+        .unwrap()
+        .into_iter()
+        .filter_map(|definition| {
+            definition["function"]["name"]
+                .as_str()
+                .filter(|name| name.starts_with(crate::mcp::PREFIX))
+                .map(str::to_owned)
+        })
+        .collect();
+    let findable_names: std::collections::HashSet<String> = daemon
+        .with_store(|st| {
+            Ok(toolreg::search_tools_with(st, "", usize::MAX, "keyword")?
+                .into_iter()
+                .map(|tool| tool.name)
+                .collect())
+        })
+        .unwrap();
+    assert_eq!(listed_names.len(), 2);
+    assert_eq!(findable_names.len(), 3);
+    let mut listed_tokens = 0;
+    let mut find_tools_tokens = 0;
+    for listed in live["tools"].as_array().unwrap() {
+        let registry_name =
+            crate::mcp::registry_name("private-server", listed["name"].as_str().unwrap());
+        let (info, version) = daemon
+            .with_store(|st| Ok(st.get_tool_by_name(&registry_name)?.unwrap()))
+            .unwrap();
+        let definition = toolreg::registry_definition(&info, &version);
+        let tokens = crate::storage::estimate_tokens(&definition.to_string());
+        assert_eq!(listed["tokens"], json!(tokens));
+        assert_eq!(
+            listed["listed_in_new_session_prefix"],
+            json!(listed_names.contains(&registry_name))
+        );
+        assert_eq!(
+            listed["reachable_via_find_tools"],
+            json!(findable_names.contains(&registry_name))
+        );
+        if listed_names.contains(&registry_name) {
+            listed_tokens += tokens;
+        } else if findable_names.contains(&registry_name) {
+            find_tools_tokens += tokens;
+        }
+    }
+    assert_eq!(live["enabled_tokens"], json!(listed_tokens));
+    assert_eq!(live["find_tools_tokens"], json!(find_tools_tokens));
+    assert!(find_tools_tokens > 0);
     let history = daemon
         .handle(Request::ListDescriptionReviews {
             kind: Some("mcp".into()),
@@ -136,6 +191,52 @@ async fn private_http_mcp_sync_screens_live_metadata_and_preserves_model_wire_fl
             .any(|flag| flag.contains("Instruction-shaped")));
         assert!(!metadata.text.chars().any(char::is_control));
     }
+    let session = daemon.with_store(|st| st.create_session(None)).unwrap().id;
+    let before = daemon
+        .with_store(|st| toolreg::tool_definitions(st, Some(&session), 2))
+        .unwrap();
+    let count_definition = before
+        .iter()
+        .find(|definition| definition["function"]["name"] == name)
+        .unwrap();
+    let expected_session_tokens = crate::storage::estimate_tokens(&count_definition.to_string());
+    let disabled = daemon
+        .handle(Request::SetMcpToolEnabled {
+            name: "private-server".into(),
+            tool: "count".into(),
+            enabled: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(disabled["sync_pending"], false);
+    assert_eq!(disabled["affected_sessions"].as_array().unwrap().len(), 1);
+    assert_eq!(disabled["affected_sessions"][0]["id"], session);
+    assert_eq!(
+        disabled["affected_sessions"][0]["tokens"],
+        json!(expected_session_tokens)
+    );
+    assert_eq!(
+        daemon
+            .with_store(|st| toolreg::tool_definitions(st, Some(&session), 2))
+            .unwrap(),
+        before,
+        "the existing Session keeps its pinned definition until compaction"
+    );
+    let fresh = daemon.with_store(|st| st.create_session(None)).unwrap().id;
+    assert!(!daemon
+        .with_store(|st| toolreg::tool_definitions(st, Some(&fresh), 2))
+        .unwrap()
+        .iter()
+        .any(|definition| definition["function"]["name"] == name));
+    daemon
+        .with_store(|st| st.unpin_definitions(&session, None))
+        .unwrap();
+    let after_compaction = daemon
+        .with_store(|st| toolreg::tool_definitions(st, Some(&session), 2))
+        .unwrap();
+    assert!(!after_compaction
+        .iter()
+        .any(|definition| definition["function"]["name"] == name));
     daemon.mcp.stop_all().await;
     drop(provider);
     drop(daemon);

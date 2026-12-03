@@ -3254,8 +3254,11 @@ pub enum Request {
         #[serde(default)]
         lines: Option<usize>,
     },
-    /// A server's tools with whether each is enabled and its approximate
-    /// token cost in the tool list (starts the server).
+    /// A server's tools with whether each is enabled, listed in a fresh
+    /// Session prefix, or reachable through `find_tools`, and its estimated
+    /// definition cost (starts the server). `enabled_tokens` counts only
+    /// listed definitions; `find_tools_tokens` counts reachable tools omitted
+    /// from that prefix.
     ListMcpTools {
         name: String,
     },

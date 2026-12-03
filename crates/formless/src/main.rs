@@ -8107,6 +8107,94 @@ fn memory_cmd(paths: Paths, action: MemoryAction) -> Result<()> {
     Ok(())
 }
 
+fn mcp_tool_access_label(tool: &Value) -> &'static str {
+    if tool["enabled"] != true {
+        "off"
+    } else if tool["listed_in_new_session_prefix"] == true {
+        "fresh Session"
+    } else if tool["reachable_via_find_tools"] == true {
+        "find_tools"
+    } else {
+        "unavailable"
+    }
+}
+
+fn mcp_tool_cost_summary(listing: &Value) -> String {
+    format!(
+        "Fresh Session MCP prefix: ~{} tokens; ~{} tokens are reachable via find_tools but not listed in that prefix.",
+        listing["enabled_tokens"], listing["find_tools_tokens"]
+    )
+}
+
+fn mcp_tool_disable_messages(result: &Value) -> Vec<String> {
+    let sync_pending = result["sync_pending"] == true;
+    let sessions = result["affected_sessions"].as_array();
+    let Some(sessions) = sessions.filter(|sessions| !sessions.is_empty()) else {
+        return vec![if sync_pending {
+            "No active Session listing was found; token savings and de-listing are pending a successful MCP server sync.".into()
+        } else {
+            "No active Session currently lists this Tool; new Sessions reflect the saving now."
+                .into()
+        }];
+    };
+    sessions
+        .iter()
+        .map(|session| {
+            let name = session["name"].as_str().unwrap_or("unnamed");
+            let id = session["id"].as_str().unwrap_or("unknown");
+            let tokens = session["tokens"].as_u64().unwrap_or(0);
+            if sync_pending {
+                format!(
+                    "Session '{name}' ({id}) keeps ~{tokens} tokens listed; its saving and de-listing apply at its next compaction after a successful server sync."
+                )
+            } else {
+                format!(
+                    "Session '{name}' ({id}) keeps ~{tokens} tokens listed until its next compaction; the saving and de-listing take effect then. New Sessions reflect the change now."
+                )
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod mcp_tool_listing_output_tests {
+    use super::*;
+
+    #[test]
+    fn output_distinguishes_prefix_tools_from_find_tools_and_delayed_savings() {
+        assert_eq!(
+            mcp_tool_access_label(&serde_json::json!({
+                "enabled": true,
+                "listed_in_new_session_prefix": true,
+                "reachable_via_find_tools": true,
+            })),
+            "fresh Session"
+        );
+        assert_eq!(
+            mcp_tool_access_label(&serde_json::json!({
+                "enabled": true,
+                "listed_in_new_session_prefix": false,
+                "reachable_via_find_tools": true,
+            })),
+            "find_tools"
+        );
+        assert_eq!(
+            mcp_tool_cost_summary(&serde_json::json!({
+                "enabled_tokens": 21,
+                "find_tools_tokens": 34,
+            })),
+            "Fresh Session MCP prefix: ~21 tokens; ~34 tokens are reachable via find_tools but not listed in that prefix."
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({
+                "sync_pending": false,
+                "affected_sessions": [{"id":"s1", "name":"Draft", "tokens":55}],
+            })),
+            ["Session 'Draft' (s1) keeps ~55 tokens listed until its next compaction; the saving and de-listing take effect then. New Sessions reflect the change now."]
+        );
+    }
+}
+
 fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
     if let McpAction::Prompt { args, .. } = &action {
         cli_mcp_prompts::arguments(args)?;
@@ -8456,7 +8544,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
         }
         McpAction::Tools { name } => {
             let r = daemon(Request::ListMcpTools { name: name.clone() })?;
-            let mut tbl = Table::new(&["TOOL", "ON", "TOKENS", "DESCRIPTION"]);
+            let mut tbl = Table::new(&["TOOL", "ON", "ACCESS", "TOKENS", "DESCRIPTION"]);
             for tool in r["tools"].as_array().into_iter().flatten() {
                 let on = tool["enabled"] == true;
                 tbl.row(vec![
@@ -8469,6 +8557,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                     } else {
                         t("off", Tone::Dim)
                     },
+                    t(mcp_tool_access_label(tool), Tone::Dim),
                     c(tool["tokens"].to_string()),
                     t(
                         tool["description"]
@@ -8485,10 +8574,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             for tool in r["tools"].as_array().into_iter().flatten() {
                 print_description_evidence(tool);
             }
-            println!(
-                "tool list cost: ~{} tokens per request (enabled tools)",
-                r["enabled_tokens"]
-            );
+            println!("{}", mcp_tool_cost_summary(&r));
         }
         McpAction::Tool {
             name,
@@ -8499,12 +8585,17 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             if on == off {
                 return Err(usage("pass --on or --off"));
             }
-            daemon(Request::SetMcpToolEnabled {
+            let r = daemon(Request::SetMcpToolEnabled {
                 name: name.clone(),
                 tool: tool.clone(),
                 enabled: on,
             })?;
             println!("{name}: {tool} is {}", if on { "on" } else { "off" });
+            if !on {
+                for message in mcp_tool_disable_messages(&r) {
+                    println!("{message}");
+                }
+            }
         }
         McpAction::Test { name, json } => {
             if !cli_mcp_test::run(&name, json, daemon, &mut std::io::stdout().lock())? {
