@@ -41,6 +41,7 @@ pub const REVIEWED_STEER_RUN_FEATURE: &str = "reviewed_steer_run_v1";
 pub const TOPIC_ORCHESTRATION_FEATURE: &str = "topic_orchestration_v2";
 pub const MAIN_CHAT_BACKEND_FEATURE: &str = "main_chat_backend_v1";
 pub const USAGE_BY_DAY_UTC_OFFSET_FEATURE: &str = "usage_by_day_utc_offset_v1";
+pub const TOOL_DATA_MANAGEMENT_FEATURE: &str = "tool_data_management_v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -624,6 +625,7 @@ pub const FEATURES: &[&str] = &[
     MAIN_CHAT_BACKEND_FEATURE,
     IDLE_STEP_OFF_FEATURE,
     USAGE_BY_DAY_UTC_OFFSET_FEATURE,
+    TOOL_DATA_MANAGEMENT_FEATURE,
     "reviewed_reference_detach_v1",
     "session_model_compare_set_v1",
 ];
@@ -2516,6 +2518,48 @@ pub struct ModelStatInfo {
     pub cached_tokens: i64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolDataEntryInfo {
+    pub key: String,
+    pub bytes: u64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolDataNamespaceInfo {
+    /// User-facing namespace (`tool:<id>` or `store:<name>`).
+    pub namespace: String,
+    pub shared: bool,
+    /// Tools with a recorded write to this namespace.
+    pub writers: Vec<String>,
+    /// Current Capability holders without recorded writes (legacy possibilities).
+    #[serde(default)]
+    pub potential_writers: Vec<String>,
+    pub entries: Vec<ToolDataEntryInfo>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolDataValue {
+    /// Serialized JSON text, secret-scanned unless `revealed` is true.
+    pub value: String,
+    pub masked: bool,
+    pub revealed: bool,
+}
+
+/// A local data-only file. Tool bundles remain code/history only.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolDataBundle {
+    pub format: String,
+    pub version: u32,
+    pub tool: String,
+    pub namespace: String,
+    /// Each value is its raw serialized JSON text, preserving large integers
+    /// across JavaScript clients and local data files.
+    pub values: std::collections::BTreeMap<String, String>,
+}
+
+pub const MAX_TOOL_DATA_BUNDLE_BYTES: usize = 28 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolDetail {
     #[serde(default)]
@@ -2536,6 +2580,9 @@ pub struct ToolDetail {
     /// The last 20 Invocations, newest first (SPEC §10.4).
     #[serde(default)]
     pub recent_calls: Vec<ToolCallInfo>,
+    /// User-managed store metadata. Values are never included here.
+    #[serde(default)]
+    pub data: Vec<ToolDataNamespaceInfo>,
     /// Why the Tool needs (or may need) attention, in plain words (SPEC
     /// §10.4); empty when nothing stands out.
     #[serde(default)]
@@ -3786,6 +3833,38 @@ pub enum Request {
     GetTool {
         id: String,
     },
+    /// List namespace/key metadata and recorded writers for a Tool.
+    ListToolData {
+        id: String,
+    },
+    /// Read one value; `reveal` explicitly bypasses secret masking.
+    ShowToolData {
+        id: String,
+        namespace: String,
+        key: String,
+        #[serde(default)]
+        reveal: bool,
+    },
+    RemoveToolData {
+        id: String,
+        namespace: String,
+        key: String,
+    },
+    ClearToolData {
+        id: String,
+        namespace: String,
+        #[serde(default)]
+        acknowledge_shared: bool,
+    },
+    ExportToolData {
+        id: String,
+        namespace: String,
+    },
+    ImportToolData {
+        id: String,
+        namespace: String,
+        bundle: ToolDataBundle,
+    },
     /// Run a Tool by hand with `input` (SPEC §10.4), through the usual
     /// approval path, as part of `session_id` (approvals and the
     /// Invocation are attributed to it). Returns `{result}`: the text the
@@ -4658,6 +4737,66 @@ pub fn artifact_refs(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tool_data_wire_roundtrips_and_legacy_requests_default_to_safe_values() {
+        let list = super::Request::ListToolData { id: "tool".into() };
+        let encoded = serde_json::to_value(&list).unwrap();
+        assert_eq!(encoded["type"], "list_tool_data");
+        assert!(matches!(
+            serde_json::from_value::<super::Request>(encoded).unwrap(),
+            super::Request::ListToolData { id } if id == "tool"
+        ));
+
+        let show: super::Request = serde_json::from_value(serde_json::json!({
+            "type":"show_tool_data", "id":"tool", "namespace":"tool:tool", "key":"cursor"
+        }))
+        .unwrap();
+        assert!(matches!(
+            show,
+            super::Request::ShowToolData { reveal: false, .. }
+        ));
+        let clear: super::Request = serde_json::from_value(serde_json::json!({
+            "type":"clear_tool_data", "id":"tool", "namespace":"tool:tool"
+        }))
+        .unwrap();
+        assert!(matches!(
+            clear,
+            super::Request::ClearToolData {
+                acknowledge_shared: false,
+                ..
+            }
+        ));
+
+        let bundle = super::ToolDataBundle {
+            format: "formless.tool-data".into(),
+            version: 2,
+            tool: "fixture".into(),
+            namespace: "tool:fixture".into(),
+            values: [("wide".into(), "9007199254740993".into())]
+                .into_iter()
+                .collect(),
+        };
+        let import = super::Request::ImportToolData {
+            id: "tool".into(),
+            namespace: "tool:tool".into(),
+            bundle: bundle.clone(),
+        };
+        match serde_json::from_value::<super::Request>(serde_json::to_value(import).unwrap())
+            .unwrap()
+        {
+            super::Request::ImportToolData {
+                id,
+                namespace,
+                bundle: decoded,
+            } => {
+                assert_eq!(id, "tool");
+                assert_eq!(namespace, "tool:tool");
+                assert_eq!(decoded, bundle);
+            }
+            other => panic!("unexpected roundtrip request: {other:?}"),
+        }
+    }
+
     #[test]
     fn tool_usage_timestamp_is_an_optional_additive_wire_field() {
         let legacy = serde_json::json!({

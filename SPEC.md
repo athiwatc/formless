@@ -2444,6 +2444,36 @@ pattern (§4.4).
       characters, and `list` returns at most 1000 keys.
     - Values live in the `tool_kv` table (schema v23). They are never
       exported in bundles, and purging a Tool deletes its own namespace.
+    - `formless tools data list|show|rm|clear|export|import` and the Tool
+      detail Data panels inspect and manage these values through the daemon.
+      Values are secret-scanned on display by default; revealing, exporting,
+      deleting, and importing are audit logged. Clearing a namespace does not
+      remove Tool versions, Invocations, metrics, or approvals. Shared clears
+      require explicit acknowledgement of the listed writer Tools.
+    - Data export is a separate local `formless.tool-data` file, never part of
+      Tool bundles. Import requires that explicit data file and a destination
+      namespace. Format version 2 encodes each `values` member as raw serialized
+      JSON text in a string, so JavaScript clients preserve large integer
+      values. The daemon validates that text as JSON. Compact imports and
+      exports are limited to 28 MiB; local CLI/TUI export files are created
+      with owner-only permissions on Unix.
+    - Tool-data RPCs use the normal tagged request envelope:
+      `list_tool_data{id}` returns namespace descriptors
+      `{namespace,shared,writers,potential_writers,entries}`; `writers` are
+      recorded successful writers and `potential_writers` are Tools whose
+      declared store capability matches without a recorded write (possible
+      legacy writers; writes are unconfirmed, not an approval status).
+      `show_tool_data{id,namespace,key,reveal}`
+      returns `{value,masked,revealed}` and `reveal` defaults to `false` when
+      omitted. `remove_tool_data{id,namespace,key}` returns `{removed}`.
+      `clear_tool_data{id,namespace,acknowledge_shared}` returns `{removed}`;
+      `acknowledge_shared` defaults to `false`, and shared namespaces require
+      it to be `true`. `export_tool_data{id,namespace}` returns a
+      `formless.tool-data` version-2 bundle
+      `{format,version,tool,namespace,values}`; each value is raw JSON text.
+      `import_tool_data{id,namespace,bundle}` validates that bundle and returns
+      `{imported}`. List, masked show, reveal, export, import, delete, and clear
+      actions are audit logged without recording stored values.
     - Smoke tests and replay use an in-memory store that is thrown away.
   - Rejected Promises still unhandled when `run` completes fail the
     Invocation with the rejection message, including floating nested calls

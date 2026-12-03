@@ -5930,12 +5930,153 @@ impl Daemon {
                     .map(|(t, _)| t.name)
                     .collect();
                 d.used_by.sort();
+                d.data = self.with_reader(|st| st.tool_data_namespaces(&id))?;
                 let compatibility = self.with_reader(|st| {
                     st.tool_version_schema_report(&d.tool.id, d.tool.current_version)
                 })?;
                 let mut out = serde_json::to_value(d)?;
                 out["schema_compatibility"] = serde_json::to_value(compatibility)?;
                 Ok(out)
+            }
+            Request::ListToolData { id } => {
+                let namespaces = self.with_store(|st| {
+                    let tool = st
+                        .tool_info(&id)?
+                        .context(RequestFailure::not_found("tool not found"))?;
+                    let namespaces = st.tool_data_namespaces(&id)?;
+                    let entries = namespaces
+                        .iter()
+                        .map(|namespace| namespace.entries.len())
+                        .sum::<usize>();
+                    let detail = crate::secrets::redact(&format!(
+                        "{} namespaces={} entries={entries}",
+                        tool.name,
+                        namespaces.len()
+                    ))
+                    .0;
+                    st.audit("user", "tool.data.list", &detail)?;
+                    Ok(namespaces)
+                })?;
+                Ok(serde_json::to_value(namespaces)?)
+            }
+            Request::ShowToolData {
+                id,
+                namespace,
+                key,
+                reveal,
+            } => {
+                let value = self.with_store(|st| {
+                    st.resolve_tool_data_namespace(&id, &namespace)?;
+                    let tool = st
+                        .tool_info(&id)?
+                        .context(RequestFailure::not_found("tool not found"))?;
+                    let safe_key = crate::secrets::redact(&key).0;
+                    let action = if reveal {
+                        "tool.data.reveal"
+                    } else {
+                        "tool.data.show"
+                    };
+                    let detail =
+                        crate::secrets::redact(&format!("{} {} {safe_key}", tool.name, namespace))
+                            .0;
+                    st.audit("user", action, &detail)?;
+                    st.tool_data_value(&id, &namespace, &key, reveal)?
+                        .ok_or_else(|| anyhow!("Tool data key not found"))
+                })?;
+                Ok(serde_json::to_value(value)?)
+            }
+            Request::RemoveToolData { id, namespace, key } => {
+                let removed = self.with_store(|st| {
+                    let storage_namespace = st.resolve_tool_data_namespace(&id, &namespace)?;
+                    let tool = st
+                        .tool_info(&id)?
+                        .context(RequestFailure::not_found("tool not found"))?;
+                    let safe_key = crate::secrets::redact(&key).0;
+                    st.audit(
+                        "user",
+                        "tool.data.delete",
+                        &format!("{} {} {safe_key}", tool.name, namespace),
+                    )?;
+                    st.kv_delete(&storage_namespace, &key)
+                })?;
+                Ok(json!({"removed": removed}))
+            }
+            Request::ClearToolData {
+                id,
+                namespace,
+                acknowledge_shared,
+            } => {
+                let removed = self.with_store(|st| {
+                    let storage_namespace = st.resolve_tool_data_namespace(&id, &namespace)?;
+                    let info = st
+                        .tool_data_namespaces(&id)?
+                        .into_iter()
+                        .find(|info| info.namespace == namespace)
+                        .ok_or_else(|| anyhow!("namespace not found"))?;
+                    if info.shared && !acknowledge_shared {
+                        anyhow::bail!(
+                            "clearing shared namespace {} requires acknowledging recorded writers: {}; possible legacy writers (declared capability only): {}",
+                            info.namespace,
+                            info.writers.join(", "),
+                            info.potential_writers.join(", ")
+                        );
+                    }
+                    let tool = st
+                        .tool_info(&id)?
+                        .context(RequestFailure::not_found("tool not found"))?;
+                    st.audit(
+                        "user",
+                        "tool.data.clear",
+                        &format!(
+                            "{} {} writers={} possible_legacy_writers={}",
+                            tool.name,
+                            namespace,
+                            info.writers.join(", "),
+                            info.potential_writers.join(", ")
+                        ),
+                    )?;
+                    st.kv_clear(&storage_namespace)
+                })?;
+                Ok(json!({"removed": removed}))
+            }
+            Request::ExportToolData { id, namespace } => {
+                let bundle = self.with_store(|st| {
+                    let _ = st.resolve_tool_data_namespace(&id, &namespace)?;
+                    let tool = st
+                        .tool_info(&id)?
+                        .context(RequestFailure::not_found("tool not found"))?;
+                    st.audit(
+                        "user",
+                        "tool.data.export",
+                        &format!("{} {}", tool.name, namespace),
+                    )?;
+                    st.tool_data_export(&id, &namespace)
+                })?;
+                Ok(serde_json::to_value(bundle)?)
+            }
+            Request::ImportToolData {
+                id,
+                namespace,
+                bundle,
+            } => {
+                let imported = self.with_store(|st| {
+                    let _ = st.resolve_tool_data_namespace(&id, &namespace)?;
+                    let tool = st
+                        .tool_info(&id)?
+                        .context(RequestFailure::not_found("tool not found"))?;
+                    st.audit(
+                        "user",
+                        "tool.data.import",
+                        &format!(
+                            "{} {} entries={}",
+                            tool.name,
+                            namespace,
+                            bundle.values.len()
+                        ),
+                    )?;
+                    st.tool_data_import(&id, &namespace, &bundle)
+                })?;
+                Ok(json!({"imported": imported}))
             }
             Request::RetireTool { id } => {
                 let t = self.change_registry("retired", "user", |st| {
@@ -19435,7 +19576,15 @@ impl HostOps for NestedOps {
             .with_store(|st| match op {
                 "get" => Ok(st.kv_get(&ns, key)?.unwrap_or(Value::Null)),
                 "set" => st
-                    .kv_set(&ns, key, value.unwrap_or(&Value::Null))
+                    .kv_set_by_tool(
+                        &ns,
+                        key,
+                        value.unwrap_or(&Value::Null),
+                        self.read_identity
+                            .as_ref()
+                            .map(|(tool, _)| tool.id.as_str())
+                            .or_else(|| self.kv_scope.strip_prefix("tool:")),
+                    )
                     .map(|_| Value::Null),
                 "delete" => Ok(json!(st.kv_delete(&ns, key)?)),
                 "list" => Ok(json!(st.kv_list(&ns, key)?)),
