@@ -1,7 +1,7 @@
 //! Skills (SPEC §7.10): SKILL.md parsing, installs from a folder, a zip and
 //! git, versioning, trust (installed disabled) and safe file reads.
 
-use formless_core::skills::{has_scripts, install, parse_skill_md, read_file, validate_name};
+use formless_core::skills::{install, parse_skill_md, read_file, script_flags, validate_name};
 use formless_core::{Paths, Store};
 
 struct Fixture(std::path::PathBuf);
@@ -33,13 +33,15 @@ fn temp_paths(tag: &str) -> (Fixture, Paths) {
 
 fn write_skill(dir: &std::path::Path, name: &str, body: &str) {
     std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
     std::fs::write(
         dir.join("SKILL.md"),
         format!("---\nname: {name}\ndescription: >\n  Turn spreadsheets into\n  tidy reports.\n---\n\n{body}\n"),
     )
     .unwrap();
     std::fs::write(dir.join("reference.md"), "extra notes").unwrap();
-    std::fs::write(dir.join("scripts/fix.py"), "print('hi')").unwrap();
+    std::fs::write(dir.join("scripts/run"), b"#!\n").unwrap();
+    std::fs::write(dir.join("bin/fake-elf"), b"\x7fELF").unwrap();
 }
 
 #[test]
@@ -66,7 +68,79 @@ fn skill_md_frontmatter_is_parsed_and_validated() {
     .unwrap();
     assert_eq!(literal.description, "before\n---\nafter\n");
     assert_eq!(literal.body, "# Body");
-    assert!(has_scripts(&["scripts/run.sh".into()]) && !has_scripts(&["SKILL.md".into()]));
+}
+
+#[test]
+fn executable_skill_classifier_reports_content_and_metadata_reasons() {
+    let (_fixture, paths) = temp_paths("skill-classifier");
+    let root = paths.data_dir.join("classifier");
+    std::fs::create_dir_all(&root).unwrap();
+    for (name, bytes) in [
+        ("run", b"#!\n".as_slice()),
+        ("fake-elf", b"\x7fELF".as_slice()),
+        ("fake-macho", b"\xfe\xed\xfa\xcf".as_slice()),
+        ("fake-pe", b"MZ".as_slice()),
+        ("fake-wasm", b"\0asm".as_slice()),
+        ("Makefile", b"inert fixture data\n".as_slice()),
+        ("hook.zsh", b"inert fixture data\n".as_slice()),
+        ("hook.fish", b"inert fixture data\n".as_slice()),
+        ("plugin.php", b"inert fixture data\n".as_slice()),
+        ("task.lua", b"inert fixture data\n".as_slice()),
+        ("app.exe", b"inert fixture data\n".as_slice()),
+        ("archive.jar", b"inert fixture data\n".as_slice()),
+        ("plain.txt", b"inert fixture data\n".as_slice()),
+    ] {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("mode.txt");
+        std::fs::write(&path, b"inert fixture data\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let files = formless_core::skills::files(&root).unwrap();
+    let flags = script_flags(&root, &files).unwrap();
+    let reasons = |path: &str| {
+        flags
+            .iter()
+            .find(|flag| flag.path == path)
+            .unwrap_or_else(|| panic!("missing flag for {path}"))
+            .reasons
+            .clone()
+    };
+    assert_eq!(
+        reasons("run"),
+        vec!["shebang header on first line".to_string()]
+    );
+    assert_eq!(reasons("fake-elf"), vec!["ELF magic".to_string()]);
+    assert_eq!(reasons("fake-macho"), vec!["Mach-O magic".to_string()]);
+    assert_eq!(reasons("fake-pe"), vec!["PE magic".to_string()]);
+    assert_eq!(reasons("fake-wasm"), vec!["WebAssembly magic".to_string()]);
+    assert_eq!(reasons("Makefile"), vec!["Makefile filename".to_string()]);
+    for name in [
+        "hook.zsh",
+        "hook.fish",
+        "plugin.php",
+        "task.lua",
+        "app.exe",
+        "archive.jar",
+    ] {
+        assert_eq!(
+            reasons(name),
+            vec![format!(
+                "recognized executable/script extension (.{})",
+                name.rsplit('.').next().unwrap()
+            )]
+        );
+    }
+    assert!(flags.iter().all(|flag| flag.path != "plain.txt"));
+    #[cfg(unix)]
+    assert_eq!(
+        reasons("mode.txt"),
+        vec!["executable permission bits".to_string()]
+    );
 }
 
 #[test]
@@ -478,8 +552,8 @@ fn skills_install_from_folder_zip_and_git_and_version() {
         "extra notes"
     );
     assert_eq!(
-        read_file(&store, "git-skill", "scripts/fix.py").unwrap(),
-        "print('hi')"
+        read_file(&store, "git-skill", "scripts/run").unwrap(),
+        "#!\n"
     );
     let nested = install(&paths, &store, &source, Some("container"), None, "user").unwrap();
     assert_eq!(nested.name, "nested-skill");
@@ -522,6 +596,14 @@ async fn skills_are_managed_through_the_daemon() {
         (info["name"].as_str(), info["enabled"].as_bool()),
         (Some("note-taker"), Some(false))
     );
+    assert_eq!(info["has_scripts"], true);
+    assert_eq!(
+        info["script_flags"],
+        serde_json::json!([
+            {"path":"bin/fake-elf","reasons":["ELF magic"]},
+            {"path":"scripts/run","reasons":["shebang header on first line"]}
+        ])
+    );
     std::fs::write(
         paths.data_dir.join("skills/note-taker/v1/SKILL.md"),
         "---\nname: note-taker\ndescription: \"hi\" there\n---\nWrite notes.\n",
@@ -536,8 +618,9 @@ async fn skills_are_managed_through_the_daemon() {
     assert_eq!(got["body"], "Write notes.\n");
     assert_eq!(
         got["files"],
-        serde_json::json!(["SKILL.md", "reference.md", "scripts/fix.py"])
+        serde_json::json!(["SKILL.md", "bin/fake-elf", "reference.md", "scripts/run"])
     );
+    assert_eq!(got["script_flags"], info["script_flags"]);
     daemon
         .handle(Request::SetSkillEnabled {
             name: "note-taker".into(),
@@ -547,6 +630,7 @@ async fn skills_are_managed_through_the_daemon() {
         .unwrap();
     let list = daemon.handle(Request::ListSkills).await.unwrap();
     assert_eq!(list[0]["enabled"], true);
+    assert_eq!(list[0]["script_flags"], info["script_flags"]);
     daemon
         .handle(Request::RemoveSkill {
             name: "note-taker".into(),
@@ -596,15 +680,23 @@ async fn the_agent_loads_enabled_skills() {
     assert_eq!(loaded["instructions"], "Step 1: read the sheet.\n");
     assert_eq!(
         loaded["files"],
-        serde_json::json!(["reference.md", "scripts/fix.py"])
+        serde_json::json!(["bin/fake-elf", "reference.md", "scripts/run"])
     );
     assert_eq!(store.get_skill("report-writer").unwrap().unwrap().loads, 1);
     // Bundled scripts are listed with how (not) to run them.
-    assert_eq!(loaded["scripts"], serde_json::json!(["scripts/fix.py"]));
+    assert_eq!(
+        loaded["scripts"],
+        serde_json::json!(["bin/fake-elf", "scripts/run"])
+    );
+    assert_eq!(loaded["script_flags"], info["script_flags"]);
     assert!(loaded["scripts_note"]
         .as_str()
         .unwrap()
         .contains("never runs them on the host"));
+    assert!(loaded["scripts_note"]
+        .as_str()
+        .unwrap()
+        .contains("ELF magic"));
     let file = call(
         "read_skill_file",
         serde_json::json!({"name": "report-writer", "path": "reference.md"}),
@@ -641,6 +733,7 @@ async fn the_agent_loads_enabled_skills() {
         note.content.contains("Step 1: read the sheet.")
             && note.content.contains("Arguments: Q3 sheet")
     );
+    assert!(note.content.contains("ELF magic") && note.content.contains("shebang header"));
     let after_manual = store.get_skill("report-writer").unwrap().unwrap();
     assert_eq!(after_manual.loads, 2);
     assert_eq!(after_manual.runs, before_manual.runs);
@@ -702,8 +795,8 @@ fn skills_export_and_import_bundles() {
         ("import", "import")
     );
     assert_eq!(
-        read_file(&store2, "report-writer", "scripts/fix.py").unwrap(),
-        "print('hi')"
+        read_file(&store2, "report-writer", "scripts/run").unwrap(),
+        "#!\n"
     );
 
     let mut invalid_bundle = bundle.clone();
@@ -1015,6 +1108,31 @@ fn write_zip(path: &std::path::Path, entries: &[(String, Vec<u8>)]) {
         w.write_all(bytes).unwrap();
     }
     w.finish().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn zip_executable_permissions_are_retained_for_skill_review() {
+    use std::io::Write;
+    let (_fixture, paths) = temp_paths("zip-executable-mode");
+    let archive = paths.data_dir.join("inert.zip");
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+    let options = zip::write::SimpleFileOptions::default().unix_permissions(0o700);
+    writer.start_file("metadata.txt", options).unwrap();
+    writer.write_all(b"inert fixture data\n").unwrap();
+    writer.finish().unwrap();
+
+    let extracted = paths.data_dir.join("extracted");
+    std::fs::create_dir_all(&extracted).unwrap();
+    formless_core::skills::extract_zip(&archive, &extracted).unwrap();
+    let files = formless_core::skills::files(&extracted).unwrap();
+    let flags = script_flags(&extracted, &files).unwrap();
+    assert_eq!(flags.len(), 1);
+    assert_eq!(flags[0].path, "metadata.txt");
+    assert_eq!(
+        flags[0].reasons,
+        vec!["executable permission bits".to_string()]
+    );
 }
 
 /// Archives are extracted in-process with caps enforced while writing:

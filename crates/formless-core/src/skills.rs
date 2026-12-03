@@ -295,30 +295,108 @@ pub fn files(dir: &Path) -> Result<Vec<String>> {
     Ok(out)
 }
 
-/// Whether a skill bundles runnable scripts (they never run on the host;
-/// see SPEC §7.10).
-pub fn has_scripts(files: &[String]) -> bool {
-    !scripts(files).is_empty()
-}
+/// Bundled files with executable content or metadata (SPEC §7.10).
+pub fn script_flags(
+    dir: &Path,
+    files: &[String],
+) -> Result<Vec<formless_protocol::SkillScriptFlag>> {
+    use std::io::Read;
 
-/// The bundled files that are runnable scripts.
-pub fn scripts(files: &[String]) -> Vec<String> {
-    const EXT: &[&str] = &[
-        ".py", ".sh", ".bash", ".js", ".mjs", ".ts", ".rb", ".pl", ".ps1", ".bat", ".cmd",
+    const EXTENSIONS: &[&str] = &[
+        "py", "sh", "bash", "zsh", "fish", "csh", "ksh", "js", "mjs", "cjs", "jsx", "ts", "tsx",
+        "rb", "pl", "pm", "php", "lua", "ps1", "psm1", "bat", "cmd", "vbs", "vbe", "tcl", "r",
+        "groovy", "exe", "wasm", "jar",
     ];
-    files
-        .iter()
-        .filter(|f| EXT.iter().any(|e| f.to_lowercase().ends_with(e)))
-        .cloned()
-        .collect()
+
+    let mut flags = Vec::new();
+    for rel in files {
+        let path = Path::new(rel);
+        let mut reasons = Vec::new();
+        if let Some(extension) = path.extension().and_then(|e| e.to_str()) {
+            let extension = extension.to_ascii_lowercase();
+            if EXTENSIONS.contains(&extension.as_str()) {
+                reasons.push(format!(
+                    "recognized executable/script extension (.{extension})"
+                ));
+            }
+        }
+        if path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| {
+                matches!(
+                    name.to_ascii_lowercase().as_str(),
+                    "makefile" | "gnumakefile"
+                )
+            })
+        {
+            reasons.push("Makefile filename".into());
+        }
+
+        let file = dir.join(rel);
+        #[cfg(unix)]
+        let metadata = std::fs::metadata(&file)?;
+        let mut magic = [0u8; 4];
+        let n = std::fs::File::open(&file)?.read(&mut magic)?;
+        let magic = &magic[..n];
+        if magic.starts_with(b"#!") {
+            reasons.push("shebang header on first line".into());
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if metadata.permissions().mode() & 0o111 != 0 {
+                reasons.push("executable permission bits".into());
+            }
+        }
+        let binary_reason = if magic.starts_with(b"\x7fELF") {
+            Some("ELF magic")
+        } else if matches!(
+            magic,
+            [0xfe, 0xed, 0xfa, 0xce]
+                | [0xce, 0xfa, 0xed, 0xfe]
+                | [0xfe, 0xed, 0xfa, 0xcf]
+                | [0xcf, 0xfa, 0xed, 0xfe]
+                | [0xca, 0xfe, 0xba, 0xbe]
+                | [0xbe, 0xba, 0xfe, 0xca]
+        ) {
+            Some("Mach-O magic")
+        } else if magic.starts_with(b"MZ") {
+            Some("PE magic")
+        } else if magic.starts_with(b"\0asm") {
+            Some("WebAssembly magic")
+        } else {
+            None
+        };
+        if let Some(reason) = binary_reason {
+            reasons.push(reason.into());
+        }
+        if !reasons.is_empty() {
+            flags.push(formless_protocol::SkillScriptFlag {
+                path: rel.clone(),
+                reasons,
+            });
+        }
+    }
+    Ok(flags)
 }
 
-/// What the agent is told about a skill's scripts (SPEC §7.10): they are
+/// What the agent is told about flagged Skill files (SPEC §7.10): they are
 /// never executed on the host directly.
-pub const SCRIPTS_NOTE: &str = "This skill bundles scripts. Formless never runs them on the host. \
+pub const SCRIPTS_NOTE: &str =
+    "This skill bundles executable/script-like files. Formless never runs them on the host. \
 To use one, read it with read_skill_file and port it to a Tool with create_tool \
 (sandboxed, approval applies), or create a Tool that runs it through process.run \
 with a process: capability the user approves.";
+
+pub fn scripts_note(flags: &[formless_protocol::SkillScriptFlag]) -> String {
+    let details = flags
+        .iter()
+        .map(|flag| format!("{}: {}", flag.path, flag.reasons.join("; ")))
+        .collect::<Vec<_>>()
+        .join("\n- ");
+    format!("{SCRIPTS_NOTE}\n\nFlagged files and reasons:\n- {details}")
+}
 
 fn copy_dir(from: &Path, to: &Path) -> Result<u64> {
     let mut total = 0;
@@ -431,6 +509,13 @@ pub fn extract_zip(archive: &Path, dest: &Path) -> Result<u64> {
                 "the archive expands to more than {} MB (at '{name}')",
                 MAX_BYTES / 1_000_000
             );
+        }
+        #[cfg(unix)]
+        if let Some(mode) = entry.unix_mode().filter(|mode| mode & 0o111 != 0) {
+            use std::os::unix::fs::PermissionsExt;
+            let mut permissions = std::fs::metadata(&out)?.permissions();
+            permissions.set_mode(permissions.mode() | (mode & 0o111));
+            std::fs::set_permissions(&out, permissions)?;
         }
     }
     Ok(total)
@@ -621,15 +706,19 @@ pub fn commit(
         std::fs::remove_dir_all(&dest)?;
     }
     copy_dir(&staged.root, &dest)?;
-    store.add_skill_version(
+    let script_flags = script_flags(&dest, &files(&dest)?)?;
+    let mut info = store.add_skill_version(
         &meta.name,
         &meta.description,
         version,
         &dest.to_string_lossy(),
         &staged.source,
         author,
-        has_scripts(&staged.files),
-    )
+        !script_flags.is_empty(),
+    )?;
+    info.has_scripts = !script_flags.is_empty();
+    info.script_flags = script_flags;
+    Ok(info)
 }
 
 /// Fetch, validate and install in one go (CLI and tests).

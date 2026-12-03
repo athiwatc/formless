@@ -4651,17 +4651,21 @@ impl App {
                             for f in result["files"].as_array().into_iter().flatten() {
                                 lines.push(format!("  {}", f.as_str().unwrap_or_default()));
                             }
-                            let scripts: Vec<&str> = result["scripts"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|s| s.as_str())
-                                .collect();
-                            if !scripts.is_empty() {
+                            let script_flags: Vec<formless_protocol::SkillScriptFlag> =
+                                serde_json::from_value(result["script_flags"].clone())
+                                    .unwrap_or_default();
+                            if !script_flags.is_empty() {
                                 lines.push(String::new());
-                                lines.push(format!("Scripts: {}", scripts.join(", ")));
+                                lines.push("Flagged executable/script-like files:".into());
+                                for flag in script_flags {
+                                    lines.push(format!(
+                                        "  {}: {}",
+                                        flag.path,
+                                        flag.reasons.join("; ")
+                                    ));
+                                }
                                 lines.push(
-                                    "  Never run on the host: the agent can only port one into a Tool, whose Capabilities you approve."
+                                    "  Never run on the host; use approved sandboxed Tools instead."
                                         .into(),
                                 );
                             }
@@ -4777,9 +4781,20 @@ impl App {
                                     s.loads,
                                     skill_success(&s),
                                     truncate_chars(&s.description, 70),
-                                    if s.has_scripts { " · scripts" } else { "" },
+                                    if s.has_scripts {
+                                        " · executable content"
+                                    } else {
+                                        ""
+                                    },
                                     if s.author == "auto" { " · auto" } else { "" }
                                 ));
+                                for flag in &s.script_flags {
+                                    self.notes.push(format!(
+                                        "  {}: {}",
+                                        flag.path,
+                                        flag.reasons.join("; ")
+                                    ));
+                                }
                                 if let Some(why) = s.retire_reason.as_deref().filter(|_| s.retired)
                                 {
                                     self.notes.push(format!("  retired: {why}"));

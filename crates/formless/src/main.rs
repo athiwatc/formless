@@ -5925,6 +5925,24 @@ fn print_bundle_description_preview(paths: &Paths, bundle: &Value) -> Result<()>
     Ok(())
 }
 
+fn print_skill_script_flags(flags: &Value) {
+    let Some(flags) = flags.as_array().filter(|flags| !flags.is_empty()) else {
+        return;
+    };
+    println!("flagged executable/script-like files (never run on the host):");
+    for flag in flags {
+        let path = flag["path"].as_str().unwrap_or_default();
+        let reasons = flag["reasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("; ");
+        println!("  {path}: {reasons}");
+    }
+}
+
 fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
     let daemon = |req: Request| -> Result<serde_json::Value> {
         formless_core::daemon::ensure_daemon(&paths)?;
@@ -5964,9 +5982,7 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
                 info["description"].as_str().unwrap_or_default()
             );
             print_description_evidence(&info);
-            if info["has_scripts"] == true {
-                println!("note: it bundles scripts; Formless never runs them on the host (port them to a Tool).");
-            }
+            print_skill_script_flags(&info["script_flags"]);
             if enable {
                 set(name, true)?;
             } else {
@@ -6011,7 +6027,7 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
                     ));
                 }
                 if s["has_scripts"] == true {
-                    desc.push_str(" [scripts]");
+                    desc.push_str(" [executable content]");
                 }
                 if s["author"] == "auto" {
                     desc.push_str(" [auto]");
@@ -6038,14 +6054,7 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
             let r = daemon(Request::GetSkill { name })?;
             print_description_evidence(&r["skill"]);
             println!("{}", r["body"].as_str().unwrap_or_default());
-            if let Some(scripts) = r["scripts"].as_array().filter(|s| !s.is_empty()) {
-                println!(
-                    "\nscripts (never run on the host; the agent ports them to sandboxed Tools):"
-                );
-                for s in scripts {
-                    println!("  {}", s.as_str().unwrap_or_default());
-                }
-            }
+            print_skill_script_flags(&r["script_flags"]);
             println!("\nfiles:");
             for f in r["files"].as_array().into_iter().flatten() {
                 println!("  {}", f.as_str().unwrap_or_default());
@@ -6087,9 +6096,7 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
                 for f in r["files"].as_array().into_iter().flatten() {
                     println!("  {}", f.as_str().unwrap_or_default());
                 }
-                if info["has_scripts"] == true {
-                    println!("note: it bundles scripts; Formless never runs them on the host.");
-                }
+                print_skill_script_flags(&r["script_flags"]);
                 println!("enable it with `formless skills enable {name}`\n");
             }
         }

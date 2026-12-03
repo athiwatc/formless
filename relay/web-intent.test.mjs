@@ -10,6 +10,26 @@ const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
 test('web actions avoid native synchronous prompt and confirm calls', () => {
   assert.doesNotMatch(source.replace(/^\s*\/\/.*$/gm, ''), /\b(?:prompt|confirm)\s*\(/);
 });
+test('Skill review displays executable-content flag reasons', async () => {
+  let review;
+  const c = setup(['reviewSkill'], {
+    act: async request => {
+      assert.equal(request.type, 'get_skill');
+      assert.equal(request.name, 'reference');
+      return {
+        skill: { name: 'reference', version: 1 },
+        body: 'Read the reference.',
+        files: ['bin/fake-elf'],
+        script_flags: [{ path: 'bin/fake-elf', reasons: ['ELF magic'] }],
+      };
+    },
+    ask: async options => { review = options; },
+    descriptionReviewCard: () => null,
+  });
+  await c.reviewSkill('reference');
+  assert.match(review.text, /bin\/fake-elf: ELF magic/);
+  assert.match(review.text, /never run on the host/);
+});
 const fn = (name) => {
   const start = source.search(new RegExp('  (?:async )?function ' + name + '\\('));
   assert.ok(start >= 0, name);
