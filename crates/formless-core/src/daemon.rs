@@ -11773,7 +11773,7 @@ impl Daemon {
         let mut capability_families = std::collections::BTreeMap::<String, usize>::new();
         for t in list("tools") {
             if let Some(name) = t["name"].as_str() {
-                if self.with_reader(|st| st.get_tool_by_name(name))?.is_some() {
+                if self.with_reader(|st| st.tool_info_by_name(name))?.is_some() {
                     count(&mut skipped_existing, "tools");
                     continue;
                 }
