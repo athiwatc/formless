@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
 """Nonpublishing regression fixtures for image identity and channel verdicts."""
+import ast
 from email.message import Message
 import hashlib
 import importlib.util
@@ -23,6 +24,16 @@ ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("release_image", ROOT / "scripts/push-release-image.py")
 image = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(image)
+assets_spec = importlib.util.spec_from_file_location(
+    "release_assets", ROOT / "scripts/check-release-assets.py"
+)
+assets_check = importlib.util.module_from_spec(assets_spec)
+assets_spec.loader.exec_module(assets_check)
+smoke_spec = importlib.util.spec_from_file_location(
+    "release_archive_smoke", ROOT / "scripts/smoke-release-archive.py"
+)
+smoke = importlib.util.module_from_spec(smoke_spec)
+smoke_spec.loader.exec_module(smoke)
 TESTED = "sha256:" + "a" * 64
 MANIFEST = "sha256:" + "b" * 64
 REF = "ghcr.io/athiwatc/formless"
@@ -146,8 +157,8 @@ class ReleasePublication(unittest.TestCase):
             root = Path(directory)
             for subdir in ("target/debian", "target/generate-rpm", "dist", "bin"):
                 (root / subdir).mkdir(parents=True)
-            (root / "target/debian/fixture.deb").touch()
-            (root / "target/generate-rpm/fixture.rpm").touch()
+            (root / "target/debian/formless_0.2.0-1_amd64.deb").touch()
+            (root / "target/generate-rpm/formless-0.2.0-1.x86_64.rpm").touch()
             (root / "bin/dpkg").write_text("#!/bin/sh\nexit 0\n")
             (root / "bin/sha256sum").write_text('#!/bin/sh\nprintf "digest  %s\\n" "$1"\n')
             (root / "bin/cargo").write_text(
@@ -187,7 +198,10 @@ class ReleasePublication(unittest.TestCase):
                     else:
                         self.assertNotIn("--deb-version", actual)
                         self.assertNotIn("--set-metadata", actual)
-                        names = ["fixture.deb", "fixture.rpm"]
+                        names = [
+                            "formless_0.2.0-1_amd64.deb",
+                            "formless-0.2.0-1.x86_64.rpm",
+                        ]
                     for name in names:
                         self.assertTrue((dist / name).is_file())
                         self.assertEqual((dist / (name + ".sha256")).read_text(), f"digest  {name}\n")
@@ -356,7 +370,7 @@ class ReleasePublication(unittest.TestCase):
         self.assertRegex(release, r"uses: softprops/action-gh-release@[0-9a-f]{40} #[^\n]+\n        id: release")
         self.assertIn("release: ${{ steps.release.outcome }}", release)
         self.assertIn("needs: [docker, publish]", docker)
-        self.assertIn("if: needs.publish.outputs.release == 'success'", docker)
+        self.assertIn("needs.publish.outputs.release == 'success'", docker)
         self.assertIn("artifact-ids: ${{ env.IMAGE_ARTIFACT_ID }}", docker)
         self.assertIn("merge-multiple: true", docker)
         self.assertIn("fetch-depth: 0", docker)
@@ -416,6 +430,248 @@ class ReleasePublication(unittest.TestCase):
                 self.assertIn("dnf --setopt=tsflags= install -y ./*.rpm", install)
                 self.assertIn("test -f /usr/share/licenses/formless/LICENSE", install)
 
+    def test_publication_verifies_required_assets_and_checksums(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        stable = workflow.split("\n  publish:\n", 1)[1].split("\n  docker-publish:\n", 1)[0]
+        main = workflow.split("\n  publish-main:\n", 1)[1]
+        linux = workflow.split("\n  linux:\n", 1)[1].split("\n  linux-install-test:\n", 1)[0]
+        self.assertIn('run: python3 scripts/check-release-assets.py "$RELEASE_ID" tag assets', stable)
+        self.assertIn('run: python3 scripts/check-release-assets.py "$RELEASE_ID" main assets', main)
+        self.assertLess(stable.index("Verify release assets and checksums"), stable.index("softprops/action-gh-release"))
+        self.assertLess(main.index("Verify release assets and checksums"), main.index("softprops/action-gh-release"))
+        self.assertIn('asset_version="$RELEASE_ID"', linux)
+        self.assertIn('cp target/debian/*.deb "dist/formless_${asset_version}_amd64.deb"', linux)
+        self.assertIn('cp target/generate-rpm/*.rpm "dist/formless-${asset_version}.x86_64.rpm"', linux)
+        self.assertIn("assets/formless_*.deb", main)
+        self.assertIn("assets/*.sha256", main)
+
+    def test_manual_main_dispatch_creates_a_draft_without_replacing_main_prereleases(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        stable = workflow.split("\n  publish:\n", 1)[1].split("\n  docker-publish:\n", 1)[0]
+        main = workflow.split("\n  publish-main:\n", 1)[1]
+        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", stable)
+        self.assertIn("if: github.event_name == 'push'", main)
+        self.assertIn("\n  workflow_dispatch:\n", workflow)
+        self.assertIn("format('dry-run-{0}-{1}', github.run_id, github.run_attempt)", main)
+        self.assertIn("draft: ${{ github.event_name == 'workflow_dispatch' }}", main)
+        self.assertIn("generate_release_notes: ${{ github.event_name == 'workflow_dispatch' }}", main)
+        self.assertIn("target_commitish: ${{ github.sha }}", main)
+        self.assertIn("prerelease: true", main)
+        self.assertIn("make_latest: false", main)
+
+    def test_dispatch_ref_routing_never_runs_stable_distribution_or_registry_writes(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        docs = (ROOT / "packaging/README.md").read_text()
+        parts = re.split(r"(?m)^  ([\w-]+):\n", workflow.split("\njobs:\n", 1)[1])
+        jobs = dict(zip(parts[1::2], parts[2::2]))
+        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", jobs["publish"])
+        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", jobs["docker"])
+        self.assertIn(
+            "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') && needs.publish.outputs.release == 'success'",
+            jobs["docker-publish"],
+        )
+        self.assertIn(
+            "if: always() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+            jobs["channel-summary"],
+        )
+        self.assertIn("Only `main` is supported for a manual release dry-run", docs)
+        self.assertIn("Dispatches on other refs are unsupported and publish nothing.", docs)
+        self.assertIn("does not update Homebrew, AUR, winget or Docker registries.", " ".join(docs.split()))
+
+    def test_event_routes_and_draft_payloads_from_workflow_expressions(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        parts = re.split(r"(?m)^  ([\w-]+):\n", workflow.split("\njobs:\n", 1)[1])
+        jobs = dict(zip(parts[1::2], parts[2::2]))
+
+        def evaluate_condition(expression, context):
+            expression = re.sub(
+                r"startsWith\(([\w.]+),\s*('[^']*')\)",
+                lambda match: str(
+                    context[match.group(1)].startswith(ast.literal_eval(match.group(2)))
+                ),
+                expression.strip(),
+            )
+            expression = expression.replace("always()", "True")
+            for name, value in sorted(context.items(), key=lambda item: len(item[0]), reverse=True):
+                expression = expression.replace(name, repr(value))
+            expression = expression.replace("&&", " and ").replace("||", " or ")
+            tree = ast.parse(expression, mode="eval")
+
+            def visit(node):
+                if isinstance(node, ast.Expression):
+                    return visit(node.body)
+                if isinstance(node, ast.Constant):
+                    return node.value
+                if isinstance(node, ast.BoolOp):
+                    values = [visit(value) for value in node.values]
+                    if isinstance(node.op, ast.And):
+                        return all(values)
+                    if isinstance(node.op, ast.Or):
+                        return any(values)
+                if isinstance(node, ast.Compare):
+                    left = visit(node.left)
+                    for operator, comparator in zip(node.ops, node.comparators):
+                        right = visit(comparator)
+                        if isinstance(operator, ast.Eq):
+                            matched = left == right
+                        elif isinstance(operator, ast.NotEq):
+                            matched = left != right
+                        else:
+                            raise AssertionError(f"unsupported workflow operator: {operator}")
+                        if not matched:
+                            return False
+                        left = right
+                    return True
+                raise AssertionError(f"unsupported workflow expression: {ast.dump(node)}")
+
+            return bool(visit(tree))
+
+        def evaluate_value(expression, context):
+            expression = expression.strip()
+            if expression.startswith("${{"):
+                expression = expression.removeprefix("${{").removesuffix("}}").strip()
+            formatted = re.fullmatch(
+                r"(.+?)\s*&&\s*format\('([^']*)'(?:,\s*(.+?))?\)\s*\|\|\s*([\w.]+)",
+                expression,
+            )
+            if formatted:
+                if evaluate_condition(formatted.group(1), context):
+                    arguments = [
+                        context[name.strip()]
+                        for name in (formatted.group(3) or "").split(",")
+                        if name.strip()
+                    ]
+                    return formatted.group(2).format(*arguments)
+                return context[formatted.group(4)]
+            if expression in context:
+                return context[expression]
+            return evaluate_condition(expression, context)
+
+        def job_condition(name):
+            match = re.search(r"(?m)^    if:\s*(.+)$", jobs[name])
+            self.assertIsNotNone(match, name)
+            return match.group(1)
+
+        def release_input(name, main_job):
+            release_step = main_job.split("      - uses: softprops/action-gh-release@", 1)[1]
+            match = re.search(rf"(?m)^\s+{re.escape(name)}:\s*(.+)$", release_step)
+            self.assertIsNotNone(match, name)
+            return match.group(1)
+
+        release_id_match = re.search(r"(?m)^  RELEASE_ID:\s*(.+)$", workflow)
+        self.assertIsNotNone(release_id_match)
+        main_job = jobs["publish-main"]
+        tag_step = main_job.split("- name: Tag the built commit without moving existing tags\n", 1)[1]
+        tag_step_guard = re.search(r"(?m)^        if:\s*(.+)$", tag_step)
+        self.assertIsNotNone(tag_step_guard)
+        main_attestation_step = main_job.split(
+            "- name: Attest main release assets\n", 1
+        )[1].split(
+            "\n      - name: Tag the built commit without moving existing tags", 1
+        )[0]
+        main_attestation_guard = re.search(r"(?m)^        if:\s*(.+)$", main_attestation_step)
+        self.assertIsNotNone(main_attestation_guard)
+        tag_payload = {
+            name: release_input(name, main_job)
+            for name in ("tag_name", "target_commitish", "draft", "generate_release_notes")
+        }
+
+        sha = "a" * 40
+        expected_routes = {
+            "push main": {
+                "publish": False, "docker": False, "docker-publish": False,
+                "channel-summary": False, "publish-main": True,
+            },
+            "dispatch main": {
+                "publish": False, "docker": False, "docker-publish": False,
+                "channel-summary": False, "publish-main": True,
+            },
+            "push tag": {
+                "publish": True, "docker": True, "docker-publish": True,
+                "channel-summary": True, "publish-main": False,
+            },
+            "dispatch tag": {
+                "publish": False, "docker": False, "docker-publish": False,
+                "channel-summary": False, "publish-main": False,
+            },
+        }
+        scenarios = (
+            ("push main", "push", "refs/heads/main", "false"),
+            ("dispatch main", "workflow_dispatch", "refs/heads/main", "false"),
+            ("push tag", "push", "refs/tags/v0.2.0", "false"),
+            ("dispatch tag", "workflow_dispatch", "refs/tags/v0.2.0", "false"),
+        )
+        for name, event, ref, prerelease in scenarios:
+            with self.subTest(event=name):
+                ref_name = ref.rsplit("/", 1)[-1]
+                context = {
+                    "github.event_name": event,
+                    "github.ref": ref,
+                    "github.ref_name": ref_name,
+                    "github.sha": sha,
+                    "github.run_id": "4242",
+                    "github.run_attempt": "2",
+                    "needs.version-check.outputs.prerelease": prerelease,
+                    "needs.publish.outputs.release": "success",
+                }
+                context["env.RELEASE_ID"] = evaluate_value(release_id_match.group(1), context)
+                self.assertEqual(
+                    context["env.RELEASE_ID"],
+                    f"main-{sha}" if ref == "refs/heads/main" else ref_name,
+                )
+                actual_routes = {
+                    job: evaluate_condition(job_condition(job), context)
+                    for job in expected_routes[name]
+                }
+                self.assertEqual(actual_routes, expected_routes[name])
+                tag_step_runnable = actual_routes["publish-main"] and evaluate_condition(
+                    tag_step_guard.group(1), context
+                )
+                self.assertEqual(tag_step_runnable, name == "push main")
+                main_attestation_runs = actual_routes["publish-main"] and evaluate_condition(
+                    main_attestation_guard.group(1), context
+                )
+                self.assertEqual(main_attestation_runs, name == "push main")
+
+                if ref == "refs/heads/main":
+                    payload = {
+                        key: evaluate_value(expression, context)
+                        for key, expression in tag_payload.items()
+                    }
+                    self.assertEqual(
+                        payload,
+                        {
+                            "tag_name": f"dry-run-4242-2" if event == "workflow_dispatch" else f"main-{sha}",
+                            "target_commitish": sha,
+                            "draft": event == "workflow_dispatch",
+                            "generate_release_notes": event == "workflow_dispatch",
+                        },
+                    )
+
+    def test_native_release_archives_are_smoked_before_upload(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        build = workflow.split("\n  build:\n", 1)[1].split("\n  linux:\n", 1)[0]
+        linux = workflow.split("\n  linux:\n", 1)[1].split("\n  linux-install-test:\n", 1)[0]
+        self.assertLess(build.index("Package (unix)"), build.index("Smoke packaged CLI archive (Unix)"))
+        self.assertLess(build.index("Package (windows)"), build.index("Smoke packaged CLI archive (Windows)"))
+        self.assertLess(build.index("Smoke packaged CLI archive (Unix)"), build.index("actions/upload-artifact"))
+        self.assertLess(build.index("Smoke packaged CLI archive (Windows)"), build.index("actions/upload-artifact"))
+        self.assertIn(
+            'run: python3 scripts/smoke-release-archive.py "formless-${RELEASE_ID}-${{ matrix.target }}.tar.gz"',
+            build,
+        )
+        self.assertIn(
+            'run: python scripts/smoke-release-archive.py "formless-$env:RELEASE_ID-${{ matrix.target }}.zip"',
+            build,
+        )
+        self.assertLess(linux.index("- name: Archive"), linux.index("- name: Smoke packaged CLI archive"))
+        self.assertLess(linux.index("- name: Smoke packaged CLI archive"), linux.index("- name: Install package-building tools"))
+        self.assertIn(
+            'run: python3 scripts/smoke-release-archive.py "dist/formless-${RELEASE_ID}-${FORMLESS_RELEASE_TARGET}.tar.gz"',
+            linux,
+        )
+        self.assertIn("pkg-config python3", linux)
+
     def test_main_prerelease_waits_for_every_platform_without_publishing_stable_channels(self):
         workflow = (ROOT / ".github/workflows/release.yml").read_text()
         self.assertIn('  push:\n    branches: [main]\n    tags: ["v*"]', workflow)
@@ -456,13 +712,20 @@ class ReleasePublication(unittest.TestCase):
         self.assertIn("if: github.ref == 'refs/heads/main'", publish)
         self.assertIn("needs: [build, linux, linux-install-test, desktop]", publish)
         self.assertIn('git push origin "HEAD:refs/tags/$RELEASE_ID"', publish)
-        self.assertIn("tag_name: ${{ env.RELEASE_ID }}", publish)
-        self.assertIn("prerelease: true\n          make_latest: false", publish)
+        self.assertIn(
+            "tag_name: ${{ github.event_name == 'workflow_dispatch' && format('dry-run-{0}-{1}', github.run_id, github.run_attempt) || env.RELEASE_ID }}",
+            publish,
+        )
+        self.assertIn("prerelease: true", publish)
+        self.assertIn("make_latest: false", publish)
         self.assertIn("fail_on_unmatched_files: true", publish)
         for glob in ("*.tar.gz", "*.zip", "*.deb", "*.rpm", "formless-desktop-*.dmg", "formless-desktop-*.exe"):
             self.assertRegex(publish, r"assets/(?:formless-)?" + re.escape(glob) + r"\n")
-        for job in ("publish", "docker"):
-            self.assertIn("if: startsWith(github.ref, 'refs/tags/v')", jobs[job])
+        self.assertIn(
+            "if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')",
+            jobs["publish"],
+        )
+        self.assertIn("if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')", jobs["docker"])
 
 
 class PreviewPackaging(unittest.TestCase):
@@ -515,6 +778,209 @@ class PreviewPackaging(unittest.TestCase):
                 self.assertTrue(os.access(extracted / "usr/lib/formless-desktop" / binary, os.X_OK))
             launcher = extracted / "usr/share/applications/formless-desktop.desktop"
             self.assertIn("Exec=/usr/lib/formless-desktop/formless-desktop --start-daemon\n", launcher.read_text())
+
+
+class ReleaseArchiveSmoke(unittest.TestCase):
+    def test_extracts_the_windows_binary_from_the_packaged_zip_layout(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "formless-main-fixture-x86_64-pc-windows-msvc.zip"
+            member = f"{archive.name.removesuffix('.zip')}/formless.exe"
+            contents = b"Windows executable fixture"
+            with zipfile.ZipFile(archive, "w") as package:
+                package.writestr(member, contents)
+
+            extracted = smoke.extract_binary(archive, root / "formless.exe")
+            self.assertEqual(extracted.read_bytes(), contents)
+
+    @unittest.skipUnless(os.name == "posix", "fixture uses a native executable script")
+    def test_smokes_cli_commands_from_a_temporary_tar_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "formless-main-fixture-x86_64-unknown-linux-gnu.tar.gz"
+            package = root / archive.name.removesuffix(".tar.gz")
+            package.mkdir()
+            binary = package / "formless"
+            binary.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--version']: print('formless 0.2.0')\n"
+                "elif args == ['man']: print('.TH FORMLESS 1')\n"
+                "elif args == ['completions', 'zsh']: print('#compdef formless')\n"
+                "elif args == ['doctor', '--json']:\n"
+                " assert os.path.isdir(os.environ['FORMLESS_DATA_DIR'])\n"
+                " assert os.path.isdir(os.environ['FORMLESS_CONFIG_DIR'])\n"
+                " print(json.dumps({'problems': [{'what': 'unconfigured'}]}))\n"
+                " sys.exit(1)\n"
+                "else: sys.exit(2)\n",
+                encoding="utf-8",
+            )
+            binary.chmod(0o755)
+            with tarfile.open(archive, "w:gz") as package_archive:
+                package_archive.add(package, arcname=package.name)
+            smoke.smoke_archive(archive)
+
+    @unittest.skipUnless(os.name == "posix", "fixture uses a native executable script")
+    def test_smoke_rejects_a_nonzero_cli_command(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            archive = root / "formless-main-fixture-x86_64-unknown-linux-gnu.tar.gz"
+            package = root / archive.name.removesuffix(".tar.gz")
+            package.mkdir()
+            binary = package / "formless"
+            binary.write_text("#!/usr/bin/env python3\nraise SystemExit(7)\n", encoding="utf-8")
+            binary.chmod(0o755)
+            with tarfile.open(archive, "w:gz") as package_archive:
+                package_archive.add(package, arcname=package.name)
+            with self.assertRaisesRegex(RuntimeError, "formless --version"):
+                smoke.smoke_archive(archive)
+
+
+class ReleaseAssetInventory(unittest.TestCase):
+    @staticmethod
+    def main_required_assets(release_id):
+        return [
+            f"formless-{release_id}-sbom.cdx.json",
+            f"formless-{release_id}-aarch64-apple-darwin.tar.gz",
+            f"formless-{release_id}-x86_64-apple-darwin.tar.gz",
+            f"formless-{release_id}-aarch64-unknown-linux-gnu.tar.gz",
+            f"formless-{release_id}-x86_64-unknown-linux-gnu.tar.gz",
+            f"formless-{release_id}-x86_64-pc-windows-msvc.zip",
+            f"formless-desktop-{release_id}-aarch64-apple-darwin.dmg",
+            f"formless-desktop-{release_id}-x86_64-apple-darwin.dmg",
+            f"formless-desktop-{release_id}-x86_64-pc-windows-msvc.exe",
+            f"formless-desktop-{release_id}-x86_64-unknown-linux-gnu.deb",
+            f"formless_{release_id}_amd64.deb",
+            f"formless-{release_id}.x86_64.rpm",
+        ]
+
+    def write_assets(self, directory, names):
+        for name in names:
+            content = (
+                json.dumps({
+                    "bomFormat": "CycloneDX",
+                    "specVersion": "1.6",
+                    "components": [{"type": "library", "name": "formless-fixture"}],
+                }).encode("utf-8")
+                if name.endswith("-sbom.cdx.json")
+                else name.encode("utf-8")
+            )
+            (directory / name).write_bytes(content)
+            digest = hashlib.sha256(content).hexdigest()
+            (directory / f"{name}.sha256").write_text(f"{digest}  {name}\n", encoding="ascii")
+
+    def test_main_release_requires_all_cli_and_desktop_assets(self):
+        release_id = "main-fixture"
+        required = self.main_required_assets(release_id)
+        with tempfile.TemporaryDirectory() as directory:
+            assets_dir = Path(directory)
+            self.write_assets(assets_dir, required)
+            assets_check.check_release_assets(release_id, "main", assets_dir)
+            missing = assets_dir / f"formless-desktop-{release_id}-x86_64-apple-darwin.dmg"
+            missing.unlink()
+            with self.assertRaisesRegex(ValueError, missing.name):
+                assets_check.check_release_assets(release_id, "main", assets_dir)
+
+    def test_main_inventory_does_not_accept_similarly_named_cli_packages(self):
+        release_id = "main-fixture"
+        required = self.main_required_assets(release_id)
+        for missing, decoy in (
+            (f"formless_{release_id}_amd64.deb", f"formless_{release_id}_arm64.deb"),
+            (f"formless-{release_id}.x86_64.rpm", f"formless-{release_id}.aarch64.rpm"),
+        ):
+            with self.subTest(missing=missing), tempfile.TemporaryDirectory() as directory:
+                assets_dir = Path(directory)
+                self.write_assets(assets_dir, required)
+                (assets_dir / missing).unlink()
+                (assets_dir / f"{missing}.sha256").unlink()
+                self.write_assets(assets_dir, [decoy])
+                with self.assertRaisesRegex(ValueError, re.escape(missing)):
+                    assets_check.check_release_assets(release_id, "main", assets_dir)
+
+    def test_main_release_rejects_a_malformed_sbom_even_with_a_matching_checksum(self):
+        release_id = "main-fixture"
+        required = self.main_required_assets(release_id)
+        with tempfile.TemporaryDirectory() as directory:
+            assets_dir = Path(directory)
+            self.write_assets(assets_dir, required)
+            sbom = assets_dir / required[0]
+            content = b"[]"
+            sbom.write_bytes(content)
+            digest = hashlib.sha256(content).hexdigest()
+            (assets_dir / f"{sbom.name}.sha256").write_text(f"{digest}  {sbom.name}\n", encoding="ascii")
+            with self.assertRaisesRegex(ValueError, sbom.name):
+                assets_check.check_release_assets(release_id, "main", assets_dir)
+
+    def test_main_release_rejects_a_checksum_mismatch(self):
+        release_id = "main-fixture"
+        required = self.main_required_assets(release_id)
+        with tempfile.TemporaryDirectory() as directory:
+            assets_dir = Path(directory)
+            self.write_assets(assets_dir, required)
+            asset = assets_dir / required[1]
+            checksum = assets_dir / f"{asset.name}.sha256"
+            checksum.write_text(f"{'0' * 64}  {asset.name}\n", encoding="ascii")
+            with self.assertRaisesRegex(ValueError, re.escape(checksum.name)):
+                assets_check.check_release_assets(release_id, "main", assets_dir)
+
+    def test_tag_release_requires_each_cli_archive_linux_packages_and_checksums(self):
+        for release_id in ("v0.2.0", "v0.2.0-rc.1"):
+            with self.subTest(release_id=release_id), tempfile.TemporaryDirectory() as directory:
+                assets_dir = Path(directory)
+                required = assets_check.expected_release_assets(release_id, "tag")
+                self.write_assets(assets_dir, required)
+                assets_check.check_release_assets(release_id, "tag", assets_dir)
+                checksum = assets_dir / f"{required[0]}.sha256"
+                checksum.unlink()
+                with self.assertRaisesRegex(ValueError, checksum.name):
+                    assets_check.check_release_assets(release_id, "tag", assets_dir)
+
+    def test_tag_inventory_rejects_missing_packages_even_with_decoys(self):
+        cases = (
+            ("v0.2.0", "formless_0.2.0-1_amd64.deb", "formless_0.2.0_amd64.deb"),
+            ("v0.2.0", "formless-0.2.0-1.x86_64.rpm", "formless-0.2.0-2.x86_64.rpm"),
+            ("v0.2.0-rc.1", "formless_0.2.0-rc.1_amd64.deb", "formless_0.2.0~rc.1-1_amd64.deb"),
+            ("v0.2.0-rc.1", "formless-0.2.0-rc.1.x86_64.rpm", "formless-0.2.0~rc.1-1.x86_64.rpm"),
+        )
+        for release_id, missing, decoy in cases:
+            with self.subTest(release_id=release_id, missing=missing), tempfile.TemporaryDirectory() as directory:
+                assets_dir = Path(directory)
+                required = assets_check.expected_release_assets(release_id, "tag")
+                self.write_assets(assets_dir, required)
+                (assets_dir / missing).unlink()
+                (assets_dir / f"{missing}.sha256").unlink()
+                self.write_assets(assets_dir, [decoy])
+                with self.assertRaisesRegex(ValueError, re.escape(missing)):
+                    assets_check.check_release_assets(release_id, "tag", assets_dir)
+
+    def test_publication_generates_cyclonedx_and_attests_release_assets(self):
+        workflow = (ROOT / ".github/workflows/release.yml").read_text()
+        self.assertEqual(workflow.count("uses: anchore/sbom-action@dfcb83b97731532d72be422cbc51ee64adb6fd56"), 2)
+        self.assertEqual(workflow.count("uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8"), 3)
+        self.assertEqual(workflow.count("format: cyclonedx-json"), 2)
+        self.assertEqual(workflow.count("subject-path: assets/*"), 2)
+        self.assertEqual(workflow.count("subject-path: |"), 1)
+        self.assertEqual(workflow.count("output-file: assets/formless-${{ env.RELEASE_ID }}-sbom.cdx.json"), 2)
+        self.assertEqual(workflow.count("attestations: write"), 2)
+        self.assertEqual(workflow.count("id-token: write"), 2)
+        self.assertEqual(workflow.count("assets/formless-*-sbom.cdx.json"), 2)
+        self.assertEqual(workflow.count("create-storage-record: false"), 3)
+        self.assertIn("packaging-out/aur/PKGBUILD", workflow)
+        self.assertIn("packaging-out/homebrew/formless.rb", workflow)
+        self.assertIn("packaging-out/winget/*.yaml", workflow)
+        self.assertIn("assets/formless_*.deb", workflow)
+        self.assertIn("assets/*.sha256", workflow)
+        self.assertEqual(workflow.count("push-to-registry: false"), 3)
+        self.assertEqual(workflow.count("upload-artifact: false"), 2)
+        self.assertEqual(workflow.count("upload-release-assets: false"), 2)
+        self.assertEqual(workflow.count("syft-version: v1.57.2"), 2)
+        self.assertEqual(
+            workflow.count(
+                'run: sha256sum "formless-$RELEASE_ID-sbom.cdx.json" > "formless-$RELEASE_ID-sbom.cdx.json.sha256"'
+            ),
+            2,
+        )
 
 
 if __name__ == "__main__":
