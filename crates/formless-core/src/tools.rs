@@ -1776,6 +1776,13 @@ fn schema_skeleton(
     if has_ref && !ref_siblings_apply {
         return value;
     }
+    if has_ref || ["allOf", "anyOf", "oneOf"].iter().any(|key| object.contains_key(*key)) {
+        if let Some((_, candidate)) =
+            schema_fixed_candidate(schema, root, active_refs, work, depth + 1)
+        {
+            return candidate;
+        }
+    }
 
     let mut local =
         schema_local_skeleton(schema, root, include_optional, active_refs, work, depth + 1);
@@ -1822,6 +1829,129 @@ fn schema_skeleton(
     )
 }
 
+fn local_fixed_skeleton_candidate(schema: &Value) -> Option<(u8, Value)> {
+    let object = schema.as_object()?;
+    if let Some(constant) = object.get("const") {
+        return Some((3, constant.clone()));
+    }
+    let values = object.get("enum").and_then(Value::as_array)?;
+    let preferred = object.get("default");
+    let example = object
+        .get("examples")
+        .and_then(Value::as_array)
+        .and_then(|values| values.first());
+    let candidate = [preferred, example]
+        .into_iter()
+        .flatten()
+        .find(|candidate| {
+            values.contains(candidate)
+                && matches_simple_skeleton_constraints(schema, candidate)
+        })
+        .cloned()
+        .or_else(|| {
+            values
+                .iter()
+                .find(|value| matches_simple_skeleton_constraints(schema, value))
+                .or_else(|| values.first())
+                .cloned()
+        })?;
+    Some((2, candidate))
+}
+
+fn schema_fixed_candidate(
+    schema: &Value,
+    root: &Value,
+    active_refs: &mut Vec<String>,
+    work: &mut usize,
+    depth: usize,
+) -> Option<(u8, Value)> {
+    if depth >= MAX_SKELETON_DEPTH || *work == 0 {
+        return None;
+    }
+    *work -= 1;
+    let object = schema.as_object()?;
+    let mut candidate = local_fixed_skeleton_candidate(schema);
+    if candidate.is_none() {
+        let hint = object
+            .get("default")
+            .filter(|value| value.is_object())
+            .or_else(|| {
+                object
+                    .get("examples")
+                    .and_then(Value::as_array)
+                    .and_then(|values| values.first())
+                    .filter(|value| value.is_object())
+            });
+        candidate = hint.cloned().map(|value| (1, value));
+    }
+    if candidate
+        .as_ref()
+        .is_some_and(|(priority, _)| *priority == 3)
+    {
+        return candidate;
+    }
+
+    if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
+        if !active_refs.iter().any(|active| active == reference) {
+            if let Some(fragment) = reference.strip_prefix('#') {
+                if let Some(pointer) = decode_uri_fragment(fragment) {
+                    let target = if pointer.is_empty() {
+                        Some(root)
+                    } else if pointer.starts_with('/') {
+                        root.pointer(&pointer)
+                    } else {
+                        None
+                    };
+                    if let Some(target) = target {
+                        active_refs.push(reference.to_string());
+                        let referenced =
+                            schema_fixed_candidate(target, root, active_refs, work, depth + 1);
+                        active_refs.pop();
+                        if let Some(found) = referenced {
+                            if candidate
+                                .as_ref()
+                                .map_or(true, |(priority, _)| found.0 > *priority)
+                            {
+                                candidate = Some(found);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for key in ["allOf", "anyOf", "oneOf"] {
+        for branch in object
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+        {
+            if *work == 0 {
+                return candidate;
+            }
+            if let Some(found) =
+                schema_fixed_candidate(branch, root, active_refs, work, depth + 1)
+            {
+                if candidate
+                    .as_ref()
+                    .map_or(true, |(priority, _)| found.0 > *priority)
+                {
+                    candidate = Some(found);
+                }
+                if candidate
+                    .as_ref()
+                    .is_some_and(|(priority, _)| *priority == 3)
+                {
+                    return candidate;
+                }
+            }
+        }
+    }
+    candidate
+}
+
 fn schema_local_skeleton(
     schema: &Value,
     root: &Value,
@@ -1831,33 +1961,13 @@ fn schema_local_skeleton(
     depth: usize,
 ) -> Value {
     let object = schema.as_object().expect("schema object checked by caller");
-    let constant = object.get("const");
-    let enumeration = object.get("enum").and_then(Value::as_array);
     let preferred = object.get("default").cloned();
     let example = object
         .get("examples")
         .and_then(|values| values.get(0))
         .cloned();
     let hinted = preferred.clone().or(example.clone());
-    let fixed_value = constant.cloned().or_else(|| {
-        enumeration.and_then(|values| {
-            [preferred.as_ref(), example.as_ref()]
-                .into_iter()
-                .flatten()
-                .find(|candidate| {
-                    values.contains(candidate)
-                        && matches_simple_skeleton_constraints(schema, candidate)
-                })
-                .cloned()
-                .or_else(|| {
-                    values
-                        .iter()
-                        .find(|value| matches_simple_skeleton_constraints(schema, value))
-                        .or_else(|| values.first())
-                        .cloned()
-            })
-        })
-    });
+    let fixed_value = local_fixed_skeleton_candidate(schema).map(|(_, value)| value);
     if let Some(fixed_value) = fixed_value {
         return fixed_value;
     }
@@ -2363,6 +2473,19 @@ mod skeleton_tests {
         ] {
             let schema = json!({"allOf": branches});
             assert_eq!(smoke_input(&schema).unwrap(), json!(3));
+        }
+    }
+
+    #[test]
+    fn all_of_fixed_candidates_precede_type_heuristics_in_either_order() {
+        for branches in [
+            json!([{"const": -5}, {"type": "integer"}]),
+            json!([{"type": "integer"}, {"const": -5}]),
+        ] {
+            assert_eq!(
+                smoke_input(&json!({"allOf": branches})).unwrap(),
+                json!(-5)
+            );
         }
     }
 
