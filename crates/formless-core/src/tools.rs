@@ -936,11 +936,21 @@ fn bm25_tokens_with_script_unigrams(s: &str, include_script_unigrams: bool) -> V
         tokens: &mut Vec<String>,
         run: &mut Vec<&str>,
         include_script_unigrams: bool,
+        whole_token: &str,
     ) {
         if include_script_unigrams {
-            tokens.extend(run.iter().map(|grapheme| grapheme.to_string()));
+            for grapheme in run.iter().copied() {
+                if grapheme != whole_token {
+                    tokens.push(grapheme.to_string());
+                }
+            }
         }
-        tokens.extend(run.windows(2).map(|pair| format!("{}{}", pair[0], pair[1])));
+        for pair in run.windows(2) {
+            let term = format!("{}{}", pair[0], pair[1]);
+            if term != whole_token {
+                tokens.push(term);
+            }
+        }
         run.clear();
     }
 
@@ -956,10 +966,10 @@ fn bm25_tokens_with_script_unigrams(s: &str, include_script_unigrams: bool) -> V
             if grapheme.chars().any(is_spaceless_script) {
                 run.push(grapheme);
             } else {
-                append_script_terms(tokens, &mut run, include_script_unigrams);
+                append_script_terms(tokens, &mut run, include_script_unigrams, &token);
             }
         }
-        append_script_terms(tokens, &mut run, include_script_unigrams);
+        append_script_terms(tokens, &mut run, include_script_unigrams, &token);
         word.clear();
     }
 
@@ -1980,6 +1990,56 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["thai_water_reminder"],
             "unexpected results for one-grapheme Thai query: {results:?}"
+        );
+    }
+
+    #[test]
+    fn bm25_ranks_repeated_graphemes_above_singleton_duplicate() {
+        let store = Store::open_in_memory().unwrap();
+        let capabilities = formless_runtime::Capabilities::default();
+        let add_tool = |name: &str, description: &str| {
+            store
+                .create_tool_version(
+                    name,
+                    description,
+                    "{}",
+                    "{}",
+                    "function run(input){}",
+                    &capabilities,
+                    64,
+                    "test",
+                )
+                .unwrap();
+        };
+        add_tool("water_single", "水");
+        add_tool("water_repeated", "水水");
+
+        let results = search_tools_bm25(&store, "水", 10).unwrap();
+        let repeated_rank = results
+            .iter()
+            .position(|tool| tool.name == "water_repeated")
+            .unwrap_or_else(|| panic!("repeated grapheme result missing: {results:?}"));
+        let single_rank = results
+            .iter()
+            .position(|tool| tool.name == "water_single")
+            .unwrap_or_else(|| panic!("single grapheme result missing: {results:?}"));
+        assert!(
+            repeated_rank < single_rank,
+            "single-occurrence result outranked repeated graphemes: {results:?}"
+        );
+    }
+
+    #[test]
+    fn bm25_avoids_duplicate_root_terms_but_keeps_repeated_grams() {
+        assert_eq!(bm25_tokens_with_script_unigrams("水", true), ["水"]);
+        assert_eq!(bm25_tokens("水库"), ["水库"]);
+        assert_eq!(
+            bm25_tokens_with_script_unigrams("水水", true),
+            ["水水", "水", "水"]
+        );
+        assert_eq!(
+            bm25_tokens("水库水库"),
+            ["水库水库", "水库", "库水", "水库"]
         );
     }
 
