@@ -175,7 +175,7 @@ function beginPushRotation(sourceEndpoint) {
   return updatePushRotation(current => {
     if (current?.state === "disabled") return undefined;
     const relayEndpoint = current && (
-      current.currentEndpoint === sourceEndpoint || current.sourceEndpoint === sourceEndpoint
+      current.state === "acknowledged" || current.currentEndpoint === sourceEndpoint || current.sourceEndpoint === sourceEndpoint
     ) ? current.relayEndpoint : sourceEndpoint;
     return {
       state: "pending",
@@ -224,8 +224,21 @@ function enablePushRotation(exceptClientId) {
   });
 }
 
-function clearPushRotation(endpoint) {
-  return updatePushRotation(current => current?.state === "ready" && current.currentEndpoint === endpoint ? null : undefined);
+function acknowledgePushSubscription(endpoint) {
+  return queuePushRotationMutation(async () => {
+    const subscription = await self.registration.pushManager.getSubscription();
+    if (typeof endpoint !== "string" || subscription?.endpoint !== endpoint) return null;
+    return updatePushRotation(current => {
+      if (current?.state === "disabled" || current?.state === "pending") return undefined;
+      return {
+        state: "acknowledged",
+        relayEndpoint: endpoint,
+        sourceEndpoint: endpoint,
+        currentEndpoint: endpoint,
+        revision: newPushRotationRevision(),
+      };
+    });
+  });
 }
 
 async function pushApplicationServerKey() {
@@ -274,7 +287,10 @@ async function restoreRotatedPushSubscription(event) {
   }
   let subscription = event.newSubscription;
   if (!subscription && current && (!oldEndpoint || current.endpoint !== oldEndpoint)) subscription = current;
-  const sourceEndpoint = oldEndpoint || (subscription ? null : current?.endpoint) || null;
+  const recordedEndpoint = record?.state === "pending" ? record.sourceEndpoint : record?.currentEndpoint;
+  const sourceEndpoint = oldEndpoint || (
+    subscription && recordedEndpoint && recordedEndpoint !== subscription.endpoint ? recordedEndpoint : null
+  ) || (subscription ? null : current?.endpoint) || null;
   let rotation;
   if (sourceEndpoint) {
     rotation = await beginPushRotation(sourceEndpoint);
@@ -401,7 +417,7 @@ self.addEventListener("message", (e) => {
     return;
   }
   if (message?.type === "formless-push-rotation-ack") {
-    if (typeof message.endpoint === "string") e.waitUntil(clearPushRotation(message.endpoint).catch(() => {}));
+    if (typeof message.endpoint === "string") e.waitUntil(acknowledgePushSubscription(message.endpoint).catch(() => {}));
     return;
   }
   if (message?.type !== "formless-chat-notification") return;
