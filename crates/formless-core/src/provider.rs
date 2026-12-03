@@ -2014,6 +2014,11 @@ impl Provider {
         scoped.cfg.routing_models = resolve(&self.cfg.routing_models);
         scoped.cfg.routing_fast_models = resolve(&self.cfg.routing_fast_models);
         scoped.cfg.routing_strong_models = resolve(&self.cfg.routing_strong_models);
+        canonicalize_alias_settings(&self.cfg, &mut scoped.cfg.model_context_tokens);
+        canonicalize_alias_settings(&self.cfg, &mut *scoped.cfg.model_meta);
+        canonicalize_alias_settings(&self.cfg, &mut scoped.cfg.model_audio_input);
+        canonicalize_alias_settings(&self.cfg, &mut scoped.cfg.model_pdf_input);
+        canonicalize_alias_settings(&self.cfg, &mut scoped.cfg.prices);
         scoped.cfg.model = model.to_string();
         scoped.cfg.aliases.clear();
         scoped
@@ -4138,11 +4143,11 @@ impl Provider {
 /// Whether the configured provider can send image content for `model`.
 pub fn model_sends_images(cfg: &ProviderCfg, model: &str) -> bool {
     let model = cfg.resolve_alias(model);
+    let configured = cfg
+        .model_setting(&cfg.model_meta, &model)
+        .and_then(|meta| meta.vision);
     (!cfg.prompt_tools() || cfg.anthropic())
-        && cfg
-            .model_meta
-            .get(&model)
-            .and_then(|meta| meta.vision)
+        && configured
             .or(cfg.vision)
             .unwrap_or_else(|| is_vision_model(&model))
 }
@@ -4830,6 +4835,54 @@ fn remove_inferred(meta: &mut Value, field: &str) {
     };
     if empty {
         meta.as_object_mut().unwrap().remove("inferred");
+    }
+}
+
+/// Whether an ID is one of the built-in canonical model IDs.
+///
+/// `known_model_meta` also infers metadata for model-family guesses; those
+/// guesses are not evidence that an ID exists.
+pub fn is_known_builtin_model_id(id: &str) -> bool {
+    const IDS: &[&str] = &[
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-5",
+        "o1",
+        "o3",
+        "o4",
+        "claude-3-haiku",
+        "claude-3-opus",
+        "claude-3-sonnet",
+        "claude-3-5-haiku",
+        "claude-3-5-sonnet",
+        "claude-3-7-sonnet",
+        "claude-opus-4-0",
+        "claude-opus-4-1",
+        "claude-opus-4-2",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5.5",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-3-pro",
+        "gemini-3.8-flash",
+        "deepseek-r1",
+        "qwq",
+        "llama-3.3-70b-versatile",
+    ];
+    let name = id.trim().rsplit('/').next().unwrap_or_default();
+    IDS.iter().any(|known| name.eq_ignore_ascii_case(known))
+}
+
+fn canonicalize_alias_settings<T: Clone>(cfg: &ProviderCfg, settings: &mut HashMap<String, T>) {
+    let mut keys: Vec<_> = settings.keys().cloned().collect();
+    keys.sort();
+    for key in keys {
+        let resolved = cfg.resolve_alias(&key);
+        if resolved != key {
+            if let Some(value) = settings.get(&key).cloned() {
+                settings.entry(resolved).or_insert(value);
+            }
+        }
     }
 }
 
@@ -5622,6 +5675,32 @@ mod breaker_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_metadata_overrides_resolve_aliases() {
+        let mut cfg = crate::config::ProviderCfg::default();
+        cfg.tool_mode = "native".into();
+        cfg.aliases
+            .insert("fast".into(), "custom-image-model".into());
+        cfg.model_meta.insert(
+            "fast".into(),
+            crate::config::ModelMetaCfg {
+                vision: Some(true),
+                ..Default::default()
+            },
+        );
+
+        assert!(super::model_sends_images(&cfg, "fast"));
+        assert!(super::model_sends_images(&cfg, "custom-image-model"));
+    }
+
+    #[test]
+    fn preset_default_model_ids_are_known_builtins() {
+        assert!(super::is_known_builtin_model_id(
+            "anthropic/claude-sonnet-5.5"
+        ));
+        assert!(super::is_known_builtin_model_id("llama-3.3-70b-versatile"));
+    }
+
     #[test]
     fn recovery_diagnostics_ignore_echoed_requests_but_keep_real_protocol_fields() {
         let raw=json!({"error":{"message":"Unknown parameter temperature","param":"temperature","code":"unknown_parameter","request":{"stream_options":{},"input_audio":"unsupported"}},"request":{"stream_options":{},"reasoning_effort":"unsupported","model":"not found"}}).to_string();

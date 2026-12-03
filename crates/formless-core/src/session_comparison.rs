@@ -265,7 +265,16 @@ impl Store {
             let price = reported
                 .or_else(|| {
                     cfg.provider_cfg(Some(&provider)).ok()?;
-                    cfg.cost_of_known(&provider, &model, p, c, cache, write, None, cost_unknown)
+                    cfg.cost_of_known_physical(
+                        &provider,
+                        &model,
+                        p,
+                        c,
+                        cache,
+                        write,
+                        None,
+                        cost_unknown,
+                    )
                 })
                 .filter(|value| value.is_finite());
             if reported.is_none() && price.is_some() {

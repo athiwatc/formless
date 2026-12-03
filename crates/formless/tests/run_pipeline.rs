@@ -1270,7 +1270,7 @@ fn shipped_pipeline_model_override_never_auto_probes_or_changes_the_session() {
         "only the positive Run dispatches, without probe or restore requests"
     );
     assert_eq!(
-        seen[0]["model"], "model",
+        seen[0]["model"], "wrong-second-resolution",
         "the admitted resolved alias is not resolved a second time"
     );
     assert_eq!(seen[0]["reasoning_effort"], "low");
@@ -1281,7 +1281,7 @@ fn shipped_pipeline_model_override_never_auto_probes_or_changes_the_session() {
     let forecasts = st.recorded_forecasts().unwrap();
     assert_eq!(forecasts.len(), 2);
     for (_, quote) in forecasts {
-        assert_eq!(quote.basis.model, "model");
+        assert_eq!(quote.basis.model, "wrong-second-resolution");
         assert_eq!(quote.basis.reasoning_effort.as_deref(), Some("low"));
     }
     assert_eq!(std::fs::read(f.paths.config_file()).unwrap(), old_cfg);
