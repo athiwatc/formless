@@ -176,7 +176,6 @@ async fn text_pages_preserve_both_reader_shapes_defaults_caps_and_grep() {
         b"".as_slice(),
         b"ASCII\r\nlast\n",
         "ไทย 日本語 e\u{301} 🦀".as_bytes(),
-        b"a\xffb\xf0\x9f\x92",
     ] {
         std::fs::write(&file, bytes).unwrap();
         let id = f.record(&file, bytes.len() as i64, Some(&f.session));
@@ -231,6 +230,14 @@ async fn text_pages_preserve_both_reader_shapes_defaults_caps_and_grep() {
         assert_eq!(empty_grep["text"], text.as_ref());
         assert!(empty_grep.get("matches").is_none());
     }
+    let invalid_utf8 = b"a\xffb\xf0\x9f\x92";
+    std::fs::write(&file, invalid_utf8).unwrap();
+    let id = f.record(&file, invalid_utf8.len() as i64, Some(&f.session));
+    assert!(f
+        .daemon()
+        .read_artifact_impl(&f.session, &json!({"id":id}))
+        .is_err());
+
     let source = "NeedLE\r\nİSTANBUL\nΟΣ\nος\n日本語\n".to_string()
         + &"Needle🦀".repeat(600)
         + "\n"
@@ -1157,4 +1164,106 @@ async fn topic_fixture_scoped_mcp_results_conversations_files_and_cancellation()
         .daemon()
         .with_store(|st| st.authenticate_topic_attempt(&second.id, &token))
         .is_err());
+}
+
+#[test]
+fn office_attachment_artifacts_read_as_document_text_and_binary_spreadsheets_warn() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    for (name, member, xml, expected) in [
+        (
+            "fixture.docx",
+            "word/document.xml",
+            r#"<w:document><w:body><w:p><w:r><w:t>Office &amp; text</w:t></w:r></w:p></w:body></w:document>"#,
+            "Office & text",
+        ),
+        (
+            "fixture.odt",
+            "content.xml",
+            r#"<office:document-content><text:p>OpenDocument text</text:p></office:document-content>"#,
+            "OpenDocument text",
+        ),
+    ] {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file(member, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut writer, xml.as_bytes()).unwrap();
+        let package = writer.finish().unwrap().into_inner();
+        let path = f.paths.data_dir.join("artifacts").join(name);
+        std::fs::write(&path, &package).unwrap();
+        let id = f.record(&path, package.len() as i64, Some(&f.session));
+        let result: Value = serde_json::from_str(
+            &f.daemon()
+                .read_artifact_impl(&f.session, &json!({"id":id}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["text"], expected);
+        assert_eq!(result["total_chars"], expected.chars().count());
+        assert!(!result["text"].as_str().unwrap().contains("PK"));
+    }
+
+    let path = f.paths.data_dir.join("artifacts/fixture.xlsx");
+    let package = b"PK\x03\x04synthetic spreadsheet";
+    std::fs::write(&path, package).unwrap();
+    let id = f.record(&path, package.len() as i64, Some(&f.session));
+    let error = f
+        .daemon()
+        .read_artifact_impl(&f.session, &json!({"id":id}))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("only the attachment name and size"));
+
+    let path = f.paths.data_dir.join("artifacts/control-bytes.pdf");
+    let pdf = b"%PDF-1.7\n1 0 obj\n\x00\x01\x02binary\n%%EOF";
+    std::fs::write(&path, pdf).unwrap();
+    let id = f.record(&path, pdf.len() as i64, Some(&f.session));
+    let error = f
+        .daemon()
+        .read_artifact_impl(&f.session, &json!({"id":id}))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("cannot extract binary MIME type"));
+}
+
+#[test]
+fn ansi_colored_model_text_artifacts_remain_readable() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let text = "\u{1b}[1;31mwarning\u{1b}[0m plain text\n";
+    let path = f.paths.data_dir.join("artifacts/nested/model_text.log");
+    std::fs::write(&path, text).unwrap();
+    let id = f.record(&path, text.len() as i64, Some(&f.session));
+    let result: Value = serde_json::from_str(
+        &f.daemon()
+            .read_artifact_impl(&f.session, &json!({"id":id}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["text"], text);
+}
+
+#[test]
+fn chunked_probe_does_not_make_malformed_full_artifact_readable() {
+    use base64::Engine;
+
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let mut bytes = vec![b'x'; 4095];
+    bytes.extend_from_slice(&[0xe2, b'(', 0xa1]);
+    let started = f
+        .daemon()
+        .attach_begin(&f.session, "malformed.log", bytes.len() as u64, None)
+        .unwrap();
+    let upload_id = started["upload_id"].as_str().unwrap();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    f.daemon().attach_chunk(upload_id, 0, &encoded).unwrap();
+    let attached = f.daemon().attach_finish(upload_id).unwrap();
+    assert_eq!(attached["mime"], "text/plain");
+    assert!(attached.get("warning").is_none());
+
+    let error = f
+        .daemon()
+        .read_artifact_impl(&f.session, &json!({"id":attached["id"]}))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("only the attachment name and size"));
 }

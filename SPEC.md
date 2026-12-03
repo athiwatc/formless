@@ -1423,7 +1423,10 @@ pasting paths.
   an artifact of that Session (20 MB max; the MIME type is guessed from
   the extension when not given). The file waits for the Session's next
   user message, whether sent, steered or queued, and is recorded in that
-  message's metadata.
+  message's metadata. `read_artifact` extracts bounded text from DOCX and
+  ODT document XML when read; it never executes package content. XLSX and
+  other binary formats without a text reader stay as artifacts and show an
+  intake warning that the agent can see only the file name and size.
 - **Chunked uploads** (#909): `AttachBegin {session_id, name, bytes,
   mime?}` checks the size against the limit before any byte is sent and
   returns `{upload_id, chunk_bytes, max_bytes}` (256 KB pieces, well under
@@ -1558,7 +1561,9 @@ pasting paths.
   even if its chip was removed.
 - **What the model sees:** each attachment adds a reference line to the
   message, `[attached: name (mime, bytes), artifact ID; read it with
-  read_artifact]`. Images also go inline as `image_url` parts (8 MB max)
+  read_artifact]`. DOCX and ODT reads return extracted document text rather
+  than ZIP bytes; unsupported binary types are called out in the reference
+  and `read_artifact` refuses to lossily decode them. Images also go inline as `image_url` parts (8 MB max)
   when the model accepts images: `provider.model_meta[model].vision`, then
   `provider.vision`, or a guess from the model name when unset. This works on
   Chat Completions with native tool calling; elsewhere the reference line
@@ -1989,8 +1994,10 @@ pattern (§4.4).
   - `read_module(name, version?)` — a module's source, description,
     version list and the Tools that require it.
   - `read_artifact(id, offset?, length?, grep?)` — a slice (or matching
-    lines) of an artifact this Session stored (§9.6); no approval, and
-    other Sessions' artifacts are refused.
+    lines) of an artifact this Session stored (§9.6); DOCX and ODT return
+    bounded text from their main document XML parts, while unsupported
+    binary artifacts return an explicit error instead of lossy bytes. No
+    approval is needed, and other Sessions' artifacts are refused.
   - `unload_tools(names)` — drop Tools from the Session's listing at its
     next compaction.
   - `read_tool(name, version?, diff_from?)` — the full definition (code,
@@ -2670,9 +2677,12 @@ None ship by default (principle 1).
 - **HTTP transport** (`transport = "http"`, `url`, static `headers`):
   Streamable HTTP (every message POSTed; the answer comes back as the JSON
   body or an SSE body; `Mcp-Session-Id` carried; 429/5xx retried with
-  jittered backoff), falling back to the legacy HTTP+SSE transport (GET
-  event stream announcing an `endpoint`) when the initialize POST is
-  refused with 404/405.
+  jittered backoff). A 404 for a request carrying a session ID causes one
+  fresh initialize/initialized handshake and one retry; ambiguous transport
+  failures are not replayed. Stopping or dropping a session sends a best-effort
+  DELETE with its session ID; 405 is accepted. The client falls back to the
+  legacy HTTP+SSE transport (GET event stream announcing an `endpoint`) when
+  the initialize POST is refused with 404/405.
 - **OAuth 2.1** for HTTP servers (`formless mcp login|logout <server>`):
   protected-resource metadata (from the 401's `WWW-Authenticate`, else the
   well-known URL) → authorization-server metadata → dynamic client
@@ -3803,6 +3813,16 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
   pre-migration copies by their recorded timestamp (not schema version),
   and the database's free pages (VACUUM). Each row
   says how many items and bytes; a real run is audit-logged.
+  In the daemon, manual GC and backup return `BUSY` while a Run, Invocation,
+  or pending handle is active; maintenance serializes new Run admissions while
+  it runs. If the daemon is unreachable, the offline GC/backup fallback first
+  claims exclusive profile ownership and refuses to proceed if the daemon still
+  owns the profile. The database free-space row uses the freelist size measured
+  before cleanup in both dry-run and apply, so pages freed by deleting snapshot
+  payloads are not counted a second time on top of those payload bytes. Apply
+  checks the post-cleanup freelist separately to decide whether to VACUUM; the
+  daemon runs VACUUM on a secondary SQLite connection after releasing the
+  writer Store mutex.
 - **Backup verification and drills.** `formless backup list` lists daily,
   migration and pre-restore database snapshots with sizes and verification age;
   `backup list --json` returns stable machine-readable rows.
@@ -3827,10 +3847,24 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
   Pre-migration retention keeps two newest copies and any receipt-pinned recovery
   point, and prunes only after successfully verifying the newest copy; actual
   removals are logged and audited. Failed verification preserves older copies.
-- **Backups.** The daemon copies the database (`VACUUM INTO`, consistent
-  under WAL) to `<data>/backups/formless-<UTC time>.db` when the newest is
-  a day old (checked hourly), keeping `daemon.backups_keep` (7; 0 = none).
-  `formless backup` / `Backup` / TUI `/backup` take one now. These are
+- **Backups.** The daemon copies the database with SQLite's incremental online
+  backup API from a reader connection to
+  `<data>/backups/formless-<UTC time>.db`, keeping `daemon.backups_keep`
+  (7; 0 = none); the snapshot phase does not hold the writer Store mutex.
+  The destination is compacted off the live writer on a best-effort basis;
+  after compaction failure, the copy is retained only if normal verification
+  succeeds. Verification failure discards that candidate and preserves older
+  backups.
+  Automatic backups are checked hourly when the newest is a day old. An
+  overdue startup backup gets a short grace bounded by the configured idle
+  timeout, then retries; a `BUSY` deferral retries after the smaller of ten
+  seconds and one second less than the idle grace, with a one-second minimum.
+  The daemon stays active while that retry is pending. While a Run,
+  Invocation, or pending handle is active, automatic backup warns and defers,
+  and daemon-side manual backup returns `BUSY`. `formless backup` /
+  `Backup` / TUI `/backup` take one now. When the CLI operates offline under
+  exclusive profile ownership, its direct backup continues to use `VACUUM
+  INTO`. These are
   **database-only** snapshots: copy `artifacts/` and `skills/` separately if they
   are needed. `config.toml`, credential files and OS keyring entries are excluded.
   The database can still contain sensitive conversation and Tool data. A separate
@@ -6264,17 +6298,40 @@ platform APIs leave the feature inactive and do not retry automatically.
     browser action, never by sending a chat message; existing granted and
     denied browser decisions are respected.
   - Settings → This browser subscribes with the relay's VAPID key
-    (`GET /push/key`) and sends `{"relay":"push_subscribe","sub"}` to the
-    room in the clear; a subscription is not Session data. "Turn off"
-    sends `push_unsubscribe`. The room keeps only real subscriptions: an
+    (`GET /push/key`) and sends a `push_subscribe` message with its `sub` and
+    `errorAck:"push_error"` fields to the room in the clear; a subscription
+    is not Session data. The room replies `push_subscribed` only after storing
+    it, or `push_error` with a refusal reason. Older pages without `errorAck`
+    continue to receive `push_refused`. "Turn off" sends `push_unsubscribe`.
+    The room keeps only real subscriptions: an
     `https:` endpoint on a browser push service (FCM, Mozilla, Apple,
     Windows; a self-hosted relay adds hosts with `PUSH_HOSTS`) with a
     65-byte `p256dh` and 16-byte `auth` key, so it never POSTs to a URL a
-    client made up.
+    client made up. Settings reports notifications as on only after the
+    room acknowledges the subscription; a refusal explains the reason,
+    including a full device list, invalid subscription, or push not being
+    configured on the relay.
   - When an approval or `ask_user` question starts waiting, the daemon
-    sends the relay `{"relay":"push"}` (at most every 30 s). The room
-    sends each subscription a payload-free push signed with VAPID and
-    drops subscriptions the push service reports gone (404/410).
+    sends the relay `{"relay":"push"}` immediately, then coalesces further
+    attention during the 30-second gap into one trailing push when the gap
+    expires. The room sends each subscription a payload-free push signed
+    with VAPID and drops subscriptions the push service reports gone
+    (404/410).
+  - A browser's `pushsubscriptionchange` event restores its existing
+    opt-in with the relay's VAPID key and re-registers it after the current
+    authenticated relay handshake; it never asks permission again. The room
+    replaces the previous endpoint during rotation, even at the device cap.
+    If no app window is open, the service worker retains the pending rotation
+    until the next authenticated app connection. A failed VAPID-key lookup
+    leaves the old subscription intact and retries the pending rotation on a
+    later authenticated app connection. Unacknowledged successive rotations
+    keep the original relay endpoint separate from the current local endpoint.
+    Turning notifications off or forgetting the device cancels pending and
+    in-flight recovery; only explicit opt-in clears that disabled state.
+    Settings
+    can send `push_test` to the room's registered subscriptions and receives
+    `push_test_result` with each push service's HTTP result or delivery error
+    by device, without showing or sending endpoint tokens to the page.
   - The VAPID secrets are checked once: the JWK must be the P-256
     private half of `VAPID_PUBLIC_KEY` (and pass a sign/verify round
     trip) and `VAPID_SUBJECT` a `mailto:`/`https:` URL. A bad setup turns
