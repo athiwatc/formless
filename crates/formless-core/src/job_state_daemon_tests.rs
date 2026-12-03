@@ -476,6 +476,48 @@ async fn history_distinguishes_unknown_jobs_from_empty_and_populated_jobs() {
 }
 
 #[tokio::test]
+async fn set_job_options_replaces_delivery_targets() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let job = f.due(None, None);
+    f.daemon()
+        .with_store(|st| {
+            st.set_job_options(
+                &job.id,
+                None,
+                Some(&json!({
+                    "notify": true,
+                    "webhook": "https://example.invalid/original"
+                })),
+            )
+        })
+        .unwrap();
+
+    f.daemon()
+        .handle(Request::SetJobOptions {
+            id: job.id.clone(),
+            overlap: None,
+            deliver: Some(json!({"file": "/tmp/replacement.md"})),
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        f.job(&job.id).deliver,
+        Some(json!({"file": "/tmp/replacement.md"}))
+    );
+
+    f.daemon()
+        .handle(Request::SetJobOptions {
+            id: job.id.clone(),
+            overlap: None,
+            deliver: Some(json!({})),
+        })
+        .await
+        .unwrap();
+    assert!(f.job(&job.id).deliver.is_none());
+}
+
+#[tokio::test]
 async fn concurrent_job_delivery_patches_do_not_restore_cleared_targets() {
     let env = crate::credential_env::EnvGuard::isolated();
     let f = Fixture::new(&env);
@@ -490,15 +532,15 @@ async fn concurrent_job_delivery_patches_do_not_restore_cleared_targets() {
         })
         .unwrap();
 
-    let clear_webhook = f.daemon().handle(Request::SetJobOptions {
+    let clear_webhook = f.daemon().handle(Request::PatchJobOptions {
         id: job.id.clone(),
         overlap: None,
-        deliver: Some(json!({"webhook": null})),
+        deliver: json!({"webhook": null}),
     });
-    let enable_notify = f.daemon().handle(Request::SetJobOptions {
+    let enable_notify = f.daemon().handle(Request::PatchJobOptions {
         id: job.id.clone(),
         overlap: None,
-        deliver: Some(json!({"notify": true})),
+        deliver: json!({"notify": true}),
     });
     let (clear_webhook, enable_notify) = tokio::join!(clear_webhook, enable_notify);
     clear_webhook.unwrap();
@@ -507,10 +549,10 @@ async fn concurrent_job_delivery_patches_do_not_restore_cleared_targets() {
     assert_eq!(f.job(&job.id).deliver, Some(json!({"notify": true})));
 
     f.daemon()
-        .handle(Request::SetJobOptions {
+        .handle(Request::PatchJobOptions {
             id: job.id.clone(),
             overlap: None,
-            deliver: Some(json!({})),
+            deliver: json!({}),
         })
         .await
         .unwrap();

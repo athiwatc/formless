@@ -3995,9 +3995,11 @@ refresh a cache, nightly cleanup.
   firings are skipped. Skips are recorded in the history and audit-logged
   `job.skip`.
   `SetJobOptions {id, overlap, deliver}` changes supplied options without
-  changing omitted ones. A delivery object patches named targets atomically
-  against the latest saved set: null values remove named targets, and an empty
-  object clears all targets. `formless jobs options ID` reads the current
+  changing omitted ones; a supplied delivery object replaces the target set,
+  and an empty object clears it. `PatchJobOptions {id, overlap, deliver}`
+  atomically patches named delivery targets against the latest saved set:
+  null target values remove them, and an empty object clears all targets.
+  `formless jobs options ID` reads the current
   overlap and delivery settings and can change either setting or individual
   delivery targets after creation. Its `--json` output contains the complete
   Job, including exact delivery targets.
@@ -4014,9 +4016,10 @@ refresh a cache, nightly cleanup.
   schedule is unchanged. A successful manual retry records its outcome in
   history; it does not resume a paused schedule or clear its pause reason.
   `formless jobs run ID --json` prints one `{id, status}` object. A manual
-  firing exits with status 1 in both human and JSON modes unless a Run starts;
-  skipped and paused results therefore fail the command.
-- **Delivery:** `deliver` (`AddJob`, `SetJobOptions`; `jobs add --notify
+  firing exits 0 when its Run starts or its message is accepted into the
+  Session queue; skipped, paused and error results exit 1 in both human and
+  JSON modes.
+- **Delivery:** `deliver` (`AddJob`, `SetJobOptions`, `PatchJobOptions`; `jobs add --notify
   --to-file PATH --webhook URL`) sends the answer when the firing's Run
   ends: a desktop notification, a Markdown entry appended to a file,
   and/or a JSON POST (`job_id, prompt, status, answer, session_id`).

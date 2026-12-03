@@ -90,7 +90,9 @@ formless jobs options JOB_ID --json
 
 Change options after creation. Delivery flags update only their named target,
 preserving other targets; concurrent edits are merged against the latest saved
-targets. `--clear-delivery` removes all delivery targets.
+targets using an atomic patch request. A daemon that does not support this
+request returns an explicit unsupported error instead of applying a replacement.
+`--clear-delivery` removes all delivery targets.
 
 ```sh
 formless jobs options JOB_ID --overlap queue
@@ -131,8 +133,9 @@ formless jobs rm JOB_ID
 
 History shows recent firing outcomes and their Sessions. `disable` pauses future
 firings. `run` explicitly fires once now without enabling a paused schedule
-or changing it. A skipped or paused manual firing exits with status 1
-(including with `--json`, which prints the result before exiting).
+or changing it. A manual firing succeeds when its Run starts or its message is
+accepted into the Session queue; skipped, paused, or error results exit with
+status 1 (including with `--json`, which prints the result before exiting).
 `jobs add --json` prints the created Job, with any keep-alive warning,
 as one JSON object. `rm` removes the schedule. The TUI's `/jobs` and the web
 Settings Jobs section also let you inspect, approve and manage Jobs.

@@ -1178,7 +1178,7 @@ enum JobsAction {
     },
     /// Fire a job now (its schedule is unchanged)
     #[command(
-        long_about = "Fire a job now without changing its schedule. A firing skipped by overlap or queue limits is still reported, and exits with status 1. --json prints one JSON object ({id, status}) before that exit."
+        long_about = "Fire a job now without changing its schedule. A manual firing succeeds when its Run starts or its message is accepted into the Session queue. Skipped, paused, and error results exit with status 1. --json prints one JSON object ({id, status}) before that exit."
     )]
     Run {
         /// Scheduled job ID
@@ -7856,6 +7856,25 @@ fn job_delivery_patch(
     (!patch.is_empty()).then_some(serde_json::Value::Object(patch))
 }
 
+fn job_options_request(
+    id: String,
+    overlap: Option<String>,
+    deliver: Option<serde_json::Value>,
+) -> Request {
+    match deliver {
+        Some(deliver) => Request::PatchJobOptions {
+            id,
+            overlap,
+            deliver,
+        },
+        None => Request::SetJobOptions {
+            id,
+            overlap,
+            deliver: None,
+        },
+    }
+}
+
 fn job_delivery_summary(delivery: &serde_json::Value) -> String {
     let mut targets = Vec::new();
     if delivery["notify"] == true {
@@ -7875,9 +7894,9 @@ fn job_delivery_summary(delivery: &serde_json::Value) -> String {
 }
 
 fn job_run_failed(result: &serde_json::Value) -> bool {
-    !result["status"]
-        .as_str()
-        .is_some_and(|status| status.starts_with("started in session "))
+    !result["status"].as_str().is_some_and(|status| {
+        status.starts_with("started in session ") || status.starts_with("accepted in session ")
+    })
 }
 
 fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
@@ -8059,11 +8078,7 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                 webhook,
             );
             let updated = if overlap.is_some() || deliver.is_some() {
-                daemon(Request::SetJobOptions {
-                    id: id.clone(),
-                    overlap,
-                    deliver,
-                })?
+                daemon(job_options_request(id.clone(), overlap, deliver))?
             } else {
                 let jobs = daemon(Request::ListJobs)?;
                 jobs.as_array()
@@ -11665,7 +11680,28 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
     }
 
     #[test]
-    fn manual_job_run_fails_unless_a_run_started() {
+    fn job_options_delivery_edits_use_patch_request() {
+        assert!(matches!(
+            super::job_options_request(
+                "job".into(),
+                None,
+                Some(serde_json::json!({"notify": null}))
+            ),
+            Request::PatchJobOptions { deliver, .. }
+                if deliver == serde_json::json!({"notify": null})
+        ));
+        assert!(matches!(
+            super::job_options_request("job".into(), Some("queue".into()), None),
+            Request::SetJobOptions {
+                overlap: Some(overlap),
+                deliver: None,
+                ..
+            } if overlap == "queue"
+        ));
+    }
+
+    #[test]
+    fn manual_job_run_fails_unless_started_or_accepted() {
         assert!(super::job_run_failed(&serde_json::json!({
             "status": "skipped: the previous firing is still running"
         })));
@@ -11677,6 +11713,9 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
         })));
         assert!(!super::job_run_failed(&serde_json::json!({
             "status": "started in session s"
+        })));
+        assert!(!super::job_run_failed(&serde_json::json!({
+            "status": "accepted in session s"
         })));
         assert!(super::job_run_failed(&serde_json::json!({})));
     }
