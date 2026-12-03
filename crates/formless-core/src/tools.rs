@@ -1749,15 +1749,15 @@ fn schema_skeleton(
     work: &mut usize,
     depth: usize,
 ) -> Value {
+    if depth >= MAX_SKELETON_DEPTH || *work == 0 {
+        return Value::Null;
+    }
+    *work -= 1;
     if include_optional {
         if let Some(hint) = manual_explicit_skeleton_hint(schema) {
             return hint;
         }
     }
-    if depth >= MAX_SKELETON_DEPTH || *work == 0 {
-        return Value::Null;
-    }
-    *work -= 1;
     let Some(object) = schema.as_object() else {
         return Value::Null;
     };
@@ -2511,6 +2511,21 @@ mod skeleton_tests {
         );
         assert_eq!(input_skeleton(&json!({})), Value::Null);
         assert_eq!(minimal_input(&json!({})), json!({}));
+    }
+
+    #[test]
+    fn nested_manual_hints_consume_generation_work() {
+        let schema = json!({
+            "type": "array",
+            "minItems": 6,
+            "items": {"default": "hint"}
+        });
+        let mut work = 3;
+
+        let input = schema_local_skeleton(&schema, &schema, true, &mut Vec::new(), &mut work, 0);
+
+        assert_eq!(input, json!(["hint", "hint", "hint"]));
+        assert_eq!(work, 0);
     }
 
     #[test]
