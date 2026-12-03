@@ -15,7 +15,7 @@ const fn = name => {
 const node = (tag, props, ...children) => ({
   tag,
   props: props || {},
-  children,
+  children: children.filter(child => child != null && child !== false),
   append(...kids) { for (const kid of kids) this.children.push(kid); },
 });
 const context = vm.createContext({ h: node });
@@ -153,6 +153,42 @@ test('Canvas history explains retention gaps and fully expired heads', () => {
   assert.equal(context.canvasHistoryNotice({ historyTruncated: true }), 'Older versions expired under artifact retention.');
   assert.equal(context.canvasHistoryNotice({ expired: true, historyTruncated: true }), 'Canvas history expired under artifact retention. Unsaved edits remain in this pane.');
   assert.equal(context.canvasHistoryNotice({}), null);
+});
+
+test('Canvas pane does not append absent optional children as literal null text', () => {
+  const pane = {
+    children: [],
+    classList: { remove() {} },
+    replaceChildren() { this.children = []; },
+    append(...children) {
+      for (const child of children) this.children.push(child == null ? String(child) : child);
+    },
+  };
+  const state = {
+    name: 'Plan',
+    kind: 'code',
+    content: 'harmless content',
+    dirty: false,
+    versions: [{ version_id: 'head', version: 1, author: 'agent', created_at: '2024-01-01T00:00:00Z' }],
+    headVersionId: 'head',
+    remoteHead: null,
+    reviewed: null,
+    diff: null,
+    historyTruncated: false,
+    expired: false,
+  };
+  const renderContext = vm.createContext({
+    S: { canvas: state },
+    $: () => pane,
+    h: node,
+    uiFormat: value => String(value),
+    canvasHistoryNotice: context.canvasHistoryNotice,
+    canvasPreview() {},
+  });
+  vm.runInContext(fn('renderCanvasPane') + '\nthis.renderCanvasPane = renderCanvasPane;', renderContext);
+  renderContext.renderCanvasPane();
+  assert.equal(pane.children.includes('null'), false);
+  assert.ok(pane.children.length > 0);
 });
 
 test('HTML Canvas preview is sandboxed and uses a restrictive document policy', () => {

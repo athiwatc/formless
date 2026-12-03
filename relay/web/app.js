@@ -4443,7 +4443,7 @@
           class: "btn small", type: "button", onclick: () => restoreCanvasVersion(state.reviewed.version.version_id),
         }, "Restore as new version")),
       state.diff || h("pre", { class: "diff artifact-text" }, state.reviewed.content)) : null;
-    pane.append(
+    for (const child of [
       h("div", { class: "canvas-pane-head" }, title, status, close),
       conflict,
       editor,
@@ -4453,7 +4453,9 @@
       historyNotice ? h("p", { class: "muted", role: "status" }, historyNotice) : null,
       history,
       review,
-    );
+    ]) {
+      if (child != null && child !== false) pane.append(child);
+    }
     canvasPreview(pane, state, state.content);
   }
 
