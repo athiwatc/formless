@@ -819,10 +819,12 @@ fn ratings_reject_running_paused_and_resumed_runs() {
     store.set_run_status(&resumed, "resumed").unwrap();
 
     for run in [&paused, &running, &resumed] {
-        assert_eq!(
-            store.rate_run(&session, Some(run), "bad", None).unwrap(),
-            None
-        );
+        for rating in ["good", "bad"] {
+            assert_eq!(
+                store.rate_run(&session, Some(run), rating, None).unwrap(),
+                None
+            );
+        }
     }
     assert_eq!(
         store.rate_run(&session, None, "good", None).unwrap(),
@@ -846,6 +848,105 @@ fn ratings_reject_running_paused_and_resumed_runs() {
         store.rate_run(&unfinished, None, "bad", None).unwrap(),
         None
     );
+}
+
+#[test]
+fn default_unrate_clears_newest_legacy_unfinished_rating() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let earlier_completed = store.create_run(&session).unwrap();
+    store
+        .set_run_status(&earlier_completed, "completed")
+        .unwrap();
+    store
+        .rate_run(&session, Some(&earlier_completed), "good", None)
+        .unwrap();
+
+    let paused_legacy = store.create_run(&session).unwrap();
+    store.set_run_status(&paused_legacy, "completed").unwrap();
+    store
+        .rate_run(&session, Some(&paused_legacy), "bad", None)
+        .unwrap();
+    store.set_run_status(&paused_legacy, "paused").unwrap();
+
+    assert_eq!(
+        store.rate_run(&session, None, "", None).unwrap(),
+        Some(paused_legacy.clone())
+    );
+    let runs = store.run_metrics_for(Some(&session), 10, None).unwrap();
+    let rating = |run_id: &str| {
+        runs.iter()
+            .find(|run| run.run_id == run_id)
+            .unwrap()
+            .rating
+            .as_str()
+    };
+    assert_eq!(rating(&paused_legacy), "");
+    assert_eq!(rating(&earlier_completed), "good");
+
+    let second_session = store.create_session(None).unwrap().id;
+    let older_rated = store.create_run(&second_session).unwrap();
+    store.set_run_status(&older_rated, "completed").unwrap();
+    store
+        .rate_run(&second_session, Some(&older_rated), "good", None)
+        .unwrap();
+    let newer_unrated = store.create_run(&second_session).unwrap();
+    store.set_run_status(&newer_unrated, "completed").unwrap();
+
+    assert_eq!(
+        store.rate_run(&second_session, None, "", None).unwrap(),
+        Some(newer_unrated.clone())
+    );
+    let runs = store
+        .run_metrics_for(Some(&second_session), 10, None)
+        .unwrap();
+    assert_eq!(
+        runs.iter()
+            .find(|run| run.run_id == older_rated)
+            .unwrap()
+            .rating,
+        "good"
+    );
+}
+
+#[test]
+fn explicit_unrate_clears_only_existing_legacy_unfinished_ratings() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let paused_legacy = store.create_run(&session).unwrap();
+    store.set_run_status(&paused_legacy, "completed").unwrap();
+    store
+        .rate_run(&session, Some(&paused_legacy), "bad", None)
+        .unwrap();
+    store.set_run_status(&paused_legacy, "paused").unwrap();
+
+    assert_eq!(
+        store
+            .rate_run(&session, Some(&paused_legacy), "", None)
+            .unwrap(),
+        Some(paused_legacy.clone())
+    );
+    for rating in ["good", "bad"] {
+        assert_eq!(
+            store
+                .rate_run(&session, Some(&paused_legacy), rating, None)
+                .unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        store
+            .rate_run(&session, Some(&paused_legacy), "", None)
+            .unwrap(),
+        None
+    );
+    let run = store
+        .run_metrics_for(Some(&session), 10, None)
+        .unwrap()
+        .into_iter()
+        .find(|run| run.run_id == paused_legacy)
+        .unwrap();
+    assert!(run.rating.is_empty());
 }
 
 #[test]

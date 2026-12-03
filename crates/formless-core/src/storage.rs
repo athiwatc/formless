@@ -4815,7 +4815,9 @@ impl Store {
     /// or "" to clear, with an optional comment. A bad rating counts as
     /// the `rated_bad` outcome for Run metrics and the primary role's
     /// routing stats (SPEC §8.7, §4.6). Running, paused and resumed Runs
-    /// cannot be rated. Returns the rated Run's id.
+    /// cannot receive a new rating, but an existing legacy rating on one may
+    /// be cleared. Default clears also consider newer unfinished Runs with
+    /// existing ratings. Returns the selected Run's id.
     pub fn rate_run(
         &self,
         session_id: &str,
@@ -4830,9 +4832,10 @@ impl Store {
                 .conn
                 .query_row(
                     "SELECT id FROM runs WHERE session_id=?1
-                     AND status NOT IN ('running','paused','resumed')
+                     AND (status NOT IN ('running','paused','resumed')
+                       OR (?2='' AND rating<>''))
                      ORDER BY created_at DESC, rowid DESC LIMIT 1",
-                    params![session_id],
+                    params![session_id, rating],
                     |r| r.get(0),
                 )
                 .optional()?,
@@ -4842,7 +4845,9 @@ impl Store {
         };
         let n = self.ex(
             "UPDATE runs SET rating=?3, rating_comment=?4
-             WHERE id=?1 AND session_id=?2 AND status NOT IN ('running','paused','resumed')",
+             WHERE id=?1 AND session_id=?2
+               AND (status NOT IN ('running','paused','resumed')
+                 OR (?3='' AND rating<>''))",
             params![
                 run_id,
                 session_id,
