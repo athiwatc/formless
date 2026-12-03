@@ -17469,21 +17469,25 @@ impl Daemon {
         } else {
             utility_model.as_deref()
         };
-        let selected_context_tokens = if daemon_model == &main_model {
-            context_tokens
-        } else {
-            self.context_window(&task_provider, daemon_model).await.0
-        };
         let fallback_enabled = daemon_utility_model.is_some_and(|utility| utility != main_model);
-        let (chunk_context_tokens, chunk_ratio) = if fallback_enabled {
-            let main_ratio = self.with_reader(|st| st.token_ratio(&key, &main_model))?;
-            (
-                selected_context_tokens.min(context_tokens),
-                ratio.max(main_ratio),
-            )
-        } else {
-            (selected_context_tokens, ratio)
-        };
+        let mut summary_models = vec![daemon_model.clone()];
+        if fallback_enabled && !summary_models.contains(&main_model) {
+            summary_models.push(main_model.clone());
+        }
+        let mut summary_budgets = Vec::with_capacity(summary_models.len());
+        for summary_model in summary_models {
+            let model_context_tokens = if summary_model == main_model {
+                context_tokens
+            } else {
+                self.context_window(&task_provider, &summary_model).await.0
+            };
+            let model_ratio = self.with_reader(|st| st.token_ratio(&key, &summary_model))?;
+            summary_budgets.push(SummaryModelBudget {
+                model: summary_model,
+                context_tokens: model_context_tokens as usize,
+                ratio: model_ratio,
+            });
+        }
         let summary = if cfg.compaction.server_side {
             match counted(
                 "compaction",
@@ -17511,10 +17515,9 @@ impl Daemon {
                         daemon_model,
                         daemon_utility_model,
                         &main_model,
-                        chunk_context_tokens,
+                        &summary_budgets,
                         session_id,
                         usage_run,
-                        chunk_ratio,
                     )
                     .await?
                 }
@@ -17526,10 +17529,9 @@ impl Daemon {
                 daemon_model,
                 daemon_utility_model,
                 &main_model,
-                chunk_context_tokens,
+                &summary_budgets,
                 session_id,
                 usage_run,
-                chunk_ratio,
             )
             .await?
         };
@@ -22103,6 +22105,103 @@ mod internal_usage_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn compaction_merge_budgets_pair_each_models_context_with_its_ratio() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let merge = body["messages"][1]["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("Merge them into one"));
+                    seen.lock()
+                        .unwrap()
+                        .push((model.clone(), prompt_tokens, merge));
+                    let context_limit = if model == "utility" { 16_384 } else { 4_096 };
+                    if prompt_tokens > context_limit {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt exceeds model context"})),
+                        )
+                            .into_response();
+                    }
+                    AxumJson(json!({
+                        "choices": [{"message": {"content": "fact ".repeat(310)}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 310}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config
+            .provider
+            .model_context_tokens
+            .insert("main".into(), 4_096);
+        config
+            .provider
+            .model_context_tokens
+            .insert("utility".into(), 16_384);
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let key = crate::tokens::provider_key("default", &cfg.provider);
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                for _ in 0..30 {
+                    store.observe_prompt_tokens(&key, "utility", 100, 400)?;
+                }
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..80 {
+                    let text = format!("turn {index}: {}", "word ".repeat(1_000));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 4_096, last, None)
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.iter().any(|(_, _, merge)| *merge),
+            "expected merge requests: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|(model, tokens, _)| { model == "utility" && *tokens <= 16_384 }),
+            "requests should fit their model and preserve utility-first routing: {requests:?}"
+        );
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn compaction_falls_back_once_and_records_the_provider_reported_model() {
         use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -22662,36 +22761,49 @@ fn compaction_text<'a>(msgs: impl Iterator<Item = &'a formless_protocol::Message
 
 /// Summarise `input`, in pieces when it is bigger than half the context
 /// the summary is made in, then merge the pieces' summaries (#619).
+#[derive(Clone)]
+struct SummaryModelBudget {
+    model: String,
+    context_tokens: usize,
+    ratio: f64,
+}
+
 async fn summarize_in_chunks(
     provider: &Provider,
     input: &str,
     model: &str,
     utility_model: Option<&str>,
     main_model: &str,
-    context_tokens: u32,
+    budgets: &[SummaryModelBudget],
     session_id: &str,
     run_id: &str,
-    ratio: f64,
 ) -> Result<String> {
     let compact_provider = provider.resolved_dispatch(model);
     let main_provider = provider.resolved_dispatch(main_model);
-    let context_window = context_tokens as usize;
-    let output_reserve = (context_window / 4).max(512).min(context_window / 2);
-    let request_budget = context_window.saturating_sub(output_reserve);
-    let estimate_request = |text: &str, request_model: &str| {
+    let estimate_request = |text: &str, budget: &SummaryModelBudget| {
         let messages = [
-            json!({"role": "system", "content": crate::provider::SUMMARIZE_PROMPT}),
+            json!({
+                "role": "system",
+                "content": crate::provider::SUMMARIZE_PROMPT
+            }),
             json!({
                 "role": "user",
                 "content": crate::provenance::frame("conversation_history", &[], text)
             }),
         ];
-        crate::tokens::calibrated(provider.prompt_tokens(&messages, &[], request_model), ratio)
+        crate::tokens::calibrated(
+            provider.prompt_tokens(&messages, &[], &budget.model),
+            budget.ratio,
+        )
     };
     let fallback_enabled = utility_model.is_some_and(|utility| utility != main_model);
     let request_fits = |text: &str| {
-        estimate_request(text, model) <= request_budget
-            && (!fallback_enabled || estimate_request(text, main_model) <= request_budget)
+        budgets.iter().all(|budget| {
+            let context_window = budget.context_tokens;
+            let output_reserve = (context_window / 4).max(512).min(context_window / 2);
+            estimate_request(text, budget)
+                <= context_window.saturating_sub(output_reserve)
+        })
     };
     if request_fits(input) {
         return counted(
