@@ -106,6 +106,15 @@ excerpt. Use these sections, leaving out any that would be empty:\n\
 ## Open — what is unfinished, pending or was asked and not yet answered.\n\
 Keep it under about 600 words. Output only the summary.";
 
+pub(crate) fn summarize_prompt(max_output_tokens: Option<u64>) -> String {
+    match max_output_tokens {
+        Some(limit) => format!(
+            "{SUMMARIZE_PROMPT}\nKeep the summary under {limit} output tokens, preserving the important details without reaching the limit."
+        ),
+        None => SUMMARIZE_PROMPT.to_string(),
+    }
+}
+
 fn url(base: &str, path: &str) -> String {
     format!("{}/{path}", base.trim_end_matches('/'))
 }
@@ -2781,9 +2790,23 @@ impl Provider {
         model: &str,
         effort: Option<&str>,
     ) -> Result<(CompletionResult, Option<StructuredOutputError>)> {
+        self.complete_with_usage_inner_with_output_limit(messages, model, effort, None)
+            .await
+    }
+
+    async fn complete_with_usage_inner_with_output_limit(
+        &self,
+        messages: &[Value],
+        model: &str,
+        effort: Option<&str>,
+        max_output_tokens: Option<u64>,
+    ) -> Result<(CompletionResult, Option<StructuredOutputError>)> {
         let dispatch = self.native_dispatch(messages, model);
         let (v, served, used_fallback, unknown_cost) = if self.cfg.anthropic() {
             let mut body = crate::anthropic::body(model, messages, &[], false, effort, false);
+            if let Some(limit) = max_output_tokens {
+                body["max_tokens"] = json!(limit);
+            }
             let (resp, _, served, used_fallback, permit) =
                 dispatch.post_provider(&mut body, None, true).await?;
             let unknown = permit.accounting.as_ref().is_some_and(|a| a.unknown_cost);
@@ -2799,6 +2822,13 @@ impl Provider {
             } else {
                 json!({"model": model, "messages": messages, "stream": false})
             };
+            if let Some(limit) = max_output_tokens {
+                if self.cfg.responses() {
+                    body["max_output_tokens"] = json!(limit);
+                } else {
+                    body["max_tokens"] = json!(limit);
+                }
+            }
             dispatch.post_chat_served(&mut body, effort).await?
         };
         let accounting_model = response_served_model(&v).unwrap_or(&served).to_string();
@@ -4158,6 +4188,36 @@ impl Provider {
             bail!("the model returned an empty summary; nothing was compacted");
         }
         Ok(summary)
+    }
+
+    pub(crate) async fn summarize_with_output_limit(
+        &self,
+        text: &str,
+        model: &str,
+        max_output_tokens: u64,
+    ) -> Result<String> {
+        let messages = [
+            json!({"role": "system", "content": summarize_prompt(Some(max_output_tokens))}),
+            json!({"role": "user", "content": crate::provenance::frame("conversation_history", &[], text)}),
+        ];
+        let options = CompletionOptions::default();
+        let messages = Self::completion_messages(&messages, &options);
+        let dispatch = self.completion_dispatch(&options);
+        let (result, _) = dispatch
+            .complete_with_usage_inner_with_output_limit(
+                &messages,
+                model,
+                None,
+                Some(max_output_tokens),
+            )
+            .await?;
+        if result.output_limited {
+            bail!("the summary was cut off at the output limit; nothing was compacted");
+        }
+        if result.text.trim().is_empty() {
+            bail!("the model returned an empty summary; nothing was compacted");
+        }
+        Ok(result.text)
     }
 }
 

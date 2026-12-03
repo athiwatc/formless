@@ -22202,6 +22202,115 @@ mod internal_usage_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn chunked_compaction_bounds_long_summaries_to_small_model_window() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let max_output = body["max_tokens"].as_u64().unwrap_or_default() as usize;
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let user = body["messages"][1]["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let merge = user.contains("Merge them into one");
+                    if prompt_tokens + max_output > 2_048 {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt and output exceed model context"})),
+                        )
+                            .into_response();
+                    }
+                    let output_words = if max_output == 0 {
+                        600
+                    } else {
+                        (max_output / 2).min(600).max(1)
+                    };
+                    seen.lock().unwrap().push((
+                        model.clone(),
+                        prompt_tokens,
+                        max_output,
+                        output_words,
+                        merge,
+                        user,
+                    ));
+                    AxumJson(json!({
+                        "choices": [{"message": {"content": "fact ".repeat(output_words)}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": output_words}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config
+            .provider
+            .model_context_tokens
+            .insert("main".into(), 2_048);
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..12 {
+                    let text = format!("source_marker_{index} {}", "fact ".repeat(1_000));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 2_048, last, None)
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert!(requests.len() < 100, "merging must make bounded progress");
+        assert!(requests.iter().any(|(_, _, _, _, merge, _)| *merge));
+        assert!(requests
+            .iter()
+            .all(|(model, prompt, max_output, output_words, _, _)| {
+                model == "main"
+                    && *max_output > 0
+                    && *output_words <= *max_output
+                    && prompt + max_output <= 2_048
+            }));
+        for index in 0..12 {
+            let marker = format!("source_marker_{index}");
+            assert!(
+                requests
+                    .iter()
+                    .any(|(_, _, _, _, merge, user)| !merge && user.contains(&marker)),
+                "source content {marker} was not sent"
+            );
+        }
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn compaction_falls_back_once_and_records_the_provider_reported_model() {
         use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -22780,11 +22889,16 @@ async fn summarize_in_chunks(
 ) -> Result<String> {
     let compact_provider = provider.resolved_dispatch(model);
     let main_provider = provider.resolved_dispatch(main_model);
+    let max_output_tokens = budgets
+        .iter()
+        .map(|budget| ((budget.context_tokens as f64 / (8.0 * budget.ratio)).floor() as u64).max(1))
+        .min()
+        .unwrap_or(1);
     let estimate_request = |text: &str, budget: &SummaryModelBudget| {
         let messages = [
             json!({
                 "role": "system",
-                "content": crate::provider::SUMMARIZE_PROMPT
+                "content": crate::provider::summarize_prompt(Some(max_output_tokens))
             }),
             json!({
                 "role": "user",
@@ -22799,10 +22913,8 @@ async fn summarize_in_chunks(
     let fallback_enabled = utility_model.is_some_and(|utility| utility != main_model);
     let request_fits = |text: &str| {
         budgets.iter().all(|budget| {
-            let context_window = budget.context_tokens;
-            let output_reserve = (context_window / 4).max(512).min(context_window / 2);
-            estimate_request(text, budget)
-                <= context_window.saturating_sub(output_reserve)
+            estimate_request(text, budget).saturating_add(max_output_tokens as usize)
+                <= budget.context_tokens
         })
     };
     if request_fits(input) {
@@ -22814,8 +22926,8 @@ async fn summarize_in_chunks(
                 "compaction",
                 utility_model,
                 main_model,
-                compact_provider.summarize(input, model),
-                main_provider.summarize(input, main_model),
+                compact_provider.summarize_with_output_limit(input, model, max_output_tokens),
+                main_provider.summarize_with_output_limit(input, main_model, max_output_tokens),
             ),
         )
         .await;
@@ -22892,8 +23004,12 @@ async fn summarize_in_chunks(
                     "compaction",
                     utility_model,
                     main_model,
-                    compact_provider.summarize(&framed, model),
-                    main_provider.summarize(&framed, main_model),
+                    compact_provider.summarize_with_output_limit(&framed, model, max_output_tokens),
+                    main_provider.summarize_with_output_limit(
+                        &framed,
+                        main_model,
+                        max_output_tokens,
+                    ),
                 ),
             )
             .await?,
@@ -22950,8 +23066,16 @@ async fn summarize_in_chunks(
                         "compaction",
                         utility_model,
                         main_model,
-                        compact_provider.summarize(&merged, model),
-                        main_provider.summarize(&merged, main_model),
+                        compact_provider.summarize_with_output_limit(
+                            &merged,
+                            model,
+                            max_output_tokens,
+                        ),
+                        main_provider.summarize_with_output_limit(
+                            &merged,
+                            main_model,
+                            max_output_tokens,
+                        ),
                     ),
                 )
                 .await?,
