@@ -803,10 +803,13 @@ link is preserved unless its persisted task has expired under the configured
 retention policy. With retention disabled, GC does not collect links, including
 fully orphaned links. When retention is enabled for any provider, GC also
 removes links whose call and task rows are both absent; links to an expired
-task are removed with that task. Unconfigured or unknown provider receipts are
-not collected. This keeps current supported windows unchanged, but cannot
-restore history after a later window expansion; choose retention with expected
-future windows in mind.
+task are removed with that task. For a `resource_only` call whose provider
+column is null (such as server-side compaction), GC attributes retention only
+when every captured attempt names the same non-empty provider. This attribution
+does not make the call quality evidence; missing or mixed provider attempts and
+unconfigured providers remain untouched. This keeps current supported windows
+unchanged, but cannot restore history after a later window expansion; choose
+retention with expected future windows in mind.
 Model alias chains resolve to a fixed point at raw selection; cycles, `auto`,
 and collisions with known built-in IDs are rejected when saving and reported by
 doctor and `ListProviders`. A remote custom-ID collision is checked by

@@ -92,6 +92,32 @@ const EXPIRED_TASKS_CTE: &str = "WITH limits AS (
      ELSE t.finished_at_ms END
  ELSE t.finished_at_ms END < l.cutoff)";
 
+const CALL_RETENTION_PROVIDER_CTES: &str = "call_attempts AS (
+ SELECT c.id,
+   CASE WHEN a.type='object' THEN
+     CASE WHEN json_type(a.value,'$.identity.provider')='text'
+       THEN json_extract(a.value,'$.identity.provider') END
+   END AS provider
+ FROM routing_calls c
+ JOIN json_each(
+   CASE WHEN json_valid(c.payload) THEN
+     CASE WHEN json_type(c.payload,'$.resource_only')='true'
+           AND json_type(c.payload,'$.attempts')='array'
+       THEN json_extract(c.payload,'$.attempts')
+       ELSE '[]' END
+   ELSE '[]' END
+ ) AS a
+ WHERE c.provider IS NULL
+), call_providers AS (
+ SELECT c.id,c.provider FROM routing_calls c WHERE c.provider IS NOT NULL
+ UNION ALL
+ SELECT id,MIN(provider) FROM call_attempts
+ GROUP BY id
+ HAVING COUNT(*)=COUNT(provider)
+    AND COUNT(DISTINCT provider)=1
+    AND MIN(provider)<>''
+)";
+
 pub(super) const SCHEMA: &str = "
 CREATE TABLE routing_calls (
  id TEXT PRIMARY KEY, finished_at_ms INTEGER NOT NULL,
@@ -336,9 +362,10 @@ impl Store {
         }
 
         let call_sql = format!(
-            "{EXPIRED_TASKS_CTE}
+            "{EXPIRED_TASKS_CTE}, {CALL_RETENTION_PROVIDER_CTES}
              SELECT c.id,length(CAST(c.payload AS BLOB)) FROM routing_calls c
-             JOIN limits l ON l.provider=c.provider
+             JOIN call_providers cp ON cp.id=c.id
+             JOIN limits l ON l.provider=cp.provider
              WHERE CASE WHEN json_valid(c.payload) THEN
                CASE WHEN json_type(c.payload,'$.routing_recorded_at_ms')='integer'
                  THEN MAX(c.finished_at_ms,json_extract(c.payload,'$.routing_recorded_at_ms'))
@@ -1635,6 +1662,127 @@ mod tests {
             1
         );
         assert!(st.routing_task_final_persisted("late-task").unwrap());
+
+        drop(st);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn gc_expires_attributed_compaction_receipts_but_keeps_legacy_ambiguous_and_unknown() {
+        let root =
+            std::env::temp_dir().join(format!("fl-routing-compaction-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let paths = crate::Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let st = Store::open(&paths.db_file()).unwrap();
+        let mut cfg = crate::Config::default();
+        cfg.provider.routing_window_days = 7;
+        cfg.provider.routing_retention_days = Some(7);
+        let now_ms = chrono::Utc::now().timestamp_millis();
+        let now = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(now_ms).unwrap();
+        let old_at = now_ms - 60 * 24 * 60 * 60 * 1000;
+
+        let compaction = |id: &str| {
+            let mut receipt = record(&cfg, "compact-helper", Some(0.002), old_at);
+            receipt.id = id.into();
+            receipt.resource_only = true;
+            receipt.outcome = Outcome::Neutral(Neutral::Unknown);
+            receipt
+        };
+        let new_compaction = compaction("new-compaction");
+        let legacy_compaction = compaction("legacy-compaction");
+        let mut mixed_compaction = compaction("mixed-compaction");
+        let mut other_attempt = mixed_compaction.attempts[0].clone();
+        other_attempt.id = "other-attempt".into();
+        other_attempt.identity = Identity::new(
+            "unconfigured",
+            &crate::config::ProviderCfg::default(),
+            "compact-helper",
+        );
+        mixed_compaction.attempts.push(other_attempt);
+        let mut unknown_compaction = compaction("unknown-compaction");
+        unknown_compaction.attempts[0].identity = Identity::new(
+            "unconfigured",
+            &crate::config::ProviderCfg::default(),
+            "compact-helper",
+        );
+
+        st.record_routing(&[
+            Receipt::Call(new_compaction),
+            Receipt::Call(legacy_compaction),
+            Receipt::Call(mixed_compaction),
+            Receipt::Call(unknown_compaction),
+        ])
+        .unwrap();
+        for id in ["new-compaction", "mixed-compaction", "unknown-compaction"] {
+            st.conn
+                .execute(
+                    "UPDATE routing_calls SET payload=json_set(payload,'$.routing_recorded_at_ms',?1) WHERE id=?2",
+                    rusqlite::params![old_at, id],
+                )
+                .unwrap();
+        }
+        st.conn
+            .execute(
+                "UPDATE routing_calls SET payload=json_remove(payload,'$.routing_recorded_at_ms') WHERE id='legacy-compaction'",
+                [],
+            )
+            .unwrap();
+        assert_eq!(
+            st.conn
+                .query_row(
+                    "SELECT COUNT(*) FROM routing_calls WHERE provider IS NULL",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .unwrap(),
+            4,
+            "retention attribution must not make neutral compactions quality evidence"
+        );
+        assert!(st
+            .routing_call_stats(&cfg, "default", now)
+            .unwrap()
+            .is_empty());
+
+        let preview = crate::housekeeping::gc_at(&paths, &st, &cfg, true, now_ms).unwrap();
+        let preview_row = preview["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "routing receipts")
+            .unwrap();
+        assert_eq!(preview_row["calls"], 2);
+        assert_eq!(preview_row["tasks"], 0);
+        assert_eq!(preview_row["links"], 0);
+        let collected = crate::housekeeping::gc_at(&paths, &st, &cfg, false, now_ms).unwrap();
+        let collected_row = collected["kinds"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|row| row["kind"] == "routing receipts")
+            .unwrap();
+        assert_eq!(preview_row["calls"], collected_row["calls"]);
+        assert_eq!(preview_row["tasks"], collected_row["tasks"]);
+        assert_eq!(preview_row["links"], collected_row["links"]);
+        for (id, expected) in [
+            ("new-compaction", false),
+            ("legacy-compaction", false),
+            ("mixed-compaction", true),
+            ("unknown-compaction", true),
+        ] {
+            let exists: bool = st
+                .conn
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM routing_calls WHERE id=?1)",
+                    [id],
+                    |row| row.get(0),
+                )
+                .unwrap();
+            assert_eq!(exists, expected, "unexpected retention for {id}");
+        }
+        assert!(st
+            .routing_call_stats(&cfg, "default", now)
+            .unwrap()
+            .is_empty());
 
         drop(st);
         std::fs::remove_dir_all(root).unwrap();
