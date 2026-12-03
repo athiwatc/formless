@@ -2536,7 +2536,8 @@ pattern (§4.4).
   notes when applied. A matching note satisfies the proposal without being
   modified or linked, whether enabled or disabled. Rollback removes a
   proposal-created note only after no other matching memory proposal remains
-  applied, preserving pre-existing notes and shared proposal memories. The
+  applied, preserving pre-existing notes and shared proposal memories. Editing
+  or toggling a proposal-created note detaches it from rollback ownership. The
   optimiser measures the proposal against the
   current prompt on the scenario eval suite (§8.6; baseline vs
   candidate scores are stored), and only a measured proposal that beats
@@ -2972,7 +2973,8 @@ suite cannot measure preferences.
   a proposal without being modified or linked, whether enabled or disabled.
   Rollback removes a proposal-created note only after no other matching memory
   proposal remains applied, preserving pre-existing notes and shared proposal
-  memories.
+  memories. Editing or toggling a proposal-created note detaches it from
+  rollback ownership.
 
 ### 7.12 Orchestration scripts (`run_script`, v2.3)
 

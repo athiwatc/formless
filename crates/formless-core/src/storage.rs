@@ -6381,11 +6381,15 @@ impl Store {
                             crate::memory::MAX_OPTIMISER_CHARS,
                         )?;
                         let dedup_key = crate::memory::dedup_key(&p.content);
-                        let exists: bool = st.conn.query_row(
-                            "SELECT EXISTS(SELECT 1 FROM memories WHERE scope='global' AND dedup_key=?1)",
-                            params![dedup_key],
-                            |row| row.get(0),
-                        )?;
+                        let texts = {
+                            let mut stmt =
+                                st.conn.prepare("SELECT text FROM memories WHERE scope='global'")?;
+                            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                        };
+                        let exists = texts
+                            .iter()
+                            .any(|text| crate::memory::dedup_key(text) == dedup_key);
                         if !exists {
                             let (m, created) =
                                 st.add_memory(&p.content, "global", "optimiser", None)?;
@@ -6399,7 +6403,7 @@ impl Store {
                     }
                     "rolled_back" => {
                         let dedup_key = crate::memory::dedup_key(&p.content);
-                        let still_applied = {
+                        let applied_keys = {
                             let mut stmt = st.conn.prepare(
                                 "SELECT content FROM prompt_proposals WHERE kind='memory' AND status='applied'",
                             )?;
@@ -6408,12 +6412,36 @@ impl Store {
                                 .collect::<rusqlite::Result<Vec<_>>>()?;
                             contents
                                 .iter()
-                                .any(|content| crate::memory::dedup_key(content) == dedup_key)
+                                .map(|content| crate::memory::dedup_key(content))
+                                .collect::<Vec<_>>()
                         };
-                        if !still_applied {
+                        let proposal_memories = {
+                            let mut stmt = st.conn.prepare(
+                                "SELECT m.id,m.text,p.content FROM memories m
+                                 JOIN prompt_proposals p ON p.id=m.proposal_id
+                                 WHERE m.scope='global' AND m.author='optimiser'
+                                   AND m.proposal_id IS NOT NULL",
+                            )?;
+                            let rows = stmt.query_map([], |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, String>(2)?,
+                                ))
+                            })?;
+                            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                        };
+                        for (memory_id, text, owner_content) in proposal_memories {
+                            let memory_key = crate::memory::dedup_key(&text);
+                            if memory_key != dedup_key
+                                || memory_key != crate::memory::dedup_key(&owner_content)
+                                || applied_keys.iter().any(|key| key == &memory_key)
+                            {
+                                continue;
+                            }
                             st.ex(
-                                "DELETE FROM memories WHERE scope='global' AND author='optimiser' AND proposal_id IS NOT NULL AND dedup_key=?1",
-                                params![dedup_key],
+                                "DELETE FROM memories WHERE id=?1 AND scope='global' AND author='optimiser' AND proposal_id IS NOT NULL",
+                                params![memory_id],
                             )?;
                         }
                     }
@@ -7916,7 +7944,7 @@ impl Store {
                 );
             }
             st.ex(
-                "UPDATE memories SET text=?2, dedup_key=?3, scope=?4, enabled=?5, updated_at=?6 WHERE id=?1",
+                "UPDATE memories SET text=?2, dedup_key=?3, scope=?4, enabled=?5, updated_at=?6, proposal_id=NULL WHERE id=?1",
                 params![
                     id,
                     stored_text,
