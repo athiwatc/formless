@@ -2254,6 +2254,44 @@ PRAGMA foreign_keys=ON;\
 PRAGMA temp_store=MEMORY;\
 PRAGMA cache_size=-32000;";
 
+struct ScopedBusyTimeout<'a> {
+    connection: &'a Connection,
+    previous: std::time::Duration,
+    restore_on_drop: bool,
+}
+
+impl<'a> ScopedBusyTimeout<'a> {
+    fn nonblocking(connection: &'a Connection) -> Result<Self> {
+        let timeout_ms =
+            connection.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))?;
+        let timeout = Self {
+            connection,
+            previous: std::time::Duration::from_millis(timeout_ms.max(0) as u64),
+            restore_on_drop: true,
+        };
+        connection.busy_timeout(std::time::Duration::ZERO)?;
+        Ok(timeout)
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        if self.restore_on_drop {
+            self.connection.busy_timeout(self.previous)?;
+            self.restore_on_drop = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ScopedBusyTimeout<'_> {
+    fn drop(&mut self) {
+        if self.restore_on_drop {
+            if let Err(error) = self.connection.busy_timeout(self.previous) {
+                tracing::warn!("restore SQLite busy timeout after maintenance: {error}");
+            }
+        }
+    }
+}
+
 /// Keep the newest `retention` finished Invocations of a Tool. The old
 /// `rowid NOT IN (… ORDER BY rowid DESC LIMIT n)` form made SQLite read the
 /// Tool's whole index range on every call; finding the cutoff rowid once
@@ -4733,15 +4771,20 @@ impl Store {
         let mut truncate_busy = false;
         if truncate_when_idle {
             let optimize = self.conn.execute_batch("PRAGMA optimize;");
-            let (busy, _, truncated) =
-                self.conn
-                    .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
-                        Ok((
-                            row.get::<_, i64>(0)?,
-                            row.get::<_, i64>(1)?,
-                            row.get::<_, i64>(2)?,
-                        ))
-                    })?;
+            let (busy, _, truncated) = {
+                let mut timeout = ScopedBusyTimeout::nonblocking(&self.conn)?;
+                let checkpoint =
+                    self.conn
+                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, i64>(2)?,
+                            ))
+                        });
+                timeout.restore()?;
+                checkpoint?
+            };
             truncate_busy = busy != 0;
             checkpointed_pages += truncated.max(0);
             optimize?;
@@ -4759,6 +4802,13 @@ impl Store {
             truncate_attempted: truncate_when_idle,
             truncate_busy,
         })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn busy_timeout_millis(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))?)
     }
 
     pub fn vacuum(&self) -> Result<()> {

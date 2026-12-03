@@ -18279,6 +18279,18 @@ impl Daemon {
     }
 
     fn database_maintenance_pass(&self) -> Result<bool> {
+        self.database_maintenance_pass_inner(|| {})
+    }
+
+    #[cfg(test)]
+    fn database_maintenance_pass_with_hook(
+        &self,
+        before_checkpoint: impl FnOnce(),
+    ) -> Result<bool> {
+        self.database_maintenance_pass_inner(before_checkpoint)
+    }
+
+    fn database_maintenance_pass_inner(&self, before_checkpoint: impl FnOnce()) -> Result<bool> {
         let config = self.config()?;
         let (contexts_before, contexts_after) = {
             let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
@@ -18325,7 +18337,12 @@ impl Daemon {
             std::path::PathBuf::from(path)
         };
         let wal_bytes_before = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
-        let stats = self.with_store(|store| store.maintenance_checkpoint(truncate))?;
+        let stats = self.with_store(|store| {
+            if truncate {
+                before_checkpoint();
+            }
+            store.maintenance_checkpoint(truncate)
+        })?;
         drop(reader_guards);
         let wal_bytes_after = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
         let wal_bytes_checkpointed =
