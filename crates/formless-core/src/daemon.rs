@@ -5390,10 +5390,15 @@ impl Daemon {
                         .into_iter()
                         .map(|tool| tool.name)
                         .collect::<std::collections::HashSet<_>>();
-                    let server_prefix = crate::mcp::registry_name(&name, "").to_ascii_lowercase();
+                    let server_capability = format!("mcp:{name}");
                     let mut registry_tools = std::collections::HashMap::new();
                     for (info, version) in st.current_tools()? {
-                        if info.name.to_ascii_lowercase().starts_with(&server_prefix) {
+                        if version.author == "mcp"
+                            && version
+                                .capabilities
+                                .iter()
+                                .any(|capability| capability == &server_capability)
+                        {
                             registry_tools.insert(info.name.to_ascii_lowercase(), (info, version));
                         }
                     }

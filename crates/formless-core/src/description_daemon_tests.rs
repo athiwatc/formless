@@ -375,6 +375,131 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
 }
 
 #[tokio::test]
+async fn mcp_servers_docs_and_docs_underscore_keep_listings_costs_and_toggles_separate() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    env.set("NO_PROXY", "127.0.0.1,localhost");
+    let mut cfg = Config::default();
+    cfg.tools.inline_limit = 10;
+    let (_fixture, daemon) = Fixture::daemon(&env, cfg);
+    let app = axum::Router::new().route(
+        "/mcp/{server}",
+        axum::routing::post(
+            move |axum::extract::Path(server): axum::extract::Path<String>,
+                  axum::Json(request): axum::Json<Value>| async move {
+                if request["id"].is_null() {
+                    return axum::http::StatusCode::ACCEPTED.into_response();
+                }
+                let result = match request["method"].as_str().unwrap_or_default() {
+                    "initialize" => json!({
+                        "protocolVersion": request["params"]["protocolVersion"],
+                        "capabilities": {"tools": {}},
+                        "serverInfo": {"name": server, "version": "1"}
+                    }),
+                    "tools/list" => {
+                        let (name, description) = match server.as_str() {
+                            "docs" => ("page", "Documentation server tool"),
+                            "docs_" => ("guide", "Underscored server tool"),
+                            other => panic!("unexpected MCP server {other}"),
+                        };
+                        json!({"tools":[{
+                            "name": name,
+                            "description": description,
+                            "inputSchema": {"type": "object"}
+                        }]})
+                    }
+                    other => panic!("unexpected MCP method {other}"),
+                };
+                axum::Json(json!({
+                    "jsonrpc": "2.0",
+                    "id": request["id"],
+                    "result": result
+                }))
+                .into_response()
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        axum::serve(listener, app).await.unwrap();
+    });
+    for name in ["docs", "docs_"] {
+        let added = daemon
+            .handle(Request::AddMcpServer {
+                name: name.into(),
+                server: json!({
+                    "transport": "http",
+                    "url": format!("{base}/mcp/{name}")
+                }),
+            })
+            .await
+            .unwrap();
+        assert!(added["error"].is_null(), "{added}");
+    }
+    assert!(crate::mcp::registry_name("docs_", "guide")
+        .starts_with(&crate::mcp::registry_name("docs", "").to_ascii_lowercase()));
+
+    let docs = daemon
+        .handle(Request::ListMcpTools {
+            name: "docs".into(),
+        })
+        .await
+        .unwrap();
+    let docs_tools = docs["tools"].as_array().unwrap();
+    assert_eq!(docs_tools.len(), 1);
+    assert_eq!(docs_tools[0]["name"], "page");
+    let docs_tokens = docs_tools[0]["tokens"].as_u64().unwrap();
+    assert_eq!(docs["enabled_tokens"], json!(docs_tokens));
+
+    let docs_ = daemon
+        .handle(Request::ListMcpTools {
+            name: "docs_".into(),
+        })
+        .await
+        .unwrap();
+    let docs_tools_ = docs_["tools"].as_array().unwrap();
+    assert_eq!(docs_tools_.len(), 1);
+    assert_eq!(docs_tools_[0]["name"], "guide");
+    let docs_tokens_ = docs_tools_[0]["tokens"].as_u64().unwrap();
+    assert_eq!(docs_["enabled_tokens"], json!(docs_tokens_));
+
+    let disabled = daemon
+        .handle(Request::SetMcpToolEnabled {
+            name: "docs_".into(),
+            tool: "guide".into(),
+            enabled: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(disabled["sync_pending"], false);
+    let docs_after = daemon
+        .handle(Request::ListMcpTools {
+            name: "docs".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(docs_after["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(docs_after["tools"][0]["name"], "page");
+    assert_eq!(docs_after["tools"][0]["enabled"], true);
+    assert_eq!(docs_after["enabled_tokens"], json!(docs_tokens));
+    let docs_after_ = daemon
+        .handle(Request::ListMcpTools {
+            name: "docs_".into(),
+        })
+        .await
+        .unwrap();
+    assert_eq!(docs_after_["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(docs_after_["tools"][0]["name"], "guide");
+    assert_eq!(docs_after_["tools"][0]["enabled"], false);
+    assert_eq!(docs_after_["enabled_tokens"], 0);
+
+    daemon.mcp.stop_all().await;
+    drop(daemon);
+    server.abort();
+    let _ = server.await;
+}
+
+#[tokio::test]
 async fn description_diff_is_visible_in_approval_and_reconnect_snapshot_without_rebinding_code() {
     let env = crate::credential_env::EnvGuard::isolated();
     let mut cfg = Config::default();
