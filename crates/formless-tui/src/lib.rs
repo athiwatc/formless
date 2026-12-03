@@ -17730,6 +17730,22 @@ impl ChatIndex {
         first..end
     }
 
+    fn attachment_change_in(&self, app: &App, range: std::ops::Range<usize>) -> Option<usize> {
+        self.layouts
+            .iter()
+            .enumerate()
+            .skip(range.start)
+            .take(range.end.saturating_sub(range.start))
+            .find_map(|(index, layout)| {
+                (app.messages.get(index).is_some_and(|message| {
+                    message.role == "user"
+                        && attachment_file_states(message, app.image_proto)
+                            != layout.attachment_files
+                }))
+                .then_some(index)
+            })
+    }
+
     fn visible_attachment_change(
         &self,
         app: &App,
@@ -17743,17 +17759,11 @@ impl ChatIndex {
         let end_message = self
             .layouts
             .partition_point(|layout| layout.start_line < visible.end);
-        self.layouts
-            .iter()
-            .enumerate()
-            .take(end_message)
-            .skip(first_message)
-            .find_map(|(index, layout)| {
-                (app.messages.get(index).is_some_and(|message| {
-                    attachment_file_states(message, app.image_proto) != layout.attachment_files
-                }))
-                .then_some(index)
-            })
+        self.attachment_change_in(app, first_message..end_message)
+    }
+
+    fn any_attachment_change(&self, app: &App) -> Option<usize> {
+        self.attachment_change_in(app, 0..self.layouts.len())
     }
 
     fn refresh_visible_timestamps_at(
@@ -17795,7 +17805,7 @@ impl ChatIndex {
                     &message.role,
                     message.generated_by.as_deref(),
                     Some(&message.created_at),
-                    now.clone(),
+                    now,
                 );
                 if self
                     .render
@@ -17974,13 +17984,7 @@ fn render_message_range(
                 lines.push(Line::raw(""));
             }
             let line = lines.len();
-            lines.push(chat_header_at(
-                app,
-                role,
-                generated_by,
-                when,
-                data.now.clone(),
-            ));
+            lines.push(chat_header_at(app, role, generated_by, when, data.now));
             if app.show_timestamps {
                 timestamp_headers.push(TimestampHeader { line, message });
             }
@@ -18734,7 +18738,7 @@ fn refresh_timestamp_headers(
                     &message.role,
                     message.generated_by.as_deref(),
                     Some(&message.created_at),
-                    now.clone(),
+                    now,
                 );
             }
         }
@@ -18745,6 +18749,9 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
     let (mut render, group) = {
         let mut index = app.chat_index.borrow_mut();
         index.sync(app, width);
+        if let Some(dirty) = index.any_attachment_change(app) {
+            index.render_from(app, width, dirty, chrono::Utc::now());
+        }
         let mut render = index.render.clone();
         refresh_timestamp_headers(app, &mut render, chrono::Utc::now());
         let target = app
@@ -19064,28 +19071,93 @@ fn draw_chat_fast(
 ) -> Option<keys::ChatFocus> {
     let mut index = app.chat_index.borrow_mut();
     index.sync(app, usize::from(width));
-    let initial_top = app
-        .chat_scroll_top
-        .unwrap_or_else(|| index.total_rows.saturating_sub(height));
-    if let Some(dirty) = index.visible_attachment_change(app, initial_top, height) {
-        index.render_from(app, usize::from(width), dirty, chrono::Utc::now());
-    }
-    let timestamp_top = app
-        .chat_scroll_top
-        .unwrap_or_else(|| index.total_rows.saturating_sub(height));
-    let timestamp_scroll_adjustment = index.refresh_visible_timestamps_at(
+    let mut tail = ChatRender::default();
+    append_chat_tail(
         app,
-        timestamp_top,
-        height,
         usize::from(width),
-        chrono::Utc::now(),
+        height,
+        &mut tail,
+        index.group.clone(),
     );
-    if let Some(top) = app.chat_scroll_top.as_mut() {
-        if timestamp_scroll_adjustment >= 0 {
-            *top = top.saturating_add(timestamp_scroll_adjustment as usize);
+    let (tail_starts, tail_rows) = wrapped_line_rows(&tail.lines, width);
+    let now = chrono::Utc::now();
+    loop {
+        let base_rows = index.total_rows;
+        let base_line_count = index.render.lines.len();
+        let rows = base_rows.saturating_add(tail_rows);
+        let max_top = rows.saturating_sub(height);
+        let search_ready = app
+            .search_jump
+            .as_ref()
+            .is_some_and(|target| target.ready && app.is_current(&target.session));
+        let search_row = app
+            .search_jump
+            .as_ref()
+            .filter(|target| target.ready && app.is_current(&target.session))
+            .and_then(|target| {
+                let (line, _) = search_jump_line(
+                    &target.message,
+                    target.call.as_deref(),
+                    &index.message_indices,
+                    &index.layouts,
+                    &index.render.call_lines,
+                );
+                line.and_then(|line| {
+                    line_global_row(
+                        line,
+                        base_line_count,
+                        base_rows,
+                        &index.line_rows,
+                        &tail_starts,
+                    )
+                })
+            });
+        let focus_row = app
+            .scroll_to_focus
+            .then(|| {
+                index
+                    .render
+                    .focus_line
+                    .and_then(|line| index.line_rows.get(line).copied())
+            })
+            .flatten();
+        let reset_to_bottom = search_ready && search_row.is_none();
+        let current_top = if reset_to_bottom {
+            max_top
         } else {
-            *top = top.saturating_sub(timestamp_scroll_adjustment.unsigned_abs());
+            app.chat_scroll_top.unwrap_or(max_top)
+        };
+        let mut viewport_top = if reset_to_bottom {
+            max_top
+        } else {
+            current_top.min(max_top)
+        };
+        if let Some(row) = search_row.or(focus_row) {
+            if row < current_top || row >= current_top.saturating_add(height) {
+                viewport_top = row.saturating_sub(height / 3).min(max_top);
+            }
         }
+
+        if let Some(dirty) = index.visible_attachment_change(app, viewport_top, height) {
+            index.render_from(app, usize::from(width), dirty, now);
+            continue;
+        }
+        let generation = index.generation;
+        let timestamp_scroll_adjustment =
+            index.refresh_visible_timestamps_at(app, viewport_top, height, usize::from(width), now);
+        if let Some(top) = app.chat_scroll_top.as_mut() {
+            if viewport_top == (*top).min(max_top) {
+                if timestamp_scroll_adjustment >= 0 {
+                    *top = top.saturating_add(timestamp_scroll_adjustment as usize);
+                } else {
+                    *top = top.saturating_sub(timestamp_scroll_adjustment.unsigned_abs());
+                }
+            }
+        }
+        if index.generation != generation {
+            continue;
+        }
+        break;
     }
     if app.user_rows_generation != index.generation {
         app.user_rows.clear();
@@ -19117,15 +19189,6 @@ fn draw_chat_fast(
     }
     let base_rows = index.total_rows;
     let base_line_count = index.render.lines.len();
-    let mut tail = ChatRender::default();
-    append_chat_tail(
-        app,
-        usize::from(width),
-        height,
-        &mut tail,
-        index.group.clone(),
-    );
-    let (tail_starts, tail_rows) = wrapped_line_rows(&tail.lines, width);
     let rows = base_rows.saturating_add(tail_rows);
 
     let focus = app
@@ -26307,7 +26370,7 @@ mod tests {
         let builds = index.message_builds;
 
         assert_eq!(
-            index.refresh_visible_timestamps_at(&app, 0, 1, 80, after.clone()),
+            index.refresh_visible_timestamps_at(&app, 0, 1, 80, after),
             0
         );
         assert!(header_text(&index, 0).contains("1m"));
@@ -31705,6 +31768,211 @@ mod tests {
 
         render(&mut app, 100, 40);
         assert_eq!(app.chat_index.borrow().message_builds, before_builds + 1);
+    }
+
+    #[test]
+    fn attachment_expiry_refreshes_while_find_is_open_and_after_close() {
+        let mut app = test_app();
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        let png = app.paths.data_dir.join("find-retention.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 30, 30, 128]))
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        app.image_proto = Some(images::Protocol::Kitty);
+        let mut user = msg("user", "Find attachment expiry");
+        user.meta = Some(
+            serde_json::json!({"attachments": [{
+                "name": "find-retention.png",
+                "mime": "image/png",
+                "path": png.to_string_lossy(),
+            }]})
+            .to_string(),
+        );
+        app.messages = vec![user];
+
+        let before = render(&mut app, 100, 40);
+        assert!(before.contains("find-retention.png"), "{before}");
+        let before_rows = app.chat_line_count;
+        let before_builds = app.chat_index.borrow().message_builds;
+        std::fs::remove_file(&png).unwrap();
+
+        app.find = Some(FindBar::default());
+        let while_finding = render(&mut app, 100, 40);
+        assert!(
+            while_finding.contains("find-retention.png · expired"),
+            "{while_finding}"
+        );
+        assert!(!while_finding.contains("🖼 find-retention.png"));
+        assert!(app.image_placed.is_empty());
+        assert_eq!(app.chat_line_count, before_rows - images::ROWS as usize);
+        assert_eq!(app.chat_index.borrow().message_builds, before_builds + 1);
+
+        app.find = None;
+        let after_close = render(&mut app, 100, 40);
+        assert!(
+            after_close.contains("find-retention.png · expired"),
+            "{after_close}"
+        );
+        assert!(!after_close.contains("🖼 find-retention.png"));
+        assert_eq!(app.chat_index.borrow().message_builds, before_builds + 1);
+    }
+
+    #[test]
+    fn non_user_attachment_metadata_is_not_polled_for_file_changes() {
+        let mut app = test_app();
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        let attachment = app.paths.data_dir.join("hidden-assistant-attachment.png");
+        std::fs::write(&attachment, b"not rendered").unwrap();
+        app.image_proto = Some(images::Protocol::Kitty);
+        let mut assistant = msg("assistant", "Assistant response");
+        assistant.meta = Some(
+            serde_json::json!({"attachments": [{
+                "name": "hidden-assistant-attachment.png",
+                "mime": "image/png",
+                "path": attachment.to_string_lossy(),
+            }]})
+            .to_string(),
+        );
+        app.messages = vec![assistant];
+
+        render(&mut app, 100, 20);
+        let builds = app.chat_index.borrow().message_builds;
+        assert_eq!(builds, 1);
+        app.find = Some(FindBar::default());
+        render(&mut app, 100, 20);
+        assert_eq!(app.chat_index.borrow().message_builds, builds);
+        std::fs::remove_file(&attachment).unwrap();
+        render(&mut app, 100, 20);
+        assert_eq!(app.chat_index.borrow().message_builds, builds);
+    }
+
+    #[test]
+    fn offscreen_search_and_focus_jumps_refresh_final_viewport_state() {
+        let mut app = test_app();
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        app.image_proto = Some(images::Protocol::Kitty);
+        app.chat_scroll_top = Some(0);
+        let created_at = (chrono::Utc::now() - chrono::Duration::seconds(58)).to_rfc3339();
+        app.messages = (0..64)
+            .map(|seq| {
+                let mut message = msg("assistant", "An earlier response.");
+                message.seq = seq;
+                message
+            })
+            .collect();
+
+        let focus_png = app.paths.data_dir.join("focus-expired.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 30, 30, 128]))
+            .save_with_format(&focus_png, image::ImageFormat::Png)
+            .unwrap();
+        let mut focus_message = msg("user", "Focus target");
+        focus_message.seq = 64;
+        focus_message.created_at.clone_from(&created_at);
+        focus_message.meta = Some(
+            serde_json::json!({"attachments": [{
+                "name": "focus-expired.png",
+                "mime": "image/png",
+                "path": focus_png.to_string_lossy(),
+            }]})
+            .to_string(),
+        );
+        let focus_id = focus_message.id.clone();
+        let focus_index = app.messages.len();
+        app.messages.push(focus_message);
+        app.call_focus = Some(format!("msg:{focus_id}"));
+
+        app.messages.extend((65..125).map(|seq| {
+            let mut message = msg("assistant", "A spacer response.");
+            message.seq = seq;
+            message
+        }));
+        let search_png = app.paths.data_dir.join("search-expired.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([30, 30, 200, 128]))
+            .save_with_format(&search_png, image::ImageFormat::Png)
+            .unwrap();
+        let mut search_message = msg("user", "Search target");
+        search_message.seq = 125;
+        search_message.created_at.clone_from(&created_at);
+        search_message.meta = Some(
+            serde_json::json!({"attachments": [{
+                "name": "search-expired.png",
+                "mime": "image/png",
+                "path": search_png.to_string_lossy(),
+            }]})
+            .to_string(),
+        );
+        let search_id = search_message.id.clone();
+        let search_index = app.messages.len();
+        app.messages.push(search_message);
+
+        let initial = render(&mut app, 100, 20);
+        assert!(!initial.contains("focus-expired.png"));
+        assert!(!initial.contains("search-expired.png"));
+        {
+            let index = app.chat_index.borrow();
+            let header_text = |message: usize| {
+                let header = index
+                    .render
+                    .timestamp_headers
+                    .iter()
+                    .find(|header| header.message == message)
+                    .unwrap();
+                index.render.lines[header.line]
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            };
+            assert!(header_text(focus_index).contains("now"));
+            assert!(header_text(search_index).contains("now"));
+            assert!(index.layouts[focus_index].attachment_files[0].exists);
+            assert!(index.layouts[search_index].attachment_files[0].exists);
+        }
+
+        std::fs::remove_file(&focus_png).unwrap();
+        std::fs::remove_file(&search_png).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        app.start_search_jump(SearchHit {
+            session_id: "s1".into(),
+            session_name: "Test session".into(),
+            message_id: search_id,
+            seq: 125,
+            role: "user".into(),
+            snippet: "Search target".into(),
+            created_at: created_at.clone(),
+        });
+        app.search_jump.as_mut().unwrap().ready = true;
+        let search_screen = render(&mut app, 100, 20);
+        assert!(search_screen.contains("search-expired.png · expired"));
+        assert!(search_screen.contains("You  1m"));
+        assert!(!search_screen.contains("🖼 search-expired.png"));
+        {
+            let index = app.chat_index.borrow();
+            let header = index
+                .render
+                .timestamp_headers
+                .iter()
+                .find(|header| header.message == focus_index)
+                .unwrap();
+            let text = index.render.lines[header.line]
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            assert!(
+                text.contains("now"),
+                "offscreen focus header refreshed early: {text}"
+            );
+            assert!(index.layouts[focus_index].attachment_files[0].exists);
+        }
+
+        app.chat_scroll_top = Some(0);
+        app.scroll_to_focus = true;
+        let focus_screen = render(&mut app, 100, 20);
+        assert!(focus_screen.contains("focus-expired.png · expired"));
+        assert!(focus_screen.contains("You  1m"));
+        assert!(!focus_screen.contains("🖼 focus-expired.png"));
+        assert!(app.image_placed.is_empty());
     }
 
     #[test]
