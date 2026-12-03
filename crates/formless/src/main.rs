@@ -4,6 +4,8 @@ mod cli_commands;
 #[cfg(test)]
 mod cli_help_tests;
 mod cli_main_chat;
+#[cfg(test)]
+mod cli_mcp_json_tests;
 mod cli_mcp_prompts;
 mod cli_mcp_test;
 mod cli_metrics;
@@ -279,7 +281,7 @@ enum Cmd {
     Man,
     /// External MCP servers (SPEC §7.9)
     #[command(
-        after_help = "Examples:\n  formless mcp list\n  formless mcp catalog\n  formless mcp tools SERVER_NAME\n  formless mcp prompts --json\n  formless mcp prompt SERVER NAME --arg key=value"
+        after_help = "Examples:\n  formless mcp list\n  formless mcp catalog\n  formless mcp catalog --json\n  formless mcp import --json\n  formless mcp log SERVER_NAME --json\n  formless mcp tools SERVER_NAME --json\n  formless mcp tool SERVER_NAME TOOL_NAME --on --json\n  formless mcp prompts --json\n  formless mcp prompt SERVER NAME --arg key=value"
     )]
     Mcp {
         #[command(subcommand)]
@@ -1280,6 +1282,10 @@ fn parse_mcp_log_lines(value: &str) -> std::result::Result<usize, String> {
         .ok_or_else(|| "--lines must be between 1 and 1000".into())
 }
 
+fn mcp_json(value: &Value) -> Result<String> {
+    Ok(serde_json::to_string_pretty(value)?)
+}
+
 #[derive(Subcommand)]
 enum McpAction {
     /// Add a server: `add NAME -- COMMAND [ARGS]` (stdio), `add NAME --url
@@ -1348,7 +1354,11 @@ enum McpAction {
         server: String,
     },
     /// Popular servers you can add by name (`formless mcp add ID`)
-    Catalog,
+    Catalog {
+        /// Print the daemon response as JSON
+        #[arg(long)]
+        json: bool,
+    },
     /// Find servers configured in Claude Desktop, Cursor or VS Code and
     /// add them (each command is shown and asked about first)
     Import {
@@ -1358,6 +1368,15 @@ enum McpAction {
         /// Copy env/header values to plaintext config.toml; default skips secrets.
         #[arg(long)]
         copy_secrets: bool,
+        /// Explicitly allow importing servers with unresolved placeholders.
+        #[arg(long)]
+        allow_unresolved: bool,
+        /// Explicitly replace servers whose sanitized name is already configured.
+        #[arg(long)]
+        replace: bool,
+        /// Print candidates as JSON without importing any servers
+        #[arg(long)]
+        json: bool,
     },
     /// The end of a stdio server's stderr log
     Log {
@@ -1366,11 +1385,17 @@ enum McpAction {
         /// Recent stderr log lines to show (minimum 1, maximum 1000)
         #[arg(long, default_value_t = 50, value_parser = parse_mcp_log_lines)]
         lines: usize,
+        /// Print the daemon response as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// A server's tools, on or off, with their token cost
     Tools {
         /// Configured MCP server name
         name: String,
+        /// Print the daemon response as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Report prompts from reachable enabled servers (discovery may be incomplete)
     #[command(
@@ -1409,6 +1434,9 @@ enum McpAction {
         /// Disable this server Tool
         #[arg(long)]
         off: bool,
+        /// Print the daemon response as JSON
+        #[arg(long)]
+        json: bool,
     },
 }
 
@@ -8107,6 +8135,48 @@ fn memory_cmd(paths: Paths, action: MemoryAction) -> Result<()> {
     Ok(())
 }
 
+fn ensure_safe_mcp_import(
+    response: &Value,
+    candidates: &[Value],
+    output: &mut impl std::io::Write,
+) -> Result<()> {
+    if response["safe_import"] == true || candidates.is_empty() {
+        return Ok(());
+    }
+    for candidate in candidates {
+        writeln!(
+            output,
+            "{}  (from {})\n  {}",
+            candidate["name"].as_str().unwrap_or_default(),
+            candidate["source"].as_str().unwrap_or_default(),
+            candidate["target"].as_str().unwrap_or_default()
+        )?;
+    }
+    bail!("safe MCP import support is unavailable; update the daemon before importing")
+}
+
+#[cfg(test)]
+mod mcp_import_compat_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_candidate_array_is_listed_and_refused() {
+        let response = serde_json::json!([{
+            "name": "fixture-server",
+            "source": "Cursor project",
+            "target": "fixture-command"
+        }]);
+        let candidates = response.as_array().unwrap();
+        let mut output = Vec::new();
+        let error = ensure_safe_mcp_import(&response, candidates, &mut output).unwrap_err();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("fixture-server"));
+        assert!(output.contains("Cursor project"));
+        assert!(output.contains("fixture-command"));
+        assert!(error.to_string().contains("update the daemon"));
+    }
+}
+
 fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
     if let McpAction::Prompt { args, .. } = &action {
         cli_mcp_prompts::arguments(args)?;
@@ -8306,8 +8376,12 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 tbl.print();
             }
         }
-        McpAction::Catalog => {
+        McpAction::Catalog { json } => {
             let list = daemon(Request::McpCatalog)?;
+            if json {
+                println!("{}", mcp_json(&list)?);
+                return Ok(());
+            }
             let mut tbl = Table::new(&["ID", "SERVER", "WHAT IT DOES", "COMMAND / URL", "NEEDS"]);
             for e in list.as_array().into_iter().flatten() {
                 let mut needs: Vec<String> = e["params"]
@@ -8363,14 +8437,46 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             }
             println!("add one with: formless mcp add ID [--param key=value]");
         }
-        McpAction::Import { yes, copy_secrets } => {
+        McpAction::Import {
+            yes,
+            copy_secrets,
+            allow_unresolved,
+            replace,
+            json,
+        } => {
             let cwd = std::env::current_dir()
                 .ok()
                 .map(|d| d.to_string_lossy().into_owned());
-            let list = daemon(Request::McpImportCandidates { cwd })?;
-            let found = list.as_array().cloned().unwrap_or_default();
+            let list = daemon(Request::McpImportCandidates {
+                cwd,
+                include_errors: true,
+            })?;
+            if json {
+                println!("{}", mcp_json(&list)?);
+                return Ok(());
+            }
+            for error in list["errors"].as_array().into_iter().flatten() {
+                println!(
+                    "{}: {}",
+                    error["source"].as_str().unwrap_or_default(),
+                    error["message"].as_str().unwrap_or_default()
+                );
+            }
+            let mut found = list["candidates"]
+                .as_array()
+                .cloned()
+                .or_else(|| list.as_array().cloned())
+                .unwrap_or_default();
+            for candidate in &mut found {
+                if candidate.get("unresolved").is_none() {
+                    candidate["unresolved"] = candidate["missing_env"].clone();
+                }
+            }
+            ensure_safe_mcp_import(&list, &found, &mut std::io::stdout().lock())?;
             if found.is_empty() {
-                println!("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
+                if list["errors"].as_array().is_none_or(Vec::is_empty) {
+                    println!("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
+                }
                 return Ok(());
             }
             use std::io::{BufRead, IsTerminal, Write};
@@ -8403,14 +8509,40 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                         "Skipping secret values; set env/header values yourself. Use --copy-secrets only to accept plaintext config.toml storage."
                     }
                 );
-                for m in cand["missing_env"].as_array().into_iter().flatten() {
+                let unresolved: Vec<&str> = cand["unresolved"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| value.as_str())
+                    .collect();
+                let allow_this = if unresolved.is_empty() {
+                    allow_unresolved
+                } else {
                     println!(
-                        "  not imported: {} (a placeholder; set it yourself)",
-                        m.as_str().unwrap_or_default()
+                        "  unresolved placeholders: {} (this server may not work until they are resolved)",
+                        unresolved.join(", ")
                     );
+                    if allow_unresolved {
+                        true
+                    } else if interactive && !yes {
+                        print!("  add despite unresolved placeholders? [y/N] ");
+                        std::io::stdout().flush()?;
+                        let mut line = String::new();
+                        std::io::stdin().lock().read_line(&mut line)?;
+                        matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+                    } else {
+                        println!("  skipped: pass --allow-unresolved to explicitly import it");
+                        false
+                    }
+                };
+                if !allow_this && !unresolved.is_empty() {
+                    if interactive && !yes {
+                        println!("  skipped: unresolved placeholders were not confirmed");
+                    }
+                    continue;
                 }
-                if cand["exists"] == true {
-                    println!("  skipped: a server named {name} is already configured");
+                if cand["exists"] == true && !replace {
+                    println!("  skipped: a server named {name} is already configured (pass --replace to replace it)");
                     continue;
                 }
                 let add = if yes {
@@ -8432,6 +8564,8 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                             .context("missing candidate reference")?
                             .into(),
                         skip_secrets: !copy_secrets,
+                        allow_unresolved: allow_this,
+                        replace,
                     })?;
                     println!("  added:   {name}");
                     println!(
@@ -8441,11 +8575,15 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 }
             }
         }
-        McpAction::Log { name, lines } => {
+        McpAction::Log { name, lines, json } => {
             let r = daemon(Request::McpServerLog {
                 name,
                 lines: Some(lines),
             })?;
+            if json {
+                println!("{}", mcp_json(&r)?);
+                return Ok(());
+            }
             let tail = r["lines"].as_array().cloned().unwrap_or_default();
             if tail.is_empty() {
                 println!("(no output in {})", r["file"].as_str().unwrap_or_default());
@@ -8454,8 +8592,12 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 println!("{}", l.as_str().unwrap_or_default());
             }
         }
-        McpAction::Tools { name } => {
+        McpAction::Tools { name, json } => {
             let r = daemon(Request::ListMcpTools { name: name.clone() })?;
+            if json {
+                println!("{}", mcp_json(&r)?);
+                return Ok(());
+            }
             let mut tbl = Table::new(&["TOOL", "ON", "TOKENS", "DESCRIPTION"]);
             for tool in r["tools"].as_array().into_iter().flatten() {
                 let on = tool["enabled"] == true;
@@ -8495,16 +8637,21 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             tool,
             on,
             off,
+            json,
         } => {
             if on == off {
                 return Err(usage("pass --on or --off"));
             }
-            daemon(Request::SetMcpToolEnabled {
+            let r = daemon(Request::SetMcpToolEnabled {
                 name: name.clone(),
                 tool: tool.clone(),
                 enabled: on,
             })?;
-            println!("{name}: {tool} is {}", if on { "on" } else { "off" });
+            if json {
+                println!("{}", mcp_json(&r)?);
+            } else {
+                println!("{name}: {tool} is {}", if on { "on" } else { "off" });
+            }
         }
         McpAction::Test { name, json } => {
             if !cli_mcp_test::run(&name, json, daemon, &mut std::io::stdout().lock())? {

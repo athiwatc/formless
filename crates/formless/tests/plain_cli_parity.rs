@@ -294,6 +294,48 @@ impl Fixture {
                         Request::GetMcpPrompt { arguments, .. } => {
                             json!({"text":arguments.get("text").and_then(Value::as_str).unwrap_or("rendered 日本語\n\n"),"future":"preserved"})
                         }
+                        Request::McpCatalog => json!([
+                            {"id":"synthetic-catalog","target":"synthetic-command","future":{"preserved":true}}
+                        ]),
+                        Request::McpImportCandidates { cwd, .. } => json!({
+                            "safe_import": true,
+                            "candidates": [{
+                                "candidate_id": "synthetic-candidate-ref",
+                                "name": "synthetic-server",
+                                "source": "synthetic source",
+                                "target": "synthetic-command",
+                                "env": [],
+                                "headers": [],
+                                "unresolved": [],
+                                "exists": false,
+                                "future_candidate_field": {"preserved": true}
+                            }],
+                            "errors": [],
+                            "searched": [{"source":"fixture","file":cwd.as_deref().unwrap_or("/synthetic/mcp.json")}],
+                            "future": {"preserved": true}
+                        }),
+                        Request::McpServerLog { name, lines } => json!({
+                            "name": name,
+                            "lines": ["synthetic line one", "synthetic line two"],
+                            "requested_lines": lines,
+                            "future": {"preserved": true}
+                        }),
+                        Request::ListMcpTools { name } => json!({
+                            "name": name,
+                            "enabled_tokens": 17,
+                            "tools": [{"name":"synthetic-tool","enabled":true}],
+                            "future": {"preserved": true}
+                        }),
+                        Request::SetMcpToolEnabled {
+                            name,
+                            tool,
+                            enabled,
+                        } => json!({
+                            "name": name,
+                            "tool": tool,
+                            "enabled": enabled,
+                            "future": {"preserved": true}
+                        }),
                         Request::RunMetrics {
                             limit: Some(4),
                             session_id: None,
@@ -3134,6 +3176,129 @@ fn shipped_mcp_prompt_commands_preserve_text_json_named_args_and_errors() {
             }
         }
     }
+}
+
+#[test]
+fn shipped_mcp_json_commands_dispatch_and_preserve_fake_daemon_replies() {
+    let fixture = Fixture::new();
+
+    let output = fixture.run(&["mcp", "catalog", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!([{"id":"synthetic-catalog","target":"synthetic-command","future":{"preserved":true}}])
+    );
+    assert!(matches!(
+        &fixture.requests.lock().unwrap()[..],
+        [Request::McpCatalog]
+    ));
+
+    fixture.requests.lock().unwrap().clear();
+    let output = fixture.run(&["mcp", "import", "--yes", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let reply: Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(reply["safe_import"], true);
+    assert_eq!(
+        reply["candidates"][0]["candidate_id"],
+        "synthetic-candidate-ref"
+    );
+    assert_eq!(
+        reply["candidates"][0]["future_candidate_field"],
+        json!({"preserved": true})
+    );
+    assert_eq!(reply["errors"], json!([]));
+    assert_eq!(reply["future"], json!({"preserved":true}));
+    let requests = fixture.requests.lock().unwrap();
+    assert!(matches!(
+        requests.as_slice(),
+        [Request::McpImportCandidates {
+            cwd: Some(_),
+            include_errors: true
+        }]
+    ));
+    if let Request::McpImportCandidates { cwd, .. } = &requests[0] {
+        assert_eq!(reply["searched"][0]["file"], cwd.as_deref().unwrap());
+    }
+    drop(requests);
+
+    fixture.requests.lock().unwrap().clear();
+    let output = fixture.run(&["mcp", "log", "synthetic-server", "--lines", "2", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({
+            "name":"synthetic-server",
+            "lines":["synthetic line one", "synthetic line two"],
+            "requested_lines":2,
+            "future":{"preserved":true}
+        })
+    );
+    assert!(matches!(
+        &fixture.requests.lock().unwrap()[..],
+        [Request::McpServerLog { name, lines: Some(2) }] if name == "synthetic-server"
+    ));
+
+    fixture.requests.lock().unwrap().clear();
+    let output = fixture.run(&["mcp", "tools", "synthetic-server", "--json"]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({
+            "name":"synthetic-server",
+            "enabled_tokens":17,
+            "tools":[{"name":"synthetic-tool","enabled":true}],
+            "future":{"preserved":true}
+        })
+    );
+    assert!(matches!(
+        &fixture.requests.lock().unwrap()[..],
+        [Request::ListMcpTools { name }] if name == "synthetic-server"
+    ));
+
+    fixture.requests.lock().unwrap().clear();
+    let output = fixture.run(&[
+        "mcp",
+        "tool",
+        "synthetic-server",
+        "synthetic-tool",
+        "--on",
+        "--json",
+    ]);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Value>(&output.stdout).unwrap(),
+        json!({
+            "name":"synthetic-server",
+            "tool":"synthetic-tool",
+            "enabled":true,
+            "future":{"preserved":true}
+        })
+    );
+    assert!(matches!(
+        &fixture.requests.lock().unwrap()[..],
+        [Request::SetMcpToolEnabled { name, tool, enabled: true }]
+            if name == "synthetic-server" && tool == "synthetic-tool"
+    ));
 }
 
 #[test]
