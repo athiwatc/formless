@@ -8108,18 +8108,42 @@ fn memory_cmd(paths: Paths, action: MemoryAction) -> Result<()> {
 }
 
 fn mcp_tool_access_label(tool: &Value) -> &'static str {
-    if tool["enabled"] != true {
-        "off"
-    } else if tool["listed_in_new_session_prefix"] == true {
-        "fresh Session"
-    } else if tool["reachable_via_find_tools"] == true {
-        "find_tools"
-    } else {
-        "unavailable"
+    let Some(enabled) = tool["enabled"].as_bool() else {
+        return "unknown";
+    };
+    if !enabled {
+        return "off";
+    }
+    match (
+        tool["listed_in_new_session_prefix"].as_bool(),
+        tool["reachable_via_find_tools"].as_bool(),
+    ) {
+        (Some(true), _) => "fresh Session",
+        (Some(false), Some(true)) => "find_tools",
+        (Some(false), Some(false)) => "unavailable",
+        _ => "unknown",
     }
 }
 
+fn mcp_tool_listing_reported(listing: &Value) -> bool {
+    let (Some(_prefix), Some(_search), Some(tools)) = (
+        listing["enabled_tokens"].as_u64(),
+        listing["find_tools_tokens"].as_u64(),
+        listing["tools"].as_array(),
+    ) else {
+        return false;
+    };
+    tools.iter().all(|tool| {
+        tool["enabled"].as_bool().is_some()
+            && tool["listed_in_new_session_prefix"].as_bool().is_some()
+            && tool["reachable_via_find_tools"].as_bool().is_some()
+    })
+}
+
 fn mcp_tool_cost_summary(listing: &Value) -> String {
+    if !mcp_tool_listing_reported(listing) {
+        return "MCP prefix and find_tools token totals: not reported by this daemon. Cost source: not reported by this daemon.".into();
+    }
     format!(
         "Fresh Session MCP prefix: ~{} tokens; ~{} tokens are reachable via find_tools but not listed in that prefix. Costs use the stored registry definition when available; otherwise the live definition.",
         listing["enabled_tokens"], listing["find_tools_tokens"]
@@ -8127,16 +8151,20 @@ fn mcp_tool_cost_summary(listing: &Value) -> String {
 }
 
 fn mcp_tool_disable_messages(result: &Value) -> Vec<String> {
-    let sync_pending = result["sync_pending"] == true;
-    let sessions = result["affected_sessions"].as_array();
-    let Some(sessions) = sessions.filter(|sessions| !sessions.is_empty()) else {
+    let (Some(sync_pending), Some(sessions)) = (
+        result["sync_pending"].as_bool(),
+        result["affected_sessions"].as_array(),
+    ) else {
+        return vec!["MCP sync and affected-Session status not reported by this daemon.".into()];
+    };
+    if sessions.is_empty() {
         return vec![if sync_pending {
             "No active Session listing was found; token savings and de-listing are pending a successful MCP server sync.".into()
         } else {
             "No active Session currently lists this Tool; new Sessions reflect the saving now."
                 .into()
         }];
-    };
+    }
     sessions
         .iter()
         .map(|session| {
@@ -8179,11 +8207,32 @@ mod mcp_tool_listing_output_tests {
             "find_tools"
         );
         assert_eq!(
+            mcp_tool_access_label(&serde_json::json!({"enabled": true})),
+            "unknown"
+        );
+        assert_eq!(
             mcp_tool_cost_summary(&serde_json::json!({
                 "enabled_tokens": 21,
                 "find_tools_tokens": 34,
+                "tools": [{
+                    "enabled": true,
+                    "listed_in_new_session_prefix": true,
+                    "reachable_via_find_tools": true
+                }],
             })),
             "Fresh Session MCP prefix: ~21 tokens; ~34 tokens are reachable via find_tools but not listed in that prefix. Costs use the stored registry definition when available; otherwise the live definition."
+        );
+        assert_eq!(
+            mcp_tool_cost_summary(&serde_json::json!({"enabled_tokens": 21})),
+            "MCP prefix and find_tools token totals: not reported by this daemon. Cost source: not reported by this daemon."
+        );
+        assert_eq!(
+            mcp_tool_cost_summary(&serde_json::json!({
+                "enabled_tokens": 21,
+                "find_tools_tokens": 34,
+                "tools": [{"enabled": true}],
+            })),
+            "MCP prefix and find_tools token totals: not reported by this daemon. Cost source: not reported by this daemon."
         );
         assert_eq!(
             mcp_tool_disable_messages(&serde_json::json!({
@@ -8191,6 +8240,10 @@ mod mcp_tool_listing_output_tests {
                 "affected_sessions": [{"id":"s1", "name":"Draft", "tokens":55}],
             })),
             ["Session 'Draft' (s1) keeps ~55 tokens listed until its next compaction; the saving and de-listing take effect then. New Sessions reflect the change now."]
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({"enabled": false})),
+            ["MCP sync and affected-Session status not reported by this daemon."]
         );
     }
 }

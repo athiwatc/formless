@@ -8690,17 +8690,32 @@
     if (r) modal("MCP " + name + " log", h("pre", { class: "diff" }, r.lines.length ? r.lines.join("\n") : "(no output yet)"), { trigger });
   }
   function mcpToolAccessLabel(tool) {
+    if (typeof tool.enabled !== "boolean") return "unknown";
     if (!tool.enabled) return "off";
+    if (typeof tool.listed_in_new_session_prefix !== "boolean"
+      || typeof tool.reachable_via_find_tools !== "boolean") return "unknown";
     if (tool.listed_in_new_session_prefix) return "fresh Session";
     if (tool.reachable_via_find_tools) return "find_tools";
     return "unavailable";
   }
+  function mcpToolListingReported(listing) {
+    return Number.isFinite(listing.enabled_tokens)
+      && Number.isFinite(listing.find_tools_tokens)
+      && Array.isArray(listing.tools)
+      && listing.tools.every((tool) => typeof tool.enabled === "boolean"
+        && typeof tool.listed_in_new_session_prefix === "boolean"
+        && typeof tool.reachable_via_find_tools === "boolean");
+  }
   function mcpToolCostSummary(listing) {
+    if (!mcpToolListingReported(listing)) return "MCP prefix and find_tools token totals: not reported by this daemon.";
     return "Fresh Session MCP prefix: ~" + listing.enabled_tokens
       + " tokens; ~" + listing.find_tools_tokens
       + " tokens are reachable via find_tools but not listed in that prefix.";
   }
   function mcpToolDisableMessages(result) {
+    if (typeof result.sync_pending !== "boolean" || !Array.isArray(result.affected_sessions)) {
+      return ["MCP sync and affected-Session status not reported by this daemon."];
+    }
     const sessions = Array.isArray(result.affected_sessions) ? result.affected_sessions : [];
     if (!sessions.length) return [result.sync_pending
       ? "No active Session listing was found; token savings and de-listing are pending a successful MCP server sync."
@@ -8721,7 +8736,9 @@
     const r = await act({ type: "list_mcp_tools", name }, null, 60000);
     if (!r) return;
     const total = h("p", { class: "muted" }, mcpToolCostSummary(r));
-    const basis = h("p", { class: "muted" }, "Costs use the stored registry definition when available; otherwise they use the live definition.");
+    const basis = h("p", { class: "muted" }, mcpToolListingReported(r)
+      ? "Costs use the stored registry definition when available; otherwise they use the live definition."
+      : "Cost source not reported by this daemon.");
     let close;
     const rows = r.tools.map((t) => {
       const box = h("input", { type: "checkbox", "aria-label": "Enable " + t.name });
