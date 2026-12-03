@@ -5471,6 +5471,10 @@ fn run_headless(
     }
     for (name, bytes) in files {
         use base64::Engine;
+        let mime = formless_core::daemon::resolve_mime(None, &name, &bytes);
+        if let Some(warning) = formless_core::daemon::attachment_read_warning(&mime) {
+            eprintln!("warning: {name}: {warning}");
+        }
         // The daemon guesses the type from the name (images go to vision
         // models inline), as for /attach.
         critical.insert(client.send(Request::AttachFile {
