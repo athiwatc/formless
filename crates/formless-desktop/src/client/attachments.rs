@@ -1,7 +1,7 @@
 //! Session-scoped attachment staging. Never replays mutations after reconnect.
 use super::{Engine, Pending, Update};
 use base64::Engine as _;
-use formless_protocol::Request;
+use formless_protocol::{AttachmentLimits, Request};
 use serde_json::Value;
 use std::collections::VecDeque;
 use std::io::{Cursor, Read, Seek, SeekFrom, Write};
@@ -133,7 +133,23 @@ struct File {
     mime: Option<String>,
 }
 
-fn read_path(path: &std::path::Path) -> Result<File, String> {
+fn size_limit(max_bytes: u64) -> String {
+    if max_bytes == MAX_FILE_BYTES as u64 {
+        "20 MiB".into()
+    } else {
+        format!("{max_bytes} bytes")
+    }
+}
+
+fn read_path(
+    path: &std::path::Path,
+    limits: AttachmentLimits,
+    current_count: usize,
+    current_bytes: u64,
+) -> Result<File, String> {
+    if limits.exceeds_budget(current_count, current_bytes, 1, 0) {
+        return Err(limits.budget_error());
+    }
     let metadata =
         std::fs::metadata(path).map_err(|e| format!("Cannot inspect {}: {e}", path.display()))?;
     if !metadata.is_file() {
@@ -142,11 +158,16 @@ fn read_path(path: &std::path::Path) -> Result<File, String> {
             path.display()
         ));
     }
-    if metadata.len() > MAX_FILE_BYTES as u64 {
+    let max_file_bytes = limits.max_file_bytes.min(MAX_FILE_BYTES as u64);
+    if metadata.len() > max_file_bytes {
         return Err(format!(
-            "Cannot attach {}: file is larger than 20 MiB",
-            path.display()
+            "Cannot attach {}: file is larger than {}",
+            path.display(),
+            size_limit(max_file_bytes)
         ));
+    }
+    if limits.exceeds_budget(current_count, current_bytes, 1, metadata.len()) {
+        return Err(limits.budget_error());
     }
     let file =
         std::fs::File::open(path).map_err(|e| format!("Cannot attach {}: {e}", path.display()))?;
@@ -159,21 +180,31 @@ fn read_path(path: &std::path::Path) -> Result<File, String> {
             path.display()
         ));
     }
-    if metadata.len() > MAX_FILE_BYTES as u64 {
+    if metadata.len() > max_file_bytes {
         return Err(format!(
-            "Cannot attach {}: file is larger than 20 MiB",
-            path.display()
+            "Cannot attach {}: file is larger than {}",
+            path.display(),
+            size_limit(max_file_bytes)
         ));
     }
+    if limits.exceeds_budget(current_count, current_bytes, 1, metadata.len()) {
+        return Err(limits.budget_error());
+    }
     let mut bytes = Vec::new();
-    file.take(MAX_FILE_BYTES as u64 + 1)
+    let remaining = limits.max_total_bytes.saturating_sub(current_bytes);
+    let read_limit = max_file_bytes.min(remaining);
+    file.take(read_limit + 1)
         .read_to_end(&mut bytes)
         .map_err(|e| format!("Cannot read {}: {e}", path.display()))?;
-    if bytes.len() > MAX_FILE_BYTES {
+    if bytes.len() as u64 > max_file_bytes {
         return Err(format!(
-            "Cannot attach {}: file grew beyond 20 MiB",
-            path.display()
+            "Cannot attach {}: file grew beyond {}",
+            path.display(),
+            size_limit(max_file_bytes)
         ));
+    }
+    if limits.exceeds_budget(current_count, current_bytes, 1, bytes.len() as u64) {
+        return Err(limits.budget_error());
     }
     Ok(File {
         name: path
@@ -193,6 +224,7 @@ enum Source {
 }
 #[derive(Debug)]
 enum Phase {
+    Preflight,
     Begin,
     Chunk,
     Finish,
@@ -206,6 +238,9 @@ pub(super) struct Work {
     sources: VecDeque<Source>,
     file: Option<File>,
     phase: Phase,
+    limits: Option<AttachmentLimits>,
+    current_count: usize,
+    current_bytes: u64,
     upload: String,
     chunk: usize,
     offset: usize,
@@ -259,6 +294,9 @@ impl Engine {
             sources: VecDeque::new(),
             file: None,
             phase: Phase::Refresh,
+            limits: None,
+            current_count: 0,
+            current_bytes: 0,
             upload: String::new(),
             chunk: 0,
             offset: 0,
@@ -311,7 +349,7 @@ impl Engine {
             }
             Intake::Refresh => {}
         }
-        self.next_attachment(work);
+        self.preflight_attachments(work);
     }
 
     pub(super) fn complete_clipboard_conversion(&mut self, converted: ConvertedClipboard) {
@@ -326,7 +364,21 @@ impl Engine {
             Ok(file) => work.sources.push_back(Source::Bytes(file)),
             Err(error) => work.outcome.errors.push(error),
         }
-        self.next_attachment(work);
+        self.preflight_attachments(work);
+    }
+
+    fn preflight_attachments(&mut self, mut work: Box<Work>) {
+        if work.sources.is_empty() {
+            self.next_attachment(work);
+            return;
+        }
+        work.phase = Phase::Preflight;
+        self.request(
+            Request::ListPendingAttachments {
+                session_id: work.outcome.session_id.clone(),
+            },
+            Pending::Attachment(work),
+        );
     }
 
     fn next_attachment(&mut self, mut work: Box<Work>) {
@@ -334,8 +386,51 @@ impl Engine {
         work.upload.clear();
         while let Some(source) = work.sources.pop_front() {
             let file = match source {
-                Source::Path(path) => read_path(&path),
-                Source::Bytes(file) => Ok(file),
+                Source::Path(path) => work
+                    .limits
+                    .map(|limits| {
+                        read_path(
+                            &path,
+                            limits,
+                            work.current_count,
+                            work.current_bytes,
+                        )
+                    })
+                    .unwrap_or_else(|| {
+                        Err("Attachment budget is unavailable; update the daemon or use Formless TUI.".into())
+                    }),
+                Source::Bytes(file) => match work.limits {
+                    Some(limits)
+                        if !limits.exceeds_budget(
+                            work.current_count,
+                            work.current_bytes,
+                            1,
+                            file.bytes.len() as u64,
+                        ) && file.bytes.len() as u64
+                            <= limits.max_file_bytes.min(MAX_FILE_BYTES as u64) =>
+                    {
+                        Ok(file)
+                    }
+                    Some(limits)
+                        if limits.exceeds_budget(
+                            work.current_count,
+                            work.current_bytes,
+                            1,
+                            file.bytes.len() as u64,
+                        ) =>
+                    {
+                        Err(limits.budget_error())
+                    }
+                    Some(limits) => Err(format!(
+                        "{} is larger than {}",
+                        file.name,
+                        size_limit(limits.max_file_bytes.min(MAX_FILE_BYTES as u64))
+                    )),
+                    None => Err(
+                        "Attachment budget is unavailable; update the daemon or use Formless TUI."
+                            .into(),
+                    ),
+                },
             };
             match file {
                 Ok(file) if file.bytes.len() <= MAX_FILE_BYTES => {
@@ -391,6 +486,41 @@ impl Engine {
     }
 
     pub(super) fn attachment_reply(&mut self, mut work: Box<Work>, result: Result<Value, String>) {
+        if matches!(work.phase, Phase::Preflight) {
+            let preflight = result.and_then(|value| {
+                let limits = serde_json::from_value::<AttachmentLimits>(
+                    value["attachment_limits"].clone(),
+                )
+                .map_err(|_| {
+                    "Attachment budget is unavailable; update the daemon or use Formless TUI."
+                        .to_string()
+                })?;
+                let report = crate::pending_files::Report::decode(&work.outcome.session_id, value)?;
+                let current_bytes = report
+                    .rows
+                    .iter()
+                    .try_fold(0u64, |total, row| total.checked_add(row.bytes))
+                    .ok_or_else(|| limits.budget_error())?;
+                if limits.exceeds_budget(report.rows.len(), current_bytes, 0, 0) {
+                    return Err(limits.budget_error());
+                }
+                Ok((limits, report, current_bytes))
+            });
+            match preflight {
+                Ok((limits, report, current_bytes)) => {
+                    work.limits = Some(limits);
+                    work.current_count = report.rows.len();
+                    work.current_bytes = current_bytes;
+                    work.outcome.pending = Ok(report);
+                }
+                Err(error) => {
+                    work.outcome.errors.push(error);
+                    work.sources.clear();
+                }
+            }
+            self.next_attachment(work);
+            return;
+        }
         if matches!(work.phase, Phase::Refresh) {
             work.outcome.pending = result
                 .and_then(|v| crate::pending_files::Report::decode(&work.outcome.session_id, v));
@@ -435,6 +565,14 @@ impl Engine {
                             .into(),
                     )
                 }
+                Phase::Finish => {
+                    if let Some(warning) = value["inline_warning"]
+                        .as_str()
+                        .filter(|warning| !warning.is_empty() && warning.len() <= 1024)
+                    {
+                        work.outcome.errors.push(warning.to_string());
+                    }
+                }
                 Phase::Detach if value["removed"] != true => {
                     return Err("Attachment was not removed; refresh pending files".into())
                 }
@@ -444,7 +582,11 @@ impl Engine {
         });
         if let Err(error) = checked {
             let name = work.file.as_ref().map_or("Attachment", |f| f.name.as_str());
-            work.outcome.errors.push(format!("{name}: {error}"));
+            if error.starts_with("attachment budget exceeded: ") {
+                work.outcome.errors.push(error);
+            } else {
+                work.outcome.errors.push(format!("{name}: {error}"));
+            }
             if !work.upload.is_empty() {
                 work.phase = Phase::Abort;
                 self.request(
@@ -464,8 +606,15 @@ impl Engine {
                 work.index += 1;
                 self.attachment_piece(work);
             }
-            Phase::Finish | Phase::Detach => self.next_attachment(work),
-            Phase::Abort | Phase::Refresh => unreachable!(),
+            Phase::Finish => {
+                if let Some(file) = &work.file {
+                    work.current_count = work.current_count.saturating_add(1);
+                    work.current_bytes = work.current_bytes.saturating_add(file.bytes.len() as u64);
+                }
+                self.next_attachment(work);
+            }
+            Phase::Detach => self.next_attachment(work),
+            Phase::Abort | Phase::Preflight | Phase::Refresh => unreachable!(),
         }
     }
 }
@@ -506,6 +655,7 @@ mod tests {
         e.active = Some("another-session".into());
         release.send(()).unwrap();
         e.complete_clipboard_conversion(worker.await.unwrap());
+        preflight(&mut e, default_limits(), Vec::new());
         assert!(
             matches!(&e.outgoing.front().unwrap().request, Request::AttachBegin { session_id, name, mime: Some(mime), .. } if session_id == "chosen" && name == "pasted-image-1.png" && mime == "image/png")
         );
@@ -543,6 +693,7 @@ mod tests {
             "image/tiff".into(),
         );
         let mut e = engine(operation.intake);
+        preflight(&mut e, default_limits(), Vec::new());
         assert!(
             matches!(reply(&mut e, Ok(json!({"upload_id":"upload", "chunk_bytes":MAX_FILE_BYTES, "max_bytes":MAX_FILE_BYTES}))), Request::AttachBegin { name, mime: Some(mime), .. } if name == "pasted-image-4.png" && mime == "image/png")
         );
@@ -749,6 +900,37 @@ mod tests {
     fn begin() -> Value {
         json!({"upload_id":"upload", "chunk_bytes":3, "max_bytes":MAX_FILE_BYTES})
     }
+    fn begin_with_limit(max_file_bytes: u64) -> Value {
+        json!({"upload_id":"upload", "chunk_bytes":128, "max_bytes":max_file_bytes})
+    }
+    fn limits(
+        max_count: usize,
+        max_total_bytes: u64,
+        max_file_bytes: u64,
+        inline_image_bytes: u64,
+    ) -> AttachmentLimits {
+        AttachmentLimits {
+            max_count,
+            max_total_bytes,
+            max_file_bytes,
+            inline_image_bytes,
+        }
+    }
+    fn default_limits() -> AttachmentLimits {
+        limits(10, 50 * 1024 * 1024, MAX_FILE_BYTES as u64, 8 * 1024 * 1024)
+    }
+    fn inventory(limits: AttachmentLimits, attachments: Vec<Value>) -> Value {
+        json!({"session_id":"chosen", "attachments":attachments, "attachment_limits":limits})
+    }
+    fn stored(name: &str, bytes: u64) -> Value {
+        json!({"id":format!("pending-{name}"), "name":name, "mime":"text/plain", "path":format!("/pending/{name}"), "bytes":bytes})
+    }
+    fn preflight(engine: &mut Engine, limits: AttachmentLimits, attachments: Vec<Value>) {
+        assert!(matches!(
+            reply(engine, Ok(inventory(limits, attachments))),
+            Request::ListPendingAttachments { session_id } if session_id == "chosen"
+        ));
+    }
     fn bytes(data: &[u8]) -> Intake {
         Intake::Bytes {
             name: "file.txt".into(),
@@ -757,9 +939,17 @@ mod tests {
         }
     }
     fn refreshed(engine: &mut Engine) -> Outcome {
-        assert!(
-            matches!(reply(engine, Ok(json!({"session_id":"chosen","attachments":[]}))), Request::ListPendingAttachments{session_id} if session_id=="chosen")
-        );
+        refreshed_with(engine, default_limits(), Vec::new())
+    }
+    fn refreshed_with(
+        engine: &mut Engine,
+        limits: AttachmentLimits,
+        attachments: Vec<Value>,
+    ) -> Outcome {
+        assert!(matches!(
+            reply(engine, Ok(inventory(limits, attachments))),
+            Request::ListPendingAttachments { session_id } if session_id == "chosen"
+        ));
         match engine.updates.pop().unwrap() {
             Update::AttachmentStaged(outcome) => outcome,
             _ => panic!("attachment result"),
@@ -769,6 +959,7 @@ mod tests {
     #[test]
     fn chunk_splitting_uses_advertised_size_and_keeps_session_after_switch() {
         let mut e = engine(bytes(b"abcdefg"));
+        preflight(&mut e, default_limits(), Vec::new());
         assert!(
             matches!(reply(&mut e, Ok(begin())), Request::AttachBegin { bytes:7, session_id, .. } if session_id=="chosen")
         );
@@ -799,6 +990,7 @@ mod tests {
     #[test]
     fn empty_file_finishes_without_chunks_and_empty_batch_refreshes() {
         let mut e = engine(bytes(b""));
+        preflight(&mut e, default_limits(), Vec::new());
         reply(&mut e, Ok(begin()));
         assert!(matches!(
             reply(&mut e, Ok(json!({"id":"empty"}))),
@@ -814,6 +1006,7 @@ mod tests {
     fn upload_errors_abort_before_continuing_and_refresh() {
         for phase in ["begin", "chunk", "finish", "bad chunk", "bad received"] {
             let mut e = engine(bytes(b"abc"));
+            preflight(&mut e, default_limits(), Vec::new());
             if phase == "begin" {
                 reply(&mut e, Err("begin rejected"));
             } else if phase == "bad chunk" {
@@ -845,38 +1038,135 @@ mod tests {
     fn paths_reject_directories_and_oversize_before_reading_and_continue() {
         let root = std::env::temp_dir().join(format!("desktop-attach-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir(&root).unwrap();
+        let limits = limits(2, 6, 4, 1);
         let large = root.join("large");
-        std::fs::File::create(&large)
-            .unwrap()
-            .set_len(MAX_FILE_BYTES as u64 + 1)
-            .unwrap();
+        std::fs::write(&large, b"12345").unwrap();
         let good = root.join("good");
         std::fs::write(&good, b"ok").unwrap();
-        assert!(read_path(&root).err().unwrap().contains("directory"));
-        assert!(read_path(&large).err().unwrap().contains("20 MiB"));
+        assert!(read_path(&root, limits, 0, 0)
+            .err()
+            .unwrap()
+            .contains("directory"));
+        assert!(read_path(&large, limits, 0, 0)
+            .err()
+            .unwrap()
+            .contains("4 bytes"));
         let mut e = engine(Intake::Paths(vec![
             root.clone(),
             large,
             root.join("missing"),
             good,
         ]));
-        reply(&mut e, Ok(begin()));
+        preflight(&mut e, limits, Vec::new());
+        reply(&mut e, Ok(begin_with_limit(limits.max_file_bytes)));
         reply(&mut e, Ok(json!({"received":2})));
         reply(&mut e, Ok(json!({"id":"good"})));
-        assert_eq!(refreshed(&mut e).errors.len(), 3);
+        assert_eq!(
+            refreshed_with(&mut e, limits, vec![stored("good", 2)])
+                .errors
+                .len(),
+            3
+        );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn path_intake_rejects_count_and_total_overages_before_reading() {
+        let root = std::env::temp_dir().join(format!("desktop-budget-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let limits = limits(2, 6, 4, 1);
+        let missing = root.join("missing");
+        let mut count_limited = engine(Intake::Paths(vec![missing]));
+        preflight(
+            &mut count_limited,
+            limits,
+            vec![stored("one", 1), stored("two", 1)],
+        );
+        let count_error = refreshed(&mut count_limited).errors;
+        assert_eq!(count_error, vec![limits.budget_error()]);
+
+        let too_large = root.join("too-large-for-budget");
+        std::fs::write(&too_large, b"123").unwrap();
+        let mut total_limited = engine(Intake::Paths(vec![too_large]));
+        preflight(&mut total_limited, limits, vec![stored("existing", 4)]);
+        let total_error = refreshed(&mut total_limited).errors;
+        assert_eq!(total_error, vec![limits.budget_error()]);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn advertised_exact_boundary_upload_surfaces_inline_reference_warning() {
+        let png = base64::engine::general_purpose::STANDARD
+            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
+            .unwrap();
+        let limits = limits(2, 100 + png.len() as u64, png.len() as u64, 1);
+        let root = std::env::temp_dir().join(format!("desktop-image-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join("image.png");
+        std::fs::write(&path, &png).unwrap();
+        let mut e = engine(Intake::Paths(vec![path]));
+        preflight(&mut e, limits, vec![stored("existing", 100)]);
+        assert!(matches!(
+            reply(&mut e, Ok(begin_with_limit(limits.max_file_bytes))),
+            Request::AttachBegin { bytes, .. } if bytes == png.len() as u64
+        ));
+        assert!(matches!(
+            reply(&mut e, Ok(json!({"received":png.len()}))),
+            Request::AttachChunk { .. }
+        ));
+        assert!(matches!(
+            reply(
+                &mut e,
+                Ok(
+                    json!({"id":"image","bytes":png.len(),"inline_warning":limits.image_reference_warning()})
+                )
+            ),
+            Request::AttachFinish { .. }
+        ));
+        let outcome = refreshed_with(
+            &mut e,
+            limits,
+            vec![
+                stored("existing", 100),
+                stored("image.png", png.len() as u64),
+            ],
+        );
+        assert_eq!(outcome.errors, vec![limits.image_reference_warning()]);
+        let pending = outcome.pending.unwrap();
+        assert_eq!(pending.rows.len(), 2);
+        assert_eq!(
+            pending.rows.iter().map(|row| row.bytes).sum::<u64>(),
+            limits.max_total_bytes
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn server_budget_error_is_displayed_without_a_filename_prefix() {
+        let mut e = engine(bytes(b"x"));
+        let limits = limits(2, 4, 4, 1);
+        preflight(&mut e, limits, Vec::new());
+        let error = limits.budget_error();
+        assert!(matches!(
+            reply(&mut e, Err(&error)),
+            Request::AttachBegin { .. }
+        ));
+        assert_eq!(refreshed(&mut e).errors, vec![error]);
     }
 
     #[test]
     fn clipboard_name_mime_oversize_detach_and_refresh_errors() {
         let op = Operation::clipboard_image("chosen".into(), 2, vec![1], "image/webp".into());
         let mut e = engine(op.intake);
+        preflight(&mut e, default_limits(), Vec::new());
         assert!(
             matches!(reply(&mut e,Err("no session")), Request::AttachBegin{name,mime:Some(mime),..} if name=="pasted-image-2.webp" && mime=="image/webp")
         );
         refreshed(&mut e);
-        let mut e = engine(bytes(&vec![0; MAX_FILE_BYTES + 1]));
-        assert!(refreshed(&mut e).errors[0].contains("20 MiB"));
+        let limits = limits(2, 6, 4, 1);
+        let mut e = engine(bytes(b"12345"));
+        preflight(&mut e, limits, Vec::new());
+        assert!(refreshed_with(&mut e, limits, Vec::new()).errors[0].contains("4 bytes"));
         let mut e = engine(Intake::Detach {
             id: "artifact".into(),
         });
@@ -902,6 +1192,7 @@ mod tests {
         std::fs::write(&first, b"one").unwrap();
         std::fs::write(&second, b"two").unwrap();
         let mut e = engine(Intake::Paths(vec![first, second]));
+        preflight(&mut e, default_limits(), Vec::new());
         reply(&mut e, Ok(begin()));
         reply(&mut e, Err("piece rejected"));
         assert!(matches!(

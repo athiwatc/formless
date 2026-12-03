@@ -616,6 +616,7 @@ pub const FEATURES: &[&str] = &[
     "dropped_event_kinds",
     "future_transcript_attempts_v1",
     "pending_attachment_inventory_v1",
+    "attachment_budget_v1",
     DURABLE_OUTBOX_FEATURE,
     "reviewed_attachment_send_v1",
     REVIEWED_SEND_MODE_FEATURE,
@@ -648,6 +649,46 @@ pub const SESSION_EFFORT_MAX_BYTES: usize = 64;
 /// Complete pending-attachment metadata inventory limits. No file bodies are read.
 pub const PENDING_ATTACHMENT_MAX_ENTRIES: usize = 64;
 pub const PENDING_ATTACHMENT_METADATA_BYTES: usize = 64 * 1024;
+
+/// Daemon-advertised attachment intake limits (SPEC §5.6).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachmentLimits {
+    pub max_count: usize,
+    pub max_total_bytes: u64,
+    pub max_file_bytes: u64,
+    pub inline_image_bytes: u64,
+}
+
+impl AttachmentLimits {
+    pub fn exceeds_budget(
+        &self,
+        current_count: usize,
+        current_bytes: u64,
+        additional_count: usize,
+        additional_bytes: u64,
+    ) -> bool {
+        current_count
+            .checked_add(additional_count)
+            .is_none_or(|count| count > self.max_count)
+            || current_bytes
+                .checked_add(additional_bytes)
+                .is_none_or(|bytes| bytes > self.max_total_bytes)
+    }
+
+    pub fn budget_error(&self) -> String {
+        format!(
+            "attachment budget exceeded: a message may contain at most {} attachments and {} bytes total",
+            self.max_count, self.max_total_bytes
+        )
+    }
+
+    pub fn image_reference_warning(&self) -> String {
+        format!(
+            "This image exceeds the {}-byte inline limit and will be sent as a reference, not inline.",
+            self.inline_image_bytes
+        )
+    }
+}
 
 /// A daemon-lifetime producer boundary, sampled AFTER a canonical snapshot.
 /// This admits future attempt starts only; it cannot replay an active prefix
@@ -5841,6 +5882,32 @@ mod pending_attachment_inventory_wire_tests {
         );
         assert!(FEATURES.contains(&"pending_attachment_inventory_v1"));
         assert_eq!(PROTOCOL_VERSION, 1);
+    }
+}
+
+#[cfg(test)]
+mod attachment_budget_tests {
+    use super::AttachmentLimits;
+
+    #[test]
+    fn limits_report_count_and_total_overages_with_one_message() {
+        let limits = AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 10,
+            max_file_bytes: 8,
+            inline_image_bytes: 4,
+        };
+        assert!(!limits.exceeds_budget(1, 5, 1, 5));
+        assert!(limits.exceeds_budget(2, 1, 1, 1));
+        assert!(limits.exceeds_budget(1, 6, 1, 5));
+        assert_eq!(
+            limits.budget_error(),
+            "attachment budget exceeded: a message may contain at most 2 attachments and 10 bytes total"
+        );
+        assert_eq!(
+            limits.image_reference_warning(),
+            "This image exceeds the 4-byte inline limit and will be sent as a reference, not inline."
+        );
     }
 }
 

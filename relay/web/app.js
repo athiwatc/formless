@@ -4355,10 +4355,11 @@
       const key = sessionCacheKey(S.storageScope, sid);
       (mentionAttached[key] = mentionAttached[key] || new Set()).add(path);
       (S.chips[sid] = S.chips[sid] || []).push({ id: a.reference ? a.path : a.id, name: a.name, mime: a.mime || (a.reference ? "reference" : ""), bytes: a.bytes || 0, path });
+      if (a.inline_warning) note(a.name + ": " + a.inline_warning);
       await refreshAttachmentInventory(sid);
       renderChips();
     } catch (e) {
-      note("cannot attach @" + path + ": " + e.message, true);
+      note(e.message.startsWith("attachment budget exceeded:") ? e.message : "cannot attach @" + path + ": " + e.message, true);
     }
   }
   // ---------------------------------------------------------- / palette
@@ -10036,12 +10037,13 @@
         try {
           const attachment = await request({ type: "attach_path", session_id: sid, path });
           if (scope !== S.storageScope) { saveCurrentDraft(text); return; }
+          if (attachment.inline_warning) note(attachment.name + ": " + attachment.inline_warning);
           (mentionAttached[sessionKey] = mentionAttached[sessionKey] || new Set()).add(path);
           (S.chips[sid] = S.chips[sid] || []).push(attachment);
           fresh.push(attachment.name);
         } catch (error) {
           if (/^.+:\+?[0-9]+$/.test(path) || !/^no file/.test(error.message)) {
-            note("cannot attach @" + path + ": " + error.message, true);
+            note(error.message.startsWith("attachment budget exceeded:") ? error.message : "cannot attach @" + path + ": " + error.message, true);
             if (S.daemonOnline && !/^no file/.test(error.message)) {
               if (fresh.length) {
                 failedMention = path;
@@ -11579,7 +11581,7 @@
     try {
       begun = await request({ type: "attach_begin", session_id: sessionId, name, bytes: file.size, mime: file.type || null });
     } catch (e) {
-      note(name + ": " + e.message, true);
+      note(e.message.startsWith("attachment budget exceeded:") ? e.message : name + ": " + e.message, true);
       return null;
     }
     const step = begun.chunk_bytes;
@@ -11593,7 +11595,7 @@
       return await request({ type: "attach_finish", upload_id: begun.upload_id });
     } catch (e) {
       request({ type: "attach_abort", upload_id: begun.upload_id }).catch(() => {});
-      note(name + " wasn't attached: " + e.message, true);
+      note(e.message.startsWith("attachment budget exceeded:") ? e.message : name + " wasn't attached: " + e.message, true);
       return null;
     }
   }
@@ -11601,12 +11603,51 @@
     if (sessionId === S.current && currentTopicAttempt()) return files;
     const sid = sessionId;
     if (!sid) { note("Open a session first", true); return files; }
+    const incoming = Array.from(files);
+    if (incoming.length) {
+      let inventory;
+      try {
+        inventory = await request({ type: "list_pending_attachments", session_id: sid });
+      } catch (error) {
+        note("Could not check the attachment budget: " + error.message, true);
+        return incoming;
+      }
+      const limits = inventory && inventory.attachment_limits;
+      const attachments = inventory && inventory.attachments;
+      if (!limits || !Number.isSafeInteger(limits.max_count)
+        || !Number.isSafeInteger(limits.max_total_bytes)
+        || !Number.isSafeInteger(limits.max_file_bytes)
+        || !Array.isArray(attachments)) {
+        note("The daemon did not advertise attachment limits.", true);
+        return incoming;
+      }
+      const pendingBytes = attachments.reduce((total, attachment) =>
+        Number.isSafeInteger(attachment.bytes) && attachment.bytes >= 0 ? total + attachment.bytes : NaN, 0);
+      const additionalBytes = incoming.reduce((total, file) =>
+        Number.isSafeInteger(file.size) && file.size >= 0 ? total + file.size : NaN, 0);
+      if (!Number.isSafeInteger(pendingBytes) || !Number.isSafeInteger(additionalBytes)) {
+        note("Could not determine attachment sizes.", true);
+        return incoming;
+      }
+      if (incoming.some(file => file.size > limits.max_file_bytes)) {
+        const file = incoming.find(candidate => candidate.size > limits.max_file_bytes);
+        note(file.name + ": attachment is larger than " + Math.floor(limits.max_file_bytes / 1048576) + " MB", true);
+        return incoming;
+      }
+      if (attachments.length + incoming.length > limits.max_count
+        || pendingBytes + additionalBytes > limits.max_total_bytes) {
+        note("attachment budget exceeded: a message may contain at most " + limits.max_count
+          + " attachments and " + limits.max_total_bytes + " bytes total", true);
+        return incoming;
+      }
+    }
     const failed = [];
-    for (const file of files) {
+    for (const file of incoming) {
       const r = await uploadFile(sid, file);
       if (r) {
         (S.chips[sid] = S.chips[sid] || []).push(r);
         if (r.warning) note(file.name + ": " + r.warning);
+        if (r.inline_warning) note(file.name + ": " + r.inline_warning);
         if (S.current === sid) renderChips();
       } else failed.push(file);
     }

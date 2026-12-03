@@ -269,7 +269,7 @@ impl Shell {
                     paths.truncate(available);
                 }
             }
-            if self.attachments.pending.is_none() {
+            if self.attachments.pending.is_none() || !self.attachments.operations.is_empty() {
                 self.attachments.waiting.push((intake, notice_revision));
                 if self.attachments.operations.is_empty() {
                     self.refresh_composer_attachments(cx);
@@ -361,6 +361,8 @@ impl Shell {
             for (intake, revision) in waiting {
                 self.stage_attachments_with_notice(intake, revision, cx);
             }
+        } else if !waiting.is_empty() {
+            self.attachments.waiting = waiting;
         }
         cx.notify();
     }
