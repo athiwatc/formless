@@ -170,6 +170,7 @@ fn opening_a_v67_database_adds_query_indexes_once_without_changing_checkpoint_ro
         "DROP INDEX idx_checkpoints_session;
          DROP INDEX idx_run_usage_created;
          DROP TABLE messages_unicode_fts;
+         DROP TABLE session_resume_briefs;
          PRAGMA user_version=67;",
     )
     .unwrap();
@@ -572,6 +573,7 @@ fn registry_rollup_migration_backfills_existing_invocations() {
              DROP TABLE tool_invocation_summary;
              DROP INDEX idx_inv_tool_created;
              DROP TABLE messages_unicode_fts;
+             DROP TABLE session_resume_briefs;
              PRAGMA user_version=78;",
         )
         .unwrap();

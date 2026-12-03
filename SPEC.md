@@ -6505,6 +6505,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `compaction.model` | (session) | Optional separate compaction model (§11) |
 | `compaction.server_side` | false | Prefer `POST {base_url}/compact` when supported (§11) |
 | `compaction.trigger_fraction` | 0.8 | Fraction of the context window at which compaction starts (§11) |
+| `resume_brief.idle_hours` | 24 | Idle hours before reopening a Session shows its structured resume brief (§5.1) |
 | `memory.confirm_writes` | `never` | Ask before keeping a note the agent writes: `never`, `sensitive` (personal details) or `always` (§7.11) |
 | `mcp.idle_secs` | 300 | Stop an MCP server process after this long without calls; it restarts on the next one (§7.9) |
 | `tui.queue_key` | Ctrl+Enter | Kept for compatibility; queueing is Ctrl+Enter (kitty protocol), Ctrl+J or Alt+Enter (§10.5) |

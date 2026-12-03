@@ -1005,7 +1005,8 @@ test('clearing search invalidates an in-flight reply', async () => {
 test('opening Session clears old messages and merges live appended messages into snapshot', async () => {
   const wait = deferred();
   const noop = () => {};
-  const c = setup(['openSession','saveDraft', 'onEvent'], { applySessionLiveState: noop, notifyFor: noop, renderComposer: noop, act: () => wait.promise, request: async () => ({}), prefs: memoryPrefs(),
+  const c = setup(['openSession','saveDraft', 'onEvent'], { applySessionLiveState: noop, notifyFor: noop, renderComposer: noop,
+    act: request => { assert.deepEqual({ ...request }, { type: 'get_session_and_mark_viewed', id: 'B' }); return wait.promise; }, request: async () => ({}), prefs: memoryPrefs(),
     rendered: new Map(), closeSidebar: noop, renderHistory: noop, renderRunTools: noop, renderStatus: noop,
     renderQueue: noop, renderPlan: noop, renderStep: noop, renderRunBanner: noop, renderAll: noop, isRunning: () => false });
   vm.runInContext('let sessionSeq = 0; const CLIENT_LABEL = "test"; const attachmentDrafts = {};', c);
@@ -1015,6 +1016,54 @@ test('opening Session clears old messages and merges live appended messages into
   c.onEvent({ type: 'message_appended', session_id: 'B', message: { id: 'live', role: 'user' } });
   wait.resolve({ messages: [{ id: 'snapshot' }, { id: 'duplicate' }] }); await a;
   assert.deepEqual(Array.from(c.S.messages, m => m.id), ['snapshot', 'duplicate', 'live']);
+});
+test('resume-brief save and reset cannot update a different session after awaiting', async () => {
+  const findButton = (node, label) => {
+    if (Array.isArray(node)) return node.map(item => findButton(item, label)).find(Boolean);
+    if (!node || typeof node !== 'object') return null;
+    if (node.tag === 'button' && node.children.includes(label)) return node;
+    for (const child of node.children || []) { const found = findButton(child, label); if (found) return found; }
+    return null;
+  };
+  for (const label of ['Save correction', 'Reset to generated']) {
+    const wait = deferred();
+    let sent, renders = 0;
+    const c = setup(['resumeBriefNode'], {
+      h: (tag, attrs, ...children) => ({ tag, attrs, children }),
+      historyRender: { resumeBrief: null },
+      act: request => { sent = request; return wait.promise; },
+      renderHistory: () => { renders++; },
+    });
+    const sections = { goal: 'corrected', done: 'None recorded.', in_progress: 'None recorded.', blocked_on: 'None recorded.',
+      next_step: 'None recorded.', open_questions: 'None recorded.', key_decisions: 'None recorded.', pending_handles: 'live handle',
+      artifacts: 'None recorded.', last_verified_state: 'None recorded.' };
+    c.S.resumeBrief = { session_id: 'A', visible: true, sections };
+    const panel = c.resumeBriefNode(c.S.resumeBrief);
+    const action = findButton(panel, label).attrs.onclick();
+    assert.equal(sent.session_id, 'A');
+    c.S.current = 'B';
+    c.S.resumeBrief = { session_id: 'B', visible: true, sections: { ...sections, goal: 'B goal' } };
+    wait.resolve({ sections, pinned: true, has_correction: true });
+    await action;
+    assert.equal(c.S.resumeBrief.session_id, 'B');
+    assert.equal(c.S.resumeBrief.sections.goal, 'B goal');
+    assert.equal(renders, 0);
+  }
+});
+test('a same-attachment refresh cannot hide its already-visible resume brief', () => {
+  const noop = () => {};
+  const c = setup(['applySessionLiveState'], {
+    cancelAsk: noop, queueQuestion: noop, showQuestion: noop, addApproval: noop,
+    renderApproval: noop, renderComposer: noop, renderStatus: noop,
+  });
+  c.S.resumeBrief = { session_id: 'A', visible: true, sections: { goal: 'shown on attach' } };
+  c.S.approvals = [];
+  c.S.questions = [];
+  c.applySessionLiveState('A', {
+    running: false, pending_events: [], latest_run: null,
+    resume_brief: { session_id: 'A', visible: false, sections: { goal: 'shown on attach' } },
+  }, []);
+  assert.equal(c.S.resumeBrief.visible, true);
 });
 test('metadata-only message updates preserve Settings and Tools state', async () => {
   for (const view of ['settings', 'tools']) {

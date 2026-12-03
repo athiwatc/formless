@@ -535,6 +535,21 @@ h3 { font-size: 0.9375rem; margin: 1.375rem 0 0.5rem; }
 .toast-message { flex: 1; min-width: 0; }
 .toast-actions { display: flex; align-items: flex-start; gap: 0.25rem; }
 .banner { max-width: 53.75rem; margin: 0 auto 0.875rem; padding: 0.5625rem 0.75rem; border-radius: 0.5rem; background: var(--err-soft); color: var(--err); font-size: 0.875rem; }
+.resume-brief { max-width: 53.75rem; margin: 0 auto 1rem; padding: 1rem; border: 1px solid var(--line); border-radius: var(--radius); background: var(--panel); }
+.resume-brief-heading { margin-bottom: 0.75rem; }
+.resume-brief-heading p { margin: 0.25rem 0 0; }
+.resume-brief-sections { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0.5rem 1rem; }
+.resume-brief-section { min-width: 0; padding-top: 0.5rem; border-top: 1px solid var(--line); }
+.resume-brief-section h3 { margin: 0 0 0.25rem; font-size: 0.875rem; }
+.resume-brief-content { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; }
+.resume-brief-edit { margin-top: 0.75rem; padding-top: 0.75rem; border-top: 1px solid var(--line); }
+.resume-brief-edit > summary { cursor: pointer; font-weight: 650; }
+.resume-brief-edit-field { display: block; margin: 0.5rem 0; font-size: 0.8125rem; font-weight: 600; }
+.resume-brief-edit-field textarea { display: block; width: 100%; margin-top: 0.25rem; padding: 0.5rem; border: 1px solid var(--line); border-radius: 0.375rem; background: var(--panel-2); resize: vertical; font-size: 0.875rem; }
+.resume-brief-edit-field textarea:disabled { opacity: 0.7; }
+.resume-brief-pin { display: inline-flex; align-items: center; gap: 0.375rem; margin: 0.375rem 0; }
+.resume-brief-actions { display: flex; flex-wrap: wrap; gap: 0.5rem; margin-top: 0.5rem; }
+@media (max-width: 42rem) { .resume-brief-sections { grid-template-columns: 1fr; } }
 
 @keyframes spin { to { transform: rotate(360deg); } }
 @keyframes pulse { 50% { opacity: .35; } }

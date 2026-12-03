@@ -1861,6 +1861,7 @@ struct App {
     editor_generation: u64,
     current: Option<String>,
     messages: Vec<MessageInfo>,
+    resume_brief: Option<serde_json::Value>,
     streaming: String,
     /// Live reasoning for the current Run (ephemeral; never persisted).
     thinking: String,
@@ -2263,6 +2264,7 @@ impl App {
             editor_generation: 0,
             current: None,
             messages: Vec::new(),
+            resume_brief: None,
             streaming: String::new(),
             thinking: String::new(),
             show_thinking: true,
@@ -3026,7 +3028,9 @@ impl App {
     fn send_request(&mut self, kind: Pending, req: Request) {
         if let Some(c) = &self.client {
             let state_read = match &req {
-                Request::GetSession { id } if matches!(kind, Pending::GetSession) => {
+                Request::GetSession { id } | Request::GetSessionAndMarkViewed { id }
+                    if matches!(kind, Pending::GetSession) =>
+                {
                     Some((id.clone(), self.run_state_revision))
                 }
                 _ => None,
@@ -3601,7 +3605,7 @@ impl App {
                                         self.switch_session(first.id.clone());
                                         self.request(
                                             Pending::GetSession,
-                                            Request::GetSession { id: first.id },
+                                            Request::GetSessionAndMarkViewed { id: first.id },
                                         );
                                     } else {
                                         self.request(
@@ -3681,7 +3685,10 @@ impl App {
                             if let Ok(s) = serde_json::from_value::<SessionInfo>(result) {
                                 self.switch_session(s.id.clone());
                                 self.sessions.insert(0, s.clone());
-                                self.request(Pending::GetSession, Request::GetSession { id: s.id });
+                                self.request(
+                                    Pending::GetSession,
+                                    Request::GetSessionAndMarkViewed { id: s.id },
+                                );
                                 self.view = View::Chat;
                                 self.notes.push("session forked".into());
                                 if let Some(text) = self.fork_prefill.take() {
@@ -5368,6 +5375,19 @@ impl App {
                             if restore_state {
                                 self.restore_run_state(&result);
                             }
+                            let next_brief = result.get("resume_brief").cloned();
+                            let previously_visible =
+                                self.resume_brief.as_ref().is_some_and(|brief| {
+                                    brief["session_id"]
+                                        == self.current.as_deref().unwrap_or_default()
+                                        && brief["visible"] == true
+                                });
+                            self.resume_brief = next_brief.map(|mut brief| {
+                                if previously_visible && brief["visible"] != true {
+                                    brief["visible"] = true.into();
+                                }
+                                brief
+                            });
                             if let Some(msgs) = result.get("messages").cloned() {
                                 if let Ok(v) = serde_json::from_value::<Vec<MessageInfo>>(msgs) {
                                     self.input.invalidate_history();
@@ -5962,6 +5982,7 @@ impl App {
     /// Run state so it cannot bleed into this one.
     fn switch_session(&mut self, id: String) {
         self.search_serial = self.search_serial.wrapping_add(1);
+        self.resume_brief = None;
         self.cancel_rename();
         self.vim_input.reset();
         if self.current.as_deref() != Some(&id) {
@@ -10559,7 +10580,7 @@ impl App {
                         self.start_search_jump(hit.clone());
                         self.request(
                             Pending::GetSession,
-                            Request::GetSession { id: hit.session_id },
+                            Request::GetSessionAndMarkViewed { id: hit.session_id },
                         );
                         if self
                             .search_jump
@@ -10659,7 +10680,10 @@ impl App {
                 KeyCode::Enter => {
                     if let Some(s) = self.selected_session().cloned() {
                         self.switch_session(s.id.clone());
-                        self.request(Pending::GetSession, Request::GetSession { id: s.id });
+                        self.request(
+                            Pending::GetSession,
+                            Request::GetSessionAndMarkViewed { id: s.id },
+                        );
                         self.view = View::Chat;
                     }
                 }
@@ -10837,7 +10861,10 @@ impl App {
                             Some(id) if self.sessions.iter().any(|s| s.id == id) => {
                                 self.jump_to = Some(call.created_at);
                                 self.switch_session(id.clone());
-                                self.request(Pending::GetSession, Request::GetSession { id });
+                                self.request(
+                                    Pending::GetSession,
+                                    Request::GetSessionAndMarkViewed { id },
+                                );
                                 self.view = View::Chat;
                             }
                             _ => self.notes.push("that call's Session is gone".into()),
@@ -16384,7 +16411,7 @@ impl App {
                 if let Some(&i) = matches.get(sel.min(matches.len().saturating_sub(1))) {
                     let id = self.sessions[i].id.clone();
                     self.switch_session(id.clone());
-                    self.request(Pending::GetSession, Request::GetSession { id });
+                    self.request(Pending::GetSession, Request::GetSessionAndMarkViewed { id });
                     self.view = View::Chat;
                 }
             }
@@ -17169,7 +17196,7 @@ struct ChatRender {
 }
 
 fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
-    let mut lines: Vec<Line> = Vec::new();
+    let mut lines: Vec<Line> = resume_brief_lines(app);
     let mut markdown_links = Vec::new();
     let mut focus_line = None;
     let mut search_line = None;
@@ -17464,8 +17491,9 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
         }
     }
     if app.messages.is_empty() && !app.running() && app.run_banner.is_none() {
+        lines.extend(welcome_lines(app.color, height));
         return ChatRender {
-            lines: welcome_lines(app.color, height),
+            lines,
             ..Default::default()
         };
     }
@@ -17598,6 +17626,75 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
         image_lines,
         call_lines,
     }
+}
+
+fn resume_brief_lines(app: &App) -> Vec<Line<'static>> {
+    let Some(brief) = app.resume_brief.as_ref().filter(|brief| {
+        brief["visible"] == true && brief["session_id"].as_str() == app.current.as_deref()
+    }) else {
+        return Vec::new();
+    };
+    let mut lines = vec![
+        Line::raw(""),
+        Line::styled("  Session resume brief", bold_fg(app.color, Color::Cyan)),
+    ];
+    if let Some(run) = brief["last_run"].as_object() {
+        let status = run
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        let age = run
+            .get("age")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("age unavailable");
+        let reason = run
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("stop reason not recorded");
+        let timing = if status == "running" {
+            format!("running for {age}")
+        } else {
+            let ended_at = run
+                .get("ended_at")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("end time unavailable");
+            format!("ended at {ended_at} ({age} ago)")
+        };
+        lines.push(Line::styled(
+            format!(
+                "    Last Run: {status}, {timing} — {}",
+                run_file_safe_text(reason)
+            ),
+            ui::dim(app.color),
+        ));
+    }
+    let sections = [
+        ("Goal", "goal"),
+        ("Done", "done"),
+        ("In progress", "in_progress"),
+        ("Blocked on", "blocked_on"),
+        ("Next step", "next_step"),
+        ("Open questions", "open_questions"),
+        ("Key decisions", "key_decisions"),
+        ("Live pending handles", "pending_handles"),
+        ("Artifacts", "artifacts"),
+        ("Last verified state", "last_verified_state"),
+    ];
+    for (title, key) in sections {
+        lines.push(Line::styled(
+            format!("    {title}"),
+            bold_fg(app.color, Color::White),
+        ));
+        let content = brief["sections"][key].as_str().unwrap_or("None recorded.");
+        for line in content.lines() {
+            lines.push(Line::styled(
+                format!("      {}", run_file_safe_text(&truncate_chars(line, 2000))),
+                ui::dim(app.color),
+            ));
+        }
+    }
+    lines.push(Line::raw(""));
+    lines
 }
 
 fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus> {
@@ -21043,6 +21140,7 @@ mod tests {
             editor_generation: 0,
             current: Some("s1".into()),
             messages: Vec::new(),
+            resume_brief: None,
             streaming: String::new(),
             thinking: String::new(),
             show_timestamps: true,
@@ -21981,9 +22079,10 @@ mod tests {
             .try_iter()
             .map(|line| serde_json::from_str(&line).unwrap())
             .collect();
-        assert!(requests
-            .iter()
-            .any(|request| matches!(request.request, Request::GetSession { .. })));
+        assert!(requests.iter().any(|request| matches!(
+            request.request,
+            Request::GetSession { .. } | Request::GetSessionAndMarkViewed { .. }
+        )));
         assert!(
             app.offline.is_some(),
             "a connected socket is not a recovered Session"
@@ -22610,7 +22709,10 @@ mod tests {
         assert_eq!(retried.len(), 3);
         assert!(retried.iter().all(|request| matches!(
             request.request,
-            Request::Subscribe { .. } | Request::PendingApprovals | Request::GetSession { .. }
+            Request::Subscribe { .. }
+                | Request::PendingApprovals
+                | Request::GetSession { .. }
+                | Request::GetSessionAndMarkViewed { .. }
         )));
         let (next, _) = app.reconnect_request.clone().unwrap();
         assert_ne!(next, id);

@@ -1017,7 +1017,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
     let mut run_state = RunState::default();
     let mut snapshots = HashMap::new();
     snapshots.insert(
-        client.send(Request::GetSession {
+        client.send(Request::GetSessionAndMarkViewed {
             id: session.id.clone(),
         }),
         (session.id.clone(), run_state.generation, false),
@@ -1047,6 +1047,14 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 if let Some((snapshot_session, generation, explicit)) = snapshots.remove(id) {
                     if *ok && snapshot_session == session.id {
                         if let Some(result) = result {
+                            if let Some(brief) = plain_resume_brief(result) {
+                                for line in brief.lines() {
+                                    if std::mem::take(&mut streaming) {
+                                        println!();
+                                    }
+                                    say(line);
+                                }
+                            }
                             for text in run_state.snapshot(generation, result, explicit) {
                                 if std::mem::take(&mut streaming) {
                                     println!();
@@ -1294,7 +1302,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             }
             "/recap" => {
                 snapshots.insert(
-                    client.send(Request::GetSession {
+                    client.send(Request::GetSessionAndMarkViewed {
                         id: session.id.clone(),
                     }),
                     (session.id.clone(), run_state.generation, true),
@@ -1318,7 +1326,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     client: Some("TUI (plain)".into()),
                 });
                 snapshots.insert(
-                    client.send(Request::GetSession {
+                    client.send(Request::GetSessionAndMarkViewed {
                         id: session.id.clone(),
                     }),
                     (session.id.clone(), run_state.generation, false),
@@ -1354,7 +1362,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                             client: Some("TUI (plain)".into()),
                         });
                         snapshots.insert(
-                            client.send(Request::GetSession {
+                            client.send(Request::GetSessionAndMarkViewed {
                                 id: session.id.clone(),
                             }),
                             (session.id.clone(), run_state.generation, false),
@@ -1840,6 +1848,85 @@ mod tests {
             question_text(&q, 1, 2),
             "Question 1 of 2: Which db?\n  1. Postgres, relational\nType an option number or your own answer."
         );
+    }
+}
+
+fn plain_resume_brief(snapshot: &serde_json::Value) -> Option<String> {
+    let brief = &snapshot["resume_brief"];
+    if brief["visible"] != true {
+        return None;
+    }
+    let mut lines = vec!["Session resume brief".to_string()];
+    if let Some(run) = brief["last_run"].as_object() {
+        let status = run
+            .get("status")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("unknown");
+        let age = run
+            .get("age")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("age unavailable");
+        let reason = run
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("stop reason not recorded");
+        let timing = if status == "running" {
+            format!("running for {age}")
+        } else {
+            let ended_at = run
+                .get("ended_at")
+                .and_then(serde_json::Value::as_str)
+                .map(display_text)
+                .unwrap_or_else(|| "end time unavailable".into());
+            format!("ended at {ended_at} ({age} ago)")
+        };
+        lines.push(display_text(&format!(
+            "Last Run: {status}, {timing} — {reason}"
+        )));
+    }
+    for (title, key) in [
+        ("Goal", "goal"),
+        ("Done", "done"),
+        ("In progress", "in_progress"),
+        ("Blocked on", "blocked_on"),
+        ("Next step", "next_step"),
+        ("Open questions", "open_questions"),
+        ("Key decisions", "key_decisions"),
+        ("Live pending handles", "pending_handles"),
+        ("Artifacts", "artifacts"),
+        ("Last verified state", "last_verified_state"),
+    ] {
+        lines.push(format!("{title}:"));
+        let text = display_text(brief["sections"][key].as_str().unwrap_or("None recorded."));
+        lines.extend(text.lines().map(|line| format!("  {line}")));
+    }
+    Some(lines.join("\n"))
+}
+
+#[cfg(test)]
+mod resume_brief_tests {
+    #[test]
+    fn plain_resume_brief_renders_end_time_and_escapes_controls() {
+        let snapshot = serde_json::json!({
+            "resume_brief": {
+                "visible": true,
+                "last_run": {
+                    "status": "completed",
+                    "ended_at": "2026-01-02T03:04:05Z",
+                    "age": "2d",
+                    "reason": "completed normally"
+                },
+                "sections": {"goal": "synthetic goal\u{1b}[31m"}
+            }
+        });
+        let rendered = super::plain_resume_brief(&snapshot).unwrap();
+        assert!(rendered.contains("ended at 2026-01-02T03:04:05Z (2d ago)"));
+        assert!(rendered.contains("Goal:\n  synthetic goal\\u{1b}[31m"));
+        assert!(!rendered.contains('\u{1b}'));
+        assert!(super::plain_resume_brief(&serde_json::json!({
+            "resume_brief": {"visible": false}
+        }))
+        .is_none());
     }
 }
 
