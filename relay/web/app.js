@@ -4394,6 +4394,44 @@
     if (prompt) prompt.hidden = false;
   }
 
+  function renderCanvasHistory(state, history = $("canvas-pane")?.querySelector(".canvas-history"), notice = $("canvas-pane")?.querySelector(".canvas-history-notice")) {
+    if (!history) return;
+    history.replaceChildren();
+    const headVersionId = state.remoteHead?.version_id || state.headVersionId;
+    for (const version of [...state.versions].reverse()) {
+      const when = uiFormat(new Date(version.created_at));
+      history.append(h("div", { class: "canvas-history-item" },
+        h("button", { class: "btn ghost small", type: "button", title: "Review version " + version.version,
+          onclick: () => reviewCanvasVersion(version.version_id) }, "v" + version.version),
+        h("span", { class: "muted" }, version.author + " · " + when),
+        version.version_id === headVersionId ? null : h("button", {
+          class: "btn ghost small", type: "button", title: "Restore as a new head version",
+          onclick: () => restoreCanvasVersion(version.version_id),
+        }, "Restore")));
+    }
+    if (notice) {
+      const message = canvasHistoryNotice(state);
+      notice.textContent = message || "";
+      notice.hidden = !message;
+    }
+  }
+
+  function renderCanvasReview(state, region = $("canvas-pane")?.querySelector(".canvas-review-region")) {
+    if (!region) return;
+    region.replaceChildren();
+    const page = state.reviewed;
+    if (!page) return;
+    const currentHeadVersionId = state.remoteHead?.version_id || state.headVersionId;
+    region.append(h("section", { class: "canvas-review" },
+      h("div", { class: "canvas-pane-actions" },
+        h("strong", null, "Review v" + page.version.version),
+        h("button", { class: "btn ghost small", type: "button", onclick: () => showCanvasDiff(page.version.version_id) }, "Diff to head"),
+        page.version.version_id === currentHeadVersionId ? null : h("button", {
+          class: "btn small", type: "button", onclick: () => restoreCanvasVersion(page.version.version_id),
+        }, "Restore as new version")),
+      state.diff || h("pre", { class: "diff artifact-text" }, page.content)));
+  }
+
   function renderCanvasPane() {
     const state = S.canvas;
     const pane = $("canvas-pane");
@@ -4426,28 +4464,12 @@
       h("button", { class: "btn small", type: "button", onclick: () => keepCanvasEdits() }, "Save my edits as a new version"),
       h("button", { class: "btn small", type: "button", onclick: () => reloadCanvasHead() }, "Reload agent version"));
     const history = h("div", { class: "canvas-history", "aria-label": "Canvas version history" });
-    const historyNotice = canvasHistoryNotice(state);
-    for (const version of [...state.versions].reverse()) {
-      const when = uiFormat(new Date(version.created_at));
-      const row = h("div", { class: "canvas-history-item" },
-        h("button", { class: "btn ghost small", type: "button", title: "Review version " + version.version,
-          onclick: () => reviewCanvasVersion(version.version_id) }, "v" + version.version),
-        h("span", { class: "muted" }, version.author + " · " + when),
-        version.version_id === state.headVersionId ? null : h("button", {
-          class: "btn ghost small", type: "button", title: "Restore as a new head version",
-          onclick: () => restoreCanvasVersion(version.version_id),
-        }, "Restore"));
-      history.append(row);
-    }
+    const noticeText = canvasHistoryNotice(state);
+    const historyNotice = h("p", {
+      class: "canvas-history-notice muted", role: "status", hidden: !noticeText,
+    }, noticeText || "");
     const preview = h("div", { class: "canvas-preview", "aria-label": "Canvas preview" });
-    const review = state.reviewed ? h("section", { class: "canvas-review" },
-      h("div", { class: "canvas-pane-actions" },
-        h("strong", null, "Review v" + state.reviewed.version.version),
-        h("button", { class: "btn ghost small", type: "button", onclick: () => showCanvasDiff(state.reviewed.version.version_id) }, "Diff to head"),
-        state.reviewed.version.version_id === state.headVersionId ? null : h("button", {
-          class: "btn small", type: "button", onclick: () => restoreCanvasVersion(state.reviewed.version.version_id),
-        }, "Restore as new version")),
-      state.diff || h("pre", { class: "diff artifact-text" }, state.reviewed.content)) : null;
+    const reviewRegion = h("div", { class: "canvas-review-region" });
     for (const child of [
       h("div", { class: "canvas-pane-head" }, title, status, close),
       conflict,
@@ -4455,12 +4477,14 @@
       h("div", { class: "canvas-pane-actions" }, save, h("span", { class: "muted" }, "Save on blur · Ctrl/⌘+S")),
       h("h3", null, "Preview"), preview,
       h("h3", null, "Version history"),
-      historyNotice ? h("p", { class: "muted", role: "status" }, historyNotice) : null,
+      historyNotice,
       history,
-      review,
+      reviewRegion,
     ]) {
       if (child != null && child !== false) pane.append(child);
     }
+    renderCanvasHistory(state, history, historyNotice);
+    renderCanvasReview(state, reviewRegion);
     canvasPreview(pane, state, state.content);
   }
 
@@ -4476,26 +4500,37 @@
         || JSON.stringify(versions.map((version) => version.version_id))
           !== JSON.stringify(state.versions.map((version) => version.version_id));
       const current = state.versions.find((version) => version.version_id === state.headVersionId);
+      let reviewRemoved = false;
       state.versions = versions;
       state.historyTruncated = historyTruncated;
       if (state.reviewed && !versions.some((version) => version.version_id === state.reviewed.version.version_id)) {
         state.reviewed = null;
         state.diff = null;
+        reviewRemoved = true;
       }
       if (history.head_version_id === state.headVersionId) {
-        if (historyChanged) renderCanvasPane();
+        if (historyChanged && state.dirty) {
+          renderCanvasHistory(state);
+          if (reviewRemoved) renderCanvasReview(state);
+        } else if (historyChanged) {
+          renderCanvasPane();
+        }
         return;
       }
       const next = versions.find((version) => version.version_id === history.head_version_id);
       if (!next || (current && next.version <= current.version)) return;
       if (state.dirty) {
         state.remoteHead = next;
+        if (historyChanged) renderCanvasHistory(state);
+        if (reviewRemoved) renderCanvasReview(state);
         showCanvasConflict();
       } else {
         const page = await request({ type: "read_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId, version_id: next.version_id }, 10000);
         if (S.canvas !== state || !page) return;
         if (state.dirty) {
           state.remoteHead = next;
+          if (historyChanged) renderCanvasHistory(state);
+          if (reviewRemoved) renderCanvasReview(state);
           showCanvasConflict();
           return;
         }
@@ -4526,7 +4561,11 @@
       if (result.conflict) {
         state.remoteHead = result.current_head;
         state.versions = [...state.versions.filter((version) => version.version_id !== result.current_head?.version_id), result.current_head].filter(Boolean);
-        if (state.sessionId === S.current) showCanvasConflict();
+        if (state.sessionId === S.current) {
+          renderCanvasHistory(state);
+          renderCanvasReview(state);
+          showCanvasConflict();
+        }
         return false;
       }
       state.headVersionId = result.version.version_id;
@@ -4581,7 +4620,7 @@
     if (!page || S.canvas !== state) return;
     state.reviewed = page;
     state.diff = null;
-    renderCanvasPane();
+    renderCanvasReview(state);
   }
 
   async function showCanvasDiff(versionId) {
@@ -4596,7 +4635,7 @@
       || (state.remoteHead?.version_id || state.headVersionId) !== headVersionId
       || state.reviewed !== page) return;
     state.diff = canvasDiff(page.content || "", head.content || "");
-    renderCanvasPane();
+    renderCanvasReview(state);
   }
 
   async function restoreCanvasVersion(versionId) {

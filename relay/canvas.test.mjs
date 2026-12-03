@@ -17,6 +17,7 @@ const node = (tag, props, ...children) => ({
   props: props || {},
   children: children.filter(child => child != null && child !== false),
   append(...kids) { for (const kid of kids) this.children.push(kid); },
+  replaceChildren(...kids) { this.children = kids.filter(child => child != null && child !== false); },
 });
 const context = vm.createContext({ h: node });
 vm.runInContext([
@@ -148,6 +149,12 @@ test('Canvas reload applies the remote head when the draft stayed unchanged', as
 test('A remote Canvas conflict keeps the editor active, editable, and out of blur-save loops', async () => {
   const base = { version_id: 'base-version', version: 12, author: 'user', created_at: '2025-01-01T00:00:00Z' };
   const remote = { version_id: 'agent-v13', version: 13, author: 'agent', created_at: '2025-01-02T00:00:00Z' };
+  const latest = { version_id: 'agent-v14', version: 14, author: 'agent', created_at: '2025-01-03T00:00:00Z' };
+  const histories = [
+    { head_version_id: remote.version_id, history_truncated: false, versions: [base, remote] },
+    { head_version_id: latest.version_id, history_truncated: false, versions: [base, remote, latest] },
+  ];
+  let historyReads = 0;
   const state = {
     sessionId: 'session',
     canvasId: 'canvas',
@@ -192,21 +199,24 @@ test('A remote Canvas conflict keeps the editor active, editable, and out of blu
     uiFormat: value => String(value),
     closeCanvas() {},
     canvasPreview() {},
-    request: async () => ({
-      head_version_id: remote.version_id,
-      history_truncated: false,
-      versions: [base, remote],
-    }),
-    act: async () => {
+    request: async () => histories[Math.min(historyReads++, histories.length - 1)],
+    act: async request => {
+      if (request.type === 'read_canvas_version') {
+        const version = request.version_id === latest.version_id ? latest : remote;
+        return { version, content: 'saved version ' + version.version };
+      }
       saveRequests++;
-      return { conflict: true, current_head: remote };
+      return { conflict: true, current_head: latest };
     },
   });
   vm.runInContext([
     fn('canvasHistoryNotice'),
     fn('showCanvasConflict'),
+    fn('renderCanvasHistory'),
+    fn('renderCanvasReview'),
     fn('renderCanvasPane'),
     fn('refreshCanvasHead'),
+    fn('reviewCanvasVersion'),
     fn('saveCanvas'),
   ].join('\n') + '\nthis.renderCanvasPane = renderCanvasPane; this.refreshCanvasHead = refreshCanvasHead; this.saveCanvas = saveCanvas;', conflictContext);
 
@@ -230,9 +240,28 @@ test('A remote Canvas conflict keeps the editor active, editable, and out of blu
 
   await conflictContext.refreshCanvasHead();
   await conflictContext.refreshCanvasHead();
-  assert.equal(state.remoteHead.version_id, 'agent-v13');
+  assert.equal(state.remoteHead.version_id, 'agent-v14');
   assert.equal(prompt.hidden, false);
   assert.equal(pane.replacements, initialReplacements);
+  assert.equal(findTag(pane, 'textarea'), editor);
+  assert.equal(pane.activeElement, editor);
+  assert.equal(editor.selectionStart, 7);
+  assert.equal(editor.selectionEnd, 12);
+
+  const findVersionButton = (node, label) => {
+    if (node?.tag === 'button' && node.children.includes(label)) return node;
+    for (const child of node?.children || []) {
+      if (child && typeof child === 'object') {
+        const found = findVersionButton(child, label);
+        if (found) return found;
+      }
+    }
+    return null;
+  };
+  const remoteVersionButton = findVersionButton(pane.querySelector('.canvas-history'), 'v14');
+  assert.ok(remoteVersionButton);
+  await remoteVersionButton.props.onclick();
+  assert.equal(state.reviewed.version.version_id, latest.version_id);
   assert.equal(findTag(pane, 'textarea'), editor);
   assert.equal(pane.activeElement, editor);
   assert.equal(editor.selectionStart, 7);
@@ -248,6 +277,9 @@ test('A remote Canvas conflict keeps the editor active, editable, and out of blu
   assert.equal(saveRequests, 1);
   assert.equal(pane.replacements, initialReplacements);
   assert.equal(findTag(pane, 'textarea'), editor);
+  assert.equal(pane.activeElement, editor);
+  assert.equal(editor.selectionStart, 7);
+  assert.equal(editor.selectionEnd, 12);
   assert.equal(state.content, 'draft edited during conflict');
 });
 
