@@ -8093,18 +8093,26 @@
     const b = atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4));
     return Uint8Array.from(b, (c) => c.charCodeAt(0));
   }
+  function pushReplacementEndpoint(rotation, sub) {
+    if (rotation?.state === "ready") return rotation.relayEndpoint;
+    if (rotation?.state === "acknowledged" && rotation.currentEndpoint !== sub.endpoint) return rotation.currentEndpoint;
+    return null;
+  }
   async function pushOn(existing) {
     if (S.forgetting || S.pushRemoval || S.pushEnabling) return;
     S.pushEnabling = true;
     try {
       if (existing) {
-        if ("serviceWorker" in navigator) {
-          const reg = await navigator.serviceWorker.getRegistration();
-          if (reg && !(await enablePushRotation(reg))?.enabled) throw new Error("Couldn't enable notification recovery in this browser.");
-        }
+        if (!("serviceWorker" in navigator)) return;
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (!reg?.pushManager) return;
+        const enabled = await enablePushRotation(reg);
+        if (!enabled?.enabled) throw new Error("Couldn't enable notification recovery in this browser.");
         if (S.forgetting || S.pushRemoval) return;
+        const current = await reg.pushManager.getSubscription();
+        if (!current || S.forgetting || S.pushRemoval) return;
         S.pushOptOut = false;
-        registerRelayPush(S.ws, existing, true);
+        registerRelayPush(S.ws, current, true, pushReplacementEndpoint(enabled.record, current));
         return;
       }
       if ((await Notification.requestPermission()) !== "granted") return toast("Notifications are blocked for this site.", true);
@@ -8188,20 +8196,30 @@
       const canRestore = () => !S.forgetting && !S.pushRemoval && !S.pushOptOut && S.ws === ws && S.room === room && S.channel && S.daemonOnline && ws.readyState === 1;
       if (!canRestore()) return;
       const rotationWorker = reg.active || navigator.serviceWorker.controller;
-      const pendingRotation = rotationWorker ? await pendingPushRotation(reg) : null;
+      let pendingRotation = rotationWorker ? await pendingPushRotation(reg) : null;
       if (!canRestore()) return;
       if (pendingRotation?.state === "disabled") { S.pushOptOut = true; return; }
       if (["pending", "unavailable"].includes(pendingRotation?.state)) return;
-      const sub = await reg.pushManager.getSubscription();
+      let sub = await reg.pushManager.getSubscription();
       if (sub && canRestore()) {
-        const replaceEndpoint = pendingRotation?.state === "ready" ? pendingRotation.relayEndpoint : null;
+        let replaceEndpoint = pushReplacementEndpoint(pendingRotation, sub);
         if (S.pushRefusal?.room === room && S.pushRefusal?.endpoint === sub.endpoint && !replaceEndpoint) return;
         const pending = S.pushRegistration;
         if (pending?.socket === ws && pending.endpoint !== sub.endpoint) {
           try { await boundedPushCleanup(pending.settled); }
           catch (_) { return; }
+          if (!canRestore()) return;
+          if (S.pushRegistration?.socket === ws) return;
+          pendingRotation = rotationWorker ? await pendingPushRotation(reg) : null;
+          if (!canRestore()) return;
+          if (pendingRotation?.state === "disabled") { S.pushOptOut = true; return; }
+          if (["pending", "unavailable"].includes(pendingRotation?.state)) return;
+          sub = await reg.pushManager.getSubscription();
+          if (!sub || !canRestore()) return;
+          replaceEndpoint = pushReplacementEndpoint(pendingRotation, sub);
+          if (S.pushRefusal?.room === room && S.pushRefusal?.endpoint === sub.endpoint && !replaceEndpoint) return;
         }
-        if (S.pushRegistration?.socket === ws && S.pushRegistration.endpoint !== sub.endpoint) return;
+        if (S.pushRegistration?.socket === ws) return;
         registerRelayPush(ws, sub, false, replaceEndpoint);
       }
     } catch (_) { /* No permission request or automatic new subscription. */ }
@@ -8226,7 +8244,7 @@
           if (outcome === "accepted") {
             S.pushAcknowledged = { room, endpoint: wire.endpoint };
             S.pushSetupProblem = null;
-            if (replaceEndpoint) acknowledgePushRotation(wire.endpoint);
+            acknowledgePushRotation(wire.endpoint);
             if (S.pushRefusal?.room === room && S.pushRefusal?.endpoint === wire.endpoint) S.pushRefusal = null;
             if (interactive && !S.forgetting) note("This device gets a notification when an approval or question waits.");
           } else {
@@ -8297,7 +8315,8 @@
       return;
     }
     if (value.operation !== "subscribe") return;
-    const message = value.reason === "capacity" ? "The relay has reached its notification device limit."
+    const message = value.reason === "capacity"
+      ? "The relay has reached its 10-device notification limit. This subscription wasn't added, and no other device was removed. If this browser just rotated its subscription, the previous subscription could not be identified for safe replacement. Turn off notifications on an unused device, then retry."
       : value.reason === "busy" ? "The relay is busy. Retry notification setup."
       : value.reason === "invalid" ? "The relay refused this browser's notification subscription because it is invalid."
       : value.reason === "unconfigured" ? value.detail || "Push notifications are not configured on this relay."
