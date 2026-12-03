@@ -1718,8 +1718,19 @@ fn fn_name(def: &Value) -> &str {
 /// A starting input for running a Tool by hand (SPEC §10.4): properties filled
 /// with schema hints or values that satisfy their basic shape constraints.
 pub fn input_skeleton(schema: &Value) -> Value {
+    if let Some(hint) = manual_explicit_skeleton_hint(schema) {
+        return hint;
+    }
     let mut work = MAX_SKELETON_WORK;
     schema_skeleton(schema, schema, true, &mut Vec::new(), &mut work, 0)
+}
+
+fn manual_explicit_skeleton_hint(schema: &Value) -> Option<Value> {
+    schema
+        .get("default")
+        .or_else(|| schema.get("examples").and_then(|values| values.get(0)))
+        .or_else(|| schema.get("enum").and_then(|values| values.get(0)))
+        .cloned()
 }
 
 const MAX_SKELETON_DEPTH: usize = 64;
@@ -1738,6 +1749,11 @@ fn schema_skeleton(
     work: &mut usize,
     depth: usize,
 ) -> Value {
+    if include_optional {
+        if let Some(hint) = manual_explicit_skeleton_hint(schema) {
+            return hint;
+        }
+    }
     if depth >= MAX_SKELETON_DEPTH || *work == 0 {
         return Value::Null;
     }
@@ -2003,6 +2019,13 @@ fn complete_object_hint(
     let Value::Object(mut fields) = hint else {
         return hint;
     };
+    let hint = Value::Object(fields.clone());
+    let Ok(validator) = compile_schema(schema) else {
+        return hint;
+    };
+    if validate_against(&validator, &hint).is_ok() {
+        return hint;
+    }
     fill_required_object_fields(schema, root, &mut fields, active_refs, work, depth + 1);
     Value::Object(fields)
 }
@@ -2224,11 +2247,7 @@ fn schema_local_skeleton(
         _ => Value::Null,
     };
     if let Some(preferred) = hinted {
-        value = if include_optional && value.is_object() && preferred.is_object() {
-            overlay_skeleton_hint(value, preferred, work)
-        } else {
-            preferred
-        };
+        value = preferred;
     }
     apply_skeleton_constraints(
         schema,
@@ -2420,29 +2439,6 @@ fn matches_simple_skeleton_constraints(schema: &Value, value: &Value) -> bool {
         }
     }
     true
-}
-
-fn overlay_skeleton_hint(base: Value, hint: Value, work: &mut usize) -> Value {
-    if *work == 0 {
-        return base;
-    }
-    *work -= 1;
-    match (base, hint) {
-        (Value::Object(mut base), Value::Object(hint)) => {
-            for (key, value) in hint {
-                if *work == 0 {
-                    break;
-                }
-                if let Some(existing) = base.remove(&key) {
-                    base.insert(key, overlay_skeleton_hint(existing, value, work));
-                } else {
-                    base.insert(key, value);
-                }
-            }
-            Value::Object(base)
-        }
-        (_, hint) => hint,
-    }
 }
 
 fn merge_skeletons(base: Value, overlay: Value, work: &mut usize) -> Value {
@@ -2651,8 +2647,30 @@ mod skeleton_tests {
         assert_eq!(input["sampled"], json!({"a": 1}));
 
         let manual = input_skeleton(&schema);
-        assert_eq!(manual["defaulted"], json!({"a": 1, "b": 2}));
-        assert_eq!(manual["sampled"], json!({"a": 1, "b": 2}));
+        assert_eq!(manual["defaulted"], json!({"a": 1}));
+        assert_eq!(manual["sampled"], json!({"a": 1}));
+    }
+
+    #[test]
+    fn manual_input_skeleton_returns_explicit_hints_before_generation() {
+        for (schema, expected) in [
+            (
+                json!({
+                    "default": {"a": 1},
+                    "examples": [{"a": 2}],
+                    "enum": [{"a": 3}],
+                    "properties": {"b": {"type": "integer"}}
+                }),
+                json!({"a": 1}),
+            ),
+            (
+                json!({"examples": [{"a": 2}, {"a": 3}], "enum": [{"a": 4}]}),
+                json!({"a": 2}),
+            ),
+            (json!({"enum": [{"a": 4}, {"a": 5}]}), json!({"a": 4})),
+        ] {
+            assert_eq!(input_skeleton(&schema), expected);
+        }
     }
 
     #[test]
@@ -2689,6 +2707,36 @@ mod skeleton_tests {
         let input = smoke_input(&schema).unwrap();
         assert_eq!(input["defaulted"], json!({"a": 1, "b": "required"}));
         assert_eq!(input["sampled"], json!({"a": 2, "b": 3}));
+    }
+
+    #[test]
+    fn valid_object_hint_matching_later_one_of_branch_stays_exact() {
+        let schema = json!({
+            "type": "object",
+            "required": ["choice"],
+            "properties": {
+                "choice": {
+                    "default": {"right": "kept"},
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "required": ["left"],
+                            "properties": {"left": {"type": "string"}}
+                        },
+                        {
+                            "type": "object",
+                            "required": ["right"],
+                            "properties": {"right": {"type": "string"}}
+                        }
+                    ]
+                }
+            }
+        });
+
+        assert_eq!(
+            smoke_input(&schema).unwrap(),
+            json!({"choice": {"right": "kept"}})
+        );
     }
 
     #[test]
