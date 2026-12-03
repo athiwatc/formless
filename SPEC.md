@@ -1451,11 +1451,14 @@ pasting paths.
   input or a result's output.
 - **Touch controls (web).** Coarse-pointer interactive targets are at least
   44 CSS pixels in each axis without changing fine-pointer sizing. The Sessions
-  drawer opens with a horizontal edge swipe and closes with a leftward swipe
-  in the drawer or a tap on its scrim. Vertical movement remains native scroll.
-  Long-pressing a message opens its action menu unless native text selection is
-  active; code Copy and other hover-revealed controls remain visible without
-  hover.
+  drawer opens with a horizontal edge swipe from a blank, noninteractive edge
+  surface and closes with a leftward swipe from a blank, noninteractive drawer
+  surface or a tap on its scrim. Message text and interactive or editable
+  controls do not start drawer gestures; vertical movement remains native
+  scroll. Long-pressing the blank action strip above a message opens its action
+  menu, while long-press and drag on bubble text remain available for native
+  text selection. Code Copy and other hover-revealed controls remain visible
+  without hover.
 - **Accessible dialogs (web).** Every modal (including output viewers,
   model pickers, Session switchers, help and detail dialogs) uses shared
   focus management: Tab and Shift+Tab stay in the top dialog and its feedback

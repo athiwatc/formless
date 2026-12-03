@@ -10087,14 +10087,24 @@
   let messagePress = null;
   let longPressContextNode = null;
   let suppressGestureClick = false;
+  const drawerGestureExcludedTargets = [
+    ".msg[data-message-id] .bubble",
+    "button", "a[href]", "input", "textarea", "select", "summary", "label",
+    "[contenteditable]:not([contenteditable='false'])",
+    "[role='button']", "[role='link']", "[role^='menuitem']", "[role='option']",
+    "[role='checkbox']", "[role='radio']", "[role='switch']", "[role='tab']",
+    "[role='textbox']", "[role='combobox']", "[role='listbox']",
+    "[tabindex]:not([tabindex^='-'])", "[draggable='true']", "iframe",
+    "audio[controls]", "video[controls]",
+  ].join(", ");
   function startDrawerGesture(e) {
+    drawerGesture = null;
     if (e.touches.length !== 1 || activeDialog()) {
-      drawerGesture = null;
       return;
     }
     const touch = e.changedTouches[0];
     const target = e.target instanceof Element ? e.target : null;
-    if (!touch || !target) return;
+    if (!touch || !target || target.closest(drawerGestureExcludedTargets)) return;
     const sidebar = $("sidebar");
     if (S.view !== "chat" || getComputedStyle(sidebar).position !== "absolute") return;
     const open = sidebar.classList.contains("open");

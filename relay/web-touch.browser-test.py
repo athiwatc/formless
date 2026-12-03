@@ -103,6 +103,18 @@ try:
                 touch(cdp, "touchMove", x, y)
             touch(cdp, "touchEnd", *end)
 
+        def wait_for_scroll_settled(locator):
+            locator.evaluate("""element=>new Promise(resolve=>{
+              let previous=element.scrollLeft;
+              let stableSince=performance.now();
+              const sample=now=>{
+                if(Math.abs(element.scrollLeft-previous)>0.5){previous=element.scrollLeft;stableSince=now;}
+                if(now-stableSince>=200){resolve();return;}
+                requestAnimationFrame(sample);
+              };
+              requestAnimationFrame(sample);
+            })""")
+
         cdp = mobile_context.new_cdp_session(mobile)
         touch(cdp, "touchStart", 2, 400)
         for point in ((8, 400), (18, 401), (44, 402), (112, 405)):
@@ -112,6 +124,14 @@ try:
         swipe(cdp, (2, 400), (112, 405), steps=22)
         mobile.wait_for_function('document.querySelector("#menu-btn").getAttribute("aria-expanded")==="true"')
         check(mobile.locator("#sidebar-scrim").is_visible(), "rightward edge swipe opens the drawer on touchend")
+        mobile.wait_for_function("""()=>{
+          const sidebar=document.querySelector('#sidebar');
+          const box=sidebar.getBoundingClientRect();
+          return getComputedStyle(sidebar).visibility==='visible'
+            && getComputedStyle(sidebar).transform==='none'
+            && box.left<=180&&box.right>180&&box.top<=400&&box.bottom>400
+            && !sidebar.getAnimations().some(animation=>animation.playState==='running');
+        }""")
         swipe(cdp, (180, 400), (70, 405), steps=22)
         mobile.wait_for_function('document.querySelector("#menu-btn").getAttribute("aria-expanded")==="false"')
         check(mobile.locator("#sidebar-scrim").is_hidden(), "leftward drawer swipe closes it")
@@ -158,6 +178,7 @@ try:
         swipe(cdp, (code_box["x"] + code_box["width"] - 12, code_box["y"] + code_box["height"] / 2),
               (code_box["x"] + 24, code_box["y"] + code_box["height"] / 2))
         mobile.wait_for_function('document.querySelector(".codeblock pre").scrollLeft > 0')
+        wait_for_scroll_settled(code)
         check(mobile.locator("#menu-btn").get_attribute("aria-expanded") == "false", "horizontal code scrolling does not open the drawer")
 
         mobile.locator("#touch-message > .msg-menu").tap()
@@ -192,6 +213,39 @@ try:
         touch(cdp, "touchEnd", tx + min(text_bounds["width"] - 8, 160), ty)
         check(mobile.locator(".popover").count() == 0, "moving after a long touch preserves text-selection gestures")
         check("Touch fixture" in mobile.evaluate("getSelection().toString()"), "touch text selection remains available on a phone viewport")
+
+        mobile.evaluate("getSelection().removeAllRanges()")
+        edge_text = mobile.evaluate("""()=>{
+          const message=document.querySelector('#touch-message');
+          const edgeText=document.createElement('div');
+          edgeText.id='touch-edge-text';edgeText.className='bubble';
+          edgeText.textContent='Edge text selection remains native';
+          Object.assign(edgeText.style,{position:'fixed',left:'0',top:'390px',margin:'0',padding:'0',whiteSpace:'nowrap',zIndex:'30',fontSize:'16px',lineHeight:'24px'});
+          message.append(edgeText);
+          window.__touchEdgeMovePrevented=null;
+          window.__touchEdgeMoveTracker=e=>{
+            const target=e.target instanceof Element?e.target:null;
+            if(target?.closest('#touch-edge-text'))window.__touchEdgeMovePrevented=e.defaultPrevented;
+          };
+          document.addEventListener('touchmove',window.__touchEdgeMoveTracker,true);
+          const range=document.createRange();range.selectNodeContents(edgeText.firstChild);
+          const r=range.getBoundingClientRect();
+          const hit=document.elementFromPoint(24,r.y+r.height/2);
+          return {x:r.x,y:r.y,width:r.width,height:r.height,isText:hit?.closest('#touch-edge-text')===edgeText};
+        }""")
+        check(edge_text["x"] <= 24 < edge_text["x"] + edge_text["width"] and edge_text["isText"], "selectable message text occupies the exact drawer edge threshold")
+        touch(cdp, "touchStart", 24, edge_text["y"] + edge_text["height"] / 2)
+        mobile.wait_for_timeout(550)
+        touch(cdp, "touchMove", 144, edge_text["y"] + edge_text["height"] / 2)
+        touch(cdp, "touchEnd", 144, edge_text["y"] + edge_text["height"] / 2)
+        check(mobile.evaluate("window.__touchEdgeMovePrevented === false"), "edge text long-hold and drag are not cancelled by drawer handling")
+        check(mobile.locator("#menu-btn").get_attribute("aria-expanded") == "false", "dragging selectable text at the drawer edge does not open it")
+        check(len(mobile.evaluate("getSelection().toString()")) > 0, "text selection remains native at the drawer edge")
+        mobile.evaluate("""()=>{
+          document.removeEventListener('touchmove',window.__touchEdgeMoveTracker,true);
+          document.querySelector('#touch-edge-text').remove();
+          delete window.__touchEdgeMoveTracker;delete window.__touchEdgeMovePrevented;
+        }""")
 
         transcript.evaluate("e=>e.scrollTop=0")
         mobile.evaluate("getSelection().removeAllRanges()")
