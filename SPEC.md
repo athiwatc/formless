@@ -2040,8 +2040,12 @@ pattern (§4.4).
     Pinned Tools are marked ⚲ in lists.
 - **Validation gate at creation:** name rules (§7.3), both schemas validated
   (JSON Schema draft 2020-12), JS syntax-checked, and smoke-tested in the
-  replay-style sandbox (§8.4) with a schema-minimal input. Any failure ⇒
-  creation is rejected with the error; nothing broken is ever saved. The
+  replay-style sandbox (§8.4) with a generated input that validates against
+  `input_schema`. Generation uses schema values and local schema composition;
+  the generated input is validated before the Tool runs, and an input that
+  cannot be generated validly makes the smoke result **inconclusive**. A
+  successful run's output must validate against the full `output_schema` or
+  creation is rejected. The
   smoke test is conclusive only until the Tool is first handed a stub (a
   stubbed fetch/process/llm/agent/env/clipboard result, `tools.call`, or
   an input-bound scope it cannot bind): a failure after that point is
@@ -6852,10 +6856,10 @@ or an operating-system process sandbox.
   receives preview only. **JS infinite loop:** burns its own sandbox thread
   until user cancel (§6.1); daemon stays responsive.
 - **Malformed model tool-calls:** correction loop (§4.4), separately
-  counted. **Empty-input smoke test failing at creation:** creation
-  rejected (§7.1) — Tools must tolerate the smoke input or declare why via
-  schema (schemas requiring fields will fail empty input; the smoke test
-  uses a schema-minimal generated input in that case).
+  counted. **Schema-valid synthetic smoke input failing at creation:** creation
+  rejected (§7.1) — Tools must tolerate the generated input or declare their
+  input constraints in the schema. If no valid synthetic input can be
+  generated, the smoke result is inconclusive rather than a rejection.
 
 ## 17. Non-goals (after v2)
 

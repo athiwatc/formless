@@ -12698,20 +12698,29 @@ impl Daemon {
     }
 
     /// The smoke test of the save gate (SPEC §7.1): the draft runs in the
-    /// stubbed sandbox on a schema-minimal input. `Ok(Some(note))` when the
-    /// result is inconclusive, an error when it fails.
+    /// stubbed sandbox on a schema-valid synthetic input. `Ok(Some(note))` when
+    /// input generation or a stubbed effect makes the result inconclusive.
     async fn smoke_gate(
         &self,
         d: &ToolDraft,
         cfg: &Config,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<String>> {
-        // Smoke test in the stubbed sandbox with a schema-minimal input.
+        let input = match toolreg::smoke_input(&d.input_schema) {
+            Ok(input) => input,
+            Err(error) => {
+                return Ok(Some(format!(
+                    "inconclusive (could not generate a valid input: {error}); call the Tool or test_tool it with real input"
+                )))
+            }
+        };
+        // Smoke test in the stubbed sandbox with an input validated against
+        // the draft's schema before any Tool code runs.
         // Input-bound scopes stay as templates: the runtime stubs them.
         let req = ExecRequest {
             output_schema: Some(d.output_schema.clone()),
             code: d.code.clone(),
-            input: toolreg::minimal_input(&d.input_schema),
+            input,
             caps: d.caps.clone(),
             memory_mb: d.memory_mb,
             mode: HostMode::Smoke,
@@ -12724,7 +12733,12 @@ impl Daemon {
         // synthetic input, not user work.
         let limit = std::time::Duration::from_secs(cfg.tools.smoke_timeout_secs.max(1));
         let note = match execute_bounded(req, Arc::new(formless_runtime::GuardedNoHostOps(crate::sensitive_reads::policy(&self.paths, &cfg.security, &self.sensitive_anchors).map_err(|e| anyhow!(e))?)), cancel, limit).await {
-            Bounded::Done(Ok(_)) => None,
+            Bounded::Done(Ok(out)) => {
+                if let Err(error) = toolreg::validate_smoke_output(&d.output_schema, &out.output) {
+                    return Err(anyhow!("smoke test failed: {error}"));
+                }
+                None
+            }
             Bounded::Done(Err(e)) if e.after_stub && e.kind != ExecErrorKind::Resource => Some(format!(
                 "inconclusive (failed after a stubbed effect: {}); call the Tool or test_tool it with real input",
                 e.message.lines().next().unwrap_or_default()
