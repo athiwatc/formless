@@ -17469,6 +17469,21 @@ impl Daemon {
         } else {
             utility_model.as_deref()
         };
+        let selected_context_tokens = if daemon_model == &main_model {
+            context_tokens
+        } else {
+            self.context_window(&task_provider, daemon_model).await.0
+        };
+        let fallback_enabled = daemon_utility_model.is_some_and(|utility| utility != main_model);
+        let (chunk_context_tokens, chunk_ratio) = if fallback_enabled {
+            let main_ratio = self.with_reader(|st| st.token_ratio(&key, &main_model))?;
+            (
+                selected_context_tokens.min(context_tokens),
+                ratio.max(main_ratio),
+            )
+        } else {
+            (selected_context_tokens, ratio)
+        };
         let summary = if cfg.compaction.server_side {
             match counted(
                 "compaction",
@@ -17496,10 +17511,10 @@ impl Daemon {
                         daemon_model,
                         daemon_utility_model,
                         &main_model,
-                        context_tokens,
+                        chunk_context_tokens,
                         session_id,
                         usage_run,
-                        ratio,
+                        chunk_ratio,
                     )
                     .await?
                 }
@@ -17511,10 +17526,10 @@ impl Daemon {
                 daemon_model,
                 daemon_utility_model,
                 &main_model,
-                context_tokens,
+                chunk_context_tokens,
                 session_id,
                 usage_run,
-                ratio,
+                chunk_ratio,
             )
             .await?
         };
@@ -21959,6 +21974,135 @@ mod internal_usage_tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn chunked_compaction_fits_utility_merge_and_main_fallback_windows() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let failed_utility = Arc::new(AtomicBool::new(false));
+        let failed = failed_utility.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                let failed = failed.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let user = body["messages"][1]["content"].as_str().unwrap_or_default();
+                    let first_part = user.contains("Part 1 of ");
+                    let merge = user.contains("Merge them into one");
+                    seen.lock().unwrap().push((
+                        model.clone(),
+                        prompt_tokens,
+                        merge,
+                        first_part,
+                    ));
+                    let context_limit = if model == "utility" { 4_096 } else { 8_192 };
+                    if prompt_tokens > context_limit {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt exceeds model context"})),
+                        )
+                            .into_response();
+                    }
+                    if model == "utility" && first_part && !failed.swap(true, Ordering::SeqCst) {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline model failure"})),
+                        )
+                            .into_response();
+                    }
+                    AxumJson(json!({
+                        "model": format!("{model}-served"),
+                        "choices": [{"message": {"content": "summary ".repeat(80)}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 160}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config
+            .provider
+            .model_context_tokens
+            .insert("utility".into(), 4_096);
+        config
+            .provider
+            .model_context_tokens
+            .insert("main".into(), 8_192);
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..80 {
+                    let text = format!("turn {index}: {}", "word ".repeat(1_000));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 8_192, last, None)
+            .await
+            .unwrap();
+
+        assert!(failed_utility.load(Ordering::SeqCst));
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .filter(|(model, _, merge, _)| model == "utility" && !merge)
+                .count()
+                > 20,
+            "expected multiple source chunks: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .filter(|(model, _, merge, _)| model == "utility" && *merge)
+                .count()
+                > 1,
+            "large merges should be grouped across requests: {requests:?}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(model, _, _, _)| model == "main")
+                .count(),
+            1,
+            "only the single failed utility request should use main: {requests:?}"
+        );
+        assert!(
+            requests.iter().all(|(model, tokens, _, _)| {
+                *tokens <= if model == "utility" { 4_096 } else { 8_192 }
+            }),
+            "a request exceeded its model context window: {requests:?}"
+        );
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn compaction_falls_back_once_and_records_the_provider_reported_model() {
         use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
         use std::sync::atomic::{AtomicBool, Ordering};
@@ -22531,9 +22675,25 @@ async fn summarize_in_chunks(
 ) -> Result<String> {
     let compact_provider = provider.resolved_dispatch(model);
     let main_provider = provider.resolved_dispatch(main_model);
-    let budget = (context_tokens as usize / 2).max(1000);
-    let estimate = |text: &str| crate::tokens::calibrated(crate::tokens::text(text), ratio);
-    if estimate(input) <= budget {
+    let context_window = context_tokens as usize;
+    let output_reserve = (context_window / 4).max(512).min(context_window / 2);
+    let request_budget = context_window.saturating_sub(output_reserve);
+    let estimate_request = |text: &str, request_model: &str| {
+        let messages = [
+            json!({"role": "system", "content": crate::provider::SUMMARIZE_PROMPT}),
+            json!({
+                "role": "user",
+                "content": crate::provenance::frame("conversation_history", &[], text)
+            }),
+        ];
+        crate::tokens::calibrated(provider.prompt_tokens(&messages, &[], request_model), ratio)
+    };
+    let fallback_enabled = utility_model.is_some_and(|utility| utility != main_model);
+    let request_fits = |text: &str| {
+        estimate_request(text, model) <= request_budget
+            && (!fallback_enabled || estimate_request(text, main_model) <= request_budget)
+    };
+    if request_fits(input) {
         return counted(
             "compaction",
             session_id,
@@ -22548,22 +22708,61 @@ async fn summarize_in_chunks(
         )
         .await;
     }
+
+    let worst_part_header = format!(
+        "Part {} of {} of the conversation, in order:\n",
+        usize::MAX,
+        usize::MAX
+    );
+    let part_fits = |text: &str| request_fits(&format!("{worst_part_header}{text}"));
     let mut chunks: Vec<String> = vec![String::new()];
     for line in input.lines() {
-        let last = chunks.last_mut().expect("one chunk");
-        if !last.is_empty() && estimate(last) + estimate(line) > budget {
+        let last = chunks.last().expect("one chunk");
+        let candidate = if last.is_empty() {
+            line.to_string()
+        } else {
+            format!("{last}\n{line}")
+        };
+        if part_fits(&candidate) {
+            *chunks.last_mut().expect("one chunk") = candidate;
+            continue;
+        }
+        if !last.is_empty() {
             chunks.push(String::new());
         }
-        let last = chunks.last_mut().expect("one chunk");
-        if !last.is_empty() {
-            last.push('\n');
+        if part_fits(line) {
+            *chunks.last_mut().expect("one chunk") = line.to_string();
+            continue;
         }
-        // A single line longer than the budget is cut to it.
-        let room = ((budget as f64
-            / ratio.clamp(crate::tokens::MIN_RATIO, crate::tokens::MAX_RATIO))
-        .floor() as usize)
-            .saturating_mul(4);
-        last.push_str(&line.chars().take(room).collect::<String>());
+        let chars: Vec<char> = line.chars().collect();
+        let mut start = 0;
+        while start < chars.len() {
+            let mut low = start + 1;
+            let mut high = chars.len() + 1;
+            while low < high {
+                let middle = (low + high) / 2;
+                let candidate = chars[start..middle].iter().collect::<String>();
+                if part_fits(&candidate) {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            let end = low.saturating_sub(1);
+            if end == start {
+                bail!("the compaction model context window is too small for its summary prompt");
+            }
+            let segment = chars[start..end].iter().collect::<String>();
+            chunks.last_mut().expect("one chunk").push_str(&segment);
+            start = end;
+            if start < chars.len() {
+                chunks.push(String::new());
+            }
+        }
+    }
+    chunks.retain(|chunk| !chunk.is_empty());
+    if chunks.is_empty() {
+        bail!("the compaction model context window is too small for its summary prompt");
     }
     let mut parts = Vec::with_capacity(chunks.len());
     for (i, chunk) in chunks.iter().enumerate() {
@@ -22588,27 +22787,67 @@ async fn summarize_in_chunks(
             .await?,
         );
     }
-    let merged = format!(
-        "Summaries of consecutive parts of one conversation, in order. Merge them into one:\n\n{}",
-        parts
-            .iter()
-            .map(|part| crate::provenance::frame("conversation_summary", &[], part))
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    );
-    counted(
-        "compaction",
-        session_id,
-        run_id,
-        with_utility_model_fallback(
-            "compaction",
-            utility_model,
-            main_model,
-            compact_provider.summarize(&merged, model),
-            main_provider.summarize(&merged, main_model),
-        ),
-    )
-    .await
+    let merge_input = |parts: &[String]| {
+        format!(
+            "Summaries of consecutive parts of one conversation, in order. Merge them into one:\n\n{}",
+            parts
+                .iter()
+                .map(|part| crate::provenance::frame("conversation_summary", &[], part))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        )
+    };
+    let merge_fits = |parts: &[String]| request_fits(&merge_input(parts));
+    let mut summaries = parts;
+    while summaries.len() > 1 {
+        let mut groups = Vec::<Vec<String>>::new();
+        let mut group = Vec::<String>::new();
+        for summary in summaries {
+            group.push(summary);
+            if !merge_fits(&group) {
+                let last = group.pop().expect("one summary");
+                if group.is_empty() {
+                    bail!("a compaction summary exceeds the selected model context window");
+                }
+                groups.push(std::mem::take(&mut group));
+                group.push(last);
+                if !merge_fits(&group) {
+                    bail!("a compaction summary exceeds the selected model context window");
+                }
+            }
+        }
+        if !group.is_empty() {
+            groups.push(group);
+        }
+        if !groups.iter().any(|group| group.len() > 1) {
+            bail!("compaction summaries cannot fit together in the selected model context window");
+        }
+        let mut next = Vec::with_capacity(groups.len());
+        for group in groups {
+            if group.len() == 1 {
+                next.push(group.into_iter().next().expect("one summary"));
+                continue;
+            }
+            let merged = merge_input(&group);
+            next.push(
+                counted(
+                    "compaction",
+                    session_id,
+                    run_id,
+                    with_utility_model_fallback(
+                        "compaction",
+                        utility_model,
+                        main_model,
+                        compact_provider.summarize(&merged, model),
+                        main_provider.summarize(&merged, main_model),
+                    ),
+                )
+                .await?,
+            );
+        }
+        summaries = next;
+    }
+    Ok(summaries.pop().unwrap_or_default())
 }
 
 #[cfg(test)]
