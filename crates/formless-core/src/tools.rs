@@ -367,6 +367,9 @@ pub fn validate_against(
 
 /// Schema-aware smoke input (SPEC §7.1, §16): required fields and safe values.
 pub fn minimal_input(schema: &Value) -> Value {
+    if schema.as_object().is_some_and(serde_json::Map::is_empty) {
+        return json!({});
+    }
     let mut work = MAX_SKELETON_WORK;
     schema_skeleton(schema, schema, false, &mut Vec::new(), &mut work, 0)
 }
@@ -2238,6 +2241,7 @@ mod skeleton_tests {
             json!({"url": "", "limit": 5, "mode": "fast", "tags": [], "deep": false, "opts": {"retry": 0}})
         );
         assert_eq!(input_skeleton(&json!({})), Value::Null);
+        assert_eq!(minimal_input(&json!({})), json!({}));
     }
 
     #[test]
