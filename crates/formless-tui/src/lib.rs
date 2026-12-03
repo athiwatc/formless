@@ -17480,6 +17480,13 @@ struct MessageLayout {
     attachment_files: Vec<AttachmentFileState>,
 }
 
+#[derive(Clone, Copy)]
+enum ChatScrollAnchor {
+    Message { index: usize, row_offset: usize },
+    Tail { row_offset: usize },
+    Absolute { row: usize },
+}
+
 #[derive(Default)]
 struct ChatIndex {
     key: Option<ChatRenderKey>,
@@ -17762,6 +17769,56 @@ impl ChatIndex {
         self.attachment_change_in(app, first_message..end_message)
     }
 
+    fn scroll_anchor_at(&self, row: usize) -> ChatScrollAnchor {
+        if row >= self.total_rows {
+            return ChatScrollAnchor::Tail {
+                row_offset: row.saturating_sub(self.total_rows),
+            };
+        }
+        let line = self
+            .line_rows
+            .partition_point(|&start| start <= row)
+            .saturating_sub(1);
+        let message = self
+            .layouts
+            .partition_point(|layout| layout.end_line <= line);
+        let Some(layout) = self.layouts.get(message) else {
+            return ChatScrollAnchor::Absolute { row };
+        };
+        let Some(start_row) = self.line_rows.get(layout.start_line).copied() else {
+            return ChatScrollAnchor::Absolute { row };
+        };
+        ChatScrollAnchor::Message {
+            index: message,
+            row_offset: row.saturating_sub(start_row),
+        }
+    }
+
+    fn row_for_scroll_anchor(&self, anchor: ChatScrollAnchor) -> usize {
+        match anchor {
+            ChatScrollAnchor::Message { index, row_offset } => {
+                let Some(layout) = self.layouts.get(index) else {
+                    return self.total_rows;
+                };
+                let start_row = self
+                    .line_rows
+                    .get(layout.start_line)
+                    .copied()
+                    .unwrap_or(self.total_rows);
+                let end_row = self
+                    .line_rows
+                    .get(layout.end_line)
+                    .copied()
+                    .unwrap_or(self.total_rows);
+                start_row.saturating_add(
+                    row_offset.min(end_row.saturating_sub(start_row).saturating_sub(1)),
+                )
+            }
+            ChatScrollAnchor::Tail { row_offset } => self.total_rows.saturating_add(row_offset),
+            ChatScrollAnchor::Absolute { row } => row.min(self.total_rows),
+        }
+    }
+
     fn any_attachment_change(&self, app: &App) -> Option<usize> {
         self.attachment_change_in(app, 0..self.layouts.len())
     }
@@ -17923,6 +17980,19 @@ impl ChatIndex {
         if dirty < first_new {
             self.generation = self.generation.wrapping_add(1);
         }
+    }
+
+    fn render_from_preserving_scroll(
+        &mut self,
+        app: &App,
+        width: usize,
+        dirty: usize,
+        now: chrono::DateTime<chrono::Utc>,
+        scroll_top: Option<usize>,
+    ) -> Option<usize> {
+        let anchor = scroll_top.map(|row| self.scroll_anchor_at(row));
+        self.render_from(app, width, dirty, now);
+        anchor.map(|anchor| self.row_for_scroll_anchor(anchor))
     }
 }
 
@@ -18745,12 +18815,17 @@ fn refresh_timestamp_headers(
     }
 }
 
-fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
+fn chat_lines(app: &mut App, width: usize, height: usize) -> ChatRender {
     let (mut render, group) = {
         let mut index = app.chat_index.borrow_mut();
         index.sync(app, width);
+        let now = chrono::Utc::now();
         if let Some(dirty) = index.any_attachment_change(app) {
-            index.render_from(app, width, dirty, chrono::Utc::now());
+            if let Some(top) =
+                index.render_from_preserving_scroll(app, width, dirty, now, app.chat_scroll_top)
+            {
+                app.chat_scroll_top = Some(top);
+            }
         }
         let mut render = index.render.clone();
         refresh_timestamp_headers(app, &mut render, chrono::Utc::now());
@@ -19139,7 +19214,19 @@ fn draw_chat_fast(
         }
 
         if let Some(dirty) = index.visible_attachment_change(app, viewport_top, height) {
-            index.render_from(app, usize::from(width), dirty, now);
+            let preserve_viewport = app
+                .chat_scroll_top
+                .is_some_and(|top| viewport_top == top.min(max_top))
+                .then_some(viewport_top);
+            if let Some(top) = index.render_from_preserving_scroll(
+                app,
+                usize::from(width),
+                dirty,
+                now,
+                preserve_viewport,
+            ) {
+                app.chat_scroll_top = Some(top);
+            }
             continue;
         }
         let generation = index.generation;
@@ -25250,7 +25337,7 @@ mod tests {
         app.expanded_calls.insert("focused-fixture".into());
         let screen = render(&mut app, 140, 24);
         assert!(screen.contains("F6 full call"), "{screen}");
-        let chat = chat_lines(&app, 120, 20);
+        let chat = chat_lines(&mut app, 120, 20);
         let preview: Vec<_> = chat.lines.iter().map(ToString::to_string).collect();
         assert_eq!(
             preview
@@ -26538,7 +26625,7 @@ mod tests {
         app.show_timestamps = true;
         app.streaming = "live answer".into();
 
-        let cached = chat_lines(&app, 100, 20);
+        let cached = chat_lines(&mut app, 100, 20);
         let full = chat_lines_uncached(&app, 100, 20);
         assert_eq!(cached.lines, full.lines);
         assert_eq!(cached.markdown_links, full.markdown_links);
@@ -26585,7 +26672,7 @@ mod tests {
         render(&mut app, 80, 24);
         let width = usize::from(app.chat_area.unwrap().width);
         let height = usize::from(app.chat_area.unwrap().height);
-        let indexed = chat_lines(&app, width, height);
+        let indexed = chat_lines(&mut app, width, height);
         let full = chat_lines_uncached(&app, width, height);
         assert_eq!(indexed.lines, full.lines);
         let index = app.chat_index.borrow();
@@ -26633,7 +26720,7 @@ mod tests {
             initial_builds + 2 * (80 - 30)
         );
         assert_eq!(app.chat_index.borrow().metadata_parses, initial_parses);
-        assert!(chat_lines(&app, 118, 28)
+        assert!(chat_lines(&mut app, 118, 28)
             .lines
             .iter()
             .any(|line| line.to_string().contains("input")));
@@ -28335,7 +28422,7 @@ mod tests {
             }],
         });
 
-        let chat = chat_lines(&app, 120, 24);
+        let chat = chat_lines(&mut app, 120, 24);
         let chat_text = chat
             .lines
             .iter()
@@ -31768,6 +31855,105 @@ mod tests {
 
         render(&mut app, 100, 40);
         assert_eq!(app.chat_index.borrow().message_builds, before_builds + 1);
+    }
+
+    #[test]
+    fn scrolling_back_into_expired_thumbnail_keeps_notice_visible() {
+        for find_active in [false, true] {
+            let mut app = test_app();
+            app.show_timestamps = false;
+            if find_active {
+                app.find = Some(FindBar::default());
+            }
+            let attachment_name = if find_active {
+                "scroll-anchor-find.png"
+            } else {
+                "scroll-anchor.png"
+            };
+            std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+            let png = app.paths.data_dir.join(attachment_name);
+            image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 30, 30, 128]))
+                .save_with_format(&png, image::ImageFormat::Png)
+                .unwrap();
+            app.image_proto = Some(images::Protocol::Kitty);
+            let mut user = msg("user", "Scroll to this attachment.");
+            user.meta = Some(
+                serde_json::json!({"attachments": [{
+                    "name": attachment_name,
+                    "mime": "image/png",
+                    "path": png.to_string_lossy(),
+                }]})
+                .to_string(),
+            );
+            let image_id = user.id.clone();
+            app.messages = vec![user];
+
+            let with_thumbnail = render(&mut app, 100, 40);
+            assert!(
+                with_thumbnail.contains(&format!("🖼 {attachment_name}")),
+                "{with_thumbnail}"
+            );
+            assert_eq!(app.image_placed.len(), 1);
+
+            app.messages.extend((0..44).map(|seq| {
+                let mut message = msg(
+                    "assistant",
+                    &format!("Later turn {seq}.\nMore detail {seq}."),
+                );
+                message.seq = seq + 1;
+                message
+            }));
+            render(&mut app, 100, 40);
+            let image_message = app
+                .messages
+                .iter()
+                .position(|message| message.id == image_id)
+                .unwrap();
+            let index = app.chat_index.borrow();
+            let layout = &index.layouts[image_message];
+            let message_end_row = index
+                .line_rows
+                .get(layout.end_line)
+                .copied()
+                .unwrap_or(index.total_rows);
+            drop(index);
+
+            let top_below_thumbnail = message_end_row + 1;
+            assert!(
+                top_below_thumbnail < app.chat_max_top(),
+                "fixture needs enough later content to keep the anchor away from the bottom: top={top_below_thumbnail}, max_top={}",
+                app.chat_max_top()
+            );
+            app.chat_scroll_top = Some(top_below_thumbnail);
+            render(&mut app, 100, 40);
+            app.scroll_chat_up(3);
+            assert_eq!(app.chat_scroll_top, Some(message_end_row - 2));
+            assert!(
+                message_end_row - 2 < app.chat_max_top().saturating_sub(images::ROWS as usize),
+                "fixture must keep the scroll anchor below the post-expiry bottom limit"
+            );
+            let scroll_top_before_expiry = app.chat_scroll_top.unwrap();
+            let rows_before_expiry = app.chat_line_count;
+
+            std::fs::remove_file(&png).unwrap();
+            let after_expiry = render(&mut app, 100, 40);
+            assert!(
+                after_expiry.contains(&format!("{attachment_name} · expired")),
+                "expired notice should remain in the viewport after a three-row backward step; find_active={find_active}, scroll_top={:?}\n{after_expiry}",
+                app.chat_scroll_top
+            );
+            assert!(!after_expiry.contains(&format!("🖼 {attachment_name}")));
+            assert!(
+                app.chat_scroll_top.unwrap() < scroll_top_before_expiry,
+                "scroll position should be remapped to the surviving message rows"
+            );
+            assert_eq!(
+                app.chat_line_count,
+                rows_before_expiry - images::ROWS as usize,
+                "expiration removes only the thumbnail rows"
+            );
+            assert_eq!(app.chat_line_count, app.chat_index.borrow().total_rows);
+        }
     }
 
     #[test]
@@ -38543,7 +38729,7 @@ mod tests {
             app.messages = vec![assistant.clone(), grouped, orphan];
             app.invalidate_chat_index();
 
-            let chat = chat_lines(&app, 100, 40);
+            let chat = chat_lines(&mut app, 100, 40);
             let header = chat.lines[chat.call_lines[0].0].to_string();
             assert!(
                 header.contains(if failed { "fail ✗" } else { "ok ✓" }),
