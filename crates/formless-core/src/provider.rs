@@ -342,6 +342,7 @@ pub struct CompletionResult {
     pub usage: Option<Usage>,
     pub output_limited: bool,
     pub model_used: String,
+    pub accounting_model: String,
     pub used_fallback: bool,
 }
 
@@ -2800,6 +2801,7 @@ impl Provider {
             };
             dispatch.post_chat_served(&mut body, effort).await?
         };
+        let accounting_model = response_served_model(&v).unwrap_or(&served).to_string();
         self.observe_probe_model(&v);
         let mut usage = Usage::parse(&v["usage"]);
         if let Some(usage) = &mut usage {
@@ -2860,6 +2862,7 @@ impl Provider {
                 usage,
                 output_limited,
                 model_used: served,
+                accounting_model,
                 used_fallback,
             },
             terminal,

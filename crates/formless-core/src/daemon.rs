@@ -19760,7 +19760,7 @@ impl HostOps for NestedOps {
             let tokens = (u.prompt_tokens + u.completion_tokens) as i64;
             let cost = self.cfg.cost_of_known_physical(
                 provider.name(),
-                &result.model_used,
+                &result.accounting_model,
                 u.prompt_tokens as i64,
                 u.completion_tokens as i64,
                 u.cached_tokens as i64,
