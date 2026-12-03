@@ -7443,6 +7443,18 @@ fn set_archived(paths: &Paths, id: &str, archived: bool) -> Result<()> {
 
 /// `formless prices import` (#809): the endpoint's own prices, dated, so
 /// dollar limits can count the models in use.
+fn configured_price_models(
+    pcfg: &formless_core::config::ProviderCfg,
+) -> std::collections::BTreeSet<String> {
+    let mut wanted = std::collections::BTreeSet::new();
+    wanted.insert(pcfg.model.clone());
+    wanted.extend(pcfg.fallback_models.iter().cloned());
+    if let Some(utility) = pcfg.utility_model.as_deref() {
+        wanted.insert(pcfg.resolve_alias(utility));
+    }
+    wanted
+}
+
 fn prices_import_cmd(
     paths: Paths,
     provider: Option<String>,
@@ -7468,11 +7480,9 @@ fn prices_import_cmd(
             "{name}'s /models listing has no prices; add them to provider.prices by hand"
         ));
     }
-    // The models in use: the provider's model and fallbacks, Roles on it,
-    // and any it has served (from usage).
-    let mut wanted: std::collections::BTreeSet<String> = Default::default();
-    wanted.insert(pcfg.model.clone());
-    wanted.extend(pcfg.fallback_models.iter().cloned());
+    // The models in use: configured models, Roles on this provider, and any
+    // it has served (from usage).
+    let mut wanted = configured_price_models(&pcfg);
     for r in live.roles.values() {
         if r.provider.as_deref().unwrap_or("default") == name {
             if !r.model.is_empty() {
@@ -7524,6 +7534,27 @@ fn prices_import_cmd(
         println!("saved {} price(s) to provider.prices", changed.len());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod price_import_tests {
+    use super::*;
+
+    #[test]
+    fn configured_utility_is_selected_before_any_usage_exists() {
+        let mut cfg = Config::default();
+        cfg.provider.model = "main".into();
+        cfg.provider.utility_model = Some("utility-alias".into());
+        cfg.provider
+            .aliases
+            .insert("utility-alias".into(), "utility-model".into());
+
+        let wanted = configured_price_models(&cfg.provider);
+
+        assert!(wanted.contains("main"));
+        assert!(wanted.contains("utility-model"));
+        assert!(!wanted.contains("unrelated"));
+    }
 }
 
 fn providers_cmd(paths: Paths, action: ProvidersAction) -> Result<()> {
