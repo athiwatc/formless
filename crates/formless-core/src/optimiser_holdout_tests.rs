@@ -185,6 +185,17 @@ impl Fixture {
             .unwrap()
             .status
     }
+    fn history_replay_total(&self, id: &str) -> i64 {
+        self.daemon
+            .with_store(|st| st.tool_detail(&self.tool.id))
+            .unwrap()
+            .unwrap()
+            .optimiser_attempts
+            .into_iter()
+            .find(|attempt| attempt.id == id)
+            .unwrap()
+            .replay_total
+    }
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
@@ -229,10 +240,172 @@ async fn exact_five_vs_six_discordant_wins_select_manual_vs_automatic_promotion(
         0.03125
     );
     assert_eq!(
-        automatic.detail(&id)["holdout"]["paired"]["eligible_auto"],
+        automatic.detail(&id)["holdout"]["paired"]["per_look_statistical_eligibility"],
         true
     );
     assert!(automatic.daemon.promotions.locked().is_empty());
+}
+
+#[tokio::test]
+async fn repeated_equal_candidates_on_same_holdout_produce_zero_promotions() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let equal_code = "function run(){return {ok:true};}";
+    let f = Fixture::with_codes(&env, 2, equal_code, equal_code);
+    f.seed(12);
+    let alpha = f.daemon.config().unwrap().optimiser.replay_significance;
+    let mut promotions = 0;
+    let mut first_holdout = None;
+    const REPEATS: usize = 5;
+
+    for look in 1..=REPEATS {
+        let (id, snapshot) = f.attempt();
+        let holdout_inputs = snapshot
+            .holdout
+            .iter()
+            .map(|item| item.input.clone())
+            .collect::<Vec<_>>();
+        if let Some(first_holdout) = &first_holdout {
+            assert_eq!(first_holdout, &holdout_inputs);
+        } else {
+            first_holdout = Some(holdout_inputs);
+        }
+        f.replay(&id).await;
+
+        let evidence = f.detail(&id)["holdout"].clone();
+        assert_eq!(evidence["look_count"], look);
+        assert_eq!(evidence["automatic_look_budget"], 1);
+        assert_eq!(evidence["per_look_alpha"], alpha);
+        assert_eq!(
+            evidence["paired_counts"]["both_pass"],
+            snapshot.holdout.len()
+        );
+        assert_eq!(
+            evidence["paired"]["per_look_statistical_eligibility"],
+            false
+        );
+        assert!(evidence["paired"].get("eligible_auto").is_none());
+        assert_eq!(evidence["automatic_promotion_eligible"], false);
+        assert_eq!(
+            evidence["human_decision_required_if_other_acceptance_gates_pass"],
+            look > 1
+        );
+        assert_eq!(
+            evidence["promotion_review"],
+            if look == 1 {
+                "statistical_gate_not_met"
+            } else {
+                "human_decision_required_not_a_statistically_validated_pass_if_other_gates_pass"
+            }
+        );
+        if look == 1 {
+            assert_eq!(evidence["effective_alpha"], alpha);
+        } else {
+            assert!(evidence["effective_alpha"].is_null());
+        }
+        if f.status(&id) == "promoted" {
+            promotions += 1;
+        }
+        assert_eq!(f.status(&id), "discarded");
+        assert_eq!(f.version(), 1);
+        assert!(f.daemon.promotions.locked().is_empty());
+    }
+
+    assert_eq!(promotions, 0);
+}
+
+#[tokio::test]
+async fn later_significant_look_requires_explicit_promotion_approval() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let failing_code = "function run(){throw new Error('baseline fails');}";
+    let mut f = Fixture::with_codes(&env, 2, failing_code, failing_code);
+    f.seed(12);
+
+    let (first_id, _) = f.attempt();
+    f.replay(&first_id).await;
+    assert_eq!(f.detail(&first_id)["holdout"]["look_count"], 1);
+    assert_eq!(f.version(), 1);
+
+    f.candidate.code = "function run(){return {ok:true};}".into();
+    let (second_id, _) = f.attempt();
+    f.replay(&second_id).await;
+
+    let evidence = f.detail(&second_id)["holdout"].clone();
+    assert_eq!(evidence["look_count"], 2);
+    assert_eq!(evidence["per_look_alpha"], 0.05);
+    assert!(evidence["effective_alpha"].is_null());
+    assert_eq!(evidence["paired"]["per_look_statistical_eligibility"], true);
+    assert!(evidence["paired"].get("eligible_auto").is_none());
+    assert_eq!(evidence["automatic_promotion_eligible"], false);
+    assert_eq!(
+        evidence["human_decision_required_if_other_acceptance_gates_pass"],
+        true
+    );
+    assert_eq!(
+        evidence["promotion_review"],
+        "human_decision_required_not_a_statistically_validated_pass_if_other_gates_pass"
+    );
+    assert_eq!(f.status(&second_id), "awaiting_approval");
+    assert_eq!(f.version(), 1);
+
+    let ticket = f.ticket();
+    assert!(matches!(&ticket.gate, PromotionGate::Holdout(_)));
+    assert_eq!(ticket.approvals.evaluation.as_ref().unwrap().look_count, 2);
+    f.daemon.clone().resume_promotion(ticket, true).await;
+
+    assert_eq!(f.version(), 2);
+    assert_eq!(f.status(&second_id), "promoted");
+    assert_eq!(f.detail(&second_id)["holdout"]["manual_acknowledged"], true);
+}
+
+#[tokio::test]
+async fn repeated_significant_adaptive_looks_are_human_decisions_not_auto_promotions() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let failing_code = "function run(){throw new Error('baseline fails');}";
+    let mut f = Fixture::with_codes(&env, 2, failing_code, failing_code);
+    f.seed(12);
+
+    let (first_id, _) = f.attempt();
+    f.replay(&first_id).await;
+    assert_eq!(f.detail(&first_id)["holdout"]["look_count"], 1);
+    assert_eq!(f.status(&first_id), "discarded");
+
+    for (index, code) in [
+        "function run(){return {ok:true};}",
+        "function run(){const result={ok:true}; return result;}",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let expected_look = index as u64 + 2;
+        f.candidate.code = code.into();
+        let (id, _) = f.attempt();
+        f.replay(&id).await;
+        let evidence = f.detail(&id)["holdout"].clone();
+        assert_eq!(evidence["look_count"], expected_look);
+        assert_eq!(evidence["paired"]["per_look_statistical_eligibility"], true);
+        assert!(evidence["paired"].get("eligible_auto").is_none());
+        assert_eq!(evidence["automatic_promotion_eligible"], false);
+        assert_eq!(
+            evidence["human_decision_required_if_other_acceptance_gates_pass"],
+            true
+        );
+        assert_eq!(
+            evidence["promotion_review"],
+            "human_decision_required_not_a_statistically_validated_pass_if_other_gates_pass"
+        );
+        assert_eq!(f.status(&id), "awaiting_approval");
+        assert_eq!(f.version(), 1);
+
+        let ticket = f.ticket();
+        assert!(matches!(&ticket.gate, PromotionGate::Holdout(_)));
+        assert_eq!(
+            ticket.approvals.evaluation.as_ref().unwrap().look_count,
+            expected_look
+        );
+        f.daemon.clone().resume_promotion(ticket, false).await;
+        assert_eq!(f.status(&id), "discarded");
+        assert_eq!(f.version(), 1);
+    }
 }
 
 #[tokio::test]
@@ -241,6 +414,9 @@ async fn significant_but_small_holdout_waits_and_a_denial_never_changes_the_tool
     let f = Fixture::new(&env, 20);
     f.seed(12);
     let (id, _) = f.attempt();
+    let (unevaluated_id, _) = f.attempt();
+    assert_eq!(f.history_replay_total(&unevaluated_id), 0);
+    assert!(f.detail(&unevaluated_id)["holdout"].is_null());
     f.replay(&id).await;
     assert_eq!(f.version(), 1);
     assert_eq!(
@@ -248,11 +424,16 @@ async fn significant_but_small_holdout_waits_and_a_denial_never_changes_the_tool
         "insufficient_holdout"
     );
     assert_eq!(f.detail(&id)["holdout"]["paired"]["p_value"], 0.03125);
+    assert_eq!(f.history_replay_total(&id), 6);
+    assert_eq!(f.detail(&id)["holdout"]["paired"]["n"], 6);
     let ticket = f.ticket();
     f.daemon.clone().resume_promotion(ticket, false).await;
     assert_eq!(f.version(), 1);
     assert_eq!(f.status(&id), "discarded");
     assert_eq!(f.detail(&id)["holdout"]["holdout_count"], 6);
+    assert_eq!(f.detail(&id)["holdout"]["paired"]["n"], 6);
+    assert_eq!(f.history_replay_total(&id), 6);
+    assert_eq!(f.history_replay_total(&unevaluated_id), 0);
 }
 
 #[tokio::test]
@@ -457,7 +638,11 @@ async fn malformed_candidate_output_schema_never_becomes_an_any_schema_replay_su
     let report = f.detail(&id);
     assert_eq!(report["holdout"]["paired"]["candidate_passes"], 0);
     assert_eq!(report["holdout"]["paired_counts"]["both_fail"], 5);
-    assert_eq!(report["holdout"]["paired"]["eligible_auto"], false);
+    assert_eq!(
+        report["holdout"]["paired"]["per_look_statistical_eligibility"],
+        false
+    );
+    assert!(report["holdout"]["paired"].get("eligible_auto").is_none());
 }
 
 #[tokio::test]

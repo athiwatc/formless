@@ -502,7 +502,9 @@ async fn optimiser_promotes_only_on_replay_win_and_rollback_restores() {
     assert_eq!(paired["p_value"], expected_p);
     assert!(expected_p <= 0.05);
     assert!(1.0 - expected_baseline >= 0.1);
-    assert_eq!(paired["eligible_auto"], true);
+    assert_eq!(paired["per_look_statistical_eligibility"], true);
+    assert_eq!(detail["holdout"]["look_count"], 1);
+    assert_eq!(detail["holdout"]["automatic_promotion_eligible"], true);
     assert_eq!(attempts[0].regressions, 0);
     // Candidate wrote a file during replay only -> real fs proof absent.
     assert!(!std::path::Path::new(&format!("{workdir}/replay-proof.txt")).exists());

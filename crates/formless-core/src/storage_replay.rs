@@ -21,6 +21,90 @@ CREATE TRIGGER immutable_optimiser_replay_binding BEFORE UPDATE ON optimiser_att
  BEGIN SELECT RAISE(ABORT,'Replay evidence binding is immutable'); END;
 CREATE INDEX idx_optimiser_replay_created ON optimiser_replay_snapshots(created_at);
 "#;
+
+pub(super) fn migrate_v85(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE optimiser_replay_look_reservations (
+           attempt_id TEXT PRIMARY KEY,
+           tool_id TEXT NOT NULL REFERENCES tools(id) ON DELETE CASCADE,
+           base_version INTEGER NOT NULL,
+           look_count INTEGER NOT NULL CHECK(look_count > 0),
+           UNIQUE(tool_id, base_version, look_count)
+         );
+         CREATE TRIGGER immutable_optimiser_replay_look_reservation_update
+         BEFORE UPDATE ON optimiser_replay_look_reservations
+         BEGIN SELECT RAISE(ABORT,'Replay look reservations are immutable'); END;
+         CREATE TRIGGER immutable_optimiser_replay_look_reservation_delete
+         BEFORE DELETE ON optimiser_replay_look_reservations
+         WHEN EXISTS (SELECT 1 FROM tools WHERE id=OLD.tool_id)
+         BEGIN SELECT RAISE(ABORT,'Replay look reservations are immutable'); END;",
+    )?;
+    let mut legacy = {
+        let mut statement = conn.prepare(
+            "SELECT id,tool_id,base_version,detail,replay_total,status
+             FROM optimiser_attempts ORDER BY tool_id,base_version,rowid",
+        )?;
+        let rows = statement.query_map([], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, i64>(2)?,
+                row.get::<_, String>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, String>(5)?,
+            ))
+        })?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut counts = BTreeMap::<(String, i64), i64>::new();
+    legacy.sort_by_key(|(attempt_id, tool_id, base_version, detail, _, _)| {
+        let detail: Value = serde_json::from_str(detail).unwrap_or(Value::Null);
+        let prior_count = detail
+            .get("holdout")
+            .and_then(|value| value.get("look_count"))
+            .and_then(Value::as_i64)
+            .filter(|count| *count > 0);
+        (
+            tool_id.clone(),
+            *base_version,
+            prior_count.is_none(),
+            prior_count.unwrap_or_default(),
+            attempt_id.clone(),
+        )
+    });
+    for (attempt_id, tool_id, base_version, detail, replay_total, status) in legacy {
+        let detail: Value = serde_json::from_str(&detail).unwrap_or(Value::Null);
+        let holdout = detail.get("holdout");
+        let prior_count = holdout
+            .and_then(|value| value.get("look_count"))
+            .and_then(Value::as_i64)
+            .filter(|count| *count > 0);
+        let evaluated = prior_count.is_some()
+            || replay_total > 0
+            || holdout
+                .and_then(|value| value.get("paired"))
+                .is_some_and(|paired| !paired.is_null())
+            || status == "replay_passed";
+        if !evaluated {
+            continue;
+        }
+        let key = (tool_id.clone(), base_version);
+        let highest = counts.entry(key).or_default();
+        let look_count = prior_count.filter(|count| *count > *highest).unwrap_or(
+            highest
+                .checked_add(1)
+                .context("Replay look counter overflow")?,
+        );
+        *highest = look_count;
+        conn.execute(
+            "INSERT INTO optimiser_replay_look_reservations
+             (attempt_id,tool_id,base_version,look_count) VALUES(?1,?2,?3,?4)",
+            params![attempt_id, tool_id, base_version, look_count],
+        )?;
+    }
+    Ok(())
+}
+
 const MAX_INPUT: usize = 256 * 1024;
 const MAX_SCAN_ROWS: usize = 8192;
 const MAX_EXTENSION_BYTES: usize = 32 * 1024 * 1024;
@@ -244,6 +328,69 @@ impl Store {
             Ok(id)
         })
     }
+
+    pub(crate) fn reserve_replay_look(&self, attempt_id: &str) -> Result<u64> {
+        self.transaction(|st| {
+            let attempt = st
+                .get_attempt(attempt_id)?
+                .context("Replay attempt is missing")?;
+            let reservation: Option<(String, i64, i64)> = st
+                .conn
+                .query_row(
+                    "SELECT tool_id,base_version,look_count
+                     FROM optimiser_replay_look_reservations WHERE attempt_id=?1",
+                    params![attempt_id],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let look_count = if let Some((tool_id, base_version, look_count)) = reservation {
+                if tool_id != attempt.tool_id || base_version != attempt.base_version {
+                    return Err(anyhow!("Replay look reservation identity changed"));
+                }
+                look_count
+            } else {
+                let highest: i64 = st.conn.query_row(
+                    "SELECT COALESCE(MAX(look_count),0)
+                     FROM optimiser_replay_look_reservations
+                     WHERE tool_id=?1 AND base_version=?2",
+                    params![attempt.tool_id, attempt.base_version],
+                    |row| row.get(0),
+                )?;
+                let look_count = highest
+                    .checked_add(1)
+                    .context("Replay look counter overflow")?;
+                st.conn.execute(
+                    "INSERT INTO optimiser_replay_look_reservations
+                     (attempt_id,tool_id,base_version,look_count) VALUES(?1,?2,?3,?4)",
+                    params![
+                        attempt_id,
+                        attempt.tool_id,
+                        attempt.base_version,
+                        look_count
+                    ],
+                )?;
+                look_count
+            };
+            let look_count = u64::try_from(look_count).context("Invalid replay look count")?;
+            let detail = st.attempt_scores(attempt_id)?.0;
+            let detail: Value = serde_json::from_str(&detail).unwrap_or(Value::Null);
+            let recorded_count = detail
+                .get("holdout")
+                .and_then(|holdout| holdout.get("look_count"))
+                .and_then(Value::as_u64);
+            if recorded_count != Some(look_count) {
+                let mut holdout = detail
+                    .get("holdout")
+                    .filter(|holdout| holdout.is_object())
+                    .cloned()
+                    .unwrap_or_else(|| json!({}));
+                holdout["look_count"] = json!(look_count);
+                st.set_attempt_holdout_detail(attempt_id, &holdout)?;
+            }
+            Ok(look_count)
+        })
+    }
+
     /// Release a capture that never reached candidate creation. A bound
     /// attempt's evidence cannot be removed by generation cleanup.
     pub fn discard_unbound_replay_snapshot(&self, snapshot_id: &str) -> Result<()> {

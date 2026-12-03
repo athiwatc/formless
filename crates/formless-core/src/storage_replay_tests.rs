@@ -2,8 +2,11 @@ use super::*;
 use std::collections::BTreeSet;
 
 fn fixture(st: &Store) -> String {
+    fixture_named(st, "replay_target")
+}
+fn fixture_named(st: &Store, name: &str) -> String {
     st.create_tool_version(
-        "replay_target",
+        name,
         "private replay fixture",
         "{}",
         "{}",
@@ -42,6 +45,24 @@ fn candidate() -> CandidateData {
         capabilities: vec![],
         memory_mb: 64,
     }
+}
+fn attempt(st: &Store, tool: &str, base_version: i64) -> String {
+    st.create_attempt(tool, base_version, &candidate(), 0)
+        .unwrap()
+}
+fn create_version(st: &Store, code: &str) -> i64 {
+    st.create_tool_version(
+        "replay_target",
+        "private replay fixture",
+        "{}",
+        "{}",
+        code,
+        &Capabilities::default(),
+        64,
+        "agent",
+    )
+    .unwrap()
+    .1
 }
 #[test]
 fn recent_pool_is_bounded_and_not_balanced_by_outcome() {
@@ -447,4 +468,307 @@ fn mixed_outcome_duplicates_preserve_any_known_success_regression_guard() {
         snapshot.provenance["groups"][0]["latest_recorded_success"], false,
         "frozen evidence keeps distinct current-failure context for generation"
     );
+}
+
+#[test]
+fn replay_look_reservation_survives_detail_overwrite_attempt_deletion_and_restart() {
+    let root = std::env::temp_dir().join(format!("fl-replay-look-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("profile.db");
+    let (tool, base_version, first) = {
+        let st = Store::open(&file).unwrap();
+        let tool = fixture(&st);
+        let base_version = st.get_tool_current(&tool).unwrap().unwrap().1.version;
+        let first = attempt(&st, &tool, base_version);
+        assert_eq!(st.reserve_replay_look(&first).unwrap(), 1);
+
+        st.update_attempt(
+            &first,
+            "awaiting_approval",
+            "replacement summary",
+            None,
+            None,
+            0,
+            0,
+        )
+        .unwrap();
+        st.set_attempt_holdout_detail(&first, &json!({"review":"replaced"}))
+            .unwrap();
+        st.ex(
+            "UPDATE optimiser_attempts SET detail='overwritten' WHERE id=?1",
+            [&first],
+        )
+        .unwrap();
+        assert_eq!(st.reserve_replay_look(&first).unwrap(), 1);
+        let detail: Value = serde_json::from_str(&st.attempt_scores(&first).unwrap().0).unwrap();
+        assert_eq!(detail["holdout"]["look_count"], 1);
+
+        (tool, base_version, first)
+    };
+
+    let restarted = Store::open(&file).unwrap();
+    assert_eq!(restarted.reserve_replay_look(&first).unwrap(), 1);
+    let detail: Value = serde_json::from_str(&restarted.attempt_scores(&first).unwrap().0).unwrap();
+    assert_eq!(detail["holdout"]["look_count"], 1);
+    assert!(restarted
+        .ex(
+            "UPDATE optimiser_replay_look_reservations SET look_count=0 WHERE attempt_id=?1",
+            [&first],
+        )
+        .is_err());
+    assert!(restarted
+        .ex(
+            "DELETE FROM optimiser_replay_look_reservations WHERE attempt_id=?1",
+            [&first],
+        )
+        .is_err());
+    restarted.set_needs_attention(&tool, true).unwrap();
+    restarted.set_needs_attention(&tool, false).unwrap();
+    restarted
+        .ex("DELETE FROM optimiser_attempts WHERE id=?1", [&first])
+        .unwrap();
+    let retained: i64 = restarted
+        .conn
+        .query_row(
+            "SELECT count(*) FROM optimiser_replay_look_reservations WHERE attempt_id=?1",
+            [&first],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained, 1);
+    drop(restarted);
+
+    let reopened = Store::open(&file).unwrap();
+    let after_restart = attempt(&reopened, &tool, base_version);
+    assert_eq!(reopened.reserve_replay_look(&after_restart).unwrap(), 2);
+    assert!(reopened.purge_tool(&tool).unwrap());
+    let retained_after_purge: i64 = reopened
+        .conn
+        .query_row(
+            "SELECT count(*) FROM optimiser_replay_look_reservations WHERE tool_id=?1",
+            [&tool],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(retained_after_purge, 0);
+    drop(reopened);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn whole_tool_purge_clears_its_replay_history_without_affecting_other_tools() {
+    let st = Store::open_in_memory().unwrap();
+    let tool = fixture(&st);
+    let other_tool = fixture_named(&st, "replay_other");
+    for index in 0..2 {
+        record(&st, &tool, &json!({"target":index}).to_string(), true);
+        record(&st, &other_tool, &json!({"other":index}).to_string(), true);
+    }
+
+    let target_snapshot = st.create_replay_snapshot(&tool, 1, 10, 50).unwrap();
+    let target_attempt = st
+        .create_attempt_with_replay_snapshot(&tool, 1, &candidate(), 0, &target_snapshot.id)
+        .unwrap();
+    st.set_attempt_holdout_detail(&target_attempt, &json!({"paired":{"n":6,"p_value":0.01}}))
+        .unwrap();
+    assert_eq!(st.reserve_replay_look(&target_attempt).unwrap(), 1);
+
+    let other_snapshot = st.create_replay_snapshot(&other_tool, 1, 10, 50).unwrap();
+    let other_attempt = st
+        .create_attempt_with_replay_snapshot(&other_tool, 1, &candidate(), 0, &other_snapshot.id)
+        .unwrap();
+    st.set_attempt_holdout_detail(&other_attempt, &json!({"paired":{"n":6,"p_value":0.01}}))
+        .unwrap();
+    assert_eq!(st.reserve_replay_look(&other_attempt).unwrap(), 1);
+
+    let target_detail: Value =
+        serde_json::from_str(&st.attempt_scores(&target_attempt).unwrap().0).unwrap();
+    assert_eq!(target_detail["holdout"]["paired"]["n"], 6);
+    assert!(st.purge_tool(&tool).unwrap());
+    assert!(st.get_tool_current(&tool).unwrap().is_none());
+
+    let target_history: (i64, i64, i64, i64) = st
+        .conn
+        .query_row(
+            "SELECT
+               (SELECT count(*) FROM optimiser_replay_look_reservations WHERE tool_id=?1),
+               (SELECT count(*) FROM optimiser_attempts WHERE tool_id=?1),
+               (SELECT count(*) FROM optimiser_replay_snapshots WHERE tool_id=?1),
+               (SELECT count(*) FROM optimiser_attempt_replay b
+                JOIN optimiser_attempts a ON a.id=b.attempt_id WHERE a.tool_id=?1)",
+            [&tool],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(target_history, (0, 0, 0, 0));
+    assert_eq!(
+        st.conn
+            .query_row(
+                "SELECT count(*) FROM optimiser_replay_look_reservations WHERE attempt_id=?1",
+                [&target_attempt],
+                |row| row.get::<_, i64>(0),
+            )
+            .unwrap(),
+        0,
+        "the purged attempt ID and look count are not retained"
+    );
+    assert!(st.replay_snapshot(&target_snapshot.id).unwrap().is_none());
+
+    let other_history: (i64, i64, i64, i64) = st
+        .conn
+        .query_row(
+            "SELECT
+               (SELECT count(*) FROM optimiser_replay_look_reservations WHERE tool_id=?1),
+               (SELECT count(*) FROM optimiser_attempts WHERE tool_id=?1),
+               (SELECT count(*) FROM optimiser_replay_snapshots WHERE tool_id=?1),
+               (SELECT count(*) FROM optimiser_attempt_replay b
+                JOIN optimiser_attempts a ON a.id=b.attempt_id WHERE a.tool_id=?1)",
+            [&other_tool],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .unwrap();
+    assert_eq!(other_history, (1, 1, 1, 1));
+    assert_eq!(st.reserve_replay_look(&other_attempt).unwrap(), 1);
+    assert_eq!(
+        st.attempt_replay_snapshot(&other_attempt)
+            .unwrap()
+            .unwrap()
+            .id,
+        other_snapshot.id
+    );
+    let other_detail: Value =
+        serde_json::from_str(&st.attempt_scores(&other_attempt).unwrap().0).unwrap();
+    assert_eq!(other_detail["holdout"]["paired"]["n"], 6);
+}
+
+#[test]
+fn replay_look_reservations_follow_base_versions_through_rollback() {
+    let st = Store::open_in_memory().unwrap();
+    let tool = fixture(&st);
+    let base_one = st.get_tool_current(&tool).unwrap().unwrap().1.version;
+    let first = attempt(&st, &tool, base_one);
+    assert_eq!(st.reserve_replay_look(&first).unwrap(), 1);
+
+    let base_two = create_version(&st, "function run(i){return {version:2}}");
+    let second_base = attempt(&st, &tool, base_two);
+    assert_eq!(st.reserve_replay_look(&second_base).unwrap(), 1);
+
+    assert_eq!(
+        st.rollback_tool(&tool, base_one)
+            .unwrap()
+            .unwrap()
+            .current_version,
+        base_one
+    );
+    let after_rollback_one = attempt(&st, &tool, base_one);
+    assert_eq!(st.reserve_replay_look(&after_rollback_one).unwrap(), 2);
+
+    assert_eq!(
+        st.rollback_tool(&tool, base_two)
+            .unwrap()
+            .unwrap()
+            .current_version,
+        base_two
+    );
+    let after_rollback_two = attempt(&st, &tool, base_two);
+    assert_eq!(st.reserve_replay_look(&after_rollback_two).unwrap(), 2);
+}
+
+#[test]
+fn concurrent_attempts_cannot_both_reserve_the_first_look() {
+    let root = std::env::temp_dir().join(format!("fl-replay-look-race-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("profile.db");
+    let st = Store::open(&file).unwrap();
+    let tool = fixture(&st);
+    let base_version = st.get_tool_current(&tool).unwrap().unwrap().1.version;
+    let attempts = (0..8)
+        .map(|_| attempt(&st, &tool, base_version))
+        .collect::<Vec<_>>();
+    drop(st);
+
+    let stores = (0..attempts.len())
+        .map(|_| Store::open(&file).unwrap())
+        .collect::<Vec<_>>();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(attempts.len()));
+    let threads = stores
+        .into_iter()
+        .zip(attempts)
+        .map(|(st, id)| {
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                barrier.wait();
+                let look = st.reserve_replay_look(&id).unwrap();
+                (id, look)
+            })
+        })
+        .collect::<Vec<_>>();
+    let mut reservations = threads
+        .into_iter()
+        .map(|thread| thread.join().unwrap())
+        .collect::<Vec<_>>();
+    reservations.sort_by_key(|(_, look)| *look);
+    assert_eq!(
+        reservations
+            .iter()
+            .map(|(_, look)| *look)
+            .collect::<Vec<_>>(),
+        (1..=8).collect::<Vec<_>>()
+    );
+
+    let reopened = Store::open(&file).unwrap();
+    for (id, look) in reservations {
+        assert_eq!(reopened.reserve_replay_look(&id).unwrap(), look);
+    }
+    drop(reopened);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn legacy_replay_evaluations_are_backfilled_and_new_base_starts_at_one() {
+    let root = std::env::temp_dir().join(format!("fl-replay-look-legacy-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir(&root).unwrap();
+    let file = root.join("profile.db");
+    let (tool, base_one, base_two, legacy_replay_total, legacy_paired) = {
+        let st = Store::open(&file).unwrap();
+        let tool = fixture(&st);
+        let base_one = st.get_tool_current(&tool).unwrap().unwrap().1.version;
+        let legacy_replay_total = attempt(&st, &tool, base_one);
+        st.update_attempt(
+            &legacy_replay_total,
+            "replay_passed",
+            "legacy replay",
+            Some(1.0),
+            Some(0.5),
+            12,
+            0,
+        )
+        .unwrap();
+        let legacy_paired = attempt(&st, &tool, base_one);
+        st.set_attempt_holdout_detail(
+            &legacy_paired,
+            &json!({"paired":{"p_value":0.01,"eligible_auto":true}}),
+        )
+        .unwrap();
+        let base_two = create_version(&st, "function run(i){return {version:2}}");
+        st.ex("DROP TABLE optimiser_replay_look_reservations", [])
+            .unwrap();
+        st.conn.execute_batch("PRAGMA user_version=84;").unwrap();
+        (tool, base_one, base_two, legacy_replay_total, legacy_paired)
+    };
+
+    let migrated = Store::open(&file).unwrap();
+    let (first_legacy, second_legacy) = if legacy_replay_total.as_str() < legacy_paired.as_str() {
+        (&legacy_replay_total, &legacy_paired)
+    } else {
+        (&legacy_paired, &legacy_replay_total)
+    };
+    assert_eq!(migrated.reserve_replay_look(first_legacy).unwrap(), 1);
+    assert_eq!(migrated.reserve_replay_look(second_legacy).unwrap(), 2);
+    let next_same_base = attempt(&migrated, &tool, base_one);
+    assert_eq!(migrated.reserve_replay_look(&next_same_base).unwrap(), 3);
+    let first_new_base = attempt(&migrated, &tool, base_two);
+    assert_eq!(migrated.reserve_replay_look(&first_new_base).unwrap(), 1);
+    drop(migrated);
+    std::fs::remove_dir_all(root).unwrap();
 }

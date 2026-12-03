@@ -265,6 +265,7 @@ fn schema_v79_tool_summary_and_v80_unicode_index_backfill_existing_data() {
     connection
         .execute_batch(
             "DROP TABLE messages_unicode_fts;
+             DROP TABLE optimiser_replay_look_reservations;
              DROP TRIGGER tool_invocation_summary_insert;
              DROP TRIGGER tool_invocation_summary_update;
              DROP TRIGGER tool_invocation_summary_delete;
@@ -374,7 +375,11 @@ fn schema_v79_tool_summary_and_v80_unicode_index_backfill_existing_data() {
     assert_eq!(invocation_count_before, 1);
 
     connection
-        .execute_batch("DROP TABLE messages_unicode_fts; PRAGMA user_version=79;")
+        .execute_batch(
+            "DROP TABLE messages_unicode_fts;
+             DROP TABLE optimiser_replay_look_reservations;
+             PRAGMA user_version=79;",
+        )
         .unwrap();
     let version: i64 = connection
         .query_row("PRAGMA user_version", [], |row| row.get(0))
