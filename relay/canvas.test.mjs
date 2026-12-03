@@ -73,12 +73,12 @@ test('Diff to head compares saved versions instead of the unsaved draft', async 
 
 test('Canvas history diff handles large valid CSV documents without a huge argument spread', () => {
   const count = 40000;
-  const before = Array.from({ length: count }, (_, i) => \`\${i},old\`).join('\n');
-  const after = Array.from({ length: count }, (_, i) => \`\${i},new\`).join('\n');
+  const before = Array.from({ length: count }, (_, i) => i + ',old').join('\n');
+  const after = Array.from({ length: count }, (_, i) => i + ',new').join('\n');
   const result = context.canvasDiff(before, after);
   assert.equal(result.children.length, count * 4 - 1);
   assert.equal(result.children[0].children[0], '-0,old');
-  assert.equal(result.children.at(-1).children[0], \`+\${count - 1},new\`);
+  assert.equal(result.children.at(-1).children[0], '+' + (count - 1) + ',new');
 });
 
 test('Canvas reload preserves edits made while its read is pending', async () => {
