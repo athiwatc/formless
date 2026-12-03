@@ -5963,6 +5963,9 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
                 info["version"],
                 info["description"].as_str().unwrap_or_default()
             );
+            if let Some(warning) = info["body_warning"].as_str() {
+                println!("warning: {warning}");
+            }
             print_description_evidence(&info);
             if info["has_scripts"] == true {
                 println!("note: it bundles scripts; Formless never runs them on the host (port them to a Tool).");
@@ -5987,7 +5990,15 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
             if skills.is_empty() {
                 println!("no skills installed (formless skills add …)");
             }
-            let mut tbl = Table::new(&["SKILL", "VER", "STATE", "LOADS", "RUNS OK", "DESCRIPTION"]);
+            let mut tbl = Table::new(&[
+                "SKILL",
+                "VER",
+                "STATE",
+                "LOADS",
+                "REPEATS",
+                "RUNS OK",
+                "DESCRIPTION",
+            ]);
             for s in skills {
                 let state = if s["retired"] == true {
                     t("retired", Tone::Dim)
@@ -6021,6 +6032,7 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
                     c(format!("v{}", s["version"])),
                     state,
                     c(s["loads"].to_string()),
+                    c(s["repeated_loads"].to_string()),
                     c(match (s["runs"].as_i64(), s["runs_completed"].as_i64()) {
                         (Some(r), Some(done)) if r > 0 => format!("{}%", 100 * done / r),
                         _ => "-".into(),

@@ -4764,7 +4764,7 @@ impl App {
                                 self.notes
                                     .extend(description_review_text(&s.description_review, &[]));
                                 self.notes.push(format!(
-                                    "skill {} v{} {} · {} loads{} · {}{}{}",
+                                    "skill {} v{} {} · {} loads ({} repeats){} · {}{}{}",
                                     s.name,
                                     s.version,
                                     if s.retired {
@@ -4775,6 +4775,7 @@ impl App {
                                         "disabled"
                                     },
                                     s.loads,
+                                    s.repeated_loads,
                                     skill_success(&s),
                                     truncate_chars(&s.description, 70),
                                     if s.has_scripts { " · scripts" } else { "" },

@@ -673,6 +673,412 @@ async fn the_agent_loads_enabled_skills() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn oversized_skill_body_is_warned_capped_pageable_and_deduplicated_per_run() {
+    use formless_protocol::Request;
+    use std::sync::Arc;
+
+    let (_fixture, paths) = temp_paths("oversized-skill");
+    let mut cfg = formless_core::Config::default();
+    cfg.tools.artifact_preview_chars = 112;
+    cfg.save(&paths).unwrap();
+    let store = Store::open(&paths.db_file()).unwrap();
+    let source = paths.data_dir.join("src/large-skill");
+    let tail = "OVERSIZED_SKILL_BODY_END";
+    let body = format!(
+        "START-OF-SKILL\n{}\n{tail}",
+        "synthetic instruction ".repeat(40)
+    );
+    let file = format!(
+        "FILE-START\n{}\nFILE-END",
+        "synthetic reference ".repeat(40)
+    );
+    write_skill(&source, "large-skill", &body);
+    std::fs::remove_file(source.join("scripts/fix.py")).unwrap();
+    std::fs::remove_dir(source.join("scripts")).unwrap();
+    std::fs::write(source.join("reference.md"), &file).unwrap();
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    let installed = daemon
+        .handle(Request::AddSkill {
+            source: source.to_string_lossy().into(),
+            subdir: None,
+            git_ref: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(installed["enabled"], false);
+    assert!(installed["body_warning"]
+        .as_str()
+        .unwrap()
+        .contains("112-character context preview"));
+    daemon
+        .handle(Request::SetSkillEnabled {
+            name: "large-skill".into(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let session = store.create_session(None).unwrap().id;
+
+    let first = daemon
+        .call_tool_direct(
+            &session,
+            "load_skill",
+            serde_json::json!({"name":"large-skill"}),
+        )
+        .await;
+    assert!(first.starts_with('{'));
+    assert!(!first.contains(tail));
+    let preview = first.split_once("\n[full output (").unwrap().0;
+    assert_eq!(preview.chars().count(), 112);
+    let artifact_id = first
+        .split_once("stored as artifact ")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap();
+    let artifact: serde_json::Value = serde_json::from_str(
+        &daemon
+            .call_tool_direct(
+                &session,
+                "read_artifact",
+                serde_json::json!({"id":artifact_id,"offset":0,"length":5000}),
+            )
+            .await,
+    )
+    .unwrap();
+    let full_payload: serde_json::Value =
+        serde_json::from_str(artifact["text"].as_str().unwrap()).unwrap();
+    assert_eq!(full_payload["instructions"], format!("{body}\n"));
+    assert!(full_payload["instructions"]
+        .as_str()
+        .unwrap()
+        .contains(tail));
+
+    let repeated: serde_json::Value = serde_json::from_str(
+        &daemon
+            .call_tool_direct(
+                &session,
+                "load_skill",
+                serde_json::json!({"name":"large-skill"}),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(repeated["already_loaded"], true);
+    assert_eq!(repeated["name"], "large-skill");
+    assert_eq!(repeated["version"], 1);
+    assert_eq!(repeated["files"], serde_json::json!(["reference.md"]));
+    assert!(repeated.get("instructions").is_none());
+
+    let child_session = store.create_session(None).unwrap().id;
+    let child_first = daemon
+        .call_tool_direct(
+            &child_session,
+            "load_skill",
+            serde_json::json!({"name":"large-skill"}),
+        )
+        .await;
+    assert!(child_first.contains("stored as artifact"));
+    let child_artifact_id = child_first
+        .split_once("stored as artifact ")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap();
+    let child_artifact: serde_json::Value = serde_json::from_str(
+        &daemon
+            .call_tool_direct(
+                &child_session,
+                "read_artifact",
+                serde_json::json!({"id":child_artifact_id,"offset":0,"length":5000}),
+            )
+            .await,
+    )
+    .unwrap();
+    let child_payload: serde_json::Value =
+        serde_json::from_str(child_artifact["text"].as_str().unwrap()).unwrap();
+    assert_eq!(child_payload["instructions"], format!("{body}\n"));
+
+    let metrics = store.get_skill("large-skill").unwrap().unwrap();
+    assert_eq!((metrics.loads, metrics.repeated_loads), (3, 1));
+
+    let skill_file = daemon
+        .call_tool_direct(
+            &session,
+            "read_skill_file",
+            serde_json::json!({"name":"large-skill","path":"SKILL.md"}),
+        )
+        .await;
+    assert!(skill_file.contains("START-OF-SKILL"));
+    assert!(!skill_file.contains(tail));
+    let skill_file_preview = skill_file.split_once("\n[full output (").unwrap().0;
+    assert_eq!(skill_file_preview.chars().count(), 112);
+    let skill_file_artifact_id = skill_file
+        .split_once("stored as artifact ")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap();
+    let skill_file_page: serde_json::Value = serde_json::from_str(
+        &daemon
+            .call_tool_direct(
+                &session,
+                "read_artifact",
+                serde_json::json!({"id":skill_file_artifact_id,"offset":0,"length":5000}),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(
+        skill_file_page["text"],
+        format!(
+            "---\nname: large-skill\ndescription: >\n  Turn spreadsheets into\n  tidy reports.\n---\n\n{body}\n"
+        )
+    );
+
+    let file_preview = daemon
+        .call_tool_direct(
+            &session,
+            "read_skill_file",
+            serde_json::json!({"name":"large-skill","path":"reference.md"}),
+        )
+        .await;
+    assert!(!file_preview.contains("FILE-END"));
+    let file_artifact_id = file_preview
+        .split_once("stored as artifact ")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap();
+    let file_page: serde_json::Value = serde_json::from_str(
+        &daemon
+            .call_tool_direct(
+                &session,
+                "read_artifact",
+                serde_json::json!({"id":file_artifact_id,"offset":0,"length":5000}),
+            )
+            .await,
+    )
+    .unwrap();
+    assert_eq!(file_page["text"], file);
+
+    daemon
+        .handle(Request::LoadSkill {
+            session_id: session.clone(),
+            name: "large-skill".into(),
+            args: None,
+        })
+        .await
+        .unwrap();
+    let note = store.list_messages(&session).unwrap().pop().unwrap();
+    assert!(note.content.contains("stored as artifact"));
+    assert!(!note.content.contains(tail));
+    let metrics = store.get_skill("large-skill").unwrap().unwrap();
+    assert_eq!((metrics.loads, metrics.repeated_loads), (4, 1));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn redacted_oversized_skill_artifact_can_be_paged() {
+    use formless_protocol::Request;
+    use std::sync::Arc;
+
+    let (_fixture, paths) = temp_paths("redacted-skill");
+    let mut cfg = formless_core::Config::default();
+    cfg.tools.artifact_preview_chars = 112;
+    cfg.save(&paths).unwrap();
+    let source = paths.data_dir.join("src/redacted-skill");
+    let synthetic_token = format!("ghp_{}", "a".repeat(36));
+    let body = format!(
+        "SYNTHETIC-START\n{}SYNTHETIC-TOKEN {synthetic_token}\nSYNTHETIC-END",
+        "synthetic instruction ".repeat(100)
+    );
+    write_skill(&source, "redacted-skill", &body);
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    daemon
+        .handle(Request::AddSkill {
+            source: source.to_string_lossy().into(),
+            subdir: None,
+            git_ref: None,
+        })
+        .await
+        .unwrap();
+    daemon
+        .handle(Request::SetSkillEnabled {
+            name: "redacted-skill".into(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let session = Store::open(&paths.db_file())
+        .unwrap()
+        .create_session(None)
+        .unwrap()
+        .id;
+
+    let output = daemon
+        .call_tool_direct(
+            &session,
+            "load_skill",
+            serde_json::json!({"name":"redacted-skill"}),
+        )
+        .await;
+    let preview = output.split_once("\n[full output (").unwrap().0;
+    assert_eq!(preview.chars().count(), 112);
+    assert!(!preview.contains(&synthetic_token));
+    let artifact_id = output
+        .split_once("stored as artifact ")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap();
+    let read = daemon
+        .call_tool_direct(
+            &session,
+            "read_artifact",
+            serde_json::json!({"id":artifact_id,"offset":0,"length":5000}),
+        )
+        .await;
+    assert!(
+        !read.starts_with("error:"),
+        "read_artifact rejected redacted skill output: {read}"
+    );
+    let artifact: serde_json::Value = serde_json::from_str(&read).unwrap();
+    let payload: serde_json::Value =
+        serde_json::from_str(artifact["text"].as_str().unwrap()).unwrap();
+    let instructions = payload["instructions"].as_str().unwrap();
+    assert!(instructions.contains("[REDACTED]"));
+    assert!(!instructions.contains(&synthetic_token));
+    assert!(
+        instructions.contains("SYNTHETIC-END"),
+        "instructions={} chars, artifact={} chars, start={}, redacted={}",
+        instructions.chars().count(),
+        artifact["total_chars"].as_u64().unwrap_or_default(),
+        instructions.contains("SYNTHETIC-START"),
+        instructions.contains("[REDACTED]")
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn skill_load_prioritizes_body_and_repeat_version_over_bounded_file_lists() {
+    use formless_protocol::Request;
+    use std::sync::Arc;
+
+    let (_fixture, paths) = temp_paths("many-skill-files");
+    let mut cfg = formless_core::Config::default();
+    cfg.tools.artifact_preview_chars = 256;
+    cfg.save(&paths).unwrap();
+    let source = paths.data_dir.join("src/many-files");
+    write_skill(&source, "many-files", "BODY-PRIORITY\n");
+    std::fs::remove_file(source.join("scripts/fix.py")).unwrap();
+    std::fs::remove_dir(source.join("scripts")).unwrap();
+    let supporting = source.join("supporting");
+    std::fs::create_dir_all(&supporting).unwrap();
+    for index in 0..100 {
+        std::fs::write(supporting.join(format!("file-{index:04}.md")), "synthetic").unwrap();
+    }
+    let scripts = source.join("scripts");
+    std::fs::create_dir_all(&scripts).unwrap();
+    for index in 0..100 {
+        std::fs::write(scripts.join(format!("script-{index:04}.py")), "synthetic").unwrap();
+    }
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    daemon
+        .handle(Request::AddSkill {
+            source: source.to_string_lossy().into(),
+            subdir: None,
+            git_ref: None,
+        })
+        .await
+        .unwrap();
+    daemon
+        .handle(Request::SetSkillEnabled {
+            name: "many-files".into(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let session = Store::open(&paths.db_file())
+        .unwrap()
+        .create_session(None)
+        .unwrap()
+        .id;
+
+    let first = daemon
+        .call_tool_direct(
+            &session,
+            "load_skill",
+            serde_json::json!({"name":"many-files"}),
+        )
+        .await;
+    let first_preview = first.split_once("\n[full output (").unwrap().0;
+    let name_position = first_preview.find("\"name\"");
+    let version_position = first_preview.find("\"version\"");
+    let body_position = first_preview.find("BODY-PRIORITY");
+    let files_position = first_preview.find("\"files\"");
+    let first_artifact_id = first
+        .split_once("stored as artifact ")
+        .unwrap()
+        .1
+        .split(';')
+        .next()
+        .unwrap();
+    let first_artifact: serde_json::Value = serde_json::from_str(
+        &daemon
+            .call_tool_direct(
+                &session,
+                "read_artifact",
+                serde_json::json!({"id":first_artifact_id,"offset":0,"length":10000}),
+            )
+            .await,
+    )
+    .unwrap();
+    let first_payload: serde_json::Value =
+        serde_json::from_str(first_artifact["text"].as_str().unwrap()).unwrap();
+    let file_count = first_payload["files"].as_array().unwrap().len();
+    let file_list_bounded = file_count <= 32 && first_payload["files_truncated"] == true;
+    let script_count = first_payload["scripts"].as_array().unwrap().len();
+    let script_list_bounded = script_count <= 32 && first_payload["scripts_truncated"] == true;
+
+    let repeated = daemon
+        .call_tool_direct(
+            &session,
+            "load_skill",
+            serde_json::json!({"name":"many-files"}),
+        )
+        .await;
+    let repeated_preview = repeated.split_once("\n[full output (").unwrap().0;
+    let repeated_name_position = repeated_preview.find("\"name\"");
+    let repeated_version_position = repeated_preview.find("\"version\"");
+    let repeated_files_position = repeated_preview.find("\"files\"");
+    let repeated_identity_before_files = matches!(
+        (
+            repeated_name_position,
+            repeated_version_position,
+            repeated_files_position
+        ),
+        (Some(name), Some(version), Some(files)) if name < version && version < files
+    );
+
+    assert!(
+        matches!(
+            (name_position, version_position, body_position, files_position),
+            (Some(name), Some(version), Some(body), Some(files))
+                if name < version && version < body && body < files
+        ) && file_list_bounded
+            && script_list_bounded
+            && repeated_identity_before_files,
+        "first order={name_position:?}/{version_position:?}/{body_position:?}/{files_position:?}, files={file_count}/{}, scripts={script_count}/{}, repeat order={repeated_name_position:?}/{repeated_version_position:?}/{repeated_files_position:?}",
+        first_payload["files_truncated"],
+        first_payload["scripts_truncated"]
+    );
+}
+
 #[test]
 fn skills_export_and_import_bundles() {
     use base64::Engine;
@@ -780,7 +1186,7 @@ fn auto_skills_are_measured_and_retired() {
         let run = store.create_run(&session).unwrap();
         store.set_run_status(&run, status).unwrap();
         store
-            .record_skill_load("bad-skill", &session, &run)
+            .record_skill_load("bad-skill", &session, &run, "")
             .unwrap();
         assert!(store.run_loaded_skill(&run).unwrap());
     }
@@ -877,7 +1283,7 @@ fn auto_skill_retirement_judges_finished_runs_and_counts_followups_as_failures()
             if status != "running" {
                 store.set_run_status(&run, status).unwrap();
             }
-            store.record_skill_load(name, &session, &run).unwrap();
+            store.record_skill_load(name, &session, &run, "").unwrap();
             if corrective_followup {
                 store.mark_last_run_followup(&session, "corrected").unwrap();
             }
