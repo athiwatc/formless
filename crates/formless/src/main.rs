@@ -5939,7 +5939,7 @@ fn print_skill_script_flags(flags: &Value) {
             .filter_map(Value::as_str)
             .collect::<Vec<_>>()
             .join("; ");
-        println!("  {path}: {reasons}");
+        println!("  {path:?}: {reasons}");
     }
 }
 
