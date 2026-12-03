@@ -3589,7 +3589,8 @@ such as `read_file`, `read_text_file` and `file_read`.
   renaming anything is a new protocol version (rules in
   `formless-protocol`).
 - `GetSession` remains the complete transcript snapshot for existing clients.
-  `GetSessionPage` is the additive web path: `after_seq` returns only later
+  `GetSessionPage` is the additive paged-read path used by the web and TUI:
+  `after_seq` returns only later
   messages, `before_seq` returns a bounded older page, and `limit` without a
   cursor returns the newest page. Pages remain in transcript order and report
   `history_has_older` and `history_revision`; a reconnect may provide its known
@@ -3599,7 +3600,7 @@ such as `read_file`, `read_text_file` and `file_read`.
   upward. Restoring a saved bookmark also walks bounded older pages until its
   primary anchor is available, retaining newer pages and preserving the
   visible reading-block anchor.
-  A reconnect retains loaded messages and asks
+  A web reconnect retains loaded messages and asks
   only for messages after the last loaded sequence. `GetToolsSnapshot`,
   `GetSettingsSnapshot`, and `GetProposalsSnapshot` accept an opaque
   `known_version` and omit `value` when the current version is unchanged;
@@ -4139,6 +4140,20 @@ run_tool = "network_policy"     # a registry Tool, or…
   with live elapsed + `possibly stalled` flags, §6), compaction notices,
   optimiser activity notes. Full scrollback is preserved across modal
   overlays and view switches.
+- **Bounded history (TUI).** A Session opens, reloads and reconnects with a
+  newest-tail `GetSessionPage(limit: 100)` request; transcripts shorter than
+  the page remain complete. Scrolling upward fetches older pages with
+  `before_seq` set to the first loaded message's sequence (exclusive), then
+  prepends them while retaining the visible message. That sequence is the
+  loaded window's cursor, not the transcript's absolute earliest sequence.
+  Reconnect retains cached messages only when the unchanged revision's newest
+  tail overlaps or directly follows the retained range; otherwise it replaces
+  the disconnected range with that tail. Appends do not advance
+  `history_revision`, so revision equality alone does not prove continuity.
+  An unsupported page request falls back to legacy full `GetSession` for old
+  daemons. Search-result and tool/call jumps intentionally use full
+  `GetSession` snapshots to find and render their target context; CLI history,
+  transcript and export behavior also remains full-history.
 - **Which Session gets the input (TUI).** The input box's border names
   the target Session (`Message › to: refactor-auth`) and briefly flashes
   when it changes.
