@@ -12823,6 +12823,9 @@ fn paint_inline_images(app: &mut App, out: &mut impl Write, links_ready: bool) {
         let _ = images::paint(out, proto, &app.image_placed);
         app.painted_images.clone_from(&app.image_placed);
     } else {
+        if app.image_placed.is_empty() && proto == images::Protocol::Kitty {
+            let _ = images::paint(out, proto, &[]);
+        }
         app.painted_images.clear();
         app.force_redraw = true;
     }
@@ -15486,6 +15489,16 @@ fn chat_header(
     generated_by: Option<&str>,
     when: Option<&str>,
 ) -> Line<'static> {
+    chat_header_at(app, role, generated_by, when, chrono::Utc::now())
+}
+
+fn chat_header_at(
+    app: &App,
+    role: &str,
+    generated_by: Option<&str>,
+    when: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Line<'static> {
     let (who, style_role) = message_attribution(role, generated_by);
     let mut spans = vec![
         Span::styled("▍", role_style(app.color, style_role)),
@@ -15493,7 +15506,7 @@ fn chat_header(
     ];
     if let Some(t) = when
         .filter(|_| app.show_timestamps)
-        .and_then(|w| ui::message_stamp(w, chrono::Utc::now()))
+        .and_then(|w| ui::message_stamp(w, now))
     {
         spans.push(Span::styled(format!("  {t}"), ui::dim(app.color)));
     }
@@ -15547,9 +15560,100 @@ fn thinking_rows(text: &str, width: usize, rows: usize) -> Vec<String> {
 /// How soon a second Ctrl+C must follow the first to detach.
 const CTRL_C_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
+#[derive(Clone, PartialEq, Eq)]
+struct AttachmentFileState {
+    exists: bool,
+    is_file: bool,
+}
+
+struct MessageAttachment {
+    name: Option<String>,
+    mime: Option<String>,
+    path: Option<String>,
+    reference: bool,
+    expired: bool,
+    exists: bool,
+    is_file: bool,
+}
+
+fn message_attachments(
+    m: &MessageInfo,
+    image_proto: Option<images::Protocol>,
+) -> Vec<MessageAttachment> {
+    let Some(meta) = m
+        .meta
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+    else {
+        return Vec::new();
+    };
+    meta["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|attachment| {
+            let reference = attachment["reference"] == true;
+            let mime = attachment["mime"].as_str().map(str::to_string);
+            let path = attachment["path"].as_str().map(str::to_string);
+            let check_path = !reference
+                || (image_proto.is_some()
+                    && mime
+                        .as_deref()
+                        .is_some_and(formless_core::daemon::is_raster_image));
+            let file = check_path
+                .then_some(path.as_deref())
+                .flatten()
+                .and_then(|path| std::fs::metadata(path).ok());
+            MessageAttachment {
+                name: attachment["name"].as_str().map(str::to_string),
+                mime,
+                path,
+                reference,
+                expired: attachment["expired"] == true,
+                exists: file.is_some(),
+                is_file: file.as_ref().is_some_and(|metadata| metadata.is_file()),
+            }
+        })
+        .collect()
+}
+
+fn attachment_file_states(
+    m: &MessageInfo,
+    image_proto: Option<images::Protocol>,
+) -> Vec<AttachmentFileState> {
+    let Some(meta) = m
+        .meta
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+    else {
+        return Vec::new();
+    };
+    meta["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|attachment| {
+            let reference = attachment["reference"] == true;
+            let raster = attachment["mime"]
+                .as_str()
+                .is_some_and(formless_core::daemon::is_raster_image);
+            if reference && (image_proto.is_none() || !raster) {
+                return None;
+            }
+            let path = attachment["path"].as_str()?;
+            let file = std::fs::metadata(path).ok();
+            Some(AttachmentFileState {
+                exists: file.is_some(),
+                is_file: file.as_ref().is_some_and(|metadata| metadata.is_file()),
+            })
+        })
+        .collect()
+}
+
 /// Fenced code blocks in Markdown text, in order (fence lines dropped).
 /// Image attachments of a message that this machine can read: (name,
 /// path).
+#[cfg(test)]
 fn image_attachments(m: &MessageInfo) -> Vec<(String, String)> {
     let Some(meta) = m
         .meta
@@ -15581,6 +15685,7 @@ fn image_attachments(m: &MessageInfo) -> Vec<(String, String)> {
 
 /// Attachments of a message whose stored copy retention has removed:
 /// shown by name as expired rather than silently missing (#858).
+#[cfg(test)]
 fn expired_attachments(m: &MessageInfo) -> Vec<String> {
     let Some(meta) = m
         .meta
@@ -17327,6 +17432,12 @@ fn tool_call_block(
     out
 }
 
+#[derive(Clone)]
+struct TimestampHeader {
+    line: usize,
+    message: usize,
+}
+
 /// The chat as drawn: its lines, the focused item's line, where each
 /// user message starts (for jumping between them), and the rows reserved
 /// for image thumbnails (first line, file).
@@ -17341,6 +17452,7 @@ struct ChatRender {
     image_lines: Vec<(usize, String)>,
     /// Persisted tool calls' header lines, for clicks.
     call_lines: Vec<(usize, String)>,
+    timestamp_headers: Vec<TimestampHeader>,
 }
 
 #[derive(PartialEq, Eq)]
@@ -17365,6 +17477,7 @@ struct MessageLayout {
     end_line: usize,
     group_after: Option<String>,
     day_after: Option<chrono::NaiveDate>,
+    attachment_files: Vec<AttachmentFileState>,
 }
 
 #[derive(Default)]
@@ -17409,6 +17522,9 @@ impl ChatIndex {
         for (line, _) in &mut part.call_lines {
             offset_line(line);
         }
+        for header in &mut part.timestamp_headers {
+            offset_line(&mut header.line);
+        }
         for link in &mut part.markdown_links {
             link.row += line_offset;
         }
@@ -17428,6 +17544,7 @@ impl ChatIndex {
         self.render.user_lines.extend(part.user_lines);
         self.render.image_lines.extend(part.image_lines);
         self.render.call_lines.extend(part.call_lines);
+        self.render.timestamp_headers.extend(part.timestamp_headers);
     }
 
     fn truncate_from(&mut self, message: usize) -> (Option<String>, Option<chrono::NaiveDate>) {
@@ -17452,6 +17569,9 @@ impl ChatIndex {
         self.render
             .call_lines
             .retain(|(line, _)| *line < start_line);
+        self.render
+            .timestamp_headers
+            .retain(|header| header.line < start_line);
         if self
             .render
             .focus_line
@@ -17518,7 +17638,7 @@ impl ChatIndex {
         dirty
     }
 
-    fn rebuild(&mut self, app: &App, key: ChatRenderKey) {
+    fn rebuild(&mut self, app: &App, key: ChatRenderKey, now: chrono::DateTime<chrono::Utc>) {
         self.reset();
         self.key = Some(key);
         self.interaction = Some(chat_interaction_key(app));
@@ -17530,6 +17650,7 @@ impl ChatIndex {
         }
         self.message_builds = self.message_builds.saturating_add(app.messages.len());
         let data = MessageRenderData {
+            now,
             results: &self.results,
             called: &self.called,
             calls_by_message: &self.calls_by_message,
@@ -17598,10 +17719,148 @@ impl ChatIndex {
         dirty
     }
 
+    fn visible_line_range(&self, scroll_top: usize, height: usize) -> std::ops::Range<usize> {
+        let first = self
+            .line_rows
+            .partition_point(|&row| row <= scroll_top)
+            .saturating_sub(1);
+        let end = self
+            .line_rows
+            .partition_point(|&row| row < scroll_top.saturating_add(height));
+        first..end
+    }
+
+    fn visible_attachment_change(
+        &self,
+        app: &App,
+        scroll_top: usize,
+        height: usize,
+    ) -> Option<usize> {
+        let visible = self.visible_line_range(scroll_top, height);
+        let first_message = self
+            .layouts
+            .partition_point(|layout| layout.end_line <= visible.start);
+        let end_message = self
+            .layouts
+            .partition_point(|layout| layout.start_line < visible.end);
+        self.layouts
+            .iter()
+            .enumerate()
+            .take(end_message)
+            .skip(first_message)
+            .find_map(|(index, layout)| {
+                (app.messages.get(index).is_some_and(|message| {
+                    attachment_file_states(message, app.image_proto) != layout.attachment_files
+                }))
+                .then_some(index)
+            })
+    }
+
+    fn refresh_visible_timestamps_at(
+        &mut self,
+        app: &App,
+        scroll_top: usize,
+        height: usize,
+        width: usize,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> isize {
+        if !app.show_timestamps {
+            return 0;
+        }
+        let mut scroll_adjustment = 0isize;
+        let mut row_layout_changed = false;
+        loop {
+            let visible_top = if scroll_adjustment >= 0 {
+                scroll_top.saturating_add(scroll_adjustment as usize)
+            } else {
+                scroll_top.saturating_sub(scroll_adjustment.unsigned_abs())
+            };
+            let visible = self.visible_line_range(visible_top, height);
+            let first_header = self
+                .render
+                .timestamp_headers
+                .partition_point(|header| header.line < visible.start);
+            let end_header = self
+                .render
+                .timestamp_headers
+                .partition_point(|header| header.line < visible.end);
+            let headers = self.render.timestamp_headers[first_header..end_header].to_vec();
+            let mut changed = false;
+            for header in headers {
+                let Some(message) = app.messages.get(header.message) else {
+                    continue;
+                };
+                let updated = chat_header_at(
+                    app,
+                    &message.role,
+                    message.generated_by.as_deref(),
+                    Some(&message.created_at),
+                    now.clone(),
+                );
+                if self
+                    .render
+                    .lines
+                    .get(header.line)
+                    .is_some_and(|line| *line == updated)
+                {
+                    continue;
+                }
+                let Some(old_row) = self.line_rows.get(header.line).copied() else {
+                    continue;
+                };
+                let old_end = self
+                    .line_rows
+                    .get(header.line + 1)
+                    .copied()
+                    .unwrap_or(self.total_rows);
+                let old_height = old_end.saturating_sub(old_row);
+                let new_height = wrapped_line_rows(std::slice::from_ref(&updated), width as u16).1;
+                self.render.lines[header.line] = updated;
+                changed = true;
+                let delta = new_height as isize - old_height as isize;
+                if delta == 0 {
+                    continue;
+                }
+                let adjusted_top = if scroll_adjustment >= 0 {
+                    scroll_top.saturating_add(scroll_adjustment as usize)
+                } else {
+                    scroll_top.saturating_sub(scroll_adjustment.unsigned_abs())
+                };
+                if old_row < adjusted_top {
+                    scroll_adjustment = scroll_adjustment.saturating_add(delta);
+                }
+                for row in self.line_rows.iter_mut().skip(header.line + 1) {
+                    if delta > 0 {
+                        *row = row.saturating_add(delta as usize);
+                    } else {
+                        *row = row.saturating_sub(delta.unsigned_abs());
+                    }
+                }
+                if delta > 0 {
+                    self.total_rows = self.total_rows.saturating_add(delta as usize);
+                } else {
+                    self.total_rows = self.total_rows.saturating_sub(delta.unsigned_abs());
+                }
+                row_layout_changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        if row_layout_changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        scroll_adjustment
+    }
+
     fn sync(&mut self, app: &App, width: usize) {
+        self.sync_at(app, width, chrono::Utc::now());
+    }
+
+    fn sync_at(&mut self, app: &App, width: usize, now: chrono::DateTime<chrono::Utc>) {
         let key = chat_render_key(app, width);
         if self.key.as_ref() != Some(&key) || self.message_count > app.messages.len() {
-            self.rebuild(app, key);
+            self.rebuild(app, key, now);
             return;
         }
         let first_new = self.message_count;
@@ -17612,6 +17871,17 @@ impl ChatIndex {
         if dirty == app.messages.len() && first_new == app.messages.len() {
             return;
         }
+        self.render_from(app, width, dirty, now);
+    }
+
+    fn render_from(
+        &mut self,
+        app: &App,
+        width: usize,
+        dirty: usize,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let first_new = self.message_count;
         let (group, day) = if dirty < first_new {
             self.truncate_from(dirty)
         } else {
@@ -17621,6 +17891,7 @@ impl ChatIndex {
             .message_builds
             .saturating_add(app.messages.len().saturating_sub(dirty));
         let data = MessageRenderData {
+            now,
             results: &self.results,
             called: &self.called,
             calls_by_message: &self.calls_by_message,
@@ -17663,6 +17934,7 @@ fn chat_interaction_key(app: &App) -> ChatInteractionKey {
 }
 
 struct MessageRenderData<'a> {
+    now: chrono::DateTime<chrono::Utc>,
     results: &'a HashMap<String, usize>,
     called: &'a HashSet<String>,
     calls_by_message: &'a [Vec<(String, String, String)>],
@@ -17688,7 +17960,9 @@ fn render_message_range(
     let mut layouts = Vec::with_capacity(end.saturating_sub(start));
     let focus_actions = app.chat_focus_actions_available();
     let open_group = |lines: &mut Vec<Line<'static>>,
+                      timestamp_headers: &mut Vec<TimestampHeader>,
                       group: &mut Option<String>,
+                      message: usize,
                       role: &str,
                       generated_by: Option<&str>,
                       when: Option<&str>| {
@@ -17699,13 +17973,24 @@ fn render_message_range(
             if group.is_some() {
                 lines.push(Line::raw(""));
             }
-            lines.push(chat_header(app, role, generated_by, when));
+            let line = lines.len();
+            lines.push(chat_header_at(
+                app,
+                role,
+                generated_by,
+                when,
+                data.now.clone(),
+            ));
+            if app.show_timestamps {
+                timestamp_headers.push(TimestampHeader { line, message });
+            }
             *group = Some(key);
         }
     };
 
     for (mi, message) in app.messages.iter().enumerate().take(end).skip(start) {
         let message_start = render.lines.len();
+        let mut attachment_files = Vec::new();
         let when = Some(message.created_at.as_str());
         if let Some(current_day) =
             ui::local_day(&message.created_at).filter(|_| app.show_timestamps)
@@ -17728,7 +18013,9 @@ fn render_message_range(
                 }
                 open_group(
                     &mut render.lines,
+                    &mut render.timestamp_headers,
                     &mut group,
+                    mi,
                     "user",
                     message.generated_by.as_deref(),
                     when,
@@ -17769,19 +18056,58 @@ fn render_message_range(
                             .push(mention_line(&truncate_chars(line, 2000), app.color));
                     }
                 }
-                for name in expired_attachments(message) {
-                    render.lines.push(Line::styled(
-                        format!("  📎 {name} · expired (removed by artifact retention)"),
-                        ui::dim(app.color),
-                    ));
+                let attachments = message_attachments(message, app.image_proto);
+                attachment_files = attachments
+                    .iter()
+                    .filter(|attachment| {
+                        !attachment.reference
+                            || (app.image_proto.is_some()
+                                && attachment
+                                    .mime
+                                    .as_deref()
+                                    .is_some_and(formless_core::daemon::is_raster_image))
+                    })
+                    .filter_map(|attachment| {
+                        attachment.path.as_ref().map(|_| AttachmentFileState {
+                            exists: attachment.exists,
+                            is_file: attachment.is_file,
+                        })
+                    })
+                    .collect();
+                for attachment in &attachments {
+                    if !attachment.reference
+                        && (attachment.expired || (attachment.path.is_some() && !attachment.exists))
+                    {
+                        render.lines.push(Line::styled(
+                            format!(
+                                "  📎 {} · expired (removed by artifact retention)",
+                                attachment.name.as_deref().unwrap_or("attachment")
+                            ),
+                            ui::dim(app.color),
+                        ));
+                    }
                 }
                 if let Some(proto) = app.image_proto {
-                    for (name, path) in image_attachments(message) {
-                        if images::drawable(proto, &path) {
+                    for attachment in &attachments {
+                        if !attachment
+                            .mime
+                            .as_deref()
+                            .is_some_and(formless_core::daemon::is_raster_image)
+                            || !attachment.is_file
+                        {
+                            continue;
+                        }
+                        let Some(path) = attachment.path.as_deref() else {
+                            continue;
+                        };
+                        let name = attachment.name.as_deref().unwrap_or("image");
+                        if images::drawable(proto, path) {
                             render
                                 .lines
                                 .push(Line::styled(format!("  🖼 {name}"), ui::dim(app.color)));
-                            render.image_lines.push((render.lines.len(), path));
+                            render
+                                .image_lines
+                                .push((render.lines.len(), path.to_string()));
                             render
                                 .lines
                                 .extend((0..images::ROWS).map(|_| Line::raw("")));
@@ -17815,14 +18141,31 @@ fn render_message_range(
                         end_line: render.lines.len(),
                         group_after: group.clone(),
                         day_after: day,
+                        attachment_files: Vec::new(),
                     });
                     continue;
                 }
-                open_group(&mut render.lines, &mut group, "assistant", None, when);
+                open_group(
+                    &mut render.lines,
+                    &mut render.timestamp_headers,
+                    &mut group,
+                    mi,
+                    "assistant",
+                    None,
+                    when,
+                );
                 render.lines.push(tool_result_line(message, app.color));
             }
             "system-note" => {
-                open_group(&mut render.lines, &mut group, "system-note", None, when);
+                open_group(
+                    &mut render.lines,
+                    &mut render.timestamp_headers,
+                    &mut group,
+                    mi,
+                    "system-note",
+                    None,
+                    when,
+                );
                 for line in message.content.lines() {
                     render.lines.push(Line::styled(
                         format!("  {line}"),
@@ -17831,7 +18174,15 @@ fn render_message_range(
                 }
             }
             _ => {
-                open_group(&mut render.lines, &mut group, "assistant", None, when);
+                open_group(
+                    &mut render.lines,
+                    &mut render.timestamp_headers,
+                    &mut group,
+                    mi,
+                    "assistant",
+                    None,
+                    when,
+                );
                 if let Some(via) = served_by(message) {
                     render
                         .lines
@@ -17898,6 +18249,7 @@ fn render_message_range(
             end_line: render.lines.len(),
             group_after: group.clone(),
             day_after: day,
+            attachment_files,
         });
     }
     (render, group, day, layouts)
@@ -18334,6 +18686,7 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
         user_lines,
         image_lines,
         call_lines,
+        timestamp_headers: Vec::new(),
     }
 }
 
@@ -18365,11 +18718,35 @@ fn search_jump_line(
     (call_line, call_line.is_some())
 }
 
+fn refresh_timestamp_headers(
+    app: &App,
+    render: &mut ChatRender,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    if !app.show_timestamps {
+        return;
+    }
+    for header in &render.timestamp_headers {
+        if let Some(line) = render.lines.get_mut(header.line) {
+            if let Some(message) = app.messages.get(header.message) {
+                *line = chat_header_at(
+                    app,
+                    &message.role,
+                    message.generated_by.as_deref(),
+                    Some(&message.created_at),
+                    now.clone(),
+                );
+            }
+        }
+    }
+}
+
 fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
     let (mut render, group) = {
         let mut index = app.chat_index.borrow_mut();
         index.sync(app, width);
         let mut render = index.render.clone();
+        refresh_timestamp_headers(app, &mut render, chrono::Utc::now());
         let target = app
             .search_jump
             .as_ref()
@@ -18687,6 +19064,29 @@ fn draw_chat_fast(
 ) -> Option<keys::ChatFocus> {
     let mut index = app.chat_index.borrow_mut();
     index.sync(app, usize::from(width));
+    let initial_top = app
+        .chat_scroll_top
+        .unwrap_or_else(|| index.total_rows.saturating_sub(height));
+    if let Some(dirty) = index.visible_attachment_change(app, initial_top, height) {
+        index.render_from(app, usize::from(width), dirty, chrono::Utc::now());
+    }
+    let timestamp_top = app
+        .chat_scroll_top
+        .unwrap_or_else(|| index.total_rows.saturating_sub(height));
+    let timestamp_scroll_adjustment = index.refresh_visible_timestamps_at(
+        app,
+        timestamp_top,
+        height,
+        usize::from(width),
+        chrono::Utc::now(),
+    );
+    if let Some(top) = app.chat_scroll_top.as_mut() {
+        if timestamp_scroll_adjustment >= 0 {
+            *top = top.saturating_add(timestamp_scroll_adjustment as usize);
+        } else {
+            *top = top.saturating_sub(timestamp_scroll_adjustment.unsigned_abs());
+        }
+    }
     if app.user_rows_generation != index.generation {
         app.user_rows.clear();
         app.user_rows_generation = index.generation;
@@ -19007,6 +19407,7 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus
         user_lines,
         image_lines,
         call_lines,
+        timestamp_headers: _,
     } = rendered;
     let focus = app
         .call_focus
@@ -25877,6 +26278,49 @@ mod tests {
     }
 
     #[test]
+    fn cached_timestamp_headers_refresh_only_when_visible() {
+        let mut app = test_app();
+        app.show_timestamps = true;
+        let created = chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let created_at = created.to_rfc3339();
+        app.messages = vec![msg("user", "first"), msg("assistant", "second")];
+        for message in &mut app.messages {
+            message.created_at.clone_from(&created_at);
+        }
+
+        let before = created + chrono::Duration::seconds(45);
+        let after = created + chrono::Duration::seconds(63);
+        let mut index = ChatIndex::default();
+        index.sync_at(&app, 80, before);
+        assert_eq!(index.render.timestamp_headers.len(), 2);
+        let header_text = |index: &ChatIndex, n: usize| {
+            index.render.lines[index.render.timestamp_headers[n].line]
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        };
+        assert!(header_text(&index, 0).contains("now"));
+        assert!(header_text(&index, 1).contains("now"));
+        let builds = index.message_builds;
+
+        assert_eq!(
+            index.refresh_visible_timestamps_at(&app, 0, 1, 80, after.clone()),
+            0
+        );
+        assert!(header_text(&index, 0).contains("1m"));
+        assert!(header_text(&index, 1).contains("now"));
+        assert_eq!(index.message_builds, builds);
+
+        let second_row = index.line_rows[index.render.timestamp_headers[1].line];
+        index.refresh_visible_timestamps_at(&app, second_row, 1, 80, after);
+        assert!(header_text(&index, 1).contains("1m"));
+        assert_eq!(index.message_builds, builds);
+    }
+
+    #[test]
     fn long_transcript_streaming_frame_measurement() {
         for history_size in [1_000, 5_000, 10_000] {
             let app_with_history = || {
@@ -29223,6 +29667,7 @@ mod tests {
             end_line: 21,
             group_after: None,
             day_after: None,
+            attachment_files: Vec::new(),
         }];
         let call_lines = vec![(4, "first-call".to_owned()), (18, "later-call".to_owned())];
         assert_eq!(
@@ -31202,6 +31647,64 @@ mod tests {
             render(&mut app, 100, 12);
             assert!(app.image_placed.is_empty());
         }
+    }
+
+    #[test]
+    fn cached_attachment_expiry_updates_on_same_session_redraw() {
+        let mut app = test_app();
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        let png = app.paths.data_dir.join("retention-redraw.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 30, 30, 128]))
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        app.image_proto = Some(images::Protocol::Kitty);
+        app.messages = (0..64)
+            .map(|seq| {
+                let mut message = msg("assistant", "A prior response.");
+                message.seq = seq;
+                message
+            })
+            .collect();
+        let mut user = msg("user", "What's in this image?");
+        user.seq = 64;
+        user.meta = Some(
+            serde_json::json!({"attachments": [
+                {"name": "retention-redraw.png", "mime": "image/png", "path": png.to_string_lossy()}
+            ]})
+            .to_string(),
+        );
+        app.messages.push(user);
+
+        let before = render(&mut app, 100, 40);
+        assert!(before.contains("🖼 retention-redraw.png"), "{before}");
+        assert_eq!(app.image_placed.len(), 1);
+        let mut before_paint = Vec::new();
+        paint_inline_images(&mut app, &mut before_paint, true);
+        assert!(String::from_utf8(before_paint)
+            .unwrap()
+            .contains("\x1b_Ga=T"));
+        let before_rows = app.chat_line_count;
+        let before_builds = app.chat_index.borrow().message_builds;
+
+        std::fs::remove_file(&png).unwrap();
+        let after = render(&mut app, 100, 40);
+        assert!(after.contains("retention-redraw.png · expired"), "{after}");
+        assert!(!after.contains("🖼 retention-redraw.png"), "{after}");
+        assert!(app.image_placed.is_empty());
+        let mut after_paint = Vec::new();
+        paint_inline_images(&mut app, &mut after_paint, true);
+        let after_paint = String::from_utf8(after_paint).unwrap();
+        assert!(after_paint.contains("\x1b_Ga=d,d=a,q=2\x1b\\"));
+        assert!(!after_paint.contains("\x1b_Ga=T"));
+        assert_eq!(app.chat_line_count, before_rows - images::ROWS as usize);
+        assert_eq!(
+            app.chat_index.borrow().message_builds,
+            before_builds + 1,
+            "only the changed last message should be rendered again"
+        );
+
+        render(&mut app, 100, 40);
+        assert_eq!(app.chat_index.borrow().message_builds, before_builds + 1);
     }
 
     #[test]
