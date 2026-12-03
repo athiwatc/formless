@@ -6026,7 +6026,9 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
                             .join("; ")
                     ));
                 }
-                if s["has_scripts"] == true {
+                if s["script_classification_error"].is_string() {
+                    desc.push_str(" [executable-content classification unavailable]");
+                } else if s["has_scripts"] == true {
                     desc.push_str(" [executable content]");
                 }
                 if s["author"] == "auto" {

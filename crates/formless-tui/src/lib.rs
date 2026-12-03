@@ -4781,7 +4781,9 @@ impl App {
                                     s.loads,
                                     skill_success(&s),
                                     truncate_chars(&s.description, 70),
-                                    if s.has_scripts {
+                                    if s.script_classification_error.is_some() {
+                                        " · executable-content classification unavailable"
+                                    } else if s.has_scripts {
                                         " · executable content"
                                     } else {
                                         ""

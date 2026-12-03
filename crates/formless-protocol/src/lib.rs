@@ -2427,6 +2427,9 @@ pub struct SkillInfo {
     /// Bundled files flagged as executable or script-like, with the reason.
     #[serde(default)]
     pub script_flags: Vec<SkillScriptFlag>,
+    /// Why executable-content classification could not be completed.
+    #[serde(default)]
+    pub script_classification_error: Option<String>,
     pub retired: bool,
     /// Times a Session loaded it.
     pub loads: i64,

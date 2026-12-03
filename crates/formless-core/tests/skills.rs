@@ -711,6 +711,14 @@ async fn skills_are_managed_through_the_daemon() {
     let list = daemon.handle(Request::ListSkills).await.unwrap();
     assert_eq!(list[0]["enabled"], true);
     assert_eq!(list[0]["script_flags"], info["script_flags"]);
+    std::fs::remove_dir_all(paths.data_dir.join("skills/note-taker/v1")).unwrap();
+    let list_without_files = daemon.handle(Request::ListSkills).await.unwrap();
+    assert_eq!(list_without_files.as_array().unwrap().len(), 1);
+    assert_eq!(list_without_files[0]["has_scripts"], true);
+    assert!(list_without_files[0]["script_classification_error"]
+        .as_str()
+        .unwrap()
+        .contains("classification is unavailable"));
     daemon
         .handle(Request::RemoveSkill {
             name: "note-taker".into(),

@@ -4011,10 +4011,25 @@ impl Daemon {
             Request::ListSkills => {
                 let mut skills = self.with_reader(|st| st.list_skills())?;
                 for skill in &mut skills {
-                    let dir = self.with_reader(|st| crate::skills::current_dir(st, &skill.name))?;
-                    let files = crate::skills::files(&dir)?;
-                    skill.script_flags = crate::skills::script_flags(&dir, &files)?;
-                    skill.has_scripts = !skill.script_flags.is_empty();
+                    let classification = self.with_reader(|st| {
+                        let dir = crate::skills::current_dir(st, &skill.name)?;
+                        let files = crate::skills::files(&dir)?;
+                        crate::skills::script_flags(&dir, &files)
+                    });
+                    match classification {
+                        Ok(flags) => {
+                            skill.has_scripts = !flags.is_empty();
+                            skill.script_flags = flags;
+                            skill.script_classification_error = None;
+                        }
+                        Err(_) => {
+                            skill.script_flags.clear();
+                            skill.script_classification_error = Some(
+                                "Could not inspect installed Skill files; executable-content classification is unavailable."
+                                    .into(),
+                            );
+                        }
+                    }
                 }
                 Ok(serde_json::to_value(skills)?)
             }
