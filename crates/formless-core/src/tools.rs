@@ -2020,14 +2020,84 @@ fn complete_object_hint(
         return hint;
     };
     let hint = Value::Object(fields.clone());
-    let Ok(validator) = compile_schema(schema) else {
-        return hint;
-    };
-    if validate_against(&validator, &hint).is_ok() {
+    if validate_schema_fragment_in_root(schema, root, &hint) != Some(false) {
         return hint;
     }
     fill_required_object_fields(schema, root, &mut fields, active_refs, work, depth + 1);
     Value::Object(fields)
+}
+
+fn validate_schema_fragment_in_root(schema: &Value, root: &Value, value: &Value) -> Option<bool> {
+    let pointer = schema_pointer(root, schema)?;
+    let root_uri = "urn:formless:tool-smoke-root";
+    let registry = jsonschema::Registry::new()
+        .add(root_uri, jsonschema::Resource::from_contents(root.clone()))
+        .ok()?
+        .prepare()
+        .ok()?;
+    let reference = format!("{root_uri}#{}", encode_pointer_fragment(&pointer));
+    let probe_schema = json!({"$ref": reference});
+    let validator = jsonschema::options()
+        .with_registry(&registry)
+        .build(&probe_schema)
+        .ok()?;
+    Some(validate_against(&validator, value).is_ok())
+}
+
+fn schema_pointer(root: &Value, schema: &Value) -> Option<String> {
+    fn find(current: &Value, target: &Value, parts: &mut Vec<String>, depth: usize) -> bool {
+        if std::ptr::eq(current, target) {
+            return true;
+        }
+        if depth >= MAX_SKELETON_DEPTH {
+            return false;
+        }
+        match current {
+            Value::Array(values) => {
+                for (index, value) in values.iter().enumerate() {
+                    parts.push(index.to_string());
+                    if find(value, target, parts, depth + 1) {
+                        return true;
+                    }
+                    parts.pop();
+                }
+            }
+            Value::Object(values) => {
+                for (key, value) in values {
+                    parts.push(key.replace('~', "~0").replace('/', "~1"));
+                    if find(value, target, parts, depth + 1) {
+                        return true;
+                    }
+                    parts.pop();
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    let mut parts = Vec::new();
+    if find(root, schema, &mut parts, 0) {
+        if parts.is_empty() {
+            Some(String::new())
+        } else {
+            Some(format!("/{}", parts.join("/")))
+        }
+    } else {
+        None
+    }
+}
+
+fn encode_pointer_fragment(pointer: &str) -> String {
+    let mut fragment = String::with_capacity(pointer.len());
+    for byte in pointer.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            fragment.push(char::from(byte));
+        } else {
+            fragment.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    fragment
 }
 
 fn fill_required_object_fields(
@@ -2722,6 +2792,35 @@ mod skeleton_tests {
         let input = smoke_input(&schema).unwrap();
         assert_eq!(input["defaulted"], json!({"a": 1, "b": "required"}));
         assert_eq!(input["sampled"], json!({"a": 2, "b": 3}));
+    }
+
+    #[test]
+    fn object_hints_fill_missing_required_fields_through_root_local_refs() {
+        let schema = json!({
+            "type": "object",
+            "required": ["nested"],
+            "properties": {
+                "nested": {
+                    "$ref": "#/$defs/payload",
+                    "default": {"name": "kept"}
+                }
+            },
+            "$defs": {
+                "payload": {
+                    "type": "object",
+                    "required": ["name", "count"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "count": {"type": "integer", "default": 7}
+                    }
+                }
+            }
+        });
+
+        assert_eq!(
+            smoke_input(&schema).unwrap(),
+            json!({"nested": {"name": "kept", "count": 7}})
+        );
     }
 
     #[test]
