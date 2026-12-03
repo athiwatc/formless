@@ -212,12 +212,12 @@ async fn scripts_ask_approval_for_their_uses_before_running() {
     cfg.security.secure = true;
     let (paths, store, session, daemon) = setup(&env, "approve", cfg);
     seed(&store, "pinger", "function run(){ return 1; }", &["net"]);
-    // No client is attached to answer, so the approval fails closed and
-    // nothing runs: not even the Tool that needs no approval.
+    // No client is attached to answer, so the approval fails closed and no
+    // nested Tool runs, including the one that needs no approval.
     let out = script(
         &daemon,
         &session,
-        json!({"code": "await tools.slow_double({n: 1});\nreturn await tools.pinger({});", "uses": ["slow_double", "pinger"]}),
+        json!({"code": "await tools.slow_double({n: 1});\nreturn await tools.pinger({});", "uses": ["slow_double", "pinger"], "input": {"api_token": "approval-secret-probe"}}),
     )
     .await;
     assert!(
@@ -225,10 +225,37 @@ async fn scripts_ask_approval_for_their_uses_before_running() {
         "{out}"
     );
     let db = rusqlite::Connection::open(paths.db_file()).unwrap();
-    let n: i64 = db
-        .query_row("SELECT count(*) FROM invocations", [], |r| r.get(0))
+    let wrappers: i64 = db
+        .query_row(
+            "SELECT count(*) FROM invocations WHERE tool_id='builtin:run_script' AND status='failure'",
+            [],
+            |r| r.get(0),
+        )
         .unwrap();
-    assert_eq!(n, 0);
+    let children: i64 = db
+        .query_row(
+            "SELECT count(*) FROM invocations WHERE tool_id<>'builtin:run_script'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let scripts: i64 = db
+        .query_row("SELECT count(*) FROM scripts", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(wrappers, 1);
+    let wrapper_input: String = db
+        .query_row(
+            "SELECT input FROM invocations WHERE tool_id='builtin:run_script' AND status='failure'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&wrapper_input).unwrap()["input"]["api_token"],
+        "[redacted]"
+    );
+    assert_eq!(children, 0);
+    assert_eq!(scripts, 0);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -314,36 +341,303 @@ async fn a_script_past_its_timeout_is_stopped() {
     assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }
 
-#[test]
-fn a_scripts_step_tokens_are_split_over_the_tools_it_called() {
-    let paths = temp_paths("tokens");
-    let store = Store::open(&paths.db_file()).unwrap();
-    let tool = seed(&store, "t", "function run(){ return 1; }", &[]);
+#[tokio::test(flavor = "multi_thread")]
+async fn a_mixed_step_attributes_a_script_share_to_its_real_children() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, store, session, daemon) = setup(&env, "tokens-mixed", Config::default());
+    let tool_id = store.get_tool_by_name("slow_double").unwrap().unwrap().0.id;
     let since = chrono::Utc::now().to_rfc3339();
-    let direct = store
-        .start_invocation(&tool, 1, None, Some("r"), None, "{}")
+    let direct = daemon
+        .call_tool_direct(&session, "slow_double", json!({"n": 2}))
+        .await;
+    assert_eq!(serde_json::from_str::<Value>(&direct).unwrap(), json!(4));
+    let output = script(
+        &daemon,
+        &session,
+        json!({
+            "code": "return await Promise.all([tools.slow_double({n: 3}), tools.slow_double({n: 4})]);",
+            "uses": ["slow_double"]
+        }),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap()["result"],
+        json!([6, 8])
+    );
+
+    store
+        .record_usage(
+            &session,
+            "direct",
+            "m",
+            &formless_core::provider::Usage {
+                prompt_tokens: 101,
+                ..Default::default()
+            },
+        )
         .unwrap();
-    let a = store
-        .start_invocation(&tool, 1, None, Some("r"), Some("script:s1"), "{}")
+    store
+        .attribute_step_tokens("direct", &since, 101, 2, 100)
         .unwrap();
-    let b = store
-        .start_invocation(&tool, 1, None, Some("r"), Some("script:s1"), "{}")
-        .unwrap();
-    let nested = store
-        .start_invocation(&tool, 1, None, Some("r"), Some(&a), "{}")
-        .unwrap();
-    // One step made two calls: a registry Tool and a run_script.
-    store.attribute_step_tokens("r", &since, 100, 2).unwrap();
+
     let db = rusqlite::Connection::open(paths.db_file()).unwrap();
-    let tokens = |id: &str| -> i64 {
-        db.query_row("SELECT tokens FROM invocations WHERE id=?1", [id], |r| {
+    let script_id: String = db
+        .query_row("SELECT id FROM scripts WHERE run_id='direct'", [], |r| {
             r.get(0)
         })
+        .unwrap();
+    let (wrapper_id, wrapper_tokens, wrapper_input): (String, i64, String) = db
+        .query_row(
+            "SELECT id,tokens,input FROM invocations WHERE id=?1 AND run_id='direct'",
+            [&script_id],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!(wrapper_id, script_id);
+    assert_eq!(wrapper_tokens, 0);
+    let wrapper_input: Value = serde_json::from_str(&wrapper_input).unwrap();
+    assert_eq!(wrapper_input["uses"], json!(["slow_double"]));
+    assert!(wrapper_input["code"].as_str().is_some());
+    let direct_tokens: i64 = db
+        .query_row(
+            "SELECT tokens FROM invocations WHERE tool_id=?1 AND run_id='direct' AND parent_id IS NULL",
+            [&tool_id],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(direct_tokens, 50);
+    let mut statement = db
+        .prepare("SELECT tokens FROM invocations WHERE run_id='direct' AND parent_id=?1 ORDER BY created_at,id")
+        .unwrap();
+    let children = statement
+        .query_map([format!("script:{wrapper_id}")], |r| r.get::<_, i64>(0))
         .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(children, vec![25, 25]);
+    let attributed: i64 = db
+        .query_row(
+            "SELECT COALESCE(SUM(tokens),0) FROM invocations WHERE run_id='direct'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let usage = store.run_usage("direct").unwrap();
+    assert_eq!(attributed, 100);
+    assert_eq!(
+        usage.prompt_tokens + usage.completion_tokens - attributed as u64,
+        1
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn script_only_step_splits_remainder_and_preserves_owned_tokens() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, store, session, daemon) = setup(&env, "tokens-script-only", Config::default());
+    let tool_id = store.get_tool_by_name("slow_double").unwrap().unwrap().0.id;
+    let since = chrono::Utc::now().to_rfc3339();
+    let output = script(
+        &daemon,
+        &session,
+        json!({
+            "code": "return await Promise.all([tools.slow_double({n: 3}), tools.slow_double({n: 4})]);",
+            "uses": ["slow_double"]
+        }),
+    )
+    .await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap()["result"],
+        json!([6, 8])
+    );
+
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    let script_id: String = db
+        .query_row("SELECT id FROM scripts WHERE run_id='direct'", [], |r| {
+            r.get(0)
+        })
+        .unwrap();
+    let parent_id = format!("script:{script_id}");
+    let mut statement = db
+        .prepare("SELECT id FROM invocations WHERE run_id='direct' AND parent_id=?1 ORDER BY created_at,id")
+        .unwrap();
+    let children = statement
+        .query_map([&parent_id], |r| r.get::<_, String>(0))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert_eq!(children.len(), 2);
+    let cross_run = store
+        .start_invocation(
+            &tool_id,
+            1,
+            Some(&session),
+            Some("other"),
+            Some(&parent_id),
+            "{}",
+        )
+        .unwrap();
+    store.add_invocation_tokens(&parent_id, 3).unwrap();
+    store
+        .add_invocation_model_use(&parent_id, 3, Some(0.01))
+        .unwrap();
+    store.add_invocation_tokens(&children[0], 5).unwrap();
+    store
+        .add_invocation_model_use(&children[0], 5, Some(0.02))
+        .unwrap();
+    store
+        .record_usage_from(
+            &session,
+            "direct",
+            "m",
+            &formless_core::provider::Usage {
+                prompt_tokens: 8,
+                ..Default::default()
+            },
+            "llm",
+        )
+        .unwrap();
+    store
+        .record_usage(
+            &session,
+            "direct",
+            "m",
+            &formless_core::provider::Usage {
+                prompt_tokens: 101,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .attribute_step_tokens("direct", &since, 101, 1, 100)
+        .unwrap();
+
+    let wrapper: (i64, i64) = db
+        .query_row(
+            "SELECT tokens,model_tokens FROM invocations WHERE id=?1",
+            [&script_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(wrapper, (3, 3));
+    let child_tokens = children
+        .iter()
+        .map(|id| {
+            db.query_row("SELECT tokens FROM invocations WHERE id=?1", [id], |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(child_tokens, vec![56, 50]);
+    assert_eq!(
+        db.query_row(
+            "SELECT tokens FROM invocations WHERE id=?1",
+            [&cross_run],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        0
+    );
+    let attributed: i64 = db
+        .query_row(
+            "SELECT COALESCE(SUM(tokens),0) FROM invocations WHERE run_id='direct'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    let usage = store.run_usage("direct").unwrap();
+    assert_eq!(
+        attributed as u64,
+        usage.prompt_tokens + usage.completion_tokens
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_empty_script_wrapper_keeps_its_share_without_becoming_replayable() {
+    let env = credential_env::EnvGuard::isolated();
+    let (paths, store, session, daemon) = setup(&env, "tokens-empty", Config::default());
+    let since = chrono::Utc::now().to_rfc3339();
+    let output = script(&daemon, &session, json!({"code": "return 1;", "uses": []})).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&output).unwrap()["result"],
+        json!(1)
+    );
+    let second_output = script(&daemon, &session, json!({"code": "return 2;", "uses": []})).await;
+    assert_eq!(
+        serde_json::from_str::<Value>(&second_output).unwrap()["result"],
+        json!(2)
+    );
+    store
+        .record_usage(
+            &session,
+            "direct",
+            "m",
+            &formless_core::provider::Usage {
+                prompt_tokens: 17,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    store
+        .attribute_step_tokens("direct", &since, 17, 2, 100)
+        .unwrap();
+
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    let wrappers: Vec<(String, String, i64, i64)> = {
+        let mut statement = db
+            .prepare(
+                "SELECT i.id,i.tool_id,i.tokens,i.retried FROM invocations i \
+                 JOIN scripts s ON s.id=i.id WHERE i.run_id='direct' ORDER BY i.created_at,i.id",
+            )
+            .unwrap();
+        statement
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap()
     };
-    assert_eq!(tokens(&direct), 50);
-    assert_eq!((tokens(&a), tokens(&b)), (25, 25));
-    assert_eq!(tokens(&nested), 0);
+    assert_eq!(wrappers.len(), 2);
+    assert!(wrappers.iter().all(|(_, tool_id, tokens, retried)| {
+        tool_id == "builtin:run_script" && *tokens == 8 && *retried == 0
+    }));
+    let tool_id = wrappers[0].1.clone();
+    let attributed: i64 = db
+        .query_row(
+            "SELECT COALESCE(SUM(tokens),0) FROM invocations WHERE run_id='direct'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(attributed, 16);
+    assert_eq!(
+        store.run_usage("direct").unwrap().prompt_tokens - attributed as u64,
+        1
+    );
+    let recorded_calls = store.run_invocations("direct").unwrap();
+    assert!(recorded_calls.is_empty());
+    let recap_calls = store.run_calls("direct").unwrap();
+    assert_eq!(
+        recap_calls.iter().find(|(name, _, _)| name == "run_script"),
+        Some(&("run_script".to_string(), 2, 0))
+    );
+    assert!(store
+        .list_tool_summaries(true)
+        .unwrap()
+        .iter()
+        .all(|tool| tool.id != tool_id));
+    assert!(store.get_tool_current(&tool_id).unwrap().is_none());
+    assert!(store.get_tool_by_name("run_script").unwrap().is_none());
+    let definitions = formless_core::tools::tool_definitions(&store, Some(&session), 20).unwrap();
+    assert_eq!(
+        definitions
+            .iter()
+            .filter(|definition| definition["function"]["name"] == "run_script")
+            .count(),
+        1
+    );
+    assert!(store.replay_set(&tool_id).unwrap().is_empty());
+    store.enqueue_optimise(&tool_id).unwrap();
+    assert!(!store.optimise_queue().unwrap().contains(&tool_id));
 }
 
 /// Division must not erase which local Tool a script calls from recurrence.

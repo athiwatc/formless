@@ -258,6 +258,7 @@ async fn cwd_change_during_approval_keeps_prompt_and_dispatch_on_prepared_scope(
                     &Arc::new(AtomicBool::new(false)),
                     &cancel,
                     &denied,
+                    None,
                     0,
                 )
                 .await;

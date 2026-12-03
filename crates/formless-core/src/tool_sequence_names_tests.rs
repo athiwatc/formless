@@ -69,6 +69,34 @@ fn tool_sequence_names_preserve_order_duplicates_and_full_equality() {
 }
 
 #[test]
+fn internal_script_wrappers_are_not_skill_sequence_candidates() {
+    let store = Store::open_in_memory().unwrap();
+    let current = store.create_session(None).unwrap();
+    let other = store.create_session(None).unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO tools(id,name,name_lower,created_at,updated_at) \
+             VALUES(?1,'run_script','run_script','fixture','fixture')",
+            [RUN_SCRIPT_WRAPPER_TOOL_ID],
+        )
+        .unwrap();
+    run(
+        &store,
+        &other.id,
+        "wrapper-only",
+        "001",
+        &[RUN_SCRIPT_WRAPPER_TOOL_ID],
+    );
+
+    assert!(store.run_invocations("wrapper-only").unwrap().is_empty());
+    assert!(store.run_tool_names("wrapper-only").unwrap().is_empty());
+    assert!(!store
+        .tool_sequence_seen_elsewhere(&current.id, &[])
+        .unwrap());
+}
+
+#[test]
 fn tool_sequence_candidates_keep_the_newest_500_eligible_runs() {
     let store = Store::open_in_memory().unwrap();
     let current = store.create_session(None).unwrap();
