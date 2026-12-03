@@ -691,7 +691,7 @@ fn print_pairing_qr(url: &str) {
 enum RelayAction {
     /// Enable the relay (generates a pairing secret on first use) and print the browser URL
     Enable {
-        /// Relay websocket base URL (default: relay.url from config.toml)
+        /// Relay websocket origin (preflighted before saving; default: relay.url from config.toml)
         #[arg(long)]
         url: Option<String>,
         /// Generate a fresh pairing secret (invalidates old browser links)
@@ -3169,9 +3169,26 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
         delete_relay_secret, ensure_relay_secret, generate_relay_secret, load_relay_secret,
         save_relay_secret,
     };
+    use formless_core::relay_preflight::{preflight_relay, PushStatus};
     let mut cfg = Config::load(&paths)?;
     match action {
         RelayAction::Enable { url, rotate } => {
+            let requested_url = url.map(|url| url.trim_end_matches('/').to_string());
+            // A self-hosted relay.url stays unless --url replaces it (#897).
+            if let Some(url) = &requested_url {
+                cfg.relay.url = url.clone();
+            }
+            cfg.relay.check().map_err(|e| usage(format!("{e:#}")))?;
+            let preflight = requested_url
+                .as_deref()
+                .map(preflight_relay)
+                .transpose()
+                .map_err(|e| usage(format!("relay preflight failed: {e:#}")))?;
+            if let Some(url) = requested_url {
+                cfg = Config::load(&paths)?;
+                cfg.relay.url = url;
+                cfg.relay.check().map_err(|e| usage(format!("{e:#}")))?;
+            }
             let secret = if rotate {
                 let s = generate_relay_secret();
                 save_relay_secret(&paths, &s)?;
@@ -3180,13 +3197,15 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
                 ensure_relay_secret(&paths)?
             };
             cfg.relay.enabled = true;
-            // A self-hosted relay.url stays unless --url replaces it (#897).
-            if let Some(url) = url {
-                cfg.relay.url = url.trim_end_matches('/').to_string();
-            }
-            cfg.relay.check().map_err(|e| usage(format!("{e:#}")))?;
             cfg.save(&paths)?;
             println!("relay:      enabled ({})", cfg.relay.url);
+            if let Some(preflight) = preflight {
+                if preflight.push == PushStatus::Ready {
+                    println!("push:       ready");
+                } else {
+                    eprintln!("warning: relay push notifications are {}; configure VAPID keys if desired (see relay/README.md)", preflight.push);
+                }
+            }
             println!(
                 "browser:    {}",
                 formless_core::relay::browser_url(&cfg.relay, &secret)

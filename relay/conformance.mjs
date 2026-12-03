@@ -21,8 +21,10 @@ else{
  s={base:target,authorization,async open(role){const peer=await wireOpen(target+`?role=${role}&mux=1&transport=1`,role==='daemon'?authorization:undefined);peers.push(peer);return peer;},async close(){for(const p of peers)p.terminate();}};
 }
 try{
- const health=await(await fetch(base+'/health')).json();assert.deepEqual([health.ok,health.service,health.version],[true,'formless-relay',2]);
- const key=await fetch(base+'/push/key');assert.equal(key.status,404);assert.match(key.headers.get('content-type')||'',/^text\/plain/);
+ const health=await(await fetch(base+'/health')).json();assert.deepEqual([health.ok,health.service,health.version,health.mux],[true,'formless-relay',2,1]);assert.ok(['ok','off','misconfigured'].includes(health.push),'health must report push readiness');
+ const key=await fetch(base+'/push/key');
+ if(key.status===200){assert.equal(health.push,'ok');assert.match(key.headers.get('content-type')||'',/^application\/json/);assert.match((await key.json()).key,/^[A-Za-z0-9_-]+$/);}
+ else{assert.equal(key.status,404);assert.ok(['off','misconfigured'].includes(health.push));assert.match(key.headers.get('content-type')||'',/^text\/plain/);}
  const missing=await fetch(base+'/no-such-file.js');assert.equal(missing.status,404);assert.ok(missing.headers.get('content-security-policy'));assert.equal(missing.headers.get('x-content-type-options'),'nosniff');
  const module=await fetch(base+'/transport.mjs');assert.equal(module.status,200);assert.match(module.headers.get('content-type')||'',/^text\/javascript/);
  const received=[],{daemon,browser}=await endpoints(s,frame=>received.push(frame));const replies=[];browser.consume=frame=>replies.push(frame);

@@ -429,7 +429,7 @@ export default {
     if (url.pathname === "/health") {
       const push = await pushFor(env);
       const state = push.state === "ok" && refused ? "misconfigured" : push.state;
-      const response = Response.json({ ok: true, service: "formless-relay", version: 2, push: state, push_problem: push.reason || refused || undefined });
+      const response = Response.json({ ok: true, service: "formless-relay", version: 2, mux: 1, push: state, push_problem: push.reason || refused || undefined });
       return withSecurityHeaders(response, url.protocol);
     }
     const m = url.pathname.match(/^\/relay\/([a-f0-9]{32})$/);

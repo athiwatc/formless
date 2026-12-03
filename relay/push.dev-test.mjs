@@ -24,7 +24,7 @@ const service = createServer((req, res) => {
   });
 });
 service.listen(0,'127.0.0.1');await once(service,'listening');
-const relay=await server({env});
+const relay=await server({env,allowLocalPush:true});
 try{
  const httpOrigin=new URL(relay.base).origin.replace(/^ws/,'http');const key=await(await fetch(httpOrigin+'/push/key')).json();assert.ok(key.key===env.VAPID_PUBLIC_KEY,'owned fixture key must match');
  const{daemon,browser}=await endpoints(relay);
