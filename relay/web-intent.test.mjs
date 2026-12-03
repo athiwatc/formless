@@ -3091,6 +3091,80 @@ test('a rotated subscription waits for and follows an outstanding relay acknowle
   assert.deepEqual(frames.map(frame => frame.sub.endpoint), [old.endpoint, rotated.endpoint]);
 });
 
+test('reconnect rereads PushManager subscription after waiting for an earlier registration', async () => {
+  const relayEndpoint = 'https://push.invalid/fixture/reconnect-relay-a';
+  const intermediateEndpoint = 'https://push.invalid/fixture/reconnect-intermediate-b';
+  const waitingEndpoint = 'https://push.invalid/fixture/reconnect-waiting-b';
+  const currentEndpoint = 'https://push.invalid/fixture/reconnect-current-c';
+  const initial = { endpoint: relayEndpoint, toJSON: () => ({ endpoint: relayEndpoint }) };
+  const waiting = { endpoint: waitingEndpoint, toJSON: () => ({ endpoint: waitingEndpoint }) };
+  const currentSubscription = { endpoint: currentEndpoint, toJSON: () => ({ endpoint: currentEndpoint }) };
+  let current = initial;
+  let rotation = {
+    state: 'acknowledged', relayEndpoint, sourceEndpoint: relayEndpoint,
+    currentEndpoint: relayEndpoint, revision: 'acknowledged-a',
+  };
+  const frames = [], cleanupStarted = deferred();
+  let timerCount = 0;
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-request') ports[0].postMessage({ ...rotation });
+      else if (message.type === 'formless-push-rotation-ack' && message.endpoint === current?.endpoint) {
+        rotation = {
+          state: 'acknowledged', relayEndpoint: message.endpoint,
+          sourceEndpoint: message.endpoint, currentEndpoint: message.endpoint,
+        };
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const c = setup([
+    'restorePushSubscription', 'registerRelayPush', 'pendingPushRotation', 'requestPushRotation',
+    'pushReplacementEndpoint', 'boundedPushCleanup', 'acknowledgePushRotation',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    PUSH_CLEANUP_MS: 1500,
+    setTimeout: () => {
+      timerCount++;
+      if (timerCount >= 3) cleanupStarted.resolve();
+      return timerCount;
+    },
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+
+  await c.restorePushSubscription(ws);
+  const first = c.S.pushRegistration;
+  current = waiting;
+  rotation = {
+    state: 'ready', relayEndpoint, sourceEndpoint: intermediateEndpoint,
+    currentEndpoint: waitingEndpoint, revision: 'ready-b',
+  };
+  const restore = c.restorePushSubscription(ws);
+  await cleanupStarted.promise;
+
+  current = currentSubscription;
+  rotation = {
+    state: 'ready', relayEndpoint, sourceEndpoint: intermediateEndpoint,
+    currentEndpoint, revision: 'ready-c',
+  };
+  first.finish(ws, 'accepted');
+  await restore;
+
+  assert.equal(frames.length, 2);
+  assert.equal(frames[1].sub.endpoint === currentEndpoint, true, 'reconnect uses the subscription current after cleanup');
+  assert.equal(frames[1].previousEndpoint === relayEndpoint, true, 'reconnect retains the original relay lineage');
+});
+
 test('a persisted service-worker rotation replaces the old endpoint after the app reconnects', async () => {
   const oldEndpoint = 'https://fcm.googleapis.com/old-token';
   const renewalSource = 'https://fcm.googleapis.com/intermediate-token';
@@ -3363,6 +3437,7 @@ test('Forget uses the same notification removal path', async () => {
 
 test('explicit notification opt-in clears a disabled rotation record before registering', async () => {
   const messages = [], frames = [];
+  const subscription = { endpoint: 'https://fcm.googleapis.com/new-opt-in', toJSON() { return { endpoint: this.endpoint }; } };
   class MessageChannelFixture {
     constructor() {
       this.port1 = { onmessage: null, close() {} };
@@ -3374,9 +3449,9 @@ test('explicit notification opt-in clears a disabled rotation record before regi
       messages.push(message.type);
       if (message.type === 'formless-push-rotation-enable') ports[0].postMessage({ enabled: true, record: null });
     } },
+    pushManager: { getSubscription: async () => subscription },
   };
   const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
-  const subscription = { endpoint: 'https://fcm.googleapis.com/new-opt-in', toJSON() { return { endpoint: this.endpoint }; } };
   const c = setup(['pushOn', 'enablePushRotation', 'requestPushRotation', 'registerRelayPush'], {
     navigator: { serviceWorker: { getRegistration: async () => registration } },
     MessageChannel: MessageChannelFixture,
@@ -3633,6 +3708,120 @@ test('Retry replaces the original relay endpoint so Turn off preserves unrelated
   assert.equal(relaySubscriptions.size, unrelatedEndpoints.length, 'only unrelated subscriptions remain');
   for (const endpoint of unrelatedEndpoints) assert.equal(relaySubscriptions.has(endpoint), true, 'unrelated subscriptions stay registered');
   assert.equal(frames[0].previousEndpoint, relayEndpoint, 'Retry replaces only this device’s last acknowledged endpoint');
+});
+
+test('a stale Retry uses the current PushManager subscription after another tab rotates at capacity', async () => {
+  const capturedEndpoint = 'https://push.invalid/fixture/retry-captured-a';
+  const currentEndpoint = 'https://push.invalid/fixture/retry-current-b';
+  const capturedSubscription = { endpoint: capturedEndpoint, toJSON: () => ({ endpoint: capturedEndpoint }) };
+  const currentSubscription = { endpoint: currentEndpoint, toJSON: () => ({ endpoint: currentEndpoint }) };
+  const unrelatedEndpoints = Array.from({ length: 9 }, (_, index) => `https://push.invalid/fixture/retry-unrelated-${index}`);
+  const relaySubscriptions = new Map([[capturedEndpoint, capturedSubscription]]);
+  for (const endpoint of unrelatedEndpoints) relaySubscriptions.set(endpoint, { endpoint });
+  let current = capturedSubscription, c, enablePort, enableCount = 0;
+  let rotation = {
+    state: 'acknowledged', relayEndpoint: capturedEndpoint,
+    sourceEndpoint: capturedEndpoint, currentEndpoint: capturedEndpoint,
+  };
+  const enableRequested = deferred();
+  const rendered = deferred();
+  const h = (tag, attrs, ...children) => {
+    const node = { tag, attrs, children };
+    if (attrs === undefined && children.length === 0) {
+      node.replaceChildren = (...next) => { node.children = next; rendered.resolve(); };
+    }
+    return node;
+  };
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-enable') {
+        enableCount++;
+        if (enableCount === 1) {
+          enablePort = ports[0];
+          enableRequested.resolve();
+        } else ports[0].postMessage({ enabled: true, record: { ...rotation } });
+      } else if (message.type === 'formless-push-rotation-ack' && message.endpoint === current?.endpoint) {
+        rotation = {
+          state: 'acknowledged', relayEndpoint: message.endpoint,
+          sourceEndpoint: message.endpoint, currentEndpoint: message.endpoint,
+        };
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const frames = [];
+  const ws = {
+    readyState: 1, addEventListener() {}, removeEventListener() {},
+    send: frame => {
+      const request = JSON.parse(frame);
+      frames.push(request);
+      if (request.relay !== 'push_subscribe') return;
+      const existing = relaySubscriptions.has(request.sub.endpoint);
+      const replacesStored = request.previousEndpoint && request.previousEndpoint !== request.sub.endpoint && relaySubscriptions.has(request.previousEndpoint);
+      if (relaySubscriptions.size >= 10 && !existing && !replacesStored) {
+        c.S.pushRegistration.finish(ws, 'capacity');
+        return;
+      }
+      if (replacesStored) relaySubscriptions.delete(request.previousEndpoint);
+      relaySubscriptions.set(request.sub.endpoint, request.sub);
+      c.S.pushRegistration.finish(ws, 'accepted');
+    },
+  };
+  c = setup([
+    'pushControl', 'pushOn', 'pushReplacementEndpoint', 'enablePushRotation', 'requestPushRotation',
+    'registerRelayPush', 'acknowledgePushRotation',
+  ], {
+    h,
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    window: { PushManager: function PushManager() {}, Notification: function Notification() {} },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_CANCEL_MS: 5000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    renderView() {}, note() {}, toast() {},
+  });
+  Object.assign(c.S, {
+    ws, room: 'room', view: 'settings',
+    pushRefusal: { room: 'room', endpoint: capturedEndpoint, message: 'Retry fixture' },
+  });
+
+  const box = c.pushControl();
+  await rendered.promise;
+  const retry = box.children[0].children.find(child => child?.children?.[0] === 'Retry');
+  assert.ok(retry);
+  const retrying = retry.attrs.onclick();
+  await enableRequested.promise;
+
+  current = currentSubscription;
+  rotation = {
+    state: 'acknowledged', relayEndpoint: currentEndpoint,
+    sourceEndpoint: currentEndpoint, currentEndpoint,
+  };
+  relaySubscriptions.delete(capturedEndpoint);
+  relaySubscriptions.set(currentEndpoint, currentSubscription);
+  enablePort.postMessage({ enabled: true, record: { ...rotation } });
+  await retrying;
+  await Promise.resolve();
+
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].sub.endpoint === currentEndpoint, true, 'Retry registers the current browser subscription');
+  assert.equal(frames[0].previousEndpoint === undefined, true, 'Retry does not replace the current endpoint with a stale one');
+  assert.equal(relaySubscriptions.has(currentEndpoint), true, 'the current endpoint remains stored at the device cap');
+  assert.equal(relaySubscriptions.has(capturedEndpoint), false, 'the captured stale endpoint is not restored');
+  assert.equal(relaySubscriptions.size, 10);
+  for (const endpoint of unrelatedEndpoints) assert.equal(relaySubscriptions.has(endpoint), true, 'unrelated devices remain subscribed');
+
+  current = null;
+  await retry.attrs.onclick();
+  assert.equal(frames.length, 1, 'Retry does nothing when PushManager no longer has a subscription');
+  assert.equal(relaySubscriptions.has(currentEndpoint), true);
+  for (const endpoint of unrelatedEndpoints) assert.equal(relaySubscriptions.has(endpoint), true);
 });
 
 test('new subscription refusal clears a stale test disconnect result', () => {

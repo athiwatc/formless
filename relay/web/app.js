@@ -8096,18 +8096,16 @@
     S.pushEnabling = true;
     try {
       if (existing) {
-        let rotation = null;
-        if ("serviceWorker" in navigator) {
-          const reg = await navigator.serviceWorker.getRegistration();
-          if (reg) {
-            const enabled = await enablePushRotation(reg);
-            if (!enabled?.enabled) throw new Error("Couldn't enable notification recovery in this browser.");
-            rotation = enabled.record;
-          }
-        }
+        if (!("serviceWorker" in navigator)) return;
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (!reg?.pushManager) return;
+        const enabled = await enablePushRotation(reg);
+        if (!enabled?.enabled) throw new Error("Couldn't enable notification recovery in this browser.");
         if (S.forgetting || S.pushRemoval) return;
+        const current = await reg.pushManager.getSubscription();
+        if (!current || S.forgetting || S.pushRemoval) return;
         S.pushOptOut = false;
-        registerRelayPush(S.ws, existing, true, pushReplacementEndpoint(rotation, existing));
+        registerRelayPush(S.ws, current, true, pushReplacementEndpoint(enabled.record, current));
         return;
       }
       if ((await Notification.requestPermission()) !== "granted") return toast("Notifications are blocked for this site.", true);
@@ -8191,20 +8189,30 @@
       const canRestore = () => !S.forgetting && !S.pushRemoval && !S.pushOptOut && S.ws === ws && S.room === room && S.channel && S.daemonOnline && ws.readyState === 1;
       if (!canRestore()) return;
       const rotationWorker = reg.active || navigator.serviceWorker.controller;
-      const pendingRotation = rotationWorker ? await pendingPushRotation(reg) : null;
+      let pendingRotation = rotationWorker ? await pendingPushRotation(reg) : null;
       if (!canRestore()) return;
       if (pendingRotation?.state === "disabled") { S.pushOptOut = true; return; }
       if (["pending", "unavailable"].includes(pendingRotation?.state)) return;
-      const sub = await reg.pushManager.getSubscription();
+      let sub = await reg.pushManager.getSubscription();
       if (sub && canRestore()) {
-        const replaceEndpoint = pushReplacementEndpoint(pendingRotation, sub);
+        let replaceEndpoint = pushReplacementEndpoint(pendingRotation, sub);
         if (S.pushRefusal?.room === room && S.pushRefusal?.endpoint === sub.endpoint && !replaceEndpoint) return;
         const pending = S.pushRegistration;
         if (pending?.socket === ws && pending.endpoint !== sub.endpoint) {
           try { await boundedPushCleanup(pending.settled); }
           catch (_) { return; }
+          if (!canRestore()) return;
+          if (S.pushRegistration?.socket === ws) return;
+          pendingRotation = rotationWorker ? await pendingPushRotation(reg) : null;
+          if (!canRestore()) return;
+          if (pendingRotation?.state === "disabled") { S.pushOptOut = true; return; }
+          if (["pending", "unavailable"].includes(pendingRotation?.state)) return;
+          sub = await reg.pushManager.getSubscription();
+          if (!sub || !canRestore()) return;
+          replaceEndpoint = pushReplacementEndpoint(pendingRotation, sub);
+          if (S.pushRefusal?.room === room && S.pushRefusal?.endpoint === sub.endpoint && !replaceEndpoint) return;
         }
-        if (S.pushRegistration?.socket === ws && S.pushRegistration.endpoint !== sub.endpoint) return;
+        if (S.pushRegistration?.socket === ws) return;
         registerRelayPush(ws, sub, false, replaceEndpoint);
       }
     } catch (_) { /* No permission request or automatic new subscription. */ }
