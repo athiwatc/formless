@@ -869,6 +869,25 @@ fn default_unrate_clears_newest_legacy_unfinished_rating() {
         .unwrap();
     store.set_run_status(&paused_legacy, "paused").unwrap();
 
+    for rating in ["good", "bad"] {
+        assert_eq!(store.rate_run(&session, None, rating, None).unwrap(), None);
+    }
+    let runs = store.run_metrics_for(Some(&session), 10, None).unwrap();
+    assert_eq!(
+        runs.iter()
+            .find(|run| run.run_id == paused_legacy)
+            .unwrap()
+            .rating,
+        "bad"
+    );
+    assert_eq!(
+        runs.iter()
+            .find(|run| run.run_id == earlier_completed)
+            .unwrap()
+            .rating,
+        "good"
+    );
+
     assert_eq!(
         store.rate_run(&session, None, "", None).unwrap(),
         Some(paused_legacy.clone())

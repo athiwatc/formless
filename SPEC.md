@@ -3344,9 +3344,11 @@ wanted. Each Run therefore records:
 - the user's own **rating** (schema v50, `runs.rating` /
   `rating_comment`): `RateRun {session_id, run_id?, rating, comment?}`
   with `good`, `bad` or `""` to clear, on the latest finished Run by
-  default. A default clear may also target a newer unfinished Run if it has
-  an existing legacy rating. Running, paused and resumed Runs cannot receive
-  new ratings, but an existing legacy rating on one may be cleared. The TUI has
+  default. Default selection also includes a newer unfinished Run if it has
+  an existing legacy rating, regardless of the requested rating; new ratings
+  on that Run are refused rather than targeting an older finished Run. Running,
+  paused and resumed Runs cannot receive new ratings, but an existing legacy
+  rating on one may be cleared. The TUI has
   `/good [comment]`, `/bad [comment]` and `/unrate`;
   the web shows 👍/👎 under the last answer (👎 asks for an optional
   comment).

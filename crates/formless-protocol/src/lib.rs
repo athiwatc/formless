@@ -3114,8 +3114,8 @@ pub enum Request {
     },
     /// The user's verdict on a Run's answer (👍/👎, SPEC §8.7): `rating`
     /// "good", "bad" or "" to clear; `run_id` defaults to the Session's
-    /// latest finished Run, except a clear may target a newer unfinished Run
-    /// with an existing legacy rating.
+    /// latest finished Run, except a newer unfinished Run with an existing
+    /// legacy rating is selected rather than targeting an older finished Run.
     RateRun {
         session_id: String,
         #[serde(default)]
