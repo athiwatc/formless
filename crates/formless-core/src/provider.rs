@@ -134,6 +134,25 @@ fn summary_output_limit_parameter(cfg: &ProviderCfg, model: &str) -> &'static st
     }
 }
 
+fn cap_summary_extra_body(cfg: &mut ProviderCfg, model: &str, limit: u64) {
+    let parameter = summary_output_limit_parameter(cfg, model);
+    if parameter == "max_completion_tokens" {
+        cfg.extra_body.remove("max_tokens");
+    }
+    let fields: &[&str] = if cfg.responses() {
+        &["max_output_tokens"]
+    } else if cfg.anthropic() || parameter == "max_completion_tokens" {
+        &[parameter]
+    } else {
+        &["max_tokens", "max_completion_tokens"]
+    };
+    for field in fields {
+        if let Some(value) = cfg.extra_body.get_mut(*field) {
+            *value = json!(value.as_u64().unwrap_or(limit).min(limit));
+        }
+    }
+}
+
 fn url(base: &str, path: &str) -> String {
     format!("{}/{path}", base.trim_end_matches('/'))
 }
@@ -4217,7 +4236,8 @@ impl Provider {
         ];
         let options = CompletionOptions::default();
         let messages = Self::completion_messages(&messages, &options);
-        let dispatch = self.completion_dispatch(&options);
+        let mut dispatch = self.completion_dispatch(&options);
+        cap_summary_extra_body(&mut dispatch.cfg, model, max_output_tokens);
         let (result, _) = dispatch
             .complete_with_usage_inner_with_output_limit(
                 &messages,
@@ -6895,12 +6915,8 @@ mod tests {
     async fn chat_summaries_use_max_completion_tokens_for_gpt5() {
         let env = crate::credential_env::EnvGuard::isolated();
         env.set("NO_PROXY", "127.0.0.1,localhost");
-        let (provider, seen, server) = summary_provider(
-            "chat",
-            "gpt-5",
-            std::collections::BTreeMap::new(),
-        )
-        .await;
+        let (provider, seen, server) =
+            summary_provider("chat", "gpt-5", std::collections::BTreeMap::new()).await;
 
         provider
             .summarize_with_output_limit("history", "gpt-5", 32)
@@ -6919,6 +6935,44 @@ mod tests {
                 summary_output_limit_parameter(&cfg, model),
                 "max_completion_tokens"
             );
+        }
+    }
+
+    #[tokio::test]
+    async fn summary_output_limits_cap_extra_body_without_changing_normal_requests() {
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        for (api_style, model, field) in [
+            ("chat", "gpt-5", "max_completion_tokens"),
+            ("responses", "gpt-5", "max_output_tokens"),
+            ("anthropic", "claude-3-7-sonnet", "max_tokens"),
+        ] {
+            let mut extra_body = std::collections::BTreeMap::new();
+            extra_body.insert(field.into(), json!(4096));
+            if api_style == "chat" {
+                extra_body.insert("max_tokens".into(), json!(4096));
+            }
+            let (provider, seen, server) = summary_provider(api_style, model, extra_body).await;
+
+            provider
+                .summarize_with_output_limit("history", model, 32)
+                .await
+                .unwrap();
+            provider
+                .complete_full(&[json!({"role":"user","content":"ordinary"})], model, None)
+                .await
+                .unwrap();
+
+            let requests = seen.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0][field], 32, "{api_style} summary cap");
+            assert_eq!(requests[1][field], 4096, "{api_style} normal request");
+            if api_style == "chat" {
+                assert!(requests[0].get("max_tokens").is_none());
+                assert_eq!(requests[1]["max_tokens"], 4096);
+            }
+            drop(requests);
+            server.abort();
         }
     }
 
