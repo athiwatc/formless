@@ -786,6 +786,10 @@ fn ratings_set_the_outcome_and_summary() {
     assert_eq!(get(&r1).rating, "good");
     let sum = summarize(&runs);
     assert_eq!((sum.rated_good, sum.rated_bad), (0.5, 0.5));
+    let outcome_total =
+        sum.completed + sum.interrupted + sum.paused + sum.edited + sum.corrected + sum.rated_bad;
+    assert!((outcome_total - 1.0).abs() < 1e-9);
+    assert!(formless_core::runs::summary_line(&sum).contains("👍 rating (non-additive)"));
     // Cleared: back to the inferred follow-up.
     store.rate_run(&s, Some(&r2), "", None).unwrap();
     let runs = store.run_metrics_for(Some(&s), 10, None).unwrap();
@@ -799,6 +803,90 @@ fn ratings_set_the_outcome_and_summary() {
         store.rate_run(&other, Some(&r1), "bad", None).unwrap(),
         None
     );
+}
+
+#[test]
+fn ratings_reject_running_paused_and_resumed_runs() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let completed = store.create_run(&session).unwrap();
+    store.set_run_status(&completed, "completed").unwrap();
+    let paused = store.create_run(&session).unwrap();
+    store.set_run_status(&paused, "paused").unwrap();
+    let running = store.create_run(&session).unwrap();
+    store.set_run_status(&running, "running").unwrap();
+    let resumed = store.create_run(&session).unwrap();
+    store.set_run_status(&resumed, "resumed").unwrap();
+
+    for run in [&paused, &running, &resumed] {
+        assert_eq!(
+            store.rate_run(&session, Some(run), "bad", None).unwrap(),
+            None
+        );
+    }
+    assert_eq!(
+        store.rate_run(&session, None, "good", None).unwrap(),
+        Some(completed.clone()),
+        "default selection skips unfinished Runs"
+    );
+    let runs = store.run_metrics_for(Some(&session), 10, None).unwrap();
+    for id in [&paused, &running, &resumed] {
+        assert!(runs
+            .iter()
+            .find(|run| run.run_id == *id)
+            .unwrap()
+            .rating
+            .is_empty());
+    }
+
+    let unfinished = store.create_session(None).unwrap().id;
+    let paused = store.create_run(&unfinished).unwrap();
+    store.set_run_status(&paused, "paused").unwrap();
+    assert_eq!(
+        store.rate_run(&unfinished, None, "bad", None).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn clearing_bad_rating_restores_corrections_in_either_order() {
+    for correction_first in [true, false] {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        let run = store.create_run(&session).unwrap();
+        store.set_run_status(&run, "completed").unwrap();
+        if correction_first {
+            store.mark_last_run_followup(&session, "corrected").unwrap();
+        }
+        store.rate_run(&session, Some(&run), "bad", None).unwrap();
+        if !correction_first {
+            store.mark_last_run_followup(&session, "edited").unwrap();
+        }
+        let outcome = || {
+            store
+                .run_metrics_for(Some(&session), 10, None)
+                .unwrap()
+                .into_iter()
+                .find(|metric| metric.run_id == run)
+                .unwrap()
+                .outcome
+        };
+
+        assert_eq!(
+            outcome(),
+            "rated_bad",
+            "the explicit rating remains authoritative until cleared"
+        );
+        store.rate_run(&session, Some(&run), "", None).unwrap();
+        assert_eq!(
+            outcome(),
+            if correction_first {
+                "corrected"
+            } else {
+                "edited"
+            }
+        );
+    }
 }
 
 /// The queue can be edited, reordered and pruned before it is sent
