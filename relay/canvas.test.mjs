@@ -145,6 +145,112 @@ test('Canvas reload applies the remote head when the draft stayed unchanged', as
   assert.equal(rendered, 1);
 });
 
+test('A remote Canvas conflict keeps the editor active, editable, and out of blur-save loops', async () => {
+  const base = { version_id: 'base-version', version: 12, author: 'user', created_at: '2025-01-01T00:00:00Z' };
+  const remote = { version_id: 'agent-v13', version: 13, author: 'agent', created_at: '2025-01-02T00:00:00Z' };
+  const state = {
+    sessionId: 'session',
+    canvasId: 'canvas',
+    name: 'Plan',
+    kind: 'code',
+    headVersionId: base.version_id,
+    versions: [base],
+    content: 'draft before agent update',
+    dirty: true,
+    remoteHead: null,
+    reviewed: null,
+    diff: null,
+    saving: null,
+    pollTimer: null,
+    historyTruncated: false,
+    expired: false,
+  };
+  const findClass = (node, className) => {
+    if (node?.props?.class === className) return node;
+    for (const child of node?.children || []) {
+      if (child && typeof child === 'object') {
+        const found = findClass(child, className);
+        if (found) return found;
+      }
+    }
+    return null;
+  };
+  const pane = {
+    children: [],
+    replacements: 0,
+    activeElement: null,
+    classList: { remove() {} },
+    replaceChildren() { this.replacements++; this.children = []; },
+    append(child) { this.children.push(child); },
+    querySelector(selector) { return findClass(this, selector.slice(1)); },
+  };
+  let saveRequests = 0;
+  const conflictContext = vm.createContext({
+    S: { current: 'session', canvas: state },
+    $: () => pane,
+    h: node,
+    uiFormat: value => String(value),
+    closeCanvas() {},
+    canvasPreview() {},
+    request: async () => ({
+      head_version_id: remote.version_id,
+      history_truncated: false,
+      versions: [base, remote],
+    }),
+    act: async () => {
+      saveRequests++;
+      return { conflict: true, current_head: remote };
+    },
+  });
+  vm.runInContext([
+    fn('canvasHistoryNotice'),
+    fn('showCanvasConflict'),
+    fn('renderCanvasPane'),
+    fn('refreshCanvasHead'),
+    fn('saveCanvas'),
+  ].join('\n') + '\nthis.renderCanvasPane = renderCanvasPane; this.refreshCanvasHead = refreshCanvasHead; this.saveCanvas = saveCanvas;', conflictContext);
+
+  conflictContext.renderCanvasPane();
+  const findTag = (node, tag) => {
+    if (node?.tag === tag) return node;
+    for (const child of node?.children || []) {
+      if (child && typeof child === 'object') {
+        const found = findTag(child, tag);
+        if (found) return found;
+      }
+    }
+    return null;
+  };
+  const editor = findTag(pane, 'textarea');
+  const prompt = pane.querySelector('.canvas-conflict');
+  editor.selectionStart = 7;
+  editor.selectionEnd = 12;
+  pane.activeElement = editor;
+  const initialReplacements = pane.replacements;
+
+  await conflictContext.refreshCanvasHead();
+  await conflictContext.refreshCanvasHead();
+  assert.equal(state.remoteHead.version_id, 'agent-v13');
+  assert.equal(prompt.hidden, false);
+  assert.equal(pane.replacements, initialReplacements);
+  assert.equal(findTag(pane, 'textarea'), editor);
+  assert.equal(pane.activeElement, editor);
+  assert.equal(editor.selectionStart, 7);
+  assert.equal(editor.selectionEnd, 12);
+
+  editor.props.oninput({ target: { value: 'draft edited during conflict' } });
+  assert.equal(state.content, 'draft edited during conflict');
+  editor.props.onblur();
+  assert.equal(saveRequests, 0);
+  assert.equal(pane.replacements, initialReplacements);
+
+  assert.equal(await conflictContext.saveCanvas(), false);
+  assert.equal(saveRequests, 1);
+  assert.equal(pane.replacements, initialReplacements);
+  assert.equal(findTag(pane, 'textarea'), editor);
+  assert.equal(state.content, 'draft edited during conflict');
+});
+
 test('Closing an expired dirty Canvas requires explicit discard and preserves edits on cancel', async () => {
   const createCloseContext = answer => {
     const state = { expired: true, dirty: true, content: 'harmless unsaved draft' };

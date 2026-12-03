@@ -4389,6 +4389,11 @@
     return null;
   }
 
+  function showCanvasConflict() {
+    const prompt = $("canvas-pane")?.querySelector(".canvas-conflict");
+    if (prompt) prompt.hidden = false;
+  }
+
   function renderCanvasPane() {
     const state = S.canvas;
     const pane = $("canvas-pane");
@@ -4406,7 +4411,7 @@
         status.textContent = "Unsaved edits";
         canvasPreview(pane, state, state.content);
       },
-      onblur: () => { if (state.dirty) void saveCanvas(); },
+      onblur: () => { if (state.dirty && !state.remoteHead) void saveCanvas(); },
       onkeydown: (event) => {
         if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "s") {
           event.preventDefault();
@@ -4485,14 +4490,13 @@
       if (!next || (current && next.version <= current.version)) return;
       if (state.dirty) {
         state.remoteHead = next;
-        renderCanvasPane();
+        showCanvasConflict();
       } else {
         const page = await request({ type: "read_canvas_version", session_id: state.sessionId, canvas_id: state.canvasId, version_id: next.version_id }, 10000);
         if (S.canvas !== state || !page) return;
         if (state.dirty) {
           state.remoteHead = next;
-          const prompt = $("canvas-pane").querySelector(".canvas-conflict");
-          if (prompt) prompt.hidden = false;
+          showCanvasConflict();
           return;
         }
         state.headVersionId = next.version_id;
@@ -4522,7 +4526,7 @@
       if (result.conflict) {
         state.remoteHead = result.current_head;
         state.versions = [...state.versions.filter((version) => version.version_id !== result.current_head?.version_id), result.current_head].filter(Boolean);
-        if (state.sessionId === S.current) renderCanvasPane();
+        if (state.sessionId === S.current) showCanvasConflict();
         return false;
       }
       state.headVersionId = result.version.version_id;
