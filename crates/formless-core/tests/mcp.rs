@@ -495,7 +495,7 @@ async fn streamable_http_servers_work() {
                 if method != "initialize" {
                     assert_eq!(headers["mcp-session-id"], "sess-1", "session id is carried");
                 }
-                if method == "tools/call"
+                if method == "tools/list"
                     && failures.fetch_add(1, std::sync::atomic::Ordering::SeqCst) == 0
                 {
                     return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
@@ -540,7 +540,7 @@ async fn streamable_http_servers_work() {
         .call(&paths, &cfg, "web", "echo", json!({"text": "over http"}))
         .await
         .unwrap();
-    assert_eq!(call_result(&r).unwrap(), json!("over http"), "503 retried");
+    assert_eq!(call_result(&r).unwrap(), json!("over http"), "tools/list 503 retried");
 }
 
 #[tokio::test]
@@ -713,7 +713,11 @@ async fn streamable_http_recovery_does_not_wait_for_an_old_response_body() {
                         )
                             .into_response();
                     }
-                    if text == "expire" && session == "sess-1" {
+                    let reply = answer(&msg["id"], method, &msg["params"]);
+                    return ([("mcp-session-id", session)], Json(reply)).into_response();
+                }
+                if method == "resources/read" {
+                    if msg["params"]["uri"] == "expire" && session == "sess-1" {
                         return StatusCode::NOT_FOUND.into_response();
                     }
                     let reply = answer(&msg["id"], method, &msg["params"]);
@@ -757,10 +761,7 @@ async fn streamable_http_recovery_does_not_wait_for_an_old_response_body() {
     let expire_connection = connection.clone();
     let mut expired = tokio::spawn(async move {
         expire_connection
-            .request(
-                "tools/call",
-                json!({"name":"echo", "arguments":{"text":"expire"}}),
-            )
+            .request("resources/read", json!({"uri":"expire"}))
             .await
     });
     let timely_expired = timeout(Duration::from_secs(2), &mut expired).await.ok();
@@ -786,7 +787,7 @@ async fn streamable_http_recovery_does_not_wait_for_an_old_response_body() {
 }
 
 #[tokio::test]
-async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
+async fn streamable_http_recovers_expired_safe_requests_and_deletes_them_on_stop() {
     let _env = credential_env::EnvGuard::isolated();
     use axum::{
         http::{HeaderMap, StatusCode},
@@ -835,8 +836,8 @@ async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
                     state.initialized += 1;
                     return StatusCode::ACCEPTED.into_response();
                 }
-                if method == "tools/call" {
-                    let text = msg["params"]["arguments"]["text"]
+                if method == "resources/read" {
+                    let text = msg["params"]["uri"]
                         .as_str()
                         .unwrap()
                         .to_string();
@@ -891,24 +892,28 @@ async fn streamable_http_recovers_expired_sessions_and_deletes_them_on_stop() {
     let paths = temp_paths("mcp-http-session-recovery");
     let mcp = Manager::default();
 
-    let recovered = mcp
-        .call(&paths, &cfg, "web", "echo", json!({"text": "recover"}))
+    let connection = mcp.connection(&paths, &cfg, "web").await.unwrap();
+    let recovered = connection
+        .request("resources/read", json!({"uri":"recover"}))
         .await
         .unwrap();
-    assert_eq!(call_result(&recovered).unwrap(), json!("recover"));
+    assert_eq!(recovered, json!({}));
 
-    let error = mcp
-        .call(&paths, &cfg, "web", "echo", json!({"text": "fail"}))
+    let error = connection
+        .request("resources/read", json!({"uri":"fail"}))
         .await
         .unwrap_err();
     assert!(format!("{error:#}").contains("Streamable HTTP session expired"));
     assert!(!mcp.is_running("web").await);
 
     let restarted = mcp
-        .call(&paths, &cfg, "web", "echo", json!({"text": "after"}))
+        .connection(&paths, &cfg, "web")
+        .await
+        .unwrap()
+        .request("resources/read", json!({"uri":"after"}))
         .await
         .unwrap();
-    assert_eq!(call_result(&restarted).unwrap(), json!("after"));
+    assert_eq!(restarted, json!({}));
     {
         let state = fixture.lock().unwrap();
         assert_eq!(state.initializations, 4);
@@ -1060,7 +1065,7 @@ async fn streamable_http_stop_all_waits_for_session_delete() {
 }
 
 #[tokio::test]
-async fn streamable_http_serializes_concurrent_expiry_recovery() {
+async fn streamable_http_serializes_concurrent_expiry_recovery_for_safe_reads() {
     let _env = credential_env::EnvGuard::isolated();
     use axum::{
         http::{HeaderMap, StatusCode},
@@ -1132,8 +1137,8 @@ async fn streamable_http_serializes_concurrent_expiry_recovery() {
                         .push(format!("initialized:{}", session.as_deref().unwrap()));
                     return StatusCode::ACCEPTED.into_response();
                 }
-                if method == "tools/call" {
-                    let text = msg["params"]["arguments"]["text"]
+                if method == "resources/read" {
+                    let text = msg["params"]["uri"]
                         .as_str()
                         .unwrap()
                         .to_string();
@@ -1143,7 +1148,7 @@ async fn streamable_http_serializes_concurrent_expiry_recovery() {
                     let signal_old_calls = {
                         let mut state = fixture.lock().unwrap();
                         state.events.push(format!(
-                            "call:{text}:{}",
+                            "read:{text}:{}",
                             session.as_deref().unwrap_or("<none>")
                         ));
                         state.calls.push((text.clone(), session.clone()));
@@ -1199,8 +1204,8 @@ async fn streamable_http_serializes_concurrent_expiry_recovery() {
     let first = tokio::spawn(async move {
         first_connection
             .request(
-                "tools/call",
-                json!({"name":"echo", "arguments":{"text":"first"}}),
+                "resources/read",
+                json!({"uri":"first"}),
             )
             .await
     });
@@ -1208,8 +1213,8 @@ async fn streamable_http_serializes_concurrent_expiry_recovery() {
     let second = tokio::spawn(async move {
         second_connection
             .request(
-                "tools/call",
-                json!({"name":"echo", "arguments":{"text":"second"}}),
+                "resources/read",
+                json!({"uri":"second"}),
             )
             .await
     });
@@ -1226,8 +1231,8 @@ async fn streamable_http_serializes_concurrent_expiry_recovery() {
         let _ = ordinary_started_tx.send(());
         ordinary_connection
             .request(
-                "tools/call",
-                json!({"name":"echo", "arguments":{"text":"ordinary"}}),
+                "resources/read",
+                json!({"uri":"ordinary"}),
             )
             .await
     });
@@ -1284,7 +1289,7 @@ async fn streamable_http_serializes_concurrent_expiry_recovery() {
             .events
             .iter()
             .skip(initialized + 1)
-            .all(|event| { !event.starts_with("call:") || event.ends_with(":sess-2") }));
+            .all(|event| { !event.starts_with("read:") || event.ends_with(":sess-2") }));
     }
     manager.stop("web").await;
     server.abort();
@@ -1383,6 +1388,7 @@ async fn streamable_http_does_not_replay_ambiguous_transport_failures() {
         .await
         .unwrap_err();
     assert!(!format!("{error:#}").contains("Streamable HTTP session expired"));
+    assert!(format!("{error:#}").contains("outcome is uncertain"));
     assert_eq!(fixture.lock().unwrap().calls, ["ambiguous"]);
     manager.stop("web").await;
     server.abort();
@@ -1441,13 +1447,13 @@ async fn streamable_http_failed_or_cancelled_recovery_marks_connection_dead() {
                 if method == "notifications/initialized" || method == "notifications/cancelled" {
                     return StatusCode::ACCEPTED.into_response();
                 }
-                if method == "tools/call" {
+                if method == "resources/read" {
                     let session = headers
                         .get("mcp-session-id")
                         .and_then(|value| value.to_str().ok())
                         .unwrap_or_default()
                         .to_string();
-                    let text = msg["params"]["arguments"]["text"]
+                    let text = msg["params"]["uri"]
                         .as_str()
                         .unwrap()
                         .to_string();
@@ -1487,8 +1493,8 @@ async fn streamable_http_failed_or_cancelled_recovery_marks_connection_dead() {
     let failed = manager.connection(&paths, &cfg, "web").await.unwrap();
     let error = failed
         .request(
-            "tools/call",
-            json!({"name":"echo", "arguments":{"text":"fail"}}),
+            "resources/read",
+            json!({"uri":"fail"}),
         )
         .await
         .unwrap_err();
@@ -1504,8 +1510,8 @@ async fn streamable_http_failed_or_cancelled_recovery_marks_connection_dead() {
     let request = tokio::spawn(async move {
         request_connection
             .request(
-                "tools/call",
-                json!({"name":"echo", "arguments":{"text":"cancel"}}),
+                "resources/read",
+                json!({"uri":"cancel"}),
             )
             .await
     });

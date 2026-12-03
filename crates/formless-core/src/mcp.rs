@@ -17,6 +17,145 @@ use crate::{Paths, Store};
 
 pub const PREFIX: &str = "mcp__";
 const PROTOCOL_VERSION: &str = "2025-06-18";
+const HTTP_RETRY_AFTER_CAP: std::time::Duration = std::time::Duration::from_secs(300);
+
+#[derive(Debug, PartialEq, Eq)]
+enum HttpRetryPolicy {
+    Retry,
+    Uncertain,
+    Fail,
+}
+
+fn is_idempotent_mcp_method(method: Option<&str>) -> bool {
+    matches!(
+        method,
+        Some(
+            "initialize"
+                | "tools/list"
+                | "resources/list"
+                | "resources/read"
+                | "prompts/list"
+                | "prompts/get"
+                | "ping"
+        )
+    )
+}
+
+fn http_retry_policy(method: Option<&str>, status: u16) -> HttpRetryPolicy {
+    if status != 429 && !(500..=599).contains(&status) {
+        HttpRetryPolicy::Fail
+    } else if is_idempotent_mcp_method(method) {
+        HttpRetryPolicy::Retry
+    } else {
+        HttpRetryPolicy::Uncertain
+    }
+}
+
+fn is_ambiguous_transport_error(error: &anyhow::Error) -> bool {
+    error.chain().any(|cause| {
+        cause
+            .downcast_ref::<reqwest::Error>()
+            .is_some_and(|error| error.status().is_none())
+            || cause.downcast_ref::<serde_json::Error>().is_some()
+    })
+}
+
+fn http_retry_after(
+    headers: &reqwest::header::HeaderMap,
+    status: u16,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<std::time::Duration> {
+    if !matches!(status, 429 | 503) {
+        return None;
+    }
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    let wait = if let Ok(seconds) = value.parse::<u64>() {
+        std::time::Duration::from_secs(seconds)
+    } else {
+        chrono::DateTime::parse_from_rfc2822(value)
+            .ok()?
+            .signed_duration_since(now)
+            .to_std()
+            .unwrap_or_default()
+    };
+    Some(wait.min(HTTP_RETRY_AFTER_CAP))
+}
+
+#[cfg(test)]
+mod retry_policy_tests {
+    use super::*;
+    use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+
+    #[test]
+    fn transient_http_policy_retries_only_idempotent_mcp_methods() {
+        let safe_methods = [
+            "initialize",
+            "tools/list",
+            "resources/list",
+            "resources/read",
+            "prompts/list",
+            "prompts/get",
+            "ping",
+        ];
+        let unsafe_methods = ["tools/call", "notifications/initialized", "custom/mutate"];
+
+        for status in [429, 500, 502, 503, 599] {
+            for method in safe_methods {
+                assert_eq!(
+                    http_retry_policy(Some(method), status),
+                    HttpRetryPolicy::Retry,
+                    "{method} with HTTP {status}"
+                );
+            }
+            for method in unsafe_methods {
+                assert_eq!(
+                    http_retry_policy(Some(method), status),
+                    HttpRetryPolicy::Uncertain,
+                    "{method} with HTTP {status}"
+                );
+            }
+            assert_eq!(http_retry_policy(None, status), HttpRetryPolicy::Uncertain);
+        }
+
+        for status in [200, 400, 401, 404] {
+            assert_eq!(
+                http_retry_policy(Some("tools/list"), status),
+                HttpRetryPolicy::Fail,
+                "HTTP {status} is not a transient retry status"
+            );
+        }
+    }
+
+    #[test]
+    fn retry_after_is_honored_only_for_429_or_503_and_capped() {
+        use chrono::TimeZone as _;
+
+        let now = chrono::Utc.with_ymd_and_hms(2015, 10, 21, 7, 27, 0).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("12"));
+        assert_eq!(
+            http_retry_after(&headers, 429, now),
+            Some(std::time::Duration::from_secs(12))
+        );
+        assert_eq!(http_retry_after(&headers, 500, now), None);
+
+        headers.insert(RETRY_AFTER, HeaderValue::from_static("600"));
+        assert_eq!(http_retry_after(&headers, 503, now), Some(HTTP_RETRY_AFTER_CAP));
+
+        headers.insert(
+            RETRY_AFTER,
+            HeaderValue::from_static("Wed, 21 Oct 2015 07:28:00 GMT"),
+        );
+        assert_eq!(
+            http_retry_after(&headers, 503, now),
+            Some(std::time::Duration::from_secs(60))
+        );
+    }
+}
 
 /// Registry name of a server's tool: `mcp__<server>__<tool>`, restricted
 /// to the characters provider function names allow (max 64).
@@ -563,7 +702,7 @@ impl Connection {
     }
 
     /// Streamable HTTP: POST one message; with `want`, read its answer
-    /// from the JSON or SSE body. 429/5xx are retried with jittered backoff.
+    /// from the JSON or SSE body. Only idempotent methods retry transient errors.
     async fn http_post(&self, msg: &Value, want: Option<u64>) -> Result<Option<Value>> {
         let Io::Http { session_gate, .. } = &self.io else {
             return Err(anyhow!("not an HTTP connection"));
@@ -637,7 +776,10 @@ impl Connection {
             let resp = req.send().await?;
             let status = resp.status().as_u16();
             if status == 401 && !fixed_auth {
-                if bearer.is_some() && !refreshed {
+                if is_idempotent_mcp_method(msg["method"].as_str())
+                    && bearer.is_some()
+                    && !refreshed
+                {
                     refreshed = true;
                     bearer = Some(crate::mcp_auth::refresh(paths, server).await?);
                     *cached_bearer.locked() = bearer.clone();
@@ -647,14 +789,27 @@ impl Connection {
                     "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
                 ));
             }
-            if (status == 429 || resp.status().is_server_error()) && attempt < 3 {
-                let wait = 250u64 << attempt;
-                tokio::time::sleep(std::time::Duration::from_millis(
-                    wait / 2 + rand::random::<u64>() % (wait / 2 + 1),
-                ))
-                .await;
-                attempt += 1;
-                continue;
+            match http_retry_policy(msg["method"].as_str(), status) {
+                HttpRetryPolicy::Retry if attempt < 3 => {
+                    let wait = http_retry_after(resp.headers(), status, chrono::Utc::now())
+                        .unwrap_or_else(|| {
+                            let wait = 250u64 << attempt;
+                            std::time::Duration::from_millis(
+                                wait / 2 + rand::random::<u64>() % (wait / 2 + 1),
+                            )
+                        });
+                    tokio::time::sleep(wait).await;
+                    attempt += 1;
+                    continue;
+                }
+                HttpRetryPolicy::Uncertain => {
+                    let error = resp.error_for_status().unwrap_err();
+                    return Err(error).context(format!(
+                        "MCP method '{}' returned HTTP {status}; its outcome is uncertain and it was not retried",
+                        msg["method"].as_str().unwrap_or("<unknown>")
+                    ));
+                }
+                _ => {}
             }
             if status == 404 && request_session.id.is_some() {
                 return Err(HttpSessionExpired {
@@ -827,8 +982,23 @@ impl Connection {
             Ok(response) => Ok(response),
             Err(error) => {
                 let Some(expired) = error.downcast_ref::<HttpSessionExpired>() else {
+                    if !is_idempotent_mcp_method(msg["method"].as_str())
+                        && is_ambiguous_transport_error(&error)
+                    {
+                        return Err(error).context(format!(
+                            "MCP method '{}' failed without a confirmed response; its outcome is uncertain and it was not retried",
+                            msg["method"].as_str().unwrap_or("<unknown>")
+                        ));
+                    }
                     return Err(error);
                 };
+                if !is_idempotent_mcp_method(msg["method"].as_str()) {
+                    self.alive.store(false, Ordering::SeqCst);
+                    return Err(error).context(format!(
+                        "MCP method '{}' returned an expired session; its outcome is uncertain and it was not retried",
+                        msg["method"].as_str().unwrap_or("<unknown>")
+                    ));
+                }
                 self.recover_http_session(expired.generation).await?;
                 match self.http_post(msg, Some(id)).await {
                     Err(error) => {
@@ -875,10 +1045,16 @@ impl Connection {
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let mut guard = CancelOnDrop(Some((self.clone(), id)));
         let answer = if let Io::Http { .. } = self.io {
-            let reply = self
-                .http_request(&msg, id)
-                .await?
-                .context("the server sent no answer")?;
+            let Some(reply) = self.http_request(&msg, id).await? else {
+                let error = anyhow!("the server sent no answer");
+                return Err(if is_idempotent_mcp_method(Some(method)) {
+                    error
+                } else {
+                    error.context(format!(
+                        "MCP method '{method}' received no answer; its outcome is uncertain and it was not retried"
+                    ))
+                });
+            };
             match reply.get("error") {
                 Some(e) => Err(e["message"].as_str().unwrap_or("MCP error").to_string()),
                 None => Ok(reply["result"].clone()),
