@@ -199,9 +199,10 @@ fn until_with_approval_diagnostic(
     test: impl FnMut(&Shell) -> bool,
 ) {
     until_with_failure_category(cx, handle, shell, label, test, |s| {
-        Some(approval_status_category(
-            &s.approval_review_status(),
-            selected_approval_id,
+        Some(format!(
+            "{}; desktop={}",
+            approval_status_category(&s.approval_review_status(), selected_approval_id),
+            s.client_status_notice()
         ))
     });
 }
