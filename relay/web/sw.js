@@ -175,7 +175,7 @@ function beginPushRotation(sourceEndpoint) {
   return updatePushRotation(current => {
     if (current?.state === "disabled") return undefined;
     const relayEndpoint = current && (
-      current.currentEndpoint === sourceEndpoint || current.sourceEndpoint === sourceEndpoint
+      current.state === "acknowledged" || current.currentEndpoint === sourceEndpoint || current.sourceEndpoint === sourceEndpoint
     ) ? current.relayEndpoint : sourceEndpoint;
     return {
       state: "pending",

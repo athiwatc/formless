@@ -321,6 +321,48 @@ test("a null old subscription uses the last relay-acknowledged same-device endpo
   assert.equal(noLineageRecords.has("pending"), false, "without acknowledged lineage, the worker must not guess an endpoint");
 });
 
+test("an unobserved first rotation keeps the acknowledged endpoint for the next change", async () => {
+  const records = new Map();
+  const a = { endpoint: "https://fcm.googleapis.com/silent-a" };
+  const b = { endpoint: "https://fcm.googleapis.com/silent-b" };
+  const c = { endpoint: "https://fcm.googleapis.com/silent-c" };
+  let current = a, lifetime, pending;
+  const registration = { pushManager: { getSubscription: async () => current } };
+  const source = { type: "window", url: "https://formless.example/" };
+  const listeners = workerListeners({
+    self: { registration, clients: { matchAll: async () => [] } },
+    indexedDB: pushRotationDatabase(records),
+  });
+
+  listeners.message({
+    data: { type: "formless-push-rotation-ack", endpoint: a.endpoint }, source,
+    waitUntil: promise => { lifetime = promise; },
+  });
+  await lifetime;
+  assert.equal(records.get("pending").state, "acknowledged");
+
+  current = b;
+  current = c;
+  listeners.pushsubscriptionchange({
+    oldSubscription: b,
+    newSubscription: c,
+    waitUntil: promise => { lifetime = promise; },
+  });
+  await lifetime;
+  assert.equal(records.get("pending").state, "ready");
+  assert.equal(records.get("pending").relayEndpoint, a.endpoint);
+  assert.equal(records.get("pending").currentEndpoint, c.endpoint);
+
+  listeners.message({
+    data: { type: "formless-push-rotation-request" }, source,
+    ports: [{ postMessage: value => { pending = value; } }],
+    waitUntil: promise => { lifetime = promise; },
+  });
+  await lifetime;
+  assert.equal(pending.relayEndpoint, a.endpoint);
+  assert.equal(pending.currentEndpoint, c.endpoint);
+});
+
 test("opt-out remains authoritative over a late relay acknowledgement", async () => {
   const records = new Map();
   const current = { endpoint: "https://fcm.googleapis.com/opted-out-token" };
