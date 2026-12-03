@@ -82,6 +82,69 @@ async fn import_collision_preserves_tool_with_missing_current_version() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn bulk_exports_error_for_tool_with_missing_current_version() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("missing-current-export");
+    let root = paths.data_dir.parent().unwrap().to_path_buf();
+    let mut cfg = Config::default();
+    cfg.naming.enabled = false;
+    cfg.save(&paths).unwrap();
+
+    let store = Store::open(&paths.db_file()).unwrap();
+    let (tool, _) = store
+        .create_tool_version(
+            "missing_current_export_fixture",
+            "first historical version",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){ return {version: 1}; }",
+            &Capabilities::default(),
+            64,
+            "test",
+        )
+        .unwrap();
+    store
+        .create_tool_version(
+            "missing_current_export_fixture",
+            "second historical version",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){ return {version: 2}; }",
+            &Capabilities::default(),
+            64,
+            "test",
+        )
+        .unwrap();
+    drop(store);
+
+    let connection = rusqlite::Connection::open(paths.db_file()).unwrap();
+    connection
+        .execute(
+            "UPDATE tools SET current_version=3 WHERE id=?1",
+            rusqlite::params![&tool.id],
+        )
+        .unwrap();
+    let historical_versions: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM tool_versions WHERE tool_id=?1",
+            rusqlite::params![&tool.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(historical_versions, 2);
+    drop(connection);
+
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    for request in [Request::ExportAll { sessions: false }, Request::ExportTools] {
+        let error = daemon.handle(request).await.unwrap_err().to_string();
+        assert!(error.contains(&tool.name), "{error}");
+        assert!(error.contains("no current version 3"), "{error}");
+    }
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn everything_moves_to_a_new_machine_without_secrets() {
     let _env = credential_env::EnvGuard::isolated();
     let from = temp_paths("expall");

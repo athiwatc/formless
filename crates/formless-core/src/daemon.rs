@@ -11358,7 +11358,21 @@ impl Daemon {
     }
 
     fn export_tool_bundle(&self, id: &str) -> Result<Option<Value>> {
-        let Some((info, ver)) = self.with_store(|st| st.get_tool_current(id))? else {
+        let current = self.with_store(|st| {
+            let Some(info) = st.tool_info(id)? else {
+                return Ok(None);
+            };
+            let Some((_, version)) = st.get_tool_current(id)? else {
+                return Err(anyhow!(
+                    "Tool '{}' (id {}) has no current version {}",
+                    info.name,
+                    info.id,
+                    info.current_version
+                ));
+            };
+            Ok(Some((info, version)))
+        })?;
+        let Some((info, ver)) = current else {
             return Ok(None);
         };
         let example = self.with_reader(|st| st.tool_example(id))?;
