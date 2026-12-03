@@ -3073,7 +3073,7 @@ test('relay reconnect registers only existing push opt-in on the current authent
   const current=c.restorePushSubscription(ws);
   registration.resolve({pushManager:{getSubscription:async()=>subscription}});
   await current;
-  assert.deepEqual(frames,[{relay:'push_subscribe',sub:{endpoint:'https://push.example/private'}}]);
+  assert.deepEqual(frames,[{relay:'push_subscribe',sub:{endpoint:'https://push.example/private'},errorAck:'push_error'}]);
   c.S.pushRegistration.finish(ws);
   for(const change of ['socket','room','channel']){
     const held=deferred();c.navigator.serviceWorker.getRegistration=()=>held.promise;
@@ -3086,6 +3086,333 @@ test('relay reconnect registers only existing push opt-in on the current authent
   c.navigator.serviceWorker.getRegistration=async()=>({pushManager:{getSubscription:async()=>null}});
   Object.assign(c.S,{ws,room:'new-v3-room',channel:{},daemonOnline:true});
   await c.restorePushSubscription(ws);assert.equal(frames.length,1,'no existing opt-in creates no subscription');
+});
+
+test('a rotated subscription waits for and follows an outstanding relay acknowledgement', async () => {
+  const old = { endpoint: 'https://fcm.googleapis.com/old-token', toJSON: () => ({ endpoint: 'https://fcm.googleapis.com/old-token' }) };
+  const rotated = { endpoint: 'https://fcm.googleapis.com/new-token', toJSON: () => ({ endpoint: 'https://fcm.googleapis.com/new-token' }) };
+  let current = old;
+  const frames = [];
+  const c = setup(['restorePushSubscription', 'registerRelayPush', 'boundedPushCleanup'], {
+    navigator: { serviceWorker: { getRegistration: async () => ({ pushManager: { getSubscription: async () => current } }) } },
+  });
+  const ws = {
+    readyState: 1,
+    addEventListener() {},
+    removeEventListener() {},
+    send: frame => frames.push(JSON.parse(frame)),
+  };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+  await c.restorePushSubscription(ws);
+  const first = c.S.pushRegistration;
+  current = rotated;
+  const restore = c.restorePushSubscription(ws);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(frames.length, 1);
+  first.finish(ws, 'accepted');
+  await restore;
+  assert.deepEqual(frames.map(frame => frame.sub.endpoint), [old.endpoint, rotated.endpoint]);
+});
+
+test('a persisted service-worker rotation replaces the old endpoint after the app reconnects', async () => {
+  const oldEndpoint = 'https://fcm.googleapis.com/old-token';
+  const renewalSource = 'https://fcm.googleapis.com/intermediate-token';
+  const old = { endpoint: oldEndpoint, toJSON() { return { endpoint: this.endpoint }; } };
+  const subscription = { endpoint: 'https://fcm.googleapis.com/final-token', toJSON() { return { endpoint: this.endpoint }; } };
+  let current = old;
+  const sentToWorker = [];
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      sentToWorker.push(message);
+      if (message.type === 'formless-push-rotation-request') {
+        current = subscription;
+        ports[0].postMessage({
+          state: 'ready',
+          relayEndpoint: oldEndpoint,
+          sourceEndpoint: renewalSource,
+          currentEndpoint: subscription.endpoint,
+          revision: 'rotation-1',
+        });
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const frames = [];
+  const c = setup(['restorePushSubscription', 'registerRelayPush', 'pendingPushRotation', 'requestPushRotation', 'acknowledgePushRotation'], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+  await c.restorePushSubscription(ws);
+  assert.equal(frames[0].previousEndpoint, oldEndpoint);
+  assert.equal(frames[0].sub.endpoint, subscription.endpoint);
+
+  c.S.pushRegistration.finish(ws, 'accepted');
+  await Promise.resolve();
+  assert.ok(sentToWorker.some(message => message.type === 'formless-push-rotation-ack' && message.endpoint === subscription.endpoint));
+});
+
+test('a rotation completing after the page request timeout notifies the app and registers once', async () => {
+  const relayEndpoint = 'https://fcm.googleapis.com/relay-endpoint';
+  const subscription = { endpoint: 'https://fcm.googleapis.com/current-endpoint', toJSON() { return { endpoint: this.endpoint }; } };
+  let current = { endpoint: relayEndpoint, toJSON() { return { endpoint: this.endpoint }; } };
+  let requestCount = 0, firstRequestResolve;
+  const firstRequest = new Promise(resolve => { firstRequestResolve = resolve; });
+  const timers = [];
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const record = {
+    state: 'ready', relayEndpoint, sourceEndpoint: 'https://fcm.googleapis.com/intermediate-endpoint',
+    currentEndpoint: subscription.endpoint, revision: 'rotation-ready',
+  };
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type !== 'formless-push-rotation-request') return;
+      requestCount++;
+      if (requestCount === 1) firstRequestResolve();
+      else {
+        current = subscription;
+        ports[0].postMessage(record);
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const frames = [];
+  const c = setup(['handleServiceWorkerMessage', 'restorePushSubscription', 'pendingPushRotation', 'requestPushRotation', 'registerRelayPush'], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    setTimeout: callback => { timers.push(callback); return timers.length; },
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+  const timedOutRestore = c.restorePushSubscription(ws);
+  await firstRequest;
+  timers[0]();
+  await timedOutRestore;
+  assert.equal(frames.length, 0, 'an unknown pending state must not register the previous endpoint');
+
+  await c.handleServiceWorkerMessage({ data: { type: 'formless-push-subscription-changed' } });
+  assert.equal(requestCount, 2);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].previousEndpoint, relayEndpoint);
+  assert.equal(frames[0].sub.endpoint, subscription.endpoint);
+});
+
+test('turn off cancels service-worker recovery before removing every known relay endpoint', async () => {
+  const relayEndpoint = 'https://fcm.googleapis.com/relay-endpoint';
+  const sourceEndpoint = 'https://fcm.googleapis.com/source-endpoint';
+  const currentEndpoint = 'https://fcm.googleapis.com/current-endpoint';
+  const order = [], frames = [];
+  let current;
+  const subscription = {
+    endpoint: currentEndpoint,
+    async unsubscribe() { order.push('local-unsubscribe'); current = null; return true; },
+  };
+  current = subscription;
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-cancel') {
+        order.push('cancel-rotation');
+        ports[0].postMessage({ state: 'disabled', relayEndpoint, sourceEndpoint, currentEndpoint, revision: 'disabled-1' });
+      } else if (message.type === 'formless-push-rotation-cancel-complete') {
+        order.push('clear-endpoints');
+        ports[0].postMessage({ state: 'disabled', relayEndpoint: null, sourceEndpoint: null, currentEndpoint: null, revision: 'disabled-2' });
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const frameSignals = [];
+  const waitForFrames = count => frames.length >= count ? Promise.resolve() : new Promise(resolve => { frameSignals[count - 1] = resolve; });
+  const ws = {
+    readyState: 1, addEventListener() {}, removeEventListener() {},
+    send: frame => {
+      frames.push(JSON.parse(frame));
+      frameSignals[frames.length - 1]?.();
+    },
+  };
+  const timers = [];
+  const c = setup([
+    'removePushSubscription', 'cancelPendingPushTest', 'cancelPendingPushRotation', 'completePushRotationCancellation', 'requestPushRotation', 'browserPushSubscription',
+    'boundedPushCleanup', 'removeRelayPush',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    PUSH_ROTATION_CANCEL_MS: 5000,
+    PUSH_CLEANUP_MS: 1500,
+    setTimeout: callback => { timers.push(callback); return timers.length; },
+    clearTimeout() {},
+    crypto: webcrypto,
+  });
+  Object.assign(c.S, {
+    ws, room: 'room', relayReady: true,
+    pushTestResult: { room: 'room', endpoint: currentEndpoint, message: 'The relay connection closed before the test result arrived.' },
+  });
+  const removal = c.removePushSubscription(subscription);
+  await waitForFrames(1);
+  assert.deepEqual(order.slice(0, 1), ['cancel-rotation']);
+  assert.equal(frames.length, 1);
+  for (let index = 0; index < 3; index++) {
+    const request = frames[index];
+    assert.equal(request.relay, 'push_unsubscribe');
+    c.S.pushRemovalAck(ws, request.id, true);
+    if (index < 2) await waitForFrames(index + 2);
+  }
+  const warning = await removal;
+  assert.equal(warning, '');
+  assert.equal(c.S.pushTestResult, null);
+  assert.deepEqual(frames.map(frame => frame.endpoint), [currentEndpoint, relayEndpoint, sourceEndpoint]);
+  assert.ok(order.indexOf('local-unsubscribe') > order.indexOf('cancel-rotation'));
+  assert.ok(order.indexOf('clear-endpoints') > order.indexOf('local-unsubscribe'));
+});
+
+test('opt-out and explicit re-enable are broadcast across open app clients', async () => {
+  const subscription = { endpoint: 'https://fcm.googleapis.com/current-endpoint', toJSON() { return { endpoint: this.endpoint }; } };
+  const frames = [];
+  let requestCount = 0;
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type !== 'formless-push-rotation-request') return;
+      requestCount++;
+      ports[0].postMessage({ state: 'ready', relayEndpoint: null, currentEndpoint: subscription.endpoint, revision: 'ready-1' });
+    } },
+    pushManager: { getSubscription: async () => subscription },
+  };
+  const c = setup([
+    'handleServiceWorkerMessage', 'restorePushSubscription', 'pendingPushRotation', 'requestPushRotation', 'registerRelayPush',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+  c.handleServiceWorkerMessage({ data: { type: 'formless-push-subscription-disabled' } });
+  assert.equal(c.S.pushOptOut, true);
+  await c.restorePushSubscription(ws);
+  assert.equal(requestCount, 0);
+  assert.equal(frames.length, 0);
+
+  await c.handleServiceWorkerMessage({ data: { type: 'formless-push-subscription-enabled' } });
+  assert.equal(c.S.pushOptOut, false);
+  assert.equal(requestCount, 1);
+  assert.equal(frames.length, 1);
+});
+
+test('failed relay cleanup keeps disabled endpoint lineage for a later retry', async () => {
+  const endpoint = 'https://fcm.googleapis.com/current-endpoint';
+  const messages = [];
+  let current = { endpoint, async unsubscribe() { current = null; return true; } };
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      messages.push(message.type);
+      if (message.type === 'formless-push-rotation-cancel') {
+        ports[0].postMessage({ state: 'disabled', relayEndpoint: 'https://fcm.googleapis.com/original-endpoint', sourceEndpoint: endpoint, currentEndpoint: endpoint });
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const ws = { readyState: 0, addEventListener() {}, removeEventListener() {} };
+  const c = setup([
+    'removePushSubscription', 'cancelPendingPushTest', 'cancelPendingPushRotation', 'completePushRotationCancellation', 'requestPushRotation', 'browserPushSubscription',
+    'boundedPushCleanup', 'removeRelayPush',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_CANCEL_MS: 5000,
+    PUSH_CLEANUP_MS: 1500,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    crypto: webcrypto,
+  });
+  Object.assign(c.S, { ws, relayReady: true });
+  const warning = await c.removePushSubscription(current);
+  assert.match(warning, /did not confirm removal/);
+  assert.deepEqual(messages, ['formless-push-rotation-cancel']);
+});
+
+test('Forget uses the same notification removal path', async () => {
+  let removalCount = 0, reloaded = false;
+  const c = setup(['forget'], {
+    cancelReconnect() {},
+    sessionStorage: { removeItem() {} },
+    removePushSubscription: async () => { removalCount++; return ''; },
+    history: { replaceState() {} },
+    location: { pathname: '/', reload() { reloaded = true; } },
+    toast() {},
+  });
+  Object.assign(c.S, { local: false, ws: { close() {} } });
+  await c.forget();
+  assert.equal(removalCount, 1);
+  assert.equal(c.S.forgetting, true);
+  assert.equal(reloaded, true);
+});
+
+test('explicit notification opt-in clears a disabled rotation record before registering', async () => {
+  const messages = [], frames = [];
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      messages.push(message.type);
+      if (message.type === 'formless-push-rotation-enable') ports[0].postMessage({ enabled: true, record: null });
+    } },
+  };
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  const subscription = { endpoint: 'https://fcm.googleapis.com/new-opt-in', toJSON() { return { endpoint: this.endpoint }; } };
+  const c = setup(['pushOn', 'enablePushRotation', 'requestPushRotation', 'registerRelayPush'], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_CANCEL_MS: 5000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    renderView() {},
+  });
+  Object.assign(c.S, { ws, room: 'room' });
+  await c.pushOn(subscription);
+  assert.deepEqual(messages, ['formless-push-rotation-enable']);
+  assert.deepEqual(frames.map(frame => frame.sub.endpoint), [subscription.endpoint]);
 });
 
 test('relay reconnect skips a refused endpoint and a successful manual retry clears the refusal', async () => {
@@ -3118,8 +3445,156 @@ test('relay reconnect skips a refused endpoint and a successful manual retry cle
   assert.equal(frames.length, 2);
   c.S.pushRegistration.finish(reconnect, 'accepted');
   assert.equal(c.S.pushRefusal, null);
+  assert.equal(c.S.pushAcknowledged.room, 'room');
+  assert.equal(c.S.pushAcknowledged.endpoint, endpoint);
   await c.restorePushSubscription(reconnect);
   assert.equal(frames.length, 3);
+});
+
+test('same subscription re-registration preserves its completed test result', () => {
+  const endpoint = 'https://fcm.googleapis.com/current-device';
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send() {} };
+  const c = setup(['registerRelayPush']);
+  const result = { room: 'room', endpoint, message: 'The relay connection closed before the test result arrived.' };
+  Object.assign(c.S, { ws, room: 'room', pushTestResult: result });
+
+  c.registerRelayPush(ws, { endpoint, toJSON: () => ({ endpoint }) });
+  assert.equal(c.S.pushTestResult, result);
+});
+
+test('new subscription refusal clears a stale test disconnect result', () => {
+  const endpoint = 'https://fcm.googleapis.com/new-device';
+  const oldEndpoint = 'https://fcm.googleapis.com/old-device';
+  const frames = [];
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  const c = setup(['registerRelayPush', 'pushRefused'], { toast() {}, renderView() {} });
+  Object.assign(c.S, {
+    ws, room: 'room', view: 'settings',
+    pushTestResult: { room: 'room', endpoint: oldEndpoint, message: 'The relay connection closed before the test result arrived.' },
+  });
+
+  c.registerRelayPush(ws, { endpoint, toJSON: () => ({ endpoint }) });
+  assert.equal(c.S.pushTestResult, null);
+  c.pushRefused(ws, { operation: 'subscribe', reason: 'capacity' });
+  assert.equal(c.S.pushTestResult, null);
+  assert.match(c.S.pushRefusal.message, /device limit/);
+  assert.deepEqual(frames.map(frame => frame.sub.endpoint), [endpoint]);
+});
+
+test('Settings waits for relay acknowledgement and shows each test push result', async () => {
+  const endpoint = 'https://fcm.googleapis.com/private-token';
+  const subscription = { endpoint };
+  const h = (tag, attrs, ...children) => ({
+    tag, attrs, children,
+    replaceChildren(...next) { this.children = next; },
+  });
+  const c = setup(['pushControl', 'pushTestResultText'], {
+    navigator: { serviceWorker: { getRegistration: async () => ({ pushManager: { getSubscription: async () => subscription } }) } },
+    window: { PushManager: function PushManager() {}, Notification: function Notification() {} },
+    Notification: function Notification() {},
+    h,
+  });
+  Object.assign(c.S, {
+    room: 'room',
+    ws: { readyState: 1 },
+    pushTestResult: { room: 'room', endpoint, response: { state: 'ok', subscriptions: [
+      { device: 1, service: 'fcm.googleapis.com', outcome: 'delivered', status: 201 },
+      { device: 2, service: 'updates.push.services.mozilla.com', outcome: 'rejected', status: 401 },
+    ] } },
+  });
+  const plain = node => typeof node === 'string' ? node : (node?.children || []).map(plain).join(' ');
+  const render = async () => {
+    const box = c.pushControl();
+    await new Promise(resolve => setImmediate(resolve));
+    return plain(box);
+  };
+
+  const waiting = await render();
+  assert.match(waiting, /not confirmed/);
+  assert.doesNotMatch(waiting, /Send test notification/);
+  c.S.pushAcknowledged = { room: 'room', endpoint };
+  const enabled = await render();
+  assert.match(enabled, /on/);
+  assert.match(enabled, /Send test notification/);
+  assert.match(enabled, /device 1: accepted \(HTTP 201\)/);
+  assert.match(enabled, /device 2: rejected \(HTTP 401\)/);
+});
+
+test('Settings test push requests require an acknowledged subscription and retain relay results', () => {
+  const frames = [], listeners = {};
+  const ws = {
+    readyState: 1,
+    addEventListener: (type, handler) => { listeners[type] = handler; },
+    removeEventListener: type => { delete listeners[type]; },
+    send: frame => frames.push(JSON.parse(frame)),
+  };
+  const toasts = [];
+  const c = setup(['pushTest', 'finishPushTest'], {
+    crypto: webcrypto,
+    PUSH_TEST_TIMEOUT_MS: 45000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    toast: message => toasts.push(message),
+  });
+  Object.assign(c.S, { ws, room: 'room', relayReady: true });
+  c.pushTest({ endpoint: 'https://fcm.googleapis.com/private-token' });
+  assert.equal(frames.length, 0);
+  assert.match(toasts[0], /Wait for the relay to confirm/);
+
+  c.S.pushAcknowledged = { room: 'room', endpoint: 'https://fcm.googleapis.com/private-token' };
+  c.pushTest({ endpoint: 'https://fcm.googleapis.com/private-token' });
+  assert.deepEqual(frames.map(frame => frame.relay), ['push_test']);
+  const id = frames[0].id;
+  c.finishPushTest(ws, id, { state: 'ok', subscriptions: [{ device: 1, service: 'fcm.googleapis.com', outcome: 'delivered', status: 201 }] });
+  assert.equal(c.S.pushTest, null);
+  assert.equal(c.S.pushTestResult.endpoint, 'https://fcm.googleapis.com/private-token');
+  assert.equal(c.S.pushTestResult.response.subscriptions[0].status, 201);
+  assert.equal(listeners.close, undefined);
+});
+
+test('opt-out cancels a pending test so late response, timeout or close cannot restore its result', async () => {
+  const endpoint = 'https://fcm.googleapis.com/test-device';
+  const frames = [], cleared = [];
+  const listeners = new Map();
+  let timeout;
+  const ws = {
+    readyState: 1,
+    addEventListener: (type, handler) => listeners.set(type, handler),
+    removeEventListener: (type, handler) => { if (listeners.get(type) === handler) listeners.delete(type); },
+    send: frame => frames.push(JSON.parse(frame)),
+  };
+  const c = setup([
+    'pushTest', 'finishPushTest', 'cancelPendingPushTest', 'removePushSubscription', 'browserPushSubscription',
+  ], {
+    crypto: { randomUUID: () => 'test-id' },
+    PUSH_TEST_TIMEOUT_MS: 45000,
+    setTimeout: callback => { timeout = callback; return 9; },
+    clearTimeout: id => cleared.push(id),
+  });
+  Object.assign(c.S, { ws, room: 'room', relayReady: true, pushAcknowledged: { room: 'room', endpoint } });
+  c.pushTest({ endpoint });
+  const pending = c.S.pushTest;
+  const removal = c.removePushSubscription();
+  assert.equal(c.S.pushTest, null);
+  assert.equal(c.S.pushTestResult, null);
+  assert.deepEqual(cleared, [9]);
+  assert.equal(listeners.has('close'), false);
+  await removal;
+
+  timeout();
+  pending.closed();
+  c.finishPushTest(ws, frames[0].id, { state: 'ok' });
+  assert.equal(c.S.pushTestResult, null);
+});
+
+test('service worker subscription rotation registers through the current relay session', () => {
+  const registered = [], ws = { readyState: 1 };
+  const c = setup(['handleServiceWorkerMessage'], {
+    restorePushSubscription: (...args) => registered.push(args),
+  });
+  c.S.ws = ws;
+  c.handleServiceWorkerMessage({ data: { type: 'formless-push-subscription-changed', previousEndpoint: 'https://push.example/old' } });
+  assert.deepEqual(registered, [[ws]]);
 });
 
 test('Session selection pruning retains filter-hidden IDs and removes missing IDs', () => {
