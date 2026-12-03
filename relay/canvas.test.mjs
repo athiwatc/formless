@@ -43,6 +43,34 @@ test('Canvas history diff marks harmless line changes', () => {
   assert.equal(flatten(result), ' intro\n-old text\n+new text\n outro');
 });
 
+test('Diff to head compares saved versions instead of the unsaved draft', async () => {
+  const state = {
+    sessionId: 'session',
+    canvasId: 'canvas',
+    headVersionId: 'head-version',
+    content: 'unsaved draft',
+    reviewed: { version: { version_id: 'old-version' }, content: 'old saved text' },
+  };
+  const reads = [];
+  let rendered = 0;
+  context.S = { canvas: state };
+  context.act = async request => {
+    reads.push(request.version_id);
+    return { content: 'current saved head' };
+  };
+  context.renderCanvasPane = () => { rendered++; };
+  vm.runInContext(fn('showCanvasDiff') + '\nthis.showCanvasDiff = showCanvasDiff;', context);
+  await context.showCanvasDiff('old-version');
+
+  const flatten = value => typeof value === 'string'
+    ? value
+    : value.children.map(flatten).join('');
+  assert.deepEqual(reads, ['head-version']);
+  assert.equal(flatten(state.diff), '-old saved text\n+current saved head');
+  assert.equal(flatten(state.diff).includes('unsaved draft'), false);
+  assert.equal(rendered, 1);
+});
+
 test('Canvas history diff handles large valid CSV documents without a huge argument spread', () => {
   const count = 40000;
   const before = Array.from({ length: count }, (_, i) => \`\${i},old\`).join('\n');
