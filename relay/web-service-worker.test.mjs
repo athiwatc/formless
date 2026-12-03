@@ -196,11 +196,12 @@ test("subscription rotation restores the relay subscription and notifies open ap
 test("rotation survives without an open app window until the relay acknowledges replacement", async () => {
   const records = new Map(), subscribed = [];
   const old = { endpoint: "https://fcm.googleapis.com/old-token", unsubscribe: async () => true };
+  let current = old;
   const registration = {
     scope: "https://formless.example/",
     pushManager: {
-      getSubscription: async () => old,
-      subscribe: async () => { const next = { endpoint: "https://fcm.googleapis.com/new-token" }; subscribed.push(next); return next; },
+      getSubscription: async () => current,
+      subscribe: async () => { const next = { endpoint: "https://fcm.googleapis.com/new-token" }; current = next; subscribed.push(next); return next; },
     },
   };
   const indexedDB = pushRotationDatabase(records);
@@ -240,7 +241,114 @@ test("rotation survives without an open app window until the relay acknowledges 
     waitUntil: promise => { lifetime = promise; },
   });
   await lifetime;
-  assert.equal(records.has("pending"), false);
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(records.get("pending")).filter(([key]) => key !== "revision")),
+    { state: "acknowledged", relayEndpoint: subscribed[0].endpoint, sourceEndpoint: subscribed[0].endpoint, currentEndpoint: subscribed[0].endpoint },
+  );
+});
+
+test("a null old subscription uses the last relay-acknowledged same-device endpoint", async () => {
+  const records = new Map();
+  const old = { endpoint: "https://fcm.googleapis.com/acknowledged-token" };
+  const next = { endpoint: "https://fcm.googleapis.com/rotated-token" };
+  let current = old, lifetime, pending;
+  const registration = { pushManager: { getSubscription: async () => current } };
+  const source = { type: "window", url: "https://formless.example/" };
+  const indexedDB = pushRotationDatabase(records);
+  const listeners = workerListeners({
+    self: { registration, clients: { matchAll: async () => [] } },
+    indexedDB,
+  });
+
+  listeners.message({
+    data: { type: "formless-push-rotation-ack", endpoint: old.endpoint },
+    source,
+    waitUntil: promise => { lifetime = promise; },
+  });
+  await lifetime;
+  assert.equal(records.get("pending").state, "acknowledged");
+
+  current = next;
+  listeners.pushsubscriptionchange({
+    oldSubscription: null,
+    newSubscription: next,
+    waitUntil: promise => { lifetime = promise; },
+  });
+  await lifetime;
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(records.get("pending")).filter(([key]) => key !== "revision")),
+    { state: "ready", relayEndpoint: old.endpoint, sourceEndpoint: old.endpoint, currentEndpoint: next.endpoint },
+  );
+
+  listeners.message({
+    data: { type: "formless-push-rotation-request" }, source,
+    ports: [{ postMessage: value => { pending = value; } }],
+    waitUntil: promise => { lifetime = promise; },
+  });
+  await lifetime;
+  assert.equal(pending.relayEndpoint, old.endpoint);
+  assert.equal(pending.currentEndpoint, next.endpoint);
+
+  listeners.message({
+    data: { type: "formless-push-rotation-ack", endpoint: next.endpoint },
+    source,
+    waitUntil: promise => { lifetime = promise; },
+  });
+  await lifetime;
+  assert.deepEqual(
+    Object.fromEntries(Object.entries(records.get("pending")).filter(([key]) => key !== "revision")),
+    { state: "acknowledged", relayEndpoint: next.endpoint, sourceEndpoint: next.endpoint, currentEndpoint: next.endpoint },
+  );
+
+  const noLineageRecords = new Map();
+  const noLineageListeners = workerListeners({
+    self: { registration: { pushManager: { getSubscription: async () => next } }, clients: { matchAll: async () => [] } },
+    indexedDB: pushRotationDatabase(noLineageRecords),
+  });
+  noLineageListeners.message({
+    data: { type: "formless-push-rotation-ack", endpoint: old.endpoint },
+    source,
+    waitUntil: promise => { lifetime = promise; },
+  });
+  await lifetime;
+  assert.equal(noLineageRecords.has("pending"), false, "an acknowledgement for a non-current subscription is ignored");
+  noLineageListeners.pushsubscriptionchange({
+    oldSubscription: null,
+    newSubscription: next,
+    waitUntil: promise => { lifetime = promise; },
+  });
+  await lifetime;
+  assert.equal(noLineageRecords.has("pending"), false, "without acknowledged lineage, the worker must not guess an endpoint");
+});
+
+test("opt-out remains authoritative over a late relay acknowledgement", async () => {
+  const records = new Map();
+  const current = { endpoint: "https://fcm.googleapis.com/opted-out-token" };
+  const registration = { pushManager: { getSubscription: async () => current } };
+  const source = { type: "window", url: "https://formless.example/" };
+  const listeners = workerListeners({
+    self: { registration, clients: { matchAll: async () => [] } },
+    indexedDB: pushRotationDatabase(records),
+  });
+  let lifetime;
+  const send = (type, endpoint) => {
+    let response;
+    listeners.message({
+      data: { type, ...(endpoint ? { endpoint } : {}) }, source,
+      ports: [{ postMessage: value => { response = value; } }],
+      waitUntil: promise => { lifetime = promise; },
+    });
+    return Promise.resolve().then(() => lifetime).then(() => response);
+  };
+
+  await send("formless-push-rotation-ack", current.endpoint);
+  await send("formless-push-rotation-cancel", current.endpoint);
+  await send("formless-push-rotation-cancel-complete");
+  const optedOut = records.get("pending");
+  assert.equal(optedOut.state, "disabled");
+  assert.equal(optedOut.currentEndpoint, null);
+  await send("formless-push-rotation-ack", current.endpoint);
+  assert.deepEqual(records.get("pending"), optedOut);
 });
 
 test("offline VAPID lookup keeps rotation pending and retries after the app reconnects", async () => {
@@ -347,7 +455,8 @@ test("an unacknowledged A-to-B-to-C rotation keeps A as the relay endpoint", asy
     waitUntil: promise => { lifetime = promise; },
   });
   await lifetime;
-  assert.equal(records.has("pending"), false);
+  assert.equal(records.get("pending").state, "acknowledged");
+  assert.equal(records.get("pending").currentEndpoint, c.endpoint);
 });
 
 test("turning off cancels pending recovery and prevents reconnect from restoring the subscription", async () => {

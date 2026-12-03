@@ -8187,7 +8187,11 @@
       if (["pending", "unavailable"].includes(pendingRotation?.state)) return;
       const sub = await reg.pushManager.getSubscription();
       if (sub && canRestore()) {
-        const replaceEndpoint = pendingRotation?.state === "ready" ? pendingRotation.relayEndpoint : null;
+        const replaceEndpoint = pendingRotation?.state === "ready"
+          ? pendingRotation.relayEndpoint
+          : pendingRotation?.state === "acknowledged" && pendingRotation.currentEndpoint !== sub.endpoint
+            ? pendingRotation.currentEndpoint
+            : null;
         if (S.pushRefusal?.room === room && S.pushRefusal?.endpoint === sub.endpoint && !replaceEndpoint) return;
         const pending = S.pushRegistration;
         if (pending?.socket === ws && pending.endpoint !== sub.endpoint) {
@@ -8219,7 +8223,7 @@
           if (outcome === "accepted") {
             S.pushAcknowledged = { room, endpoint: wire.endpoint };
             S.pushSetupProblem = null;
-            if (replaceEndpoint) acknowledgePushRotation(wire.endpoint);
+            acknowledgePushRotation(wire.endpoint);
             if (S.pushRefusal?.room === room && S.pushRefusal?.endpoint === wire.endpoint) S.pushRefusal = null;
             if (interactive && !S.forgetting) note("This device gets a notification when an approval or question waits.");
           } else {
@@ -8290,7 +8294,8 @@
       return;
     }
     if (value.operation !== "subscribe") return;
-    const message = value.reason === "capacity" ? "The relay has reached its notification device limit."
+    const message = value.reason === "capacity"
+      ? "The relay has reached its 10-device notification limit. This subscription wasn't added, and no other device was removed. If this browser just rotated its subscription, the previous subscription could not be identified for safe replacement. Turn off notifications on an unused device, then retry."
       : value.reason === "busy" ? "The relay is busy. Retry notification setup."
       : value.reason === "invalid" ? "The relay refused this browser's notification subscription because it is invalid."
       : value.reason === "unconfigured" ? value.detail || "Push notifications are not configured on this relay."

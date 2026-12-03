@@ -3069,7 +3069,7 @@ test('a rotated subscription waits for and follows an outstanding relay acknowle
   const rotated = { endpoint: 'https://fcm.googleapis.com/new-token', toJSON: () => ({ endpoint: 'https://fcm.googleapis.com/new-token' }) };
   let current = old;
   const frames = [];
-  const c = setup(['restorePushSubscription', 'registerRelayPush', 'boundedPushCleanup'], {
+  const c = setup(['restorePushSubscription', 'registerRelayPush', 'boundedPushCleanup', 'acknowledgePushRotation'], {
     navigator: { serviceWorker: { getRegistration: async () => ({ pushManager: { getSubscription: async () => current } }) } },
   });
   const ws = {
@@ -3399,7 +3399,7 @@ test('relay reconnect skips a refused endpoint and a successful manual retry cle
     readyState: 1, addEventListener() {}, removeEventListener() {},
     send: frame => frames.push(JSON.parse(frame)),
   });
-  const c = setup(['restorePushSubscription', 'registerRelayPush', 'pushRefused'], {
+  const c = setup(['restorePushSubscription', 'registerRelayPush', 'pushRefused', 'acknowledgePushRotation'], {
     navigator: { serviceWorker: { getRegistration: async () => ({
       pushManager: { getSubscription: async () => subscription },
     }) } },
@@ -3438,6 +3438,65 @@ test('same subscription re-registration preserves its completed test result', ()
   assert.equal(c.S.pushTestResult, result);
 });
 
+test('accepted initial registration persists same-device lineage through the service worker', async () => {
+  const endpoint = 'https://fcm.googleapis.com/fixture/acknowledged-device';
+  const posted = [], frames = [];
+  const registration = { active: { postMessage: message => posted.push(message) } };
+  const c = setup(['registerRelayPush', 'acknowledgePushRotation'], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room' });
+
+  c.registerRelayPush(ws, { endpoint, toJSON: () => ({ endpoint }) });
+  assert.deepEqual(frames, [{ relay: 'push_subscribe', sub: { endpoint }, errorAck: 'push_error' }]);
+  c.S.pushRegistration.finish(ws, 'accepted');
+  await Promise.resolve();
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, 'formless-push-rotation-ack');
+  assert.equal(posted[0].endpoint, endpoint);
+});
+
+test('reconnect replaces with the last acknowledged endpoint when old subscription is absent', async () => {
+  const oldEndpoint = 'https://fcm.googleapis.com/fixture/acknowledged-old';
+  const endpoint = 'https://fcm.googleapis.com/fixture/rotated-current';
+  const subscription = { endpoint, toJSON: () => ({ endpoint }) };
+  const frames = [];
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-request') {
+        ports[0].postMessage({
+          state: 'acknowledged', relayEndpoint: oldEndpoint, sourceEndpoint: oldEndpoint,
+          currentEndpoint: oldEndpoint, revision: 'acknowledged-1',
+        });
+      }
+    } },
+    pushManager: { getSubscription: async () => subscription },
+  };
+  const c = setup([
+    'restorePushSubscription', 'registerRelayPush', 'pendingPushRotation', 'requestPushRotation', 'acknowledgePushRotation',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+
+  await c.restorePushSubscription(ws);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].previousEndpoint, oldEndpoint);
+  assert.equal(frames[0].sub.endpoint, endpoint);
+});
+
 test('new subscription refusal clears a stale test disconnect result', () => {
   const endpoint = 'https://fcm.googleapis.com/new-device';
   const oldEndpoint = 'https://fcm.googleapis.com/old-device';
@@ -3453,7 +3512,10 @@ test('new subscription refusal clears a stale test disconnect result', () => {
   assert.equal(c.S.pushTestResult, null);
   c.pushRefused(ws, { operation: 'subscribe', reason: 'capacity' });
   assert.equal(c.S.pushTestResult, null);
-  assert.match(c.S.pushRefusal.message, /device limit/);
+  assert.match(c.S.pushRefusal.message, /10-device notification limit/);
+  assert.match(c.S.pushRefusal.message, /no other device was removed/);
+  assert.match(c.S.pushRefusal.message, /previous subscription could not be identified for safe replacement/);
+  assert.doesNotMatch(c.S.pushRefusal.message, /https?:\/\//);
   assert.deepEqual(frames.map(frame => frame.sub.endpoint), [endpoint]);
 });
 
