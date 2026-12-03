@@ -17474,6 +17474,16 @@ impl Daemon {
         if fallback_enabled && !summary_models.contains(&main_model) {
             summary_models.push(main_model.clone());
         }
+        for fallback in compact_provider.settings().fallback_models.iter().chain(
+            fallback_enabled
+                .then_some(main_provider.settings().fallback_models.iter())
+                .into_iter()
+                .flatten(),
+        ) {
+            if !summary_models.contains(fallback) {
+                summary_models.push(fallback.clone());
+            }
+        }
         let mut summary_budgets = Vec::with_capacity(summary_models.len());
         for summary_model in summary_models {
             let model_context_tokens = if summary_model == main_model {
@@ -22304,6 +22314,109 @@ mod internal_usage_tests {
                 "source content {marker} was not sent"
             );
         }
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_compaction_override_chunks_for_its_fallback_window() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let max_output = body["max_tokens"].as_u64().unwrap_or_default() as usize;
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let context_limit = if model == "small" { 2_048 } else { 8_192 };
+                    seen.lock()
+                        .unwrap()
+                        .push((model.clone(), prompt_tokens, max_output));
+                    if prompt_tokens + max_output > context_limit {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt and output exceed model context"})),
+                        )
+                            .into_response();
+                    }
+                    if model == "large" {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline primary model failure"})),
+                        )
+                            .into_response();
+                    }
+                    AxumJson(json!({
+                        "choices": [{"message": {"content": "short summary"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 2}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.fallback_models = vec!["small".into()];
+        config.provider.max_retries = 0;
+        config
+            .provider
+            .model_context_tokens
+            .insert("large".into(), 8_192);
+        config
+            .provider
+            .model_context_tokens
+            .insert("small".into(), 2_048);
+        config.compaction.model = Some("large".into());
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..4 {
+                    let text = format!("fallback_marker_{index} {}", "fact ".repeat(800));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 8_192, last, None)
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.len() >= 4,
+            "input should be split for the small fallback: {requests:?}"
+        );
+        assert_eq!(requests[0].0, "large", "keep the configured dispatch order");
+        assert_eq!(
+            requests[1].0, "small",
+            "keep the provider fallback behavior"
+        );
+        assert!(requests.iter().any(|(model, _, _)| model == "small"));
+        assert!(requests.iter().all(|(model, prompt, output)| {
+            prompt + output <= if model == "small" { 2_048 } else { 8_192 }
+        }));
         drop(requests);
         drop(provider);
         drop(daemon);
