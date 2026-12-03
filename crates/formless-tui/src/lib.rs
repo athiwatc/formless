@@ -17767,6 +17767,7 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
             day = Some(d);
         }
         let first_line = lines.len();
+        let content_line;
         match m.role.as_str() {
             "user" => {
                 if m.generated_by.is_none() {
@@ -17791,6 +17792,7 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
                         fg(app.color, Color::Yellow),
                     ));
                 }
+                content_line = lines.len();
                 let focused = app.current_question().is_none()
                     && app.call_focus.as_deref() == Some(&format!("msg:{}", m.id));
                 if focused {
@@ -17845,10 +17847,12 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
                     continue;
                 }
                 open_group(&mut lines, &mut group, "assistant", None, when);
+                content_line = lines.len();
                 lines.push(tool_result_line(m, app.color));
             }
             "system-note" => {
                 open_group(&mut lines, &mut group, "system-note", None, when);
+                content_line = lines.len();
                 for l in m.content.lines() {
                     lines.push(Line::styled(
                         format!("  {l}"),
@@ -17861,6 +17865,7 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
                 if let Some(via) = served_by(m) {
                     lines.push(Line::styled(format!("  {via}"), ui::dim(app.color)));
                 }
+                content_line = lines.len();
                 let focused = app.call_focus.as_deref() == Some(&format!("msg:{}", m.id));
                 if focused {
                     focus_line = Some(lines.len());
@@ -17915,7 +17920,7 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
         if let Some(footer) = footers.get(&mi) {
             lines.push(Line::styled(format!("  {footer}"), ui::dim(app.color)));
         }
-        message_lines.push((m.seq, first_line));
+        message_lines.push((m.seq, content_line));
     }
     if search_line.is_none() {
         if let Some(call) = search_target.and_then(|target| target.call.as_ref()) {
@@ -18280,6 +18285,13 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus
             } else {
                 top.saturating_sub((-delta) as usize)
             });
+            if let Some(from) = app.unseen_from.as_mut() {
+                *from = if delta >= 0 {
+                    from.saturating_add(delta as usize)
+                } else {
+                    from.saturating_sub((-delta) as usize)
+                };
+            }
         }
     }
     let scroll_top = match app.chat_scroll_top {
@@ -25307,6 +25319,70 @@ mod tests {
         assert_eq!(app.history_revision, Some(8));
         assert_eq!(app.history_scroll_anchor, None);
         assert_eq!(app.chat_scroll_top, None);
+    }
+
+    #[test]
+    fn older_same_role_page_preserves_content_row_without_new_output_badge() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.messages = (99_901..=100_000)
+            .map(|seq| history_message("s1", seq, format!("seq-{seq:06}")))
+            .map(|mut message| {
+                message.role = "assistant".into();
+                message
+            })
+            .collect();
+        app.history_revision = Some(7);
+        app.history_has_older = true;
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        let _ = render(&mut app, 80, 20);
+        app.scroll_chat_up(usize::MAX);
+        let before = render(&mut app, 80, 20);
+        let before_row = before
+            .lines()
+            .position(|line| line.contains("seq-099901"))
+            .expect("first cached message is visible at the top of history");
+        let page = next_page_request(&sent);
+        assert!(matches!(
+            &page.request,
+            Request::GetSessionPage {
+                before_seq: Some(99_901),
+                limit: Some(100),
+                ..
+            }
+        ));
+
+        tx.send(ServerMessage::Response {
+            id: page.id,
+            ok: true,
+            result: Some(history_result(
+                (99_801..=99_900)
+                    .map(|seq| {
+                        let mut message = history_message("s1", seq, format!("seq-{seq:06}"));
+                        message.role = "assistant".into();
+                        message
+                    })
+                    .collect(),
+                true,
+                7,
+                false,
+            )),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.messages[99].role, app.messages[100].role);
+        let after = render(&mut app, 80, 20);
+        let after_row = after
+            .lines()
+            .position(|line| line.contains("seq-099901"))
+            .expect("cached message remains visible after prepend");
+        assert_eq!(after_row, before_row);
+        assert!(!after.contains("new lines · End"), "{after}");
     }
 
     #[test]
