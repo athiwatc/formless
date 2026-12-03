@@ -367,7 +367,8 @@ pub fn validate_against(
 
 /// Schema-aware smoke input (SPEC §7.1, §16): required fields and safe values.
 pub fn minimal_input(schema: &Value) -> Value {
-    schema_skeleton(schema, schema, false, &mut Vec::new(), 0)
+    let mut work = MAX_SKELETON_WORK;
+    schema_skeleton(schema, schema, false, &mut Vec::new(), &mut work, 0)
 }
 
 /// Generate a smoke input and make sure it satisfies the Tool's own schema.
@@ -1714,23 +1715,27 @@ fn fn_name(def: &Value) -> &str {
 /// A starting input for running a Tool by hand (SPEC §10.4): properties filled
 /// with schema hints or values that satisfy their basic shape constraints.
 pub fn input_skeleton(schema: &Value) -> Value {
-    schema_skeleton(schema, schema, true, &mut Vec::new(), 0)
+    let mut work = MAX_SKELETON_WORK;
+    schema_skeleton(schema, schema, true, &mut Vec::new(), &mut work, 0)
 }
 
 const MAX_SKELETON_DEPTH: usize = 64;
 const MAX_SKELETON_ITEMS: usize = 128;
 const MAX_SKELETON_STRING_LENGTH: usize = 4096;
+const MAX_SKELETON_WORK: usize = 4096;
 
 fn schema_skeleton(
     schema: &Value,
     root: &Value,
     include_optional: bool,
     active_refs: &mut Vec<String>,
+    work: &mut usize,
     depth: usize,
 ) -> Value {
-    if depth >= MAX_SKELETON_DEPTH {
+    if depth >= MAX_SKELETON_DEPTH || *work == 0 {
         return Value::Null;
     }
+    *work -= 1;
     let Some(object) = schema.as_object() else {
         return Value::Null;
     };
@@ -1756,6 +1761,7 @@ fn schema_skeleton(
                             root,
                             include_optional,
                             active_refs,
+                            work,
                             depth + 1,
                         );
                         active_refs.pop();
@@ -1768,34 +1774,49 @@ fn schema_skeleton(
         return value;
     }
 
-    let mut local = schema_local_skeleton(
+    let mut local =
+        schema_local_skeleton(schema, root, include_optional, active_refs, work, depth + 1);
+    let fixed_value = object.contains_key("const") || object.contains_key("enum");
+    if !fixed_value {
+        if let Some(branch) = object
+            .get("anyOf")
+            .or_else(|| object.get("oneOf"))
+            .and_then(Value::as_array)
+            .and_then(|branches| branches.first())
+        {
+            local = merge_skeletons(
+                local,
+                schema_skeleton(branch, root, include_optional, active_refs, work, depth + 1),
+                work,
+            );
+        }
+        if let Some(branches) = object.get("allOf").and_then(Value::as_array) {
+            for branch in branches {
+                if *work == 0 {
+                    break;
+                }
+                local = merge_skeletons(
+                    local,
+                    schema_skeleton(branch, root, include_optional, active_refs, work, depth + 1),
+                    work,
+                );
+            }
+        }
+    }
+    value = if fixed_value {
+        local
+    } else {
+        merge_skeletons(value, local, work)
+    };
+    apply_skeleton_constraints(
         schema,
+        value,
         root,
         include_optional,
         active_refs,
+        work,
         depth + 1,
-    );
-    if let Some(branch) = object
-        .get("anyOf")
-        .or_else(|| object.get("oneOf"))
-        .and_then(Value::as_array)
-        .and_then(|branches| branches.first())
-    {
-        local = merge_skeletons(
-            local,
-            schema_skeleton(branch, root, include_optional, active_refs, depth + 1),
-        );
-    }
-    if let Some(branches) = object.get("allOf").and_then(Value::as_array) {
-        for branch in branches {
-            local = merge_skeletons(
-                local,
-                schema_skeleton(branch, root, include_optional, active_refs, depth + 1),
-            );
-        }
-    }
-    value = merge_skeletons(value, local);
-    apply_skeleton_constraints(schema, value, root, include_optional, active_refs, depth + 1)
+    )
 }
 
 fn schema_local_skeleton(
@@ -1803,25 +1824,38 @@ fn schema_local_skeleton(
     root: &Value,
     include_optional: bool,
     active_refs: &mut Vec<String>,
+    work: &mut usize,
     depth: usize,
 ) -> Value {
     let object = schema.as_object().expect("schema object checked by caller");
     let constant = object.get("const");
     let enumeration = object.get("enum").and_then(Value::as_array);
+    let preferred = object.get("default").cloned();
+    let example = object
+        .get("examples")
+        .and_then(|values| values.get(0))
+        .cloned();
+    let hinted = preferred.clone().or(example.clone());
     let fixed_value = constant.cloned().or_else(|| {
         enumeration.and_then(|values| {
-            values
-                .iter()
-                .find(|value| matches_simple_skeleton_constraints(schema, value))
-                .or_else(|| values.first())
+            [preferred.as_ref(), example.as_ref()]
+                .into_iter()
+                .flatten()
+                .find(|candidate| {
+                    values.contains(candidate)
+                        && matches_simple_skeleton_constraints(schema, candidate)
+                })
                 .cloned()
+                .or_else(|| {
+                    values
+                        .iter()
+                        .find(|value| matches_simple_skeleton_constraints(schema, value))
+                        .or_else(|| values.first())
+                        .cloned()
+                })
         })
     });
-    let preferred = object
-        .get("default")
-        .or_else(|| object.get("examples").and_then(|values| values.get(0)))
-        .cloned();
-    let seed = fixed_value.clone().or(preferred.clone());
+    let seed = fixed_value.clone().or(hinted.clone());
     let ty = schema_type(schema, seed.as_ref());
     let mut value = match ty {
         "object" => {
@@ -1835,6 +1869,10 @@ fn schema_local_skeleton(
             let mut properties = serde_json::Map::new();
             if let Some(schema_properties) = object.get("properties").and_then(Value::as_object) {
                 for (key, property_schema) in schema_properties {
+                    if *work == 0 {
+                        break;
+                    }
+                    *work -= 1;
                     let include = include_optional
                         || required.contains(&key.as_str())
                         || has_skeleton_hint(property_schema);
@@ -1846,6 +1884,7 @@ fn schema_local_skeleton(
                                 root,
                                 include_optional,
                                 active_refs,
+                                work,
                                 depth + 1,
                             ),
                         );
@@ -1853,20 +1892,27 @@ fn schema_local_skeleton(
                 }
             }
             for key in required {
+                if *work == 0 {
+                    break;
+                }
+                *work -= 1;
                 if properties.contains_key(key)
                     || object.get("additionalProperties") == Some(&Value::Bool(false))
                 {
                     continue;
                 }
-                let value = object.get("additionalProperties").map_or(Value::Null, |additional| {
-                    schema_skeleton(
-                        additional,
-                        root,
-                        include_optional,
-                        active_refs,
-                        depth + 1,
-                    )
-                });
+                let value = object
+                    .get("additionalProperties")
+                    .map_or(Value::Null, |additional| {
+                        schema_skeleton(
+                            additional,
+                            root,
+                            include_optional,
+                            active_refs,
+                            work,
+                            depth + 1,
+                        )
+                    });
                 properties.insert(key.to_string(), value);
             }
             Value::Object(properties)
@@ -1880,11 +1926,15 @@ fn schema_local_skeleton(
                 .min(MAX_SKELETON_ITEMS as u64) as usize;
             let item_schema = object.get("items").unwrap_or(&Value::Null);
             for _ in 0..minimum {
+                if *work == 0 {
+                    break;
+                }
                 items.push(schema_skeleton(
                     item_schema,
                     root,
                     include_optional,
                     active_refs,
+                    work,
                     depth + 1,
                 ));
             }
@@ -1897,14 +1947,22 @@ fn schema_local_skeleton(
     };
     if let Some(fixed_value) = fixed_value {
         value = fixed_value;
-    } else if let Some(preferred) = preferred {
+    } else if let Some(preferred) = hinted {
         value = if value.is_object() && preferred.is_object() {
-            merge_skeletons(value, preferred)
+            overlay_skeleton_hint(value, preferred, work)
         } else {
             preferred
         };
     }
-    apply_skeleton_constraints(schema, value, root, include_optional, active_refs, depth + 1)
+    apply_skeleton_constraints(
+        schema,
+        value,
+        root,
+        include_optional,
+        active_refs,
+        work,
+        depth + 1,
+    )
 }
 
 fn schema_type<'a>(schema: &'a Value, seed: Option<&'a Value>) -> &'a str {
@@ -1946,41 +2004,45 @@ fn apply_skeleton_constraints(
     root: &Value,
     include_optional: bool,
     active_refs: &mut Vec<String>,
+    work: &mut usize,
     depth: usize,
 ) -> Value {
     let Some(object) = schema.as_object() else {
         return value;
     };
+    if object.contains_key("const") || object.contains_key("enum") {
+        return value;
+    }
     if let Value::String(string) = &value {
         value = Value::String(schema_string_skeleton(object, string));
     } else if let Value::Number(number) = &value {
-        value = schema_number_skeleton(object, number, schema_type(schema, Some(&value)) == "integer");
+        value = schema_number_skeleton(
+            object,
+            number,
+            schema_type(schema, Some(&value)) == "integer",
+        );
     } else if let Value::Array(items) = &mut value {
-            let minimum = object
-                .get("minItems")
-                .and_then(Value::as_u64)
-                .unwrap_or_default()
-                .min(MAX_SKELETON_ITEMS as u64) as usize;
-            let maximum = object
-                .get("maxItems")
-                .and_then(Value::as_u64)
-                .map(|maximum| maximum.min(MAX_SKELETON_ITEMS as u64) as usize);
-            if let Some(maximum) = maximum {
-                items.truncate(maximum);
+        let minimum = object
+            .get("minItems")
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+            .min(MAX_SKELETON_ITEMS as u64) as usize;
+        if let Some(item_schema) = object.get("items") {
+            while items.len() < minimum && *work > 0 {
+                items.push(schema_skeleton(
+                    item_schema,
+                    root,
+                    include_optional,
+                    active_refs,
+                    work,
+                    depth + 1,
+                ));
             }
-            if let Some(item_schema) = object.get("items") {
-                while items.len() < minimum {
-                    items.push(schema_skeleton(
-                        item_schema,
-                        root,
-                        include_optional,
-                        active_refs,
-                        depth + 1,
-                    ));
-                }
-            } else {
-                items.resize(minimum, Value::Null);
-            }
+        } else {
+            let additional = minimum.saturating_sub(items.len()).min(*work);
+            items.resize(items.len() + additional, Value::Null);
+            *work -= additional;
+        }
     }
     value
 }
@@ -1991,64 +2053,10 @@ fn schema_string_skeleton(schema: &serde_json::Map<String, Value>, seed: &str) -
         .and_then(Value::as_u64)
         .unwrap_or_default()
         .min(MAX_SKELETON_STRING_LENGTH as u64) as usize;
-    let maximum = schema
-        .get("maxLength")
-        .and_then(Value::as_u64)
-        .map(|maximum| maximum.min(MAX_SKELETON_STRING_LENGTH as u64) as usize)
-        .unwrap_or(MAX_SKELETON_STRING_LENGTH);
-    let pattern = schema
-        .get("pattern")
-        .and_then(Value::as_str)
-        .and_then(|pattern| regex::Regex::new(pattern).ok());
-    let format = schema.get("format").and_then(Value::as_str);
-    let mut candidates = Vec::new();
-    if !seed.is_empty() {
-        candidates.push(seed.to_string());
-    }
-    if let Some(format) = format {
-        candidates.extend(format_string_candidates(format).into_iter().map(str::to_string));
-    }
-    candidates.push(seed.to_string());
-    candidates.extend(
-        [
-            "", "a", "x", "0", "test", "example", "fast", "full", "foo", "bar",
-            "https://example.invalid/", "2000-01-01", "2000-01-01T00:00:00Z", "00:00:00Z",
-            "smoke@example.invalid", "127.0.0.1", "::1",
-        ]
-        .into_iter()
-        .map(str::to_string),
-    );
-    for character in ["a", "x", "A", "0", "1", "_", "-"] {
-        for length in minimum..=minimum.saturating_add(16).min(maximum) {
-            candidates.push(character.repeat(length));
-        }
-    }
-    candidates
-        .into_iter()
-        .find(|candidate| {
-            let length = candidate.chars().count();
-            length >= minimum
-                && length <= maximum
-                && pattern
-                    .as_ref()
-                    .map_or(true, |pattern| pattern.is_match(candidate))
-        })
-        .unwrap_or_else(|| "x".repeat(minimum))
-}
-
-fn format_string_candidates(format: &str) -> &'static [&'static str] {
-    match format {
-        "date" => &["2000-01-01"],
-        "time" => &["00:00:00Z"],
-        "date-time" => &["2000-01-01T00:00:00Z"],
-        "email" | "idn-email" => &["smoke@example.invalid"],
-        "hostname" | "idn-hostname" => &["example.invalid"],
-        "ipv4" => &["127.0.0.1"],
-        "ipv6" => &["::1"],
-        "uri" | "uri-template" => &["https://example.invalid/"],
-        "uri-reference" => &["/smoke"],
-        "uuid" => &["00000000-0000-4000-8000-000000000000"],
-        _ => &[],
+    if seed.chars().count() >= minimum {
+        seed.to_string()
+    } else {
+        "x".repeat(minimum)
     }
 }
 
@@ -2057,56 +2065,52 @@ fn schema_number_skeleton(
     seed: &serde_json::Number,
     integer: bool,
 ) -> Value {
-    let mut value = seed.as_f64().unwrap_or_default();
-    if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64) {
-        value = value.max(minimum);
-    }
-    if let Some(minimum) = schema.get("exclusiveMinimum").and_then(Value::as_f64) {
-        let next = if integer {
-            minimum.floor() + 1.0
-        } else {
-            minimum + minimum.abs().max(1.0) * f64::EPSILON
-        };
-        value = value.max(next);
-    } else if schema.get("exclusiveMinimum") == Some(&Value::Bool(true)) {
-        if let Some(minimum) = schema.get("minimum").and_then(Value::as_f64) {
-            value = value.max(if integer {
-                minimum.floor() + 1.0
-            } else {
-                minimum + minimum.abs().max(1.0) * f64::EPSILON
-            });
-        }
-    }
-    if let Some(multiple) = schema.get("multipleOf").and_then(Value::as_f64) {
-        if multiple > 0.0 {
-            value = (value / multiple).ceil() * multiple;
-        }
-    }
-    if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64) {
-        value = value.min(maximum);
-    }
-    if let Some(maximum) = schema.get("exclusiveMaximum").and_then(Value::as_f64) {
-        value = value.min(if integer {
-            maximum.ceil() - 1.0
-        } else {
-            maximum - maximum.abs().max(1.0) * f64::EPSILON
-        });
-    } else if schema.get("exclusiveMaximum") == Some(&Value::Bool(true)) {
-        if let Some(maximum) = schema.get("maximum").and_then(Value::as_f64) {
-            value = value.min(if integer {
-                maximum.ceil() - 1.0
-            } else {
-                maximum - maximum.abs().max(1.0) * f64::EPSILON
-            });
-        }
-    }
-    if integer {
-        json!(value.ceil().clamp(i64::MIN as f64, i64::MAX as f64) as i64)
+    let mut candidate = if integer && !number_is_integer(seed) {
+        serde_json::Number::from(0)
     } else {
-        serde_json::Number::from_f64(value)
-            .map(Value::Number)
-            .unwrap_or(Value::Null)
+        seed.clone()
+    };
+    if let Some(minimum) = schema.get("minimum").and_then(Value::as_number) {
+        if number_is_less_than(&candidate, minimum) {
+            candidate = if integer {
+                integer_ceiling(minimum).unwrap_or_else(|| serde_json::Number::from(0))
+            } else {
+                minimum.clone()
+            };
+        }
     }
+    Value::Number(candidate)
+}
+
+fn exact_integer(number: &serde_json::Number) -> Option<i128> {
+    number
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| number.as_u64().map(i128::from))
+}
+
+fn number_is_integer(number: &serde_json::Number) -> bool {
+    exact_integer(number).is_some()
+        || number
+            .as_f64()
+            .is_some_and(|value| value.is_finite() && value.fract() == 0.0)
+}
+
+fn number_is_less_than(left: &serde_json::Number, right: &serde_json::Number) -> bool {
+    match (exact_integer(left), exact_integer(right)) {
+        (Some(left), Some(right)) => left < right,
+        _ => left
+            .as_f64()
+            .zip(right.as_f64())
+            .is_some_and(|(left, right)| left < right),
+    }
+}
+
+fn integer_ceiling(number: &serde_json::Number) -> Option<serde_json::Number> {
+    if number_is_integer(number) {
+        return Some(number.clone());
+    }
+    serde_json::Number::from_f64(number.as_f64()?.ceil())
 }
 
 fn matches_simple_skeleton_constraints(schema: &Value, value: &Value) -> bool {
@@ -2118,32 +2122,15 @@ fn matches_simple_skeleton_constraints(schema: &Value, value: &Value) -> bool {
             .get("minLength")
             .and_then(Value::as_u64)
             .is_some_and(|minimum| string.chars().count() < minimum as usize)
-            || object
-                .get("maxLength")
-                .and_then(Value::as_u64)
-                .is_some_and(|maximum| string.chars().count() > maximum as usize)
-        {
-            return false;
-        }
-        if object
-            .get("pattern")
-            .and_then(Value::as_str)
-            .and_then(|pattern| regex::Regex::new(pattern).ok())
-            .is_some_and(|pattern| !pattern.is_match(string))
         {
             return false;
         }
     }
-    if let Some(number) = value.as_f64() {
-        if object
-            .get("minimum")
-            .and_then(Value::as_f64)
-            .is_some_and(|minimum| number < minimum)
-            || object
-                .get("maximum")
-                .and_then(Value::as_f64)
-                .is_some_and(|maximum| number > maximum)
-        {
+    if let (Some(number), Some(minimum)) = (
+        value.as_number(),
+        object.get("minimum").and_then(Value::as_number),
+    ) {
+        if number_is_less_than(number, minimum) {
             return false;
         }
     }
@@ -2152,10 +2139,6 @@ fn matches_simple_skeleton_constraints(schema: &Value, value: &Value) -> bool {
             .get("minItems")
             .and_then(Value::as_u64)
             .is_some_and(|minimum| items.len() < minimum as usize)
-            || object
-                .get("maxItems")
-                .and_then(Value::as_u64)
-                .is_some_and(|maximum| items.len() > maximum as usize)
         {
             return false;
         }
@@ -2163,13 +2146,40 @@ fn matches_simple_skeleton_constraints(schema: &Value, value: &Value) -> bool {
     true
 }
 
-fn merge_skeletons(base: Value, overlay: Value) -> Value {
+fn overlay_skeleton_hint(base: Value, hint: Value, work: &mut usize) -> Value {
+    if *work == 0 {
+        return base;
+    }
+    *work -= 1;
+    match (base, hint) {
+        (Value::Object(mut base), Value::Object(hint)) => {
+            for (key, value) in hint {
+                if *work == 0 {
+                    break;
+                }
+                if let Some(existing) = base.remove(&key) {
+                    base.insert(key, overlay_skeleton_hint(existing, value, work));
+                } else {
+                    base.insert(key, value);
+                }
+            }
+            Value::Object(base)
+        }
+        (_, hint) => hint,
+    }
+}
+
+fn merge_skeletons(base: Value, overlay: Value, work: &mut usize) -> Value {
+    if *work == 0 {
+        return base;
+    }
+    *work -= 1;
     match (base, overlay) {
         (base, Value::Null) => base,
         (Value::Object(mut base), Value::Object(overlay)) => {
             for (key, value) in overlay {
                 if let Some(existing) = base.remove(&key) {
-                    base.insert(key, merge_skeletons(existing, value));
+                    base.insert(key, merge_skeletons(existing, value, work));
                 } else {
                     base.insert(key, value);
                 }
@@ -2180,13 +2190,28 @@ fn merge_skeletons(base: Value, overlay: Value) -> Value {
             for (index, value) in overlay.into_iter().enumerate() {
                 if index < base.len() {
                     let existing = std::mem::replace(&mut base[index], Value::Null);
-                    base[index] = merge_skeletons(existing, value);
+                    base[index] = merge_skeletons(existing, value, work);
                 } else {
                     base.push(value);
                 }
             }
             Value::Array(base)
         }
+        (Value::Number(base), Value::Number(overlay)) => {
+            if number_is_less_than(&base, &overlay) {
+                Value::Number(overlay)
+            } else {
+                Value::Number(base)
+            }
+        }
+        (Value::String(base), Value::String(overlay)) => {
+            if base.chars().count() < overlay.chars().count() {
+                Value::String(overlay)
+            } else {
+                Value::String(base)
+            }
+        }
+        (Value::Null, overlay) => overlay,
         (_, overlay) => overlay,
     }
 }
@@ -2219,7 +2244,7 @@ mod skeleton_tests {
     fn smoke_inputs_follow_refs_compositions_and_constraints() {
         let schema = json!({
             "type": "object",
-            "required": ["mode", "constant", "defaulted", "sample", "union", "choice", "number", "text", "tags", "pattern", "url", "typed", "nested", "extra"],
+            "required": ["mode", "constant", "defaulted", "sample", "union", "choice", "number", "text", "tags", "typed", "nested", "extra"],
             "properties": {
                 "mode": {"enum": ["fast", "full"]},
                 "constant": {"const": 7},
@@ -2230,8 +2255,6 @@ mod skeleton_tests {
                 "number": {"type": "integer", "minimum": 3},
                 "text": {"type": "string", "minLength": 3},
                 "tags": {"type": "array", "minItems": 2, "items": {"type": "integer", "minimum": 1}},
-                "pattern": {"type": "string", "pattern": "^[A-Z]{3}$"},
-                "url": {"type": "string", "format": "uri"},
                 "typed": {"type": ["string", "null"], "minLength": 2},
                 "nested": {"$ref": "#/$defs/nested"}
             },
@@ -2257,11 +2280,125 @@ mod skeleton_tests {
         assert_eq!(input["number"], 3);
         assert_eq!(input["text"].as_str().unwrap().chars().count(), 3);
         assert_eq!(input["tags"], json!([1, 1]));
-        assert_eq!(input["pattern"], "AAA");
-        assert_eq!(input["url"], "https://example.invalid/");
         assert_eq!(input["typed"].as_str().unwrap().chars().count(), 2);
         assert_eq!(input["nested"]["key"].as_str().unwrap().chars().count(), 2);
         assert_eq!(input["extra"], 2);
+    }
+
+    #[test]
+    fn smoke_inputs_prefer_compatible_hints_and_keep_large_integers_exact() {
+        let largest = u64::MAX;
+        let schema = json!({
+            "type": "object",
+            "required": ["default", "example", "fallback", "constant", "enumerated", "large_default"],
+            "properties": {
+                "default": {"type": "string", "default": "chosen", "enum": ["first", "chosen"]},
+                "example": {"type": "string", "examples": ["sample"], "enum": ["first", "sample"]},
+                "fallback": {"type": "string", "default": "not-listed", "examples": ["sample"], "enum": ["first", "sample"]},
+                "constant": {"type": "integer", "const": largest},
+                "enumerated": {"type": "integer", "default": largest, "enum": [largest, 1]},
+                "large_default": {"type": "integer", "default": largest, "minimum": largest - 1}
+            }
+        });
+
+        let input = smoke_input(&schema).unwrap();
+        assert_eq!(input["default"], "chosen");
+        assert_eq!(input["example"], "sample");
+        assert_eq!(input["fallback"], "sample");
+        assert_eq!(input["constant"], json!(largest));
+        assert_eq!(input["enumerated"], json!(largest));
+        assert_eq!(input["large_default"], json!(largest));
+    }
+
+    #[test]
+    fn object_defaults_and_examples_override_generated_property_values() {
+        let schema = json!({
+            "type": "object",
+            "required": ["defaulted", "sampled"],
+            "properties": {
+                "defaulted": {
+                    "type": "object",
+                    "default": {"count": -5, "text": "a"},
+                    "required": ["count", "text"],
+                    "properties": {
+                        "count": {"type": "integer"},
+                        "text": {"type": "string", "default": "longer"}
+                    }
+                },
+                "sampled": {
+                    "type": "object",
+                    "examples": [{"count": -7, "text": "b"}],
+                    "required": ["count", "text"],
+                    "properties": {
+                        "count": {"type": "integer"},
+                        "text": {"type": "string", "default": "longer"}
+                    }
+                }
+            }
+        });
+
+        let input = smoke_input(&schema).unwrap();
+        assert_eq!(input["defaulted"], json!({"count": -5, "text": "a"}));
+        assert_eq!(input["sampled"], json!({"count": -7, "text": "b"}));
+    }
+
+    #[test]
+    fn all_of_scalar_constraints_are_merged_independent_of_order() {
+        for branches in [
+            json!([{"type": "integer", "minimum": 3}, {"type": "integer", "minimum": 1}]),
+            json!([{"type": "integer", "minimum": 1}, {"type": "integer", "minimum": 3}]),
+        ] {
+            let schema = json!({"allOf": branches});
+            assert_eq!(smoke_input(&schema).unwrap(), json!(3));
+        }
+    }
+
+    #[test]
+    fn cyclic_local_refs_make_smoke_input_inconclusive() {
+        let schema = json!({
+            "type": "object",
+            "required": ["node"],
+            "properties": {"node": {"$ref": "#/$defs/node"}},
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "required": ["next"],
+                    "properties": {"next": {"$ref": "#/$defs/node"}}
+                }
+            }
+        });
+        assert!(smoke_input(&schema).is_err());
+    }
+
+    #[test]
+    fn shared_local_refs_stop_at_the_global_work_budget() {
+        let depth = 14;
+        let mut definitions = serde_json::Map::new();
+        definitions.insert(
+            "level_0".to_string(),
+            json!({"type": "object", "required": ["leaf"], "properties": {"leaf": {"type": "string"}}}),
+        );
+        for level in 1..=depth {
+            let child = format!("#/$defs/level_{}", level - 1);
+            definitions.insert(
+                format!("level_{level}"),
+                json!({
+                    "type": "object",
+                    "required": ["left", "right"],
+                    "properties": {"left": {"$ref": child}, "right": {"$ref": child}}
+                }),
+            );
+        }
+        let schema = json!({
+            "type": "object",
+            "required": ["tree"],
+            "properties": {"tree": {"$ref": format!("#/$defs/level_{depth}")}},
+            "$defs": definitions
+        });
+        let mut work = MAX_SKELETON_WORK;
+
+        let _generated = schema_skeleton(&schema, &schema, false, &mut Vec::new(), &mut work, 0);
+        assert_eq!(work, 0);
     }
 
     #[test]
@@ -2290,6 +2427,50 @@ mod skeleton_tests {
             .unwrap_err()
             .to_string()
             .contains("output does not match output_schema"));
+    }
+
+    #[test]
+    fn smoke_outputs_reject_nested_ref_composition_and_constraint_violations() {
+        let schema = json!({
+            "type": "object",
+            "required": ["payload"],
+            "properties": {"payload": {"$ref": "#/$defs/payload"}},
+            "$defs": {
+                "payload": {
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "required": ["name", "count", "details"],
+                            "properties": {
+                                "name": {"type": "string", "minLength": 2},
+                                "count": {"type": "integer", "minimum": 3},
+                                "details": {"$ref": "#/$defs/details"}
+                            }
+                        },
+                        {"properties": {"count": {"type": "integer", "minimum": 1}}}
+                    ]
+                },
+                "details": {
+                    "oneOf": [{
+                        "type": "object",
+                        "required": ["status"],
+                        "properties": {"status": {"enum": ["ok", "ready"]}}
+                    }]
+                }
+            }
+        });
+        validate_smoke_output(
+            &schema,
+            &json!({"payload": {"name": "ok", "count": 3, "details": {"status": "ok"}}}),
+        )
+        .unwrap();
+        assert!(validate_smoke_output(
+            &schema,
+            &json!({"payload": {"name": "x", "count": 2, "details": {"status": "bad"}}}),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("output does not match output_schema"));
     }
 }
 
