@@ -21441,6 +21441,89 @@ mod internal_usage_tests {
         assert!(request.contains("Job run must retain these criteria"));
     }
 
+    #[tokio::test(flavor = "multi_thread")]
+    async fn job_only_goal_link_projects_into_fresh_job_session_first_request() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let reply = json!({"choices": [{"message": {"content": "Synthetic job response"}, "finish_reason": "stop"}]});
+        let (daemon, _, creator_sid, requests) = compaction_daemon(&_env, reply).await;
+        let (goal, linked_job, unlinked_job) = daemon
+            .with_store(|st| {
+                st.apply_goal_schema_draft_for_test()?;
+                let goal = st.create_goal(
+                    &creator_sid,
+                    "Synthetic job-only Goal",
+                    "Only the explicitly linked Job receives these criteria",
+                )?;
+                let linked_job = st.create_job(
+                    "Synthetic linked fresh-session job",
+                    None,
+                    None,
+                    "2099-01-01T00:00:00Z",
+                    true,
+                    "user",
+                )?;
+                st.link_goal_job(&goal.id, &linked_job.id)?;
+                let unlinked_job = st.create_job(
+                    "Synthetic unlinked fresh-session job",
+                    None,
+                    None,
+                    "2099-01-01T00:00:00Z",
+                    true,
+                    "user",
+                )?;
+                Ok((goal, linked_job, unlinked_job))
+            })
+            .unwrap();
+        assert!(linked_job.session_id.is_none());
+        assert!(unlinked_job.session_id.is_none());
+
+        let status = daemon.fire_job(&linked_job, "schedule", 0).await.unwrap();
+        assert!(status.starts_with("started in session "));
+        let linked_run = daemon
+            .with_store(|st| Ok(st.job_runs(&linked_job.id, 1)?.remove(0)))
+            .unwrap();
+        let linked_session = linked_run.session_id.expect("job firing creates a Session");
+        assert_ne!(linked_session, creator_sid);
+        let linked_request = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let request = { requests.lock().unwrap().first().cloned() };
+                if let Some(request) = request {
+                    return request;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("linked scheduled job did not reach the mock provider");
+        let linked_request = serde_json::to_string(&linked_request).unwrap();
+        assert!(linked_request.contains(&goal.title));
+        assert!(linked_request.contains(&goal.acceptance_criteria));
+
+        let status = daemon.fire_job(&unlinked_job, "schedule", 0).await.unwrap();
+        assert!(status.starts_with("started in session "));
+        let unlinked_run = daemon
+            .with_store(|st| Ok(st.job_runs(&unlinked_job.id, 1)?.remove(0)))
+            .unwrap();
+        let unlinked_session = unlinked_run
+            .session_id
+            .expect("unlinked job firing creates a Session");
+        assert_ne!(unlinked_session, linked_session);
+        let unlinked_request = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            loop {
+                let request = { requests.lock().unwrap().get(1).cloned() };
+                if let Some(request) = request {
+                    return request;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .expect("unlinked scheduled job did not reach the mock provider");
+        let unlinked_request = serde_json::to_string(&unlinked_request).unwrap();
+        assert!(!unlinked_request.contains(&goal.title));
+        assert!(!unlinked_request.contains(&goal.acceptance_criteria));
+    }
+
     /// A summary cut off at the output limit, or empty, makes no
     /// checkpoint: the turns stay (#619).
     #[tokio::test(flavor = "multi_thread")]

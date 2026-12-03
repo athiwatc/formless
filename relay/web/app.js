@@ -7914,7 +7914,7 @@
                 await act({ type: "manage_goal", action: "close", goal_id: goal.id }, "Closed");
                 refreshSettings();
               }
-            } }, "Close"))))))
+            } }, "Close")))))))
         : h("p", { class: "muted" }, "No open Goals.")));
     const memories = S.memories || [];
     grid.append(h("section", { class: "settings-records" }, h("h3", null, "Memory"),
