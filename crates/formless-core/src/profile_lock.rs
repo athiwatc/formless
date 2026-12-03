@@ -127,6 +127,20 @@ fn lock_paths(paths: &Paths, launcher: bool) -> Result<Vec<PathBuf>> {
     Ok(names)
 }
 
+fn skill_install_lock_paths(paths: &Paths, name: &str) -> Result<Vec<PathBuf>> {
+    let dir = directory(true)?;
+    let roots = [configured_identity(paths)?, canonical_identity(paths)?];
+    let mut names: Vec<_> = roots
+        .iter()
+        .map(|root| {
+            identity_lock_path(&dir, &root.join("skills").join(name), false).with_extension("skill")
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
 fn open_lock(path: &Path, create: bool) -> Result<Option<File>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
@@ -306,6 +320,34 @@ impl MaintenanceGuard {
 }
 
 impl ProfileLock {
+    /// Serialize installers for one Skill across processes.
+    pub(crate) fn skill_install(paths: &Paths, name: &str) -> Result<Self> {
+        let mut files = Vec::new();
+        for path in skill_install_lock_paths(paths, name)? {
+            let file = open_lock(&path, true)?.expect("create opens a lock file");
+            file.lock()
+                .with_context(|| format!("claim Skill installation lock {}", path.display()))?;
+            files.push(file);
+        }
+        Ok(Self { _files: files })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_skill_install(paths: &Paths, name: &str) -> Result<Option<Self>> {
+        let mut files = Vec::new();
+        for path in skill_install_lock_paths(paths, name)? {
+            let file = open_lock(&path, true)?.expect("create opens a lock file");
+            match file.try_lock() {
+                Ok(()) => files.push(file),
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(error)) => {
+                    return Err(error).context("claim Skill installation lock")
+                }
+            }
+        }
+        Ok(Some(Self { _files: files }))
+    }
+
     pub fn try_owner(paths: &Paths) -> Result<Option<Self>> {
         Self::try_kind(paths, false)
     }

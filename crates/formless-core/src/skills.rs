@@ -11,7 +11,7 @@ use std::collections::HashSet;
 use std::fmt;
 use std::path::{Path, PathBuf};
 
-use crate::{Paths, Store};
+use crate::{profile_lock::ProfileLock, Paths, Store};
 
 /// Bundled files beyond this total are refused.
 const MAX_BYTES: u64 = 10_000_000;
@@ -634,6 +634,18 @@ fn commit_with_copy(
     author: &str,
     copy: impl FnOnce(&Path, &Path) -> Result<u64>,
 ) -> Result<formless_protocol::SkillInfo> {
+    commit_with_copy_and_cleanup_hook(paths, store, staged, author, copy, || {})
+}
+
+fn commit_with_copy_and_cleanup_hook(
+    paths: &Paths,
+    store: &Store,
+    staged: &Staged,
+    author: &str,
+    copy: impl FnOnce(&Path, &Path) -> Result<u64>,
+    on_failure_cleanup: impl FnOnce(),
+) -> Result<formless_protocol::SkillInfo> {
+    let _install_lock = ProfileLock::skill_install(paths, &staged.meta.name)?;
     let meta = &staged.meta;
     let mut temporary = None;
     let mut installed = None;
@@ -664,6 +676,7 @@ fn commit_with_copy(
     match result {
         Ok(info) => Ok(info),
         Err(error) => {
+            on_failure_cleanup();
             for path in temporary.into_iter().chain(installed) {
                 if let Err(cleanup) = remove_install_path(&path) {
                     return Err(error.context(format!(
@@ -1039,6 +1052,63 @@ mod commit_tests {
     }
 
     #[test]
+    fn commit_recovers_stale_installing_and_version_paths() {
+        let (_tree, paths) = paths();
+        let store = open_store(&paths);
+        let staged = staged(&paths, "stale-path-recovery");
+        let root = paths.data_dir.join("skills/atomic-skill");
+        let temporary = root.join(".v1.installing");
+        let installed = root.join("v1");
+        std::fs::create_dir_all(&temporary).unwrap();
+        std::fs::write(temporary.join("partial.txt"), "partial install").unwrap();
+        std::fs::create_dir_all(&installed).unwrap();
+        std::fs::write(installed.join("stale.txt"), "orphaned version").unwrap();
+
+        let info = commit(&paths, &store, &staged, "test").unwrap();
+
+        assert_eq!(info.version, 1);
+        assert!(!temporary.exists());
+        assert!(installed.join("SKILL.md").is_file());
+        assert!(!installed.join("partial.txt").exists());
+        assert!(!installed.join("stale.txt").exists());
+    }
+
+    #[test]
+    fn failed_upgrade_preserves_the_current_version_and_its_files() {
+        let (_tree, paths) = paths();
+        let store = open_store(&paths);
+        let prior = staged(&paths, "prior-version");
+        std::fs::write(prior.root.join("SKILL.md"), "prior version contents\n").unwrap();
+        std::fs::write(prior.root.join("reference.txt"), "prior reference\n").unwrap();
+        let prior_info = commit(&paths, &store, &prior, "test").unwrap();
+        assert_eq!(prior_info.version, 1);
+
+        let upgrade = staged(&paths, "failed-upgrade");
+        let root = paths.data_dir.join("skills/atomic-skill");
+        let result = commit_with_copy(&paths, &store, &upgrade, "test", |_from, to| {
+            std::fs::create_dir_all(to)?;
+            std::fs::write(to.join("partial.txt"), "partial upgrade")?;
+            Err(anyhow!("simulated upgrade copy failure"))
+        });
+
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("simulated upgrade copy failure"));
+        assert_eq!(store.get_skill("atomic-skill").unwrap().unwrap().version, 1);
+        assert_eq!(
+            std::fs::read_to_string(root.join("v1/SKILL.md")).unwrap(),
+            "prior version contents\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(root.join("v1/reference.txt")).unwrap(),
+            "prior reference\n"
+        );
+        assert!(!root.join("v2").exists());
+        assert!(!root.join(".v2.installing").exists());
+    }
+
+    #[test]
     fn concurrent_commits_publish_distinct_skill_versions() {
         let (_tree, paths) = paths();
         let store_a = open_store(&paths);
@@ -1097,5 +1167,95 @@ mod commit_tests {
             .data_dir
             .join("skills/atomic-skill/v2/SKILL.md")
             .is_file());
+    }
+
+    #[test]
+    fn failed_commit_cleanup_is_serialized_with_concurrent_retry() {
+        let (_tree, paths) = paths();
+        let store_a = open_store(&paths);
+        let store_b = open_store(&paths);
+        let mut staged_a = staged(&paths, "failed-commit");
+        staged_a.source = "simulated-commit-failure".into();
+        let staged_b = staged(&paths, "commit-winner");
+        std::fs::write(staged_b.root.join("SKILL.md"), "winner owns version one\n").unwrap();
+        let connection = Connection::open(paths.data_dir.join("formless.db")).unwrap();
+        connection
+            .execute_batch(
+                "CREATE TABLE commit_failure_parent(id TEXT PRIMARY KEY);
+                 CREATE TABLE commit_failure_child(
+                   parent_id TEXT NOT NULL REFERENCES commit_failure_parent(id)
+                     DEFERRABLE INITIALLY DEFERRED
+                 );
+                 CREATE TRIGGER fail_one_skill_commit AFTER INSERT ON skill_versions
+                 WHEN (SELECT source FROM skills WHERE id=NEW.skill_id)
+                      = 'simulated-commit-failure'
+                 BEGIN
+                   INSERT INTO commit_failure_child(parent_id) VALUES('missing');
+                 END;",
+            )
+            .unwrap();
+        drop(connection);
+
+        let paths_a = paths.clone();
+        let (cleanup_started_tx, cleanup_started_rx) = mpsc::channel();
+        let (release_cleanup_tx, release_cleanup_rx) = mpsc::channel();
+        let (retry_started_tx, retry_started_rx) = mpsc::channel();
+        let first = std::thread::spawn(move || {
+            commit_with_copy_and_cleanup_hook(
+                &paths_a,
+                &store_a,
+                &staged_a,
+                "test",
+                copy_dir,
+                || {
+                    cleanup_started_tx.send(()).unwrap();
+                    let _ = release_cleanup_rx.recv_timeout(Duration::from_secs(10));
+                },
+            )
+        });
+        let cleanup_reached = cleanup_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok();
+
+        let paths_b = paths.clone();
+        let retry = std::thread::spawn(move || {
+            retry_started_tx.send(()).unwrap();
+            commit_with_copy(&paths_b, &store_b, &staged_b, "test", copy_dir)
+        });
+        let retry_started = retry_started_rx
+            .recv_timeout(Duration::from_secs(5))
+            .is_ok();
+        let per_skill_lock_held = matches!(
+            ProfileLock::try_skill_install(&paths, "atomic-skill"),
+            Ok(None)
+        );
+
+        let release_sent = release_cleanup_tx.send(());
+        let first_result = first.join();
+        let retry_result = retry.join();
+
+        assert!(cleanup_reached, "failed COMMIT did not reach cleanup");
+        assert!(
+            retry_started,
+            "retry did not start while cleanup was paused"
+        );
+        assert!(release_sent.is_ok(), "cleanup barrier was not released");
+        assert!(
+            per_skill_lock_held,
+            "per-Skill lock was not held through cleanup"
+        );
+        let error = first_result
+            .expect("failed install thread panicked")
+            .unwrap_err();
+        assert!(error.to_string().contains("FOREIGN KEY constraint failed"));
+        let winner = retry_result.expect("retry thread panicked").unwrap();
+        assert_eq!(winner.version, 1);
+        assert_eq!(
+            std::fs::read_to_string(paths.data_dir.join("skills/atomic-skill/v1/SKILL.md"))
+                .unwrap(),
+            "winner owns version one\n"
+        );
+        let store = open_store(&paths);
+        assert_eq!(store.get_skill("atomic-skill").unwrap().unwrap().version, 1);
     }
 }
