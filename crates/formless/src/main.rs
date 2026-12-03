@@ -2350,19 +2350,27 @@ fn run_cli(mut cli: Cli) -> Result<()> {
         } else {
             None
         };
-        let (limits, current_count, current_bytes) =
-            attachment_budget_state(&paths, session.as_deref())
-                .map_err(|error| usage(format!("{error:#}")))?;
-        let attachment_metadata_bytes =
-            preflight_attachment_metadata(attach, limits, current_count, current_bytes, 0)
-                .map_err(usage)?;
         use std::io::{IsTerminal, Read};
-        if task.as_str() == "-" && pipeline.schema.as_deref() == Some(std::path::Path::new("-")) {
-            return Err(usage("--schema - and task '-' cannot both consume stdin"));
-        }
         let stdin = std::io::stdin();
         let schema_stdin = pipeline.schema.as_deref() == Some(std::path::Path::new("-"));
         let task_stdin = task.as_str() == "-";
+        if task_stdin && schema_stdin {
+            return Err(usage("--schema - and task '-' cannot both consume stdin"));
+        }
+        let (limits, current_count, current_bytes) = if attachment_budget_negotiation_required(
+            attach.len(),
+            stdin.is_terminal(),
+            task_stdin,
+            schema_stdin,
+        ) {
+            attachment_budget_state(&paths, session.as_deref())
+                .map_err(|error| usage(format!("{error:#}")))?
+        } else {
+            (formless_core::daemon::attachment_limits(), 0, 0)
+        };
+        let attachment_metadata_bytes =
+            preflight_attachment_metadata(attach, limits, current_count, current_bytes, 0)
+                .map_err(usage)?;
         let piped = if stdin.is_terminal() && !schema_stdin {
             None
         } else if schema_stdin || task_stdin {
@@ -2864,14 +2872,29 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             } else {
                 session
             };
-            let (limits, current_count, current_bytes) =
+            use std::io::{IsTerminal, Read};
+            let stdin = std::io::stdin();
+            let schema_stdin = pipeline.schema.as_deref() == Some(std::path::Path::new("-"));
+            let task_stdin = task.as_str() == "-";
+            if task_stdin && schema_stdin {
+                return Err(usage("--schema - and task '-' cannot both consume stdin"));
+            }
+            let (limits, current_count, current_bytes) = if attachment_budget_negotiation_required(
+                attach.len(),
+                stdin.is_terminal(),
+                task_stdin,
+                schema_stdin,
+            ) {
                 match attachment_budget_state(&paths, session.as_deref()) {
                     Ok(state) => state,
                     Err(error) => {
                         eprintln!("{error:#}");
                         exit_cli(2);
                     }
-                };
+                }
+            } else {
+                (formless_core::daemon::attachment_limits(), 0, 0)
+            };
             let attachment_metadata_bytes = match preflight_attachment_metadata(
                 &attach,
                 limits,
@@ -2886,14 +2909,6 @@ fn run_cli(mut cli: Cli) -> Result<()> {
                 }
             };
             // Piped input: the task itself (`-`) or an attachment.
-            use std::io::{IsTerminal, Read};
-            if task.as_str() == "-" && pipeline.schema.as_deref() == Some(std::path::Path::new("-"))
-            {
-                return Err(usage("--schema - and task '-' cannot both consume stdin"));
-            }
-            let stdin = std::io::stdin();
-            let schema_stdin = pipeline.schema.as_deref() == Some(std::path::Path::new("-"));
-            let task_stdin = task.as_str() == "-";
             let piped = if stdin.is_terminal() && !schema_stdin {
                 None
             } else if schema_stdin || task_stdin {
@@ -5093,6 +5108,15 @@ fn attachment_budget_state(
         })
         .ok_or_else(|| anyhow::anyhow!("could not determine pending attachment sizes"))?;
     Ok((limits, pending.len(), pending_bytes))
+}
+
+fn attachment_budget_negotiation_required(
+    attach_count: usize,
+    stdin_is_terminal: bool,
+    task_stdin: bool,
+    schema_stdin: bool,
+) -> bool {
+    attach_count > 0 || (!stdin_is_terminal && !task_stdin && !schema_stdin)
 }
 
 /// Check all file metadata before reading any of their bytes.
@@ -11774,6 +11798,25 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
             run_input("hi".into(), piped("\n")).unwrap(),
             ("hi".to_string(), None)
         );
+    }
+
+    #[test]
+    fn text_only_run_and_estimate_do_not_negotiate_attachment_limits() {
+        assert!(!attachment_budget_negotiation_required(
+            0, true, false, false
+        ));
+        assert!(!attachment_budget_negotiation_required(
+            0, false, true, false
+        ));
+        assert!(!attachment_budget_negotiation_required(
+            0, false, false, true
+        ));
+        assert!(attachment_budget_negotiation_required(
+            1, true, false, false
+        ));
+        assert!(attachment_budget_negotiation_required(
+            0, false, false, false
+        ));
     }
 
     use super::*;
