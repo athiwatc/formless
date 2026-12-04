@@ -158,6 +158,7 @@ fn pending_approval_status_keeps_its_existing_fields() {
     app.on_event(Event::PromotionApprovalRequested {
         promotion_id: "status-promotion".into(),
         tool_name: "fixture".into(),
+        version: None,
         reason: "fixture".into(),
         capabilities: vec![],
         memory_mb: 64,

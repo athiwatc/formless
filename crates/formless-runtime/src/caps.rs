@@ -303,7 +303,12 @@ impl Capabilities {
         out.fs_write = resolve(&self.fs_write, &|p| bound_path(p))?;
         if let Some(net) = &self.net {
             if !net.is_empty() {
-                out.net = Some(resolve(net, &|v| bound_host(v))?);
+                let resolved = resolve(net, &|v| bound_host(v))?;
+                out.net = if resolved.is_empty() {
+                    None
+                } else {
+                    Some(resolved)
+                };
             }
         }
         Ok(out)
@@ -426,6 +431,39 @@ impl Capabilities {
                 .all(|n| self.store_shared.contains(n))
             && other.harness.iter().all(|h| self.harness.contains(h))
     }
+}
+
+pub fn effective_capability_bindings(
+    declarations: &[String],
+    input: &serde_json::Value,
+) -> Result<Vec<(String, String)>, String> {
+    let mut bindings = Vec::new();
+    for spec in declarations {
+        let parsed = Capabilities::parse(std::slice::from_ref(spec))?;
+        for declared in parsed.to_specs() {
+            let single = Capabilities::parse(std::slice::from_ref(&declared))?;
+            let effective_specs = single.bind(input)?.to_specs();
+            if effective_specs.is_empty() && single.has_bindings() {
+                bindings.push((declared.clone(), String::new()));
+            }
+            for effective in effective_specs {
+                let effective = if let Some((access, root)) = effective
+                    .strip_prefix("fs:")
+                    .and_then(|scope| scope.split_once(':'))
+                {
+                    canonical_path(root)
+                        .map(|root| format!("fs:{access}:{}", root.to_string_lossy()))
+                        .unwrap_or(effective)
+                } else {
+                    effective
+                };
+                bindings.push((declared.clone(), effective));
+            }
+        }
+    }
+    bindings.sort();
+    bindings.dedup();
+    Ok(bindings)
 }
 
 const INPUT_PREFIX: &str = "$input.";
@@ -1425,6 +1463,48 @@ mod tests {
         );
         // The input URL's port stays in the grant (#603).
         assert_eq!(b.net, Some(vec!["api.example.com:8443".to_string()]));
+    }
+
+    #[test]
+    fn empty_input_bound_network_array_does_not_broaden_to_unscoped_net() {
+        let bound = caps(&["net:$input.urls"])
+            .bind(&json!({"urls": []}))
+            .unwrap();
+        assert_eq!(bound.net, None);
+        assert!(bound.to_specs().is_empty());
+        assert_eq!(
+            effective_capability_bindings(&["net:$input.urls".into()], &json!({"urls": []}))
+                .unwrap(),
+            [("net:$input.urls".into(), String::new())]
+        );
+    }
+
+    #[test]
+    fn effective_capability_bindings_keep_input_templates_per_declaration() {
+        let declarations = vec![
+            "net:$input.primary".to_string(),
+            "net:$input.secondary".to_string(),
+            "net:static.example".to_string(),
+        ];
+        let bindings = effective_capability_bindings(
+            &declarations,
+            &json!({
+                "primary": "https://primary.example/path",
+                "secondary": "https://secondary.example/path"
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            bindings,
+            vec![
+                ("net:$input.primary".into(), "net:primary.example".into()),
+                (
+                    "net:$input.secondary".into(),
+                    "net:secondary.example".into()
+                ),
+                ("net:static.example".into(), "net:static.example".into()),
+            ]
+        );
     }
 
     #[test]

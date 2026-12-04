@@ -150,4 +150,30 @@ mod tests {
                 .is_err()
         );
     }
+
+    #[test]
+    fn audit_command_accepts_an_optional_tool_name_and_json() {
+        assert!(matches!(
+            Cli::try_parse_from(["formless", "tools", "audit"])
+                .unwrap()
+                .cmd,
+            Some(Cmd::Tools {
+                action: ToolsAction::Audit {
+                    name: None,
+                    json: false
+                }
+            })
+        ));
+        assert!(matches!(
+            Cli::try_parse_from(["formless", "tools", "audit", "reader", "--json"])
+                .unwrap()
+                .cmd,
+            Some(Cmd::Tools {
+                action: ToolsAction::Audit {
+                    name: Some(name),
+                    json: true
+                }
+            }) if name == "reader"
+        ));
+    }
 }

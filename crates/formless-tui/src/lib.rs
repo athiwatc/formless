@@ -416,6 +416,9 @@ enum Pending {
     ListModelStats,
     ListProposals,
     UpdateTool,
+    CapabilityNarrowingDecision {
+        action: CapabilityNarrowingAction,
+    },
     GetTool {
         description_revision: u64,
     },
@@ -833,11 +836,20 @@ struct ApprovalReq {
     session_id: Option<String>,
 }
 
-fn approval_inspection_lines(req: &ApprovalReq, summary: Option<&str>) -> Vec<String> {
+fn approval_inspection_lines(
+    req: &ApprovalReq,
+    summary: Option<&str>,
+    promotion: bool,
+) -> Vec<String> {
     use text::escape_approval_controls as approval_text;
 
+    let version = if promotion && req.version == 0 {
+        String::new()
+    } else {
+        format!(" v{}", req.version)
+    };
     let mut lines = vec![
-        format!("Tool {} v{}", approval_text(&req.tool_name), req.version),
+        format!("Tool {}{version}", approval_text(&req.tool_name)),
         format!("Memory: {} MB", req.memory_mb),
         "Capabilities requested:".into(),
     ];
@@ -3112,6 +3124,12 @@ impl App {
                 self.notes.push("Approval decision timed out and is not confirmed; inspect current approvals or grants before retrying.".into());
                 continue;
             }
+            if matches!(kind, Pending::CapabilityNarrowingDecision { .. }) {
+                self.notes.push(
+                    "narrowing decision timed out and is not confirmed; refresh Tool detail before retrying".into(),
+                );
+                continue;
+            }
             if let Pending::HunkReview { reply, action } = &kind {
                 if self.hunk_reply_is_current(reply) {
                     self.hunk_review.clear();
@@ -3490,8 +3508,15 @@ impl App {
                                 self.reconnect_read_failed(id);
                             }
                         }
-                        self.notes
-                            .push(format!("daemon: {}", error.clone().unwrap_or_default()));
+                        if matches!(kind, Pending::CapabilityNarrowingDecision { .. }) {
+                            self.notes.push(format!(
+                                "narrowing decision failed: {}",
+                                error.clone().unwrap_or_default()
+                            ));
+                        } else {
+                            self.notes
+                                .push(format!("daemon: {}", error.clone().unwrap_or_default()));
+                        }
                         if matches!(kind, Pending::MentionAttach) {
                             self.interrupt_attachment_send(
                                 "Attachment failed; the message was not sent.",
@@ -3522,6 +3547,11 @@ impl App {
                         if matches!(kind, Pending::ReconnectSession) {
                             self.reconnect_read_failed(id);
                         }
+                        if matches!(kind, Pending::CapabilityNarrowingDecision { .. }) {
+                            self.notes.push(
+                                "narrowing decision was acknowledged without a result; refresh Tool detail before retrying".into(),
+                            );
+                        }
                         continue;
                     };
                     match kind {
@@ -3531,6 +3561,34 @@ impl App {
                         }
                         Pending::ApprovalDecision { .. } => {
                             unreachable!("approval acknowledgements handled above")
+                        }
+                        Pending::CapabilityNarrowingDecision { action } => {
+                            let note = match action {
+                                CapabilityNarrowingAction::Accept
+                                    if result["started"].as_bool() == Some(true) =>
+                                {
+                                    let attempt = result["attempt_id"]
+                                        .as_str()
+                                        .map(|id| format!(" ({id})"))
+                                        .unwrap_or_default();
+                                    format!("narrowing Candidate replay started{attempt}; network/MCP needs separate consent")
+                                }
+                                CapabilityNarrowingAction::Accept => {
+                                    "narrowing request acknowledged without a replay attempt; refresh Tool detail".into()
+                                }
+                                CapabilityNarrowingAction::Reject
+                                    if result["decision"].as_str() == Some("rejected") =>
+                                {
+                                    "narrowing proposal rejected and remembered".into()
+                                }
+                                CapabilityNarrowingAction::Ignore
+                                    if result["decision"].as_str() == Some("dismissed") =>
+                                {
+                                    "narrowing proposal ignored and remembered".into()
+                                }
+                                _ => "narrowing decision acknowledged; refresh Tool detail to confirm".into(),
+                            };
+                            self.notes.push(note);
                         }
                         Pending::TopicCapability { .. }
                         | Pending::MainBackendCatalog
@@ -6953,6 +7011,7 @@ impl App {
             Event::PromotionApprovalRequested {
                 promotion_id,
                 tool_name,
+                version,
                 reason,
                 capabilities,
                 memory_mb,
@@ -6962,7 +7021,7 @@ impl App {
                     context: None,
                     approval_id: promotion_id,
                     tool_name: format!("{tool_name} (promotion: {reason})"),
-                    version: 0,
+                    version: version.unwrap_or(0),
                     capabilities,
                     memory_mb,
                     detail: None,
@@ -10314,17 +10373,24 @@ impl App {
                 return;
             }
             if c == 'i' {
+                let promotion = self.approvals.is_empty();
                 if let Some(req) = self.approvals.front().or(self.promotions.front()) {
                     let lines = approval_inspection_lines(
                         req,
                         self.approval_summaries
                             .get(&req.approval_id)
                             .map(String::as_str),
+                        promotion,
                     );
+                    let version = if promotion && req.version == 0 {
+                        String::new()
+                    } else {
+                        format!(" v{}", req.version)
+                    };
                     self.pager = Some(Pager {
                         title: text::escape_approval_controls(&format!(
-                            "{} v{} full approval",
-                            req.tool_name, req.version
+                            "{}{version} full approval",
+                            req.tool_name
                         ))
                         .into_owned(),
                         lines,
@@ -10896,6 +10962,41 @@ impl App {
                             None => self
                                 .request(Pending::RunToolInput, Request::GetTool { id: tool.id }),
                         }
+                    }
+                }
+                KeyCode::Char('A') | KeyCode::Char('R') | KeyCode::Char('I') => {
+                    let detail = self.tool_detail.clone().filter(|detail| {
+                        self.selected_tool()
+                            .is_some_and(|tool| detail.tool.id == tool.id)
+                    });
+                    if let Some(detail) = detail {
+                        if let Some(proposal) = detail.capability_audit.suggested_narrowing.clone()
+                        {
+                            let action = match key.code {
+                                KeyCode::Char('A') => {
+                                    formless_protocol::CapabilityNarrowingAction::Accept
+                                }
+                                KeyCode::Char('R') => {
+                                    formless_protocol::CapabilityNarrowingAction::Reject
+                                }
+                                _ => formless_protocol::CapabilityNarrowingAction::Ignore,
+                            };
+                            self.request(
+                                Pending::CapabilityNarrowingDecision { action },
+                                Request::DecideCapabilityNarrowing {
+                                    id: detail.tool.id,
+                                    version: detail.tool.current_version,
+                                    proposal,
+                                    action,
+                                },
+                            );
+                        } else {
+                            self.notes
+                                .push("no supported narrowing proposal to decide".into());
+                        }
+                    } else {
+                        self.notes
+                            .push("open the selected Tool detail first (Enter)".into());
                     }
                 }
                 KeyCode::Char('[') | KeyCode::Char(']') => {
@@ -19230,6 +19331,78 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                             ),
                         ]),
                     ];
+            lines.push(Line::from(vec![
+                label("cap audit"),
+                Span::raw(format!(
+                    "{} days ({} to {}); {} retained invocations: {} eligible, {} complete, {} incomplete, {} excluded, {} unrecorded",
+                    d.capability_audit.window_days,
+                    d.capability_audit.window_start,
+                    d.capability_audit.window_end,
+                    d.capability_audit.invocations,
+                    d.capability_audit.evidence_eligible_invocations,
+                    d.capability_audit.evidence_complete_invocations,
+                    d.capability_audit.evidence_incomplete_invocations,
+                    d.capability_audit.evidence_excluded_invocations,
+                    d.capability_audit.evidence_unrecorded_invocations
+                )),
+            ]));
+            if let Some(caution) = &d.capability_audit.network_scope_caution {
+                lines.push(Line::from(vec![
+                    label("network scope"),
+                    Span::raw(caution.clone()),
+                ]));
+            }
+            if let Some(proposal) = &d.capability_audit.suggested_narrowing {
+                lines.push(Line::from(vec![
+                    label("narrower"),
+                    Span::raw(proposal.join(", ")),
+                ]));
+                lines.push(Line::from(vec![
+                    label("decision"),
+                    Span::raw("A accept/replay · R reject · I ignore; zero-regression replay required; network/MCP asks again"),
+                ]));
+            } else {
+                lines.push(Line::from(vec![
+                    label("narrower"),
+                    Span::raw(match d.capability_audit.suggestion_decision.as_deref() {
+                        Some("rejected") => "proposal rejected (remembered)",
+                        Some("dismissed") => "proposal ignored (remembered)",
+                        _ => "no supported proposal",
+                    }),
+                ]));
+            }
+            for capability in &d.capability_audit.capabilities {
+                let status = if capability.unknown_invocations > 0 {
+                    format!(
+                        "{} exercised · {} unknown",
+                        capability.exercised_invocations, capability.unknown_invocations
+                    )
+                } else if capability.eligible_invocations == 0 {
+                    "no eligible evidence".to_string()
+                } else if capability.exercised_invocations == 0 {
+                    format!(
+                        "not exercised in {} complete invocations",
+                        capability.unused_invocations
+                    )
+                } else {
+                    format!(
+                        "{} exercised / {} eligible · {} unused",
+                        capability.exercised_invocations,
+                        capability.eligible_invocations,
+                        capability.unused_invocations
+                    )
+                };
+                lines.push(Line::from(vec![
+                    label("declared"),
+                    Span::raw(format!("{} — {status}", capability.declared)),
+                ]));
+                for scope in &capability.exercised {
+                    lines.push(Line::from(vec![
+                        label("observed"),
+                        Span::raw(scope.clone()),
+                    ]));
+                }
+            }
             if m.model_tokens_per_call.is_some() {
                 lines.push(Line::from(vec![
                     label("model use"),
@@ -19738,8 +19911,12 @@ fn draw_approval(
                     fg(color, Color::DarkGray),
                 ),
                 Span::raw(format!(
-                    " v{} {}",
-                    req.version,
+                    "{} {}",
+                    if promotion && req.version == 0 {
+                        String::new()
+                    } else {
+                        format!(" v{}", req.version)
+                    },
                     if promotion {
                         "is ready to be promoted with:"
                     } else {
@@ -22471,6 +22648,7 @@ mod tests {
         app.on_event(Event::PromotionApprovalRequested {
             promotion_id: "old-promotion".into(),
             tool_name: "tool".into(),
+            version: None,
             reason: "review".into(),
             capabilities: vec![],
             memory_mb: 64,
@@ -22602,6 +22780,7 @@ mod tests {
                 Event::PromotionApprovalRequested {
                     promotion_id: "current-promotion".into(),
                     tool_name: "tool".into(),
+                    version: None,
                     reason: "review".into(),
                     capabilities: vec![],
                     memory_mb: 64,
@@ -22703,6 +22882,7 @@ mod tests {
                 Event::PromotionApprovalRequested {
                     promotion_id: "resolved-promotion".into(),
                     tool_name: "tool".into(),
+                    version: None,
                     reason: "review".into(),
                     capabilities: vec![],
                     memory_mb: 64,
@@ -24114,6 +24294,7 @@ mod tests {
         app.on_event(Event::PromotionApprovalRequested {
             promotion_id: "synthetic-choice".into(),
             tool_name: "fixture".into(),
+            version: None,
             reason: "Pending promotion".into(),
             capabilities: vec![],
             memory_mb: 64,
@@ -25334,6 +25515,7 @@ mod tests {
         app.on_event(Event::PromotionApprovalRequested {
             promotion_id: "background-approval".into(),
             tool_name: "fixture".into(),
+            version: None,
             reason: "fixture".into(),
             capabilities: vec![],
             memory_mb: 64,
@@ -25419,6 +25601,51 @@ mod tests {
         );
         assert!(screen.contains("broad access"), "{screen}");
         assert!(screen.contains("1 awaiting approval"), "{screen}");
+    }
+
+    #[test]
+    fn promotion_approval_shows_pending_version_and_hides_unknown_version() {
+        let mut app = test_app();
+        app.on_event(Event::PromotionApprovalRequested {
+            promotion_id: "versioned-promotion".into(),
+            tool_name: "fixture".into(),
+            version: Some(2),
+            reason: "local candidate".into(),
+            capabilities: vec![],
+            memory_mb: 64,
+        });
+        let screen = render(&mut app, 120, 30);
+        assert!(screen.contains("v2 is ready to be promoted"), "{screen}");
+        app.input_focus = false;
+        app.key(key(KeyCode::Char('i')));
+        let pager = app.pager.as_ref().unwrap();
+        assert!(pager.title.contains("v2 full approval"), "{}", pager.title);
+        assert!(
+            pager.lines.join("\n").contains("v2"),
+            "{}",
+            pager.lines.join("\n")
+        );
+
+        let mut legacy = test_app();
+        legacy.on_event(Event::PromotionApprovalRequested {
+            promotion_id: "unknown-version-promotion".into(),
+            tool_name: "fixture".into(),
+            version: None,
+            reason: "legacy event".into(),
+            capabilities: vec![],
+            memory_mb: 64,
+        });
+        let screen = render(&mut legacy, 120, 30);
+        assert!(!screen.contains("v0 is ready"), "{screen}");
+        legacy.input_focus = false;
+        legacy.key(key(KeyCode::Char('i')));
+        let pager = legacy.pager.as_ref().unwrap();
+        assert!(!pager.title.contains("v0"), "{}", pager.title);
+        assert!(
+            !pager.lines.join("\n").contains("v0"),
+            "{}",
+            pager.lines.join("\n")
+        );
     }
 
     #[test]
@@ -32167,6 +32394,7 @@ mod tests {
             app.on_event(Event::PromotionApprovalRequested {
                 promotion_id: id.into(),
                 tool_name: "reader".into(),
+                version: None,
                 reason: "widening".into(),
                 capabilities: vec![],
                 memory_mb: 64,
@@ -32258,6 +32486,7 @@ mod tests {
             uses: vec![],
             modules: vec![],
             used_by: vec![],
+            capability_audit: Default::default(),
             example: Some(formless_protocol::ToolExample {
                 version: 1,
                 input: r#"{"repo":"/src/app"}"#.into(),
@@ -32818,6 +33047,7 @@ mod tests {
             uses: vec![],
             modules: vec![],
             used_by: vec![],
+            capability_audit: Default::default(),
             example: None,
             recent_calls: vec![
                 ToolCallInfo {
@@ -34346,7 +34576,173 @@ mod tests {
             uses: vec![],
             modules: vec![],
             used_by: vec![],
+            capability_audit: Default::default(),
         }
+    }
+
+    #[test]
+    fn tool_detail_reports_concrete_capability_evidence_and_unknown_history() {
+        let mut app = test_app();
+        let mut detail = description_fixture_detail();
+        detail.tool.capabilities = vec!["fs:read:$input.root".into()];
+        detail.capability_audit = formless_protocol::CapabilityAudit {
+            window_days: 30,
+            window_start: "2026-01-01T00:00:00Z".into(),
+            window_end: "2026-01-31T00:00:00Z".into(),
+            invocations: 2,
+            evidence_eligible_invocations: 1,
+            evidence_complete_invocations: 1,
+            evidence_incomplete_invocations: 0,
+            evidence_excluded_invocations: 0,
+            evidence_unrecorded_invocations: 1,
+            capabilities: vec![formless_protocol::CapabilityAuditEntry {
+                declared: "fs:read:$input.root".into(),
+                declared_versions: vec![1],
+                exercised: vec!["fs:read:/workspace".into()],
+                eligible_invocations: 1,
+                exercised_invocations: 1,
+                unused_invocations: 0,
+                unknown_invocations: 1,
+            }],
+            network_scope_caution: None,
+            suggested_narrowing: None,
+            suggestion_decision: None,
+        };
+        app.tool_detail = Some(detail);
+        app.view = View::Tools;
+        let screen = render(&mut app, 140, 40);
+        assert!(screen.contains("cap audit"), "{screen}");
+        assert!(screen.contains("1 eligible"), "{screen}");
+        assert!(screen.contains("fs:read:$input.root"), "{screen}");
+        assert!(screen.contains("fs:read:/workspace"), "{screen}");
+        assert!(screen.contains("unrecorded"), "{screen}");
+    }
+
+    #[test]
+    fn tool_detail_keeps_narrowing_proposal_visible_before_many_observed_scopes() {
+        let mut app = test_app();
+        let mut detail = description_fixture_detail();
+        detail.tool.capabilities = vec!["net:*.example.com".into()];
+        detail.capability_audit.capabilities = vec![formless_protocol::CapabilityAuditEntry {
+            declared: "net:*.example.com".into(),
+            declared_versions: vec![1],
+            exercised: (0..40)
+                .map(|index| format!("net:host{index}.example.com:443"))
+                .collect(),
+            eligible_invocations: 40,
+            exercised_invocations: 40,
+            unused_invocations: 0,
+            unknown_invocations: 0,
+        }];
+        detail.capability_audit.network_scope_caution = Some(
+            "Observed hosts are evidence, not a safe narrowing target. This exercised broad/wildcard network grant is retained because replacing it with an exact host can add private/local-address access.".into(),
+        );
+        detail.capability_audit.suggested_narrowing =
+            Some(vec!["fs:read:/workspace/reports".into()]);
+        app.tools = vec![detail.tool.clone()];
+        app.tool_detail = Some(detail);
+        app.view = View::Tools;
+
+        let screen = render(&mut app, 140, 24);
+        let proposal = screen
+            .find("fs:read:/workspace/reports")
+            .expect("narrowing proposal should be visible");
+        let decision = screen
+            .find("A accept/replay")
+            .expect("review actions should be visible");
+        let caution = screen
+            .find("Observed hosts are evidence")
+            .expect("broad network evidence must not imply safe host narrowing");
+        let observed = screen
+            .find("net:host0.example.com:443")
+            .expect("the bounded observed-scope list should remain visible");
+        assert!(proposal < observed, "{screen}");
+        assert!(decision < observed, "{screen}");
+        assert!(caution < observed, "{screen}");
+    }
+
+    #[test]
+    fn tool_detail_exposes_explicit_narrowing_decision_keys() {
+        let mut app = test_app();
+        let mut detail = description_fixture_detail();
+        detail.capability_audit.suggested_narrowing = Some(vec!["fs:read:$input.root".into()]);
+        app.tool_detail = Some(detail);
+        app.view = View::Tools;
+        let screen = render(&mut app, 140, 40);
+        assert!(screen.contains("A accept/replay"), "{screen}");
+        assert!(
+            screen.contains("zero-regression replay required"),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn narrowing_decisions_wait_for_daemon_ack_and_show_errors() {
+        let mut app = test_app();
+        let mut detail = description_fixture_detail();
+        detail.capability_audit.suggested_narrowing = Some(vec!["fs:read:$input.root".into()]);
+        app.tools = vec![detail.tool.clone()];
+        app.tool_detail = Some(detail);
+        app.view = View::Tools;
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.key(key(KeyCode::Char('A')));
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::DecideCapabilityNarrowing {
+                action: CapabilityNarrowingAction::Accept,
+                ..
+            }
+        ));
+        assert!(
+            app.notes.is_empty(),
+            "replay must not be announced before ack"
+        );
+        assert!(matches!(
+            app.pending.get(&request.id),
+            Some(Pending::CapabilityNarrowingDecision {
+                action: CapabilityNarrowingAction::Accept
+            })
+        ));
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: false,
+            result: None,
+            error: Some("Narrowing proposal is stale or no longer supported".into()),
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert!(app.notes.iter().any(|note| {
+            note.contains("narrowing decision failed")
+                && note.contains("Narrowing proposal is stale")
+        }));
+        assert!(app
+            .notes
+            .iter()
+            .all(|note| !note.contains("Candidate replay started")));
+
+        app.notes.clear();
+        app.key(key(KeyCode::Char('A')));
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            app.notes.is_empty(),
+            "replay is announced only after success"
+        );
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: true,
+            result: Some(serde_json::json!({"started": true, "attempt_id": "attempt-1"})),
+            error: None,
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert!(app.notes.iter().any(|note| {
+            note.contains("Candidate replay started") && note.contains("attempt-1")
+        }));
     }
 
     #[test]
@@ -34941,7 +35337,7 @@ mod tests {
         for marker in ["⟨U+00AD⟩", "⟨U+200B⟩", "⟨U+2060⟩", "⟨U+E007F⟩"] {
             assert!(screen.contains(marker), "missing {marker}: {screen}");
         }
-        let evidence = approval_inspection_lines(&app.approvals[0], Some(prose)).join("\n");
+        let evidence = approval_inspection_lines(&app.approvals[0], Some(prose), false).join("\n");
         assert!(evidence.contains(prose));
         assert!(evidence.contains("⟨U+E0061⟩"));
         assert_eq!(app.approvals[0].tool_name, req.tool_name);

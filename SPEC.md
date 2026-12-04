@@ -2319,6 +2319,55 @@ pattern (§4.4).
   (default 4 GB).
 - A Capability the runtime cannot enforce is never offered.
 
+### 7.4.1 Capability-use audit
+
+Each live Tool Invocation may store its effective, input-bound declarations,
+exercised Capability scopes, eligibility and evidence-completeness marker.
+Scopes contain authority identifiers only: never URL paths, query strings,
+request or response bodies, environment values, prompts or other payloads.
+Smoke, dry-run, and replay executions are excluded. Capture overflow or an
+unrepresentable scope marks the Invocation incomplete rather than silently
+discarding evidence. Network redirects record every contacted host; dispatch
+attempts for store, LLM, and agent authority are recorded before HostOps can
+fail. Process environment overrides count only when they consume a granted
+execution-steering key.
+
+`formless tools audit [NAME] [--json]` and Tool detail report a rolling
+30-day window by default, with explicit inclusive start/end timestamps. The
+window counts all retained Invocation rows, known eligible live Invocations,
+complete and incomplete evidence, known pre-execution exclusions, and
+unrecorded history. Per-declaration eligible, exercised, unused, and unknown
+values are Invocation counts, not scope counts. `eligible` counts known
+eligible Invocations for that declaration; `exercised` counts eligible
+Invocations with at least one matching observed scope; `unused` counts eligible
+Invocations with complete evidence and no matching scope; `unknown` means the
+record cannot establish use or non-use. The exercised-scope list is the
+distinct set of matching scopes. A missing evidence row or an unknown legacy
+eligibility state is not evidence of non-use.
+An input-bound declaration remains visible as its template while the effective
+root/host and observed scope are shown concretely for each Invocation.
+Observed roots never substitute for input-bound declarations in a proposal.
+The audit only presents proposals whose parsed Capabilities are a semantic
+subset of the current declaration set. A proposal is not applied automatically:
+the user may accept it to create an unchanged-code Candidate with the proposed
+Capabilities, reject it, or ignore it. Reject and ignore are remembered for
+that exact Tool version and proposal. Acceptance freezes a held-out replay set
+and uses the Candidate gate; promotion requires enough verified replay evidence,
+zero recorded-success regressions, and no lower pass count than the baseline.
+Tools with network or MCP Capabilities still require the existing explicit
+replay-limited promotion approval. A passing Candidate creates a new immutable
+Tool version; earlier versions remain available for rollback. Widened-version
+approval prompts include the prior version's exercised scopes plus complete,
+incomplete, excluded, and unrecorded evidence counts for the same window.
+
+A narrowing proposal appears only when all retained
+history in the window is recorded, every eligible Invocation is complete, and
+each current declaration has known evidence. It is the union of observed
+scopes attributed to each exact declaration, not its Capability family. An
+unknown, incomplete, or unrecorded window cannot produce a proposal. The audit
+view stays read-only; accepting, rejecting, or ignoring a proposal is a
+separate user decision flow.
+
 ### 7.5 QuickJS runtime and host API
 
 - Engine: QuickJS-NG via `rquickjs`, embedded in-process. Tools are
@@ -3288,10 +3337,24 @@ All thresholds in this section are **configurable** (§13); defaults stated.
   with the same redacted input; anything else fails that replay item with
   `unrecorded MCP call in replay`.
 - A Tool that genuinely requires live network to replay is marked
-  **replay-limited**; its Candidate can only be promoted with explicit user
-  approval in the TUI, never automatically. A Candidate with an `mcp:`
-  Capability is replay-limited too: what it sends a server can't be
-  checked offline.
+  **replay-limited**; explicit user approval is requested before replay begins,
+  never after a blocked fetch has already counted as a regression. In this mode
+  only bodyless `GET` requests within each version's network scopes are sent;
+  the baseline uses its original Tool-version capabilities and the Candidate
+  uses its proposed capabilities. Consent identifies both network scopes. The
+  normal per-hop scope, DNS and private-address checks remain in force. Nested
+  calls inherit ReplayLimited and must remain within the caller's approved
+  capability ceiling; nested exact-host grants cannot add private-address
+  authority absent from the caller's exact scope. File writes remain in the
+  throwaway overlay, and processes, environment secrets,
+  clipboard, notifications, model calls and other external effects remain
+  unavailable. A Candidate with an `mcp:` Capability is replay-limited too:
+  nested MCP calls still use only recorded output and never reach a server.
+  Replay-limited approval is not automatic-promotion evidence; all holdout and
+  promotion gates still apply.
+- Normal optimizer repair remains offline during replay. A Candidate with
+  network or MCP capabilities may receive a manual promotion request after
+  offline replay; that request does not authorize or start a live replay.
 
 ### 8.5 Promotion
 
@@ -3307,6 +3370,11 @@ All thresholds in this section are **configurable** (§13); defaults stated.
   win goes to `awaiting_approval`, never automatic promotion. Existing
   capability-widening, schema-breaking and replay-limited approval gates still
   compose with this decision; no evidence label grants approval authority.
+- User-approved capability narrowing may tie the baseline but may not score
+  lower or regress a previously successful held-out input. It still uses this
+  same holdout evidence and statistical gate; an under-sampled or statistically
+  inconclusive tie requires a separate explicit Holdout approval and is never
+  automatically promoted.
 - Promotion is atomic: running Invocations finish on their starting version;
   subsequent Invocations use the promoted version. Every version is retained
   with **one-action rollback** in the Tool browser. Promotions, rollbacks,
@@ -6789,7 +6857,11 @@ proper subdomains (including deeper labels), excludes the apex, and preserves an
 explicit port restriction. Input-bound URL values always resolve to concrete
 hosts and cannot create wildcard authority. Runtime fetches, every redirect hop
 and grant coverage share these rules. Wildcards never authorize private-address
-exceptions: those still require an exact host and matching port.
+exceptions: those still require an exact host and matching port. An exercised
+unscoped `net` or wildcard grant is retained unchanged in a narrowing proposal:
+replacing it with an observed exact host could add private/local-address access
+under the exact-host exception. Complete evidence may remove an unexercised
+broad or wildcard grant. Public-address-only host scopes are not represented.
 
 Approval metadata identifies the actual localized registry arguments being
 reviewed, with bounded redacted URLs (host/path and query keys), file paths and

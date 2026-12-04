@@ -104,6 +104,48 @@ mod main_chat_backend_wire_tests {
     }
 }
 
+#[cfg(test)]
+mod capability_narrowing_wire_tests {
+    use super::*;
+
+    #[test]
+    fn decision_actions_round_trip_in_request_envelopes() {
+        for (index, action) in [
+            CapabilityNarrowingAction::Accept,
+            CapabilityNarrowingAction::Reject,
+            CapabilityNarrowingAction::Ignore,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let envelope = RequestEnvelope {
+                id: index as u64 + 1,
+                protocol: PROTOCOL_VERSION,
+                request: Request::DecideCapabilityNarrowing {
+                    id: "tool-id".into(),
+                    version: 7,
+                    proposal: vec!["fs:read:/workspace/file".into()],
+                    action,
+                },
+            };
+            let wire = serde_json::to_value(&envelope).unwrap();
+            assert_eq!(wire["request"]["type"], "decide_capability_narrowing");
+            assert_eq!(
+                wire["request"]["action"],
+                serde_json::to_value(action).unwrap()
+            );
+
+            let decoded: RequestEnvelope = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(decoded.id, envelope.id);
+            assert_eq!(decoded.protocol, envelope.protocol);
+            assert_eq!(
+                serde_json::to_value(decoded.request).unwrap(),
+                wire["request"]
+            );
+        }
+    }
+}
+
 impl MainChatBackend {
     pub fn label(&self) -> String {
         match self {
@@ -2556,6 +2598,53 @@ pub struct ToolDetail {
     /// Active Tools whose current code calls this one, sorted.
     #[serde(default)]
     pub used_by: Vec<String>,
+    /// Declared and observed Capability scopes over a recent window.
+    #[serde(default)]
+    pub capability_audit: CapabilityAudit,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct CapabilityAudit {
+    /// Rolling lookback used for the audit.
+    pub window_days: u32,
+    #[serde(default)]
+    pub window_start: String,
+    #[serde(default)]
+    pub window_end: String,
+    /// All retained Invocation rows in the window, including known pre-runtime exclusions.
+    pub invocations: usize,
+    #[serde(default)]
+    pub evidence_eligible_invocations: usize,
+    #[serde(default)]
+    pub evidence_complete_invocations: usize,
+    #[serde(default)]
+    pub evidence_incomplete_invocations: usize,
+    #[serde(default)]
+    pub evidence_excluded_invocations: usize,
+    #[serde(default)]
+    pub evidence_unrecorded_invocations: usize,
+    pub capabilities: Vec<CapabilityAuditEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub network_scope_caution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggested_narrowing: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub suggestion_decision: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct CapabilityAuditEntry {
+    pub declared: String,
+    #[serde(default)]
+    pub declared_versions: Vec<i64>,
+    pub exercised: Vec<String>,
+    #[serde(default)]
+    pub eligible_invocations: usize,
+    pub exercised_invocations: usize,
+    #[serde(default)]
+    pub unused_invocations: usize,
+    #[serde(default)]
+    pub unknown_invocations: usize,
 }
 
 /// One concrete call of a Tool: its (redacted) input and output, as
@@ -3909,6 +3998,12 @@ pub enum Request {
         promotion_id: String,
         approved: bool,
     },
+    DecideCapabilityNarrowing {
+        id: String,
+        version: i64,
+        proposal: Vec<String>,
+        action: CapabilityNarrowingAction,
+    },
     RunOptimiser {
         tool_id: Option<String>,
     },
@@ -3956,6 +4051,14 @@ pub enum Request {
     ImportSession {
         bundle: serde_json::Value,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CapabilityNarrowingAction {
+    Accept,
+    Reject,
+    Ignore,
 }
 
 fn default_true() -> bool {
@@ -4461,6 +4564,8 @@ pub enum Event {
     PromotionApprovalRequested {
         promotion_id: String,
         tool_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        version: Option<i64>,
         reason: String,
         capabilities: Vec<String>,
         memory_mb: u32,

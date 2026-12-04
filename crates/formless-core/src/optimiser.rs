@@ -40,6 +40,7 @@ struct PromotionApprovals {
     replay_limited: bool,
     holdout_context: Option<String>,
     evaluation: Option<Arc<TrustedReplay>>,
+    capability_narrowing: bool,
 }
 #[derive(Clone)]
 enum PromotionGate {
@@ -66,6 +67,29 @@ fn replay_criteria(cfg: &Config) -> Result<GateCriteria> {
         alpha: cfg.optimiser.replay_significance,
         minimum_improvement: cfg.optimiser.promotion_margin_points as f64 / 100.0,
     })
+}
+
+fn network_scope_label(caps: &Capabilities) -> String {
+    match &caps.net {
+        None => "none".into(),
+        Some(scopes) if scopes.is_empty() => "net (unscoped)".into(),
+        Some(scopes) => scopes
+            .iter()
+            .map(|scope| format!("net:{scope}"))
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
+fn replay_limited_approval_reason(
+    capability_narrowing: bool,
+    baseline_scope: &str,
+    candidate_scope: &str,
+) -> String {
+    if !capability_narrowing {
+        return "Held-out replay was offline; this approval is for promotion only, not permission to run a live replay. Review the network/MCP grants listed below; no network request will run now.".into();
+    }
+    format!("ReplayLimited consent is required before held-out replay. The baseline uses its original network scope ({baseline_scope}); the Candidate uses its proposed network scope ({candidate_scope}). Both are limited to bodyless GET requests with address checks active. Candidate capabilities listed below are the proposed promotion grants; process and other external effects stay denied.")
 }
 fn replay_identity(
     attempt_id: &str,
@@ -713,6 +737,7 @@ impl Daemon {
                         None,
                         0,
                         0,
+                        true,
                         cfg,
                     );
                 }
@@ -799,6 +824,30 @@ impl Daemon {
         ticket: PromotionTicket,
         cand: &CandidateData,
     ) {
+        let version = self
+            .with_store(|st| st.next_tool_version_number(&info.id))
+            .ok();
+        let replay_scope_reason = || {
+            if !ticket.approvals.capability_narrowing {
+                return replay_limited_approval_reason(false, "none", "none");
+            }
+            let baseline = self
+                .with_store(|st| {
+                    let Some(attempt) = st.get_attempt(&ticket.attempt_id)? else {
+                        return Ok(None);
+                    };
+                    st.tool_version_capabilities(&info.id, attempt.base_version)
+                })
+                .ok()
+                .flatten()
+                .and_then(|caps| Capabilities::parse(&caps).ok())
+                .map(|caps| network_scope_label(&caps))
+                .unwrap_or_else(|| "unknown".into());
+            let candidate = Capabilities::parse(&cand.capabilities)
+                .map(|caps| network_scope_label(&caps))
+                .unwrap_or_else(|_| "unknown".into());
+            replay_limited_approval_reason(true, &baseline, &candidate)
+        };
         let kind = match &ticket.gate {
             PromotionGate::Widening => "widening".to_owned(),
             PromotionGate::Schema(_) => self.with_store(|st| st.attempt_schema_report(&ticket.attempt_id))
@@ -809,8 +858,33 @@ impl Daemon {
                     format!("{verdict}: {impact}. Review this Tool's optimiser attempt detail for the old/new contract changes and affected Tools/scripts/jobs before approving.")
                 })
                 .unwrap_or_else(|_| "Schema compatibility could not be verified; inspect the attempt detail".into()),
-            PromotionGate::ReplayLimited => "replay_limited".to_owned(),
+            PromotionGate::ReplayLimited => replay_scope_reason(),
             PromotionGate::Holdout(_) => "Held-out improvement is not yet statistically established (small sample or insignificant paired result). Review the attempt's held-out scores, 95% Wilson intervals, discordant pairs, exact p-value and frozen provenance before manually approving.".into(),
+        };
+        let kind = if matches!(&ticket.gate, PromotionGate::Widening) {
+            self.with_store(|st| {
+                let Some(attempt) = st.get_attempt(&ticket.attempt_id)? else {
+                    return Ok(None);
+                };
+                let Some(previous) =
+                    st.tool_version_capabilities(&info.id, attempt.base_version)?
+                else {
+                    return Ok(None);
+                };
+                let previous = Capabilities::parse(&previous).map_err(anyhow::Error::msg)?;
+                let candidate =
+                    Capabilities::parse(&cand.capabilities).map_err(anyhow::Error::msg)?;
+                if previous.covers(&candidate) {
+                    Ok(None)
+                } else {
+                    st.capability_exercise_summary_for_version(&info.id, attempt.base_version, 30)
+                }
+            })
+            .ok()
+            .flatten()
+            .map_or(kind.clone(), |evidence| format!("{kind}. {evidence}"))
+        } else {
+            kind
         };
         let promotion_id = uuid::Uuid::new_v4().to_string();
         self.promotions
@@ -820,6 +894,7 @@ impl Daemon {
         self.broadcast(Event::PromotionApprovalRequested {
             promotion_id,
             tool_name: info.name.clone(),
+            version,
             reason: kind.to_string(),
             capabilities: cand.capabilities.clone(),
             memory_mb: cand.memory_mb,
@@ -855,6 +930,7 @@ impl Daemon {
                 None,
                 0,
                 0,
+                !approvals.capability_narrowing,
                 &cfg,
             );
             return;
@@ -871,7 +947,12 @@ impl Daemon {
             }
             PromotionGate::ReplayLimited => {
                 approvals.replay_limited = true;
-                self.promote_attempt(&info, &attempt_id, &cfg, approvals);
+                if approvals.capability_narrowing && approvals.evaluation.is_none() {
+                    self.replay_and_maybe_promote(attempt_id, &cfg, approvals)
+                        .await;
+                } else {
+                    self.promote_attempt(&info, &attempt_id, &cfg, approvals);
+                }
             }
             PromotionGate::Holdout(context) => {
                 approvals.holdout_context = Some(context);
@@ -879,6 +960,87 @@ impl Daemon {
                     .await;
             }
         }
+    }
+
+    pub(crate) fn begin_capability_narrowing(
+        self: &Arc<Self>,
+        tool_id: &str,
+        expected_version: i64,
+        proposal: &[String],
+    ) -> Result<String> {
+        let cfg = self.config()?;
+        cfg.optimiser.validate_replay()?;
+        let (tool, version) = self
+            .with_store(|st| st.get_tool_current(tool_id))?
+            .ok_or_else(|| anyhow!("Tool no longer exists"))?;
+        if version.version != expected_version {
+            return Err(anyhow!(
+                "Tool changed since the narrowing proposal was shown"
+            ));
+        }
+        let audit = self.with_store(|st| {
+            st.capability_audit(tool_id, version.version, &tool.capabilities, 30)
+        })?;
+        if audit.suggested_narrowing.as_deref() != Some(proposal) {
+            return Err(anyhow!(
+                "Narrowing proposal is stale or no longer supported"
+            ));
+        }
+        let declared = Capabilities::parse(&version.capabilities).map_err(|e| anyhow!(e))?;
+        let narrowed = Capabilities::parse(proposal).map_err(|e| anyhow!(e))?;
+        if !declared.covers(&narrowed) || declared.to_specs() == narrowed.to_specs() {
+            return Err(anyhow!(
+                "Narrowing proposal is not a strict semantic subset"
+            ));
+        }
+        let snapshot = self.with_store(|st| {
+            st.create_replay_snapshot(
+                tool_id,
+                version.version,
+                cfg.optimiser.replay_pool_limit,
+                cfg.optimiser.replay_holdout_percent,
+            )
+        })?;
+        if snapshot.holdout.is_empty() {
+            let _ = self.with_store(|st| st.discard_unbound_replay_snapshot(&snapshot.id));
+            return Err(anyhow!(
+                "Not enough distinct recorded inputs for held-out replay"
+            ));
+        }
+        let candidate = CandidateData {
+            code: version.code,
+            description: tool.description.clone(),
+            input_schema: version.input_schema,
+            output_schema: version.output_schema,
+            capabilities: narrowed.to_specs(),
+            memory_mb: version.memory_mb,
+        };
+        let attempt_id = self.with_store(|st| {
+            let id = st.create_attempt_with_replay_snapshot(
+                tool_id,
+                expected_version,
+                &candidate,
+                0,
+                &snapshot.id,
+            )?;
+            st.set_attempt_kind(&id, "capability_narrowing")?;
+            Ok(id)
+        })?;
+        let replay_attempt_id = attempt_id.clone();
+        let daemon = self.clone();
+        tokio::spawn(async move {
+            daemon
+                .replay_and_maybe_promote(
+                    replay_attempt_id,
+                    &cfg,
+                    PromotionApprovals {
+                        capability_narrowing: true,
+                        ..PromotionApprovals::default()
+                    },
+                )
+                .await;
+        });
+        Ok(attempt_id)
     }
 
     async fn replay_and_maybe_promote(
@@ -897,6 +1059,21 @@ impl Daemon {
         else {
             return;
         };
+        if info.retired {
+            self.fail_attempt(
+                &info,
+                &attempt_id,
+                "discarded",
+                "Tool retired before replay; prior replay consent is stale",
+                None,
+                None,
+                0,
+                0,
+                false,
+                cfg,
+            );
+            return;
+        }
         if info.current_version != attempt.base_version {
             self.fail_attempt(
                 &info,
@@ -907,6 +1084,7 @@ impl Daemon {
                 None,
                 0,
                 0,
+                !approvals.capability_narrowing,
                 cfg,
             );
             return;
@@ -946,6 +1124,31 @@ impl Daemon {
         };
         let cand_caps = Capabilities::parse(&cand.capabilities).unwrap_or_default();
         let cur_caps = Capabilities::parse(&ver.capabilities).unwrap_or_default();
+        if approvals.capability_narrowing
+            && (cand_caps.net.is_some() || !cand_caps.mcp.is_empty())
+            && !approvals.replay_limited
+        {
+            let detail = "ReplayLimited consent is required before held-out network replay; no replay has run yet.";
+            let _ = self.with_store(|st| {
+                st.update_attempt(&attempt_id, "awaiting_approval", detail, None, None, 0, 0)
+            });
+            self.request_promotion_ticket(
+                &info,
+                PromotionTicket {
+                    attempt_id,
+                    gate: PromotionGate::ReplayLimited,
+                    approvals,
+                },
+                cand,
+            );
+            return;
+        }
+        let replay_mode = if approvals.capability_narrowing && approvals.replay_limited {
+            HostMode::ReplayLimited
+        } else {
+            HostMode::Replay
+        };
+        let baseline_caps = &cur_caps;
         let input_schemas = (|| -> Result<_> {
             use formless_runtime::structured_output::JsonOutputSchema;
             Ok((
@@ -1003,7 +1206,7 @@ impl Daemon {
                 };
                 let cand_ok = candidate_accepts
                     && self
-                        .replay_one(
+                        .replay_one_with_mode(
                             &info.name,
                             &cand.code,
                             &cand_caps,
@@ -1013,20 +1216,22 @@ impl Daemon {
                             Some(cand),
                             0,
                             new_overlay(),
+                            replay_mode,
                         )
                         .await;
                 let base_ok = baseline_accepts
                     && self
-                        .replay_one(
+                        .replay_one_with_mode(
                             &info.name,
                             &ver.code,
-                            &cur_caps,
+                            baseline_caps,
                             ver.memory_mb,
                             &ver.output_schema,
                             input,
                             None,
                             0,
                             new_overlay(),
+                            replay_mode,
                         )
                         .await;
                 match (cand_ok, base_ok) {
@@ -1090,7 +1295,12 @@ impl Daemon {
             "held-out candidate {cand_pass}/{total} baseline {base_pass}/{total} regressions {regressions}; paired p={:.6}, candidate 95% CI [{:.4},{:.4}], baseline 95% CI [{:.4},{:.4}]",
             evaluation.report.p_value,evaluation.report.candidate_ci.0,evaluation.report.candidate_ci.1,evaluation.report.baseline_ci.0,evaluation.report.baseline_ci.1
         );
-        if wins_by_margin && cand_pass > base_pass && regressions == 0 {
+        let replay_passed = if approvals.capability_narrowing {
+            regressions == 0 && cand_pass >= base_pass
+        } else {
+            wins_by_margin && cand_pass > base_pass && regressions == 0
+        };
+        if replay_passed {
             if !evaluation.report.eligible_auto
                 && approvals.holdout_context.as_ref() != Some(&evaluation.context)
             {
@@ -1116,7 +1326,10 @@ impl Daemon {
                 );
                 return;
             }
-            if (cand_caps.net.is_some() || !cand_caps.mcp.is_empty()) && !approvals.replay_limited {
+            if !approvals.capability_narrowing
+                && (cand_caps.net.is_some() || !cand_caps.mcp.is_empty())
+                && !approvals.replay_limited
+            {
                 // Replay-limited (§8.4): net and MCP tools can only promote
                 // by hand (what a Candidate sends a server isn't checked).
                 let _ = self.with_store(|st| {
@@ -1163,6 +1376,7 @@ impl Daemon {
                 Some(base_score),
                 total,
                 regressions,
+                !approvals.capability_narrowing,
                 cfg,
             );
         }
@@ -1223,6 +1437,11 @@ impl Daemon {
         approvals: PromotionApprovals,
     ) {
         let caps = Capabilities::parse(&cand.capabilities).unwrap_or_default();
+        let author = if approvals.capability_narrowing {
+            "user"
+        } else {
+            "optimiser"
+        };
         match self.with_store(|st| {
             st.transaction(|st| {
                 // Checked under the same store lock as the write: a Tool
@@ -1285,15 +1504,24 @@ impl Daemon {
                 let latest_cfg = self.config()?;
                 let fresh = statistics::evaluate(evaluated.counts,replay_criteria(&latest_cfg)?)?;
                 let fresh_context = replay_context(&identity,&fresh,evaluated.counts,evaluated.regressions)?;
-                if fresh.candidate_passes <= fresh.baseline_passes || evaluated.regressions != 0
-                    || (fresh.candidate_passes-fresh.baseline_passes)*100 < latest_cfg.optimiser.promotion_margin_points as u64 * fresh.n {
-                    return Err(anyhow!("Fresh held-out margin or regression gate refused promotion"));
+                let replay_refused = if approvals.capability_narrowing {
+                    fresh.candidate_passes < fresh.baseline_passes || evaluated.regressions != 0
+                } else {
+                    fresh.candidate_passes <= fresh.baseline_passes
+                        || evaluated.regressions != 0
+                        || (fresh.candidate_passes - fresh.baseline_passes) * 100
+                            < latest_cfg.optimiser.promotion_margin_points as u64 * fresh.n
+                };
+                if replay_refused {
+                    return Err(anyhow!("Fresh held-out replay gate refused promotion"));
                 }
                 let fresh_eval = TrustedReplay { report:fresh.clone(), context:fresh_context.clone(), ..(**evaluated).clone() };
                 let mut evidence = replay_detail(&snapshot,&fresh_eval);
                 evidence["manual_acknowledged"] = json!(approvals.holdout_context.as_ref() == Some(&fresh_context));
                 st.set_attempt_holdout_detail(attempt_id,&evidence)?;
-                if !fresh.eligible_auto && approvals.holdout_context.as_ref() != Some(&fresh_context) {
+                if !fresh.eligible_auto
+                    && approvals.holdout_context.as_ref() != Some(&fresh_context)
+                {
                     let(detail,cs,bs,total,regressions)=st.attempt_scores(attempt_id)?;
                     st.update_attempt(attempt_id,"awaiting_approval",&detail,cs,bs,total,regressions)?;
                     return Ok(PromotionCommit::HoldoutApproval(fresh_context));
@@ -1325,7 +1553,7 @@ impl Daemon {
                     &cand.code,
                     &caps,
                     cand.memory_mb,
-                    "optimiser",
+                    author,
                     crate::tool_compatibility::SchemaWritePolicy::Agent {
                         allow_breaking: schema_approved,
                     },
@@ -1337,15 +1565,15 @@ impl Daemon {
         }) {
             Ok(PromotionCommit::Applied(new_info, version)) => {
                 let _ = self.with_store(|st| {
-                    let _ = st.set_consecutive_failures(&info.id, 0);
-                    let _ = st.set_needs_attention(&info.id, false);
-                    st.audit(
-                        "optimiser",
-                        "tool.promote",
-                        &format!("{} v{version}", info.name),
-                    )
+                    if !approvals.capability_narrowing {
+                        let _ = st.set_consecutive_failures(&info.id, 0);
+                        let _ = st.set_needs_attention(&info.id, false);
+                    }
+                    st.audit(author, "tool.promote", &format!("{} v{version}", info.name))
                 });
-                self.set_cooldown_now(&info.id, cfg);
+                if !approvals.capability_narrowing {
+                    self.set_cooldown_now(&info.id, cfg);
+                }
                 self.activity(&info.name, format!("promoted candidate as v{version}"));
                 self.broadcast(Event::ToolUpdated { tool: new_info });
             }
@@ -1379,6 +1607,7 @@ impl Daemon {
         base_score: Option<f64>,
         replay_total: i64,
         regressions: i64,
+        repair_failure: bool,
         cfg: &Config,
     ) {
         let _ = self.with_store(|st| {
@@ -1392,12 +1621,17 @@ impl Daemon {
                 regressions,
             )
         });
-        let (_, consec) = self
-            .with_store(|st| st.get_opt_state(&info.id))
-            .unwrap_or((None, 0));
-        let consec = consec + 1;
-        let _ = self.with_store(|st| st.set_consecutive_failures(&info.id, consec));
-        self.set_cooldown_now(&info.id, cfg);
+        let consec = if repair_failure {
+            let (_, consec) = self
+                .with_store(|st| st.get_opt_state(&info.id))
+                .unwrap_or((None, 0));
+            let consec = consec + 1;
+            let _ = self.with_store(|st| st.set_consecutive_failures(&info.id, consec));
+            self.set_cooldown_now(&info.id, cfg);
+            Some(consec)
+        } else {
+            None
+        };
         self.activity(&info.name, format!("candidate {status}: {detail}"));
         let _ = self.with_store(|st| {
             st.audit(
@@ -1406,7 +1640,7 @@ impl Daemon {
                 &format!("{}: {detail}", info.name),
             )
         });
-        if consec >= cfg.optimiser.give_up_after_failures as i64 {
+        if consec.is_some_and(|consec| consec >= cfg.optimiser.give_up_after_failures as i64) {
             let _ = self.with_store(|st| st.set_needs_attention(&info.id, true));
             let _ = self.with_store(|st| st.audit("optimiser", "tool.needs_attention", &info.name));
             self.activity(
@@ -1425,6 +1659,37 @@ impl Daemon {
     #[allow(clippy::too_many_arguments)]
     pub fn replay_exec(
         self: &Arc<Self>,
+        tool_name: &str,
+        code: &str,
+        output_schema: &str,
+        caps: &Capabilities,
+        memory_mb: u32,
+        input: Value,
+        cand_name: &str,
+        override_cand: Option<&CandidateData>,
+        depth: usize,
+        overlay: Overlay,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = std::result::Result<Value, String>> + Send>,
+    > {
+        self.replay_exec_with_mode(
+            tool_name,
+            code,
+            output_schema,
+            caps,
+            memory_mb,
+            input,
+            cand_name,
+            override_cand,
+            depth,
+            overlay,
+            HostMode::Replay,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_exec_with_mode(
+        self: &Arc<Self>,
         _tool_name: &str,
         code: &str,
         output_schema: &str,
@@ -1435,6 +1700,7 @@ impl Daemon {
         override_cand: Option<&CandidateData>,
         depth: usize,
         overlay: Overlay,
+        mode: HostMode,
     ) -> std::pin::Pin<
         Box<dyn std::future::Future<Output = std::result::Result<Value, String>> + Send>,
     > {
@@ -1452,6 +1718,11 @@ impl Daemon {
                 return Err(format!("tool nesting deeper than {max_depth}: a cycle?"));
             }
             let caps = caps.bind(&input)?;
+            let ceiling = if mode == HostMode::ReplayLimited {
+                canonical_replay_fs_caps(&caps)?
+            } else {
+                caps.clone()
+            };
             let ops_daemon = this.clone();
             let ops = Arc::new(ReplayOps {
                 daemon: this,
@@ -1459,6 +1730,8 @@ impl Daemon {
                 overlay: overlay.clone(),
                 cand_name,
                 override_cand,
+                mode,
+                ceiling,
                 handle: tokio::runtime::Handle::current(),
             });
             let req = ExecRequest {
@@ -1467,7 +1740,7 @@ impl Daemon {
                 input,
                 caps,
                 memory_mb,
-                mode: HostMode::Replay,
+                mode,
                 overlay: Some(overlay),
                 activity: None,
                 modules: ops_daemon.module_code(),
@@ -1507,6 +1780,34 @@ impl Daemon {
         depth: usize,
         overlay: Overlay,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
+        self.replay_one_with_mode(
+            tool_name,
+            code,
+            caps,
+            memory_mb,
+            output_schema,
+            input,
+            override_cand,
+            depth,
+            overlay,
+            HostMode::Replay,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn replay_one_with_mode(
+        self: &Arc<Self>,
+        tool_name: &str,
+        code: &str,
+        caps: &Capabilities,
+        memory_mb: u32,
+        output_schema: &str,
+        input: Value,
+        override_cand: Option<&CandidateData>,
+        depth: usize,
+        overlay: Overlay,
+        mode: HostMode,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = bool> + Send>> {
         let this = self.clone();
         let (tool_name, code, output_schema) = (
             tool_name.to_string(),
@@ -1526,7 +1827,7 @@ impl Daemon {
                     None => return false,
                 };
             match this
-                .replay_exec(
+                .replay_exec_with_mode(
                     &tool_name,
                     &code,
                     &output_schema,
@@ -1537,6 +1838,7 @@ impl Daemon {
                     override_cand.as_ref(),
                     depth,
                     overlay,
+                    mode,
                 )
                 .await
             {
@@ -1548,12 +1850,75 @@ impl Daemon {
     }
 }
 
+fn nested_private_network_scopes_within_ceiling(
+    ceiling: &Capabilities,
+    nested: &Capabilities,
+) -> bool {
+    let Some(nested_scopes) = nested.net.as_ref() else {
+        return true;
+    };
+    let Some(ceiling_scopes) = ceiling.net.as_ref() else {
+        return nested_scopes.is_empty();
+    };
+    nested_scopes.iter().all(|scope| {
+        if scope.is_empty() || scope.starts_with("*.") {
+            return true;
+        }
+        ceiling_scopes
+            .iter()
+            .any(|grant| exact_net_scope_covers(grant, scope))
+    })
+}
+
+fn exact_net_scope_covers(grant: &str, requested: &str) -> bool {
+    fn split(scope: &str) -> (&str, Option<u16>) {
+        if let Some(rest) = scope.strip_prefix('[') {
+            if let Some((host, after)) = rest.split_once(']') {
+                return (
+                    host,
+                    after.strip_prefix(':').and_then(|port| port.parse().ok()),
+                );
+            }
+        }
+        match scope.rsplit_once(':') {
+            Some((host, port)) if !host.contains(':') => match port.parse() {
+                Ok(port) => (host, Some(port)),
+                Err(_) => (scope, None),
+            },
+            _ => (scope, None),
+        }
+    }
+    let (grant_host, grant_port) = split(grant);
+    let (requested_host, requested_port) = split(requested);
+    !grant_host.starts_with("*.")
+        && !requested_host.starts_with("*.")
+        && grant_host == requested_host
+        && grant_port.is_none_or(|port| Some(port) == requested_port)
+}
+
+fn canonical_replay_fs_caps(caps: &Capabilities) -> Result<Capabilities, String> {
+    let mut canonical = caps.clone();
+    for scope in &mut canonical.fs_read {
+        *scope = formless_runtime::caps::canonical_path(scope)?
+            .to_string_lossy()
+            .into_owned();
+    }
+    for scope in &mut canonical.fs_write {
+        *scope = formless_runtime::caps::canonical_path(scope)?
+            .to_string_lossy()
+            .into_owned();
+    }
+    Ok(canonical)
+}
+
 struct ReplayOps {
     daemon: Arc<Daemon>,
     depth: usize,
     overlay: Overlay,
     cand_name: String,
     override_cand: Option<CandidateData>,
+    mode: HostMode,
+    ceiling: Capabilities,
     handle: tokio::runtime::Handle,
 }
 
@@ -1612,6 +1977,17 @@ impl HostOps for ReplayOps {
                 _ => return Err(format!("no tool named '{name}'")),
             }
         };
+        let mut nested_caps = caps.bind(&input).map_err(|error| error.to_string())?;
+        if self.mode == HostMode::ReplayLimited {
+            nested_caps = canonical_replay_fs_caps(&nested_caps)?;
+            if !self.ceiling.covers(&nested_caps)
+                || !nested_private_network_scopes_within_ceiling(&self.ceiling, &nested_caps)
+            {
+                return Err(format!(
+                    "nested Tool '{name}' exceeds the approved ReplayLimited capability scope"
+                ));
+            }
+        }
         let (depth, overlay, cand_name, cand) = (
             self.depth,
             self.overlay.clone(),
@@ -1620,17 +1996,18 @@ impl HostOps for ReplayOps {
         );
         self.handle.block_on(async move {
             daemon
-                .replay_exec(
+                .replay_exec_with_mode(
                     &tool_name,
                     &code,
                     &output_schema,
-                    &caps,
+                    &nested_caps,
                     memory_mb,
                     input,
                     &cand_name,
                     cand.as_ref(),
                     depth,
                     overlay,
+                    self.mode,
                 )
                 .await
         })

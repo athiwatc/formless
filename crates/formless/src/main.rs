@@ -769,6 +769,14 @@ enum ToolsAction {
         #[arg(long)]
         json: bool,
     },
+    /// Audit declared and exercised Capability scopes over the recent window
+    Audit {
+        /// Tool name or ID; omit to show all versioned Tools
+        name: Option<String>,
+        /// Print machine-readable JSON instead of human-readable output
+        #[arg(long)]
+        json: bool,
+    },
     /// Compare stored Tool versions using the daemon's sectioned report
     #[command(
         after_help = "Examples:\n  formless tools diff TOOL_NAME\n  formless tools diff TOOL_NAME --from 1 --to 2 --json\n\n--to defaults to the current version; --from defaults to its predecessor, which must be at least 1. Explicit missing versions are reported by the daemon. Lookup uses ListTools, then DiffToolVersions; the daemon currently loads full history internally."
@@ -8783,6 +8791,36 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
         ToolsAction::Reviews { name, kind, json } => {
             description_reviews_cmd(&paths, kind, name, json)
         }
+        ToolsAction::Audit { name, json } => {
+            let tools = if let Some(name) = name {
+                vec![find_tool(&paths, &name)?]
+            } else {
+                let value = request_once(&paths, Request::ListTools)?;
+                let tools: Vec<formless_protocol::ToolSummary> = serde_json::from_value(value)?;
+                tools
+                    .into_iter()
+                    .filter(|tool| tool.current_version > 0)
+                    .collect()
+            };
+            let mut audits = std::collections::BTreeMap::new();
+            for tool in tools {
+                let detail: formless_protocol::ToolDetail = serde_json::from_value(request_once(
+                    &paths,
+                    Request::GetTool { id: tool.id },
+                )?)?;
+                audits.insert(tool.name, detail.capability_audit);
+            }
+            if json {
+                println!("{}", serde_json::to_string_pretty(&audits)?);
+            } else if audits.is_empty() {
+                println!("no versioned Tools to audit");
+            } else {
+                for (name, audit) in audits {
+                    print_capability_audit(&name, &audit);
+                }
+            }
+            Ok(())
+        }
         ToolsAction::List {
             json,
             tag,
@@ -9335,6 +9373,53 @@ fn tool_detail_calls_line(m: &formless_protocol::ToolMetricsInfo) -> String {
             .map(|v| format!("{v:.0}ms"))
             .unwrap_or_else(|| "-".into())
     )
+}
+
+fn print_capability_audit(name: &str, audit: &formless_protocol::CapabilityAudit) {
+    println!("{name} Capability audit");
+    println!(
+        "Window: {} days ({} to {})",
+        audit.window_days, audit.window_start, audit.window_end
+    );
+    println!(
+        "Invocations: {} retained; {} eligible, {} complete, {} incomplete, {} excluded, {} unrecorded",
+        audit.invocations,
+        audit.evidence_eligible_invocations,
+        audit.evidence_complete_invocations,
+        audit.evidence_incomplete_invocations,
+        audit.evidence_excluded_invocations,
+        audit.evidence_unrecorded_invocations
+    );
+    if let Some(caution) = &audit.network_scope_caution {
+        println!("Network scope caution: {caution}");
+    }
+    for capability in &audit.capabilities {
+        println!(
+            "  {} (versions {}): {} exercised / {} eligible; {} unused; {} unknown",
+            capability.declared,
+            capability
+                .declared_versions
+                .iter()
+                .map(i64::to_string)
+                .collect::<Vec<_>>()
+                .join(","),
+            capability.exercised_invocations,
+            capability.eligible_invocations,
+            capability.unused_invocations,
+            capability.unknown_invocations
+        );
+        for scope in &capability.exercised {
+            println!("    exercised: {scope}");
+        }
+    }
+    if let Some(proposal) = &audit.suggested_narrowing {
+        println!("Narrower scopes supported by this complete window:");
+        for scope in proposal {
+            println!("  {scope}");
+        }
+    } else {
+        println!("No narrowing proposal: evidence is incomplete, unknown, or unchanged.");
+    }
 }
 
 fn print_tool_detail(d: &formless_protocol::ToolDetail) {
