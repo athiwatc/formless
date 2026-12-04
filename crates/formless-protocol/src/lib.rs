@@ -1335,6 +1335,71 @@ pub struct ToolMetricsInfo {
     pub model_cost_per_call: Option<f64>,
 }
 
+/// Tool quality for one actual serving identity. `model_used: None` is the
+/// explicit unknown/legacy slice; it must not be folded into a model.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct ToolModelQualityInfo {
+    #[serde(default)]
+    pub provider: Option<String>,
+    #[serde(default)]
+    pub role: Option<String>,
+    #[serde(default)]
+    pub model_used: Option<String>,
+    /// Success-rate denominator (successful plus failed Invocations).
+    pub sample_count: i64,
+    /// Completed, eligible Invocations in this identity slice.
+    pub total: i64,
+    pub success: i64,
+    pub failure: i64,
+    pub validation_failures: i64,
+    pub retry_count: i64,
+    pub success_rate: Option<f64>,
+    pub validation_failure_rate: Option<f64>,
+    pub retry_rate: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelIdentityInfo {
+    pub provider: String,
+    #[serde(default)]
+    pub role: Option<String>,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelBlameHoldInfo {
+    pub identity: ModelIdentityInfo,
+    pub recent_samples: i64,
+    pub recent_success_rate: f64,
+    pub historical_samples: i64,
+    pub historical_success_rate: f64,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelBlameAffectedTool {
+    pub id: String,
+    pub name: String,
+    pub version: i64,
+    pub baseline_samples: i64,
+    pub recent_samples: i64,
+    pub baseline_success_rate: f64,
+    pub recent_success_rate: f64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ModelBlameSignalInfo {
+    pub signal_id: String,
+    pub session_id: String,
+    pub change_id: i64,
+    pub changed_at_ms: i64,
+    pub previous: ModelIdentityInfo,
+    #[serde(default)]
+    pub previous_selection_model: Option<String>,
+    pub current: ModelIdentityInfo,
+    pub affected_tools: Vec<ModelBlameAffectedTool>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct OptimiserAttemptInfo {
     pub id: String,
@@ -2526,6 +2591,10 @@ pub struct ToolDetail {
     pub versions: Vec<ToolVersionInfo>,
     pub metrics: ToolMetricsInfo,
     #[serde(default)]
+    pub model_metrics: Vec<ToolModelQualityInfo>,
+    #[serde(default)]
+    pub model_blame_hold: Option<ModelBlameHoldInfo>,
+    #[serde(default)]
     pub optimiser_attempts: Vec<OptimiserAttemptInfo>,
     /// Metrics of each version, as (version, metrics).
     #[serde(default)]
@@ -2938,6 +3007,17 @@ pub enum Request {
         id: String,
         model: Option<String>,
         reasoning_effort: Option<String>,
+    },
+    GetModelBlameSignal {
+        session_id: String,
+    },
+    DismissModelBlameSignal {
+        session_id: String,
+        signal_id: String,
+    },
+    RevertModelBlameSignal {
+        session_id: String,
+        signal_id: String,
     },
     /// Atomic metadata-only update of the complete reviewed pair in schema67.
     /// Both stored values must still match expected, including NULL. Returns
@@ -4047,6 +4127,10 @@ pub enum Event {
     MainChatBackendChanged {
         backend: MainChatBackend,
     },
+    ModelBlameSignalUpdated {
+        session_id: String,
+        signal: Option<ModelBlameSignalInfo>,
+    },
     TopicChanged {
         topic_id: String,
     },
@@ -4510,6 +4594,7 @@ impl Event {
             | Event::SubagentStarted { session_id, .. }
             | Event::SubagentStep { session_id, .. }
             | Event::SubagentFinished { session_id, .. }
+            | Event::ModelBlameSignalUpdated { session_id, .. }
             | Event::SessionClients { session_id, .. } => Some(session_id),
             Event::DeltasDropped { session_id, .. } => {
                 (!session_id.is_empty()).then_some(session_id.as_str())

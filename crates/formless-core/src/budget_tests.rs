@@ -20,6 +20,7 @@ struct Mock {
     hold: bool,
     failover: bool,
     loop_steps: bool,
+    reported_model: Option<String>,
 }
 impl Mock {
     fn new(hold: bool, failover: bool) -> Arc<Self> {
@@ -30,6 +31,7 @@ impl Mock {
             hold,
             failover,
             loop_steps: false,
+            reported_model: None,
         })
     }
 }
@@ -60,6 +62,10 @@ async fn setup(
             if mock.failover && body["model"] == "primary" {
                 return (axum::http::StatusCode::SERVICE_UNAVAILABLE, "fixture primary unavailable").into_response();
             }
+            let response_model = mock
+                .reported_model
+                .clone()
+                .unwrap_or_else(|| body["model"].as_str().unwrap_or_default().to_owned());
             let usage = json!({"prompt_tokens":10,"completion_tokens":10});
             if mock.loop_steps && index == 0 {
                 let turn = json!({"choices":[{"delta":{"tool_calls":[{"index":0,"id":"live-limit-call","type":"function","function":{"name":"live_budget_gate","arguments":"{}"}}]},"finish_reason":"tool_calls"}],"usage":usage});
@@ -67,12 +73,12 @@ async fn setup(
                 return axum::response::Sse::new(futures_util::stream::iter(events)).into_response();
             }
             if body["stream"] == true {
-                let values = [json!({"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":usage})];
+                let values = [json!({"model":response_model,"choices":[{"delta":{"content":"ok"},"finish_reason":"stop"}],"usage":usage})];
                 let events = values.into_iter().map(|value| Ok::<_,std::convert::Infallible>(axum::response::sse::Event::default().data(value.to_string())))
                     .chain(std::iter::once(Ok(axum::response::sse::Event::default().data("[DONE]"))));
                 axum::response::Sse::new(futures_util::stream::iter(events)).into_response()
             } else {
-                axum::Json(json!({"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":usage})).into_response()
+                axum::Json(json!({"model":response_model,"choices":[{"message":{"content":"ok"},"finish_reason":"stop"}],"usage":usage})).into_response()
             }
         }
     }));
@@ -684,9 +690,11 @@ async fn real_concurrent_runs_share_daily_admission_and_commit_before_release() 
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn nested_and_agent_fallback_usage_and_parent_cost_use_serving_model() {
+async fn nested_and_agent_cost_falls_back_to_the_dispatched_model_when_reported_model_is_unpriced()
+{
     let env = crate::credential_env::EnvGuard::isolated();
-    let mock = Mock::new(false, true);
+    let mut mock = Mock::new(false, true);
+    Arc::get_mut(&mut mock).unwrap().reported_model = Some("unpriced-underlying-model".into());
     let (_root, paths, cfg, daemon, server) = setup(&env, mock, None, false).await;
     let sid = daemon.with_store(|st| st.create_session(None)).unwrap().id;
     for (name, body, cap) in [
@@ -716,6 +724,9 @@ async fn nested_and_agent_fallback_usage_and_parent_cost_use_serving_model() {
                 cfg.clone(),
                 true,
                 0,
+                None,
+                None,
+                None,
                 None,
             )
             .await

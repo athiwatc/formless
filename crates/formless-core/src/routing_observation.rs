@@ -196,6 +196,22 @@ impl Call {
     pub fn contract_identity(&self) -> Option<Identity> {
         self.state.locked().contract.clone()
     }
+    pub fn returned_identity(&self) -> Option<Identity> {
+        let state = self.state.locked();
+        let attempt_id = state.returned_attempt.as_deref()?;
+        state
+            .attempts
+            .iter()
+            .find(|attempt| {
+                attempt.id == attempt_id
+                    && attempt.sent
+                    && attempt
+                        .status
+                        .is_some_and(|status| (200..300).contains(&status))
+                    && attempt.response_complete
+            })
+            .map(|attempt| attempt.identity.clone())
+    }
     /// Legacy request-health counters can record a real failed send without
     /// treating availability as model quality. This is attempted identity only;
     /// it never attests a served response or changes the correlated outcome.
@@ -629,6 +645,25 @@ mod tests {
         drop(attempt);
         drop(call);
         assert_eq!(rows.locked()[0].outcome, Outcome::Neutral(Neutral::Unknown));
+    }
+    #[test]
+    fn returned_identity_remains_the_dispatched_attempt_when_provider_reports_an_alias() {
+        let (call, rows) = capture();
+        let dispatched = identity("azure-deployment");
+        let reported = identity("underlying-provider-model");
+        let attempt = call.attempt(dispatched.clone());
+        attempt.sent();
+        attempt.status(200);
+        attempt.returned();
+        attempt.settle(None, true);
+
+        assert_ne!(dispatched, reported);
+        assert_eq!(call.returned_identity(), Some(dispatched.clone()));
+        call.finish(Outcome::Success(dispatched.clone()));
+        drop(attempt);
+        drop(call);
+
+        assert_eq!(rows.locked()[0].outcome, Outcome::Success(dispatched));
     }
     #[test]
     fn complete_prior_same_model_response_cannot_attest_returned_incomplete_attempt() {

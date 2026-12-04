@@ -67,6 +67,120 @@ fn setup(env: &crate::credential_env::EnvGuard) -> (Fixture, Paths, Arc<Daemon>,
     drop(st);
     (root, paths, daemon, sid, cfg)
 }
+
+#[test]
+fn forecasts_use_reverted_provider_override_but_explicit_main_chat_provider_wins() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let (_root, paths, _daemon, session_id, mut cfg) = setup(&env);
+    let mut alternate = cfg.provider.clone();
+    alternate.model = "alternate-model".into();
+    alternate
+        .model_context_tokens
+        .insert("alternate-model".into(), 100_000);
+    alternate.prices.insert(
+        "alternate-model".into(),
+        crate::config::ModelPrice {
+            input: 500.0,
+            output: 500.0,
+            ..Default::default()
+        },
+    );
+    cfg.providers.insert("alternate".into(), alternate.clone());
+    cfg.save(&paths).unwrap();
+
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    db.execute(
+        "UPDATE sessions SET model=?2,model_provider=?3 WHERE id=?1",
+        rusqlite::params![session_id, "alternate-model", "alternate"],
+    )
+    .unwrap();
+    drop(db);
+
+    let store = Store::open(&paths.db_file()).unwrap();
+    let session = store.get_session(&session_id).unwrap().unwrap();
+    let selection = crate::forecast::model_selection(&store, &cfg, Some(&session), None).unwrap();
+    assert_eq!(selection.provider, "alternate");
+    assert_eq!(selection.model, "alternate-model");
+    assert!(!selection.main_provider);
+    let forecast = crate::forecast::estimate_store(
+        &store,
+        &cfg,
+        &ForecastInput {
+            session_id: Some(session_id.clone()),
+            draft: "task".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        forecast.basis.provider_key,
+        crate::tokens::provider_key("alternate", &alternate)
+    );
+
+    cfg.provider
+        .model_context_tokens
+        .insert("run-only-role-model".into(), 100_000);
+    cfg.provider.prices.insert(
+        "run-only-role-model".into(),
+        crate::config::ModelPrice {
+            input: 250.0,
+            output: 250.0,
+            ..Default::default()
+        },
+    );
+    cfg.roles.insert(
+        "run-only".into(),
+        crate::config::RoleCfg {
+            provider: Some("default".into()),
+            model: "run-only-role-model".into(),
+            ..Default::default()
+        },
+    );
+    let role_selection =
+        crate::forecast::model_selection(&store, &cfg, Some(&session), Some("role:run-only"))
+            .unwrap();
+    assert_eq!(role_selection.provider, "default");
+    assert_eq!(role_selection.model, "run-only-role-model");
+    assert_eq!(role_selection.role.as_deref(), Some("run-only"));
+    let role_forecast = crate::forecast::estimate_store(
+        &store,
+        &cfg,
+        &ForecastInput {
+            session_id: Some(session_id.clone()),
+            model: Some("role:run-only".into()),
+            draft: "task".into(),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        role_forecast.basis.provider_key,
+        crate::tokens::provider_key("default", &cfg.provider)
+    );
+
+    let main_session = store.main_chat().unwrap();
+    store
+        .set_main_chat_backend(&formless_protocol::MainChatBackend::Provider {
+            name: "default".into(),
+            model: Some("model".into()),
+            effort: None,
+        })
+        .unwrap();
+    let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+    db.execute(
+        "UPDATE sessions SET model=?2,model_provider=?3 WHERE id=?1",
+        rusqlite::params![main_session.id, "alternate-model", "alternate"],
+    )
+    .unwrap();
+    drop(db);
+    let main_session = store.get_session(&main_session.id).unwrap().unwrap();
+    let selection =
+        crate::forecast::model_selection(&store, &cfg, Some(&main_session), None).unwrap();
+    assert_eq!(selection.provider, "default");
+    assert_eq!(selection.model, "model");
+    assert!(selection.main_provider);
+}
+
 #[tokio::test]
 async fn bypass_stale_forecast_wrong_connection_and_expired_consent_fail_before_writes() {
     let env = crate::credential_env::EnvGuard::isolated();

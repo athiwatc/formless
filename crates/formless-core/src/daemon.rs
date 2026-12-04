@@ -562,7 +562,8 @@ mod request_failure_tests {
                 session_id: session.clone(),
                 result: StdMutex::new(completed.then(|| (true, "finished".into()))),
                 delivered: AtomicBool::new(false),
-                abandoned: AtomicBool::new(false),
+                abandoned: Arc::new(AtomicBool::new(false)),
+                selection_changed: Arc::new(AtomicBool::new(false)),
                 stalled_noted: AtomicBool::new(false),
                 activity: Arc::new(std::sync::atomic::AtomicU64::new(epoch_ms())),
                 notify: tokio::sync::Notify::new(),
@@ -889,15 +890,16 @@ fn served_model_info(
         "fallback".to_string()
     } else if let Some(routing_pick) = routing_pick {
         format!("routing:{routing_pick}")
+    } else if served != requested {
+        "provider".to_string()
     } else {
         return None;
     };
-    (!served.is_empty() && (served != requested || (!used_fallback && routing_pick.is_some())))
-        .then(|| ServedModelInfo {
-            name: served.to_string(),
-            via,
-            requested: requested.to_string(),
-        })
+    (!served.is_empty()).then(|| ServedModelInfo {
+        name: served.to_string(),
+        via,
+        requested: requested.to_string(),
+    })
 }
 
 fn add_served_model_meta(
@@ -1240,7 +1242,8 @@ pub(crate) struct PendingEntry {
     session_id: String,
     result: StdMutex<Option<(bool, String)>>,
     delivered: AtomicBool,
-    abandoned: AtomicBool,
+    abandoned: Arc<AtomicBool>,
+    selection_changed: Arc<AtomicBool>,
     stalled_noted: AtomicBool,
     activity: Arc<std::sync::atomic::AtomicU64>,
     notify: tokio::sync::Notify,
@@ -1646,6 +1649,7 @@ pub struct Daemon {
     /// promotion_id -> (attempt_id, kind: "widening" | "replay_limited")
     pub(crate) promotions: Arc<StdMutex<HashMap<String, crate::optimiser::PromotionTicket>>>,
     pub(crate) pending: Arc<StdMutex<HashMap<String, Arc<PendingEntry>>>>,
+    selection_guards: StdMutex<HashMap<String, Vec<std::sync::Weak<AtomicBool>>>>,
     subs: Subs,
     transcript_attempts: Arc<transcript_attempts::Clock>,
     /// One HTTP client (connection pool + TLS sessions) for every provider
@@ -1900,6 +1904,7 @@ impl Daemon {
             run_models: StdMutex::new(HashMap::new()),
             promotions: Arc::new(StdMutex::new(HashMap::new())),
             pending: Arc::new(StdMutex::new(HashMap::new())),
+            selection_guards: StdMutex::new(HashMap::new()),
             subs: Arc::new(StdMutex::new(Vec::new())),
             transcript_attempts: Arc::new(transcript_attempts::Clock::default()),
             contexts: StdMutex::new(HashMap::new()),
@@ -2107,15 +2112,17 @@ impl Daemon {
         provider_name: Option<&str>,
     ) -> Result<Target> {
         let (session_model, session_effort) = self.session_model_effort(session_id, cfg);
+        let session_provider = self.with_reader(|st| st.session_model_provider(session_id))?;
+        let provider_name = provider_name.or(session_provider.as_deref());
         // Aliases (`provider.aliases`) resolve at use, so changing one moves
         // every Session and Role that names it.
+        let selection = requested.map(str::to_string).unwrap_or(session_model);
         let wanted = match resolved {
             Some(_) => requested
                 .context("resolved target is missing its frozen selection")?
                 .to_string(),
-            None => cfg
-                .provider
-                .resolve_alias(&requested.map(str::to_string).unwrap_or(session_model)),
+            None if selection.starts_with("role:") => selection,
+            None => cfg.provider_cfg(provider_name)?.resolve_alias(&selection),
         };
         if let Some(role_name) = wanted.strip_prefix("role:") {
             let mut role = cfg.role(role_name)?.clone();
@@ -3407,13 +3414,23 @@ impl Daemon {
                 expected,
                 desired,
             } => {
-                let session =
-                    self.with_store(|st| st.compare_set_session_model(&id, &expected, &desired))?;
+                let (session, signal_cleared) = self.with_store(|st| {
+                    st.compare_set_session_model_with_signal(&id, &expected, &desired)
+                })?;
+                if expected != desired {
+                    self.mark_pending_model_selection_stale(&id);
+                }
                 // Explicit metadata API: no optional paid probe, Run or message.
                 // A running Run retains the selection it already sampled.
                 self.broadcast(Event::SessionUpdated {
                     session: session.clone(),
                 });
+                if signal_cleared {
+                    self.broadcast(Event::ModelBlameSignalUpdated {
+                        session_id: id,
+                        signal: None,
+                    });
+                }
                 Ok(serde_json::to_value(session)?)
             }
             Request::SetSessionModel {
@@ -3438,9 +3455,11 @@ impl Daemon {
                     }
                     other => other,
                 };
-                let s = self
-                    .with_store(|st| st.set_session_model(&id, model, reasoning_effort))?
-                    .context(RequestFailure::not_found("session not found"))?;
+                let (s, signal_cleared) = self.with_store(|st| {
+                    st.set_session_model_with_signal(&id, model, reasoning_effort)
+                })?;
+                self.mark_pending_model_selection_stale(&id);
+                let s = s.context(RequestFailure::not_found("session not found"))?;
                 // Only a successful persisted selection can authorize the
                 // optional paid background test; missing Sessions and failed
                 // writes must have no provider side effects.
@@ -3456,7 +3475,60 @@ impl Daemon {
                     });
                 }
                 self.broadcast(Event::SessionUpdated { session: s.clone() });
+                if signal_cleared {
+                    self.broadcast(Event::ModelBlameSignalUpdated {
+                        session_id: id,
+                        signal: None,
+                    });
+                }
                 Ok(serde_json::to_value(s)?)
+            }
+            Request::GetModelBlameSignal { session_id } => {
+                let signal = self.with_reader(|st| st.model_blame_signal(&session_id))?;
+                Ok(serde_json::to_value(signal)?)
+            }
+            Request::DismissModelBlameSignal {
+                session_id,
+                signal_id,
+            } => {
+                let changed =
+                    self.with_store(|st| st.dismiss_model_blame_signal(&session_id, &signal_id))?;
+                if !changed {
+                    return Err(
+                        RequestFailure::not_found("active model-blame signal not found").into(),
+                    );
+                }
+                self.broadcast(Event::ModelBlameSignalUpdated {
+                    session_id,
+                    signal: None,
+                });
+                Ok(json!({"dismissed": true}))
+            }
+            Request::RevertModelBlameSignal {
+                session_id,
+                signal_id,
+            } => {
+                let signal = self
+                    .with_reader(|st| st.model_blame_signal(&session_id))?
+                    .filter(|signal| signal.signal_id == signal_id)
+                    .context(RequestFailure::not_found(
+                        "active model-blame signal not found",
+                    ))?;
+                let cfg = self.config()?;
+                cfg.provider_cfg(Some(&signal.previous.provider))?;
+                let session = self
+                    .with_store(|st| st.revert_model_blame_signal(&session_id, &signal_id))?
+                    .context(RequestFailure::not_found(
+                        "active model-blame signal not found",
+                    ))?;
+                self.broadcast(Event::SessionUpdated {
+                    session: session.clone(),
+                });
+                self.broadcast(Event::ModelBlameSignalUpdated {
+                    session_id,
+                    signal: None,
+                });
+                Ok(serde_json::to_value(session)?)
             }
             Request::ForecastRun { input, for_send } => {
                 let cfg = self.config()?;
@@ -5141,11 +5213,23 @@ impl Daemon {
             }
             Request::ListToolMetrics { since } => {
                 let since = since.unwrap_or_else(|| "0000".into());
-                let rows = self.with_reader(|st| st.tool_metrics_since(&since))?;
-                Ok(json!(rows
-                    .into_iter()
-                    .map(|(id, n, rate)| json!({"tool_id": id, "invocations": n, "success_rate": rate}))
-                    .collect::<Vec<_>>()))
+                let rows = self.with_reader(|st| {
+                    st.tool_metrics_since(&since)?
+                        .into_iter()
+                        .map(|(id, n, rate)| {
+                            let version = st.tool_info(&id)?.map(|tool| tool.current_version);
+                            Ok(json!({
+                                "tool_id": id,
+                                "invocations": n,
+                                "success_rate": rate,
+                                "model_metrics": st.tool_model_quality(&id, version, Some(&since))?,
+                                "model_blame_hold": st.active_model_blame_hold(&id)?,
+                                "model_blame_signal": st.active_model_blame_signal_for_tool(&id)?,
+                            }))
+                        })
+                        .collect::<Result<Vec<_>>>()
+                })?;
+                Ok(json!(rows))
             }
             Request::RunMetrics {
                 limit,
@@ -8447,6 +8531,7 @@ impl Daemon {
             target.effort = admitted.effort.clone();
             target.routing_pick = admitted.routing_pick.clone();
         }
+        let target_role = target.role.clone();
         let provider = {
             let (sid, rid, subs) = (
                 session_id.to_string(),
@@ -8644,6 +8729,7 @@ impl Daemon {
             let got_bytes = Arc::new(AtomicBool::new(false));
             let started = std::time::Instant::now();
             let mut auto_resends = 0;
+            let selection_guard = self.new_model_selection_guard(session_id);
             let routing_call = crate::routing_observation::Call::responsible_step(
                 self.routing_recorder.call_sink(),
             );
@@ -8823,11 +8909,9 @@ impl Daemon {
                             )
                         })
                 {
-                    routing_call.claim_contract(crate::routing_observation::Identity::new(
-                        provider.name(),
-                        provider.settings(),
-                        &answer.model_used,
-                    ));
+                    if let Some(identity) = routing_call.returned_identity() {
+                        routing_call.claim_contract(identity);
+                    }
                 }
             }
             if let Some(identity) = routing_call.contract_identity() {
@@ -8885,6 +8969,24 @@ impl Daemon {
                 Err(e) => {
                     return Err(e);
                 }
+            };
+            let invocation_attribution = if result.model_used.trim().is_empty() {
+                None
+            } else {
+                let identity = formless_protocol::ModelIdentityInfo {
+                    provider: provider.name().to_string(),
+                    role: target_role.clone(),
+                    model: result.model_used.clone(),
+                };
+                let model_change_id =
+                    self.with_store(|st| st.record_session_model_identity(session_id, &identity))?;
+                Some(crate::storage::InvocationAttribution {
+                    provider: Some(identity.provider),
+                    role: identity.role,
+                    requested_model: Some(model.clone()),
+                    used_model: Some(identity.model),
+                    model_change_id: Some(model_change_id),
+                })
             };
             if pipeline.as_ref().is_some_and(|p| p.options.has_schema())
                 && result.tool_calls.is_empty()
@@ -9235,6 +9337,7 @@ impl Daemon {
                     &result.tool_calls,
                     Some(&skipped),
                     cancel,
+                    invocation_attribution.as_ref(),
                 )
                 .await?;
             if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
@@ -9252,6 +9355,8 @@ impl Daemon {
                 let tok = cancel.clone();
                 let denied = denied.clone();
                 let skip = skipped.contains(&tc.id);
+                let invocation_attribution = invocation_attribution.clone();
+                let selection_guard = selection_guard.clone();
                 futs.push(async move {
                     let started = std::time::Instant::now();
                     let (text, is_error, correction) = if skip {
@@ -9264,7 +9369,16 @@ impl Daemon {
                         )
                     } else {
                         this.dispatch_call_correction(
-                            &sid, &rid, &tc, &cfg2, &flag, &tok, &denied, 0,
+                            &sid,
+                            &rid,
+                            &tc,
+                            &cfg2,
+                            &flag,
+                            &tok,
+                            &denied,
+                            0,
+                            invocation_attribution.clone(),
+                            Some(selection_guard.clone()),
                         )
                         .await
                     };
@@ -9713,6 +9827,7 @@ impl Daemon {
         calls: &[ToolCall],
         skipped_ids: Option<&HashSet<String>>,
         cancel: &CancellationToken,
+        attribution: Option<&crate::storage::InvocationAttribution>,
     ) -> Result<(HashMap<String, bool>, Vec<ToolCall>)> {
         if cancel.is_cancelled() {
             bail!("interrupted");
@@ -9765,6 +9880,7 @@ impl Daemon {
             &mut denied,
             batch.as_ref(),
             skipped_ids,
+            attribution,
         )
         .await?;
         Ok((denied, prepared))
@@ -9985,6 +10101,7 @@ impl Daemon {
         denied: &mut HashMap<String, bool>,
         batch: Option<&approval_batch::Batch>,
         skipped_ids: Option<&HashSet<String>>,
+        attribution: Option<&crate::storage::InvocationAttribution>,
     ) -> Result<()> {
         for (ordinal, tc) in calls.iter().enumerate() {
             if cancel.is_cancelled() {
@@ -10036,6 +10153,7 @@ impl Daemon {
                         "approval denied",
                         0,
                         cfg,
+                        attribution,
                     );
                 }
             }
@@ -10088,6 +10206,8 @@ impl Daemon {
                 cancel,
                 denied,
                 agent_depth,
+                None,
+                None,
             )
             .await;
         (text, failed)
@@ -10104,6 +10224,8 @@ impl Daemon {
         cancel: &CancellationToken,
         denied: &HashMap<String, bool>,
         agent_depth: usize,
+        attribution: Option<crate::storage::InvocationAttribution>,
+        selection_guard: Option<Arc<AtomicBool>>,
     ) -> (String, bool, Option<CorrectionClass>) {
         CALL_CORRECTION
             .scope(std::cell::Cell::new(None), async {
@@ -10118,6 +10240,8 @@ impl Daemon {
                             cancel,
                             denied,
                             agent_depth,
+                            attribution,
+                            selection_guard,
                         ))
                         .await;
                         (
@@ -10142,6 +10266,8 @@ impl Daemon {
         cancel: &CancellationToken,
         denied: &HashMap<String, bool>,
         agent_depth: usize,
+        attribution: Option<crate::storage::InvocationAttribution>,
+        selection_guard: Option<Arc<AtomicBool>>,
     ) -> String {
         if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
             return call_failed("error: interrupted".into());
@@ -10455,6 +10581,7 @@ impl Daemon {
                     cancel,
                     agent_depth,
                     builtin_progress.clone(),
+                    attribution.clone(),
                 )
                 .await
             {
@@ -10586,6 +10713,8 @@ impl Daemon {
                     cancel_flag,
                     cancel,
                     agent_depth,
+                    attribution.clone(),
+                    selection_guard,
                 )
                 .await
             }
@@ -10881,6 +11010,7 @@ impl Daemon {
             session_id: session_id.to_string(),
             run_id: run_id.clone(),
             parent_inv: None,
+            attribution: None,
             progress: Arc::new(Default::default()),
             activity: None,
             depth: 1,
@@ -10985,6 +11115,7 @@ impl Daemon {
                 std::slice::from_ref(&tc),
                 None,
                 &cancel,
+                None,
             )
             .await
         {
@@ -11000,12 +11131,41 @@ impl Daemon {
             &cancel,
             &denied,
             0,
+            None,
+            None,
         )
         .await
     }
 
     fn pending_get(&self, handle: &str) -> Option<Arc<PendingEntry>> {
         self.pending.locked().get(handle).cloned()
+    }
+
+    fn mark_pending_model_selection_stale(&self, session_id: &str) {
+        for entry in self.pending.locked().values() {
+            if entry.session_id == session_id {
+                entry.selection_changed.store(true, Ordering::SeqCst);
+            }
+        }
+        if let Some(guards) = self.selection_guards.locked().get_mut(session_id) {
+            guards.retain(|weak| {
+                if let Some(guard) = weak.upgrade() {
+                    guard.store(true, Ordering::SeqCst);
+                    true
+                } else {
+                    false
+                }
+            });
+        }
+    }
+
+    fn new_model_selection_guard(&self, session_id: &str) -> Arc<AtomicBool> {
+        let guard = Arc::new(AtomicBool::new(false));
+        let mut guards = self.selection_guards.locked();
+        let session_guards = guards.entry(session_id.to_owned()).or_default();
+        session_guards.retain(|weak| weak.strong_count() > 0);
+        session_guards.push(Arc::downgrade(&guard));
+        guard
     }
 
     /// A later Run may await an earlier Run's result. Freeze that result's
@@ -11147,6 +11307,8 @@ impl Daemon {
         cancel_flag: &Arc<AtomicBool>,
         cancel: &CancellationToken,
         agent_depth: usize,
+        attribution: Option<crate::storage::InvocationAttribution>,
+        selection_guard: Option<Arc<AtomicBool>>,
     ) -> String {
         match self.with_reader(|st| st.get_tool_by_name(name)) {
             Ok(None) => {
@@ -11170,7 +11332,8 @@ impl Daemon {
             session_id: session_id.to_string(),
             result: StdMutex::new(None),
             delivered: AtomicBool::new(false),
-            abandoned: AtomicBool::new(false),
+            abandoned: Arc::new(AtomicBool::new(false)),
+            selection_changed: selection_guard.unwrap_or_else(|| Arc::new(AtomicBool::new(false))),
             stalled_noted: AtomicBool::new(false),
             activity: Arc::new(std::sync::atomic::AtomicU64::new(epoch_ms())),
             notify: tokio::sync::Notify::new(),
@@ -11225,16 +11388,13 @@ impl Daemon {
                             true,
                             agent_depth,
                             Some(entry2.progress.clone()),
+                            attribution.clone(),
+                            Some(entry2.abandoned.clone()),
+                            Some(entry2.selection_changed.clone()),
                         )
                         .await;
                     let (ok, text) = match res {
-                        Ok((value, inv_id)) => {
-                            if entry2.abandoned.load(Ordering::SeqCst) {
-                                let _ = this
-                                    .with_store(|st| st.set_invocation_tag(&inv_id, "abandoned"));
-                            }
-                            (true, this.model_text(&sid, &value, &cfg2))
-                        }
+                        Ok((value, _inv_id)) => (true, this.model_text(&sid, &value, &cfg2)),
                         Err(e) => (false, format!("error: {e}")),
                     };
                     this.complete_pending(&handle2, &entry2, ok, text);
@@ -12216,7 +12376,14 @@ impl Daemon {
     fn session_base_model(&self, session_id: &str, cfg: &Config) -> String {
         let (model, _) = self.session_model_effort(session_id, cfg);
         let Some(role) = model.strip_prefix("role:") else {
-            return cfg.provider.resolve_alias(&model);
+            let provider = self
+                .with_reader(|st| st.session_model_provider(session_id))
+                .ok()
+                .flatten();
+            return cfg
+                .provider_cfg(provider.as_deref())
+                .map(|provider| provider.resolve_alias(&model))
+                .unwrap_or_else(|_| model.clone());
         };
         match cfg.role(role) {
             Ok(r) => {
@@ -12474,6 +12641,15 @@ impl Daemon {
                     drop(routing_call);
                     self.flush_routing()?;
                     let result=result?;
+                    let subagent_attribution = (!result.model_used.trim().is_empty()).then(|| {
+                        crate::storage::InvocationAttribution {
+                            provider: Some(provider.name().to_string()),
+                            role: role.clone(),
+                            requested_model: Some(model.clone()),
+                            used_model: Some(result.model_used.clone()),
+                            model_change_id: None,
+                        }
+                    });
                     let served_model = served_model_info(
                         &requested,
                         routing_pick,
@@ -12495,8 +12671,8 @@ impl Daemon {
                     step += 1;
                     if let Some(u) = &result.usage {
                         task_tokens += (u.prompt_tokens + u.completion_tokens) as i64;
-                        task_cost = task_cost
-                            .zip(cfg.cost_of_known_physical(
+                        let cost = cfg
+                            .cost_of_known_physical(
                                 provider.name(),
                                 &result.model_used,
                                 u.prompt_tokens as i64,
@@ -12505,7 +12681,21 @@ impl Daemon {
                                 u.cache_write_tokens as i64,
                                 u.cost,
                                 u.cost_unknown,
-                            ))
+                            )
+                            .or_else(|| {
+                                cfg.cost_of_known_physical(
+                                    provider.name(),
+                                    &result.attempted_model,
+                                    u.prompt_tokens as i64,
+                                    u.completion_tokens as i64,
+                                    u.cached_tokens as i64,
+                                    u.cache_write_tokens as i64,
+                                    None,
+                                    false,
+                                )
+                            });
+                        task_cost = task_cost
+                            .zip(cost)
                             .map(|(sum, c)| sum + c);
                     }
                     let _ = self.with_store(|st| st.set_subagent_steps(&sub_id, step));
@@ -12565,7 +12755,15 @@ impl Daemon {
                         continue;
                     }
                     let (denied, approved_calls) = self
-                        .approve_calls(cfg, session_id, run_id, &result.tool_calls, None, cancel)
+                        .approve_calls(
+                            cfg,
+                            session_id,
+                            run_id,
+                            &result.tool_calls,
+                            None,
+                            cancel,
+                            subagent_attribution.as_ref(),
+                        )
                         .await?;
                     let mut stuck = None;
                         let mut correction_batch = CorrectionBatch::default();
@@ -12580,6 +12778,8 @@ impl Daemon {
                                 cancel,
                                 &denied,
                                 agent_depth,
+                                subagent_attribution.clone(),
+                                None,
                             )
                             .await;
                         let (source, origins) = self.with_store(|st| {
@@ -15364,6 +15564,7 @@ impl Daemon {
         cancel: &CancellationToken,
         agent_depth: usize,
         progress: Arc<crate::invocation_progress::InvocationProgress>,
+        attribution: Option<crate::storage::InvocationAttribution>,
     ) -> Result<String> {
         let source = args["code"].as_str().context("code is required")?;
         if source.len() > cfg.scripts.max_source_kb * 1024 {
@@ -15460,6 +15661,7 @@ impl Daemon {
             session_id: session_id.to_string(),
             run_id: run_id.to_string(),
             parent_inv: Some(format!("script:{script_id}")),
+            attribution,
             progress,
             activity: None,
             depth: 1,
@@ -15715,6 +15917,7 @@ impl Daemon {
             session_id: session_id.to_string(),
             run_id: run_id.to_string(),
             parent_inv: None,
+            attribution: None,
             progress,
             activity: None,
             depth: 1,
@@ -16527,9 +16730,10 @@ impl Daemon {
         error: &str,
         duration_ms: i64,
         cfg: &Config,
+        attribution: Option<&crate::storage::InvocationAttribution>,
     ) {
         let _ = self.with_store(|st| {
-            st.record_invocation(
+            st.record_invocation_with_attribution(
                 &info.id,
                 version,
                 Some(session_id),
@@ -16542,8 +16746,29 @@ impl Daemon {
                 error,
                 duration_ms,
                 cfg.metrics.retention_per_tool,
+                attribution,
             )
         });
+        if let Some(change_id) = attribution.and_then(|attribution| attribution.model_change_id) {
+            self.maybe_emit_model_blame_signal(session_id, change_id);
+        }
+    }
+
+    fn maybe_emit_model_blame_signal(&self, session_id: &str, change_id: i64) {
+        match self.with_store(|st| st.maybe_create_model_blame_signal(session_id, change_id)) {
+            Ok(signal) => {
+                let signal = signal.or_else(|| {
+                    self.with_reader(|st| st.model_blame_signal(session_id))
+                        .ok()
+                        .flatten()
+                });
+                self.broadcast(Event::ModelBlameSignalUpdated {
+                    session_id: session_id.to_owned(),
+                    signal,
+                });
+            }
+            Err(error) => tracing::warn!("model-blame signal evaluation failed: {error:#}"),
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -16557,6 +16782,7 @@ impl Daemon {
         error: &str,
         duration_ms: i64,
         cfg: &Config,
+        allow_model_blame: bool,
     ) {
         let _ = self.with_store(|st| {
             st.finish_invocation(
@@ -16570,6 +16796,13 @@ impl Daemon {
                 cfg.metrics.retention_per_tool,
             )
         });
+        if allow_model_blame {
+            if let Ok(Some((session_id, Some(change_id)))) =
+                self.with_reader(|st| st.invocation_context(inv_id))
+            {
+                self.maybe_emit_model_blame_signal(&session_id, change_id);
+            }
+        }
     }
 
     fn record_data_origin(
@@ -16776,6 +17009,9 @@ impl Daemon {
             preapproved,
             0,
             None,
+            None,
+            None,
+            None,
         )
     }
 
@@ -16797,9 +17033,55 @@ impl Daemon {
         preapproved: bool,
         agent_depth: usize,
         progress: Option<Arc<crate::invocation_progress::InvocationProgress>>,
+        attribution: Option<crate::storage::InvocationAttribution>,
+        abandoned: Option<Arc<AtomicBool>>,
+        selection_changed: Option<Arc<AtomicBool>>,
     ) -> ExecFuture {
         let progress = progress.unwrap_or_else(|| Arc::new(Default::default()));
+        let attribution = attribution.or_else(|| {
+            parent.as_deref().and_then(|parent_id| {
+                self.with_reader(|st| st.invocation_attribution(parent_id))
+                    .ok()
+                    .flatten()
+            })
+        });
         Box::pin(async move {
+            let is_abandoned = || {
+                abandoned
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst))
+            };
+            let effective_tag = |tag: &str| {
+                if is_abandoned() && !matches!(tag, "resource" | "user-cancelled") {
+                    "abandoned".to_string()
+                } else {
+                    tag.to_string()
+                }
+            };
+            let finish_invocation = |inv_id: &str,
+                                     info: &ToolInfo,
+                                     status: &str,
+                                     tag: &str,
+                                     output: &str,
+                                     error: &str,
+                                     duration_ms: i64,
+                                     cfg: &Config| {
+                let tag = effective_tag(tag);
+                let model_blame_current = !selection_changed
+                    .as_ref()
+                    .is_some_and(|flag| flag.load(Ordering::SeqCst));
+                self.finish_inv(
+                    inv_id,
+                    info,
+                    status,
+                    &tag,
+                    output,
+                    error,
+                    duration_ms,
+                    cfg,
+                    model_blame_current,
+                );
+            };
             if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
                 return Err("interrupted".into());
             }
@@ -16836,6 +17118,7 @@ impl Daemon {
             match toolreg::compile_schema(&in_schema) {
                 Ok(v) => {
                     if let Err(e) = localized.and_then(|_| toolreg::validate_against(&v, &input)) {
+                        let tag = effective_tag("validation");
                         self.record_inv(
                             &info,
                             ver.version,
@@ -16843,12 +17126,13 @@ impl Daemon {
                             &run_id,
                             parent.as_deref(),
                             "failure",
-                            "validation",
+                            &tag,
                             &input_text,
                             "",
                             &e,
                             dur(&started),
                             &cfg,
+                            attribution.as_ref(),
                         );
                         return Err(format!("input failed schema validation: {e}"));
                     }
@@ -16858,6 +17142,7 @@ impl Daemon {
             let caps = match bound_caps(&ver, &input) {
                 Ok(c) => c,
                 Err(e) => {
+                    let tag = effective_tag("validation");
                     self.record_inv(
                         &info,
                         ver.version,
@@ -16865,12 +17150,13 @@ impl Daemon {
                         &run_id,
                         parent.as_deref(),
                         "failure",
-                        "validation",
+                        &tag,
                         &input_text,
                         "",
                         &e,
                         dur(&started),
                         &cfg,
+                        attribution.as_ref(),
                     );
                     return Err(e);
                 }
@@ -16893,6 +17179,7 @@ impl Daemon {
                 return Err("interrupted".into());
             }
             if !approved {
+                let tag = effective_tag("approval");
                 self.record_inv(
                     &info,
                     ver.version,
@@ -16900,12 +17187,13 @@ impl Daemon {
                     &run_id,
                     parent.as_deref(),
                     "denied",
-                    "approval",
+                    &tag,
                     &input_text,
                     "",
                     "approval denied",
                     dur(&started),
                     &cfg,
+                    attribution.as_ref(),
                 );
                 return Err(self.denied_text(&name));
             }
@@ -16915,7 +17203,7 @@ impl Daemon {
             }
             let admission = self.forecast_admission.locked();
             let invocation = self.with_store(|st| {
-                st.start_invocation_with_id(
+                st.start_invocation_with_id_and_attribution(
                     &progress.id,
                     &info.id,
                     ver.version,
@@ -16923,6 +17211,7 @@ impl Daemon {
                     Some(&run_id),
                     parent.as_deref(),
                     &input_text,
+                    attribution.as_ref(),
                 )
             });
             drop(admission);
@@ -16973,7 +17262,7 @@ impl Daemon {
                     Err((tag, e)) => ("failure", *tag, String::new(), e.clone()),
                 };
                 let outcome = outcome.map_err(|(_, e)| e);
-                self.finish_inv(&inv_id, &info, status, tag, &out, &err, elapsed, &cfg);
+                finish_invocation(&inv_id, &info, status, tag, &out, &err, elapsed, &cfg);
                 self.broadcast(Event::ToolCallFinished {
                     invocation_id: Some(inv_id.clone()),
                     session_id: session_id.clone(),
@@ -16996,6 +17285,7 @@ impl Daemon {
                 session_id: session_id.clone(),
                 run_id: run_id.clone(),
                 parent_inv: Some(inv_id.clone()),
+                attribution: None,
                 progress: progress.clone(),
                 activity: activity.clone(),
                 depth: depth + 1,
@@ -17045,7 +17335,7 @@ impl Daemon {
                             Err(error) => {
                                 let message =
                                     format!("could not settle emitted artifact: {error:#}");
-                                self.finish_inv(
+                                finish_invocation(
                                     &inv_id, &info, "failure", "", "", &message, elapsed, &cfg,
                                 );
                                 finish(false, &self);
@@ -17070,7 +17360,7 @@ impl Daemon {
                         serde_json::from_str(&ver.output_schema).unwrap_or(json!({}));
                     if let Ok(v) = toolreg::compile_schema(&out_schema) {
                         if let Err(e) = toolreg::validate_against(&v, &out.output) {
-                            self.finish_inv(
+                            finish_invocation(
                                 &inv_id,
                                 &info,
                                 "failure",
@@ -17084,7 +17374,7 @@ impl Daemon {
                             return Err(format!("output failed schema validation: {e}"));
                         }
                     }
-                    self.finish_inv(
+                    finish_invocation(
                         &inv_id,
                         &info,
                         "success",
@@ -17116,12 +17406,12 @@ impl Daemon {
                     } else {
                         e.message
                     };
-                    self.finish_inv(&inv_id, &info, status, tag, "", &message, elapsed, &cfg);
+                    finish_invocation(&inv_id, &info, status, tag, "", &message, elapsed, &cfg);
                     finish(false, &self);
                     Err(message)
                 }
                 Err(join_err) => {
-                    self.finish_inv(
+                    finish_invocation(
                         &inv_id,
                         &info,
                         "failure",
@@ -19179,6 +19469,7 @@ struct NestedOps {
     session_id: String,
     run_id: String,
     parent_inv: Option<String>,
+    attribution: Option<crate::storage::InvocationAttribution>,
     progress: Arc<crate::invocation_progress::InvocationProgress>,
     activity: Option<Arc<std::sync::atomic::AtomicU64>>,
     depth: usize,
@@ -19629,16 +19920,30 @@ impl HostOps for NestedOps {
         // as its model use (§10.4).
         if let (Some(u), Some(inv)) = (usage, &self.parent_inv) {
             let tokens = (u.prompt_tokens + u.completion_tokens) as i64;
-            let cost = self.cfg.cost_of_known_physical(
-                provider.name(),
-                &result.model_used,
-                u.prompt_tokens as i64,
-                u.completion_tokens as i64,
-                u.cached_tokens as i64,
-                u.cache_write_tokens as i64,
-                u.cost,
-                u.cost_unknown,
-            );
+            let cost = self
+                .cfg
+                .cost_of_known_physical(
+                    provider.name(),
+                    &result.model_used,
+                    u.prompt_tokens as i64,
+                    u.completion_tokens as i64,
+                    u.cached_tokens as i64,
+                    u.cache_write_tokens as i64,
+                    u.cost,
+                    u.cost_unknown,
+                )
+                .or_else(|| {
+                    self.cfg.cost_of_known_physical(
+                        provider.name(),
+                        &result.attempted_model,
+                        u.prompt_tokens as i64,
+                        u.completion_tokens as i64,
+                        u.cached_tokens as i64,
+                        u.cache_write_tokens as i64,
+                        None,
+                        false,
+                    )
+                });
             let _ = self.daemon.with_store(|st| {
                 st.add_invocation_tokens(inv, tokens)?;
                 st.add_invocation_model_use(inv, tokens, cost)
@@ -19652,17 +19957,14 @@ impl HostOps for NestedOps {
             },
             None => Ok(Value::String(result.text)),
         };
-        let identity = crate::routing_observation::Identity::new(
-            provider.name(),
-            provider.settings(),
-            &result.model_used,
-        );
         if matches!(
             &value,
             Err(crate::provider::StructuredOutputError::InvalidJson { .. }
                 | crate::provider::StructuredOutputError::SchemaViolation { .. })
         ) {
-            routing_call.claim_contract(identity.clone());
+            if let Some(identity) = routing_call.returned_identity() {
+                routing_call.claim_contract(identity);
+            }
         }
         let observed = if self.cancel.is_cancelled() {
             crate::routing_observation::Outcome::Neutral(
@@ -19671,7 +19973,12 @@ impl HostOps for NestedOps {
         } else if let Some(contract) = routing_call.contract_identity() {
             crate::routing_observation::Outcome::ContractFailure(contract)
         } else if value.is_ok() && !terminal_neutral {
-            crate::routing_observation::Outcome::Success(identity)
+            routing_call.returned_identity().map_or(
+                crate::routing_observation::Outcome::Neutral(
+                    crate::routing_observation::Neutral::Unknown,
+                ),
+                crate::routing_observation::Outcome::Success,
+            )
         } else {
             crate::routing_observation::Outcome::Neutral(
                 crate::routing_observation::Neutral::Unknown,
@@ -19699,7 +20006,7 @@ impl HostOps for NestedOps {
             self.run_id.clone(),
             name.to_string(),
         );
-        let (flag, tok, cfg, depth, parent, activity, agent_depth) = (
+        let (flag, tok, cfg, depth, parent, activity, agent_depth, attribution) = (
             self.cancel_flag.clone(),
             self.cancel.clone(),
             self.cfg.clone(),
@@ -19707,6 +20014,7 @@ impl HostOps for NestedOps {
             self.parent_inv.clone(),
             self.activity.clone(),
             self.agent_depth,
+            self.attribution.clone(),
         );
         self.handle.block_on(crate::routing_task_observation::scope(
             self.routing_task.clone(),
@@ -19725,6 +20033,9 @@ impl HostOps for NestedOps {
                         cfg,
                         preapproved,
                         agent_depth,
+                        None,
+                        attribution,
+                        None,
                         None,
                     )
                     .await
@@ -22823,3 +23134,7 @@ mod pending_attachment_inventory_tests;
 #[cfg(test)]
 #[path = "session_selection_daemon_tests.rs"]
 mod session_selection_daemon_tests;
+
+#[cfg(test)]
+#[path = "model_blame_daemon_tests.rs"]
+mod model_blame_daemon_tests;

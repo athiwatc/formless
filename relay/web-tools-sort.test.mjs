@@ -91,6 +91,7 @@ function fixture() {
     uiFormat: (value) => String(value),
     tr: text => text,
     rateCell: (rate) => rate == null ? DASH : String(rate),
+    pct: (rate) => rate == null ? DASH : `${Math.round(rate * 100)}%`,
     relTime: (ts) => String(ts || ''),
     bar: (rate) => 'bar:' + String(rate),
     selectTool: () => {},
@@ -98,7 +99,7 @@ function fixture() {
   });
   vm.runInContext([
     constStatement('TOOL_COLS'),
-    ...['configureTextInput', 'h', 'fuzzyMatch', 'toolStatusDot', 'toolLabel', 'recentCalls', 'toolRecent', 'toolsTable', 'visibleTools', 'renderToolsTable', 'renderTools'].map(fn),
+    ...['configureTextInput', 'h', 'fuzzyMatch', 'toolStatusDot', 'toolLabel', 'recentCalls', 'toolRecent', 'modelQualityRows', 'toolsTable', 'visibleTools', 'renderToolsTable', 'renderTools'].map(fn),
   ].join('\n'), context);
   return { context, controls };
 }
@@ -431,6 +432,17 @@ test('Tools and Metrics rows use summary success without retained outcome data',
     assert.equal(cell.children[0], '0.5');
     assert.equal(cell.children.length, 1);
   }
+});
+
+test('Metrics serving-model quality shows named and unknown legacy slices with sample rates', () => {
+  const { context } = fixture();
+  const quality = context.modelQualityRows([
+    { provider: 'mock', role: 'primary', model_used: 'model-b', sample_count: 4, success_rate: 0.75, validation_failure_rate: 0.25, retry_rate: 1 / 3 },
+    { provider: null, role: null, model_used: null, sample_count: 2, success_rate: 0.5, validation_failure_rate: 0, retry_rate: null },
+  ]);
+  assert.match(quality.textContent, /Quality by serving model/);
+  assert.match(quality.textContent, /mock \/ primary \/ model-b · n=4 · success 75% · validation failures 25% · retries 33%/);
+  assert.match(quality.textContent, /Unknown \/ legacy serving identity · n=2 · success 50% · validation failures 0% · retries —/);
 });
 
 

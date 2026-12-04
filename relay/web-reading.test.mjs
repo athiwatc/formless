@@ -301,6 +301,7 @@ function sessionLifecycleFixture(rowsBySession, bounds) {
   c.readingChanges = { takeRecords: () => mutationRecords.splice(0) };
   c.saveDraft = () => {};
   c.invalidateBranchSummary = () => {};
+  c.renderModelBlameNotice = () => {};
   c.cancelEventRender = () => {};
   c.closeSidebar = () => {};
   c.clearLiveText = () => {};

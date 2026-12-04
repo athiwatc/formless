@@ -97,8 +97,8 @@ async fn interleaved_same_session_prepasses_and_direct_call_keep_owned_batches()
         let ca = CancellationToken::new();
         let cb = CancellationToken::new();
         let cd = CancellationToken::new();
-        let first = daemon.approve_calls(&cfg, &session, "same-run", &a, None, &ca);
-        let second = daemon.approve_calls(&cfg, &session, "same-run", &b, None, &cb);
+        let first = daemon.approve_calls(&cfg, &session, "same-run", &a, None, &ca, None);
+        let second = daemon.approve_calls(&cfg, &session, "same-run", &b, None, &cb, None);
         tokio::pin!(first, second);
         assert!(futures_util::poll!(&mut first).is_pending());
         let (a1, ab1) = requested(&mut events);
@@ -223,7 +223,7 @@ async fn cwd_change_during_approval_keeps_prompt_and_dispatch_on_prepared_scope(
             },
         ];
         let cancel = CancellationToken::new();
-        let approval = daemon.approve_calls(&cfg, &session, "fixture", &calls, None, &cancel);
+        let approval = daemon.approve_calls(&cfg, &session, "fixture", &calls, None, &cancel, None);
         tokio::pin!(approval);
         assert!(futures_util::poll!(&mut approval).is_pending());
         let (first, batch) = requested(&mut events);
@@ -259,6 +259,8 @@ async fn cwd_change_during_approval_keeps_prompt_and_dispatch_on_prepared_scope(
                     &cancel,
                     &denied,
                     0,
+                    None,
+                    None,
                 )
                 .await;
             assert_eq!(result, "true");
@@ -333,8 +335,15 @@ async fn skipped_calls_are_excluded_without_skipping_executable_approvals() {
         ];
         let skipped = HashSet::from(["skipped".to_string()]);
         let cancel = CancellationToken::new();
-        let approval =
-            daemon.approve_calls(&cfg, &session, "fixture", &calls, Some(&skipped), &cancel);
+        let approval = daemon.approve_calls(
+            &cfg,
+            &session,
+            "fixture",
+            &calls,
+            Some(&skipped),
+            &cancel,
+            None,
+        );
         tokio::pin!(approval);
         assert!(futures_util::poll!(&mut approval).is_pending());
         let (first_id, first_batch) = requested(&mut events);

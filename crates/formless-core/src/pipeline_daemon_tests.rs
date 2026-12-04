@@ -87,10 +87,10 @@ impl Fixture {
                     if reply.hold { let Ok(permit)=release.acquire().await else { return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response(); }; permit.forget(); }
                     let usage=if reply.usage { json!({"prompt_tokens":9,"completion_tokens":3,"cost":reply.cost}) } else { Value::Null };
                     if body["stream"] == true {
-                        let start=json!({"model":"model","choices":[{"index":0,"delta":{"content":reply.text},"finish_reason":null}]});
-                        let finish=json!({"model":"model","choices":[{"index":0,"delta":{},"finish_reason":reply.stop_reason}],"usage":usage});
+                        let start=json!({"model":body["model"].clone(),"choices":[{"index":0,"delta":{"content":reply.text},"finish_reason":null}]});
+                        let finish=json!({"model":body["model"].clone(),"choices":[{"index":0,"delta":{},"finish_reason":reply.stop_reason}],"usage":usage});
                         ([("content-type","text/event-stream")],format!("data: {start}\n\ndata: {finish}\n\ndata: [DONE]\n\n")).into_response()
-                    } else { axum::Json(json!({"model":"model","choices":[{"message":{"role":"assistant","content":reply.text},"finish_reason":reply.stop_reason}],"usage":usage})).into_response() }
+                    } else { axum::Json(json!({"model":body["model"].clone(),"choices":[{"message":{"role":"assistant","content":reply.text},"finish_reason":reply.stop_reason}],"usage":usage})).into_response() }
                 }
             }
         }));

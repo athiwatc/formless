@@ -45,6 +45,8 @@ impl Fixture {
                 &CancellationToken::new(),
                 &HashMap::new(),
                 0,
+                None,
+                None,
             )
             .await
     }
