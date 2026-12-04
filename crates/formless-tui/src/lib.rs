@@ -1349,6 +1349,7 @@ struct PendingStep {
 struct Activity {
     label: String,
     since: Instant,
+    answering: bool,
     /// A provider retry: when the next attempt is sent, and "(2/5)".
     retry: Option<(Instant, String)>,
 }
@@ -5870,14 +5871,19 @@ impl App {
     }
 
     fn set_activity(&mut self, label: impl Into<String>) {
+        self.set_activity_with_answering(label, false);
+    }
+
+    fn set_activity_with_answering(&mut self, label: impl Into<String>, answering: bool) {
         let label = label.into();
         match &mut self.activity {
-            Some(a) if a.label == label => {}
+            Some(a) if a.label == label && a.answering == answering => {}
             slot => {
                 *slot = Some(Activity {
                     label,
                     since: Instant::now(),
                     retry: None,
+                    answering,
                 })
             }
         }
@@ -5899,23 +5905,32 @@ impl App {
                     .saturating_duration_since(Instant::now())
                     .as_secs_f64()
                     .ceil();
+                let label = i18n::activity_label(&a.label, a.answering);
                 let stop = i18n::tr("Esc to stop");
                 return if left > 0.0 {
-                    format!(
-                        "{} {} · {} {left}s {count} · {stop}",
-                        self.spinner(),
-                        a.label,
-                        i18n::tr("retrying in")
+                    i18n::tr_format(
+                        "{} · retrying in {}s {} · {}",
+                        &[
+                            &format!("{} {}", self.spinner(), label),
+                            &left.to_string(),
+                            count,
+                            stop,
+                        ],
                     )
                 } else {
-                    format!("{} {} · retrying {count} · {stop}", self.spinner(), a.label)
+                    i18n::tr_format(
+                        "{} · retrying {} · {}",
+                        &[&format!("{} {}", self.spinner(), label), count, stop],
+                    )
                 };
             }
-            format!(
+            i18n::tr_format(
                 "{} {}… ({})",
-                self.spinner(),
-                i18n::tr_str(&a.label),
-                format_live_elapsed(a.since.elapsed())
+                &[
+                    self.spinner(),
+                    &i18n::activity_label(&a.label, a.answering),
+                    &format_live_elapsed(a.since.elapsed()),
+                ],
             )
         })
     }
@@ -6350,6 +6365,7 @@ impl App {
                     self.activity = Some(Activity {
                         label: reason,
                         since: Instant::now(),
+                        answering: false,
                         retry: Some((
                             Instant::now() + Duration::from_secs(wait_secs),
                             format!("({attempt}/{max_attempts})"),
@@ -6410,9 +6426,9 @@ impl App {
                 }
                 if kinds.contains(&K::ModelPullProgress) {
                     self.pull_status = None;
-                    self.notes.push(format!(
+                    self.notes.push(i18n::tr_format(
                         "download progress unavailable for {}; /models checks installed models",
-                        model.as_deref().unwrap_or("model")
+                        &[model.as_deref().unwrap_or("model")],
                     ));
                 }
             }
@@ -7026,16 +7042,19 @@ impl App {
                         .find(|c| c.subagent.as_deref() == Some(&subagent_id))
                     {
                         node.arguments = if tool_calls.is_empty() {
-                            format!("step {step}: answering")
+                            format!("step {step}: {}", i18n::tr("answering"))
                         } else {
                             format!("step {step}: {}", tool_calls.join(", "))
                         };
                     }
-                    self.set_activity(if tool_calls.is_empty() {
-                        format!("sub-agent step {step}: answering")
-                    } else {
-                        format!("sub-agent step {step}: {}", tool_calls.join(", "))
-                    });
+                    self.set_activity_with_answering(
+                        if tool_calls.is_empty() {
+                            format!("sub-agent step {step}: answering")
+                        } else {
+                            format!("sub-agent step {step}: {}", tool_calls.join(", "))
+                        },
+                        tool_calls.is_empty(),
+                    );
                 }
             }
             Event::SubagentFinished {
@@ -13943,7 +13962,10 @@ fn status_left(app: &App, width: usize) -> Vec<Span<'static>> {
             bold_fg(app.color, Color::Red),
         )
     } else if let Some(pull) = &app.pull_status {
-        Span::styled(format!("⇣ {pull}"), bold_fg(app.color, Color::Cyan))
+        Span::styled(
+            format!("⇣ {}", i18n::activity_label(pull, false)),
+            bold_fg(app.color, Color::Cyan),
+        )
     } else if let Some(activity) = app.activity_text() {
         Span::styled(activity, bold_fg(app.color, Color::Yellow))
     } else if app.running() {
@@ -21520,6 +21542,24 @@ mod tests {
     }
 
     #[test]
+    fn answering_activity_translation_uses_event_status() {
+        i18n::with_lang(i18n::Lang::Th, || {
+            let mut app = test_app();
+            let label = "sub-agent step 2: answering";
+            app.set_activity_with_answering(label, true);
+            assert!(app
+                .activity_text()
+                .unwrap()
+                .contains("ตัวแทนย่อย ขั้นที่ 2: กำลังตอบ"));
+            app.set_activity_with_answering(label, false);
+            assert!(app
+                .activity_text()
+                .unwrap()
+                .contains("ตัวแทนย่อย ขั้นที่ 2: answering"));
+        });
+    }
+
+    #[test]
     fn provider_retries_count_down_in_the_activity_line() {
         let mut app = test_app();
         app.on_event(Event::RunStarted {
@@ -21539,6 +21579,26 @@ mod tests {
             text.contains("rate limited · retrying in 8s (2/5) · Esc to stop"),
             "{text}"
         );
+        i18n::with_lang(i18n::Lang::Th, || {
+            let text = app.activity_text().unwrap();
+            assert!(text.contains("ถูกจำกัดอัตราการเรียกใช้ · ลองใหม่ใน "));
+            assert!(text.contains(" วินาที (2/5) · Esc เพื่อหยุด"));
+        });
+        if let Some((at, _)) = app
+            .activity
+            .as_mut()
+            .and_then(|activity| activity.retry.as_mut())
+        {
+            *at = Instant::now() - Duration::from_secs(1);
+        }
+        assert!(app
+            .activity_text()
+            .unwrap()
+            .contains("rate limited · retrying (2/5) · Esc to stop"));
+        i18n::with_lang(i18n::Lang::Th, || {
+            let text = app.activity_text().unwrap();
+            assert!(text.contains("ถูกจำกัดอัตราการเรียกใช้ · ลองใหม่ (2/5) · Esc เพื่อหยุด"));
+        });
         // The next delta replaces the countdown.
         app.on_event(Event::MessageDelta {
             session_id: "s1".into(),
