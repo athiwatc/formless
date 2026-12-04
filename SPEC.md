@@ -4671,6 +4671,28 @@ run_tool = "network_policy"     # a registry Tool, or…
   current grant. Clients mark those Capabilities "already allowed" and the
   rest "new". It also carries `code_preview`, the first 15 lines of the
   Tool's code, so the user sees what they are trusting.
+- **Environment evidence.** For a Tool with a `process` Capability,
+  `ApprovalRequested.context.environment` carries display-only names, never
+  values:
+  - `declared_keys` lists the Tool's declared `env:` Capability keys.
+  - `invocation_keys` lists names visible in the invocation's `env` object,
+    when present.
+  - `invocation_keys_incomplete` is true when bounded scanning cannot
+    establish every visible invocation key name, including when the input is
+    unavailable. Clients warn that additional names may be omitted and that
+    omitted steering keys need matching grants only if passed to a child
+    process.
+  - `missing_grants` lists previewed invocation keys that can change which
+    program runs or loads (§7.4) but lack their matching `env:<KEY>` Capability.
+    The preview does not establish that Tool code passes a key to a child
+    process; clients say that such a process call is denied only if the key is
+    passed without its matching grant.
+  - `runtime_unknown` is true because Tool code may compute additional child
+    environment names at run time. Clients explain that those names are not
+    known before execution and that steering keys need their matching grant
+    only when passed to a child process.
+  The call preview redacts values under `env`; its bounded key-name evidence
+  may be incomplete as indicated by `invocation_keys_incomplete`.
 - **Grants and revoking:** a Tool's detail (`GetTool`) includes its
   accumulated grant (`approval`: Capabilities and memory).
   `RevokeApproval {tool_id, capability?}` removes one Capability spec or
