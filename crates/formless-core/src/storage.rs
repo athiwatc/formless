@@ -98,6 +98,15 @@ pub struct Store {
     description_notifications: std::sync::Mutex<(Vec<formless_protocol::DescriptionReview>, bool)>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct CanvasArtifactRecord {
+    pub id: String,
+    pub path: String,
+    pub preview: String,
+    pub bytes: i64,
+    pub created_at: String,
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct ReplayItem {
     pub input: String,
@@ -8501,6 +8510,45 @@ impl Store {
             params![id, session_id, path, preview, bytes, now()],
         )?;
         Ok(id)
+    }
+
+    pub(crate) fn canvas_artifacts(&self, session_id: &str) -> Result<Vec<CanvasArtifactRecord>> {
+        let mut stmt = self.ps("SELECT id,path,preview,bytes,created_at FROM artifacts
+             WHERE session_id=?1 AND preview LIKE 'canvas:v1:%'
+             ORDER BY created_at,rowid")?;
+        let mut rows = stmt
+            .query_map([session_id], |row| {
+                Ok(CanvasArtifactRecord {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    preview: row.get(2)?,
+                    bytes: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.retain(|artifact| {
+            let path = std::path::Path::new(&artifact.path);
+            if self
+                .artifact_root
+                .as_deref()
+                .is_some_and(|root| path.parent() != Some(root))
+            {
+                return false;
+            }
+            let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            let Some(stem) = filename.strip_prefix("canvas-") else {
+                return false;
+            };
+            let Some((id, extension)) = stem.rsplit_once('.') else {
+                return false;
+            };
+            uuid::Uuid::parse_str(id).is_ok()
+                && matches!(extension, "md" | "html" | "mmd" | "csv" | "txt")
+        });
+        Ok(rows)
     }
 
     // --- Optimiser state (SPEC §8) ---

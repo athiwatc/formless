@@ -239,6 +239,14 @@ impl View {
 #[derive(Clone, PartialEq)]
 enum Pending {
     MainBackendSubscription,
+    CanvasList {
+        session_id: String,
+        name: String,
+    },
+    CanvasRead {
+        session_id: String,
+        version: formless_protocol::CanvasVersionInfo,
+    },
     QuestionAnswer {
         question: OpenQuestion,
         index: usize,
@@ -1878,6 +1886,7 @@ struct App {
     editor_generation: u64,
     current: Option<String>,
     messages: Vec<MessageInfo>,
+    canvas_version: Option<formless_protocol::CanvasVersionInfo>,
     streaming: String,
     /// Live reasoning for the current Run (ephemeral; never persisted).
     thinking: String,
@@ -2278,6 +2287,7 @@ impl App {
             editor_generation: 0,
             current: None,
             messages: Vec::new(),
+            canvas_version: None,
             streaming: String::new(),
             thinking: String::new(),
             show_thinking: true,
@@ -3574,6 +3584,100 @@ impl App {
                             }
                         }
                         Pending::SendMessage => {}
+                        Pending::CanvasList { session_id, name } => {
+                            if !self.is_current(&session_id) {
+                                continue;
+                            }
+                            let canvases = serde_json::from_value::<
+                                Vec<formless_protocol::CanvasVersionInfo>,
+                            >(result["canvases"].clone())
+                            .unwrap_or_default();
+                            if canvases.is_empty() {
+                                self.notes
+                                    .push("no Canvas documents in this Session".into());
+                                continue;
+                            }
+                            let selected = if name.is_empty() {
+                                (canvases.len() == 1).then(|| canvases[0].clone())
+                            } else {
+                                canvases
+                                    .iter()
+                                    .find(|canvas| canvas.name.eq_ignore_ascii_case(&name))
+                                    .cloned()
+                            };
+                            let Some(version) = selected else {
+                                let names = canvases
+                                    .iter()
+                                    .map(|canvas| canvas.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                self.notes.push(if name.is_empty() {
+                                    format!("Canvases: {names} · open one with /canvas <name>")
+                                } else {
+                                    format!("Canvas '{name}' not found · available: {names}")
+                                });
+                                continue;
+                            };
+                            self.request(
+                                Pending::CanvasRead {
+                                    session_id: session_id.clone(),
+                                    version: version.clone(),
+                                },
+                                Request::ReadCanvasVersion {
+                                    session_id,
+                                    canvas_id: version.canvas_id.clone(),
+                                    version_id: version.version_id.clone(),
+                                },
+                            );
+                        }
+                        Pending::CanvasRead {
+                            session_id,
+                            version,
+                        } => {
+                            if !self.is_current(&session_id) {
+                                continue;
+                            }
+                            let content = result["content"].as_str().unwrap_or_default();
+                            let display = match version.kind.as_str() {
+                                "markdown" => content.to_string(),
+                                "code" => format!(
+                                    "```{}\n{}\n```",
+                                    version.language.as_deref().unwrap_or("text"),
+                                    content
+                                ),
+                                "html" => format!("```html\n{content}\n```"),
+                                "mermaid" => format!("```mermaid\n{content}\n```"),
+                                _ => content.to_string(),
+                            };
+                            let rendered =
+                                markdown::render_with_links(&display, self.color, "  ", 100);
+                            let lines = rendered
+                                .lines
+                                .iter()
+                                .map(|line| {
+                                    line.spans
+                                        .iter()
+                                        .map(|span| span.content.as_ref())
+                                        .collect::<Vec<_>>()
+                                        .concat()
+                                })
+                                .collect();
+                            self.canvas_version = Some(version.clone());
+                            self.pager = Some(Pager {
+                                title: format!(
+                                    "Canvas · {} · v{} · {} · {}",
+                                    text::escape_terminal_line(&version.name),
+                                    version.version,
+                                    text::escape_terminal_line(&version.author),
+                                    text::escape_terminal_line(&version.created_at),
+                                ),
+                                lines,
+                                top: 0,
+                                left: 0,
+                                styled: rendered.lines,
+                                viewport: Default::default(),
+                            });
+                        }
                         Pending::QuestionAnswer { .. } => {
                             unreachable!("question answers are handled above")
                         }
@@ -8138,6 +8242,20 @@ impl App {
                 Request::CreateSession { name: None },
             ),
             "sessions" => self.open_view(View::Sessions),
+            cmd if cmd == "canvas" || cmd.starts_with("canvas ") => {
+                let Some(session_id) = self.current.clone() else {
+                    self.notes.push("no current Session".into());
+                    return;
+                };
+                let name = cmd.strip_prefix("canvas").unwrap_or_default().trim().to_string();
+                self.request(
+                    Pending::CanvasList {
+                        session_id: session_id.clone(),
+                        name,
+                    },
+                    Request::ListCanvases { session_id },
+                );
+            }
             "main" | "topics" | "topic" => self.topic_slash(cmd, ""),
             cmd if cmd.starts_with("main ") => self.topic_slash("main", &cmd[5..]),
             cmd if cmd.starts_with("topic ") => self.topic_slash("topic", &cmd[6..]),
@@ -10168,6 +10286,20 @@ impl App {
         }
         // Reviewing a Proposal: decide from the same screen.
         if self.pager.is_some() {
+            if key.code == KeyCode::Char('a') {
+                if let Some(version) = self.canvas_version.take() {
+                    self.pager = None;
+                    self.view = View::Chat;
+                    self.input.set(&format!(
+                        "Canvas annotation for '{}' at version {}: ",
+                        text::escape_terminal_line(&version.name),
+                        version.version_id,
+                    ));
+                    self.notes
+                        .push("type an annotation and press Enter to send it to the agent".into());
+                    return;
+                }
+            }
             if let Some(id) = self.reviewing.clone() {
                 let decision = match key.code {
                     KeyCode::Char('a') => Some(true),
@@ -10199,6 +10331,7 @@ impl App {
         if let Some(p) = &mut self.pager {
             if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
                 self.pager = None;
+                self.canvas_version = None;
                 self.branch_summary.clear();
             } else {
                 p.viewport.key(key.code);
@@ -21555,6 +21688,40 @@ mod tests {
         );
     }
 
+    #[test]
+    fn canvas_pager_can_prefill_a_version_pinned_annotation() {
+        let mut app = test_app();
+        app.canvas_version = Some(formless_protocol::CanvasVersionInfo {
+            version_id: "version-2".into(),
+            canvas_id: "canvas-1".into(),
+            name: "Plan".into(),
+            kind: "markdown".into(),
+            language: None,
+            version: 2,
+            author: "agent".into(),
+            parent_version_id: Some("version-1".into()),
+            restored_from_version_id: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        });
+        app.pager = Some(Pager {
+            title: "Canvas · Plan · v2".into(),
+            lines: vec!["Plan content".into()],
+            top: 0,
+            left: 0,
+            styled: Vec::new(),
+            viewport: Default::default(),
+        });
+
+        app.key(key(KeyCode::Char('a')));
+
+        assert!(app.pager.is_none());
+        assert!(app.canvas_version.is_none());
+        assert_eq!(
+            app.input.expanded(),
+            "Canvas annotation for 'Plan' at version version-2: "
+        );
+    }
+
     include!("hunk_tests.rs");
     include!("run_file_coverage_tests.rs");
     include!("invocation_progress_tests.rs");
@@ -21599,6 +21766,7 @@ mod tests {
             editor_generation: 0,
             current: Some("s1".into()),
             messages: Vec::new(),
+            canvas_version: None,
             streaming: String::new(),
             thinking: String::new(),
             show_timestamps: true,

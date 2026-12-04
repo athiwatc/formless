@@ -112,3 +112,7 @@ _Avoid_: Run, Pending Invocation
 **Artifact**:
 A file retained by the daemon for a Session, including emitted files and full output too large for the transcript, addressable through an artifact handle.
 _Avoid_: Attachment, Tool version
+
+**Canvas**:
+A named, Session-scoped document with immutable linear versions that agent and user edits append; restoring an older version creates a new head.
+_Avoid_: Overwritten artifact, attachment

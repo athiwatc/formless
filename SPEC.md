@@ -3817,6 +3817,18 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
   `artifacts.max_age_days` (30) are removed, then the oldest beyond
   `artifacts.max_total_mb` (1024), at daemon start and hourly or on
   `formless gc`; deleting a Session deletes its artifact files.
+- **Canvas documents.** A Session may have named Markdown, code, HTML,
+  Mermaid, or CSV documents with immutable, linear versions. `open_canvas`
+  creates or reopens a document; `update_canvas` appends an agent version,
+  and agents read its exact artifact id with `read_artifact`. The Web chat
+  opens a split-pane editor with author/time history, diffs, restore-as-new-
+  version, save-on-blur and Ctrl/⌘+S. A user save pins the version in its
+  transcript event and prompts before resolving an agent update that arrived
+  while the editor was dirty. HTML previews use a sandboxed iframe without
+  scripts or network access. Canvas versions follow normal artifact age and
+  size retention. Retained histories report when older versions have expired;
+  removes them with its other artifacts. The TUI `/canvas [NAME]` reads the
+  current version and `a` drafts an annotation pinned to that version.
 - **Reconciling (#609).** Hourly and on `formless gc`, the artifacts
   folder is compared with the database: a file with no row (a crash
   between writing and recording it) older than an hour is removed, and a
