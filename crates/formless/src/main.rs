@@ -3181,9 +3181,9 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
         delete_relay_secret, ensure_relay_secret, generate_relay_secret, load_relay_secret,
         save_relay_secret,
     };
-    let mut cfg = Config::load(&paths)?;
     match action {
         RelayAction::Enable { url, rotate } => {
+            let mut cfg = Config::load_file_only(&paths)?;
             let secret = if rotate {
                 let s = generate_relay_secret();
                 save_relay_secret(&paths, &s)?;
@@ -3213,6 +3213,7 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
             Ok(())
         }
         RelayAction::Disable { forget } => {
+            let mut cfg = Config::load_file_only(&paths)?;
             cfg.relay.enabled = false;
             cfg.save(&paths)?;
             if forget {
@@ -3229,6 +3230,7 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
             Ok(())
         }
         RelayAction::Status { qr, json } => {
+            let cfg = Config::load(&paths)?;
             if json {
                 let running = daemon_reachable(&paths);
                 let devices = if running {
@@ -4993,6 +4995,15 @@ enum RunOutput {
     JsonlEvents,
 }
 
+fn headless_progress_enabled(output: RunOutput, quiet: bool, stderr_is_terminal: bool) -> bool {
+    !quiet
+        && match output {
+            RunOutput::Text => true,
+            RunOutput::Final => stderr_is_terminal,
+            _ => false,
+        }
+}
+
 /// The `--attach` files as (name, bytes); a missing, unreadable or too
 /// large file is an error before anything runs.
 fn read_attachments(paths: &[std::path::PathBuf]) -> Result<Vec<(String, Vec<u8>)>, String> {
@@ -5080,6 +5091,10 @@ fn check_last_run_session(paths: &Paths, id: String) -> Result<String, String> {
     }
 }
 
+fn headless_retry_progress_enabled(output: RunOutput, quiet: bool) -> bool {
+    !quiet && matches!(output, RunOutput::Text | RunOutput::Final)
+}
+
 fn prepare_existing_headless_session(
     session: SessionInfo,
     pick: &mut Option<ModelPick>,
@@ -5132,12 +5147,8 @@ fn run_headless(
     let mut live_feedback = formless_tui::plain::LiveFeedback::default();
     let mut event_output = Vec::new();
     let mut target = cli_run_identity::Target::default();
-    let progress = !quiet
-        && match output {
-            RunOutput::Text => true,
-            RunOutput::Final => std::io::stderr().is_terminal(),
-            _ => false,
-        };
+    let progress = headless_progress_enabled(output, quiet, std::io::stderr().is_terminal());
+    let retry_progress = headless_retry_progress_enabled(output, quiet);
     let interactive = matches!(output, RunOutput::Text | RunOutput::Final);
     let mut final_answer: Option<String> = None;
     let mut validated_result: Option<Value> = None;
@@ -5356,7 +5367,7 @@ fn run_headless(
                 if !target.accepts(&ev)? {
                     continue;
                 }
-                if progress {
+                if progress || (retry_progress && matches!(&ev, Event::ProviderRetrying { .. })) {
                     if let Some(text) = live_feedback.event(&ev) {
                         eprintln!("{text}");
                     }
@@ -9991,6 +10002,64 @@ mod cli_doctor_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn headless_progress_is_quiet_and_json_safe() {
+        assert!(super::headless_progress_enabled(
+            super::RunOutput::Text,
+            false,
+            false
+        ));
+        assert!(super::headless_progress_enabled(
+            super::RunOutput::Final,
+            false,
+            true
+        ));
+        assert!(!super::headless_progress_enabled(
+            super::RunOutput::Text,
+            true,
+            true
+        ));
+        assert!(!super::headless_progress_enabled(
+            super::RunOutput::Final,
+            false,
+            false
+        ));
+        assert!(!super::headless_progress_enabled(
+            super::RunOutput::Json,
+            false,
+            true
+        ));
+        assert!(!super::headless_progress_enabled(
+            super::RunOutput::JsonlEvents,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn headless_retry_progress_includes_scripted_final_but_not_quiet_or_json() {
+        assert!(super::headless_retry_progress_enabled(
+            super::RunOutput::Text,
+            false
+        ));
+        assert!(super::headless_retry_progress_enabled(
+            super::RunOutput::Final,
+            false
+        ));
+        assert!(!super::headless_retry_progress_enabled(
+            super::RunOutput::Final,
+            true
+        ));
+        assert!(!super::headless_retry_progress_enabled(
+            super::RunOutput::Json,
+            false
+        ));
+        assert!(!super::headless_retry_progress_enabled(
+            super::RunOutput::JsonlEvents,
+            false
+        ));
+    }
+
     #[test]
     fn automatic_auth_browser_failure_withholds_authorization_url() {
         let url = "https://provider.example/authorize?state=fixture-secret&client_id=fixture";
