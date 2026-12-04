@@ -1196,6 +1196,38 @@ function node(tag, attrs, ...children) {
 }
 const all = (n) => typeof n === 'object' && n ? [n, ...n.children.flatMap(all)] : [];
 const plainText = n => typeof n === 'string' ? n : (n?.children || []).map(plainText).join('');
+test('reloaded tool results retain distinct collapsed outcome labels', () => {
+  const c = setup(['toolResultChip'], {
+    h: node,
+    recordedDuration: () => '',
+    logicalLineCount: () => 1,
+    artifactRefs: () => [],
+    payload: content => node('pre', {}, content),
+    truncate: content => content,
+  });
+  const readLabel = message => {
+    const chip = c.toolResultChip(message.content, message.meta);
+    const summary = chip.children[0];
+    const title = summary.children.find(child => child?.attrs?.class === 'tname');
+    return { label: title.children[1], className: chip.attrs.class };
+  };
+  const results = [
+    [{ result_status: 'skipped', is_error: true }, 'persisted result', 'echo · skipped', false],
+    [{ result_status: 'not_run_interrupted', is_error: true }, 'persisted result', 'echo · not run (interrupted)', false],
+    [{ result_status: 'interrupted_before_decision', is_error: true }, 'persisted result', 'echo · not decided (interrupted)', false],
+    [{ result_status: 'not_run_truncated', is_error: true }, 'persisted result', 'echo · not run (truncated arguments)', false],
+    [{ is_error: true }, 'persisted result', 'echo · failed', true],
+    [{ is_error: true }, 'skipped: the user chose not to run this call (step mode). Continue without its result, or ask them.', 'echo · skipped', false],
+    [{ is_error: true }, 'not run (interrupted): the Run was interrupted before this decided call started.', 'echo · not run (interrupted)', false],
+    [{ is_error: true }, 'not run (interrupted before a decision): the Run stopped before this call was decided.', 'echo · not decided (interrupted)', false],
+  ];
+  for (const [meta, content, expected, failed] of results) {
+    const message = { role: 'tool', content, meta: JSON.stringify({ name: 'echo', ...meta }) };
+    const rendered = readLabel(message);
+    assert.equal(rendered.label, expected);
+    assert.equal(rendered.className.includes('failed'), failed);
+  }
+});
 test('steering marks update from unrecorded to joined step without reloading the view', async () => {
   const transcript = node('div');
   let editedSnapshot = [];
@@ -1617,6 +1649,21 @@ test('live step events received during a same-session refresh supersede its olde
   await load;
   assert.equal(c.S.step.step_id, 'live-step');
   assert.equal(c.S.step.arguments, '{"path":"out"}');
+});
+
+test('interrupted step resolution clears the pending call and reports the outcome', () => {
+  const notices = [];
+  const { c } = liveSetup({ note: text => notices.push(text) });
+  c.S.current = 'A';
+  c.S.step = { step_id: 'step-1' };
+  c.onEvent({ type: 'step_resolved', session_id: 'A', step_id: 'step-1', outcome: 'interrupted' });
+  assert.equal(c.S.step, null);
+  assert.deepEqual(notices, ['Run interrupted before this step was decided']);
+
+  c.S.step = { step_id: 'step-2' };
+  c.onEvent({ type: 'step_resolved', session_id: 'A', step_id: 'step-2', outcome: 'continue' });
+  assert.equal(c.S.step, null);
+  assert.deepEqual(notices, ['Run interrupted before this step was decided']);
 });
 
 test('global attention snapshot preserves another Session question and entered dialog', async () => {

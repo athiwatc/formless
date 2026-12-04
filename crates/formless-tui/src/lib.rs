@@ -6327,11 +6327,16 @@ impl App {
             Event::StepResolved {
                 session_id,
                 step_id,
+                outcome,
             } => {
                 if self.is_current(&session_id)
                     && self.step.as_ref().is_some_and(|s| s.step_id == step_id)
                 {
                     self.step = None;
+                    if outcome == "interrupted" {
+                        self.notes
+                            .push("Run interrupted before the pending call was decided.".into());
+                    }
                     if self.editing_step {
                         self.editing_step = false;
                         self.input.clear();
@@ -10522,6 +10527,22 @@ impl App {
             }
             return;
         }
+        if key.code == KeyCode::Esc
+            && self.editing_step
+            && self.view == View::Chat
+            && self.find.is_none()
+            && self.input.searching().is_none()
+            && self.current_question().is_none()
+            && self.instructing.is_none()
+            && self.import_mode.is_none()
+            && self.bulk.is_none()
+            && self.editing_queued.is_none()
+            && self.editing_id.is_none()
+            && (!modal_open || self.input_focus)
+        {
+            self.interrupt_step_edit();
+            return;
+        }
         // The first composer Insert Escape only changes mode. Thereafter
         // completion dialogs keep their normal Escape/navigation ownership
         // before a Normal Escape can stop the Run.
@@ -12289,6 +12310,16 @@ impl App {
         }
     }
 
+    fn interrupt_step_edit(&mut self) {
+        self.editing_step = false;
+        self.input.clear();
+        if self.running() {
+            if let Some(id) = self.current.clone() {
+                self.fire(Request::InterruptRun { session_id: id });
+            }
+        }
+    }
+
     /// Chat-view keys: the line editor, history, sending and scrolling
     /// (PgUp/PgDn and the wheel; ↑/↓ belong to the input).
     fn input_key(&mut self, key: KeyEvent) {
@@ -12406,11 +12437,15 @@ impl App {
                     self.input.set(&args);
                     self.editing_step = true;
                     self.notes
-                        .push("Edit the arguments (JSON), then Enter runs the call with them; Esc cancels.".into());
+                        .push("Edit the arguments (JSON), then Enter runs the call with them; Esc interrupts the Run.".into());
                     return;
                 }
                 _ => {}
             }
+        }
+        if key.code == KeyCode::Esc && self.editing_step {
+            self.interrupt_step_edit();
+            return;
         }
         if self.vim_mode && self.vim_input.mode == vim::Mode::Insert {
             self.call_focus = None;
@@ -12424,10 +12459,6 @@ impl App {
             }
         }
         match key.code {
-            KeyCode::Esc if self.editing_step => {
-                self.editing_step = false;
-                self.input.clear();
-            }
             KeyCode::Up if ctrl => self.jump_user_message(false),
             KeyCode::Down if ctrl => self.jump_user_message(true),
             KeyCode::Char('{') if empty => self.jump_user_message(false),
@@ -16964,27 +16995,74 @@ impl App {
     }
 }
 
-fn tool_result_failed(result: &MessageInfo) -> bool {
-    if let Some(is_error) = result
+fn tool_result_status(result: &MessageInfo) -> &'static str {
+    let meta = result
         .meta
         .as_deref()
-        .and_then(|meta| serde_json::from_str::<serde_json::Value>(meta).ok())
-        .and_then(|meta| {
-            meta.get("is_error")
-                .map(|flag| flag.as_bool() == Some(true))
-        })
-    {
-        return is_error;
+        .and_then(|meta| serde_json::from_str::<serde_json::Value>(meta).ok());
+    if let Some(status) = meta.as_ref().and_then(|meta| {
+        meta.get("result_status")
+            .and_then(serde_json::Value::as_str)
+    }) {
+        match status {
+            "skipped" => return "skipped",
+            "not_run_interrupted" => return "not run (interrupted)",
+            "interrupted_before_decision" => return "not decided (interrupted)",
+            "not_run_truncated" => return "not run (truncated arguments)",
+            _ => {}
+        }
+    }
+    if let Some(is_error) = meta.as_ref().and_then(|meta| {
+        meta.get("is_error")
+            .map(|flag| flag.as_bool() == Some(true))
+    }) {
+        return if is_error {
+            legacy_non_execution_status(&result.content).unwrap_or("failed")
+        } else {
+            "done"
+        };
     }
     // Older rows without an outcome may hold a JSON reply or a plain error.
-    // Only a top-level boolean `ok` describes a legacy JSON reply's outcome.
+    // Only a top-level boolean ok field describes a legacy JSON reply's outcome.
     let content = result.content.trim_start();
     match serde_json::from_str::<serde_json::Value>(content) {
-        Ok(reply) => reply.get("ok").and_then(serde_json::Value::as_bool) == Some(false),
-        Err(_) => content
-            .get(..5)
-            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("error")),
+        Ok(reply) if reply.get("ok").and_then(serde_json::Value::as_bool) == Some(false) => {
+            "failed"
+        }
+        Ok(_) => "done",
+        Err(_)
+            if content
+                .get(..5)
+                .is_some_and(|prefix| prefix.eq_ignore_ascii_case("error")) =>
+        {
+            "failed"
+        }
+        Err(_) => "done",
     }
+}
+
+fn legacy_non_execution_status(content: &str) -> Option<&'static str> {
+    match content {
+        "skipped: the user chose not to run this call (step mode). Continue without its result, or ask them." => {
+            Some("skipped")
+        }
+        "not run (interrupted): the Run was interrupted before this decided call started." => {
+            Some("not run (interrupted)")
+        }
+        "not run (interrupted before a decision): the Run stopped before this call was decided." => {
+            Some("not decided (interrupted)")
+        }
+        _ if content.starts_with("error: your ")
+            && content.contains("call was cut off at the output token limit, so its arguments") =>
+        {
+            Some("not run (truncated arguments)")
+        }
+        _ => None,
+    }
+}
+
+fn tool_result_failed(result: &MessageInfo) -> bool {
+    tool_result_status(result) == "failed"
 }
 
 fn tool_result_line(result: &MessageInfo, color: bool) -> Line<'static> {
@@ -17199,18 +17277,20 @@ fn tool_call_block(
 ) -> Vec<Line<'static>> {
     let focused = app.call_focus.as_deref() == Some(id.as_str());
     let expanded = app.expanded_calls.contains(id);
-    let failed = result.is_some_and(tool_result_failed);
+    let result_status = result.map(tool_result_status);
+    let failed = result_status == Some("failed");
     let result = result.map(|message| message.content.as_str());
-    let (mark, mark_style) = match result {
+    let (mark, mark_style) = match result_status {
         None => ("…".to_owned(), ui::dim(app.color)),
-        Some(_) if failed => (
+        Some("failed") => (
             ui::status_text(app.color, SemanticTone::Bad, "✗"),
             bold_fg(app.color, Color::Red),
         ),
-        Some(_) => (
+        Some("done") => (
             ui::status_text(app.color, SemanticTone::Good, "✓"),
             fg(app.color, Color::Green),
         ),
+        Some(_) => ("–".to_owned(), ui::dim(app.color)),
     };
     let head_style = if focused {
         bold_fg(app.color, Color::Yellow).add_modifier(Modifier::REVERSED)
@@ -17225,6 +17305,9 @@ fn tool_call_block(
         Span::raw(" "),
         Span::styled(mark, mark_style),
     ];
+    if let Some(status) = result_status.filter(|status| *status != "done" && *status != "failed") {
+        head.push(Span::styled(format!("  {status}"), ui::dim(app.color)));
+    }
     if !expanded {
         head.push(Span::styled(
             format!("  {}", ui::summarize_args(args, 120)),
@@ -17266,8 +17349,13 @@ fn tool_call_block(
     out.extend(code_block_lines(args, "      ", app.color, 200));
     match result {
         Some(r) => {
+            let heading = match result_status {
+                Some("failed") => "error",
+                Some("done") | None => "result",
+                Some(status) => status,
+            };
             out.push(Line::styled(
-                if failed { "    error" } else { "    result" },
+                format!("    {heading}"),
                 if failed {
                     fg(app.color, Color::Red)
                 } else {
@@ -21552,6 +21640,137 @@ mod tests {
             app.step.as_ref().unwrap().draft.as_deref(),
             Some(corrected),
             "Enter in the step editor sends the typed arguments"
+        );
+    }
+
+    #[test]
+    fn esc_interrupts_a_run_while_editing_step_arguments() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.running_sessions.insert("s1".into());
+        app.step = Some(PendingStep {
+            step_id: "step-1".into(),
+            tool_name: "echo".into(),
+            arguments: r#"{"value":1}"#.into(),
+            draft: None,
+            index: 0,
+            count: 1,
+        });
+        app.editing_step = true;
+        app.input.set(r#"{"value":2}"#);
+
+        app.key(key(KeyCode::Esc));
+
+        assert!(!app.editing_step);
+        assert!(app.input.is_empty());
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::InterruptRun { ref session_id } if session_id == "s1"
+        ));
+        app.on_event(Event::StepResolved {
+            session_id: "s1".into(),
+            step_id: "step-1".into(),
+            outcome: "interrupted".into(),
+        });
+        assert!(app.step.is_none());
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("Run interrupted")));
+    }
+
+    #[test]
+    fn vim_insert_escape_interrupts_step_edit_through_outer_key_handler() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.running_sessions.insert("s1".into());
+        app.step = Some(PendingStep {
+            step_id: "step-1".into(),
+            tool_name: "echo".into(),
+            arguments: r#"{"value":1}"#.into(),
+            draft: None,
+            index: 0,
+            count: 1,
+        });
+        app.editing_step = true;
+        app.vim_mode = true;
+        app.vim_input.mode = vim::Mode::Insert;
+        app.input.set(r#"{"value":2}"#);
+
+        app.key(key(KeyCode::Esc));
+
+        assert!(!app.editing_step);
+        assert!(app.input.is_empty());
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::InterruptRun { ref session_id } if session_id == "s1"
+        ));
+    }
+
+    #[test]
+    fn find_escape_preserves_step_edit_draft_without_interrupting_run() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.running_sessions.insert("s1".into());
+        app.step = Some(PendingStep {
+            step_id: "step-1".into(),
+            tool_name: "echo".into(),
+            arguments: r#"{"value":1}"#.into(),
+            draft: None,
+            index: 0,
+            count: 1,
+        });
+        app.editing_step = true;
+        app.vim_mode = true;
+        app.vim_input.mode = vim::Mode::Insert;
+        let draft = r#"{"value":2}"#;
+        app.input.set(draft);
+
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        assert!(app.find.is_some());
+        app.key(key(KeyCode::Esc));
+
+        assert!(app.find.is_none());
+        assert!(app.editing_step);
+        assert_eq!(app.input.expanded(), draft.to_string());
+        assert!(
+            sent.try_recv().is_err(),
+            "Find Escape must not interrupt the Run"
+        );
+    }
+
+    #[test]
+    fn sessions_escape_preserves_step_edit_draft_without_interrupting_run() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.running_sessions.insert("s1".into());
+        app.step = Some(PendingStep {
+            step_id: "step-1".into(),
+            tool_name: "echo".into(),
+            arguments: r#"{"value":1}"#.into(),
+            draft: None,
+            index: 0,
+            count: 1,
+        });
+        app.editing_step = true;
+        app.view = View::Sessions;
+        let draft = r#"{"value":2}"#;
+        app.input.set(draft);
+
+        app.key(key(KeyCode::Esc));
+
+        assert_eq!(app.view, View::Chat);
+        assert!(app.editing_step);
+        assert_eq!(app.input.expanded(), draft.to_string());
+        assert!(
+            sent.try_recv().is_err(),
+            "Sessions Escape must not interrupt the Run"
         );
     }
 
@@ -36519,6 +36738,73 @@ mod tests {
             };
             assert_eq!(arrow.style, style, "{content} {meta}");
         }
+    }
+
+    #[test]
+    fn persisted_non_execution_results_have_distinct_non_failure_labels() {
+        use serde_json::json;
+
+        let _theme = theme::test_theme("colorblind");
+        let mut app = test_app();
+        app.color = true;
+        let call = ("call".into(), "fixture_tool".into(), "{}".into());
+        for (result_status, label) in [
+            ("skipped", "skipped"),
+            ("not_run_interrupted", "not run (interrupted)"),
+            ("interrupted_before_decision", "not decided (interrupted)"),
+            ("not_run_truncated", "not run (truncated arguments)"),
+        ] {
+            let result = MessageInfo {
+                generated_by: None,
+                id: "result".into(),
+                session_id: "session".into(),
+                seq: 2,
+                role: "tool".into(),
+                content: "opaque result text".into(),
+                created_at: String::new(),
+                meta: Some(json!({"is_error": true, "result_status": result_status}).to_string()),
+            };
+            let collapsed = tool_call_block(&app, &call, Some(&result));
+            let header = collapsed[0].to_string();
+            assert!(header.contains(label), "{result_status}: {header}");
+            assert!(!header.contains("fail ✗"), "{result_status}: {header}");
+            assert!(!header.contains("ok ✓"), "{result_status}: {header}");
+            assert_eq!(
+                tool_result_line(&result, true).spans[0].style,
+                fg(true, Color::Yellow),
+                "{result_status}"
+            );
+
+            app.expanded_calls.insert("call".into());
+            let expanded = tool_call_block(&app, &call, Some(&result));
+            assert!(
+                expanded
+                    .iter()
+                    .any(|line| line.to_string() == format!("    {label}")),
+                "{result_status}: {expanded:?}"
+            );
+            assert!(
+                expanded.iter().all(|line| line.to_string() != "    error"),
+                "{result_status}: {expanded:?}"
+            );
+            app.expanded_calls.remove("call");
+        }
+
+        let legacy = MessageInfo {
+            generated_by: None,
+            id: "legacy-result".into(),
+            session_id: "session".into(),
+            seq: 3,
+            role: "tool".into(),
+            content:
+                "not run (interrupted): the Run was interrupted before this decided call started."
+                    .into(),
+            created_at: String::new(),
+            meta: Some(json!({"is_error": true}).to_string()),
+        };
+        let header = tool_call_block(&app, &call, Some(&legacy))[0].to_string();
+        assert!(header.contains("not run (interrupted)"), "{header}");
+        assert!(!header.contains("fail ✗"), "{header}");
     }
 
     #[test]
