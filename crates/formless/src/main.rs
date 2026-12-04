@@ -3719,6 +3719,14 @@ enum Fix {
 /// The daemon and file checks `--fix` can act on.
 fn doctor_local_problems(paths: &Paths) -> Vec<Problem> {
     let mut out = Vec::new();
+    if let Ok(free) = formless_core::housekeeping::available_space(&paths.data_dir) {
+        if let Some(problem) = doctor_storage_space_problem(
+            free,
+            formless_core::housekeeping::largest_consumers(paths),
+        ) {
+            out.push(problem);
+        }
+    }
     if let Ok(unknown) = formless_core::config::unknown_keys_from_file(&paths.config_file()) {
         out.extend(unknown.into_iter().map(|key| Problem {
             what: format!("{}: {key}", paths.config_file().display()),
@@ -3874,6 +3882,30 @@ fn doctor_local_problems(paths: &Paths) -> Vec<Problem> {
         }
     }
     out
+}
+
+fn doctor_storage_space_problem(free: u64, consumers: Vec<(String, u64)>) -> Option<Problem> {
+    use formless_core::housekeeping::{human_bytes, STORAGE_FREE_SPACE_WARNING_BYTES};
+
+    if free >= STORAGE_FREE_SPACE_WARNING_BYTES {
+        return None;
+    }
+    let consumers = consumers
+        .into_iter()
+        .map(|(name, bytes)| format!("{name}: {}", human_bytes(bytes)))
+        .collect::<Vec<_>>()
+        .join(", ");
+    Some(Problem {
+        what: format!(
+            "low disk space: {} free (warning threshold: {}); largest data consumers: {consumers}",
+            human_bytes(free),
+            human_bytes(STORAGE_FREE_SPACE_WARNING_BYTES)
+        ),
+        next: Some(
+            "free space; use formless storage to inspect usage and formless gc --dry-run to preview cleanup".into(),
+        ),
+        fix: None,
+    })
 }
 
 /// Apply one fix; what was done, or why it wasn't.
