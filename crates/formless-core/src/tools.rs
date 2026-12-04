@@ -1069,13 +1069,17 @@ pub fn normalize_tags<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<String>
 
 /// The Tools the agent may see: neither retired nor switched off.
 fn agent_tools(store: &Store) -> Result<Vec<RegistryToolSummary>> {
-    let mut tools = store.registry_tool_summaries(false)?;
+    Ok(active_agent_tools(store.registry_tool_summaries(false)?))
+}
+
+fn active_agent_tools(mut tools: Vec<RegistryToolSummary>) -> Vec<RegistryToolSummary> {
     tools.retain(|t| {
         t.has_current_version
             && !t.disabled
+            && !t.retired
             && !main_topic_suggestions::is_topic_tool(&t.name.to_ascii_lowercase())
     });
-    Ok(tools)
+    tools
 }
 
 fn provider_compatible_tools(store: &Store) -> Result<Vec<RegistryToolSummary>> {
@@ -1619,7 +1623,17 @@ fn definitions(
     inline_limit: usize,
     persist: bool,
 ) -> Result<Vec<Value>> {
-    let all_tools = agent_tools(store)?;
+    let (all_tools, pinned_names) = if session_id.is_some() {
+        let summaries = store.registry_tool_summaries(true)?;
+        let pinned_names = summaries
+            .iter()
+            .filter(|tool| tool.pinned)
+            .map(|tool| tool.name.to_lowercase())
+            .collect::<std::collections::HashSet<_>>();
+        (active_agent_tools(summaries), pinned_names)
+    } else {
+        (agent_tools(store)?, Default::default())
+    };
     let loaded_tool_ids = match session_id {
         Some(session) => store.session_tool_ids(session)?,
         None => Default::default(),
@@ -1704,14 +1718,9 @@ fn definitions(
             .filter(|t| loaded.contains(&t.id))
             .cloned()
             .collect();
-        shown.sort_by_key(|t| !t.pinned);
+        shown.sort_by_cached_key(|t| (!t.pinned, t.name.to_lowercase()));
         shown
     };
-    let pinned_names: std::collections::HashSet<String> = tools
-        .iter()
-        .filter(|t| t.pinned)
-        .map(|t| t.name.to_lowercase())
-        .collect();
     let mut defs = builtin_definitions();
     if let Some(session_id) = session_id {
         if store.topic_suggestion_source(session_id)?.is_some() {
