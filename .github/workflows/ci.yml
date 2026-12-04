@@ -40,6 +40,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - name: Windows login service command parsing
+        run: cargo test --locked -p formless-core --lib service::tests::native_cmd_preserves_service_assignment_paths_and_continues_script -- --exact
       - name: Open-handle log retention
         run: cargo test --locked -p formless-core --test logs
       - name: Detached daemon rotation and long profile paths
