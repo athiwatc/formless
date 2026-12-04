@@ -718,6 +718,9 @@ impl App {
         {
             return false;
         }
+        if matches!(self.bulk.as_ref(), Some((BulkAction::Forget { .. }, _))) {
+            return false;
+        }
         let text = self.input.expanded();
         if text.starts_with('/')
             && !self.input.is_literal()
@@ -1406,6 +1409,282 @@ mod tests {
         app.input.set("/topics");
         app.submit_chat(false);
         assert!(app.topic.overlay_open());
+    }
+
+    #[test]
+    fn nested_harness_confirms_only_previewed_memories_without_enabling_chat() {
+        let mut running = topic("t1", TopicStatus::Running);
+        running
+            .attempts
+            .push(attempt("t1", "claude-1", HarnessKind::Claude));
+        let (mut app, wire) = connected(vec![running]);
+        app.current = Some("claude-1".into());
+
+        app.input.set("please change this");
+        app.submit_chat(false);
+        assert!(wire.requests().is_empty());
+        assert!(app.notes.last().unwrap().contains("read-only"));
+        assert_eq!(app.input.expanded(), "please change this");
+
+        let memories: Vec<_> = (0..6)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("fixture-{index}"),
+                    "text": "marker note",
+                    "scope": "global",
+                    "author": "user",
+                    "session_id": null,
+                    "enabled": true,
+                    "created_at": "",
+                    "updated_at": "",
+                    "last_used": null,
+                })
+            })
+            .collect();
+
+        app.input.set("/forget marker");
+        app.submit_chat(false);
+        let listing = wire
+            .requests()
+            .into_iter()
+            .find(|request| matches!(request.request, Request::ListMemories))
+            .expect("/forget should list memories");
+        wire.respond(&mut app, listing.id, serde_json::Value::Array(memories));
+
+        app.input.set("/forget marker");
+        app.submit_chat(false);
+        assert!(matches!(
+            app.bulk.as_ref(),
+            Some((BulkAction::Forget { .. }, ids)) if ids == &(0..6).map(|i| format!("fixture-{i}")).collect::<Vec<_>>()
+        ));
+
+        app.input.set("delete");
+        app.submit_chat(false);
+        let requests = wire.requests();
+        let deleted: Vec<_> = requests
+            .iter()
+            .filter_map(|request| match &request.request {
+                Request::DeleteMemory { id } => Some(id.clone()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            deleted,
+            (0..6).map(|i| format!("fixture-{i}")).collect::<Vec<_>>()
+        );
+        assert!(!requests
+            .iter()
+            .any(|request| matches!(request.request, Request::SendMessage { .. })));
+    }
+
+    #[test]
+    fn mcp_prompt_text_cannot_confirm_a_pending_nested_forget() {
+        let mut running = topic("t1", TopicStatus::Running);
+        running
+            .attempts
+            .push(attempt("t1", "claude-1", HarnessKind::Claude));
+        let (mut app, wire) = connected(vec![running]);
+        app.current = Some("claude-1".into());
+
+        app.input.set("/mcp:fixture:prompt");
+        app.submit_chat(false);
+        let prompt = wire
+            .requests()
+            .into_iter()
+            .find(|request| matches!(request.request, Request::GetMcpPrompt { .. }))
+            .expect("MCP prompt request should remain pending");
+
+        let memories: Vec<_> = (0..6)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("fixture-{index}"),
+                    "text": "marker note",
+                    "scope": "global",
+                    "author": "user",
+                    "session_id": null,
+                    "enabled": true,
+                    "created_at": "",
+                    "updated_at": "",
+                    "last_used": null,
+                })
+            })
+            .collect();
+        app.input.set("/forget marker");
+        app.submit_chat(false);
+        let listing = wire
+            .requests()
+            .into_iter()
+            .find(|request| matches!(request.request, Request::ListMemories))
+            .expect("/forget should list synthetic memories");
+        wire.respond(&mut app, listing.id, serde_json::Value::Array(memories));
+
+        app.input.set("/forget marker");
+        app.submit_chat(false);
+        assert!(matches!(
+            app.bulk.as_ref(),
+            Some((BulkAction::Forget { .. }, ids)) if ids == &(0..6).map(|i| format!("fixture-{i}")).collect::<Vec<_>>()
+        ));
+
+        wire.respond(&mut app, prompt.id, serde_json::json!({"text":"delete"}));
+
+        let requests = wire.requests();
+        assert!(app.bulk.is_none());
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("MCP prompt response discarded")));
+        assert!(app.input.expanded().is_empty());
+        assert!(!requests.iter().any(|request| matches!(
+            request.request,
+            Request::DeleteMemory { .. } | Request::SendMessage { .. }
+        )));
+    }
+
+    #[test]
+    fn loaded_mcp_slash_text_cannot_run_after_pending_nested_forget() {
+        let mut running = topic("t1", TopicStatus::Running);
+        running
+            .attempts
+            .push(attempt("t1", "claude-1", HarnessKind::Claude));
+        let (mut app, wire) = connected(vec![running]);
+        app.current = Some("claude-1".into());
+
+        app.input.set("/prompt fixture:loaded");
+        app.submit_chat(false);
+        let prompt = wire
+            .requests()
+            .into_iter()
+            .find(|request| matches!(request.request, Request::GetMcpPrompt { .. }))
+            .expect("MCP prompt request should remain pending");
+
+        let memories: Vec<_> = (0..6)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("fixture-{index}"),
+                    "text": "marker note",
+                    "scope": "global",
+                    "author": "user",
+                    "session_id": null,
+                    "enabled": true,
+                    "created_at": "",
+                    "updated_at": "",
+                    "last_used": null,
+                })
+            })
+            .collect();
+        app.input.set("/forget marker");
+        app.submit_chat(false);
+        let listing = wire
+            .requests()
+            .into_iter()
+            .find(|request| matches!(request.request, Request::ListMemories))
+            .expect("/forget should list synthetic memories");
+        wire.respond(&mut app, listing.id, serde_json::Value::Array(memories));
+        app.input.set("/forget marker");
+        app.submit_chat(false);
+        assert!(matches!(
+            app.bulk.as_ref(),
+            Some((BulkAction::Forget { .. }, ids)) if ids.len() == 6
+        ));
+
+        wire.respond(
+            &mut app,
+            prompt.id,
+            serde_json::json!({"text":"/forget marker"}),
+        );
+        assert!(app.bulk.is_none());
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("MCP prompt response discarded")));
+        assert!(app.input.expanded().is_empty());
+
+        app.submit_chat(false);
+        let requests = wire.requests();
+        assert!(app.input.expanded().is_empty());
+        assert!(!requests.iter().any(|request| matches!(
+            request.request,
+            Request::ListMemories | Request::DeleteMemory { .. } | Request::SendMessage { .. }
+        )));
+    }
+
+    #[test]
+    fn auto_mcp_prompt_response_cannot_answer_an_open_question_during_forget() {
+        let mut running = topic("t1", TopicStatus::Running);
+        running
+            .attempts
+            .push(attempt("t1", "claude-1", HarnessKind::Claude));
+        let (mut app, wire) = connected(vec![running]);
+        app.current = Some("claude-1".into());
+
+        app.input.set("/mcp:fixture:prompt");
+        app.submit_chat(false);
+        let prompt = wire
+            .requests()
+            .into_iter()
+            .find(|request| matches!(request.request, Request::GetMcpPrompt { .. }))
+            .expect("MCP prompt request should remain pending");
+
+        let memories: Vec<_> = (0..6)
+            .map(|index| {
+                serde_json::json!({
+                    "id": format!("fixture-{index}"),
+                    "text": "marker note",
+                    "scope": "global",
+                    "author": "user",
+                    "session_id": null,
+                    "enabled": true,
+                    "created_at": "",
+                    "updated_at": "",
+                    "last_used": null,
+                })
+            })
+            .collect();
+        app.input.set("/forget marker");
+        app.submit_chat(false);
+        let listing = wire
+            .requests()
+            .into_iter()
+            .find(|request| matches!(request.request, Request::ListMemories))
+            .expect("/forget should list synthetic memories");
+        wire.respond(&mut app, listing.id, serde_json::Value::Array(memories));
+        app.input.set("/forget marker");
+        app.submit_chat(false);
+        assert!(matches!(
+            app.bulk.as_ref(),
+            Some((BulkAction::Forget { .. }, ids)) if ids.len() == 6
+        ));
+
+        app.on_event(Event::UserQuestion {
+            topic_id: Some("t1".into()),
+            attempt_id: Some("claude-1".into()),
+            question_id: "q1".into(),
+            session_id: "claude-1".into(),
+            question: "Which file?".into(),
+            options: vec![],
+            questions: vec![],
+            user_only: true,
+        });
+        wire.respond(
+            &mut app,
+            prompt.id,
+            serde_json::json!({"text":"answer from MCP"}),
+        );
+
+        assert!(app.bulk.is_none());
+        assert_eq!(app.questions.len(), 1);
+        assert!(app.input.expanded().is_empty());
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("MCP prompt response discarded")));
+        let requests = wire.requests();
+        assert!(!requests.iter().any(|request| matches!(
+            request.request,
+            Request::AnswerQuestion { .. }
+                | Request::DeleteMemory { .. }
+                | Request::SendMessage { .. }
+        )));
     }
 
     #[test]
