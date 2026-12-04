@@ -294,6 +294,7 @@ pub fn documented_shape() -> Config {
     p.routing_models.push(s("m"));
     p.routing_fast_models.push(s("m"));
     p.routing_strong_models.push(s("m"));
+    p.routing_retention_days = Some(30);
     p.prices.insert(
         s("*"),
         ModelPrice {
@@ -635,6 +636,20 @@ impl Config {
         Ok(())
     }
 
+    fn validate_routing_retention(&self) -> Result<()> {
+        let validate = |key: &str, provider: &ProviderCfg| -> Result<()> {
+            if provider.routing_retention_days == Some(0) {
+                anyhow::bail!("{key}.routing_retention_days must be positive when set");
+            }
+            Ok(())
+        };
+        validate("provider", &self.provider)?;
+        for (name, provider) in &self.providers {
+            validate(&format!("providers.{name}"), provider)?;
+        }
+        Ok(())
+    }
+
     pub(crate) fn provider_cfg_ref(&self, name: Option<&str>) -> Result<&ProviderCfg> {
         match name.filter(|n| !n.is_empty() && *n != DEFAULT_PROVIDER) {
             None => Ok(&self.provider),
@@ -920,6 +935,56 @@ pub const CHOICES: &[(&str, &[&str])] = &[
     ("tui.language", &["auto", "en", "th"]),
 ];
 
+fn is_regional_ui_language(value: &str) -> bool {
+    let valid_suffix = |suffix: &str| {
+        !suffix.is_empty()
+            && suffix.split('-').all(|part| {
+                !part.is_empty()
+                    && part
+                        .chars()
+                        .all(|character| character.is_ascii_alphanumeric())
+            })
+    };
+    let value = value.trim();
+    let (locale, modifier) = match value.split_once('@') {
+        Some((locale, modifier)) if !modifier.is_empty() && !modifier.contains('@') => {
+            (locale, Some(modifier))
+        }
+        Some(_) => return false,
+        None => (value, None),
+    };
+    if modifier.is_some_and(|modifier| !valid_suffix(modifier)) {
+        return false;
+    }
+    let (locale, codeset) = match locale.split_once('.') {
+        Some((locale, codeset)) if !codeset.is_empty() => (locale, Some(codeset)),
+        Some(_) => return false,
+        None => (locale, None),
+    };
+    if codeset.is_some_and(|codeset| !valid_suffix(codeset)) {
+        return false;
+    }
+    let parts: Vec<_> = locale
+        .split(|character| character == '-' || character == '_')
+        .collect();
+    let has_locale_suffix = parts.len() > 1;
+    let locale_suffix_valid = !has_locale_suffix
+        || parts[1..].iter().all(|part| {
+            !part.is_empty()
+                && part
+                    .chars()
+                    .all(|character| character.is_ascii_alphanumeric())
+        });
+    let language = parts
+        .first()
+        .copied()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    (has_locale_suffix || codeset.is_some() || modifier.is_some())
+        && locale_suffix_valid
+        && matches!(language.as_str(), "en" | "th")
+}
+
 /// SPEC §13's settings table is the one description of every key; the
 /// daemon serves it to clients (`GetSettings.docs`).
 const SPEC: &str = include_str!("../../../SPEC.md");
@@ -1017,6 +1082,7 @@ pub const SETTABLE: &[&str] = &[
     "provider.routing_strong_models",
     "provider.routing_complex_chars",
     "provider.routing_window_days",
+    "provider.routing_retention_days",
     "provider.routing_min_samples",
     "provider.routing_quality_bar",
     "provider.stall_notice_secs",
@@ -1384,6 +1450,9 @@ pub struct ProviderCfg {
     /// Recent observation window shared by call and role routing.
     #[serde(default = "default_routing_window_days")]
     pub routing_window_days: u32,
+    /// Optional receipt retention for `formless gc`; unset keeps all receipts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_retention_days: Option<u32>,
     /// Completed eligible calls required by main-model routing's quality gate.
     #[serde(default = "default_task_min_samples")]
     pub routing_min_samples: i64,
@@ -1520,6 +1589,7 @@ impl Default for ProviderCfg {
             routing_strong_models: Vec::new(),
             routing_complex_chars: default_routing_complex_chars(),
             routing_window_days: default_routing_window_days(),
+            routing_retention_days: None,
             routing_min_samples: default_task_min_samples(),
             routing_quality_bar: default_task_quality_bar(),
             auth: AuthCfg::default(),
@@ -2183,7 +2253,8 @@ pub struct TuiCfg {
     /// What the TUI opens on launch: "last" (the most recently active
     /// Session), "new" (a fresh one) or "picker" (the Sessions view).
     pub on_start: String,
-    /// UI language: "auto" (the system locale), "en" or "th".
+    /// UI language: "auto" (the system locale), "en" or "th"; locale
+    /// variants such as "th-TH" and "th_TH.UTF-8" are accepted too.
     pub language: String,
     /// Spinners and other moving indicators; false (or the
     /// `REDUCED_MOTION` / `FORMLESS_REDUCED_MOTION` env var) shows static
@@ -2534,6 +2605,7 @@ impl Config {
             cfg.naming.auto_download && !cfg.naming.auto_download_migration_done;
         cfg.naming.migrate_auto_download();
         cfg.apply_env()?;
+        cfg.validate_routing_retention()?;
         Ok((cfg, unmarked_auto_download))
     }
     /// The config file alone, without `FORMLESS_*` environment overrides.
@@ -2566,6 +2638,7 @@ impl Config {
         let mut cfg: Self =
             toml::from_str(&text).with_context(|| format!("parse {}", file.display()))?;
         let migrated = cfg.naming.migrate_auto_download();
+        cfg.validate_routing_retention()?;
         Ok((cfg, migrated))
     }
 
@@ -2589,7 +2662,10 @@ impl Config {
             );
         }
         if let Some((_, allowed)) = CHOICES.iter().find(|(k, _)| *k == key) {
-            let ok = value.is_null() || value.as_str().is_some_and(|v| allowed.contains(&v));
+            let ok = value.is_null()
+                || value.as_str().is_some_and(|v| {
+                    allowed.contains(&v) || (key == "tui.language" && is_regional_ui_language(v))
+                });
             if !ok {
                 anyhow::bail!("'{key}' must be one of: {}", allowed.join(", "));
             }
@@ -2616,6 +2692,7 @@ impl Config {
         if key == "naming.auto_download" {
             next.naming.auto_download_migration_done = true;
         }
+        next.validate_routing_retention()?;
         // A typo'd key would be dropped silently: make sure it took.
         if !value.is_null() {
             let mut check = toml::Value::try_from(&next)?;
@@ -2684,6 +2761,7 @@ impl Config {
     }
 
     fn save_inner(&self, paths: &Paths, discard_setup_draft: bool) -> Result<()> {
+        self.validate_routing_retention()?;
         self.validate_model_aliases()?;
         let file = paths.config_file();
         if let Some(parent) = file.parent() {
@@ -3961,5 +4039,29 @@ mod model_alias_tests {
         let _ = std::fs::remove_dir_all(root);
         assert!(result.is_err());
         assert!(!config_was_written);
+    }
+}
+
+#[cfg(test)]
+mod routing_retention_config_tests {
+    use super::*;
+
+    #[test]
+    fn retention_days_must_be_positive_when_loaded_or_set() {
+        let mut cfg = Config::default();
+        assert!(cfg
+            .set_key("provider.routing_retention_days", serde_json::json!(0))
+            .is_err());
+        assert_eq!(cfg.provider.routing_retention_days, None);
+        cfg.set_key("provider.routing_retention_days", serde_json::json!(7))
+            .unwrap();
+        assert_eq!(cfg.provider.routing_retention_days, Some(7));
+
+        for text in [
+            "provider.routing_retention_days = 0",
+            "[providers.worker]\nrouting_retention_days = 0",
+        ] {
+            assert!(Config::load_from_text(text, std::path::Path::new("config.toml")).is_err());
+        }
     }
 }
