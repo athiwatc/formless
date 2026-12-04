@@ -17,7 +17,9 @@ fn paused_reason_restores_once_and_preserves_resume_guidance() {
     assert_eq!(lines.len(), 1);
     assert!(lines[0].contains("Run paused: stuck: repeated daemon correction"));
     assert!(lines[0].contains("revise arguments or switch model then Resume"));
-    assert!(lines[0].contains("Resume this Session in the TUI or web"));
+    assert!(lines[0].contains(
+        "Resume this Session by pressing Enter on an empty line in plain mode, or in the TUI/web"
+    ));
     assert!(state.snapshot(0, &value, false).is_empty());
 }
 
