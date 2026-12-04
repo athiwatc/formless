@@ -5162,7 +5162,13 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   Human-readable file labels escape terminal controls and directional formatting;
   JSON retains the original metadata path strings.
   Plain mode uses the current Session working directory and preserves built-in
-  precedence, including its `/exit` and `/switch` aliases. Expanded bodies are
+  precedence, including its `/exit` and `/switch` aliases. It also handles
+  `/retry [--model X]`, `/limit N|off`, `/good [comment]`, `/bad [comment]`,
+  `/unrate` and list-only `/queue`; `/help` lists these controls. An empty line
+  resumes a paused or interrupted Run. When forecast confirmation is required,
+  plain `/retry` and empty-line resume show the estimate and dispatch only after
+  an explicit `y` or `yes`; other responses cancel. `/good` and `/bad` rate the
+  Session's latest Run. Expanded bodies are
   sent as literal message text and never redispatched as slash commands; `//`
   remains the raw slash-text escape. Invalid-template invocations report the
   current filename and reason even after a diagnostic note was dismissed.
@@ -5465,7 +5471,8 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   command groups, the most-used command descriptions, help, and the
   plan, queue, recap, step-mode and paused-Run blocks; on the web also
   the composer, its buttons and the run banners.
-- `tui.language` (`auto`, `en`, `th`) chooses it; `auto` follows the
+- `tui.language` (`auto`, `en`, `th`, or an `en`/`th` locale such as
+  `th-TH` or `th_TH.UTF-8`) chooses it; `auto` follows the
   system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`) in the TUI and the
   browser's language on the web. Message times use the language's day
   and month names (`3 มี.ค. 14:02`), the web formats dates and numbers
@@ -5911,11 +5918,14 @@ previous headless Run's Session.
   picks what is printed:
   - `text` (default): the answer streams, progress on stderr;
   - `final`: only the last answer, on stdout when the Run ends, with
-    progress on stderr only when it's a terminal;
+    ordinary progress on stderr only when it's a terminal;
   - `json`: one `{session_id, status, answer, result, error}` object at the end;
     `answer` retains its text form. `result` carries the validated JSON value
     on a successful schema Run and is null otherwise;
   - `jsonl-events`: every event, one per line; `--json` is the same for a Run.
+  Text and final modes write provider retry reason, wait, attempt and Ctrl-C
+  guidance to stderr unless `--quiet`; final retains this retry-only notice
+  when stderr is redirected. JSON output and JSON event output are unchanged.
   - With `--estimate`, `text` prints the human forecast and `json` prints one
     forecast object. `--json` is an alias for the forecast object in this
     mode. `final` and `jsonl-events` are usage errors for estimates.
@@ -6347,7 +6357,11 @@ platform APIs leave the feature inactive and do not retry automatically.
     client made up. Settings reports notifications as on only after the
     room acknowledges the subscription; a refusal explains the reason,
     including a full device list, invalid subscription, or push not being
-    configured on the relay.
+    configured on the relay. At the ten-device limit, a request without a
+    safely identified previous subscription is refused without evicting any
+    entry. Settings explains that the subscription was not added, no other
+    device was removed, and—if this is a rotation—the previous subscription
+    could not be identified for safe replacement.
   - When an approval or `ask_user` question starts waiting, the daemon
     sends the relay `{"relay":"push"}` immediately, then coalesces further
     attention during the 30-second gap into one trailing push when the gap
@@ -6358,6 +6372,13 @@ platform APIs leave the feature inactive and do not retry automatically.
     opt-in with the relay's VAPID key and re-registers it after the current
     authenticated relay handshake; it never asks permission again. The room
     replaces the previous endpoint during rotation, even at the device cap.
+    After `push_subscribed`, the app records the acknowledged endpoint in the
+    origin's service-worker storage while push remains opted in. If a browser
+    supplies a new subscription without the old one, this same-device lineage
+    identifies the prior endpoint for replacement; reconnect also uses it if
+    the event was not processed before the app opened. The lineage is cleared
+    on opt-out or Forget. If no acknowledged lineage is available, the client
+    does not guess an endpoint or remove another device.
     If no app window is open, the service worker retains the pending rotation
     until the next authenticated app connection. A failed VAPID-key lookup
     leaves the old subscription intact and retries the pending rotation on a
@@ -6576,7 +6597,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `tui.multi_pane` | false | Persistent multi-pane layout on wide terminals (§10.5) |
 | `tui.timestamps` | true | Message times (`now`, `2m`, `3h`, `Tue 14:02`) on chat headers and a separator when the date changes; `/timestamps` toggles it (§10.2) |
 | `tui.animations` | true | Moving indicators in the TUI and web. False shows a static TUI `●` and a steady cursor, and reduces web motion like the OS preference. Live changes apply on the next TUI frame and web settings refresh; re-enabling restores the terminal's default cursor and web motion unless an environment/OS preference still requests reduced motion. `REDUCED_MOTION` / `FORMLESS_REDUCED_MOTION` set to anything but empty, `0`, `false`, `no` or `off` force reduced motion in the TUI (§10.2). |
-| `tui.language` | auto | UI language: `auto` (the system locale: `LC_ALL`, `LC_MESSAGES`, `LANG`), `en` or `th`; the web follows it, else the browser's language (§10.8) |
+| `tui.language` | auto | UI language: `auto` (the system locale: `LC_ALL`, `LC_MESSAGES`, `LANG`), `en` or `th` (locale variants such as `th-TH` and `th_TH.UTF-8` are accepted); the web follows it, else the browser's language (§10.8) |
 | `tui.hyperlinks` | auto | Clickable OSC 8 links for URLs in the TUI chat: `on`, `off`, or `auto` (on except Terminal.app and the Linux console) (§10.2) |
 | `tui.theme` | auto | `dark` (pinned colours), `light` (deeper hues for white backgrounds), `high-contrast` (bright variants), `colorblind` (Okabe–Ito-derived sky blue/orange differences with yellow warnings and explicit status words), or `auto` (light when `COLORFGBG` reports a light background, else when the terminal answers an OSC 11 background query within 150 ms; dark otherwise). Every text colour of `dark` and `light` has at least 4.5:1 contrast on its background; a `[tui.colors]` override below that is used but noted at start, and a named override goes through the theme like any other colour (§10.6) |
 | `tui.colors` | {} | Per-role colour overrides: `user`, `assistant`, `tool`, `note`, `error`, `accent` → a name (`light-cyan`) or `#rrggbb` (§10.6) |
