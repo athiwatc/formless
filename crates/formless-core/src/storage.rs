@@ -1,11 +1,12 @@
 use anyhow::{anyhow, Context, Result};
+use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use formless_protocol::{
-    MessageInfo, ModuleInfo, PromptProposalInfo, SearchHit, SessionInfo, SubagentInfo,
-    TemplateInfo, ToolInfo, ToolMetricsInfo, ToolSummary, ToolVersionInfo, TopicAttemptInfo,
-    TopicFeatureInfo, TopicInfo,
+    MessageInfo, ModuleInfo, PromptProposalInfo, SearchHit, SessionInfo, SessionListPage,
+    SubagentInfo, TemplateInfo, ToolInfo, ToolMetricsInfo, ToolSummary, ToolVersionInfo,
+    TopicAttemptInfo, TopicFeatureInfo, TopicInfo,
 };
 use formless_runtime::Capabilities;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -836,6 +837,53 @@ fn multi_term_snippet(
 /// Name of a Session nobody has named yet; auto-naming replaces it.
 pub const DEFAULT_SESSION_NAME: &str = "Untitled";
 
+const SESSION_LIST_PAGE_DEFAULT: usize = 200;
+const SESSION_LIST_PAGE_MAX: usize = 200;
+const SESSION_LIST_CURSOR_PREFIX: &str = "sessions:v1:";
+
+#[derive(serde::Deserialize, serde::Serialize)]
+struct SessionListCursor {
+    archived: i64,
+    pinned: i64,
+    updated_at: String,
+    id: String,
+}
+
+impl SessionListCursor {
+    fn encode(session: &SessionInfo) -> String {
+        let cursor = Self {
+            archived: session.archived as i64,
+            pinned: session.pinned as i64,
+            updated_at: session.updated_at.clone(),
+            id: session.id.clone(),
+        };
+        let payload = serde_json::to_vec(&cursor).expect("session list cursor serializes");
+        format!(
+            "{SESSION_LIST_CURSOR_PREFIX}{}",
+            URL_SAFE_NO_PAD.encode(payload)
+        )
+    }
+
+    fn decode(cursor: &str) -> Result<Self> {
+        let payload = cursor
+            .strip_prefix(SESSION_LIST_CURSOR_PREFIX)
+            .ok_or_else(|| anyhow!("invalid session list cursor"))?;
+        let payload = URL_SAFE_NO_PAD
+            .decode(payload)
+            .map_err(|_| anyhow!("invalid session list cursor"))?;
+        let cursor: Self =
+            serde_json::from_slice(&payload).map_err(|_| anyhow!("invalid session list cursor"))?;
+        if !matches!(cursor.archived, 0 | 1)
+            || !matches!(cursor.pinned, 0 | 1)
+            || cursor.updated_at.is_empty()
+            || cursor.id.is_empty()
+        {
+            return Err(anyhow!("invalid session list cursor"));
+        }
+        Ok(cursor)
+    }
+}
+
 const SCHEMA_V1: &str = "
 CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY, name TEXT NOT NULL,
@@ -1276,7 +1324,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 85;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1584,7 +1632,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 83] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -1957,6 +2005,14 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, |c| {
+        c.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_sessions_catalog_order
+             ON sessions(archived, pinned DESC, updated_at DESC, id)
+             WHERE deleted_at IS NULL;",
+        )?;
+        Ok(())
+    }),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -2503,6 +2559,91 @@ impl Store {
             .query_map([], Self::row_session)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(rows)
+    }
+
+    pub fn list_sessions_page(
+        &self,
+        limit: Option<usize>,
+        cursor: Option<&str>,
+        query: Option<&str>,
+        archived: Option<bool>,
+    ) -> Result<SessionListPage> {
+        let limit = limit
+            .unwrap_or(SESSION_LIST_PAGE_DEFAULT)
+            .clamp(1, SESSION_LIST_PAGE_MAX);
+        let mut conditions = vec!["s.deleted_at IS NULL".to_string()];
+        let mut filter_params = Vec::new();
+        if let Some(archived) = archived {
+            filter_params.push(rusqlite::types::Value::Integer(archived as i64));
+            conditions.push(format!("s.archived = ?{}", filter_params.len()));
+        }
+        let query = query.map(str::trim).filter(|query| !query.is_empty());
+        if let Some(query) = query {
+            filter_params.push(rusqlite::types::Value::Text(query.to_lowercase()));
+            let parameter = filter_params.len();
+            conditions.push(format!(
+                "(instr(lower(s.name), ?{parameter}) > 0 OR instr(lower(COALESCE(s.preview, '')), ?{parameter}) > 0)"
+            ));
+        }
+        let filters = conditions.join(" AND ");
+        let count_sql = format!("SELECT COUNT(*) FROM sessions s WHERE {filters}");
+        let total =
+            self.conn
+                .query_row(&count_sql, params_from_iter(filter_params.iter()), |row| {
+                    row.get(0)
+                })?;
+
+        let mut conditions = vec![filters];
+        let mut page_params = filter_params;
+        if let Some(cursor) = cursor {
+            let cursor = SessionListCursor::decode(cursor)?;
+            let archived_param = page_params.len() + 1;
+            page_params.push(rusqlite::types::Value::Integer(cursor.archived));
+            let pinned_param = page_params.len() + 1;
+            page_params.push(rusqlite::types::Value::Integer(cursor.pinned));
+            let updated_at_param = page_params.len() + 1;
+            page_params.push(rusqlite::types::Value::Text(cursor.updated_at));
+            let id_param = page_params.len() + 1;
+            page_params.push(rusqlite::types::Value::Text(cursor.id));
+            conditions.push(format!(
+                "(s.archived > ?{archived_param} OR \
+                 (s.archived = ?{archived_param} AND s.pinned < ?{pinned_param}) OR \
+                 (s.archived = ?{archived_param} AND s.pinned = ?{pinned_param} AND s.updated_at < ?{updated_at_param}) OR \
+                 (s.archived = ?{archived_param} AND s.pinned = ?{pinned_param} AND s.updated_at = ?{updated_at_param} AND s.id > ?{id_param}))"
+            ));
+        }
+        let limit_param = page_params.len() + 1;
+        page_params.push(rusqlite::types::Value::Integer((limit + 1) as i64));
+        let sql = format!(
+            "SELECT {SESSION_SUMMARY} FROM sessions s WHERE {} \
+             ORDER BY s.archived, s.pinned DESC, s.updated_at DESC, s.id LIMIT ?{limit_param}",
+            conditions.join(" AND ")
+        );
+        let mut stmt = self.conn.prepare(&sql)?;
+        let mut sessions = stmt
+            .query_map(params_from_iter(page_params.iter()), Self::row_session)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let next_cursor = if sessions.len() > limit {
+            sessions.pop();
+            sessions.last().map(SessionListCursor::encode)
+        } else {
+            None
+        };
+        Ok(SessionListPage {
+            sessions,
+            total,
+            next_cursor,
+        })
+    }
+
+    pub fn session_count(&self) -> Result<i64> {
+        self.conn
+            .query_row(
+                "SELECT COUNT(*) FROM sessions WHERE deleted_at IS NULL",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(Into::into)
     }
 
     pub fn get_session(&self, id: &str) -> Result<Option<SessionInfo>> {
