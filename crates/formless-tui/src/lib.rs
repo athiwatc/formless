@@ -115,6 +115,8 @@ impl MotionCursor {
 }
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const FORGET_TYPED_CONFIRM_THRESHOLD: usize = 5;
+const FORGET_ARM_TTL: Duration = Duration::from_secs(30);
 
 /// Multi-pane layout is active only when persisted on and wide enough.
 pub(crate) fn pane_layout(multi_pane: bool, width: u16) -> bool {
@@ -434,7 +436,11 @@ enum Pending {
     ListJobs,
     JobRuns,
     SkillPreview,
-    Forget,
+    Forget {
+        query: String,
+        generation: u64,
+        session_id: Option<String>,
+    },
     ListAudit,
     DescriptionReviews {
         show: bool,
@@ -632,13 +638,23 @@ fn drafts_file(paths: &Paths) -> std::path::PathBuf {
     paths.data_dir.join("tui-drafts.json")
 }
 
-/// A bulk action on marked Sessions that needs typed input first.
+/// A TUI bulk action that needs typed input first.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum BulkAction {
     /// The user must type `delete` to confirm.
     Delete,
+    /// The user must type `delete` to confirm memory deletion.
+    Forget { expires_at: Instant },
     /// The input is tags to add.
     Tag,
+}
+
+#[derive(Debug, Clone)]
+struct ForgetArm {
+    query: String,
+    memory_ids: Vec<String>,
+    session_id: Option<String>,
+    expires_at: Instant,
 }
 
 /// What a mouse click can hit.
@@ -2092,12 +2108,10 @@ struct App {
     approval_summaries: HashMap<String, String>,
     /// Batch positions of held calls, by approval id (SPEC §5.2) …
     approval_batches: HashMap<String, ApprovalBatch>,
-    /// `/forget`: the query whose matches were just listed (the same
-    /// command again deletes them), the current query, and whether this
-    /// answer deletes.
-    forget_arm: Option<String>,
-    forget_query: String,
-    forget_confirm: bool,
+    /// The exact memory ids listed by `/forget`, pending until confirmation,
+    /// expiry, or another command, chat message, or Session switch.
+    forget_arm: Option<ForgetArm>,
+    forget_generation: u64,
     /// Path scopes an approval offers, each with the one picked (0 = the
     /// path itself), by approval id (SPEC §10.3).
     approval_scopes: HashMap<String, Vec<(PathOption, usize)>>,
@@ -2402,8 +2416,7 @@ impl App {
             approval_scopes: HashMap::new(),
             scope_focus: HashMap::new(),
             forget_arm: None,
-            forget_query: String::new(),
-            forget_confirm: false,
+            forget_generation: 0,
             grants_family: None,
             broad_arm: None,
             batch_answers: HashMap::new(),
@@ -2713,6 +2726,7 @@ impl App {
         self.reconnect_read_failed(id);
         if self.current.as_deref() == Some(session_id.as_str()) {
             self.cancel_rename();
+            self.invalidate_forget();
             // Do not move an old Session's retained input into another Session.
             self.stash_current_draft(&session_id);
             self.current = None;
@@ -4684,22 +4698,25 @@ impl App {
                                 styled: Vec::new(),
                             });
                         }
-                        Pending::Forget => {
+                        Pending::Forget {
+                            query,
+                            generation,
+                            session_id,
+                        } => {
+                            if generation != self.forget_generation
+                                || session_id.as_deref() != self.current.as_deref()
+                            {
+                                continue;
+                            }
                             let list: Vec<MemoryInfo> =
                                 serde_json::from_value(result).unwrap_or_default();
-                            let q = self.forget_query.to_lowercase();
+                            let q = query.to_lowercase();
                             let hits: Vec<MemoryInfo> = list
                                 .into_iter()
                                 .filter(|m| m.text.to_lowercase().contains(&q))
                                 .collect();
                             if hits.is_empty() {
-                                self.notes
-                                    .push(format!("no memory mentions \"{}\"", self.forget_query));
-                            } else if self.forget_confirm {
-                                for m in &hits {
-                                    self.fire(Request::DeleteMemory { id: m.id.clone() });
-                                }
-                                self.notes.push(format!("forgot {} memories", hits.len()));
+                                self.notes.push(format!("no memory mentions \"{query}\""));
                             } else {
                                 for m in &hits {
                                     self.notes.push(format!(
@@ -4709,11 +4726,16 @@ impl App {
                                     ));
                                 }
                                 self.notes.push(format!(
-                                    "/forget {} again deletes these {}",
-                                    self.forget_query,
-                                    hits.len()
+                                "/forget {query} again within {} seconds confirms these {}; other commands, chat messages, or a Session switch cancel",
+                                    FORGET_ARM_TTL.as_secs(),
+                                    hits.len(),
                                 ));
-                                self.forget_arm = Some(self.forget_query.clone());
+                                self.forget_arm = Some(ForgetArm {
+                                    query,
+                                    memory_ids: hits.into_iter().map(|memory| memory.id).collect(),
+                                    session_id,
+                                    expires_at: Instant::now() + FORGET_ARM_TTL,
+                                });
                             }
                         }
                         Pending::JobRuns => {
@@ -4809,6 +4831,9 @@ impl App {
                             }
                         }
                         Pending::SendMcpPrompt => {
+                            if self.cancel_pending_bulk_for_mcp_prompt() {
+                                continue;
+                            }
                             let text = result["text"].as_str().unwrap_or_default().to_string();
                             if text.trim().is_empty() {
                                 self.notes.push("the prompt came back empty".into());
@@ -5070,6 +5095,9 @@ impl App {
                             }
                         }
                         Pending::GetMcpPrompt => {
+                            if self.cancel_pending_bulk_for_mcp_prompt() {
+                                continue;
+                            }
                             self.input.set(result["text"].as_str().unwrap_or_default());
                             self.notes
                                 .push("prompt loaded into the input; edit it, then Enter".into());
@@ -5980,6 +6008,7 @@ impl App {
         self.cancel_rename();
         self.vim_input.reset();
         if self.current.as_deref() != Some(&id) {
+            self.invalidate_forget();
             if self
                 .tour
                 .as_ref()
@@ -7158,6 +7187,7 @@ impl App {
                 self.restore_session_selection(selected.as_deref());
                 if self.is_current(&id) {
                     self.stash_current_draft(&id);
+                    self.invalidate_forget();
                     self.current = None;
                     self.input.invalidate_history();
                     self.messages.clear();
@@ -7400,8 +7430,17 @@ impl App {
             return;
         }
         let text = self.input.expanded();
-        if !text.trim().is_empty()
-            && (!text.starts_with('/') || self.input.is_literal())
+        let has_input = !text.trim().is_empty();
+        let is_slash_command =
+            !self.input.is_literal() && self.editing_id.is_none() && text.trim().starts_with('/');
+        let is_forget_confirmation =
+            matches!(self.bulk.as_ref(), Some((BulkAction::Forget { .. }, _)));
+        if has_input && !is_slash_command && !is_forget_confirmation {
+            self.invalidate_forget();
+        }
+        if has_input
+            && !is_slash_command
+            && !is_forget_confirmation
             && !self.running()
             && self.current.is_some()
             && Config::load(&self.paths).is_ok_and(|c| c.limits.forecast_confirm_usd.is_some())
@@ -8059,7 +8098,39 @@ impl App {
         self.open_view(VIEW_ORDER[next]);
     }
 
+    fn invalidate_forget(&mut self) {
+        self.forget_generation = self.forget_generation.wrapping_add(1);
+        self.forget_arm = None;
+        if matches!(self.bulk.as_ref(), Some((BulkAction::Forget { .. }, _))) {
+            self.bulk = None;
+        }
+    }
+
+    fn cancel_pending_bulk_for_mcp_prompt(&mut self) -> bool {
+        if self.bulk.take().is_some() {
+            self.notes
+                .push("pending bulk action canceled; MCP prompt response discarded".into());
+            true
+        } else {
+            false
+        }
+    }
+
     fn slash(&mut self, cmd: &str) {
+        let forget_query = cmd.strip_prefix("forget ").map(str::trim);
+        if cmd == "forget" || forget_query.is_some() {
+            self.forget_generation = self.forget_generation.wrapping_add(1);
+            let query = forget_query.unwrap_or_default();
+            if !self.forget_arm.as_ref().is_some_and(|arm| {
+                arm.query == query
+                    && arm.session_id.as_deref() == self.current.as_deref()
+                    && Instant::now() < arm.expires_at
+            }) {
+                self.forget_arm = None;
+            }
+        } else {
+            self.invalidate_forget();
+        }
         match cmd {
             "editor"=>self.begin_external_edit(),
             "new" => self.request(
@@ -8374,11 +8445,17 @@ impl App {
                 let query = cmd["forget".len()..].trim().to_string();
                 if query.is_empty() {
                     self.notes.push("usage: /forget TEXT (then the same again to delete)".into());
+                } else if let Some(arm) = self.forget_arm.take() {
+                    self.confirm_forget(arm);
                 } else {
-                    let confirm = self.forget_arm.take().is_some_and(|q| q == query);
-                    self.forget_confirm = confirm;
-                    self.forget_query = query;
-                    self.request(Pending::Forget, Request::ListMemories);
+                    self.request(
+                        Pending::Forget {
+                            query,
+                            generation: self.forget_generation,
+                            session_id: self.current.clone(),
+                        },
+                        Request::ListMemories,
+                    );
                 }
             }
             "memory" => self.request(Pending::ListMemories, Request::ListMemories),
@@ -13683,6 +13760,7 @@ fn composer_prompt(app: &App) -> (&'static str, Color) {
             match action {
                 BulkAction::Delete if ids.len() == 1 => "type delete to delete 1 Session › ",
                 BulkAction::Delete => "type delete to delete these Sessions › ",
+                BulkAction::Forget { .. } => "type delete to delete these memories › ",
                 BulkAction::Tag => "tags to add › ",
             },
             Color::Red,
@@ -15845,8 +15923,34 @@ impl App {
         }
     }
 
+    fn confirm_forget(&mut self, arm: ForgetArm) {
+        let count = arm.memory_ids.len();
+        if count > FORGET_TYPED_CONFIRM_THRESHOLD {
+            self.bulk = Some((
+                BulkAction::Forget {
+                    expires_at: arm.expires_at,
+                },
+                arm.memory_ids,
+            ));
+            self.view = View::Chat;
+            self.input.clear();
+            self.notes.push(format!(
+                "Type delete and Enter to delete {count} memories before this confirmation expires (Esc cancels)."
+            ));
+        } else {
+            for id in &arm.memory_ids {
+                self.fire(Request::DeleteMemory { id: id.clone() });
+            }
+            self.notes.push(format!("forgot {count} memories"));
+        }
+    }
+
     /// The typed half of a bulk action.
     fn finish_bulk(&mut self, action: BulkAction, ids: Vec<String>, text: &str) {
+        self.finish_bulk_at(action, ids, text, Instant::now());
+    }
+
+    fn finish_bulk_at(&mut self, action: BulkAction, ids: Vec<String>, text: &str, now: Instant) {
         match action {
             BulkAction::Delete if text.trim() == "delete" => {
                 for id in &ids {
@@ -15856,6 +15960,18 @@ impl App {
                 self.request(Pending::ListSessions, Request::ListSessions);
             }
             BulkAction::Delete => self
+                .notes
+                .push("not deleted (type delete to confirm)".into()),
+            BulkAction::Forget { expires_at } if now >= expires_at => self
+                .notes
+                .push("not deleted (forget confirmation expired; run /forget again)".into()),
+            BulkAction::Forget { .. } if text.trim() == "delete" => {
+                for id in &ids {
+                    self.fire(Request::DeleteMemory { id: id.clone() });
+                }
+                self.notes.push(format!("forgot {} memories", ids.len()));
+            }
+            BulkAction::Forget { .. } => self
                 .notes
                 .push("not deleted (type delete to confirm)".into()),
             BulkAction::Tag => {
@@ -20979,6 +21095,420 @@ mod tests {
         );
     }
 
+    fn memory_fixture(id: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "text": text,
+            "scope": "global",
+            "author": "user",
+            "session_id": null,
+            "enabled": true,
+            "created_at": "",
+            "updated_at": "",
+            "last_used": null,
+        })
+    }
+
+    fn list_memories_request(sent: &std::sync::mpsc::Receiver<String>) -> RequestEnvelope {
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(request.request, Request::ListMemories));
+        request
+    }
+
+    fn respond_with_memories(
+        app: &mut App,
+        reply: &std::sync::mpsc::Sender<ServerMessage>,
+        request: &RequestEnvelope,
+        memories: Vec<serde_json::Value>,
+    ) {
+        reply
+            .send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                result: Some(serde_json::Value::Array(memories)),
+                error: None,
+            })
+            .unwrap();
+        app.drain_daemon();
+    }
+
+    fn reply_with_memories(
+        app: &mut App,
+        sent: &std::sync::mpsc::Receiver<String>,
+        reply: &std::sync::mpsc::Sender<ServerMessage>,
+        memories: Vec<serde_json::Value>,
+    ) -> RequestEnvelope {
+        let request = list_memories_request(sent);
+        respond_with_memories(app, reply, &request, memories);
+        request
+    }
+
+    #[test]
+    fn forget_confirmation_deletes_only_the_originally_listed_ids() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        let listed_memory = memory_fixture("listed", "marker note");
+        app.slash("forget marker");
+        reply_with_memories(&mut app, &sent, &reply, vec![listed_memory.clone()]);
+        let current_memories = [
+            listed_memory,
+            memory_fixture("added-after-listing", "marker note added after listing"),
+        ];
+
+        app.slash("forget marker");
+        let deletion: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let Request::DeleteMemory { id } = deletion.request else {
+            panic!("expected deletion of the originally listed memory");
+        };
+        assert_eq!(id, "listed");
+        assert_eq!(
+            current_memories
+                .iter()
+                .map(|memory| memory["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["listed", "added-after-listing"]
+        );
+        assert!(
+            sent.try_recv().is_err(),
+            "confirmation must not re-list memories"
+        );
+    }
+
+    #[test]
+    fn leading_space_forget_command_confirms_through_submitted_input() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        reply_with_memories(
+            &mut app,
+            &sent,
+            &reply,
+            vec![memory_fixture("listed", "marker note")],
+        );
+        app.input.set(" /forget marker");
+        app.submit_chat(false);
+
+        let deletion: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(deletion.request, Request::DeleteMemory { id } if id == "listed"));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn typed_forget_confirmation_bypasses_run_forecast() {
+        let mut app = test_app();
+        let mut config = Config::default();
+        config.limits.forecast_confirm_usd = Some(0.0);
+        config.save(&app.paths).unwrap();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let memories = (0..6)
+            .map(|index| memory_fixture(&format!("memory-{index}"), "marker note"))
+            .collect();
+
+        app.slash("forget marker");
+        reply_with_memories(&mut app, &sent, &reply, memories);
+        app.slash("forget marker");
+        assert!(matches!(
+            app.bulk.as_ref(),
+            Some((BulkAction::Forget { .. }, _))
+        ));
+
+        app.input.set("delete");
+        app.submit_chat(false);
+
+        let mut deleted = Vec::new();
+        while let Ok(message) = sent.try_recv() {
+            let request: RequestEnvelope = serde_json::from_str(&message).unwrap();
+            assert!(
+                !matches!(&request.request, Request::ForecastRun { .. }),
+                "bulk memory confirmation must not request a Run forecast"
+            );
+            if let Request::DeleteMemory { id } = request.request {
+                deleted.push(id);
+            }
+        }
+        assert_eq!(
+            deleted,
+            (0..6)
+                .map(|index| format!("memory-{index}"))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn an_intervening_command_expires_the_forget_arm() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        reply_with_memories(
+            &mut app,
+            &sent,
+            &reply,
+            vec![memory_fixture("listed", "marker note")],
+        );
+        app.slash("thinking");
+        app.slash("forget marker");
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(request.request, Request::ListMemories));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_late_forget_reply_after_an_intervening_command_is_ignored() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        let request = list_memories_request(&sent);
+        app.slash("thinking");
+        respond_with_memories(
+            &mut app,
+            &reply,
+            &request,
+            vec![memory_fixture("listed", "marker note")],
+        );
+
+        assert!(app.forget_arm.is_none());
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn submitting_chat_cancels_an_armed_forget_confirmation() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        reply_with_memories(
+            &mut app,
+            &sent,
+            &reply,
+            vec![memory_fixture("listed", "marker note")],
+        );
+        app.input.set("ordinary chat message");
+        app.submit_chat(false);
+
+        assert!(app.forget_arm.is_none());
+    }
+
+    #[test]
+    fn a_late_forget_reply_after_chat_submission_is_ignored() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        let request = list_memories_request(&sent);
+        app.input.set("ordinary chat message");
+        app.submit_chat(false);
+        respond_with_memories(
+            &mut app,
+            &reply,
+            &request,
+            vec![memory_fixture("listed", "marker note")],
+        );
+
+        assert!(app.forget_arm.is_none());
+        let submitted: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            submitted.request,
+            Request::SendMessage { content, .. } if content == "ordinary chat message"
+        ));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_expired_forget_arm_does_not_delete() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        reply_with_memories(
+            &mut app,
+            &sent,
+            &reply,
+            vec![memory_fixture("listed", "marker note")],
+        );
+        app.forget_arm.as_mut().unwrap().expires_at = Instant::now() - Duration::from_secs(1);
+        app.slash("forget marker");
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(request.request, Request::ListMemories));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn switching_sessions_expires_the_forget_arm() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        reply_with_memories(
+            &mut app,
+            &sent,
+            &reply,
+            vec![memory_fixture("listed", "marker note")],
+        );
+        app.switch_session("s2".into());
+        while sent.try_recv().is_ok() {}
+        app.slash("forget marker");
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(request.request, Request::ListMemories));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_late_forget_reply_after_a_session_switch_is_ignored() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        let request = list_memories_request(&sent);
+        app.switch_session("s2".into());
+        respond_with_memories(
+            &mut app,
+            &reply,
+            &request,
+            vec![memory_fixture("listed", "marker note")],
+        );
+
+        assert_eq!(app.current.as_deref(), Some("s2"));
+        assert!(app.forget_arm.is_none());
+    }
+
+    #[test]
+    fn switching_sessions_cancels_typed_forget_confirmation() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let memories = (0..6)
+            .map(|index| memory_fixture(&format!("memory-{index}"), "marker note"))
+            .collect();
+
+        app.slash("forget marker");
+        reply_with_memories(&mut app, &sent, &reply, memories);
+        app.slash("forget marker");
+        assert!(matches!(
+            app.bulk.as_ref(),
+            Some((BulkAction::Forget { .. }, _))
+        ));
+
+        app.switch_session("s2".into());
+
+        assert!(app.bulk.is_none());
+    }
+
+    #[test]
+    fn forgetting_more_than_five_memories_requires_typed_confirmation() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let memories = (0..6)
+            .map(|index| memory_fixture(&format!("memory-{index}"), "marker note"))
+            .collect();
+
+        app.slash("forget marker");
+        reply_with_memories(&mut app, &sent, &reply, memories);
+        app.slash("forget marker");
+
+        let Some((BulkAction::Forget { .. }, ids)) = app.bulk.as_ref() else {
+            panic!("larger deletions must use the typed-confirmation path");
+        };
+        assert_eq!(ids.len(), 6);
+        assert!(
+            sent.try_recv().is_err(),
+            "no deletion before typed confirmation"
+        );
+
+        app.input.set("delete");
+        app.submit_chat(false);
+        let mut deleted = Vec::new();
+        while let Ok(message) = sent.try_recv() {
+            let request: RequestEnvelope = serde_json::from_str(&message).unwrap();
+            if let Request::DeleteMemory { id } = request.request {
+                deleted.push(id);
+            }
+        }
+        assert_eq!(
+            deleted,
+            (0..6).map(|i| format!("memory-{i}")).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn typed_forget_confirmation_expires_at_the_original_deadline() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let memories = (0..6)
+            .map(|index| memory_fixture(&format!("memory-{index}"), "marker note"))
+            .collect();
+
+        app.slash("forget marker");
+        reply_with_memories(&mut app, &sent, &reply, memories);
+        let original_deadline = app.forget_arm.as_ref().unwrap().expires_at;
+        assert!(Instant::now() < original_deadline);
+        app.slash("forget marker");
+
+        let Some((BulkAction::Forget { expires_at }, ids)) = app.bulk.take() else {
+            panic!("larger deletions must use the typed-confirmation path");
+        };
+        assert_eq!(expires_at, original_deadline);
+        app.finish_bulk_at(
+            BulkAction::Forget { expires_at },
+            ids,
+            "delete",
+            original_deadline + Duration::from_nanos(1),
+        );
+
+        assert!(
+            sent.try_recv().is_err(),
+            "expired confirmation must not delete"
+        );
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("forget confirmation expired")));
+    }
+
     #[test]
     fn remembering_a_disabled_memory_reports_that_it_remains_off() {
         let notice = memory_remember_notice(&serde_json::json!({
@@ -21207,8 +21737,7 @@ mod tests {
             approval_scopes: HashMap::new(),
             scope_focus: HashMap::new(),
             forget_arm: None,
-            forget_query: String::new(),
-            forget_confirm: false,
+            forget_generation: 0,
             grants_family: None,
             broad_arm: None,
             batch_answers: HashMap::new(),
@@ -33516,6 +34045,52 @@ mod tests {
         app.editing_id = None;
         assert!(app.forecast_input().edit_message_id.is_none());
     }
+
+    #[test]
+    fn forecast_is_requested_for_leading_space_slash_message_edits() {
+        let mut app = test_app();
+        let mut config = Config::default();
+        config.limits.forecast_confirm_usd = Some(0.0);
+        config.save(&app.paths).unwrap();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.editing_id = Some("message-1".into());
+        app.input.set(" /memory");
+
+        app.submit_chat(false);
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let Request::ForecastRun {
+            input,
+            for_send: true,
+        } = request.request
+        else {
+            panic!("slash-prefixed edit should be forecast before dispatch");
+        };
+        assert_eq!(input.edit_message_id.as_deref(), Some("message-1"));
+        assert_eq!(input.draft, "/memory");
+        assert_eq!(app.input.expanded(), " /memory");
+        assert_eq!(app.editing_id.as_deref(), Some("message-1"));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn forecast_is_skipped_for_actual_leading_space_slash_commands() {
+        let mut app = test_app();
+        let mut config = Config::default();
+        config.limits.forecast_confirm_usd = Some(0.0);
+        config.save(&app.paths).unwrap();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.input.set(" /memory");
+
+        app.submit_chat(false);
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(request.request, Request::ListMemories));
+        assert!(sent.try_recv().is_err());
+    }
+
     #[test]
     fn later_control_preparation_rejects_old_response_with_unchanged_composer() {
         let mut app = test_app();
