@@ -2,6 +2,7 @@
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
+use unicode_segmentation::UnicodeSegmentation;
 
 use crate::main_topic_suggestions::{self, PROPOSE_TOPIC, READ_TOPIC_CONTEXT};
 use crate::storage::{RegistryToolSummary, Store};
@@ -905,10 +906,101 @@ fn tokens(s: &str) -> Vec<String> {
         .collect()
 }
 
+fn is_spaceless_script(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0E00..=0x0E7F // Thai
+            | 0x0E80..=0x0EFF // Lao
+            | 0x1000..=0x109F // Myanmar
+            | 0x1780..=0x17FF // Khmer
+            | 0x1100..=0x11FF // Hangul Jamo
+            | 0x3040..=0x30FF // Hiragana and Katakana
+            | 0x31F0..=0x31FF // Katakana extensions
+            | 0x3130..=0x318F // Hangul compatibility Jamo
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xA960..=0xA97F // Hangul Jamo Extended-A
+            | 0xAC00..=0xD7FF // Hangul syllables and Extended-B
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFF65..=0xFF9F // Halfwidth Katakana
+            | 0x20000..=0x323AF // CJK Unified Ideographs extensions
+    )
+}
+
+fn bm25_tokens(s: &str) -> Vec<String> {
+    bm25_tokens_with_script_unigrams(s, false)
+}
+
+fn bm25_tokens_with_script_unigrams(s: &str, include_script_unigrams: bool) -> Vec<String> {
+    fn append_script_terms(
+        tokens: &mut Vec<String>,
+        run: &mut Vec<&str>,
+        include_script_unigrams: bool,
+        whole_token: &str,
+    ) {
+        if include_script_unigrams {
+            for grapheme in run.iter().copied() {
+                if grapheme != whole_token {
+                    tokens.push(grapheme.to_string());
+                }
+            }
+        }
+        for pair in run.windows(2) {
+            let term = format!("{}{}", pair[0], pair[1]);
+            if term != whole_token {
+                tokens.push(term);
+            }
+        }
+        run.clear();
+    }
+
+    fn append_word(tokens: &mut Vec<String>, word: &mut String, include_script_unigrams: bool) {
+        if word.is_empty() {
+            return;
+        }
+
+        let token = word.to_lowercase();
+        tokens.push(token.clone());
+        let mut run = Vec::new();
+        for grapheme in UnicodeSegmentation::graphemes(token.as_str(), true) {
+            if grapheme.chars().any(is_spaceless_script) {
+                run.push(grapheme);
+            } else {
+                append_script_terms(tokens, &mut run, include_script_unigrams, &token);
+            }
+        }
+        append_script_terms(tokens, &mut run, include_script_unigrams, &token);
+        word.clear();
+    }
+
+    let mut out = Vec::new();
+    let mut word = String::new();
+    for grapheme in UnicodeSegmentation::graphemes(s, true) {
+        if grapheme.chars().any(char::is_alphanumeric) {
+            word.push_str(grapheme);
+        } else {
+            append_word(&mut out, &mut word, include_script_unigrams);
+        }
+    }
+    append_word(&mut out, &mut word, include_script_unigrams);
+    out
+}
+
+fn is_single_script_grapheme(s: &str) -> bool {
+    let mut graphemes = UnicodeSegmentation::graphemes(s, true);
+    let Some(grapheme) = graphemes.next() else {
+        return false;
+    };
+    grapheme.chars().any(is_spaceless_script) && graphemes.next().is_none()
+}
+
 /// Loose word match: equal, or one is a prefix of the other (both at least
 /// 3 chars), so "files" finds "file" and "parse" finds "parser".
 fn word_match(a: &str, b: &str) -> bool {
-    a == b || (a.len() >= 3 && b.len() >= 3 && (a.starts_with(b) || b.starts_with(a)))
+    a == b
+        || (a.chars().count() >= 3
+            && b.chars().count() >= 3
+            && (a.starts_with(b) || b.starts_with(a)))
 }
 
 /// What a Tool's code depends on: the Tools it calls (`tools.call("x")`,
@@ -1057,11 +1149,20 @@ const SYNONYMS: &[&[&str]] = &[
 /// Lowercase, split, and strip common English suffixes so "files",
 /// "filed" and "filing" meet "file".
 fn stems(s: &str) -> Vec<String> {
-    tokens(s)
+    stems_with_script_unigrams(s, false)
+}
+
+fn stems_with_script_unigrams(s: &str, include_script_unigrams: bool) -> Vec<String> {
+    let tokens = if include_script_unigrams {
+        bm25_tokens_with_script_unigrams(s, true)
+    } else {
+        bm25_tokens(s)
+    };
+    tokens
         .into_iter()
         .map(|t| {
             for suffix in ["ing", "ies", "es", "ed", "s"] {
-                if t.len() > suffix.len() + 2 {
+                if t.chars().count() > suffix.chars().count() + 2 {
                     if let Some(stem) = t.strip_suffix(suffix) {
                         return if suffix == "ies" {
                             format!("{stem}y")
@@ -1092,22 +1193,35 @@ fn search_tools_bm25_from(
     query: &str,
     limit: usize,
 ) -> Result<Vec<RegistryToolSummary>> {
+    let query_terms = stems(query);
+    // Only singleton queries use unigrams, preserving longer-query rankings.
+    let include_script_unigrams =
+        query_terms.len() == 1 && is_single_script_grapheme(&query_terms[0]);
     let docs: Vec<Vec<String>> = tools
         .iter()
         .map(|t| {
-            let name = stems(&t.name);
+            let name = stems_with_script_unigrams(&t.name, include_script_unigrams);
             let mut doc: Vec<String> = name.iter().chain(&name).chain(&name).cloned().collect();
             // Tags weigh like the name; the title like the description.
             for tag in &t.tags {
-                let tag = stems(tag);
+                let tag = stems_with_script_unigrams(tag, include_script_unigrams);
                 doc.extend(tag.iter().chain(&tag).chain(&tag).cloned());
             }
-            doc.extend(stems(&t.title));
-            doc.extend(stems(&t.description));
+            doc.extend(stems_with_script_unigrams(
+                &t.title,
+                include_script_unigrams,
+            ));
+            doc.extend(stems_with_script_unigrams(
+                &t.description,
+                include_script_unigrams,
+            ));
             if let Ok(schema) = serde_json::from_str::<Value>(&t.input_schema) {
                 for (prop, def) in schema["properties"].as_object().into_iter().flatten() {
-                    doc.extend(stems(prop));
-                    doc.extend(stems(def["description"].as_str().unwrap_or_default()));
+                    doc.extend(stems_with_script_unigrams(prop, include_script_unigrams));
+                    doc.extend(stems_with_script_unigrams(
+                        def["description"].as_str().unwrap_or_default(),
+                        include_script_unigrams,
+                    ));
                 }
             }
             doc
@@ -1115,7 +1229,7 @@ fn search_tools_bm25_from(
         .collect();
     // Query terms with weights: the words themselves, then their synonyms.
     let mut terms: Vec<(String, f64)> = Vec::new();
-    for w in stems(query) {
+    for w in query_terms {
         for group in SYNONYMS
             .iter()
             .filter(|g| g.iter().any(|s| word_match(s, &w)))
@@ -1791,6 +1905,167 @@ mod skeleton_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bm25_searches_thai_chinese_and_english_fixture_descriptions() {
+        let store = Store::open_in_memory().unwrap();
+        let capabilities = formless_runtime::Capabilities::default();
+        let add_tool = |name: &str, description: &str| {
+            store
+                .create_tool_version(
+                    name,
+                    description,
+                    "{}",
+                    "{}",
+                    "function run(input){}",
+                    &capabilities,
+                    64,
+                    "test",
+                )
+                .unwrap();
+        };
+        add_tool("thai_pdf_summary", "สรุปเนื้อหาจากไฟล์ PDF");
+        add_tool("thai_meeting_notes", "สรุปการประชุมและเนื้อเรื่อง");
+        add_tool("chinese_page_summary", "读取并总结网页内容");
+        add_tool("chinese_report_summary", "总结报告");
+        add_tool(
+            "english_report_downloader",
+            "Download the latest report file",
+        );
+        add_tool("english_report_archiver", "Archive the report");
+
+        for (query, expected_name, distractor_name) in [
+            ("สรุปไฟล์", "thai_pdf_summary", "thai_meeting_notes"),
+            ("เนื้อหา", "thai_pdf_summary", "thai_meeting_notes"),
+            ("总结网页", "chinese_page_summary", "chinese_report_summary"),
+            (
+                "download report",
+                "english_report_downloader",
+                "english_report_archiver",
+            ),
+        ] {
+            let results = search_tools_bm25(&store, query, 10).unwrap();
+            let target_rank = results
+                .iter()
+                .position(|tool| tool.name == expected_name)
+                .unwrap_or_else(|| {
+                    panic!("query {query:?} did not find {expected_name}: {results:?}")
+                });
+            let distractor_rank = results
+                .iter()
+                .position(|tool| tool.name == distractor_name)
+                .unwrap_or_else(|| {
+                    panic!("query {query:?} did not find distractor {distractor_name}: {results:?}")
+                });
+            assert!(
+                target_rank < distractor_rank,
+                "query {query:?} ranked {distractor_name} ahead of {expected_name}: {results:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bm25_searches_single_grapheme_thai_fragment_with_unrelated_controls() {
+        let store = Store::open_in_memory().unwrap();
+        let capabilities = formless_runtime::Capabilities::default();
+        let add_tool = |name: &str, description: &str| {
+            store
+                .create_tool_version(
+                    name,
+                    description,
+                    "{}",
+                    "{}",
+                    "function run(input){}",
+                    &capabilities,
+                    64,
+                    "test",
+                )
+                .unwrap();
+        };
+        add_tool("thai_water_reminder", "เตือนดื่มน้ำ");
+        add_tool("thai_tea_reminder", "เตือนดื่มชา");
+        add_tool("thai_meeting_notes", "บันทึกการประชุม");
+        add_tool("chinese_tax_lookup", "税率查询");
+        add_tool(
+            "english_report_downloader",
+            "Download the latest report file",
+        );
+
+        let results = search_tools_bm25(&store, "น้ำ", 10).unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["thai_water_reminder"],
+            "unexpected results for one-grapheme Thai query: {results:?}"
+        );
+    }
+
+    #[test]
+    fn bm25_ranks_repeated_graphemes_above_singleton_duplicate() {
+        let store = Store::open_in_memory().unwrap();
+        let capabilities = formless_runtime::Capabilities::default();
+        let add_tool = |name: &str, description: &str| {
+            store
+                .create_tool_version(
+                    name,
+                    description,
+                    "{}",
+                    "{}",
+                    "function run(input){}",
+                    &capabilities,
+                    64,
+                    "test",
+                )
+                .unwrap();
+        };
+        add_tool("water_single", "水");
+        add_tool("water_repeated", "水水");
+
+        let results = search_tools_bm25(&store, "水", 10).unwrap();
+        let repeated_rank = results
+            .iter()
+            .position(|tool| tool.name == "water_repeated")
+            .unwrap_or_else(|| panic!("repeated grapheme result missing: {results:?}"));
+        let single_rank = results
+            .iter()
+            .position(|tool| tool.name == "water_single")
+            .unwrap_or_else(|| panic!("single grapheme result missing: {results:?}"));
+        assert!(
+            repeated_rank < single_rank,
+            "single-occurrence result outranked repeated graphemes: {results:?}"
+        );
+    }
+
+    #[test]
+    fn bm25_avoids_duplicate_root_terms_but_keeps_repeated_grams() {
+        assert_eq!(bm25_tokens_with_script_unigrams("水", true), ["水"]);
+        assert_eq!(bm25_tokens("水库"), ["水库"]);
+        assert_eq!(
+            bm25_tokens_with_script_unigrams("水水", true),
+            ["水水", "水", "水"]
+        );
+        assert_eq!(
+            bm25_tokens("水库水库"),
+            ["水库水库", "水库", "库水", "水库"]
+        );
+    }
+
+    #[test]
+    fn bm25_prefix_and_stemming_gates_count_characters() {
+        assert!(!word_match("ก", "กำลัง"));
+        assert!(word_match("file", "files"));
+        assert!(!word_match("甲乙", "甲乙丙"));
+        assert!(word_match("甲乙丙", "甲乙丙丁"));
+        assert_eq!(stems("cats"), ["cat"]);
+        assert_eq!(stems("gas"), ["gas"]);
+        assert_eq!(stems("猫s"), ["猫s"]);
+        assert_eq!(bm25_tokens("นื้"), ["นื้"]);
+        let thai_grams = bm25_tokens("เนื้อหา");
+        assert!(thai_grams.contains(&"นื้อ".to_string()));
+        assert!(!thai_grams.contains(&"นื".to_string()));
+    }
 
     #[test]
     fn ask_user_schema_accepts_plain_string_options() {
