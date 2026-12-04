@@ -787,6 +787,29 @@ The main auto-model quality gate requires `provider.routing_min_samples` (5)
 and `provider.routing_quality_bar` (0.8); roles retain their separate
 `tools.task_min_samples` and `tools.task_quality_bar` thresholds. Existing
 fast/strong subsets and configured-order ties remain effective.
+The routing window selects evidence; it does not delete older receipts.
+Routing receipts are retained unless that provider explicitly sets
+`provider.routing_retention_days` and `formless gc` is run; when set, it must
+be a positive number of days. GC uses the larger of the configured retention
+and current routing window, retaining entries exactly on the cutoff and
+expiring only older entries. It only expires final
+tasks; incomplete tasks are retained, and calls referenced by any retained
+task are kept even when the call predates the task's window. A receipt's
+storage time protects late-finalized tasks and delayed receipt batches for at
+least that same horizon. The internal storage time is in the receipt payload;
+legacy payloads without it fall back to the receipt's `finished_at_ms` event
+time. A call linked to a task not yet persisted is protected, and a one-ended
+link is preserved unless its persisted task has expired under the configured
+retention policy. With retention disabled, GC does not collect links, including
+fully orphaned links. When retention is enabled for any provider, GC also
+removes links whose call and task rows are both absent; links to an expired
+task are removed with that task. For a `resource_only` call whose provider
+column is null (such as server-side compaction), GC attributes retention only
+when every captured attempt names the same non-empty provider. This attribution
+does not make the call quality evidence; missing or mixed provider attempts and
+unconfigured providers remain untouched. This keeps current supported windows
+unchanged, but cannot restore history after a later window expansion; choose
+retention with expected future windows in mind.
 Model alias chains resolve to a fixed point at raw selection; cycles, `auto`,
 and collisions with known built-in IDs are rejected when saving and reported by
 doctor and `ListProviders`. A remote custom-ID collision is checked by
@@ -3803,16 +3826,30 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
 - **Disk use.** `StorageUsage` (`formless storage [--json]`, TUI
   `/storage`, web Settings → Storage → Disk use) lists the database (and
   roughly what fills it: messages, Invocation logs, Tool versions, file
-  snapshots), artifacts, daemon and MCP logs, skills and backups, with the
-  data folder's total. The report reuses measurements where path and category
-  rules agree. Concurrent changes can affect counts within one report.
+  snapshots, routing calls/tasks/links and their logical UTF-8 payload and
+  link-ID bytes), artifacts, daemon and MCP logs, skills and backups, with the
+  data folder's total. Routing byte figures exclude indexes and SQLite page
+  overhead; they are not added to the data-folder total. The report reuses
+  measurements where path and category rules agree. Concurrent changes can
+  affect counts within one report.
 - **Clean-up.** `Gc {dry_run}` (`formless gc [--dry-run]`, TUI `/gc` then
   `/gc run`, web Clean up… which shows the dry run before "Free"):
   artifacts past their retention, `/rewind` payload beyond `run_files.*`
   limits (paths remain listed; active/latest Runs are protected), MCP logs cut to their last 1 MB, all but the two newest
   pre-migration copies by their recorded timestamp (not schema version),
-  and the database's free pages (VACUUM). Each row
-  says how many items and bytes; a real run is audit-logged.
+  and, only for providers with `routing_retention_days` configured, expired
+  routing receipts. Routing preview and collection use the same age and
+  dependency rules: final tasks only, active windows protected, nonfinal tasks
+  kept, calls retained while any task depends on them, and unresolved one-ended
+  links preserved unless their persisted task expires under retention. With
+  retention disabled no routing links are collected;
+  with retention enabled fully orphaned links (both endpoints absent) are
+  explicitly reported and removed. The routing row reports eligible
+  calls/tasks/links and their logical bytes;
+  `DELETE` frees pages for SQLite reuse but its logical-byte count is not an
+  immediate database-file shrink estimate. The database's free pages are
+  reported separately and VACUUM is a separate compaction step. Each row says
+  how many items and bytes; a real run is audit-logged.
   In the daemon, manual GC and backup return `BUSY` while a Run, Invocation,
   or pending handle is active; maintenance serializes new Run admissions while
   it runs. If the daemon is unreachable, the offline GC/backup fallback first
@@ -5125,7 +5162,13 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   Human-readable file labels escape terminal controls and directional formatting;
   JSON retains the original metadata path strings.
   Plain mode uses the current Session working directory and preserves built-in
-  precedence, including its `/exit` and `/switch` aliases. Expanded bodies are
+  precedence, including its `/exit` and `/switch` aliases. It also handles
+  `/retry [--model X]`, `/limit N|off`, `/good [comment]`, `/bad [comment]`,
+  `/unrate` and list-only `/queue`; `/help` lists these controls. An empty line
+  resumes a paused or interrupted Run. When forecast confirmation is required,
+  plain `/retry` and empty-line resume show the estimate and dispatch only after
+  an explicit `y` or `yes`; other responses cancel. `/good` and `/bad` rate the
+  Session's latest Run. Expanded bodies are
   sent as literal message text and never redispatched as slash commands; `//`
   remains the raw slash-text escape. Invalid-template invocations report the
   current filename and reason even after a diagnostic note was dismissed.
@@ -5428,7 +5471,8 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   command groups, the most-used command descriptions, help, and the
   plan, queue, recap, step-mode and paused-Run blocks; on the web also
   the composer, its buttons and the run banners.
-- `tui.language` (`auto`, `en`, `th`) chooses it; `auto` follows the
+- `tui.language` (`auto`, `en`, `th`, or an `en`/`th` locale such as
+  `th-TH` or `th_TH.UTF-8`) chooses it; `auto` follows the
   system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`) in the TUI and the
   browser's language on the web. Message times use the language's day
   and month names (`3 มี.ค. 14:02`), the web formats dates and numbers
@@ -5874,11 +5918,14 @@ previous headless Run's Session.
   picks what is printed:
   - `text` (default): the answer streams, progress on stderr;
   - `final`: only the last answer, on stdout when the Run ends, with
-    progress on stderr only when it's a terminal;
+    ordinary progress on stderr only when it's a terminal;
   - `json`: one `{session_id, status, answer, result, error}` object at the end;
     `answer` retains its text form. `result` carries the validated JSON value
     on a successful schema Run and is null otherwise;
   - `jsonl-events`: every event, one per line; `--json` is the same for a Run.
+  Text and final modes write provider retry reason, wait, attempt and Ctrl-C
+  guidance to stderr unless `--quiet`; final retains this retry-only notice
+  when stderr is redirected. JSON output and JSON event output are unchanged.
   - With `--estimate`, `text` prints the human forecast and `json` prints one
     forecast object. `--json` is an alias for the forecast object in this
     mode. `final` and `jsonl-events` are usage errors for estimates.
@@ -6475,6 +6522,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `provider.routing_fast_models` / `routing_strong_models` | [] | Optional simple/complex subsets |
 | `provider.routing_complex_chars` | 20000 | Character-equivalent threshold (÷4 tokens) for calibrated prompt complexity |
 | `provider.routing_window_days` | 30 | Recent event window used by call and role auto-routing; positive days (§4.6) |
+| `provider.routing_retention_days` | — (disabled) | Optional minimum age before `formless gc` collects this provider's routing receipts; GC keeps at least the routing window and task dependencies (§4.6, §9.6) |
 | `provider.routing_min_samples` / `provider.routing_quality_bar` | 5 / 0.8 | Main auto-model quality gate before USD-per-success ranking; role thresholds remain separate (§4.6) |
 | `provider.vision` | (by model name) | Default vision setting when no `provider.model_meta[model].vision` override exists (§5.6) |
 | `provider.audio_input` / `provider.pdf_input` | known endpoint/model only | Permit native audio/PDF attachments (§5.6); unknown adapters/models retain references. API-style gates still apply. |
@@ -6549,7 +6597,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `tui.multi_pane` | false | Persistent multi-pane layout on wide terminals (§10.5) |
 | `tui.timestamps` | true | Message times (`now`, `2m`, `3h`, `Tue 14:02`) on chat headers and a separator when the date changes; `/timestamps` toggles it (§10.2) |
 | `tui.animations` | true | Moving indicators in the TUI and web. False shows a static TUI `●` and a steady cursor, and reduces web motion like the OS preference. Live changes apply on the next TUI frame and web settings refresh; re-enabling restores the terminal's default cursor and web motion unless an environment/OS preference still requests reduced motion. `REDUCED_MOTION` / `FORMLESS_REDUCED_MOTION` set to anything but empty, `0`, `false`, `no` or `off` force reduced motion in the TUI (§10.2). |
-| `tui.language` | auto | UI language: `auto` (the system locale: `LC_ALL`, `LC_MESSAGES`, `LANG`), `en` or `th`; the web follows it, else the browser's language (§10.8) |
+| `tui.language` | auto | UI language: `auto` (the system locale: `LC_ALL`, `LC_MESSAGES`, `LANG`), `en` or `th` (locale variants such as `th-TH` and `th_TH.UTF-8` are accepted); the web follows it, else the browser's language (§10.8) |
 | `tui.hyperlinks` | auto | Clickable OSC 8 links for URLs in the TUI chat: `on`, `off`, or `auto` (on except Terminal.app and the Linux console) (§10.2) |
 | `tui.theme` | auto | `dark` (pinned colours), `light` (deeper hues for white backgrounds), `high-contrast` (bright variants), `colorblind` (Okabe–Ito-derived sky blue/orange differences with yellow warnings and explicit status words), or `auto` (light when `COLORFGBG` reports a light background, else when the terminal answers an OSC 11 background query within 150 ms; dark otherwise). Every text colour of `dark` and `light` has at least 4.5:1 contrast on its background; a `[tui.colors]` override below that is used but noted at start, and a named override goes through the theme like any other colour (§10.6) |
 | `tui.colors` | {} | Per-role colour overrides: `user`, `assistant`, `tool`, `note`, `error`, `accent` → a name (`light-cyan`) or `#rrggbb` (§10.6) |
