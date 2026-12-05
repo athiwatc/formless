@@ -2879,8 +2879,14 @@ Tools fill capability gaps; skills say how to use them well.
   when they stay inside it, and `git clone` is stopped after 120 s.
   Every install, including a new
   version, starts **disabled**: the user reviews the body and files
-  (`GetSkill`, `formless skills show`) and enables it. Skills that bundle
-  scripts are flagged.
+  (`GetSkill`, `formless skills show`) and enables it. Files are flagged when
+  their extension or name indicates a script, their first line has a shebang,
+  executable permission bits are set, or their content has ELF, Mach-O, PE or
+  WebAssembly magic; each flagged file shows the reason. ZIP Unix-mode execute
+  bits are retained as review evidence only and are never applied to extracted
+  file permissions. The `CAFEBABE` prefix can identify either a Mach-O universal
+  binary or a Java class, and the `MZ` prefix is a DOS/PE signature, not proof of
+  a PE file. These conservative signals are not proof that other files are safe.
 - **Source selection:** existing local folders always copy working files,
   even when their name ends in `.git`; use an explicit `file://` URL to clone
   a local repository. Existing local ZIP files are extracted. Git URL schemes
@@ -2896,8 +2902,9 @@ Tools fill capability gaps; skills say how to use them well.
   built-in `load_skill(name)` (recorded as a load, for metrics), extra
   files with `read_skill_file(name, path)` (confined to the skill's
   folder); `find_tools` also lists matching skills.
-- **Scripts never run on the host.** Bundled scripts are flagged at
-  install and review, and `load_skill` lists them with a note: to use one,
+- **Scripts never run on the host.** Bundled script-like or executable files
+  are flagged at install and review with their detection reasons, and
+  `load_skill` lists them with a note: to use one,
   the agent reads it and ports it to a Tool with `create_tool` (sandboxed,
   approval applies), or creates a Tool that runs it via `process.run` with
   a `process:` capability the user approves.
