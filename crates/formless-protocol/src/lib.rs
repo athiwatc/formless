@@ -41,6 +41,7 @@ pub const REVIEWED_STEER_RUN_FEATURE: &str = "reviewed_steer_run_v1";
 pub const TOPIC_ORCHESTRATION_FEATURE: &str = "topic_orchestration_v2";
 pub const MAIN_CHAT_BACKEND_FEATURE: &str = "main_chat_backend_v1";
 pub const USAGE_BY_DAY_UTC_OFFSET_FEATURE: &str = "usage_by_day_utc_offset_v1";
+pub const JOB_OPTIONS_PATCH_FEATURE: &str = "job_options_patch_v1";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -624,6 +625,7 @@ pub const FEATURES: &[&str] = &[
     MAIN_CHAT_BACKEND_FEATURE,
     IDLE_STEP_OFF_FEATURE,
     USAGE_BY_DAY_UTC_OFFSET_FEATURE,
+    JOB_OPTIONS_PATCH_FEATURE,
     "reviewed_reference_detach_v1",
     "session_model_compare_set_v1",
 ];
@@ -3659,13 +3661,20 @@ pub enum Request {
         #[serde(default)]
         limit: Option<usize>,
     },
-    /// Change a job's overlap policy or delivery (`deliver: null` clears).
+    /// Change overlap or replace delivery targets; omitted fields are unchanged, and `{}` clears all.
     SetJobOptions {
         id: String,
         #[serde(default)]
         overlap: Option<String>,
         #[serde(default)]
         deliver: Option<serde_json::Value>,
+    },
+    /// Atomically patch named delivery targets; `{}` clears all and null target values remove them.
+    PatchJobOptions {
+        id: String,
+        #[serde(default)]
+        overlap: Option<String>,
+        deliver: serde_json::Value,
     },
     /// Enabling also approves an agent-created recurring job.
     SetJobEnabled {
@@ -5448,6 +5457,25 @@ mod tests {
             }
         ));
         assert!(FEATURES.contains(&USAGE_BY_DAY_UTC_OFFSET_FEATURE));
+    }
+
+    #[test]
+    fn job_options_patch_is_a_distinct_advertised_request() {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum PreviousRequest {
+            SetJobOptions,
+        }
+
+        let request = serde_json::to_value(Request::PatchJobOptions {
+            id: "job".into(),
+            overlap: None,
+            deliver: serde_json::json!({"notify": null}),
+        })
+        .unwrap();
+        assert_eq!(request["type"], "patch_job_options");
+        assert!(serde_json::from_value::<PreviousRequest>(request).is_err());
+        assert!(FEATURES.contains(&JOB_OPTIONS_PATCH_FEATURE));
     }
 
     #[test]

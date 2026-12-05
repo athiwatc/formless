@@ -2378,7 +2378,8 @@ impl Store {
     /// An extra connection for reads only (the database must already be
     /// migrated). WAL lets it read while the main connection writes.
     pub fn open_reader(file: &Path) -> Result<Self> {
-        let conn = Connection::open(file).with_context(|| format!("open db {}", file.display()))?;
+        let conn = Connection::open_with_flags(file, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .with_context(|| format!("open db {}", file.display()))?;
         conn.execute_batch(READER_PRAGMAS)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE);
         Ok(Self {
