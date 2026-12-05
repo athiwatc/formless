@@ -105,6 +105,21 @@ pub struct Store {
     description_notifications: std::sync::Mutex<(Vec<formless_protocol::DescriptionReview>, bool)>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) enum ProfilePathRebase {
+    Artifact {
+        id: String,
+        old_path: String,
+        new_path: String,
+    },
+    Skill {
+        skill_id: String,
+        version: i64,
+        old_path: String,
+        new_path: String,
+    },
+}
+
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct ReplayItem {
     pub input: String,
@@ -2791,6 +2806,133 @@ impl Store {
                 deleted|=session_id==id && changed;
             }
             Ok(deleted)
+        })
+    }
+
+    /// Remove every Session and its owned artifacts from this stored profile.
+    pub fn delete_all_sessions(&self) -> Result<usize> {
+        let mut statement = self.conn.prepare("SELECT id FROM sessions ORDER BY id")?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut removed = 0;
+        for id in ids {
+            crate::artifacts::remove_for_session(self, &id)?;
+            if self.delete_session(&id)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    pub(crate) fn plan_profile_path_rebases(
+        &self,
+        source_data_root: &Path,
+        destination_data_root: &Path,
+    ) -> Result<Vec<ProfilePathRebase>> {
+        match std::fs::symlink_metadata(source_data_root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error).context("inspect source profile data directory"),
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                anyhow::bail!(
+                    "source profile data path is not a real directory: {source_data_root:?}"
+                )
+            }
+            Ok(_) => {}
+        }
+        let root = crate::artifact_delete::Root::open(source_data_root)
+            .context("open source profile data directory")?;
+        let destination_root = std::path::absolute(destination_data_root)?;
+        let mut rebases = Vec::new();
+        for (id, old_path, _, _) in self.list_artifacts()? {
+            let relative = match root.relative(Path::new(&old_path)) {
+                Ok(relative) if relative.starts_with("artifacts") => relative,
+                Ok(_) => continue,
+                Err(error) if crate::artifact_delete::rejection(&error).is_some() => continue,
+                Err(error) => return Err(error).context("plan profile artifact paths"),
+            };
+            let new_path = destination_root
+                .join(relative)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("transferred artifact path is not valid UTF-8"))?;
+            if new_path != old_path {
+                rebases.push(ProfilePathRebase::Artifact {
+                    id,
+                    old_path,
+                    new_path,
+                });
+            }
+        }
+        let skill_versions = self
+            .conn
+            .prepare("SELECT skill_id, version, path FROM skill_versions")?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (skill_id, version, old_path) in skill_versions {
+            let relative = match root.relative(Path::new(&old_path)) {
+                Ok(relative) if relative.starts_with("skills") => relative,
+                Ok(_) => continue,
+                Err(error) if crate::artifact_delete::rejection(&error).is_some() => continue,
+                Err(error) => return Err(error).context("plan profile skill paths"),
+            };
+            let new_path = destination_root
+                .join(relative)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("transferred skill path is not valid UTF-8"))?;
+            if new_path != old_path {
+                rebases.push(ProfilePathRebase::Skill {
+                    skill_id,
+                    version,
+                    old_path,
+                    new_path,
+                });
+            }
+        }
+        Ok(rebases)
+    }
+
+    pub(crate) fn apply_profile_path_rebases(
+        &self,
+        rebases: &[ProfilePathRebase],
+    ) -> Result<usize> {
+        if rebases.is_empty() {
+            return Ok(0);
+        }
+        self.transaction(|store| {
+            for rebase in rebases {
+                let updated = match rebase {
+                    ProfilePathRebase::Artifact {
+                        id,
+                        old_path,
+                        new_path,
+                    } => store.conn.execute(
+                        "UPDATE artifacts SET path=?3 WHERE id=?1 AND path=?2",
+                        params![id, old_path, new_path],
+                    )?,
+                    ProfilePathRebase::Skill {
+                        skill_id,
+                        version,
+                        old_path,
+                        new_path,
+                    } => store.conn.execute(
+                        "UPDATE skill_versions SET path=?4 WHERE skill_id=?1 AND version=?2 AND path=?3",
+                        params![skill_id, version, old_path, new_path],
+                    )?,
+                };
+                anyhow::ensure!(
+                    updated == 1,
+                    "profile path record changed while profile was being transferred"
+                );
+            }
+            Ok(rebases.len())
         })
     }
 

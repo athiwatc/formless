@@ -528,7 +528,7 @@ Tokens are kept in the keychain (plus a `0600` fallback file) and refreshed auto
 
 ### Profiles and environment variables
 
-`--profile <name>` is a global flag: it gives an isolated daemon, data dir and config dir, which is the safe way to try dangerous Tools.
+`--profile <name>` is a global flag: it gives an isolated daemon, data dir and config dir, which is the safe way to try dangerous Tools. `profiles list` reports each profile's owned data and config size in bytes, including in JSON as `size_bytes`; the default profile's size excludes discovered named-profile directories.
 
 Names use 1–64 ASCII letters, digits, `-` or `_`, starting with a letter or digit.
 Default-owned names such as `commands`, `artifacts`, `backups`, `mcp`, `models`,
@@ -540,9 +540,27 @@ roots and recover them manually before reset/uninstall; no legacy folder is
 automatically moved or deleted. Your ordinary `commands/*.md` templates remain
 part of the default profile, never a removable profile named `commands`.
 
+Clone a profile to experiment without hand-copying its state. The source daemon
+is stopped and allowed to release its profile before data is copied. Stored
+default and named-provider API keys and OAuth tokens are saved under the new
+profile's keychain name; environment-provided credentials are not copied. The
+clone receives a new relay pairing secret, and cloning the default profile does
+not include discovered named profiles. `--config-only` omits profile data;
+`--without-sessions` keeps profile data such as Tools but removes Sessions from
+the copied database. Artifact and skill paths under the profile's data tree are
+rebased for the clone or rename; paths to external files are preserved. Renaming
+moves a profile's data and config and re-keys its
+stored API, named-provider, OAuth and relay credentials; the profile daemon must
+already be stopped.
+
 ```bash
 formless --profile sandbox
-formless profiles list           # every profile, whether its daemon runs, where its data is
+formless profiles list           # every profile, daemon status, data size and location
+formless profiles list --json    # includes size_bytes for each profile
+formless profiles clone default scratch
+formless profiles clone scratch config-copy --config-only
+formless profiles clone scratch tools-copy --without-sessions
+formless profiles rename work2 work
 formless profiles rm sandbox     # stops its daemon, deletes its data, config and secrets
 ```
 
