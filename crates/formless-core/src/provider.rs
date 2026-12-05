@@ -1872,7 +1872,10 @@ impl Provider {
         });
         scoped
     }
-    fn completion_messages(messages: &[Value], options: &CompletionOptions) -> Vec<Value> {
+    pub(crate) fn completion_messages(
+        messages: &[Value],
+        options: &CompletionOptions,
+    ) -> Vec<Value> {
         if let Some(schema) = options.output_schema() {
             let mut messages = messages.to_vec();
             // Fixed harness instruction has authority; arbitrary schema strings
