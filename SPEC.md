@@ -3727,8 +3727,19 @@ such as `read_file`, `read_text_file` and `file_read`.
   uninstall refuses while ambiguous/unreadable legacy entries remain, rather
   than recursively erasing hidden profile state. Back up the reported paths
   outside Formless roots and recover them manually into a valid profile before
-  retrying cleanup. No automatic migration, rename or legacy cleanup occurs;
-  clone/rename features are separate work.
+  retrying cleanup. No automatic migration or legacy cleanup occurs. Explicit
+  `profiles clone SRC DST` stops and waits for the source daemon, copies the
+  profile data and config (but not discovered named profiles when the source is
+  default), re-keys stored default and named-provider API keys and OAuth tokens,
+  and generates a fresh relay pairing secret. Environment-provided credentials
+  are not copied. Artifact and skill paths under profile data are rebased for
+  clone and rename; references to external files are preserved. `--config-only`
+  omits profile data; `--without-sessions`
+  removes Sessions and their owned artifacts from the copied database while
+  retaining Tools. `profiles rename OLD NEW` refuses the default profile and
+  any running source daemon, moves its data and config, and re-keys stored API,
+  named-provider and OAuth credentials plus the relay secret for the new profile
+  name.
   Ownership is acquired before opening/migrating the store or performing startup
   recovery. It holds private per-user locks for both the configured absolute
   lexical path (without resolving symlinks) and the current canonical data
@@ -3756,7 +3767,9 @@ such as `read_file`, `read_text_file` and `file_read`.
   deletion and asks for a retry.
   `formless profiles list [--json]` shows
   each profile (default first), whether its daemon runs, when it was last
-  used and its data dir, and marks the current one. `formless profiles rm
+  used, its data dir and owned data/config size in bytes, and marks the current
+  one. The default profile's size excludes discovered named-profile directories.
+  JSON rows include `size_bytes`. `formless profiles rm
   NAME [--yes]` asks for the name to be typed, stops that profile's daemon
   and deletes its data, config, API key, OAuth tokens and relay secret. The
   default profile cannot be removed this way (`formless reset`).
@@ -5675,7 +5688,7 @@ the TUI. Command-specific arguments and defaults are available through
 | `formless modules` | `list`, `show`; `show --version N` | Read all modules, inspect metadata/history/dependents, or emit an exact stored source version. |
 | `formless naming` | `status`, `pull`, `test` | Inspect, install, or preview the embedded Session-naming model. |
 | `formless prices` | `import`, `list` | Import a model-price catalog or inspect prices and configured model references offline. |
-| `formless profiles` | `list`, `rm` | List or remove isolated profiles. |
+| `formless profiles` | `list [--json]`, `clone SRC DST [--config-only\|--without-sessions]`, `rename OLD NEW`, `rm NAME` | List, clone, rename, or remove isolated profiles. |
 | `formless prompts` | `list`, `diff`, `generate`, `apply`, `reject`, `rollback` | Inspect existing proposal comparisons and manage measured prompt/memory proposals. |
 | `formless providers` | `list`, `add`, `remove`, `test` | Manage named model providers and test a connection. |
 | `formless relay` | `enable`, `disable`, `status` | Manage encrypted browser access through the relay. |
