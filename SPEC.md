@@ -5622,6 +5622,14 @@ whether the install directory is a complete PATH entry and, when missing,
 prints a quoted, shell-appropriate PATH command and its startup-file location.
 It does not edit shell startup files. Unsupported prebuilt platforms name
 the source-install alternative and its Rust/cargo and C compiler prerequisites.
+For a prebuilt macOS install, a process translated by Rosetta selects the
+Apple Silicon release. On Linux, the installer rejects musl before downloading
+because no musl artifact is published, and points to the source-install
+alternative. After copying a prebuilt binary, it runs
+`$PREFIX/bin/formless --version`; failure exits with a likely architecture or
+libc mismatch hint rather than reporting a successful install. The
+`FORMLESS_FROM_SOURCE=1` branch exits before these prebuilt compatibility
+checks.
 
 The Windows executable reserves 8 MiB of virtual address space for its main
 thread, committed on demand, to accommodate the finite generated CLI command
@@ -6543,6 +6551,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `relay.url` | `wss://formless.athiwat.xyz` | Relay websocket base URL |
 | `provider.extra_headers` | {} | Free-form headers per request (§4.1) |
 | `provider.model` / `reasoning_effort` | — (wizard) | Daemon-wide defaults (§4.2) |
+| `provider.utility_model` | unset | Cheaper model for compaction, approval summaries, skill distillation and prompt proposals when their task-specific models are unset; utility failure retries once with the main model (§4.2) |
 | `provider.context_tokens` (per model) | 128000 | Compaction trigger basis (§4.2, §11) |
 | `provider.model_context_tokens` | {} | Context size per model id, overriding the endpoint-reported size and `context_tokens` for that model (§4.2, §11) |
 | `provider.model_meta` | {} | Per-model corrections to reported/inferred vision, tools and reasoning efforts (§4.2) |
