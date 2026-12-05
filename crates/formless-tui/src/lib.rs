@@ -69,7 +69,7 @@ use formless_core::Paths;
 use formless_protocol::*;
 use ratatui::prelude::*;
 use ratatui::widgets::*;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{stdout, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
@@ -1700,6 +1700,107 @@ struct StreamKey {
     width: usize,
 }
 
+const MARKDOWN_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct MarkdownKey {
+    id: String,
+    content_len: usize,
+    width: usize,
+}
+
+struct MarkdownCacheEntry {
+    rendered: markdown::Rendered,
+    bytes: usize,
+    used: u64,
+}
+
+#[derive(Default)]
+struct MarkdownCache {
+    entries: HashMap<MarkdownKey, MarkdownCacheEntry>,
+    lru: BTreeSet<(u64, MarkdownKey)>,
+    bytes: usize,
+    clock: u64,
+}
+
+impl MarkdownCache {
+    fn get(&mut self, key: &MarkdownKey) -> Option<markdown::Rendered> {
+        let entry = self.entries.get_mut(key)?;
+        self.lru.remove(&(entry.used, key.clone()));
+        self.clock = self.clock.wrapping_add(1);
+        entry.used = self.clock;
+        self.lru.insert((entry.used, key.clone()));
+        Some(entry.rendered.clone())
+    }
+
+    fn insert(&mut self, key: MarkdownKey, rendered: markdown::Rendered) {
+        let bytes = rendered_size(&rendered);
+        if bytes == 0 || bytes > MARKDOWN_CACHE_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+            self.lru.remove(&(old.used, key.clone()));
+        }
+        while self.bytes.saturating_add(bytes) > MARKDOWN_CACHE_BYTES {
+            let Some((used, oldest)) = self.lru.pop_first() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(evicted.bytes);
+                debug_assert_eq!(evicted.used, used);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let used = self.clock;
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.entries.insert(
+            key.clone(),
+            MarkdownCacheEntry {
+                rendered,
+                bytes,
+                used,
+            },
+        );
+        self.lru.insert((used, key));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.bytes = 0;
+    }
+}
+
+fn rendered_size(rendered: &markdown::Rendered) -> usize {
+    let lines = rendered.lines.iter().fold(
+        rendered
+            .lines
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Line<'static>>()),
+        |bytes, line| {
+            let span_bytes = line.spans.iter().fold(0usize, |total, span| {
+                total.saturating_add(span.content.len())
+            });
+            bytes
+                .saturating_add(
+                    line.spans
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Span<'static>>()),
+                )
+                .saturating_add(span_bytes)
+        },
+    );
+    let links = rendered.links.iter().fold(
+        rendered
+            .links
+            .capacity()
+            .saturating_mul(std::mem::size_of::<markdown::Link>()),
+        |bytes, link| bytes.saturating_add(link.target.len()),
+    );
+    lines.saturating_add(links)
+}
+
 impl StreamKey {
     fn new(prefix: &str, width: usize) -> Self {
         use std::hash::{Hash, Hasher};
@@ -2023,10 +2124,15 @@ struct App {
     /// calls expanded to show their input and result (SPEC §10.2).
     call_focus: Option<String>,
     expanded_calls: HashSet<String>,
+    expanded_calls_revision: u64,
     /// Scroll the chat to the focused call on the next draw.
     scroll_to_focus: bool,
     /// Wrapped row of each user message, from the last draw.
     user_rows: Vec<usize>,
+    user_rows_generation: u64,
+    chat_index: std::cell::RefCell<ChatIndex>,
+    #[cfg(test)]
+    reference_chat_render: bool,
     /// Ctrl+F find in this Session (SPEC §10.2).
     find: Option<FindBar>,
     /// An edit that would discard later turns waits for a second Enter.
@@ -2180,7 +2286,7 @@ struct App {
     should_quit: bool,
     /// Rendered Markdown of settled messages, keyed by content and width.
     /// Rendered settled messages by (id, content length, width).
-    md_cache: std::cell::RefCell<HashMap<(String, usize, usize), markdown::Rendered>>,
+    md_cache: std::cell::RefCell<MarkdownCache>,
     /// Clickable regions of the last frame (SPEC §10.5), and the last
     /// click for double-click detection.
     click_targets: std::cell::RefCell<Vec<(Rect, Click)>>,
@@ -2198,17 +2304,58 @@ impl App {
     /// (assistant messages never change; reloads clear the cache).
     fn markdown_cached(&self, m: &MessageInfo, width: usize) -> markdown::Rendered {
         let content = &m.content;
-        let key = (m.id.clone(), content.len(), width);
+        let key = MarkdownKey {
+            id: m.id.clone(),
+            content_len: content.len(),
+            width,
+        };
         let mut cache = self.md_cache.borrow_mut();
         if let Some(lines) = cache.get(&key) {
-            return lines.clone();
-        }
-        if cache.len() > 1024 {
-            cache.clear();
+            return lines;
         }
         let lines = markdown::render_with_links(content, self.color, "  ", width);
         cache.insert(key, lines.clone());
         lines
+    }
+
+    fn invalidate_chat_index(&mut self) {
+        self.chat_index.borrow_mut().reset();
+        self.user_rows_generation = u64::MAX;
+    }
+
+    fn replace_messages(&mut self, messages: Vec<MessageInfo>) {
+        self.messages = messages;
+        self.md_cache.borrow_mut().clear();
+        self.invalidate_chat_index();
+    }
+
+    fn replace_session_runs(&mut self, runs: Vec<RunMetricsInfo>) {
+        self.session_runs = runs;
+        self.invalidate_chat_index();
+    }
+
+    fn toggle_expanded_call(&mut self, id: &str) {
+        if !self.expanded_calls.remove(id) {
+            self.expanded_calls.insert(id.to_string());
+        }
+        self.expanded_calls_revision = self.expanded_calls_revision.wrapping_add(1);
+    }
+
+    fn expand_all_calls(&mut self) {
+        let mut changed = false;
+        for id in self.call_ids() {
+            changed |= self.expanded_calls.insert(id);
+        }
+        if changed {
+            self.expanded_calls_revision = self.expanded_calls_revision.wrapping_add(1);
+        }
+    }
+
+    fn collapse_all_calls(&mut self) {
+        if !self.expanded_calls.is_empty() {
+            self.expanded_calls.clear();
+            self.expanded_calls_revision = self.expanded_calls_revision.wrapping_add(1);
+        }
     }
 
     /// The live answer, rendered incrementally: everything up to its last
@@ -2370,8 +2517,13 @@ impl App {
             last_error: None,
             call_focus: None,
             expanded_calls: HashSet::new(),
+            expanded_calls_revision: 0,
             scroll_to_focus: false,
             user_rows: Vec::new(),
+            user_rows_generation: 0,
+            chat_index: Default::default(),
+            #[cfg(test)]
+            reference_chat_render: false,
             find: None,
             edit_armed: false,
             fork_prefill: None,
@@ -2733,6 +2885,7 @@ impl App {
             self.current = None;
             self.input.invalidate_history();
             self.messages.clear();
+            self.invalidate_chat_index();
             self.notes.push("The previous Session is no longer available; its draft is kept. Choose a Session or use /new once reconnected.".into());
         }
         // A list requested before the missing-Session reply can still contain
@@ -2918,8 +3071,7 @@ impl App {
         }
         messages.sort_by_key(|message| message.seq);
         self.input.invalidate_history();
-        self.messages = messages;
-        self.md_cache.borrow_mut().clear();
+        self.replace_messages(messages);
         self.apply_queued_items(queued);
         self.plan = plan;
         self.plan_state = plan_state;
@@ -4201,7 +4353,7 @@ impl App {
                             let runs: Vec<RunMetricsInfo> =
                                 serde_json::from_value(result["runs"].clone()).unwrap_or_default();
                             if runs.first().map(|r| &r.session_id) == self.current.as_ref() {
-                                self.session_runs = runs;
+                                self.replace_session_runs(runs);
                             }
                         }
                         Pending::ApprovalCode => {
@@ -4425,7 +4577,13 @@ impl App {
                                         .entry(session_id.clone())
                                         .or_insert((usage.context_used, usage.context_tokens));
                                 }
+                                let current = self.current.as_deref() == Some(session_id.as_str());
+                                let footer_changed = !self.run_usage.contains_key(&session_id)
+                                    && usage.cost.is_some();
                                 self.run_usage.entry(session_id).or_insert(usage);
+                                if current && footer_changed {
+                                    self.invalidate_chat_index();
+                                }
                             }
                         }
                         Pending::GapInvocations => {
@@ -5401,12 +5559,11 @@ impl App {
                             if let Some(msgs) = result.get("messages").cloned() {
                                 if let Ok(v) = serde_json::from_value::<Vec<MessageInfo>>(msgs) {
                                     self.input.invalidate_history();
-                                    self.messages = v;
+                                    self.replace_messages(v);
                                     if let Some(at) = self.jump_to.take() {
                                         self.focus_call_at(&at);
                                     }
                                     // Edits arrive as reloads: drop renders of old content.
-                                    self.md_cache.borrow_mut().clear();
                                     if restore_state {
                                         self.live_tools.retain(|call| {
                                             call.status == "running" && call.handle.is_some()
@@ -6045,6 +6202,7 @@ impl App {
             },
         );
         self.session_runs.clear();
+        self.invalidate_chat_index();
         self.request_session_runs(&id);
         // Each Session keeps its own unsent input (SPEC §10.2).
         if self.current.as_deref() != Some(id.as_str()) {
@@ -6420,8 +6578,15 @@ impl App {
                 self.notes.push(format!("display fell behind{}; some live text, reasoning or progress is unavailable; final answers remain in the transcript",
                     if here || session_id.is_empty() { String::new() } else { format!(" in Session {}", truncate_chars(&session_id, 8)) }));
                 if kinds.contains(&K::RunUsage) {
-                    self.run_usage.remove(&session_id);
+                    let current = self.current.as_deref() == Some(session_id.as_str());
+                    let footer_changed = self
+                        .run_usage
+                        .remove(&session_id)
+                        .is_some_and(|usage| usage.cost.is_some());
                     self.context_fill.remove(&session_id);
+                    if current && footer_changed {
+                        self.invalidate_chat_index();
+                    }
                     if !self.pending.values().any(
                         |p| matches!(p, Pending::GapUsage { session_id: id } if id == &session_id),
                     ) {
@@ -6593,6 +6758,7 @@ impl App {
                     self.pane_widths = pane_widths(&cfg.tui.pane_widths);
                     // Rendered answers carry the old colours and options.
                     self.md_cache.borrow_mut().clear();
+                    self.invalidate_chat_index();
                     self.model_label = cfg.provider.model;
                 }
             }
@@ -6727,7 +6893,16 @@ impl App {
                         (usage.context_used, usage.context_tokens),
                     );
                 }
+                let current = self.current.as_deref() == Some(session_id.as_str());
+                let footer_changed = self
+                    .run_usage
+                    .get(&session_id)
+                    .and_then(|existing| existing.cost)
+                    != usage.cost;
                 self.run_usage.insert(session_id, usage);
+                if current && footer_changed {
+                    self.invalidate_chat_index();
+                }
             }
             Event::UserQuestionClosed {
                 question_id,
@@ -7192,6 +7367,7 @@ impl App {
                     self.current = None;
                     self.input.invalidate_history();
                     self.messages.clear();
+                    self.invalidate_chat_index();
                     self.streaming.clear();
                     self.thinking.clear();
                     self.live_tools.clear();
@@ -12172,8 +12348,8 @@ impl App {
                             styled: Vec::new(),
                         });
                     }
-                } else if !self.expanded_calls.remove(&id) {
-                    self.expanded_calls.insert(id);
+                } else {
+                    self.toggle_expanded_call(&id);
                 }
                 self.scroll_to_focus = true;
             }
@@ -12222,8 +12398,8 @@ impl App {
                     self.copy_text(&text, &what);
                 }
             }
-            KeyCode::Char('z') => self.expanded_calls.extend(self.call_ids()),
-            KeyCode::Char('Z') => self.expanded_calls.clear(),
+            KeyCode::Char('z') => self.expand_all_calls(),
+            KeyCode::Char('Z') => self.collapse_all_calls(),
             KeyCode::Esc => self.call_focus = None,
             _ => {
                 // Typing leaves the focus and goes to the input.
@@ -12744,6 +12920,9 @@ fn paint_inline_images(app: &mut App, out: &mut impl Write, links_ready: bool) {
         let _ = images::paint(out, proto, &app.image_placed);
         app.painted_images.clone_from(&app.image_placed);
     } else {
+        if app.image_placed.is_empty() && proto == images::Protocol::Kitty {
+            let _ = images::paint(out, proto, &[]);
+        }
         app.painted_images.clear();
         app.force_redraw = true;
     }
@@ -15405,6 +15584,16 @@ fn chat_header(
     generated_by: Option<&str>,
     when: Option<&str>,
 ) -> Line<'static> {
+    chat_header_at(app, role, generated_by, when, chrono::Utc::now())
+}
+
+fn chat_header_at(
+    app: &App,
+    role: &str,
+    generated_by: Option<&str>,
+    when: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Line<'static> {
     let (who, style_role) = message_attribution(role, generated_by);
     let mut spans = vec![
         Span::styled("▍", role_style(app.color, style_role)),
@@ -15412,7 +15601,7 @@ fn chat_header(
     ];
     if let Some(t) = when
         .filter(|_| app.show_timestamps)
-        .and_then(|w| ui::message_stamp(w, chrono::Utc::now()))
+        .and_then(|w| ui::message_stamp(w, now))
     {
         spans.push(Span::styled(format!("  {t}"), ui::dim(app.color)));
     }
@@ -15466,9 +15655,100 @@ fn thinking_rows(text: &str, width: usize, rows: usize) -> Vec<String> {
 /// How soon a second Ctrl+C must follow the first to detach.
 const CTRL_C_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
+#[derive(Clone, PartialEq, Eq)]
+struct AttachmentFileState {
+    exists: bool,
+    is_file: bool,
+}
+
+struct MessageAttachment {
+    name: Option<String>,
+    mime: Option<String>,
+    path: Option<String>,
+    reference: bool,
+    expired: bool,
+    exists: bool,
+    is_file: bool,
+}
+
+fn message_attachments(
+    m: &MessageInfo,
+    image_proto: Option<images::Protocol>,
+) -> Vec<MessageAttachment> {
+    let Some(meta) = m
+        .meta
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+    else {
+        return Vec::new();
+    };
+    meta["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|attachment| {
+            let reference = attachment["reference"] == true;
+            let mime = attachment["mime"].as_str().map(str::to_string);
+            let path = attachment["path"].as_str().map(str::to_string);
+            let check_path = !reference
+                || (image_proto.is_some()
+                    && mime
+                        .as_deref()
+                        .is_some_and(formless_core::daemon::is_raster_image));
+            let file = check_path
+                .then_some(path.as_deref())
+                .flatten()
+                .and_then(|path| std::fs::metadata(path).ok());
+            MessageAttachment {
+                name: attachment["name"].as_str().map(str::to_string),
+                mime,
+                path,
+                reference,
+                expired: attachment["expired"] == true,
+                exists: file.is_some(),
+                is_file: file.as_ref().is_some_and(|metadata| metadata.is_file()),
+            }
+        })
+        .collect()
+}
+
+fn attachment_file_states(
+    m: &MessageInfo,
+    image_proto: Option<images::Protocol>,
+) -> Vec<AttachmentFileState> {
+    let Some(meta) = m
+        .meta
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+    else {
+        return Vec::new();
+    };
+    meta["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|attachment| {
+            let reference = attachment["reference"] == true;
+            let raster = attachment["mime"]
+                .as_str()
+                .is_some_and(formless_core::daemon::is_raster_image);
+            if reference && (image_proto.is_none() || !raster) {
+                return None;
+            }
+            let path = attachment["path"].as_str()?;
+            let file = std::fs::metadata(path).ok();
+            Some(AttachmentFileState {
+                exists: file.is_some(),
+                is_file: file.as_ref().is_some_and(|metadata| metadata.is_file()),
+            })
+        })
+        .collect()
+}
+
 /// Fenced code blocks in Markdown text, in order (fence lines dropped).
 /// Image attachments of a message that this machine can read: (name,
 /// path).
+#[cfg(test)]
 fn image_attachments(m: &MessageInfo) -> Vec<(String, String)> {
     let Some(meta) = m
         .meta
@@ -15500,6 +15780,7 @@ fn image_attachments(m: &MessageInfo) -> Vec<(String, String)> {
 
 /// Attachments of a message whose stored copy retention has removed:
 /// shown by name as expired rather than silently missing (#858).
+#[cfg(test)]
 fn expired_attachments(m: &MessageInfo) -> Vec<String> {
     let Some(meta) = m
         .meta
@@ -15792,9 +16073,7 @@ impl App {
             }
             Click::Proposal(i) => self.proposal_idx = i,
             Click::Call(id) => {
-                if !self.expanded_calls.remove(&id) {
-                    self.expanded_calls.insert(id);
-                }
+                self.toggle_expanded_call(&id);
             }
         }
     }
@@ -16067,6 +16346,7 @@ impl App {
         self.sessions.insert(0, s);
         self.input.invalidate_history();
         self.messages.clear();
+        self.invalidate_chat_index();
         self.view = View::Chat;
     }
 
@@ -17285,10 +17565,16 @@ fn tool_call_block(
     out
 }
 
+#[derive(Clone)]
+struct TimestampHeader {
+    line: usize,
+    message: usize,
+}
+
 /// The chat as drawn: its lines, the focused item's line, where each
 /// user message starts (for jumping between them), and the rows reserved
 /// for image thumbnails (first line, file).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ChatRender {
     lines: Vec<Line<'static>>,
     markdown_links: Vec<markdown::Link>,
@@ -17299,9 +17585,886 @@ struct ChatRender {
     image_lines: Vec<(usize, String)>,
     /// Persisted tool calls' header lines, for clicks.
     call_lines: Vec<(usize, String)>,
+    timestamp_headers: Vec<TimestampHeader>,
 }
 
-fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
+#[derive(PartialEq, Eq)]
+struct ChatRenderKey {
+    width: usize,
+    color: bool,
+    show_timestamps: bool,
+    image_proto: Option<images::Protocol>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ChatInteractionKey {
+    call_focus: Option<String>,
+    current_question: bool,
+    focus_actions: bool,
+}
+
+struct MessageLayout {
+    seq: i64,
+    width: usize,
+    start_line: usize,
+    end_line: usize,
+    group_after: Option<String>,
+    day_after: Option<chrono::NaiveDate>,
+    attachment_files: Vec<AttachmentFileState>,
+}
+
+#[derive(Clone, Copy)]
+enum ChatScrollAnchor {
+    Message { index: usize, row_offset: usize },
+    Tail { row_offset: usize },
+    Absolute { row: usize },
+}
+
+#[derive(Default)]
+struct ChatIndex {
+    key: Option<ChatRenderKey>,
+    interaction: Option<ChatInteractionKey>,
+    expanded_calls: HashSet<String>,
+    expanded_calls_revision: u64,
+    render: ChatRender,
+    layouts: Vec<MessageLayout>,
+    message_count: usize,
+    message_indices: HashMap<String, usize>,
+    calls_by_message: Vec<Vec<(String, String, String)>>,
+    result_ids: Vec<Option<String>>,
+    results: HashMap<String, usize>,
+    called: HashSet<String>,
+    call_owners: HashMap<String, Vec<usize>>,
+    footers: HashMap<usize, String>,
+    group: Option<String>,
+    day: Option<chrono::NaiveDate>,
+    line_rows: Vec<usize>,
+    total_rows: usize,
+    generation: u64,
+    message_builds: usize,
+    metadata_parses: usize,
+}
+
+impl ChatIndex {
+    fn append_render(&mut self, mut part: ChatRender, width: usize) {
+        let line_offset = self.render.lines.len();
+        let offset_line = |line: &mut usize| *line += line_offset;
+        if let Some(line) = &mut part.focus_line {
+            offset_line(line);
+            self.render.focus_line = Some(*line);
+        }
+        for line in &mut part.user_lines {
+            offset_line(line);
+        }
+        for (line, _) in &mut part.image_lines {
+            offset_line(line);
+        }
+        for (line, _) in &mut part.call_lines {
+            offset_line(line);
+        }
+        for header in &mut part.timestamp_headers {
+            offset_line(&mut header.line);
+        }
+        for link in &mut part.markdown_links {
+            link.row += line_offset;
+        }
+        for line in &part.lines {
+            self.line_rows.push(self.total_rows);
+            self.total_rows += if line.width() <= width {
+                1
+            } else {
+                Paragraph::new(line.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(width as u16)
+                    .max(1)
+            };
+        }
+        self.render.lines.extend(part.lines);
+        self.render.markdown_links.extend(part.markdown_links);
+        self.render.user_lines.extend(part.user_lines);
+        self.render.image_lines.extend(part.image_lines);
+        self.render.call_lines.extend(part.call_lines);
+        self.render.timestamp_headers.extend(part.timestamp_headers);
+    }
+
+    fn truncate_from(&mut self, message: usize) -> (Option<String>, Option<chrono::NaiveDate>) {
+        let start_line = self
+            .layouts
+            .get(message)
+            .map_or(self.render.lines.len(), |layout| layout.start_line);
+        let group_day = message.checked_sub(1).and_then(|previous| {
+            self.layouts
+                .get(previous)
+                .map(|layout| (layout.group_after.clone(), layout.day_after))
+        });
+        let (group, day) = group_day.unwrap_or_default();
+        self.render.lines.truncate(start_line);
+        self.render
+            .markdown_links
+            .retain(|link| link.row < start_line);
+        self.render.user_lines.retain(|line| *line < start_line);
+        self.render
+            .image_lines
+            .retain(|(line, _)| *line < start_line);
+        self.render
+            .call_lines
+            .retain(|(line, _)| *line < start_line);
+        self.render
+            .timestamp_headers
+            .retain(|header| header.line < start_line);
+        if self
+            .render
+            .focus_line
+            .is_some_and(|line| line >= start_line)
+        {
+            self.render.focus_line = None;
+        }
+        self.total_rows = self
+            .line_rows
+            .get(start_line)
+            .copied()
+            .unwrap_or(self.total_rows);
+        self.line_rows.truncate(start_line);
+        self.layouts.truncate(message);
+        (group, day)
+    }
+
+    fn reset(&mut self) {
+        let generation = self.generation.wrapping_add(1);
+        let message_builds = self.message_builds;
+        let metadata_parses = self.metadata_parses;
+        *self = Self::default();
+        self.generation = generation;
+        self.message_builds = message_builds;
+        self.metadata_parses = metadata_parses;
+    }
+
+    fn index_message(&mut self, app: &App, index: usize) -> usize {
+        self.metadata_parses = self.metadata_parses.saturating_add(1);
+        let message = &app.messages[index];
+        let calls = message
+            .meta
+            .as_deref()
+            .map(persisted_calls)
+            .unwrap_or_default();
+        let mut dirty = index;
+        for (id, _, _) in &calls {
+            if !id.is_empty() {
+                self.called.insert(id.clone());
+            }
+            if let Some(&result) = self.results.get(id) {
+                dirty = dirty.min(result);
+            }
+            self.call_owners.entry(id.clone()).or_default().push(index);
+        }
+        let result_id = (message.role == "tool")
+            .then(|| result_call_id(message))
+            .flatten();
+        if let Some(id) = &result_id {
+            if let Some(owners) = self.call_owners.get(id) {
+                if self.called.contains(id) {
+                    dirty = owners
+                        .iter()
+                        .copied()
+                        .filter(|&owner| owner < index)
+                        .fold(dirty, usize::min);
+                }
+            }
+            self.results.insert(id.clone(), index);
+        }
+        self.message_indices.insert(message.id.clone(), index);
+        self.calls_by_message.push(calls);
+        self.result_ids.push(result_id);
+        dirty
+    }
+
+    fn rebuild(&mut self, app: &App, key: ChatRenderKey, now: chrono::DateTime<chrono::Utc>) {
+        self.reset();
+        self.key = Some(key);
+        self.interaction = Some(chat_interaction_key(app));
+        self.expanded_calls.clone_from(&app.expanded_calls);
+        self.expanded_calls_revision = app.expanded_calls_revision;
+        self.footers = run_footers(app);
+        for index in 0..app.messages.len() {
+            self.index_message(app, index);
+        }
+        self.message_builds = self.message_builds.saturating_add(app.messages.len());
+        let data = MessageRenderData {
+            now,
+            results: &self.results,
+            called: &self.called,
+            calls_by_message: &self.calls_by_message,
+            result_ids: &self.result_ids,
+            footers: &self.footers,
+        };
+        let (mut part, group, day, mut layouts) = render_message_range(
+            app,
+            self.key.as_ref().unwrap().width,
+            0,
+            app.messages.len(),
+            None,
+            None,
+            &data,
+        );
+        self.append_render(std::mem::take(&mut part), self.key.as_ref().unwrap().width);
+        self.layouts.append(&mut layouts);
+        self.group = group;
+        self.day = day;
+        self.message_count = app.messages.len();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn focused_message_index(&self, id: &str) -> Option<usize> {
+        if let Some(message_id) = id.strip_prefix("msg:") {
+            return self.message_indices.get(message_id).copied();
+        }
+        self.call_owners
+            .get(id)
+            .and_then(|owners| owners.iter().copied().min())
+    }
+
+    fn interaction_dirty(&mut self, app: &App) -> usize {
+        let next = chat_interaction_key(app);
+        let mut dirty = self.message_count;
+        if let Some(previous) = &self.interaction {
+            if previous.current_question != next.current_question {
+                dirty = 0;
+            } else if previous.call_focus != next.call_focus
+                || previous.focus_actions != next.focus_actions
+            {
+                for focus in previous.call_focus.iter().chain(next.call_focus.iter()) {
+                    if let Some(index) = self.focused_message_index(focus) {
+                        dirty = dirty.min(index);
+                    }
+                }
+            }
+        }
+        if self.expanded_calls_revision != app.expanded_calls_revision {
+            for id in self
+                .expanded_calls
+                .symmetric_difference(&app.expanded_calls)
+            {
+                if let Some(index) = self
+                    .call_owners
+                    .get(id)
+                    .and_then(|owners| owners.iter().copied().min())
+                {
+                    dirty = dirty.min(index);
+                }
+            }
+            self.expanded_calls.clone_from(&app.expanded_calls);
+            self.expanded_calls_revision = app.expanded_calls_revision;
+        }
+        self.interaction = Some(next);
+        dirty
+    }
+
+    fn visible_line_range(&self, scroll_top: usize, height: usize) -> std::ops::Range<usize> {
+        let first = self
+            .line_rows
+            .partition_point(|&row| row <= scroll_top)
+            .saturating_sub(1);
+        let end = self
+            .line_rows
+            .partition_point(|&row| row < scroll_top.saturating_add(height));
+        first..end
+    }
+
+    fn attachment_change_in(&self, app: &App, range: std::ops::Range<usize>) -> Option<usize> {
+        self.layouts
+            .iter()
+            .enumerate()
+            .skip(range.start)
+            .take(range.end.saturating_sub(range.start))
+            .find_map(|(index, layout)| {
+                (app.messages.get(index).is_some_and(|message| {
+                    message.role == "user"
+                        && attachment_file_states(message, app.image_proto)
+                            != layout.attachment_files
+                }))
+                .then_some(index)
+            })
+    }
+
+    fn visible_attachment_change(
+        &self,
+        app: &App,
+        scroll_top: usize,
+        height: usize,
+    ) -> Option<usize> {
+        let visible = self.visible_line_range(scroll_top, height);
+        let first_message = self
+            .layouts
+            .partition_point(|layout| layout.end_line <= visible.start);
+        let end_message = self
+            .layouts
+            .partition_point(|layout| layout.start_line < visible.end);
+        self.attachment_change_in(app, first_message..end_message)
+    }
+
+    fn scroll_anchor_at(&self, row: usize) -> ChatScrollAnchor {
+        if row >= self.total_rows {
+            return ChatScrollAnchor::Tail {
+                row_offset: row.saturating_sub(self.total_rows),
+            };
+        }
+        let line = self
+            .line_rows
+            .partition_point(|&start| start <= row)
+            .saturating_sub(1);
+        let message = self
+            .layouts
+            .partition_point(|layout| layout.end_line <= line);
+        let Some(layout) = self.layouts.get(message) else {
+            return ChatScrollAnchor::Absolute { row };
+        };
+        let Some(start_row) = self.line_rows.get(layout.start_line).copied() else {
+            return ChatScrollAnchor::Absolute { row };
+        };
+        ChatScrollAnchor::Message {
+            index: message,
+            row_offset: row.saturating_sub(start_row),
+        }
+    }
+
+    fn row_for_scroll_anchor(&self, anchor: ChatScrollAnchor) -> usize {
+        match anchor {
+            ChatScrollAnchor::Message { index, row_offset } => {
+                let Some(layout) = self.layouts.get(index) else {
+                    return self.total_rows;
+                };
+                let start_row = self
+                    .line_rows
+                    .get(layout.start_line)
+                    .copied()
+                    .unwrap_or(self.total_rows);
+                let end_row = self
+                    .line_rows
+                    .get(layout.end_line)
+                    .copied()
+                    .unwrap_or(self.total_rows);
+                start_row.saturating_add(
+                    row_offset.min(end_row.saturating_sub(start_row).saturating_sub(1)),
+                )
+            }
+            ChatScrollAnchor::Tail { row_offset } => self.total_rows.saturating_add(row_offset),
+            ChatScrollAnchor::Absolute { row } => row.min(self.total_rows),
+        }
+    }
+
+    fn any_attachment_change(&self, app: &App) -> Option<usize> {
+        self.attachment_change_in(app, 0..self.layouts.len())
+    }
+
+    fn refresh_visible_timestamps_at(
+        &mut self,
+        app: &App,
+        scroll_top: usize,
+        height: usize,
+        width: usize,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> isize {
+        if !app.show_timestamps {
+            return 0;
+        }
+        let mut scroll_adjustment = 0isize;
+        let mut row_layout_changed = false;
+        loop {
+            let visible_top = if scroll_adjustment >= 0 {
+                scroll_top.saturating_add(scroll_adjustment as usize)
+            } else {
+                scroll_top.saturating_sub(scroll_adjustment.unsigned_abs())
+            };
+            let visible = self.visible_line_range(visible_top, height);
+            let first_header = self
+                .render
+                .timestamp_headers
+                .partition_point(|header| header.line < visible.start);
+            let end_header = self
+                .render
+                .timestamp_headers
+                .partition_point(|header| header.line < visible.end);
+            let headers = self.render.timestamp_headers[first_header..end_header].to_vec();
+            let mut changed = false;
+            for header in headers {
+                let Some(message) = app.messages.get(header.message) else {
+                    continue;
+                };
+                let updated = chat_header_at(
+                    app,
+                    &message.role,
+                    message.generated_by.as_deref(),
+                    Some(&message.created_at),
+                    now,
+                );
+                if self
+                    .render
+                    .lines
+                    .get(header.line)
+                    .is_some_and(|line| *line == updated)
+                {
+                    continue;
+                }
+                let Some(old_row) = self.line_rows.get(header.line).copied() else {
+                    continue;
+                };
+                let old_end = self
+                    .line_rows
+                    .get(header.line + 1)
+                    .copied()
+                    .unwrap_or(self.total_rows);
+                let old_height = old_end.saturating_sub(old_row);
+                let new_height = wrapped_line_rows(std::slice::from_ref(&updated), width as u16).1;
+                self.render.lines[header.line] = updated;
+                changed = true;
+                let delta = new_height as isize - old_height as isize;
+                if delta == 0 {
+                    continue;
+                }
+                let adjusted_top = if scroll_adjustment >= 0 {
+                    scroll_top.saturating_add(scroll_adjustment as usize)
+                } else {
+                    scroll_top.saturating_sub(scroll_adjustment.unsigned_abs())
+                };
+                if old_row < adjusted_top {
+                    scroll_adjustment = scroll_adjustment.saturating_add(delta);
+                }
+                for row in self.line_rows.iter_mut().skip(header.line + 1) {
+                    if delta > 0 {
+                        *row = row.saturating_add(delta as usize);
+                    } else {
+                        *row = row.saturating_sub(delta.unsigned_abs());
+                    }
+                }
+                if delta > 0 {
+                    self.total_rows = self.total_rows.saturating_add(delta as usize);
+                } else {
+                    self.total_rows = self.total_rows.saturating_sub(delta.unsigned_abs());
+                }
+                row_layout_changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        if row_layout_changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        scroll_adjustment
+    }
+
+    fn sync(&mut self, app: &App, width: usize) {
+        self.sync_at(app, width, chrono::Utc::now());
+    }
+
+    fn sync_at(&mut self, app: &App, width: usize, now: chrono::DateTime<chrono::Utc>) {
+        let key = chat_render_key(app, width);
+        if self.key.as_ref() != Some(&key) || self.message_count > app.messages.len() {
+            self.rebuild(app, key, now);
+            return;
+        }
+        let first_new = self.message_count;
+        let mut dirty = self.interaction_dirty(app);
+        for index in first_new..app.messages.len() {
+            dirty = dirty.min(self.index_message(app, index));
+        }
+        if dirty == app.messages.len() && first_new == app.messages.len() {
+            return;
+        }
+        self.render_from(app, width, dirty, now);
+    }
+
+    fn render_from(
+        &mut self,
+        app: &App,
+        width: usize,
+        dirty: usize,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let first_new = self.message_count;
+        let (group, day) = if dirty < first_new {
+            self.truncate_from(dirty)
+        } else {
+            (self.group.clone(), self.day)
+        };
+        self.message_builds = self
+            .message_builds
+            .saturating_add(app.messages.len().saturating_sub(dirty));
+        let data = MessageRenderData {
+            now,
+            results: &self.results,
+            called: &self.called,
+            calls_by_message: &self.calls_by_message,
+            result_ids: &self.result_ids,
+            footers: &self.footers,
+        };
+        let (mut part, group, day, mut layouts) =
+            render_message_range(app, width, dirty, app.messages.len(), group, day, &data);
+        let line_offset = self.render.lines.len();
+        for layout in &mut layouts {
+            layout.start_line += line_offset;
+            layout.end_line += line_offset;
+        }
+        self.append_render(std::mem::take(&mut part), width);
+        self.layouts.append(&mut layouts);
+        self.group = group;
+        self.day = day;
+        self.message_count = app.messages.len();
+        if dirty < first_new {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    fn render_from_preserving_scroll(
+        &mut self,
+        app: &App,
+        width: usize,
+        dirty: usize,
+        now: chrono::DateTime<chrono::Utc>,
+        scroll_top: Option<usize>,
+    ) -> Option<usize> {
+        let anchor = scroll_top.map(|row| self.scroll_anchor_at(row));
+        self.render_from(app, width, dirty, now);
+        anchor.map(|anchor| self.row_for_scroll_anchor(anchor))
+    }
+}
+
+fn chat_render_key(app: &App, width: usize) -> ChatRenderKey {
+    ChatRenderKey {
+        width,
+        color: app.color,
+        show_timestamps: app.show_timestamps,
+        image_proto: app.image_proto,
+    }
+}
+
+fn chat_interaction_key(app: &App) -> ChatInteractionKey {
+    ChatInteractionKey {
+        call_focus: app.call_focus.clone(),
+        current_question: app.current_question().is_some(),
+        focus_actions: app.chat_focus_actions_available(),
+    }
+}
+
+struct MessageRenderData<'a> {
+    now: chrono::DateTime<chrono::Utc>,
+    results: &'a HashMap<String, usize>,
+    called: &'a HashSet<String>,
+    calls_by_message: &'a [Vec<(String, String, String)>],
+    result_ids: &'a [Option<String>],
+    footers: &'a HashMap<usize, String>,
+}
+
+fn render_message_range(
+    app: &App,
+    width: usize,
+    start: usize,
+    end: usize,
+    mut group: Option<String>,
+    mut day: Option<chrono::NaiveDate>,
+    data: &MessageRenderData<'_>,
+) -> (
+    ChatRender,
+    Option<String>,
+    Option<chrono::NaiveDate>,
+    Vec<MessageLayout>,
+) {
+    let mut render = ChatRender::default();
+    let mut layouts = Vec::with_capacity(end.saturating_sub(start));
+    let focus_actions = app.chat_focus_actions_available();
+    let open_group = |lines: &mut Vec<Line<'static>>,
+                      timestamp_headers: &mut Vec<TimestampHeader>,
+                      group: &mut Option<String>,
+                      message: usize,
+                      role: &str,
+                      generated_by: Option<&str>,
+                      when: Option<&str>| {
+        let key = generated_by
+            .map(|marker| format!("generated:{marker}"))
+            .unwrap_or_else(|| speaker(role).to_owned());
+        if group.as_deref() != Some(key.as_str()) {
+            if group.is_some() {
+                lines.push(Line::raw(""));
+            }
+            let line = lines.len();
+            lines.push(chat_header_at(app, role, generated_by, when, data.now));
+            if app.show_timestamps {
+                timestamp_headers.push(TimestampHeader { line, message });
+            }
+            *group = Some(key);
+        }
+    };
+
+    for (mi, message) in app.messages.iter().enumerate().take(end).skip(start) {
+        let message_start = render.lines.len();
+        let mut attachment_files = Vec::new();
+        let when = Some(message.created_at.as_str());
+        if let Some(current_day) =
+            ui::local_day(&message.created_at).filter(|_| app.show_timestamps)
+        {
+            if day.is_some_and(|previous| previous != current_day) {
+                let label = current_day.format("%a, %-d %b %Y").to_string();
+                render.lines.push(Line::raw(""));
+                render.lines.push(Line::styled(
+                    format!("──── {label} ────"),
+                    ui::dim(app.color),
+                ));
+                group = None;
+            }
+            day = Some(current_day);
+        }
+        match message.role.as_str() {
+            "user" => {
+                if message.generated_by.is_none() {
+                    render.user_lines.push(render.lines.len());
+                }
+                open_group(
+                    &mut render.lines,
+                    &mut render.timestamp_headers,
+                    &mut group,
+                    mi,
+                    "user",
+                    message.generated_by.as_deref(),
+                    when,
+                );
+                if let Some(from) = sent_elsewhere(app, message) {
+                    render.lines.push(Line::styled(
+                        format!("  sent from {from}"),
+                        ui::dim(app.color),
+                    ));
+                }
+                if let Some(mark) = steer_mark(message) {
+                    render.lines.push(Line::styled(
+                        format!("  {mark}"),
+                        fg(app.color, Color::Yellow),
+                    ));
+                }
+                let focused = app.current_question().is_none()
+                    && app.call_focus.as_deref() == Some(&format!("msg:{}", message.id));
+                if focused {
+                    render.focus_line = Some(render.lines.len());
+                }
+                if let Some(instructions) =
+                    generated_topic_instructions(message.generated_by.as_deref())
+                {
+                    render
+                        .lines
+                        .push(mention_line(instructions.summary, app.color));
+                    if !focused && app.current_question().is_none() {
+                        render.lines.push(Line::styled(
+                            "  [ ] select · Enter view raw instructions",
+                            ui::dim(app.color),
+                        ));
+                    }
+                } else {
+                    for line in message.content.lines() {
+                        render
+                            .lines
+                            .push(mention_line(&truncate_chars(line, 2000), app.color));
+                    }
+                }
+                let attachments = message_attachments(message, app.image_proto);
+                attachment_files = attachments
+                    .iter()
+                    .filter(|attachment| {
+                        !attachment.reference
+                            || (app.image_proto.is_some()
+                                && attachment
+                                    .mime
+                                    .as_deref()
+                                    .is_some_and(formless_core::daemon::is_raster_image))
+                    })
+                    .filter_map(|attachment| {
+                        attachment.path.as_ref().map(|_| AttachmentFileState {
+                            exists: attachment.exists,
+                            is_file: attachment.is_file,
+                        })
+                    })
+                    .collect();
+                for attachment in &attachments {
+                    if !attachment.reference
+                        && (attachment.expired || (attachment.path.is_some() && !attachment.exists))
+                    {
+                        render.lines.push(Line::styled(
+                            format!(
+                                "  📎 {} · expired (removed by artifact retention)",
+                                attachment.name.as_deref().unwrap_or("attachment")
+                            ),
+                            ui::dim(app.color),
+                        ));
+                    }
+                }
+                if let Some(proto) = app.image_proto {
+                    for attachment in &attachments {
+                        if !attachment
+                            .mime
+                            .as_deref()
+                            .is_some_and(formless_core::daemon::is_raster_image)
+                            || !attachment.is_file
+                        {
+                            continue;
+                        }
+                        let Some(path) = attachment.path.as_deref() else {
+                            continue;
+                        };
+                        let name = attachment.name.as_deref().unwrap_or("image");
+                        if images::drawable(proto, path) {
+                            render
+                                .lines
+                                .push(Line::styled(format!("  🖼 {name}"), ui::dim(app.color)));
+                            render
+                                .image_lines
+                                .push((render.lines.len(), path.to_string()));
+                            render
+                                .lines
+                                .extend((0..images::ROWS).map(|_| Line::raw("")));
+                        } else {
+                            render.lines.push(Line::styled(
+                                format!("  🖼 {name} · can't be shown in this terminal"),
+                                ui::dim(app.color),
+                            ));
+                        }
+                    }
+                }
+                if focused {
+                    render.lines.push(focus_hint(
+                        app.color,
+                        message.generated_by.is_none(),
+                        generated_topic_instructions(message.generated_by.as_deref()).is_some(),
+                    ));
+                }
+            }
+            "tool" => {
+                if data
+                    .result_ids
+                    .get(mi)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|id| data.called.contains(id))
+                {
+                    layouts.push(MessageLayout {
+                        seq: message.seq,
+                        width,
+                        start_line: message_start,
+                        end_line: render.lines.len(),
+                        group_after: group.clone(),
+                        day_after: day,
+                        attachment_files: Vec::new(),
+                    });
+                    continue;
+                }
+                open_group(
+                    &mut render.lines,
+                    &mut render.timestamp_headers,
+                    &mut group,
+                    mi,
+                    "assistant",
+                    None,
+                    when,
+                );
+                render.lines.push(tool_result_line(message, app.color));
+            }
+            "system-note" => {
+                open_group(
+                    &mut render.lines,
+                    &mut render.timestamp_headers,
+                    &mut group,
+                    mi,
+                    "system-note",
+                    None,
+                    when,
+                );
+                for line in message.content.lines() {
+                    render.lines.push(Line::styled(
+                        format!("  {line}"),
+                        ui::dim(app.color).add_modifier(Modifier::ITALIC),
+                    ));
+                }
+            }
+            _ => {
+                open_group(
+                    &mut render.lines,
+                    &mut render.timestamp_headers,
+                    &mut group,
+                    mi,
+                    "assistant",
+                    None,
+                    when,
+                );
+                if let Some(via) = served_by(message) {
+                    render
+                        .lines
+                        .push(Line::styled(format!("  {via}"), ui::dim(app.color)));
+                }
+                let focused = app.call_focus.as_deref() == Some(&format!("msg:{}", message.id));
+                if focused {
+                    render.focus_line = Some(render.lines.len());
+                }
+                if is_placeholder(message) {
+                    render.lines.push(Line::styled(
+                        format!("  {}", message.content),
+                        ui::dim(app.color),
+                    ));
+                } else {
+                    app.markdown_cached(message, width)
+                        .append_to(&mut render.lines, &mut render.markdown_links);
+                }
+                if let Some(note) = stored_stop_note(message) {
+                    render
+                        .lines
+                        .push(Line::styled(format!("  {note}"), ui::dim(app.color)));
+                }
+                if focused {
+                    render.lines.push(focus_hint(app.color, false, false));
+                }
+                if let Some(calls) = data.calls_by_message.get(mi) {
+                    for call in calls {
+                        let focused = !call.0.is_empty()
+                            && !call.0.starts_with("msg:")
+                            && app.call_focus.as_deref() == Some(call.0.as_str());
+                        if focused {
+                            render.focus_line = Some(render.lines.len());
+                        }
+                        render.call_lines.push((render.lines.len(), call.0.clone()));
+                        let result = data
+                            .results
+                            .get(&call.0)
+                            .and_then(|&index| app.messages.get(index));
+                        let mut block = tool_call_block(app, call, result);
+                        if focused && focus_actions {
+                            block.insert(
+                                1,
+                                Line::styled(
+                                    "  ▲ Enter toggle · F6 full call · c copy · C Markdown · [ ] move · Esc",
+                                    bold_fg(app.color, Color::Yellow),
+                                ),
+                            );
+                        }
+                        render.lines.extend(block);
+                    }
+                }
+            }
+        }
+        if let Some(footer) = data.footers.get(&mi) {
+            render
+                .lines
+                .push(Line::styled(format!("  {footer}"), ui::dim(app.color)));
+        }
+        layouts.push(MessageLayout {
+            seq: message.seq,
+            width,
+            start_line: message_start,
+            end_line: render.lines.len(),
+            group_after: group.clone(),
+            day_after: day,
+            attachment_files,
+        });
+    }
+    (render, group, day, layouts)
+}
+
+/// Uncached reference renderer for comparing indexed chat output in tests.
+#[cfg(test)]
+fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
     let mut lines: Vec<Line> = Vec::new();
     let mut markdown_links = Vec::new();
     let mut focus_line = None;
@@ -17730,7 +18893,770 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
         user_lines,
         image_lines,
         call_lines,
+        timestamp_headers: Vec::new(),
     }
+}
+
+fn search_jump_line(
+    message_id: &str,
+    call_id: Option<&str>,
+    message_indices: &HashMap<String, usize>,
+    layouts: &[MessageLayout],
+    call_lines: &[(usize, String)],
+) -> (Option<usize>, bool) {
+    let call_line = call_id.and_then(|call| {
+        call_lines
+            .iter()
+            .find(|(_, id)| id == call)
+            .map(|(line, _)| *line)
+    });
+    if let Some(layout) = message_indices
+        .get(message_id)
+        .and_then(|&message| layouts.get(message))
+    {
+        if layout.end_line > layout.start_line {
+            return (Some(layout.start_line), false);
+        }
+        if call_line.is_some() {
+            return (call_line, true);
+        }
+        return (layout.start_line.checked_sub(1), true);
+    }
+    (call_line, call_line.is_some())
+}
+
+fn refresh_timestamp_headers(
+    app: &App,
+    render: &mut ChatRender,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    if !app.show_timestamps {
+        return;
+    }
+    for header in &render.timestamp_headers {
+        if let Some(line) = render.lines.get_mut(header.line) {
+            if let Some(message) = app.messages.get(header.message) {
+                *line = chat_header_at(
+                    app,
+                    &message.role,
+                    message.generated_by.as_deref(),
+                    Some(&message.created_at),
+                    now,
+                );
+            }
+        }
+    }
+}
+
+fn chat_lines(app: &mut App, width: usize, height: usize) -> ChatRender {
+    let (mut render, group) = {
+        let mut index = app.chat_index.borrow_mut();
+        index.sync(app, width);
+        let now = chrono::Utc::now();
+        if let Some(dirty) = index.any_attachment_change(app) {
+            if let Some(top) =
+                index.render_from_preserving_scroll(app, width, dirty, now, app.chat_scroll_top)
+            {
+                app.chat_scroll_top = Some(top);
+            }
+        }
+        let mut render = index.render.clone();
+        refresh_timestamp_headers(app, &mut render, chrono::Utc::now());
+        let target = app
+            .search_jump
+            .as_ref()
+            .filter(|target| target.ready && app.is_current(&target.session));
+        if let Some(target) = target {
+            (render.search_line, render.search_nearby) = search_jump_line(
+                &target.message,
+                target.call.as_deref(),
+                &index.message_indices,
+                &index.layouts,
+                &render.call_lines,
+            );
+        }
+        (render, index.group.clone())
+    };
+    append_chat_tail(app, width, height, &mut render, group);
+    render
+}
+
+fn append_chat_tail(
+    app: &App,
+    width: usize,
+    height: usize,
+    render: &mut ChatRender,
+    mut group: Option<String>,
+) {
+    let open_group = |lines: &mut Vec<Line<'static>>,
+                      group: &mut Option<String>,
+                      role: &str,
+                      generated_by: Option<&str>,
+                      when: Option<&str>| {
+        let key = generated_by
+            .map(|marker| format!("generated:{marker}"))
+            .unwrap_or_else(|| speaker(role).to_owned());
+        if group.as_deref() != Some(key.as_str()) {
+            if group.is_some() {
+                lines.push(Line::raw(""));
+            }
+            lines.push(chat_header(app, role, generated_by, when));
+            *group = Some(key);
+        }
+    };
+    let lines = &mut render.lines;
+    let shown = live_tree(&app.live_tools);
+    if !shown.is_empty() {
+        open_group(lines, &mut group, "assistant", None, None);
+        for (call, folded) in shown {
+            let version = if call.version > 0 {
+                format!(" v{}", call.version)
+            } else {
+                String::new()
+            };
+            let indent = "  ".repeat(call.depth);
+            let branch = if call.depth > 0 { "└ " } else { "" };
+            let (mark, style) = match call.status.as_str() {
+                "running" => (
+                    if theme::redundant(app.color) {
+                        format!("running {}", app.spinner())
+                    } else {
+                        app.spinner().to_string()
+                    },
+                    bold_fg(app.color, Color::Yellow),
+                ),
+                "ok" => (
+                    ui::status_text(app.color, SemanticTone::Good, "✓"),
+                    fg(app.color, Color::Green),
+                ),
+                _ => (
+                    ui::status_text(app.color, SemanticTone::Bad, "✗"),
+                    fg(app.color, Color::Red),
+                ),
+            };
+            let elapsed = match call.elapsed_ms {
+                Some(ms) => format!("{:.1}s", ms as f64 / 1000.0),
+                None => format_live_elapsed(call.started.elapsed()),
+            };
+            let mut spans = vec![Span::styled(
+                format!(
+                    "  {indent}{branch}{mark} {}{} · {elapsed}{}  ",
+                    call.name,
+                    version,
+                    if folded > 0 {
+                        format!(" · +{folded} nested")
+                    } else {
+                        String::new()
+                    }
+                ),
+                style,
+            )];
+            if let Some((fraction, label)) =
+                call.progress.as_ref().filter(|_| call.status == "running")
+            {
+                spans.push(Span::styled(
+                    format!("{}  ", progress_text(*fraction, label)),
+                    fg(app.color, Color::Cyan),
+                ));
+            }
+            if let Some(secs) = call.stalled_secs {
+                spans.push(Span::styled(
+                    format!("stalled {secs}s · /cancel  "),
+                    bold_fg(app.color, Color::Red),
+                ));
+            }
+            spans.push(Span::styled(
+                ui::summarize_args(&call.arguments, 160),
+                bold_fg(app.color, Color::Yellow),
+            ));
+            lines.push(Line::from(spans));
+        }
+    }
+    if app.messages.is_empty() && !app.running() && app.run_banner.is_none() {
+        *lines = welcome_lines(app.color, height);
+        return;
+    }
+    if app.show_thinking && !app.thinking.is_empty() {
+        if group.is_some() {
+            lines.push(Line::raw(""));
+        }
+        let count = app.thinking.lines().count();
+        lines.push(Line::styled(
+            format!(
+                "▍Thinking · {count} line{}",
+                if count == 1 { "" } else { "s" }
+            ),
+            thinking_style(app.color),
+        ));
+        for row in thinking_rows(&app.thinking, width.saturating_sub(2), THINKING_ROWS) {
+            lines.push(Line::styled(format!("  {row}"), thinking_style(app.color)));
+        }
+        group = None;
+    }
+    if let Some(recap) = app.recap.as_ref().filter(|_| !app.running()) {
+        lines.extend(recap_lines(recap, app.recap_open, app.color));
+    }
+    if let Some((status, reason)) = app.run_banner.as_ref().filter(|_| !app.running()) {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            format!(
+                "  ⏸ {} {status}{}",
+                i18n::tr("The last Run was"),
+                if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", truncate_chars(reason, 200))
+                }
+            ),
+            bold_fg(app.color, Color::Yellow),
+        ));
+        lines.push(Line::styled(
+            format!(
+                "    {}",
+                i18n::tr("Enter (empty input) or /resume retries it · /abandon closes it")
+            ),
+            ui::dim(app.color),
+        ));
+    }
+    if !app.streaming.is_empty() || app.running() {
+        open_group(lines, &mut group, "assistant", None, None);
+        app.streaming_markdown(width)
+            .append_to(lines, &mut render.markdown_links);
+        if app.streaming.is_empty() {
+            lines.push(Line::styled(
+                format!("  {}", app.activity_text().unwrap_or_else(|| "…".into())),
+                bold_fg(app.color, Color::Yellow),
+            ));
+        }
+    }
+    if !app.plan.is_empty() {
+        lines.extend(plan_lines(
+            &app.plan,
+            app.plan_state.as_ref(),
+            app.running(),
+            width,
+            app.color,
+        ));
+    }
+    if let Some(step) = &app.step {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            format!(
+                "  ⏸ {} {} ({} of {})",
+                i18n::tr("Step mode · about to call"),
+                step.tool_name,
+                step.index + 1,
+                step.count
+            ),
+            bold_fg(app.color, Color::Magenta),
+        ));
+        for line in pretty_json(&step.arguments).lines().take(12) {
+            lines.push(Line::styled(
+                format!("    {}", run_file_safe_text(line)),
+                ui::dim(app.color),
+            ));
+        }
+        lines.push(Line::styled(
+            format!(
+                "    {}",
+                i18n::tr("Enter run it · e edit the arguments · s skip it · a run the rest · Esc stop the Run")
+            ),
+            ui::dim(app.color),
+        ));
+    }
+    if !app.queued.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            format!(
+                "  ⏳ {} ({}) · /queue edit|rm|up|down N",
+                i18n::tr("Queued for after this Run"),
+                app.queued.len()
+            ),
+            ui::dim(app.color),
+        ));
+        for (i, queued) in app.queued.iter().enumerate() {
+            let editing = app.editing_queued.is_some_and(|edit| edit.id == queued.id);
+            let first = queued.content.lines().next().unwrap_or_default();
+            lines.push(Line::styled(
+                format!(
+                    "    {}. {}{}",
+                    i + 1,
+                    truncate_chars(first, width.saturating_sub(10).max(20)),
+                    if editing { "  (editing)" } else { "" }
+                ),
+                if editing {
+                    fg(app.color, Color::Magenta)
+                } else {
+                    ui::dim(app.color)
+                },
+            ));
+        }
+    }
+}
+
+fn wrapped_line_rows(lines: &[Line<'static>], width: u16) -> (Vec<usize>, usize) {
+    let mut starts = Vec::with_capacity(lines.len());
+    let mut rows = 0;
+    for line in lines {
+        starts.push(rows);
+        rows += if line.width() <= usize::from(width) {
+            1
+        } else {
+            Paragraph::new(line.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(width)
+                .max(1)
+        };
+    }
+    (starts, rows)
+}
+
+fn line_global_row(
+    line: usize,
+    base_line_count: usize,
+    base_rows: usize,
+    base_starts: &[usize],
+    tail_starts: &[usize],
+) -> Option<usize> {
+    if line < base_line_count {
+        base_starts.get(line).copied()
+    } else {
+        tail_starts
+            .get(line - base_line_count)
+            .map(|row| base_rows + row)
+    }
+}
+
+fn visible_chat_lines(
+    base: &[Line<'static>],
+    base_starts: &[usize],
+    base_rows: usize,
+    tail: &[Line<'static>],
+    tail_starts: &[usize],
+    scroll_top: usize,
+    height: usize,
+) -> (Vec<Line<'static>>, usize) {
+    let end = scroll_top.saturating_add(height);
+    let mut visible = Vec::new();
+    let mut offset = 0;
+    if scroll_top < base_rows && !base.is_empty() {
+        let first = base_starts
+            .partition_point(|&row| row <= scroll_top)
+            .saturating_sub(1);
+        offset = scroll_top.saturating_sub(base_starts[first]);
+        for (line, &row) in base.iter().zip(base_starts).skip(first) {
+            if row >= end {
+                break;
+            }
+            visible.push(line.clone());
+        }
+    }
+    if end > base_rows && !tail.is_empty() {
+        let tail_top = scroll_top.saturating_sub(base_rows);
+        let tail_end = end.saturating_sub(base_rows);
+        let first = tail_starts
+            .partition_point(|&row| row <= tail_top)
+            .saturating_sub(1);
+        if visible.is_empty() {
+            offset = tail_top.saturating_sub(tail_starts[first]);
+        }
+        for (line, &row) in tail.iter().zip(tail_starts).skip(first) {
+            if row >= tail_end {
+                break;
+            }
+            visible.push(line.clone());
+        }
+    }
+    (visible, offset)
+}
+
+fn draw_chat_fast(
+    f: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    width: u16,
+    height: usize,
+) -> Option<keys::ChatFocus> {
+    let mut index = app.chat_index.borrow_mut();
+    index.sync(app, usize::from(width));
+    let mut tail = ChatRender::default();
+    append_chat_tail(
+        app,
+        usize::from(width),
+        height,
+        &mut tail,
+        index.group.clone(),
+    );
+    let (tail_starts, tail_rows) = wrapped_line_rows(&tail.lines, width);
+    let now = chrono::Utc::now();
+    loop {
+        let base_rows = index.total_rows;
+        let base_line_count = index.render.lines.len();
+        let rows = base_rows.saturating_add(tail_rows);
+        let max_top = rows.saturating_sub(height);
+        let search_ready = app
+            .search_jump
+            .as_ref()
+            .is_some_and(|target| target.ready && app.is_current(&target.session));
+        let search_row = app
+            .search_jump
+            .as_ref()
+            .filter(|target| target.ready && app.is_current(&target.session))
+            .and_then(|target| {
+                let (line, _) = search_jump_line(
+                    &target.message,
+                    target.call.as_deref(),
+                    &index.message_indices,
+                    &index.layouts,
+                    &index.render.call_lines,
+                );
+                line.and_then(|line| {
+                    line_global_row(
+                        line,
+                        base_line_count,
+                        base_rows,
+                        &index.line_rows,
+                        &tail_starts,
+                    )
+                })
+            });
+        let focus_row = app
+            .scroll_to_focus
+            .then(|| {
+                index
+                    .render
+                    .focus_line
+                    .and_then(|line| index.line_rows.get(line).copied())
+            })
+            .flatten();
+        let reset_to_bottom = search_ready && search_row.is_none();
+        let current_top = if reset_to_bottom {
+            max_top
+        } else {
+            app.chat_scroll_top.unwrap_or(max_top)
+        };
+        let mut viewport_top = if reset_to_bottom {
+            max_top
+        } else {
+            current_top.min(max_top)
+        };
+        if let Some(row) = search_row.or(focus_row) {
+            if row < current_top || row >= current_top.saturating_add(height) {
+                viewport_top = row.saturating_sub(height / 3).min(max_top);
+            }
+        }
+
+        if let Some(dirty) = index.visible_attachment_change(app, viewport_top, height) {
+            let preserve_viewport = app
+                .chat_scroll_top
+                .is_some_and(|top| viewport_top == top.min(max_top))
+                .then_some(viewport_top);
+            if let Some(top) = index.render_from_preserving_scroll(
+                app,
+                usize::from(width),
+                dirty,
+                now,
+                preserve_viewport,
+            ) {
+                app.chat_scroll_top = Some(top);
+            }
+            continue;
+        }
+        let generation = index.generation;
+        let timestamp_scroll_adjustment =
+            index.refresh_visible_timestamps_at(app, viewport_top, height, usize::from(width), now);
+        if let Some(top) = app.chat_scroll_top.as_mut() {
+            if viewport_top == (*top).min(max_top) {
+                if timestamp_scroll_adjustment >= 0 {
+                    *top = top.saturating_add(timestamp_scroll_adjustment as usize);
+                } else {
+                    *top = top.saturating_sub(timestamp_scroll_adjustment.unsigned_abs());
+                }
+            }
+        }
+        if index.generation != generation {
+            continue;
+        }
+        break;
+    }
+    if app.user_rows_generation != index.generation {
+        app.user_rows.clear();
+        app.user_rows_generation = index.generation;
+    }
+    let user_row_count = app.user_rows.len();
+    let new_user_rows = index
+        .render
+        .user_lines
+        .iter()
+        .skip(user_row_count)
+        .filter_map(|&line| index.line_rows.get(line).copied());
+    app.user_rows.extend(new_user_rows);
+    let focus_line = index.render.focus_line;
+    let mut search_line = None;
+    let mut search_nearby = false;
+    if let Some(target) = app
+        .search_jump
+        .as_ref()
+        .filter(|target| target.ready && app.is_current(&target.session))
+    {
+        (search_line, search_nearby) = search_jump_line(
+            &target.message,
+            target.call.as_deref(),
+            &index.message_indices,
+            &index.layouts,
+            &index.render.call_lines,
+        );
+    }
+    let base_rows = index.total_rows;
+    let base_line_count = index.render.lines.len();
+    let rows = base_rows.saturating_add(tail_rows);
+
+    let focus = app
+        .call_focus
+        .as_deref()
+        .filter(|_| app.chat_focus_input_available())
+        .map(|id| {
+            if focus_line.is_none() || !app.chat_focus_actions_available() {
+                keys::ChatFocus::Unavailable
+            } else if id.starts_with("msg:") {
+                keys::ChatFocus::Message
+            } else {
+                keys::ChatFocus::Call
+            }
+        });
+    app.chat_view_height = height;
+    app.chat_line_count = rows;
+    let max_top = rows.saturating_sub(height);
+    let search_ready = app
+        .search_jump
+        .as_ref()
+        .is_some_and(|target| target.ready && app.is_current(&target.session));
+    let search_row = search_ready
+        .then(|| {
+            search_line.and_then(|line| {
+                line_global_row(
+                    line,
+                    base_line_count,
+                    base_rows,
+                    &index.line_rows,
+                    &tail_starts,
+                )
+            })
+        })
+        .flatten();
+    if search_ready {
+        app.search_jump = None;
+        if search_row.is_none() {
+            app.chat_scroll_top = None;
+            app.notes.push(
+                "Search hit could not be shown in this view; following the Session bottom.".into(),
+            );
+        } else if search_nearby {
+            app.notes.push(
+                "Search hit is grouped with other content; showing its nearest visible context."
+                    .into(),
+            );
+        }
+    }
+    let focus_row = focus_line
+        .filter(|_| std::mem::take(&mut app.scroll_to_focus))
+        .and_then(|line| index.line_rows.get(line).copied());
+    let mut target_row = search_row.or(focus_row);
+    if let Some(row) = target_row.take() {
+        let top = app.chat_scroll_top.unwrap_or(max_top);
+        if row < top || row >= top + height {
+            app.chat_scroll_top = Some(row.saturating_sub(height / 3).min(max_top));
+        }
+    }
+    let scroll_top = match app.chat_scroll_top {
+        Some(top) => top.min(max_top),
+        None => max_top,
+    };
+    if app.chat_scroll_top == Some(scroll_top) && scroll_top >= max_top {
+        app.chat_scroll_top = None;
+    }
+    match app.chat_scroll_top {
+        None => app.unseen_from = None,
+        Some(_) if app.unseen_from.is_none() => app.unseen_from = Some(rows),
+        Some(_) => {}
+    }
+    let unseen = app.unseen_from.map_or(0, |from| rows.saturating_sub(from));
+    let mut block = ui::panel(" Chat ", app.color, Color::DarkGray);
+    app.new_badge = None;
+    if unseen > 0 {
+        let label = format!(
+            " ↓ {unseen} new line{} · End ",
+            if unseen == 1 { "" } else { "s" }
+        );
+        let badge_width = Span::raw(label.as_str()).width() as u16;
+        let right = area.right().saturating_sub(2);
+        app.new_badge = Some((
+            area.bottom().saturating_sub(1),
+            right.saturating_sub(badge_width),
+            right,
+        ));
+        block = block.title_bottom(
+            Line::styled(
+                label,
+                bold_fg(app.color, Color::Black).bg(if app.color {
+                    Color::Yellow
+                } else {
+                    Color::Reset
+                }),
+            )
+            .right_aligned(),
+        );
+    }
+    if app.chat_scroll_top.is_some() {
+        block = block.title(
+            Line::styled(
+                {
+                    let here = app
+                        .user_rows
+                        .partition_point(|&row| row <= scroll_top + height / 3);
+                    let of = app.user_rows.len();
+                    let msg = if of > 0 {
+                        format!("message {}/{of} · ", here.max(1))
+                    } else {
+                        String::new()
+                    };
+                    let line = (scroll_top + height).min(rows);
+                    format!(
+                        " {msg}line {line}/{rows} · {}% · End to follow ",
+                        line * 100 / rows.max(1)
+                    )
+                },
+                bold_fg(app.color, Color::Yellow),
+            )
+            .right_aligned(),
+        );
+    }
+
+    let end = scroll_top.saturating_add(height);
+    let mut painted = Vec::new();
+    let mut append_painted = |links: &[markdown::Link], line_offset: usize| {
+        let first = links.partition_point(|link| {
+            line_global_row(
+                link.row + line_offset,
+                base_line_count,
+                base_rows,
+                &index.line_rows,
+                &tail_starts,
+            )
+            .is_some_and(|row| row < scroll_top)
+        });
+        for link in links.iter().skip(first) {
+            let Some(row) = line_global_row(
+                link.row + line_offset,
+                base_line_count,
+                base_rows,
+                &index.line_rows,
+                &tail_starts,
+            ) else {
+                continue;
+            };
+            if row >= end {
+                break;
+            }
+            let global_line = link.row + line_offset;
+            let line = if global_line < base_line_count {
+                &index.render.lines[global_line]
+            } else {
+                &tail.lines[global_line - base_line_count]
+            };
+            if line.width() <= usize::from(width) {
+                painted.push(links::Painted {
+                    y: area.y + 1 + (row - scroll_top) as u16,
+                    x0: area.x + 1 + link.columns.start as u16,
+                    x1: area.x + link.columns.end as u16,
+                    url: link.target.to_string(),
+                });
+            }
+        }
+    };
+    append_painted(&index.render.markdown_links, 0);
+    append_painted(&tail.markdown_links, base_line_count);
+    drop(append_painted);
+
+    let (visible, offset) = visible_chat_lines(
+        &index.render.lines,
+        &index.line_rows,
+        base_rows,
+        &tail.lines,
+        &tail_starts,
+        scroll_top,
+        height,
+    );
+    f.render_widget(
+        Paragraph::new(visible)
+            .wrap(Wrap { trim: false })
+            .block(block)
+            .scroll((offset.min(u16::MAX as usize) as u16, 0)),
+        area,
+    );
+
+    let first_call = index.render.call_lines.partition_point(|(line, _)| {
+        index
+            .line_rows
+            .get(*line)
+            .is_some_and(|row| *row < scroll_top)
+    });
+    let visible_calls: Vec<_> = index
+        .render
+        .call_lines
+        .iter()
+        .skip(first_call)
+        .take_while(|(line, _)| index.line_rows.get(*line).is_some_and(|row| *row < end))
+        .filter_map(|(line, id)| Some((index.line_rows.get(*line).copied()?, id.clone())))
+        .collect();
+    let first_image = index.render.image_lines.partition_point(|(line, _)| {
+        index
+            .line_rows
+            .get(*line)
+            .is_some_and(|row| *row < scroll_top)
+    });
+    let visible_images: Vec<_> = index
+        .render
+        .image_lines
+        .iter()
+        .skip(first_image)
+        .take_while(|(line, _)| index.line_rows.get(*line).is_some_and(|row| *row < end))
+        .filter_map(|(line, path)| {
+            let row = index.line_rows.get(*line).copied()?;
+            (row < end && row + images::ROWS as usize <= end).then(|| images::Placed {
+                x: area.x + 3,
+                y: area.y + 1 + (row - scroll_top) as u16,
+                cols: images::MAX_COLS.min(width.saturating_sub(4)),
+                path: path.clone(),
+            })
+        })
+        .collect();
+    drop(index);
+    app.chat_markdown_links = painted;
+    for (row, id) in visible_calls {
+        clickable(
+            app,
+            Rect::new(area.x + 1, area.y + 1 + (row - scroll_top) as u16, width, 1),
+            Click::Call(id),
+        );
+    }
+    app.image_placed = visible_images;
+    if max_top > 0 {
+        let mut state = ScrollbarState::new(max_top + 1).position(scroll_top);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_style(fg(app.color, Color::Gray)),
+            area.inner(Margin {
+                vertical: 1,
+                horizontal: 0,
+            }),
+            &mut state,
+        );
+    }
+    focus
 }
 
 fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus> {
@@ -17740,6 +19666,21 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus
     }));
     let height = (area.height.saturating_sub(2) as usize).max(1);
     let width = area.width.saturating_sub(2);
+    #[cfg(test)]
+    let reference_renderer = app.reference_chat_render;
+    #[cfg(not(test))]
+    let reference_renderer = false;
+    if app.find.is_none() && !reference_renderer {
+        return draw_chat_fast(f, area, app, width, height);
+    }
+    #[cfg(test)]
+    let rendered = if reference_renderer {
+        chat_lines_uncached(app, width as usize, height)
+    } else {
+        chat_lines(app, width as usize, height)
+    };
+    #[cfg(not(test))]
+    let rendered = chat_lines(app, width as usize, height);
     let ChatRender {
         mut lines,
         markdown_links,
@@ -17749,7 +19690,8 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus
         user_lines,
         image_lines,
         call_lines,
-    } = chat_lines(app, width as usize, height);
+        timestamp_headers: _,
+    } = rendered;
     let focus = app
         .call_focus
         .as_deref()
@@ -17809,6 +19751,9 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus
     }
     let rows = row;
     app.user_rows = user_lines.iter().map(|&i| line_rows[i]).collect();
+    if app.find.is_some() {
+        app.user_rows_generation = app.chat_index.borrow().generation.wrapping_add(1);
+    }
     let image_rows: Vec<(usize, String)> = image_lines
         .into_iter()
         .map(|(i, p)| (line_rows[i], p))
@@ -21684,8 +23629,12 @@ mod tests {
             last_error: None,
             call_focus: None,
             expanded_calls: HashSet::new(),
+            expanded_calls_revision: 0,
             scroll_to_focus: false,
             user_rows: Vec::new(),
+            user_rows_generation: 0,
+            chat_index: Default::default(),
+            reference_chat_render: false,
             find: None,
             edit_armed: false,
             fork_prefill: None,
@@ -23976,7 +25925,7 @@ mod tests {
         app.expanded_calls.insert("focused-fixture".into());
         let screen = render(&mut app, 140, 24);
         assert!(screen.contains("F6 full call"), "{screen}");
-        let chat = chat_lines(&app, 120, 20);
+        let chat = chat_lines(&mut app, 120, 20);
         let preview: Vec<_> = chat.lines.iter().map(ToString::to_string).collect();
         assert_eq!(
             preview
@@ -25066,6 +27015,517 @@ mod tests {
         }
     }
 
+    #[test]
+    fn cached_timestamp_headers_refresh_only_when_visible() {
+        let mut app = test_app();
+        app.show_timestamps = true;
+        let created = chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let created_at = created.to_rfc3339();
+        app.messages = vec![msg("user", "first"), msg("assistant", "second")];
+        for message in &mut app.messages {
+            message.created_at.clone_from(&created_at);
+        }
+
+        let before = created + chrono::Duration::seconds(45);
+        let after = created + chrono::Duration::seconds(63);
+        let mut index = ChatIndex::default();
+        index.sync_at(&app, 80, before);
+        assert_eq!(index.render.timestamp_headers.len(), 2);
+        let header_text = |index: &ChatIndex, n: usize| {
+            index.render.lines[index.render.timestamp_headers[n].line]
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        };
+        assert!(header_text(&index, 0).contains("now"));
+        assert!(header_text(&index, 1).contains("now"));
+        let builds = index.message_builds;
+
+        assert_eq!(
+            index.refresh_visible_timestamps_at(&app, 0, 1, 80, after),
+            0
+        );
+        assert!(header_text(&index, 0).contains("1m"));
+        assert!(header_text(&index, 1).contains("now"));
+        assert_eq!(index.message_builds, builds);
+
+        let second_row = index.line_rows[index.render.timestamp_headers[1].line];
+        index.refresh_visible_timestamps_at(&app, second_row, 1, 80, after);
+        assert!(header_text(&index, 1).contains("1m"));
+        assert_eq!(index.message_builds, builds);
+    }
+
+    #[test]
+    fn long_transcript_streaming_frame_measurement() {
+        for history_size in [1_000, 5_000, 10_000] {
+            let app_with_history = || {
+                let mut app = test_app();
+                app.messages = (0..history_size)
+                    .map(|seq| {
+                        let mut message = msg(
+                            if seq % 2 == 0 { "user" } else { "assistant" },
+                            "A settled transcript line for the synthetic long-session fixture.",
+                        );
+                        message.seq = seq as i64;
+                        message.created_at = "2026-01-01T00:00:00Z".into();
+                        message
+                    })
+                    .collect();
+                app
+            };
+
+            let mut reference = app_with_history();
+            reference.reference_chat_render = true;
+            let reference_start = Instant::now();
+            reference.streaming.push_str("token0 ");
+            std::hint::black_box(render(&mut reference, 120, 30));
+            let reference_cold = reference_start.elapsed();
+            let reference_warm_start = Instant::now();
+            for token in 1..100 {
+                reference.streaming.push_str(&format!("token{token} "));
+                std::hint::black_box(render(&mut reference, 120, 30));
+            }
+            let reference_warm = reference_warm_start.elapsed();
+            let reference_total = reference_start.elapsed();
+
+            let mut indexed = app_with_history();
+            let indexed_start = Instant::now();
+            indexed.streaming.push_str("token0 ");
+            std::hint::black_box(render(&mut indexed, 120, 30));
+            let first_frame = indexed_start.elapsed();
+            let builds_after_initial_frame = indexed.chat_index.borrow().message_builds;
+            let parses_after_initial_frame = indexed.chat_index.borrow().metadata_parses;
+            assert_eq!(builds_after_initial_frame, history_size);
+            assert_eq!(parses_after_initial_frame, history_size);
+            let indexed_warm_start = Instant::now();
+            for token in 1..100 {
+                indexed.streaming.push_str(&format!("token{token} "));
+                std::hint::black_box(render(&mut indexed, 120, 30));
+            }
+            let indexed_warm = indexed_warm_start.elapsed();
+            let index = indexed.chat_index.borrow();
+            assert_eq!(index.message_builds, builds_after_initial_frame);
+            assert_eq!(index.metadata_parses, parses_after_initial_frame);
+            eprintln!(
+                "long-chat {history_size}/100-token full frames: reference-cold={reference_cold:?}, reference-warm-99={reference_warm:?}, reference-total={reference_total:?}, indexed-cold={first_frame:?}, indexed-warm-99={indexed_warm:?}, indexed-total={:?}",
+                indexed_start.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn empty_markdown_renders_do_not_accumulate_cache_keys() {
+        let empty = markdown::render_with_links("", false, "  ", 80);
+        assert_eq!(rendered_size(&empty), 0);
+        let mut cache = MarkdownCache::default();
+        for width in 1..=64 {
+            for message in 0..32 {
+                cache.insert(
+                    MarkdownKey {
+                        id: format!("empty-{message}"),
+                        content_len: 0,
+                        width,
+                    },
+                    empty.clone(),
+                );
+            }
+        }
+        assert!(cache.entries.is_empty());
+        assert!(cache.lru.is_empty());
+        assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn chat_markdown_cache_is_byte_bounded_lru() {
+        let rendered = |byte: u8| markdown::Rendered {
+            lines: vec![Line::raw(String::from_utf8(vec![byte; 3_000_000]).unwrap())],
+            links: Vec::new(),
+        };
+        let key = |id: &str| MarkdownKey {
+            id: id.into(),
+            content_len: 3_000_000,
+            width: 80,
+        };
+        let (first, second, third) = (key("first"), key("second"), key("third"));
+        let mut cache = MarkdownCache::default();
+        cache.insert(first.clone(), rendered(b'a'));
+        cache.insert(second.clone(), rendered(b'b'));
+        assert!(cache.get(&first).is_some());
+        cache.insert(third.clone(), rendered(b'c'));
+        assert!(cache.entries.contains_key(&first));
+        assert!(!cache.entries.contains_key(&second));
+        assert!(cache.entries.contains_key(&third));
+        assert!(cache.bytes <= MARKDOWN_CACHE_BYTES);
+        cache.clear();
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn chat_markdown_cache_accepts_exact_budget_and_skips_oversized_entry() {
+        let sample = markdown::Rendered {
+            lines: vec![Line::raw("x")],
+            links: Vec::new(),
+        };
+        let overhead = rendered_size(&sample) - 1;
+        let rendered = |size: usize| markdown::Rendered {
+            lines: vec![Line::raw("x".repeat(size - overhead))],
+            links: Vec::new(),
+        };
+        let exact = rendered(MARKDOWN_CACHE_BYTES);
+        assert_eq!(rendered_size(&exact), MARKDOWN_CACHE_BYTES);
+        let oversized = rendered(MARKDOWN_CACHE_BYTES + 1);
+        assert_eq!(rendered_size(&oversized), MARKDOWN_CACHE_BYTES + 1);
+
+        let exact_key = MarkdownKey {
+            id: "exact".into(),
+            content_len: 1,
+            width: 80,
+        };
+        let oversized_key = MarkdownKey {
+            id: "oversized".into(),
+            content_len: 2,
+            width: 80,
+        };
+        let mut cache = MarkdownCache::default();
+        cache.insert(exact_key.clone(), exact);
+        assert_eq!(cache.bytes, MARKDOWN_CACHE_BYTES);
+        assert!(cache.entries.contains_key(&exact_key));
+        cache.insert(oversized_key.clone(), oversized);
+        assert_eq!(cache.bytes, MARKDOWN_CACHE_BYTES);
+        assert!(cache.entries.contains_key(&exact_key));
+        assert!(!cache.entries.contains_key(&oversized_key));
+    }
+
+    #[test]
+    fn chat_index_matches_full_render_for_message_and_stream_content() {
+        let mut app = test_app();
+        let mut user = msg("user", "question");
+        user.seq = 1;
+        user.created_at = "2026-01-01T00:00:00Z".into();
+        let mut assistant = msg("assistant", "**answer** with [link](https://example.com)");
+        assistant.seq = 2;
+        assistant.created_at = "2026-01-02T00:00:00Z".into();
+        app.messages = vec![user, assistant];
+        app.show_timestamps = true;
+        app.streaming = "live answer".into();
+
+        let cached = chat_lines(&mut app, 100, 20);
+        let full = chat_lines_uncached(&app, 100, 20);
+        assert_eq!(cached.lines, full.lines);
+        assert_eq!(cached.markdown_links, full.markdown_links);
+        assert_eq!(cached.user_lines, full.user_lines);
+        assert_eq!(cached.image_lines, full.image_lines);
+        assert_eq!(cached.call_lines, full.call_lines);
+        assert_eq!(cached.search_line, full.search_line);
+        let index = app.chat_index.borrow();
+        assert_eq!(index.layouts.len(), 2);
+        assert_eq!(index.layouts[0].seq, 1);
+        assert_eq!(index.layouts[1].seq, 2);
+        assert!(index.layouts.iter().all(|layout| layout.width == 100));
+    }
+
+    #[test]
+    fn same_count_message_reload_and_width_change_refresh_the_index() {
+        let mut app = test_app();
+        let mut original = msg("assistant", "old answer");
+        original.meta = Some(
+            serde_json::json!({"tool_calls":[{"id":"old-call","function":{"name":"read","arguments":"{}"}}]})
+                .to_string(),
+        );
+        app.replace_messages(vec![original.clone()]);
+        render(&mut app, 120, 30);
+        let first_parses = app.chat_index.borrow().metadata_parses;
+
+        original.content = "reloaded answer".into();
+        original.meta = Some(
+            serde_json::json!({"tool_calls":[{"id":"new-call","function":{"name":"write","arguments":"{}"}}]})
+                .to_string(),
+        );
+        app.replace_messages(vec![original]);
+        let screen = render(&mut app, 120, 30);
+        assert!(screen.contains("reloaded answer"), "{screen}");
+        {
+            let index = app.chat_index.borrow();
+            assert_eq!(index.metadata_parses, first_parses + 1);
+            assert!(!index.called.contains("old-call"));
+            assert!(index.called.contains("new-call"));
+        }
+
+        let first_width_builds = app.chat_index.borrow().message_builds;
+        let first_width_parses = app.chat_index.borrow().metadata_parses;
+        render(&mut app, 80, 24);
+        let width = usize::from(app.chat_area.unwrap().width);
+        let height = usize::from(app.chat_area.unwrap().height);
+        let indexed = chat_lines(&mut app, width, height);
+        let full = chat_lines_uncached(&app, width, height);
+        assert_eq!(indexed.lines, full.lines);
+        let index = app.chat_index.borrow();
+        assert_eq!(index.layouts[0].width, width);
+        assert_eq!(index.message_builds, first_width_builds + 1);
+        assert_eq!(index.metadata_parses, first_width_parses + 1);
+    }
+
+    #[test]
+    fn focus_and_expansion_changes_reuse_incremental_metadata_indexes() {
+        let mut app = test_app();
+        app.messages = (0..80)
+            .map(|seq| {
+                let mut message = msg("assistant", &format!("history {seq}"));
+                message.seq = seq as i64;
+                message.created_at = "2026-01-01T00:00:00Z".into();
+                if seq == 30 {
+                    message.meta = Some(
+                        serde_json::json!({"tool_calls":[{"id":"focus-call","function":{"name":"read","arguments":"{}"}}]})
+                            .to_string(),
+                    );
+                }
+                message
+            })
+            .collect();
+        render(&mut app, 120, 30);
+        let (initial_builds, initial_parses) = {
+            let index = app.chat_index.borrow();
+            (index.message_builds, index.metadata_parses)
+        };
+
+        app.call_focus = Some("focus-call".into());
+        render(&mut app, 120, 30);
+        assert_eq!(
+            app.chat_index.borrow().message_builds,
+            initial_builds + (80 - 30)
+        );
+        assert_eq!(app.chat_index.borrow().metadata_parses, initial_parses);
+        assert!(app.chat_index.borrow().render.focus_line.is_some());
+
+        app.toggle_expanded_call("focus-call");
+        render(&mut app, 120, 30);
+        assert_eq!(
+            app.chat_index.borrow().message_builds,
+            initial_builds + 2 * (80 - 30)
+        );
+        assert_eq!(app.chat_index.borrow().metadata_parses, initial_parses);
+        assert!(chat_lines(&mut app, 118, 28)
+            .lines
+            .iter()
+            .any(|line| line.to_string().contains("input")));
+    }
+
+    #[test]
+    fn scrolled_visible_rows_and_links_match_uncached_renderer() {
+        let mut app = test_app();
+        app.messages = (0..50)
+            .map(|seq| {
+                let mut message = msg(
+                    "assistant",
+                    &format!("answer {seq} with [link {seq}](https://example.com/{seq})"),
+                );
+                message.seq = seq as i64;
+                message.created_at = "2026-01-01T00:00:00Z".into();
+                message
+            })
+            .collect();
+        app.chat_scroll_top = Some(0);
+        render(&mut app, 100, 14);
+        let area = app.chat_area.unwrap();
+        let width = area.width;
+        let height = usize::from(area.height);
+        let full = chat_lines_uncached(&app, usize::from(width), height);
+        let (full_starts, full_rows) = wrapped_line_rows(&full.lines, width);
+        let scroll_top = app
+            .chat_scroll_top
+            .unwrap_or_else(|| full_rows.saturating_sub(height));
+        let (expected_visible, expected_offset) = visible_chat_lines(
+            &full.lines,
+            &full_starts,
+            full_rows,
+            &[],
+            &[],
+            scroll_top,
+            height,
+        );
+        let mut expected_links = Vec::new();
+        let outer_x = area.x.saturating_sub(1);
+        let outer_y = area.y.saturating_sub(1);
+        for link in &full.markdown_links {
+            let Some(&row) = full_starts.get(link.row) else {
+                continue;
+            };
+            if row < scroll_top
+                || row >= scroll_top + height
+                || full.lines[link.row].width() > usize::from(width)
+            {
+                continue;
+            }
+            expected_links.push(links::Painted {
+                y: outer_y + 1 + (row - scroll_top) as u16,
+                x0: outer_x + 1 + link.columns.start as u16,
+                x1: outer_x + link.columns.end as u16,
+                url: link.target.to_string(),
+            });
+        }
+
+        let index = app.chat_index.borrow();
+        let mut tail = ChatRender::default();
+        append_chat_tail(
+            &app,
+            usize::from(width),
+            height,
+            &mut tail,
+            index.group.clone(),
+        );
+        let (tail_starts, _) = wrapped_line_rows(&tail.lines, width);
+        let (indexed_visible, indexed_offset) = visible_chat_lines(
+            &index.render.lines,
+            &index.line_rows,
+            index.total_rows,
+            &tail.lines,
+            &tail_starts,
+            scroll_top,
+            height,
+        );
+        assert_eq!(indexed_visible, expected_visible);
+        assert_eq!(indexed_offset, expected_offset);
+        assert_eq!(app.chat_markdown_links, expected_links);
+        assert!(expected_links.len() < full.markdown_links.len());
+    }
+
+    #[test]
+    fn run_usage_and_session_runs_refresh_cached_footers() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        let mut answer = msg("assistant", "completed answer");
+        answer.created_at = "2026-01-01T00:00:30Z".into();
+        app.replace_messages(vec![answer]);
+        let run = RunMetricsInfo {
+            run_id: "run-1".into(),
+            session_id: "s1".into(),
+            status: "completed".into(),
+            outcome: "completed".into(),
+            rating: String::new(),
+            steps: 1,
+            tool_calls: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            duration_ms: 1_000,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        app.replace_session_runs(vec![run.clone()]);
+        app.run_usage.insert(
+            "s1".into(),
+            formless_protocol::UsageInfo {
+                cost: Some(0.04),
+                ..Default::default()
+            },
+        );
+        assert!(render(&mut app, 120, 30).contains("$0.04"));
+        let first_parses = app.chat_index.borrow().metadata_parses;
+
+        app.on_event(Event::RunUsage {
+            session_id: "s1".into(),
+            run_id: "run-1".into(),
+            usage: formless_protocol::UsageInfo {
+                cost: Some(0.45),
+                ..Default::default()
+            },
+        });
+        assert!(render(&mut app, 120, 30).contains("$0.45"));
+        assert_eq!(app.chat_index.borrow().metadata_parses, first_parses + 1);
+
+        let mut updated_run = run;
+        updated_run.status = "interrupted".into();
+        app.replace_session_runs(vec![updated_run]);
+        assert!(render(&mut app, 120, 30).contains("interrupted after 1s"));
+        assert_eq!(app.chat_index.borrow().metadata_parses, first_parses + 2);
+    }
+
+    #[test]
+    fn markdown_cache_keeps_entries_and_chat_work_flat_past_1024_messages() {
+        let mut app = test_app();
+        app.messages = (0..1_024)
+            .map(|seq| {
+                let mut message = msg("assistant", &format!("message {seq}"));
+                message.seq = seq as i64;
+                message.created_at = "2026-01-01T00:00:00Z".into();
+                message
+            })
+            .collect();
+        let initial_start = Instant::now();
+        render(&mut app, 120, 30);
+        let initial_time = initial_start.elapsed();
+        let initial_builds = app.chat_index.borrow().message_builds;
+        let initial_entries = app.md_cache.borrow().entries.len();
+        assert_eq!(initial_builds, 1_024);
+        assert_eq!(initial_entries, 1_024);
+
+        let mut timings = Vec::new();
+        let mut entry_counts = vec![initial_entries];
+        for seq in 1_024..1_026 {
+            let mut message = msg("assistant", &format!("message {seq}"));
+            message.seq = seq as i64;
+            message.created_at = "2026-01-01T00:00:00Z".into();
+            app.messages.push(message);
+            let start = Instant::now();
+            render(&mut app, 120, 30);
+            timings.push(start.elapsed());
+            entry_counts.push(app.md_cache.borrow().entries.len());
+            assert_eq!(
+                app.chat_index.borrow().message_builds,
+                initial_builds + (seq - 1_023) as usize
+            );
+            assert!(app.md_cache.borrow().bytes <= MARKDOWN_CACHE_BYTES);
+        }
+        let warm_start = Instant::now();
+        render(&mut app, 120, 30);
+        let subsequent_warm = warm_start.elapsed();
+        entry_counts.push(app.md_cache.borrow().entries.len());
+        assert_eq!(app.md_cache.borrow().entries.len(), 1_026);
+        let index = app.chat_index.borrow();
+        assert_eq!(index.layouts[1_025].seq, 1_025);
+        assert_eq!(index.layouts[1_025].width, 118);
+        assert_eq!(entry_counts, [1_024, 1_025, 1_026, 1_026]);
+        eprintln!(
+            "indexed cache boundary 1024/1025/1026/subsequent: entries={entry_counts:?}, cold-1024={initial_time:?}, appends-1025/1026={timings:?}, warm-subsequent={subsequent_warm:?}"
+        );
+    }
+
+    #[test]
+    fn chat_call_and_result_indexes_update_incrementally() {
+        let mut app = test_app();
+        let mut assistant = msg("assistant", "Checking the result.");
+        assistant.meta = Some(
+            serde_json::json!({
+                "tool_calls": [{
+                    "id": "call-1",
+                    "function": {"name": "read", "arguments": "{}"}
+                }]
+            })
+            .to_string(),
+        );
+        assistant.seq = 1;
+        assistant.created_at = "2026-01-01T00:00:00Z".into();
+        app.messages.push(assistant);
+        render(&mut app, 120, 30);
+        let initial_builds = app.chat_index.borrow().message_builds;
+        assert!(app.chat_index.borrow().called.contains("call-1"));
+        assert!(!app.chat_index.borrow().results.contains_key("call-1"));
+
+        let mut result = msg("tool", "finished successfully");
+        result.meta = Some(serde_json::json!({"tool_call_id": "call-1"}).to_string());
+        result.seq = 2;
+        result.created_at = "2026-01-01T00:00:01Z".into();
+        app.messages.push(result);
+        let screen = render(&mut app, 120, 30);
+        let index = app.chat_index.borrow();
+        assert_eq!(index.message_builds, initial_builds + 2);
+        assert_eq!(index.results.get("call-1"), Some(&1));
+        assert!(screen.contains("finished successfully"), "{screen}");
+        assert_eq!(index.render.call_lines.len(), 1);
+    }
+
     fn workflow_kickoff_content() -> String {
         format!(
             "Run each selected feature in an isolated harness.\n{}\nFinal instruction \u{1b}[31m",
@@ -25080,6 +27540,7 @@ mod tests {
         partial.meta =
             Some(r#"{"stop_reason":"model_context_window_exceeded","truncated":true}"#.into());
         app.messages = vec![partial.clone()];
+        app.invalidate_chat_index();
         let screen = render(&mut app, 120, 30);
         assert!(screen.contains("A partial answer"), "{screen}");
         assert!(
@@ -25088,10 +27549,12 @@ mod tests {
         );
         partial.meta = Some(r#"{"truncated":true}"#.into());
         app.messages = vec![partial.clone()];
+        app.invalidate_chat_index();
         assert!(render(&mut app, 120, 30)
             .contains("The answer was cut off at the model's output token limit."));
         partial.meta = None;
         app.messages = vec![partial];
+        app.invalidate_chat_index();
         let screen = render(&mut app, 120, 30);
         assert!(
             !screen.contains("The answer stopped") && !screen.contains("The answer was cut off"),
@@ -26547,7 +29010,7 @@ mod tests {
             }],
         });
 
-        let chat = chat_lines(&app, 120, 24);
+        let chat = chat_lines(&mut app, 120, 24);
         let chat_text = chat
             .lines
             .iter()
@@ -27908,6 +30371,53 @@ mod tests {
         app.key(key(KeyCode::Char('}')));
         app.key(key(KeyCode::Char('}')));
         assert_eq!(app.chat_scroll_top, None);
+    }
+
+    #[test]
+    fn find_draw_invalidates_user_rows_for_the_next_fast_frame() {
+        let mut app = test_app();
+        app.messages = vec![
+            msg("user", "first question"),
+            msg("assistant", "answer"),
+            msg("user", "second question"),
+        ];
+        render(&mut app, 80, 20);
+        let expected = app.user_rows.clone();
+
+        app.find = Some(FindBar::default());
+        render(&mut app, 80, 20);
+        let generation = app.chat_index.borrow().generation;
+        assert_ne!(app.user_rows_generation, generation);
+
+        app.user_rows = vec![usize::MAX];
+        app.find = None;
+        render(&mut app, 80, 20);
+        assert_eq!(app.user_rows, expected);
+    }
+
+    #[test]
+    fn grouped_result_search_prefers_owning_call_over_preceding_line() {
+        let message_indices = HashMap::from([("result".to_owned(), 0)]);
+        let layouts = vec![MessageLayout {
+            seq: 1,
+            width: 80,
+            start_line: 21,
+            end_line: 21,
+            group_after: None,
+            day_after: None,
+            attachment_files: Vec::new(),
+        }];
+        let call_lines = vec![(4, "first-call".to_owned()), (18, "later-call".to_owned())];
+        assert_eq!(
+            search_jump_line(
+                "result",
+                Some("first-call"),
+                &message_indices,
+                &layouts,
+                &call_lines
+            ),
+            (Some(4), true)
+        );
     }
 
     #[test]
@@ -29875,6 +32385,368 @@ mod tests {
             render(&mut app, 100, 12);
             assert!(app.image_placed.is_empty());
         }
+    }
+
+    #[test]
+    fn cached_attachment_expiry_updates_on_same_session_redraw() {
+        let mut app = test_app();
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        let png = app.paths.data_dir.join("retention-redraw.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 30, 30, 128]))
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        app.image_proto = Some(images::Protocol::Kitty);
+        app.messages = (0..64)
+            .map(|seq| {
+                let mut message = msg("assistant", "A prior response.");
+                message.seq = seq;
+                message
+            })
+            .collect();
+        let mut user = msg("user", "What's in this image?");
+        user.seq = 64;
+        user.meta = Some(
+            serde_json::json!({"attachments": [
+                {"name": "retention-redraw.png", "mime": "image/png", "path": png.to_string_lossy()}
+            ]})
+            .to_string(),
+        );
+        app.messages.push(user);
+
+        let before = render(&mut app, 100, 40);
+        assert!(before.contains("🖼 retention-redraw.png"), "{before}");
+        assert_eq!(app.image_placed.len(), 1);
+        let mut before_paint = Vec::new();
+        paint_inline_images(&mut app, &mut before_paint, true);
+        assert!(String::from_utf8(before_paint)
+            .unwrap()
+            .contains("\x1b_Ga=T"));
+        let before_rows = app.chat_line_count;
+        let before_builds = app.chat_index.borrow().message_builds;
+
+        std::fs::remove_file(&png).unwrap();
+        let after = render(&mut app, 100, 40);
+        assert!(after.contains("retention-redraw.png · expired"), "{after}");
+        assert!(!after.contains("🖼 retention-redraw.png"), "{after}");
+        assert!(app.image_placed.is_empty());
+        let mut after_paint = Vec::new();
+        paint_inline_images(&mut app, &mut after_paint, true);
+        let after_paint = String::from_utf8(after_paint).unwrap();
+        assert!(after_paint.contains("\x1b_Ga=d,d=a,q=2\x1b\\"));
+        assert!(!after_paint.contains("\x1b_Ga=T"));
+        assert_eq!(app.chat_line_count, before_rows - images::ROWS as usize);
+        assert_eq!(
+            app.chat_index.borrow().message_builds,
+            before_builds + 1,
+            "only the changed last message should be rendered again"
+        );
+
+        render(&mut app, 100, 40);
+        assert_eq!(app.chat_index.borrow().message_builds, before_builds + 1);
+    }
+
+    #[test]
+    fn scrolling_back_into_expired_thumbnail_keeps_notice_visible() {
+        for find_active in [false, true] {
+            let mut app = test_app();
+            app.show_timestamps = false;
+            if find_active {
+                app.find = Some(FindBar::default());
+            }
+            let attachment_name = if find_active {
+                "scroll-anchor-find.png"
+            } else {
+                "scroll-anchor.png"
+            };
+            std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+            let png = app.paths.data_dir.join(attachment_name);
+            image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 30, 30, 128]))
+                .save_with_format(&png, image::ImageFormat::Png)
+                .unwrap();
+            app.image_proto = Some(images::Protocol::Kitty);
+            let mut user = msg("user", "Scroll to this attachment.");
+            user.meta = Some(
+                serde_json::json!({"attachments": [{
+                    "name": attachment_name,
+                    "mime": "image/png",
+                    "path": png.to_string_lossy(),
+                }]})
+                .to_string(),
+            );
+            let image_id = user.id.clone();
+            app.messages = vec![user];
+
+            let with_thumbnail = render(&mut app, 100, 40);
+            assert!(
+                with_thumbnail.contains(&format!("🖼 {attachment_name}")),
+                "{with_thumbnail}"
+            );
+            assert_eq!(app.image_placed.len(), 1);
+
+            app.messages.extend((0..44).map(|seq| {
+                let mut message = msg(
+                    "assistant",
+                    &format!("Later turn {seq}.\nMore detail {seq}."),
+                );
+                message.seq = seq + 1;
+                message
+            }));
+            render(&mut app, 100, 40);
+            let image_message = app
+                .messages
+                .iter()
+                .position(|message| message.id == image_id)
+                .unwrap();
+            let index = app.chat_index.borrow();
+            let layout = &index.layouts[image_message];
+            let message_end_row = index
+                .line_rows
+                .get(layout.end_line)
+                .copied()
+                .unwrap_or(index.total_rows);
+            drop(index);
+
+            let top_below_thumbnail = message_end_row + 1;
+            assert!(
+                top_below_thumbnail < app.chat_max_top(),
+                "fixture needs enough later content to keep the anchor away from the bottom: top={top_below_thumbnail}, max_top={}",
+                app.chat_max_top()
+            );
+            app.chat_scroll_top = Some(top_below_thumbnail);
+            render(&mut app, 100, 40);
+            app.scroll_chat_up(3);
+            assert_eq!(app.chat_scroll_top, Some(message_end_row - 2));
+            assert!(
+                message_end_row - 2 < app.chat_max_top().saturating_sub(images::ROWS as usize),
+                "fixture must keep the scroll anchor below the post-expiry bottom limit"
+            );
+            let scroll_top_before_expiry = app.chat_scroll_top.unwrap();
+            let rows_before_expiry = app.chat_line_count;
+
+            std::fs::remove_file(&png).unwrap();
+            let after_expiry = render(&mut app, 100, 40);
+            assert!(
+                after_expiry.contains(&format!("{attachment_name} · expired")),
+                "expired notice should remain in the viewport after a three-row backward step; find_active={find_active}, scroll_top={:?}\n{after_expiry}",
+                app.chat_scroll_top
+            );
+            assert!(!after_expiry.contains(&format!("🖼 {attachment_name}")));
+            assert!(
+                app.chat_scroll_top.unwrap() < scroll_top_before_expiry,
+                "scroll position should be remapped to the surviving message rows"
+            );
+            assert_eq!(
+                app.chat_line_count,
+                rows_before_expiry - images::ROWS as usize,
+                "expiration removes only the thumbnail rows"
+            );
+            assert_eq!(app.chat_line_count, app.chat_index.borrow().total_rows);
+        }
+    }
+
+    #[test]
+    fn attachment_expiry_refreshes_while_find_is_open_and_after_close() {
+        let mut app = test_app();
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        let png = app.paths.data_dir.join("find-retention.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 30, 30, 128]))
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        app.image_proto = Some(images::Protocol::Kitty);
+        let mut user = msg("user", "Find attachment expiry");
+        user.meta = Some(
+            serde_json::json!({"attachments": [{
+                "name": "find-retention.png",
+                "mime": "image/png",
+                "path": png.to_string_lossy(),
+            }]})
+            .to_string(),
+        );
+        app.messages = vec![user];
+
+        let before = render(&mut app, 100, 40);
+        assert!(before.contains("find-retention.png"), "{before}");
+        let before_rows = app.chat_line_count;
+        let before_builds = app.chat_index.borrow().message_builds;
+        std::fs::remove_file(&png).unwrap();
+
+        app.find = Some(FindBar::default());
+        let while_finding = render(&mut app, 100, 40);
+        assert!(
+            while_finding.contains("find-retention.png · expired"),
+            "{while_finding}"
+        );
+        assert!(!while_finding.contains("🖼 find-retention.png"));
+        assert!(app.image_placed.is_empty());
+        assert_eq!(app.chat_line_count, before_rows - images::ROWS as usize);
+        assert_eq!(app.chat_index.borrow().message_builds, before_builds + 1);
+
+        app.find = None;
+        let after_close = render(&mut app, 100, 40);
+        assert!(
+            after_close.contains("find-retention.png · expired"),
+            "{after_close}"
+        );
+        assert!(!after_close.contains("🖼 find-retention.png"));
+        assert_eq!(app.chat_index.borrow().message_builds, before_builds + 1);
+    }
+
+    #[test]
+    fn non_user_attachment_metadata_is_not_polled_for_file_changes() {
+        let mut app = test_app();
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        let attachment = app.paths.data_dir.join("hidden-assistant-attachment.png");
+        std::fs::write(&attachment, b"not rendered").unwrap();
+        app.image_proto = Some(images::Protocol::Kitty);
+        let mut assistant = msg("assistant", "Assistant response");
+        assistant.meta = Some(
+            serde_json::json!({"attachments": [{
+                "name": "hidden-assistant-attachment.png",
+                "mime": "image/png",
+                "path": attachment.to_string_lossy(),
+            }]})
+            .to_string(),
+        );
+        app.messages = vec![assistant];
+
+        render(&mut app, 100, 20);
+        let builds = app.chat_index.borrow().message_builds;
+        assert_eq!(builds, 1);
+        app.find = Some(FindBar::default());
+        render(&mut app, 100, 20);
+        assert_eq!(app.chat_index.borrow().message_builds, builds);
+        std::fs::remove_file(&attachment).unwrap();
+        render(&mut app, 100, 20);
+        assert_eq!(app.chat_index.borrow().message_builds, builds);
+    }
+
+    #[test]
+    fn offscreen_search_and_focus_jumps_refresh_final_viewport_state() {
+        let mut app = test_app();
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        app.image_proto = Some(images::Protocol::Kitty);
+        app.chat_scroll_top = Some(0);
+        let created_at = (chrono::Utc::now() - chrono::Duration::seconds(58)).to_rfc3339();
+        app.messages = (0..64)
+            .map(|seq| {
+                let mut message = msg("assistant", "An earlier response.");
+                message.seq = seq;
+                message
+            })
+            .collect();
+
+        let focus_png = app.paths.data_dir.join("focus-expired.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 30, 30, 128]))
+            .save_with_format(&focus_png, image::ImageFormat::Png)
+            .unwrap();
+        let mut focus_message = msg("user", "Focus target");
+        focus_message.seq = 64;
+        focus_message.created_at.clone_from(&created_at);
+        focus_message.meta = Some(
+            serde_json::json!({"attachments": [{
+                "name": "focus-expired.png",
+                "mime": "image/png",
+                "path": focus_png.to_string_lossy(),
+            }]})
+            .to_string(),
+        );
+        let focus_id = focus_message.id.clone();
+        let focus_index = app.messages.len();
+        app.messages.push(focus_message);
+        app.call_focus = Some(format!("msg:{focus_id}"));
+
+        app.messages.extend((65..125).map(|seq| {
+            let mut message = msg("assistant", "A spacer response.");
+            message.seq = seq;
+            message
+        }));
+        let search_png = app.paths.data_dir.join("search-expired.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([30, 30, 200, 128]))
+            .save_with_format(&search_png, image::ImageFormat::Png)
+            .unwrap();
+        let mut search_message = msg("user", "Search target");
+        search_message.seq = 125;
+        search_message.created_at.clone_from(&created_at);
+        search_message.meta = Some(
+            serde_json::json!({"attachments": [{
+                "name": "search-expired.png",
+                "mime": "image/png",
+                "path": search_png.to_string_lossy(),
+            }]})
+            .to_string(),
+        );
+        let search_id = search_message.id.clone();
+        let search_index = app.messages.len();
+        app.messages.push(search_message);
+
+        let initial = render(&mut app, 100, 20);
+        assert!(!initial.contains("focus-expired.png"));
+        assert!(!initial.contains("search-expired.png"));
+        {
+            let index = app.chat_index.borrow();
+            let header_text = |message: usize| {
+                let header = index
+                    .render
+                    .timestamp_headers
+                    .iter()
+                    .find(|header| header.message == message)
+                    .unwrap();
+                index.render.lines[header.line]
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            };
+            assert!(header_text(focus_index).contains("now"));
+            assert!(header_text(search_index).contains("now"));
+            assert!(index.layouts[focus_index].attachment_files[0].exists);
+            assert!(index.layouts[search_index].attachment_files[0].exists);
+        }
+
+        std::fs::remove_file(&focus_png).unwrap();
+        std::fs::remove_file(&search_png).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        app.start_search_jump(SearchHit {
+            session_id: "s1".into(),
+            session_name: "Test session".into(),
+            message_id: search_id,
+            seq: 125,
+            role: "user".into(),
+            snippet: "Search target".into(),
+            created_at: created_at.clone(),
+        });
+        app.search_jump.as_mut().unwrap().ready = true;
+        let search_screen = render(&mut app, 100, 20);
+        assert!(search_screen.contains("search-expired.png · expired"));
+        assert!(search_screen.contains("You  1m"));
+        assert!(!search_screen.contains("🖼 search-expired.png"));
+        {
+            let index = app.chat_index.borrow();
+            let header = index
+                .render
+                .timestamp_headers
+                .iter()
+                .find(|header| header.message == focus_index)
+                .unwrap();
+            let text = index.render.lines[header.line]
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            assert!(
+                text.contains("now"),
+                "offscreen focus header refreshed early: {text}"
+            );
+            assert!(index.layouts[focus_index].attachment_files[0].exists);
+        }
+
+        app.chat_scroll_top = Some(0);
+        app.scroll_to_focus = true;
+        let focus_screen = render(&mut app, 100, 20);
+        assert!(focus_screen.contains("focus-expired.png · expired"));
+        assert!(focus_screen.contains("You  1m"));
+        assert!(!focus_screen.contains("🖼 focus-expired.png"));
+        assert!(app.image_placed.is_empty());
     }
 
     #[test]
@@ -36489,8 +39361,9 @@ mod tests {
                 ..grouped.clone()
             };
             app.messages = vec![assistant.clone(), grouped, orphan];
+            app.invalidate_chat_index();
 
-            let chat = chat_lines(&app, 100, 40);
+            let chat = chat_lines(&mut app, 100, 40);
             let header = chat.lines[chat.call_lines[0].0].to_string();
             assert!(
                 header.contains(if failed { "fail ✗" } else { "ok ✓" }),
