@@ -76,6 +76,7 @@ pub mod scripts;
 pub mod secrets;
 mod sensitive_reads;
 pub mod service;
+pub mod session_import;
 pub mod setup_draft;
 pub mod skills;
 pub mod storage;
