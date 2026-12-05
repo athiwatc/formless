@@ -1404,7 +1404,15 @@ pasting paths.
   - Attaching an image when the current model doesn't look vision-capable
     (`provider.model_meta[model].vision`, `provider.vision`, else a guess
     from the name) warns that it will get a reference instead.
-  The web composer has a 📎 file picker and accepts pasted images.
+  The web composer has a 📎 file picker (`image/*`, PDF, plain text,
+  Markdown, JSON, CSV, WAV and MP3) and accepts pasted images. By default, web images
+  are decoded and re-encoded as JPEG with a 1568 px longest side; an explicit
+  checkbox can retain the original bytes instead. A format the browser cannot
+  decode reports its format and can only be uploaded unchanged by explicit
+  choice. Files over 10 MiB show their sizes and require a proceed/cancel
+  choice before upload. Pending image chips show a thumbnail, per-file upload
+  progress or failure, and revoke temporary previews when removed or sent.
+  Pasted file names use the clipboard MIME type's extension.
 - **`@` mentions:** typing `@` in the input opens a completion popup of
   files under the client's working directory (TUI) or the daemon's (web),
   fuzzy-matched on the path. Ranking prepares the full and basename queries
