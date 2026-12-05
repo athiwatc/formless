@@ -6061,6 +6061,21 @@ impl Store {
         ))
     }
 
+    pub(crate) fn tool_info_by_name(&self, name: &str) -> Result<Option<ToolInfo>> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM tools WHERE name_lower=?1",
+                params![name.to_lowercase()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => self.tool_info(&id),
+            None => Ok(None),
+        }
+    }
+
     pub fn get_tool_by_name(&self, name: &str) -> Result<Option<(ToolInfo, ToolVersionInfo)>> {
         let id: Option<String> = self
             .conn
@@ -6095,7 +6110,10 @@ impl Store {
                     code: r.get(7)?,
                 })
             },
-        )?;
+        ).optional()?;
+        let Some(v) = v else {
+            return Ok(None);
+        };
         Ok(Some((info, v)))
     }
 
@@ -7663,9 +7681,11 @@ impl Store {
     /// Store a grant for the Tool's current version: it holds only while
     /// that code runs (#704).
     pub fn set_approval(&self, tool_id: &str, caps: &Capabilities, memory_mb: u32) -> Result<()> {
-        let hash = self
-            .get_tool_current(tool_id)?
-            .map(|(_, v)| crate::daemon::code_hash(&v));
+        let current = self.get_tool_current(tool_id)?;
+        if current.is_none() && self.tool_info(tool_id)?.is_some() {
+            return Err(anyhow!("Tool '{tool_id}' has no current version"));
+        }
+        let hash = current.map(|(_, v)| crate::daemon::code_hash(&v));
         self.ex(
             "INSERT INTO approvals(tool_id,capabilities,memory_mb,approved_at,code_hash) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(tool_id) DO UPDATE SET capabilities=excluded.capabilities, memory_mb=excluded.memory_mb, approved_at=excluded.approved_at, code_hash=excluded.code_hash",
             params![tool_id, serde_json::to_string(&caps.to_specs())?, memory_mb, now(), hash],
