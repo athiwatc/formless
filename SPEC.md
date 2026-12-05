@@ -6538,6 +6538,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `relay.url` | `wss://formless.athiwat.xyz` | Relay websocket base URL |
 | `provider.extra_headers` | {} | Free-form headers per request (§4.1) |
 | `provider.model` / `reasoning_effort` | — (wizard) | Daemon-wide defaults (§4.2) |
+| `provider.utility_model` | unset | Cheaper model for compaction, approval summaries, skill distillation and prompt proposals when their task-specific models are unset; utility failure retries once with the main model (§4.2) |
 | `provider.context_tokens` (per model) | 128000 | Compaction trigger basis (§4.2, §11) |
 | `provider.model_context_tokens` | {} | Context size per model id, overriding the endpoint-reported size and `context_tokens` for that model (§4.2, §11) |
 | `provider.model_meta` | {} | Per-model corrections to reported/inferred vision, tools and reasoning efforts (§4.2) |
