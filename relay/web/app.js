@@ -10414,6 +10414,9 @@
   function syncSidebar() {
     const sidebar = $("sidebar"), menu = $("menu-btn");
     const visible = sidebarVisible(sidebar);
+    const scrim = $("sidebar-scrim");
+    if (!visible && document.activeElement === scrim) focusReturn(menu);
+    scrim.hidden = !visible || getComputedStyle(sidebar).position !== "absolute";
     menu.setAttribute("aria-expanded", String(visible));
     syncRunningExposure();
     const focused = document.activeElement;
@@ -10434,6 +10437,176 @@
   document.addEventListener("focusin", () => { sidebarLastFocus = document.activeElement; });
   const sidebarResize = new ResizeObserver(syncSidebar);
   for (const element of [$("app"), $("sidebar"), $("menu-btn")]) sidebarResize.observe(element);
+
+  let drawerGesture = null;
+  let messagePress = null;
+  let longPressContextNode = null;
+  let suppressGestureClick = false;
+  const drawerGestureExcludedTargets = [
+    ".msg[data-message-id] .bubble",
+    "button", "a[href]", "input", "textarea", "select", "summary", "label",
+    "[contenteditable]:not([contenteditable='false'])",
+    "[role='button']", "[role='link']", "[role^='menuitem']", "[role='option']",
+    "[role='checkbox']", "[role='radio']", "[role='switch']", "[role='tab']",
+    "[role='textbox']", "[role='combobox']", "[role='listbox']",
+    "[draggable='true']", "iframe", "audio[controls]", "video[controls]",
+  ].join(", ");
+  function drawerGestureTargetAllowed(target, mode) {
+    if (target.closest(".msg[data-message-id] .bubble")) return false;
+    if (mode === "close" && target.closest("#sessions .session-open")) return true;
+    return !target.closest(drawerGestureExcludedTargets);
+  }
+  function startDrawerGesture(e) {
+    drawerGesture = null;
+    if (e.touches.length !== 1 || activeDialog()) {
+      return;
+    }
+    const touch = e.changedTouches[0];
+    const target = e.target instanceof Element ? e.target : null;
+    if (!touch || !target) return;
+    const sidebar = $("sidebar");
+    if (S.view !== "chat" || getComputedStyle(sidebar).position !== "absolute") return;
+    const open = sidebar.classList.contains("open");
+    if (open && sidebar.contains(target)) {
+      if (!drawerGestureTargetAllowed(target, "close")) return;
+      drawerGesture = { identifier: touch.identifier, mode: "close", x: touch.clientX, y: touch.clientY, claimed: false };
+      return;
+    }
+    if (!open && drawerGestureTargetAllowed(target, "open")
+        && !target.closest(".codeblock, .md pre, .md table, .md-table, .diagram-view")) {
+      const safeLeft = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--safe-left")) || 0;
+      const edge = Math.min(48, Math.max(24, safeLeft + 12));
+      if (touch.clientX <= edge) {
+        drawerGesture = { identifier: touch.identifier, mode: "open", x: touch.clientX, y: touch.clientY, claimed: false };
+      }
+    }
+  }
+  function moveDrawerGesture(e) {
+    if (!drawerGesture) return;
+    if (e.touches.length !== 1) {
+      drawerGesture = null;
+      return;
+    }
+    const touch = Array.from(e.changedTouches).find(candidate => candidate.identifier === drawerGesture.identifier);
+    if (!touch) {
+      drawerGesture = null;
+      return;
+    }
+    const dx = touch.clientX - drawerGesture.x, dy = touch.clientY - drawerGesture.y;
+    if (!drawerGesture.claimed && Math.abs(dy) >= 10 && Math.abs(dy) > Math.abs(dx) * 1.25) {
+      drawerGesture = null;
+      return;
+    }
+    if (!drawerGesture.claimed && Math.abs(dx) >= 4 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+      const usefulDirection = drawerGesture.mode === "open" ? dx > 0 : dx < 0;
+      if (!usefulDirection) {
+        drawerGesture = null;
+        return;
+      }
+      drawerGesture.claimed = true;
+    }
+    if (drawerGesture.claimed && e.cancelable) e.preventDefault();
+  }
+  function finishDrawerGesture(gesture, x, y) {
+    const dx = x - gesture.x, dy = y - gesture.y;
+    if (!gesture.claimed || Math.abs(dx) < 56 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+    if ((gesture.mode === "open" && dx > 0) || (gesture.mode === "close" && dx < 0)) {
+      suppressGestureClick = true;
+      window.setTimeout(() => { suppressGestureClick = false; }, 0);
+      if (gesture.mode === "open") openSidebar({ focus: true });
+      else closeSidebar();
+    }
+  }
+  function endDrawerGesture(e) {
+    if (!drawerGesture) return;
+    const gesture = drawerGesture;
+    drawerGesture = null;
+    const touch = Array.from(e.changedTouches).find(candidate => candidate.identifier === gesture.identifier);
+    if (touch) finishDrawerGesture(gesture, touch.clientX, touch.clientY);
+  }
+  function cancelDrawerGesture() {
+    drawerGesture = null;
+  }
+  function startTouchGesture(e) {
+    if (e.pointerType !== "touch" || e.button !== 0 || e.isPrimary === false || activeDialog()) return;
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target) return;
+    const message = target.closest(".msg[data-message-id]");
+    if (!message?.currentMessage || target.closest(".bubble, button, a[href], input, textarea, select, [role=button]")) return;
+    const press = { pointerId: e.pointerId, node: message, x: e.clientX, y: e.clientY, elapsed: false, timer: 0 };
+    press.timer = window.setTimeout(() => {
+      if (messagePress === press && message.isConnected) press.elapsed = true;
+    }, 500);
+    messagePress = press;
+  }
+  function moveTouchGesture(e) {
+    if (messagePress && e.pointerId === messagePress.pointerId
+        && Math.hypot(e.clientX - messagePress.x, e.clientY - messagePress.y) > 10) {
+      window.clearTimeout(messagePress.timer);
+      messagePress = null;
+    }
+  }
+  function messageHasTextSelection(message) {
+    const selection = document.getSelection();
+    return !!selection && !selection.isCollapsed
+      && (message.contains(selection.anchorNode) || message.contains(selection.focusNode));
+  }
+  function endTouchGesture(e) {
+    if (messagePress && e.pointerId === messagePress.pointerId) {
+      const press = messagePress;
+      window.clearTimeout(press.timer);
+      messagePress = null;
+      if (press.elapsed && press.node.isConnected && !messageHasTextSelection(press.node)) {
+        longPressContextNode = press.node;
+        window.setTimeout(() => { if (longPressContextNode === press.node) longPressContextNode = null; }, 1200);
+        const button = press.node.querySelector(":scope > .msg-menu");
+        if (button) messageMenu(button, press.node.currentMessage, press.node);
+      }
+    }
+  }
+  function cancelTouchGesture(e) {
+    if (messagePress && e.pointerId === messagePress.pointerId) {
+      window.clearTimeout(messagePress.timer);
+      messagePress = null;
+    }
+  }
+  document.addEventListener("touchstart", startDrawerGesture, { passive: true, capture: true });
+  document.addEventListener("touchmove", moveDrawerGesture, { passive: false, capture: true });
+  document.addEventListener("touchend", endDrawerGesture, { passive: true, capture: true });
+  document.addEventListener("touchcancel", cancelDrawerGesture, { passive: true, capture: true });
+  document.addEventListener("pointerdown", startTouchGesture, { passive: true });
+  document.addEventListener("pointermove", moveTouchGesture, { passive: false });
+  document.addEventListener("pointerup", endTouchGesture, { passive: true });
+  document.addEventListener("pointercancel", cancelTouchGesture, { passive: true });
+  document.addEventListener("contextmenu", (e) => {
+    const target = e.target instanceof Element ? e.target : null;
+    const message = target?.closest(".msg[data-message-id]");
+    if (!message || (messagePress?.node !== message && longPressContextNode !== message)) return;
+    if (messageHasTextSelection(message)) {
+      if (messagePress?.node === message) {
+        window.clearTimeout(messagePress.timer);
+        messagePress = null;
+      }
+      return;
+    }
+    e.preventDefault();
+    if (messagePress?.node === message) {
+      messagePress.elapsed = true;
+    }
+  }, true);
+  document.addEventListener("click", (e) => {
+    const target = e.target instanceof Element ? e.target : null;
+    if (longPressContextNode && target && longPressContextNode.contains(target)) {
+      longPressContextNode = null;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (!suppressGestureClick || e.detail === 0) return;
+    suppressGestureClick = false;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
 
   // ============================================================== events
   let toolRefresh = null;
