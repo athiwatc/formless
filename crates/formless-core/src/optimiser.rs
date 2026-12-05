@@ -381,12 +381,38 @@ impl Daemon {
             &earlier_signals,
         );
         let provider = self.provider(cfg).await?;
-        let model = cfg
-            .optimiser
-            .model
-            .clone()
-            .unwrap_or_else(|| cfg.provider.model.clone());
-        let model = self.resolve_model(&model, cfg, true)?;
+        let configured_utility_model = provider.settings().utility_model.as_deref();
+        let requested = provider
+            .settings()
+            .background_model(cfg.optimiser.model.as_deref(), &cfg.provider.model);
+        let model = self.resolve_model(requested, cfg, true)?;
+        let utility_model = (cfg.optimiser.model.is_none() && configured_utility_model.is_some())
+            .then(|| model.clone());
+        let main_model = if utility_model.is_some() {
+            self.resolve_model(&cfg.provider.model, cfg, true)?
+        } else {
+            model.clone()
+        };
+        let task_provider = match (utility_model.as_deref(), configured_utility_model) {
+            (Some(utility), _) if utility != main_model => provider.without_fallback_models(),
+            (None, Some(utility))
+                if provider.settings().resolve_alias(utility)
+                    != provider.settings().resolve_alias(&cfg.provider.model) =>
+            {
+                provider.without_fallback_model(utility)
+            }
+            _ => provider.clone(),
+        };
+        let generation_provider = task_provider.resolved_dispatch(&model);
+        let main_generation_provider = task_provider.resolved_dispatch(&main_model);
+        let evaluation_model = self.resolve_model(
+            cfg.optimiser
+                .model
+                .as_deref()
+                .unwrap_or(&cfg.provider.model),
+            cfg,
+            true,
+        )?;
         let effort = cfg
             .optimiser
             .reasoning_effort
@@ -400,9 +426,14 @@ impl Daemon {
         let mut attempt = 0;
         let output = proposal_output()?;
         let (kind, content, rationale) = loop {
-            let result = provider
-                .complete_json(&messages, &model, effort, &output)
-                .await?;
+            let result = crate::daemon::with_utility_model_fallback(
+                "optimiser-generate",
+                utility_model.as_deref(),
+                &main_model,
+                generation_provider.complete_json(&messages, &model, effort, &output),
+                main_generation_provider.complete_json(&messages, &main_model, effort, &output),
+            )
+            .await?;
             let raw = result.completion.text;
             est_tokens += ((signals.len() + raw.len()) / 4) as i64;
             let parsed = parse_proposal(&result.value)?;
@@ -449,14 +480,26 @@ impl Daemon {
                 "optimiser-eval",
                 "",
                 "",
-                evaluate_prompt(&provider, &baseline_prompt, &model, effort, repeats),
+                evaluate_prompt(
+                    &provider,
+                    &baseline_prompt,
+                    &evaluation_model,
+                    effort,
+                    repeats,
+                ),
             )
             .await?;
             let (cand_score, _) = crate::daemon::counted(
                 "optimiser-eval",
                 "",
                 "",
-                evaluate_prompt(&provider, &candidate_prompt, &model, effort, repeats),
+                evaluate_prompt(
+                    &provider,
+                    &candidate_prompt,
+                    &evaluation_model,
+                    effort,
+                    repeats,
+                ),
             )
             .await?;
             Ok::<_, anyhow::Error>((base_score, cand_score, total))
@@ -2423,5 +2466,143 @@ mod registry_signal_tests {
             &[],
         );
         assert!(no_activity.contains("no Tool activity yet"));
+    }
+}
+
+#[cfg(test)]
+mod background_model_http_tests {
+    use super::*;
+    use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+    use std::sync::Mutex;
+
+    async fn run_generation(daemon: &Arc<Daemon>, cfg: &Config) -> Result<()> {
+        crate::daemon::counted(
+            "optimiser-generate",
+            "",
+            "",
+            daemon.generate_proposal_inner(cfg),
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proposal_generation_obeys_override_utility_main_precedence() {
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let models = Arc::new(Mutex::new(Vec::new()));
+        let seen = models.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    seen.lock().unwrap().push(model.clone());
+                    if model == "failing-explicit" {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "explicit model unavailable"})),
+                        )
+                            .into_response()
+                    } else {
+                        let served_model = format!("served-{model}");
+                        AxumJson(json!({
+                            "model": served_model,
+                            "choices": [{"message": {"content": "{\"kind\":\"none\"}"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = std::env::temp_dir().join(format!("fl-optimiser-{}", uuid::Uuid::new_v4()));
+        let paths = crate::paths::Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let mut config = crate::config::Config::default();
+        config.provider.base_url = base_url;
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config.provider.fallback_models = vec!["utility".into()];
+        config.provider.max_retries = 0;
+        config.save(&paths).unwrap();
+        let daemon = Arc::new(crate::daemon::Daemon::new(paths).unwrap());
+        let base_cfg = daemon.config().unwrap();
+
+        let mut explicit_cfg = base_cfg.clone();
+        explicit_cfg.optimiser.model = Some("explicit".into());
+        let explicit_result = run_generation(&daemon, &explicit_cfg).await;
+        assert!(explicit_result
+            .unwrap_err()
+            .to_string()
+            .contains("no new proposal"));
+
+        let mut failing_cfg = base_cfg.clone();
+        failing_cfg.optimiser.model = Some("failing-explicit".into());
+        assert!(run_generation(&daemon, &failing_cfg).await.is_err());
+
+        let utility_result = run_generation(&daemon, &base_cfg).await;
+        assert!(utility_result
+            .unwrap_err()
+            .to_string()
+            .contains("no new proposal"));
+
+        let mut main_cfg = base_cfg.clone();
+        main_cfg.provider.utility_model = None;
+        let main_result = run_generation(&daemon, &main_cfg).await;
+        assert!(main_result
+            .unwrap_err()
+            .to_string()
+            .contains("no new proposal"));
+
+        let mut invalid_unused_cfg = base_cfg.clone();
+        invalid_unused_cfg.provider.model = "auto".into();
+        invalid_unused_cfg.provider.utility_model = Some("auto".into());
+        invalid_unused_cfg.provider.fallback_models.clear();
+        invalid_unused_cfg.provider.routing_models.clear();
+        invalid_unused_cfg.optimiser.model = Some("explicit-lazy".into());
+        let invalid_unused_result = run_generation(&daemon, &invalid_unused_cfg).await;
+        assert!(invalid_unused_result
+            .unwrap_err()
+            .to_string()
+            .contains("no new proposal"));
+
+        assert_eq!(
+            *models.lock().unwrap(),
+            [
+                "explicit",
+                "failing-explicit",
+                "utility",
+                "main",
+                "explicit-lazy"
+            ]
+        );
+        let rows = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows.iter().all(|row| row.0 == "optimiser-generate"));
+        assert!(rows.iter().all(|row| row.1 == "default"));
+        let served_models: std::collections::HashSet<_> =
+            rows.iter().map(|row| row.2.as_str()).collect();
+        assert_eq!(
+            served_models,
+            [
+                "served-explicit",
+                "served-utility",
+                "served-main",
+                "served-explicit-lazy"
+            ]
+            .into_iter()
+            .collect()
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

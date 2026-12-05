@@ -4456,6 +4456,24 @@ fn doctor_model_alias_problem(
     })
 }
 
+fn doctor_utility_model_recommendation(
+    name: &str,
+    provider: &formless_core::config::ProviderCfg,
+) -> Option<(String, String)> {
+    if provider.utility_model.is_some() {
+        return None;
+    }
+    let listed_models: Vec<String> = provider.prices.keys().cloned().collect();
+    let model =
+        provider.utility_model_suggestion(&provider.model, &listed_models, &provider.prices)?;
+    let setting = if name == "default" {
+        "provider.utility_model".to_string()
+    } else {
+        format!("providers.{name:?}.utility_model")
+    };
+    Some((setting, model))
+}
+
 fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
     // `quiet`: only the problems (for --json and bug reports).
     macro_rules! say {
@@ -4500,6 +4518,17 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
     ) {
         if let Some(problem) = doctor_model_alias_problem(name, provider, &[]) {
             problems.push(problem);
+        }
+        if let Some(model) = provider.utility_model.as_deref() {
+            let model = crate::table::cell_text(model);
+            say!(
+                "background utility model ({name}): {model} serves compaction, approval summaries, skill distillation and prompt proposals unless a task-specific model is set"
+            );
+        } else if let Some((setting, model)) = doctor_utility_model_recommendation(name, provider) {
+            let model = crate::table::cell_text(&model);
+            say!(
+                "utility model suggestion ({name}): {model} is at least 50% cheaper for input and output than the main model in cached endpoint prices; set {setting} to use it for compaction, approval summaries, skill distillation and prompt proposals unless a task-specific model is set"
+            );
         }
     }
     for (name, role) in &cfg.roles {
@@ -7444,6 +7473,18 @@ fn set_archived(paths: &Paths, id: &str, archived: bool) -> Result<()> {
 
 /// `formless prices import` (#809): the endpoint's own prices, dated, so
 /// dollar limits can count the models in use.
+fn configured_price_models(
+    pcfg: &formless_core::config::ProviderCfg,
+) -> std::collections::BTreeSet<String> {
+    let mut wanted = std::collections::BTreeSet::new();
+    wanted.insert(pcfg.model.clone());
+    wanted.extend(pcfg.fallback_models.iter().cloned());
+    if let Some(utility) = pcfg.utility_model.as_deref() {
+        wanted.insert(pcfg.resolve_alias(utility));
+    }
+    wanted
+}
+
 fn prices_import_cmd(
     paths: Paths,
     provider: Option<String>,
@@ -7469,11 +7510,9 @@ fn prices_import_cmd(
             "{name}'s /models listing has no prices; add them to provider.prices by hand"
         ));
     }
-    // The models in use: the provider's model and fallbacks, Roles on it,
-    // and any it has served (from usage).
-    let mut wanted: std::collections::BTreeSet<String> = Default::default();
-    wanted.insert(pcfg.model.clone());
-    wanted.extend(pcfg.fallback_models.iter().cloned());
+    // The models in use: configured models, Roles on this provider, and any
+    // it has served (from usage).
+    let mut wanted = configured_price_models(&pcfg);
     for r in live.roles.values() {
         if r.provider.as_deref().unwrap_or("default") == name {
             if !r.model.is_empty() {
@@ -7525,6 +7564,27 @@ fn prices_import_cmd(
         println!("saved {} price(s) to provider.prices", changed.len());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod price_import_tests {
+    use super::*;
+
+    #[test]
+    fn configured_utility_is_selected_before_any_usage_exists() {
+        let mut cfg = Config::default();
+        cfg.provider.model = "main".into();
+        cfg.provider.utility_model = Some("utility-alias".into());
+        cfg.provider
+            .aliases
+            .insert("utility-alias".into(), "utility-model".into());
+
+        let wanted = configured_price_models(&cfg.provider);
+
+        assert!(wanted.contains("main"));
+        assert!(wanted.contains("utility-model"));
+        assert!(!wanted.contains("unrelated"));
+    }
 }
 
 fn providers_cmd(paths: Paths, action: ProvidersAction) -> Result<()> {
