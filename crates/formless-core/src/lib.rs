@@ -54,6 +54,7 @@ pub mod profile_setup;
 pub mod provenance;
 pub mod provider;
 mod rate_limits;
+pub(crate) mod registry_impact;
 pub mod relay;
 mod relay_buffers;
 mod relay_input;

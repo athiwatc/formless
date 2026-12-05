@@ -1499,6 +1499,12 @@ impl MessageSearchMaintenance {
     }
 }
 
+struct RetirePreviewConfirmation {
+    token: String,
+    impact: RegistryImpactPreview,
+    expires_at: std::time::Instant,
+}
+
 pub struct Daemon {
     pub(crate) sensitive_anchors: Vec<std::path::PathBuf>,
     pub(crate) paths: Paths,
@@ -1587,6 +1593,7 @@ pub struct Daemon {
     step_waiters: StdMutex<HashMap<String, step_inventory::Waiter>>,
     /// Registry changes made by each running Run, by run id.
     run_tool_changes: StdMutex<HashMap<String, Vec<ToolChange>>>,
+    retire_preview_confirmations: StdMutex<HashMap<(String, String), RetirePreviewConfirmation>>,
     /// Approvals for one Session only, by (session id, tool id): the
     /// Capabilities and memory granted. In memory, never stored.
     session_grants: StdMutex<HashMap<(String, String), (Capabilities, u32)>>,
@@ -1693,6 +1700,51 @@ pub struct Daemon {
 }
 
 impl Daemon {
+    fn issue_retire_preview_confirmation(
+        &self,
+        session_id: &str,
+        tool_id: &str,
+        impact: &RegistryImpactPreview,
+    ) -> String {
+        let token = uuid::Uuid::new_v4().to_string();
+        let now = std::time::Instant::now();
+        let mut confirmations = self.retire_preview_confirmations.locked();
+        confirmations.retain(|_, confirmation| confirmation.expires_at > now);
+        confirmations.insert(
+            (session_id.to_string(), tool_id.to_string()),
+            RetirePreviewConfirmation {
+                token: token.clone(),
+                impact: impact.clone(),
+                expires_at: now + std::time::Duration::from_secs(300),
+            },
+        );
+        token
+    }
+
+    fn consume_retire_preview_confirmation(
+        &self,
+        session_id: &str,
+        tool_id: &str,
+        token: &str,
+        impact: &RegistryImpactPreview,
+    ) -> bool {
+        let now = std::time::Instant::now();
+        let mut confirmations = self.retire_preview_confirmations.locked();
+        confirmations.retain(|_, confirmation| confirmation.expires_at > now);
+        let Some(confirmation) =
+            confirmations.remove(&(session_id.to_string(), tool_id.to_string()))
+        else {
+            return false;
+        };
+        confirmation.token == token && confirmation.impact == *impact
+    }
+
+    fn clear_retire_preview_confirmation(&self, session_id: &str, tool_id: &str) {
+        self.retire_preview_confirmations
+            .locked()
+            .remove(&(session_id.to_string(), tool_id.to_string()));
+    }
+
     pub fn new(paths: Paths) -> Result<Self> {
         Self::new_mode(paths, false)
     }
@@ -1869,6 +1921,7 @@ impl Daemon {
             step_sessions: StdMutex::new(Default::default()),
             step_waiters: StdMutex::new(Default::default()),
             run_tool_changes: StdMutex::new(Default::default()),
+            retire_preview_confirmations: StdMutex::new(Default::default()),
             session_grants: StdMutex::new(Default::default()),
             timed_grants: StdMutex::new(Default::default()),
             grant_code: StdMutex::new(Default::default()),
@@ -5698,6 +5751,11 @@ impl Daemon {
             Request::ListModules => Ok(serde_json::to_value(
                 self.with_reader(|s| s.list_modules())?,
             )?),
+            Request::PreviewRegistryImpact { id, target, action } => {
+                let preview = self
+                    .with_reader(|st| crate::registry_impact::preview(st, &id, target, action))?;
+                Ok(serde_json::to_value(preview)?)
+            }
             Request::GetModule { id } => {
                 let detail = self.with_reader(|st| {
                     let Some(module) = st.find_module(&id)? else {
@@ -5743,6 +5801,14 @@ impl Daemon {
                 Ok(serde_json::from_str(&out)?)
             }
             Request::RollbackModule { id, version } => {
+                let impact = self.with_reader(|st| {
+                    crate::registry_impact::preview(
+                        st,
+                        &id,
+                        RegistryImpactTarget::Module,
+                        RegistryImpactAction::Rollback,
+                    )
+                })?;
                 let (m, code) = self.with_reader(|st| {
                     let m = st
                         .find_module(&id)?
@@ -5765,14 +5831,39 @@ impl Daemon {
                 let out = self
                     .create_module_as(&args, &cfg, "user", &Arc::new(AtomicBool::new(false)))
                     .await?;
+                let _ = self.with_store(|st| {
+                    st.audit(
+                        "user",
+                        "module.rollback",
+                        &format!(
+                            "{} v{version}; impact={}",
+                            m.name,
+                            serde_json::to_string(&impact)?
+                        ),
+                    )
+                });
                 Ok(serde_json::from_str(&out)?)
             }
             Request::DeleteModule { id } => {
                 let m = self
                     .with_reader(|st| st.find_module(&id))?
                     .context(RequestFailure::not_found("module not found"))?;
+                let impact = self.with_reader(|st| {
+                    crate::registry_impact::preview(
+                        st,
+                        &id,
+                        RegistryImpactTarget::Module,
+                        RegistryImpactAction::Delete,
+                    )
+                })?;
                 self.with_store(|st| st.delete_module(&m.id))?;
-                let _ = self.with_store(|st| st.audit("user", "module.delete", &m.name));
+                let _ = self.with_store(|st| {
+                    st.audit(
+                        "user",
+                        "module.delete",
+                        &format!("{}; impact={}", m.name, serde_json::to_string(&impact)?),
+                    )
+                });
                 self.broadcast(Event::ModuleDeleted { id: m.id.clone() });
                 Ok(json!({"deleted": m.name}))
             }
@@ -5938,14 +6029,40 @@ impl Daemon {
                 Ok(out)
             }
             Request::RetireTool { id } => {
+                let impact = self.with_reader(|st| {
+                    crate::registry_impact::preview(
+                        st,
+                        &id,
+                        RegistryImpactTarget::Tool,
+                        RegistryImpactAction::Retire,
+                    )
+                })?;
                 let t = self.change_registry("retired", "user", |st| {
                     Self::set_registry_retired(st, &id, true)
                 })?;
-                let _ = self.with_store(|st| st.audit("user", "tool.retire", &t.name));
+                let _ = self.with_store(|st| {
+                    st.audit(
+                        "user",
+                        "tool.retire",
+                        &format!("{}; impact={}", t.name, serde_json::to_string(&impact)?),
+                    )
+                });
                 self.broadcast(Event::ToolUpdated { tool: t.clone() });
                 Ok(serde_json::to_value(t)?)
             }
             Request::SetToolDisabled { id, disabled } => {
+                let impact = if disabled {
+                    Some(self.with_reader(|st| {
+                        crate::registry_impact::preview(
+                            st,
+                            &id,
+                            RegistryImpactTarget::Tool,
+                            RegistryImpactAction::Disable,
+                        )
+                    })?)
+                } else {
+                    None
+                };
                 let t = self
                     .with_store(|st| st.set_tool_disabled(&id, disabled))?
                     .context(RequestFailure::not_found("tool not found"))?;
@@ -5954,7 +6071,22 @@ impl Daemon {
                 } else {
                     "tool.enable"
                 };
-                let _ = self.with_store(|st| st.audit("user", action, &t.name));
+                let _ = self.with_store(|st| {
+                    st.audit(
+                        "user",
+                        action,
+                        &impact.map_or_else(
+                            || t.name.clone(),
+                            |preview| {
+                                format!(
+                                    "{}; impact={}",
+                                    t.name,
+                                    serde_json::to_string(&preview).unwrap_or_default()
+                                )
+                            },
+                        ),
+                    )
+                });
                 self.broadcast(Event::ToolUpdated { tool: t.clone() });
                 Ok(serde_json::to_value(t)?)
             }
@@ -5991,8 +6123,33 @@ impl Daemon {
                 Ok(serde_json::to_value(t)?)
             }
             Request::PurgeTool { id } => {
+                let impact = self.with_reader(|st| {
+                    if st.tool_info(&id)?.is_some() {
+                        Ok(Some(crate::registry_impact::preview(
+                            st,
+                            &id,
+                            RegistryImpactTarget::Tool,
+                            RegistryImpactAction::Purge,
+                        )?))
+                    } else {
+                        Ok(None)
+                    }
+                })?;
                 let existed = self.with_store(|st| st.purge_tool(&id))?;
                 if existed {
+                    if let Some(impact) = impact {
+                        let _ = self.with_store(|st| {
+                            st.audit(
+                                "user",
+                                "tool.purge",
+                                &format!(
+                                    "{}; impact={}",
+                                    impact.name,
+                                    serde_json::to_string(&impact)?
+                                ),
+                            )
+                        });
+                    }
                     self.broadcast(Event::ToolDeleted { id: id.clone() });
                 }
                 Ok(json!({"purged": existed}))
@@ -6002,6 +6159,14 @@ impl Daemon {
                 self.undo_registry_change(Some(&change_id))
             }
             Request::RollbackTool { id, version } => {
+                let impact = self.with_reader(|st| {
+                    crate::registry_impact::preview(
+                        st,
+                        &id,
+                        RegistryImpactTarget::Tool,
+                        RegistryImpactAction::Rollback,
+                    )
+                })?;
                 let t = self.change_registry("rolled_back", "user", |st| {
                     let current = st
                         .tool_info(&id)?
@@ -6015,7 +6180,15 @@ impl Daemon {
                     Ok((tool, Some(current.current_version)))
                 })?;
                 let _ = self.with_store(|st| {
-                    st.audit("user", "tool.rollback", &format!("{} v{version}", t.name))
+                    st.audit(
+                        "user",
+                        "tool.rollback",
+                        &format!(
+                            "{} v{version}; impact={}",
+                            t.name,
+                            serde_json::to_string(&impact)?
+                        ),
+                    )
                 });
                 self.broadcast(Event::ToolUpdated { tool: t.clone() });
                 Ok(serde_json::to_value(t)?)
@@ -10472,32 +10645,89 @@ impl Daemon {
             }
             toolreg::RETIRE_TOOL => {
                 let name = args["name"].as_str().unwrap_or_default();
-                let reason = args["reason"].as_str().unwrap_or_default();
+                let reason = args["reason"].as_str().unwrap_or_default().trim();
+                if reason
+                    .chars()
+                    .filter(|character| !character.is_whitespace())
+                    .count()
+                    < 8
+                {
+                    return call_failed(
+                        "error: retire_tool requires a meaningful reason (at least 8 non-whitespace characters)"
+                            .into(),
+                    );
+                }
                 match self.with_store(|st| st.get_tool_by_name(name)) {
                     Ok(Some((info, _))) => {
-                        if let Ok(t) = self.change_registry("retired", "agent", |st| {
+                        let impact = match self.with_reader(|st| {
+                            crate::registry_impact::preview(
+                                st,
+                                &info.id,
+                                RegistryImpactTarget::Tool,
+                                RegistryImpactAction::Retire,
+                            )
+                        }) {
+                            Ok(impact) => impact,
+                            Err(error) => {
+                                return call_failed(format!(
+                                    "error: could not preview Tool impact: {error}"
+                                ));
+                            }
+                        };
+                        let confirmation_token =
+                            args["confirmation_token"].as_str().unwrap_or_default();
+                        let acknowledged = args["confirm"] == true
+                            && !confirmation_token.is_empty()
+                            && self.consume_retire_preview_confirmation(
+                                session_id,
+                                &info.id,
+                                confirmation_token,
+                                &impact,
+                            );
+                        if !impact.dependents.is_empty() && !acknowledged {
+                            let confirmation_token = self
+                                .issue_retire_preview_confirmation(session_id, &info.id, &impact);
+                            return json!({
+                                "retired": false,
+                                "requires_confirmation": true,
+                                "dependent_count": impact.dependents.len(),
+                                "confirmation_token": confirmation_token,
+                                "impact": impact
+                            })
+                            .to_string();
+                        }
+                        self.clear_retire_preview_confirmation(session_id, &info.id);
+                        let t = match self.change_registry("retired", "agent", |st| {
                             Self::set_registry_retired(st, &info.id, true)
                         }) {
-                            self.note_tool_change(
-                                run_id,
-                                ToolChange {
-                                    tool_id: t.id,
-                                    name: t.name,
-                                    version: t.current_version,
-                                    change: "retired".into(),
-                                },
-                            );
-                        }
+                            Ok(t) => t,
+                            Err(error) => {
+                                return call_failed(format!(
+                                    "error: tool retirement failed: {error}"
+                                ))
+                            }
+                        };
+                        self.note_tool_change(
+                            run_id,
+                            ToolChange {
+                                tool_id: t.id.clone(),
+                                name: t.name.clone(),
+                                version: t.current_version,
+                                change: "retired".into(),
+                            },
+                        );
                         let _ = self.with_store(|st| {
-                            st.audit("agent", "tool.retire", &format!("{name}: {reason}"))
+                            st.audit(
+                                "agent",
+                                "tool.retire",
+                                &format!(
+                                    "{name}: {reason}; impact={}",
+                                    serde_json::to_string(&impact)?
+                                ),
+                            )
                         });
-                        if let Ok(Some(t)) = self
-                            .with_store(|st| st.get_tool_current(&info.id))
-                            .map(|o| o.map(|(i, _)| i))
-                        {
-                            self.broadcast(Event::ToolUpdated { tool: t });
-                        }
-                        json!({"retired": name, "reason": reason}).to_string()
+                        self.broadcast(Event::ToolUpdated { tool: t });
+                        json!({"retired": name, "reason": reason, "impact": impact}).to_string()
                     }
                     _ => call_failed(format!("error: no tool named '{name}'")),
                 }
