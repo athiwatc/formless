@@ -198,6 +198,15 @@ fn set_key_validates_types_keys_and_the_allow_list() {
     c.set_key("provider.fallback_models", serde_json::json!(["a", "b"]))
         .unwrap();
     assert_eq!(c.provider.fallback_models, ["a", "b"]);
+    c.set_key("provider.utility_model", serde_json::json!("cheap"))
+        .unwrap();
+    assert_eq!(c.provider.utility_model.as_deref(), Some("cheap"));
+    assert!(c
+        .set_key("provider.utility_model", serde_json::json!(1))
+        .is_err());
+    c.set_key("provider.utility_model", serde_json::Value::Null)
+        .unwrap();
+    assert_eq!(c.provider.utility_model, None);
     assert!(
         c.set_key("tools.inline_limit", serde_json::json!("lots"))
             .is_err(),
