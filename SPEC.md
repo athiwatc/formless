@@ -920,6 +920,12 @@ task, with quality as a gate**.
   have null lineage rather than guessed parents. Parent deletion never deletes
   children or erases their recorded parent ID. Forks copy transcript data and
   settings, not the parent's Runs or usage charges.
+  CLI imports from ChatGPT, Claude and chat JSONL are local-only. Preview
+  validates and counts without claiming or writing a profile. Saving takes
+  offline profile ownership and creates tagged, searchable roots in one
+  transaction. Source titles and timestamps stay in message metadata. ChatGPT
+  imports only the active branch. Unsupported parts and source system/tool
+  turns are transcript notes, with no local tool or attachment authority.
   New Runs record the current transcript-tail message ID/sequence when their row is
   created, and the closing message ID/sequence on their first transition out
   of `running`. Resuming creates a new Run; relabelling an old Run never moves
@@ -4731,7 +4737,14 @@ run_tool = "network_policy"     # a registry Tool, or…
   model. `formless naming remove --all` removes those files for every
   supported naming model. Removal respects the same lock as downloads and
   model loading. If `naming.auto_download` is enabled, a future naming attempt
-  can fetch the configured model again.
+  can fetch the configured model again. The in-memory model cache validates
+  its model specification and weight/tokenizer sizes and modification times
+  before reuse; changed files are loaded again, and an inference failure
+  evicts the cache. A failed model load allows one delete-and-download retry;
+  if that load also fails, the failure is persisted for that specification and
+  file, so naming falls back to a heuristic without downloading again until
+  the specification or files change. Cached weights are unloaded after 15
+  minutes without a generated title (checked every 30 seconds).
 - **Title cleanup.** Model and fallback heuristic titles strip balanced
   quote/backtick/emphasis wrappers and a leading Markdown heading marker only
   when followed by whitespace. Unpaired punctuation is retained: `C#`,
@@ -5596,6 +5609,14 @@ whether the install directory is a complete PATH entry and, when missing,
 prints a quoted, shell-appropriate PATH command and its startup-file location.
 It does not edit shell startup files. Unsupported prebuilt platforms name
 the source-install alternative and its Rust/cargo and C compiler prerequisites.
+For a prebuilt macOS install, a process translated by Rosetta selects the
+Apple Silicon release. On Linux, the installer rejects musl before downloading
+because no musl artifact is published, and points to the source-install
+alternative. After copying a prebuilt binary, it runs
+`$PREFIX/bin/formless --version`; failure exits with a likely architecture or
+libc mismatch hint rather than reporting a successful install. The
+`FORMLESS_FROM_SOURCE=1` branch exits before these prebuilt compatibility
+checks.
 
 The Windows executable reserves 8 MiB of virtual address space for its main
 thread, committed on demand, to accommodate the finite generated CLI command
