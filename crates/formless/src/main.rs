@@ -20,6 +20,7 @@ mod cli_run_memories;
 mod cli_run_report;
 #[cfg(test)]
 mod cli_runs_filter_tests;
+mod cli_session_import;
 mod cli_session_lookup;
 mod cli_session_org;
 mod cli_session_report;
@@ -2282,6 +2283,17 @@ fn run_cli(mut cli: Cli) -> Result<()> {
     {
         let paths = Paths::resolve_read_only(cli.profile.as_deref())?;
         return sessions_compare_cmd(&paths, left, right, *json);
+    }
+    if let Some(Cmd::Sessions {
+        action:
+            SessionsAction::Import {
+                file,
+                from: Some(from),
+                dry_run,
+            },
+    }) = &cli.cmd
+    {
+        return cli_session_import::run(file, from.parse()?, *dry_run, cli.profile.as_deref());
     }
     if let Some(Cmd::Run {
         estimate: true,
@@ -6580,10 +6592,16 @@ enum SessionsAction {
         #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
         id: String,
     },
-    /// Import a Session bundle (from `sessions export --format json`)
+    /// Import a Formless Session bundle or an external chat export
     Import {
-        /// Path to an exported JSON Session bundle
+        /// Path to a bundle, or a file or directory of external exports
         file: std::path::PathBuf,
+        /// External export format; omit for a Formless Session bundle
+        #[arg(long, value_parser = ["chatgpt", "claude", "jsonl"])]
+        from: Option<String>,
+        /// Count external conversations, messages, and skips without writing
+        #[arg(long, requires = "from")]
+        dry_run: bool,
     },
     /// Search every Session's messages
     Search {
@@ -6842,11 +6860,16 @@ fn sessions_cmd(paths: Paths, action: SessionsAction) -> Result<()> {
             let s: SessionInfo = serde_json::from_value(daemon(Request::RestoreSession { id })?)?;
             println!("restored {}", s.name);
         }
-        SessionsAction::Import { file } => {
+        SessionsAction::Import {
+            file, from: None, ..
+        } => {
             let bundle = formless_core::bundle_json::read(&file)?;
             let s: SessionInfo =
                 serde_json::from_value(daemon(Request::ImportSession { bundle })?)?;
             println!("imported {}  ({})", s.name, s.id);
+        }
+        SessionsAction::Import { from: Some(_), .. } => {
+            unreachable!("handled before profile setup")
         }
         SessionsAction::Subagents { id, json } => {
             let session = find_session(&paths, &id)?;
