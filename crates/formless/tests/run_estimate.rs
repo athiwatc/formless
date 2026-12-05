@@ -425,6 +425,12 @@ fn live_estimate_formats_synthetic_history_without_altering_machine_output() {
             {
                 let envelope: RequestEnvelope = serde_json::from_slice(&line).unwrap();
                 let result = match envelope.request {
+                    Request::Ping => json!({
+                        "protocol": formless_protocol::PROTOCOL_VERSION,
+                        "min_protocol": formless_protocol::MIN_PROTOCOL_VERSION,
+                        "max_protocol": formless_protocol::PROTOCOL_VERSION,
+                        "features": formless_protocol::FEATURES
+                    }),
                     Request::Status => {
                         json!({"version":env!("CARGO_PKG_VERSION"),"protocol":1,"secure":true})
                     }

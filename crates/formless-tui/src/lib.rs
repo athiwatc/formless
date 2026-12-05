@@ -2629,8 +2629,8 @@ impl App {
 
     fn connect_daemon(&mut self) -> Result<()> {
         ensure_daemon(&self.paths)?;
-        // An incompatible daemon refuses here, with the fix; another
-        // version of a compatible one is a note (SPEC §9.1).
+        // Incompatible protocol ranges refuse here; stale compatible builds
+        // remain a note (SPEC §9.1).
         if let Some(warning) = client::check_daemon_version(&self.paths)? {
             self.notes
                 .push(format!("Warning: {warning} Or type /restart-daemon."));
@@ -7910,6 +7910,15 @@ impl App {
     /// Record an answer to open question `i`'s current question; send
     /// them all after the last one.
     fn answer_question(&mut self, i: usize, answer: QuestionAnswer) {
+        if self
+            .client
+            .as_ref()
+            .is_some_and(|client| !client.supports_feature(ASK_USER_FEATURE))
+        {
+            self.notes
+                .push("Update the daemon to answer: ask_user is unavailable.".into());
+            return;
+        }
         let open = &mut self.questions[i];
         self.notes.push(format!("answered: {}", answer.summary()));
         open.answers.push(answer);
@@ -28981,6 +28990,38 @@ mod tests {
         app.key(key(KeyCode::Enter));
         assert!(app.questions.is_empty(), "all answered and sent");
         assert!(app.notes.iter().any(|n| n == "answered: just auth"));
+    }
+
+    #[test]
+    fn question_answers_require_the_advertised_ask_user_feature() {
+        let (client, requests) = DaemonClient::recording_with_features(&[]);
+        let mut app = test_app();
+        app.client = Some(client);
+        app.on_event(Event::UserQuestion {
+            user_only: false,
+            topic_id: None,
+            attempt_id: None,
+            question_id: "q".into(),
+            session_id: "s1".into(),
+            question: "Continue?".into(),
+            options: Vec::new(),
+            questions: Vec::new(),
+        });
+
+        app.answer_question(
+            0,
+            QuestionAnswer {
+                selected: Vec::new(),
+                text: Some("yes".into()),
+            },
+        );
+
+        assert_eq!(app.questions[0].answers.len(), 0);
+        assert!(requests.try_iter().next().is_none());
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note == "Update the daemon to answer: ask_user is unavailable."));
     }
 
     #[test]
