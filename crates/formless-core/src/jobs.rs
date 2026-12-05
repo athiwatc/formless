@@ -218,14 +218,24 @@ pub fn first_run(
     }
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct ParsedSchedule {
+    pub cron: String,
+    pub assumptions: Vec<String>,
+}
+
 /// A schedule as the user wrote it: a cron expression (or `@daily`, …),
 /// or plain English such as "every weekday at 9am", "every 2 hours",
 /// "daily at 18:30", "every monday and friday at noon" (SPEC §9.7).
-/// Returns the cron expression to store.
-pub fn to_cron(schedule: &str) -> Result<String> {
+pub fn parse_schedule(schedule: &str) -> Result<ParsedSchedule> {
     let s = schedule.trim();
     let cron_error = match Cron::parse(s) {
-        Ok(_) => return Ok(s.to_string()),
+        Ok(_) => {
+            return Ok(ParsedSchedule {
+                cron: s.to_string(),
+                assumptions: Vec::new(),
+            });
+        }
         Err(error) => error,
     };
     // Natural phrases can also contain five whitespace-separated words,
@@ -239,6 +249,11 @@ pub fn to_cron(schedule: &str) -> Result<String> {
     bail!(
         "not a cron expression or a schedule like \"every weekday at 9am\", \"every 2 hours\", \"daily at 18:30\": {schedule}"
     )
+}
+
+/// Returns the cron expression to store.
+pub fn to_cron(schedule: &str) -> Result<String> {
+    Ok(parse_schedule(schedule)?.cron)
 }
 
 /// The next `n` run times of a cron expression after `now`.
@@ -269,13 +284,14 @@ const DAYS: [(&str, u32); 7] = [
 ];
 const MORNING: (u32, u32) = (9, 0);
 
-/// "9am", "9:30 p.m.", "18:30", "morning", "noon", "midnight" → (hour, minute).
+/// "9am", "9:30 p.m.", "18:30", "morning", "evening", "noon", "midnight" → (hour, minute).
 fn parse_time(t: &str) -> Option<(u32, u32)> {
     let t = t.trim().replace(' ', "").to_ascii_lowercase();
     match t.as_str() {
         "morning" => return Some(MORNING),
+        "evening" => return Some((18, 0)),
+        "night" | "midnight" => return Some((0, 0)),
         "noon" | "midday" => return Some((12, 0)),
-        "midnight" => return Some((0, 0)),
         _ => {}
     }
     let (body, pm) = if let Some(b) = ["p.m.", "p.m", "pm.", "pm"]
@@ -304,96 +320,338 @@ fn parse_time(t: &str) -> Option<(u32, u32)> {
     (h < 24 && m < 60).then_some((h, m))
 }
 
-fn natural_to_cron(s: &str) -> Option<Result<String>> {
+fn resolve_schedule_time(
+    daypart: Option<&str>,
+    time_text: Option<&str>,
+) -> Result<(u32, u32, Option<String>)> {
+    let time = time_text
+        .map(|text| parse_time(text).ok_or_else(|| anyhow!("time: invalid clock time '{text}'")))
+        .transpose()?;
+    match (daypart, time_text, time) {
+        (Some(head), Some(suffix), Some(_))
+            if matches!(suffix, "morning" | "evening" | "night") && head != suffix =>
+        {
+            bail!("time: conflicting dayparts '{head}' and '{suffix}'")
+        }
+        (_, Some(suffix), Some((hour, minute)))
+            if matches!(suffix, "morning" | "evening" | "night") =>
+        {
+            Ok((
+                hour,
+                minute,
+                Some(format!("{suffix} means {hour:02}:{minute:02}")),
+            ))
+        }
+        (_, Some(_), Some((hour, minute))) => Ok((hour, minute, None)),
+        (Some(part), None, None) => {
+            let (hour, minute) =
+                parse_time(part).ok_or_else(|| anyhow!("time: invalid daypart '{part}'"))?;
+            Ok((
+                hour,
+                minute,
+                Some(format!("{part} means {hour:02}:{minute:02}")),
+            ))
+        }
+        (None, None, None) => Ok((0, 0, Some("no time specified; using 00:00".to_string()))),
+        _ => unreachable!("parsed schedule time must match its source text"),
+    }
+}
+
+fn natural_to_cron(s: &str) -> Option<Result<ParsedSchedule>> {
     let lower = s.to_lowercase();
     let lower = lower.trim().trim_end_matches('.');
-    // "… at TIME" (default midnight for day-based schedules).
-    let (head, time) = match lower.rsplit_once(" at ") {
-        Some((h, t)) => (h.trim(), Some(parse_time(t)?)),
-        None => (lower, None),
-    };
-    let head = head.strip_prefix("every ").unwrap_or(head).trim();
-    let morning_days = head.strip_suffix(" morning").filter(|_| time.is_none());
-    let head = morning_days.map(str::trim_end).unwrap_or(head);
-    let default = if head == "morning" || morning_days.is_some() {
-        MORNING
-    } else {
-        (0, 0)
-    };
-    let (h, m) = time.unwrap_or(default);
-    // Interval schedules: "every 15 minutes", "every 2 hours", "hourly".
-    let words: Vec<&str> = head.split_whitespace().collect();
-    let interval = |n: u32, unit: &str| {
-        let (cycle, unit, cron) = match unit.trim_end_matches('s') {
-            "minute" | "min" if (1..60).contains(&n) && time.is_none() => (
-                60,
-                "minutes",
-                if n == 1 {
-                    "* * * * *".into()
-                } else {
-                    format!("*/{n} * * * *")
-                },
-            ),
-            "hour" if (1..24).contains(&n) && time.is_none() => (
-                24,
-                "hours",
-                if n == 1 {
-                    "0 * * * *".into()
-                } else {
-                    format!("0 */{n} * * *")
-                },
-            ),
-            "day" if n == 1 => return Some(Ok(format!("{m} {h} * * *"))),
-            _ => return None,
-        };
-        if cycle % n == 0 {
-            Some(Ok(cron))
-        } else {
-            Some(Err(anyhow!(
-                "every {n} {unit} produces uneven cron gaps. Choose an interval that divides {cycle} {unit} evenly or enter an explicit cron expression."
-            )))
-        }
-    };
-    if morning_days.is_none() {
-        match words.as_slice() {
-            ["hourly"] | ["hour"] => return interval(1, "hour"),
-            ["minute"] => return interval(1, "minute"),
-            ["daily"] | ["day"] | ["night"] | ["morning"] => {
-                return Some(Ok(format!("{m} {h} * * *")));
-            }
-            [n, unit] if n.parse::<u32>().is_ok() => return interval(n.parse().ok()?, unit),
-            ["week"] | ["weekly"] => return Some(Ok(format!("{m} {h} * * 1"))),
-            ["month"] | ["monthly"] => return Some(Ok(format!("{m} {h} 1 * *"))),
-            ["year"] | ["yearly"] | ["annually"] => return Some(Ok(format!("{m} {h} 1 1 *"))),
-            _ => {}
-        }
-    }
-    match words.as_slice() {
-        ["weekday"] | ["weekdays"] => return Some(Ok(format!("{m} {h} * * 1-5"))),
-        ["weekend"] | ["weekends"] => return Some(Ok(format!("{m} {h} * * 0,6"))),
-        _ => {}
-    }
-    // Named days: "monday", "monday and friday", "mon, wed, fri".
-    let mut days = Vec::new();
-    for w in head
-        .replace(" and ", ",")
-        .split(|c: char| c == ',' || c.is_whitespace())
-        .filter(|w| !w.is_empty() && *w != "on")
-    {
-        let w = w.trim_end_matches('s');
-        let (_, d) = DAYS
-            .iter()
-            .find(|(name, _)| w.len() >= 3 && name.starts_with(w))?;
-        if !days.contains(d) {
-            days.push(*d);
-        }
-    }
-    if days.is_empty() {
+    if !looks_like_natural_schedule(lower) {
         return None;
     }
+    let (head, time_text) = match lower.rsplit_once(" at ") {
+        Some((h, t)) => (h.trim(), Some(t.trim())),
+        None => (lower, None),
+    };
+    let mut head = head.strip_prefix("every ").unwrap_or(head).trim();
+    let daypart = ["morning", "evening", "night"].into_iter().find(|part| {
+        head == *part
+            || head
+                .strip_suffix(&format!(" {part}"))
+                .is_some_and(|prefix| !prefix.is_empty())
+    });
+    if let Some(part) = daypart {
+        head = head.strip_suffix(part).unwrap_or(head).trim_end();
+    }
+    let (h, m, time_assumption) = match resolve_schedule_time(daypart, time_text) {
+        Ok(time) => time,
+        Err(error) => return Some(Err(error)),
+    };
+    if head == "week on" {
+        return Some(Err(anyhow!("day: specify a weekday after 'week on'")));
+    }
+    if head.is_empty() && daypart.is_some() {
+        return Some(Ok(ParsedSchedule {
+            cron: format!("{m} {h} * * *"),
+            assumptions: time_assumption.into_iter().collect(),
+        }));
+    }
+    // Interval schedules: "every 15 minutes", "every 2 hours", "hourly".
+    let words: Vec<&str> = head.split_whitespace().collect();
+    let interval = |n: u32, unit: &str| -> Result<ParsedSchedule> {
+        let mut assumptions = Vec::new();
+        let interval = unit.trim_end_matches('s');
+        match interval {
+            "minute" | "min" => {
+                if n == 0 || n > 60 {
+                    bail!("interval: minute intervals must be between 1 and 60; got {n}");
+                }
+                if time_text.is_some() || daypart.is_some() {
+                    bail!("interval: minute intervals cannot be combined with a clock time");
+                }
+                if 60 % n != 0 {
+                    bail!("interval: every {n} minutes produces uneven cron gaps. Choose an interval that divides 60 minutes evenly or enter an explicit cron expression.");
+                }
+                let cron = if n == 60 {
+                    assumptions.push("60 minutes means hourly at minute 0".to_string());
+                    "0 * * * *".to_string()
+                } else if n == 1 {
+                    "* * * * *".to_string()
+                } else {
+                    assumptions.push(format!(
+                        "every {n} minutes restarts at minute 0 of each hour"
+                    ));
+                    format!("*/{n} * * * *")
+                };
+                Ok(ParsedSchedule { cron, assumptions })
+            }
+            "hour" => {
+                if n == 0 || n > 24 {
+                    bail!("interval: hour intervals must be between 1 and 24; got {n}");
+                }
+                if n == 24 {
+                    let cron = if time_text.is_some() || daypart.is_some() {
+                        assumptions.push("24 hours means daily".to_string());
+                        assumptions.extend(time_assumption.clone());
+                        format!("{m} {h} * * *")
+                    } else {
+                        assumptions.push("24 hours means daily at 00:00".to_string());
+                        "0 0 * * *".to_string()
+                    };
+                    return Ok(ParsedSchedule { cron, assumptions });
+                }
+                if time_text.is_some() || daypart.is_some() {
+                    bail!("interval: hour intervals shorter than 24 hours cannot be combined with a clock time");
+                }
+                if 24 % n != 0 {
+                    bail!("interval: every {n} hours produces uneven cron gaps. Choose an interval that divides 24 hours evenly or enter an explicit cron expression.");
+                }
+                let cron = if n == 1 {
+                    assumptions.push("hourly means minute 0 of every hour".to_string());
+                    "0 * * * *".to_string()
+                } else {
+                    assumptions.push(format!("every {n} hours is anchored at 00:00"));
+                    format!("0 */{n} * * *")
+                };
+                Ok(ParsedSchedule { cron, assumptions })
+            }
+            "day" => {
+                if n != 1 {
+                    bail!("interval: every {n} days is not a fixed local cron interval because month lengths vary; choose every day or enter an explicit cron expression");
+                }
+                let mut assumptions = time_assumption.clone().into_iter().collect::<Vec<_>>();
+                Ok(ParsedSchedule {
+                    cron: format!("{m} {h} * * *"),
+                    assumptions: std::mem::take(&mut assumptions),
+                })
+            }
+            "week" => {
+                if n != 1 {
+                    bail!("interval: every {n} weeks needs an anchor date and cannot be represented by a local cron expression");
+                }
+                let mut assumptions = vec!["one week defaults to Monday".to_string()];
+                assumptions.extend(time_assumption.clone());
+                Ok(ParsedSchedule {
+                    cron: format!("{m} {h} * * 1"),
+                    assumptions,
+                })
+            }
+            "month" => {
+                if n != 1 {
+                    bail!("interval: every {n} months is not supported; choose monthly or enter an explicit cron expression");
+                }
+                let mut assumptions = vec!["one month defaults to day 1".to_string()];
+                assumptions.extend(time_assumption.clone());
+                Ok(ParsedSchedule {
+                    cron: format!("{m} {h} 1 * *"),
+                    assumptions,
+                })
+            }
+            _ => bail!("interval: unsupported interval unit '{unit}'"),
+        }
+    };
+
+    match words.as_slice() {
+        ["hourly"] | ["hour"] => return Some(interval(1, "hour")),
+        ["minute"] => return Some(interval(1, "minute")),
+        [n, unit] if n.parse::<u32>().is_ok() => {
+            return Some(interval(n.parse().unwrap_or_default(), unit));
+        }
+        ["daily"] | ["day"] => {
+            return Some(Ok(ParsedSchedule {
+                cron: format!("{m} {h} * * *"),
+                assumptions: time_assumption.into_iter().collect(),
+            }));
+        }
+        ["week"] | ["weekly"] => {
+            let mut assumptions = vec!["weekly defaults to Monday".to_string()];
+            assumptions.extend(time_assumption);
+            return Some(Ok(ParsedSchedule {
+                cron: format!("{m} {h} * * 1"),
+                assumptions,
+            }));
+        }
+        ["month"] | ["monthly"] => {
+            let mut assumptions = vec!["monthly defaults to day 1".to_string()];
+            assumptions.extend(time_assumption);
+            return Some(Ok(ParsedSchedule {
+                cron: format!("{m} {h} 1 * *"),
+                assumptions,
+            }));
+        }
+        ["year"] | ["yearly"] | ["annually"] => {
+            let mut assumptions = vec!["yearly defaults to January 1".to_string()];
+            assumptions.extend(time_assumption);
+            return Some(Ok(ParsedSchedule {
+                cron: format!("{m} {h} 1 1 *"),
+                assumptions,
+            }));
+        }
+        _ => {}
+    }
+
+    match head {
+        "weekday" | "weekdays" => {
+            return Some(Ok(ParsedSchedule {
+                cron: format!("{m} {h} * * 1-5"),
+                assumptions: time_assumption.into_iter().collect(),
+            }));
+        }
+        "weekend" | "weekends" => {
+            return Some(Ok(ParsedSchedule {
+                cron: format!("{m} {h} * * 0,6"),
+                assumptions: time_assumption.into_iter().collect(),
+            }));
+        }
+        _ => {}
+    }
+
+    let day_expression = match parse_days(head) {
+        Ok(days) if !days.is_empty() => cron_days(&days),
+        Ok(_) => return Some(Err(anyhow!("day: specify at least one weekday"))),
+        Err(error) => return Some(Err(error)),
+    };
+    let assumptions = time_assumption.into_iter().collect::<Vec<_>>();
+    Some(Ok(ParsedSchedule {
+        cron: format!("{m} {h} * * {day_expression}"),
+        assumptions,
+    }))
+}
+
+fn looks_like_natural_schedule(schedule: &str) -> bool {
+    let first = schedule
+        .split_whitespace()
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches(',');
+    let words: Vec<_> = schedule.split_whitespace().collect();
+    let interval = matches!(
+        words.as_slice(),
+        [n, unit]
+            if n.parse::<u32>().is_ok()
+                && matches!(
+                    unit.trim_end_matches('s'),
+                    "minute" | "min" | "hour" | "day" | "week" | "month"
+                )
+    );
+    schedule.starts_with("every ")
+        || interval
+        || schedule.contains(" at ")
+        || matches!(
+            first,
+            "daily"
+                | "day"
+                | "weekly"
+                | "week"
+                | "monthly"
+                | "month"
+                | "yearly"
+                | "year"
+                | "annually"
+                | "hourly"
+                | "hour"
+                | "minute"
+                | "morning"
+                | "evening"
+                | "night"
+                | "weekday"
+                | "weekdays"
+                | "weekend"
+                | "weekends"
+        )
+        || parse_day(first).is_some()
+        || first
+            .split_once('-')
+            .is_some_and(|(a, _)| parse_day(a).is_some())
+}
+
+fn parse_day(token: &str) -> Option<u32> {
+    let token = token.trim().to_ascii_lowercase();
+    let token = token.trim_end_matches('s');
+    if token.len() < 3 {
+        return None;
+    }
+    DAYS.iter()
+        .find(|(name, _)| name.starts_with(token))
+        .map(|(_, day)| *day)
+}
+
+fn parse_days(schedule: &str) -> Result<Vec<u32>> {
+    let schedule = schedule.strip_prefix("week on ").unwrap_or(schedule).trim();
+    let mut days = Vec::new();
+    let normalized = schedule.replace(" and ", ",");
+    for segment in normalized.split(',') {
+        let segment = segment.trim();
+        if let Some((start, end)) = segment
+            .split_once(" to ")
+            .or_else(|| segment.split_once(" through "))
+            .or_else(|| segment.split_once('-'))
+        {
+            let start =
+                parse_day(start).ok_or_else(|| anyhow!("day: invalid range start '{start}'"))?;
+            let end = parse_day(end).ok_or_else(|| anyhow!("day: invalid range end '{end}'"))?;
+            if start <= end {
+                days.extend(start..=end);
+            } else {
+                days.extend(start..=6);
+                days.extend(0..=end);
+            }
+        } else {
+            for token in segment.split_whitespace().filter(|w| *w != "on") {
+                let day = parse_day(token)
+                    .ok_or_else(|| anyhow!("day: unrecognized weekday '{token}'"))?;
+                days.push(day);
+            }
+        }
+    }
     days.sort_unstable();
-    let list: Vec<String> = days.iter().map(u32::to_string).collect();
-    Some(Ok(format!("{m} {h} * * {}", list.join(","))))
+    days.dedup();
+    Ok(days)
+}
+
+fn cron_days(days: &[u32]) -> String {
+    if days.len() > 1 && days.windows(2).all(|pair| pair[1] == pair[0] + 1) {
+        format!("{}-{}", days[0], days[days.len() - 1])
+    } else {
+        days.iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",")
+    }
 }
 
 /// How many occurrences of `cron` fell after `due` and up to `now`

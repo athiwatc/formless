@@ -360,6 +360,48 @@ def records(page):
     expect(dialog).to_be_hidden()
     assert len(calls(page, "add_job")) == 3
 
+    page.evaluate('void __interaction.draft("job")')
+    task.fill("Keep this recurring task")
+    page.locator("#ask-body label").filter(has=page.get_by_text("Schedule", exact=True)).locator("select").select_option("cron")
+    custom = page.get_by_label("Schedule: plain English or cron (minute hour day month weekday)", exact=True)
+    custom.fill("weekly")
+    page.evaluate('''__interaction.reply("preview_schedule", {
+      schedule:"weekly", cron:"0 0 * * 1",
+      assumptions:["weekly defaults to Monday", "no time specified; using 00:00"],
+      next:["2027-01-04T00:00:00Z"]
+    })''')
+    ok.click()
+    expect(page.locator("#ask-title")).to_have_text("Confirm job schedule")
+    expect(page.locator("#ask-text")).to_contain_text("weekly defaults to Monday")
+    expect(page.locator("#ask-text")).to_contain_text("Resolved cron: 0 0 * * 1")
+    assert len(calls(page, "add_job")) == 3
+    page.locator("#ask-cancel").click()
+    expect(dialog).to_be_hidden()
+    assert len(calls(page, "add_job")) == 3
+
+    page.evaluate('void __interaction.draft("job")')
+    task.fill("Keep this recurring task")
+    page.locator("#ask-body label").filter(has=page.get_by_text("Schedule", exact=True)).locator("select").select_option("cron")
+    page.get_by_label("Schedule: plain English or cron (minute hour day month weekday)", exact=True).fill("weekly")
+    page.evaluate('''__interaction.reply("preview_schedule", {
+      schedule:"weekly", cron:"0 0 * * 1",
+      assumptions:["weekly defaults to Monday", "no time specified; using 00:00"],
+      next:["2027-01-04T00:00:00Z"]
+    })''')
+    ok.click()
+    expect(page.locator("#ask-title")).to_have_text("Confirm job schedule")
+    page.evaluate('''__interaction.reply("add_job", {
+      id:"synthetic-job", next_run:"2027-01-04T00:00:00Z"
+    })''')
+    ok.click()
+    expect(dialog).to_be_hidden()
+    jobs = calls(page, "add_job")
+    assert len(jobs) == 4
+    assert jobs[-1]["cron"] == "weekly"
+    previews = calls(page, "preview_schedule")
+    assert len(previews) == 2
+    assert all(r["schedule"] == "weekly" for r in previews)
+
     page.evaluate('void __interaction.draft("provider")')
     page.get_by_label("Name", exact=True).fill("fixture")
     page.get_by_label("Base URL", exact=True).fill("https://provider.invalid/")

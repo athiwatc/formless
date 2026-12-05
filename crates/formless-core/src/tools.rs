@@ -712,12 +712,12 @@ fn schedule_run_definition() -> Value {
         "type": "function",
         "function": {
             "name": SCHEDULE_RUN,
-            "description": "Schedule a prompt to run later (at) or periodically (cron, 5 fields, local time; case-insensitive three-letter month/weekday names such as JAN and MON-FRI, or @yearly/@annually), e.g. to re-check a build or run nightly cleanup. Recurring jobs need the user's approval. Without session_id each run gets a new Session; \"current\" runs in this one.",
+            "description": "Schedule a prompt to run later (at) or periodically (cron or natural-language schedule in local time, e.g. every weekday at 9am, every 2 hours, or daily at 18:30). The original recurring schedule text is preserved as schedule_text. Recurring jobs need the user's approval. Without session_id each run gets a new Session; \"current\" runs in this one.",
             "parameters": {
                 "type": "object",
                 "properties": {
                     "prompt": {"type": "string", "description": "The task, self-contained"},
-                    "cron": {"type": "string", "description": "e.g. \"0 3 * * *\" (03:00 daily), \"0 9 * * MON-FRI\" (weekdays), @hourly or @yearly"},
+                    "cron": {"type": "string", "description": "A 5-field cron expression, cron alias, or natural-language recurring schedule, e.g. \"0 3 * * *\" (03:00 daily), \"0 9 * * MON-FRI\" (weekdays), @hourly, @yearly, \"every weekday at 9am\", or \"every 2 hours\". The exact input is preserved as schedule_text."},
                     "at": {"type": "string", "description": "One-shot: RFC 3339, \"YYYY-MM-DD HH:MM\" or \"in 30m\""},
                     "session_id": {"type": "string"}
                 },
@@ -2077,6 +2077,28 @@ mod tests {
         ] {
             validate_against(&validator, &input).unwrap();
         }
+    }
+
+    #[test]
+    fn schedule_run_schema_documents_natural_schedules_and_source_text() {
+        let definition = schedule_run_definition();
+        let description = definition["function"]["description"].as_str().unwrap();
+        let schedule = definition["function"]["parameters"]["properties"]["cron"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(
+            description.contains("natural-language schedule"),
+            "{description}"
+        );
+        assert!(
+            description.contains("preserved as schedule_text"),
+            "{description}"
+        );
+        assert!(schedule.contains("every weekday at 9am"), "{schedule}");
+        assert!(
+            schedule.contains("preserved as schedule_text"),
+            "{schedule}"
+        );
     }
 
     #[test]

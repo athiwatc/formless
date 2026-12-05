@@ -3998,15 +3998,40 @@ refresh a cache, nightly cleanup.
     "yearly"/"annually"/"every year at 9am" (January 1).
     Clock suffixes accept `am`/`pm`, `a.m.`/`p.m.` and `am.`/`pm.`,
     case-insensitively; a dotted minute separator such as `9.30am` remains
-    unsupported. Natural schedules are stored as cron. Minute and hour
-    intervals must divide 60 minutes or 24 hours evenly. Use explicit cron
-    to schedule uneven gaps at particular clock times.
-    `PreviewSchedule {schedule}` returns the cron and up to three projected
-    recurring times from the daemon's current local time. `jobs add` prints
-    them after creation. `formless jobs preview SCHEDULE [--json]` requests
-    the same preview without creating or updating a Job. An empty preview
-    means no upcoming times were returned. Adding a Job performs its own
-    validation.
+    unsupported. Natural schedules are stored as cron. Their defaults are
+    explicit: `weekly` means Monday at 00:00, `monthly` means day 1 at 00:00,
+    `yearly`/`annually` means January 1 at 00:00, an omitted time means
+    00:00, `morning` means 09:00, `evening` means 18:00, and `night` means
+    00:00. The cron alias `@weekly` retains its Cronie meaning of Sunday at
+    00:00. `jobs add` echoes the original schedule, any assumptions, the
+    resolved cron and projected times before storing a schedule that uses a
+    default; it asks for confirmation unless `--yes` was supplied. A weekly
+    or monthly job can be changed with `formless jobs edit-schedule ID
+    SCHEDULE`; the original schedule text remains on `JobInfo.schedule_text`
+    and is shown alongside cron in the CLI job list.
+    `UpdateJobSchedule {id, schedule}` accepts the same cron or natural-language
+    syntax for an existing recurring job, updates its `schedule_text`, cron and
+    `next_run`, and returns the updated `JobInfo`. Invalid schedules and missing
+    or one-shot job IDs return an error without changing the job; the CLI
+    previews and confirms before sending this request.
+    Minute and hour intervals must divide 60 minutes or 24 hours evenly;
+    minute intervals restart at minute 0 each hour, 60 minutes means hourly
+    at minute 0, and other hour intervals shorter than 24 hours are anchored
+    at 00:00. Every 24 hours means daily at 00:00 unless a clock time or
+    daypart is explicit. Hourly schedules use minute 0. Intervals such as
+    every 2 days or every 2 weeks that cannot be represented faithfully by
+    local calendar cron return an interval-specific error. Invalid clocks and
+    weekdays return time- or day-specific errors.
+    `PreviewSchedule {schedule}` returns the resolved cron, assumptions and
+    up to three projected recurring times from the daemon's current local
+    time. `formless jobs preview SCHEDULE [--json]` requests the same preview
+    without creating or updating a Job. An empty preview means no upcoming
+    times were returned. Adding or editing a Job performs its own validation.
+    Desktop and browser recurring-job forms show this same preview before
+    `AddJob`; the user must confirm before storage, and canceling the preview
+    leaves Jobs unchanged. Agent `schedule_run` approval shows its original
+    schedule, resolved cron and any parser assumptions before an approved
+    recurring Job is stored.
   - Both entry points require a nonblank prompt and a one-shot time strictly
     after now. Relative offsets use checked arithmetic and may be at most
     366 days; zero, past and overflowing times return errors without saving
@@ -6767,6 +6792,11 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
   binding, schedule, overlap policy
   and delivery target, and Sessions with the same normalized name, model,
   reasoning effort, transcript metadata, checkpoints and portable plan history.
+  Each recurring job exports `cron` as its authoritative executable schedule
+  and may include `schedule_text`, the original schedule phrase. Import uses
+  `cron` for schedule validation, next-run calculation and duplicate identity,
+  preserves `schedule_text` when present, and falls back to `cron` when a
+  legacy bundle omits the optional field.
   An imported Session retains its source identity so re-import remains a skip
   after the local Session evolves; local Run provenance is not portable identity.
   A job's source Session ID is carried only for deduplication; imported jobs

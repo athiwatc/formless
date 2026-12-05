@@ -1819,6 +1819,9 @@ pub struct JobInfo {
     pub source_session_id: Option<String>,
     /// Recurring schedule (5-field cron, local time); None is one-shot.
     pub cron: Option<String>,
+    /// The schedule text supplied when the job was created or last edited.
+    #[serde(default)]
+    pub schedule_text: Option<String>,
     pub next_run: Option<String>,
     pub last_run: Option<String>,
     pub last_status: String,
@@ -1840,6 +1843,52 @@ pub struct JobInfo {
 
 fn default_overlap() -> String {
     "skip".into()
+}
+
+#[cfg(test)]
+mod job_info_schedule_compat_tests {
+    use super::JobInfo;
+
+    #[test]
+    fn older_job_info_payloads_default_schedule_text_to_none() {
+        let value = serde_json::json!({
+            "id":"legacy",
+            "prompt":"synthetic prompt",
+            "session_id":null,
+            "cron":"0 9 * * 1-5",
+            "next_run":null,
+            "last_run":null,
+            "last_status":"",
+            "enabled":true,
+            "approved":true,
+            "author":"user",
+            "created_at":"2026-12-01T00:00:00Z"
+        });
+        let job: JobInfo = serde_json::from_value(value).unwrap();
+        assert_eq!(job.schedule_text, None);
+        assert_eq!(job.overlap, "skip");
+    }
+}
+
+#[cfg(test)]
+mod update_job_schedule_wire_tests {
+    use super::Request;
+
+    #[test]
+    fn update_job_schedule_request_round_trips() {
+        let wire = serde_json::json!({
+            "type":"update_job_schedule",
+            "id":"job-42",
+            "schedule":"every weekday at 9am"
+        });
+        let request = Request::UpdateJobSchedule {
+            id: "job-42".into(),
+            schedule: "every weekday at 9am".into(),
+        };
+        assert_eq!(serde_json::to_value(&request).unwrap(), wire);
+        let decoded: Request = serde_json::from_value(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+    }
 }
 
 /// One firing of a job (SPEC §9.7).
@@ -3666,6 +3715,11 @@ pub enum Request {
         overlap: Option<String>,
         #[serde(default)]
         deliver: Option<serde_json::Value>,
+    },
+    /// Replace a job's recurring schedule with cron or supported plain English.
+    UpdateJobSchedule {
+        id: String,
+        schedule: String,
     },
     /// Enabling also approves an agent-created recurring job.
     SetJobEnabled {
