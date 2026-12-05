@@ -56,6 +56,23 @@ const CLIENT_QUEUE: usize = 4096;
 const MAX_FRAME: usize = formless_protocol::MAX_FRAME_BYTES;
 const MODEL_DOWNLOAD_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 
+fn evict_lru<K, V>(cache: &mut HashMap<K, (std::time::Instant, V)>, max_entries: usize)
+where
+    K: Clone + Eq + std::hash::Hash,
+{
+    while cache.len() > max_entries {
+        let oldest = cache
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            cache.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+}
+
 fn model_download_notice(spec: &ModelSpec) -> String {
     format!(
         "Downloading optional session-naming model {} ({}). Session titles use a heuristic until it is installed.",
@@ -1676,7 +1693,7 @@ pub struct Daemon {
     web: tokio::sync::Mutex<Option<Arc<crate::webui::WebUi>>>,
     /// Files attached to each Session's next user message (SPEC §5.6).
     /// `@`-mention file indexes by root, refreshed after `FILE_INDEX_SECS`.
-    file_index: StdMutex<HashMap<std::path::PathBuf, FileIndex>>,
+    file_index: StdMutex<HashMap<std::path::PathBuf, CachedFileIndex>>,
     /// promotion_id -> (attempt_id, kind: "widening" | "replay_limited")
     pub(crate) promotions: Arc<StdMutex<HashMap<String, crate::optimiser::PromotionTicket>>>,
     pub(crate) pending: Arc<StdMutex<HashMap<String, Arc<PendingEntry>>>>,
@@ -1699,7 +1716,7 @@ pub struct Daemon {
     sent_keys: StdMutex<HashMap<(SendKey, SendReceiptKind), SentEntry>>,
     reference_detaches: reviewed_reference_detach::Receipts,
     /// Per-Session provider context, extended step by step (SPEC §11).
-    contexts: StdMutex<HashMap<String, ContextCache>>,
+    contexts: StdMutex<HashMap<String, (std::time::Instant, ContextCache)>>,
     /// One naming inference at a time: bounds CPU and keeps at most one
     /// copy of the model in memory.
     naming: Arc<tokio::sync::Semaphore>,
@@ -14087,23 +14104,31 @@ impl Daemon {
         &self,
         root: &std::path::Path,
     ) -> Result<Arc<(Vec<crate::files::FileEntry>, bool)>> {
-        if let Some((at, index)) = self.file_index.locked().get(root) {
-            if at.elapsed() < std::time::Duration::from_secs(FILE_INDEX_SECS) {
-                return Ok(index.clone());
+        let cache_limit = self.config()?.daemon.file_index_cache_entries;
+        {
+            let mut cache = self.file_index.locked();
+            let cached = cache
+                .get_mut(root)
+                .and_then(|(last_access, (indexed_at, index))| {
+                    if indexed_at.elapsed() < std::time::Duration::from_secs(FILE_INDEX_SECS) {
+                        *last_access = std::time::Instant::now();
+                        Some(index.clone())
+                    } else {
+                        None
+                    }
+                });
+            if let Some(index) = cached {
+                evict_lru(&mut cache, cache_limit);
+                return Ok(index);
             }
         }
         let walk_root = root.to_path_buf();
         let index =
             Arc::new(tokio::task::spawn_blocking(move || crate::files::walk(&walk_root)).await?);
         let mut cache = self.file_index.locked();
-        // A few roots at most: clients use their working directory.
-        if cache.len() > 8 {
-            cache.clear();
-        }
-        cache.insert(
-            root.to_path_buf(),
-            (std::time::Instant::now(), index.clone()),
-        );
+        let now = std::time::Instant::now();
+        cache.insert(root.to_path_buf(), (now, (now, index.clone())));
+        evict_lru(&mut cache, cache_limit);
         Ok(index)
     }
 
@@ -17301,12 +17326,15 @@ impl Daemon {
         Vec<crate::storage::SteerCandidate>,
     )> {
         let prompt = self.session_prompt(session_id)?;
-        let inline_limit = self.config()?.tools.inline_limit;
+        let config = self.config()?;
+        let inline_limit = config.tools.inline_limit;
+        let cache_limit = config.daemon.context_cache_entries;
         let mut cache = self
             .contexts
             .lock()
             .unwrap()
             .remove(session_id)
+            .map(|(_, cache)| cache)
             .unwrap_or_default();
         let built = self.with_store(|st| {
             let mut built =
@@ -17329,10 +17357,9 @@ impl Daemon {
             ))
         });
         if built.is_ok() {
-            self.contexts
-                .lock()
-                .unwrap()
-                .insert(session_id.to_string(), cache);
+            let mut contexts = self.contexts.lock().unwrap();
+            contexts.insert(session_id.to_string(), (std::time::Instant::now(), cache));
+            evict_lru(&mut contexts, cache_limit);
         }
         built
     }
@@ -18425,8 +18452,104 @@ impl Daemon {
         let mut maintenance = MessageSearchMaintenance::new();
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            let daemon = self.clone();
+            match tokio::task::spawn_blocking(move || daemon.database_maintenance_pass()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => tracing::warn!("database maintenance: {error:#}"),
+                Err(error) => tracing::warn!("database maintenance worker failed: {error}"),
+            }
             maintenance.run_pass(&self, 1024).await;
         }
+    }
+
+    fn database_maintenance_pass(&self) -> Result<bool> {
+        self.database_maintenance_pass_inner(|| {})
+    }
+
+    #[cfg(test)]
+    fn database_maintenance_pass_with_hook(
+        &self,
+        before_checkpoint: impl FnOnce(),
+    ) -> Result<bool> {
+        self.database_maintenance_pass_inner(before_checkpoint)
+    }
+
+    fn database_maintenance_pass_inner(&self, before_checkpoint: impl FnOnce()) -> Result<bool> {
+        let config = self.config()?;
+        let (contexts_before, contexts_after) = {
+            let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
+            let before = contexts.len();
+            evict_lru(&mut contexts, config.daemon.context_cache_entries);
+            (before, contexts.len())
+        };
+        let (file_indexes_before, file_indexes_after) = {
+            let mut indexes = self.file_index.locked();
+            let before = indexes.len();
+            evict_lru(&mut indexes, config.daemon.file_index_cache_entries);
+            (before, indexes.len())
+        };
+
+        let _admission = self.forecast_admission.locked();
+        let running_runs = self.with_store(|store| store.running_run_ids())?;
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let (budget_keys_before, budget_keys_after) = {
+            let mut warned = self.budget_warned.locked();
+            let before = warned.len();
+            warned.retain(|key| match key.split_once(':') {
+                Some(("day", date)) => date >= today.as_str(),
+                Some(("run", details)) => details
+                    .split_once(':')
+                    .is_some_and(|(run_id, _)| running_runs.contains(run_id)),
+                _ => true,
+            });
+            (before, warned.len())
+        };
+
+        let idle = self.ensure_maintenance_idle().is_ok();
+        let reader_guards = if idle {
+            self.readers
+                .iter()
+                .map(|reader| reader.try_lock().ok())
+                .collect::<Option<Vec<_>>>()
+        } else {
+            None
+        };
+        let truncate = reader_guards.is_some();
+        let wal_path = {
+            let mut path = self.paths.db_file().into_os_string();
+            path.push("-wal");
+            std::path::PathBuf::from(path)
+        };
+        let wal_bytes_before = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+        let stats = self.with_store(|store| {
+            if truncate {
+                before_checkpoint();
+            }
+            store.maintenance_checkpoint(truncate)
+        })?;
+        drop(reader_guards);
+        let wal_bytes_after = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+        let wal_bytes_checkpointed =
+            stats.checkpointed_pages.max(0) as u64 * stats.page_size.max(0) as u64;
+        tracing::info!(
+            wal_bytes_before,
+            wal_bytes_checkpointed,
+            wal_bytes_after,
+            freelist_pages = stats.freelist_pages,
+            contexts_before,
+            contexts_after,
+            context_cache_cap = config.daemon.context_cache_entries,
+            file_indexes_before,
+            file_indexes_after,
+            file_index_cache_cap = config.daemon.file_index_cache_entries,
+            budget_keys_before,
+            budget_keys_after,
+            truncate_attempted = stats.truncate_attempted,
+            truncate_busy = stats.truncate_busy,
+            maintenance_busy = stats.maintenance_busy,
+            "database maintenance"
+        );
+        Ok(stats.truncate_attempted && !stats.maintenance_busy)
     }
 
     async fn optimize_message_search_pass(
@@ -20076,6 +20199,7 @@ type FileIndex = (
     std::time::Instant,
     Arc<(Vec<crate::files::FileEntry>, bool)>,
 );
+type CachedFileIndex = (std::time::Instant, FileIndex);
 
 /// The directory `@` mentions resolve against: `root`, or the daemon's
 /// working directory.
@@ -23901,6 +24025,10 @@ mod live_snapshot_tests {
 #[cfg(test)]
 #[path = "daemon_provider_breaker_tests.rs"]
 mod provider_breaker_tests;
+
+#[cfg(test)]
+#[path = "database_maintenance_tests.rs"]
+mod database_maintenance_tests;
 
 #[cfg(test)]
 #[path = "budget_tests.rs"]

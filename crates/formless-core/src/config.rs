@@ -1288,6 +1288,10 @@ pub struct DaemonCfg {
     pub backups_keep: usize,
     /// Offline restore rehearsal after each daily backup (opt-in).
     pub backup_restore_drill: bool,
+    /// LRU capacity for cached provider contexts; 0 disables context caching.
+    pub context_cache_entries: usize,
+    /// LRU capacity for cached @-mention file indexes; 0 disables index caching.
+    pub file_index_cache_entries: usize,
 }
 fn deserialize_log_keep<'de, D: serde::Deserializer<'de>>(
     d: D,
@@ -1313,6 +1317,8 @@ impl Default for DaemonCfg {
             delete_undo_secs: 30,
             backups_keep: 7,
             backup_restore_drill: false,
+            context_cache_entries: 32,
+            file_index_cache_entries: 8,
         }
     }
 }
