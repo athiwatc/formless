@@ -11440,7 +11440,21 @@ impl Daemon {
     }
 
     fn export_tool_bundle(&self, id: &str) -> Result<Option<Value>> {
-        let Some((info, ver)) = self.with_store(|st| st.get_tool_current(id))? else {
+        let current = self.with_store(|st| {
+            let Some(info) = st.tool_info(id)? else {
+                return Ok(None);
+            };
+            let Some((_, version)) = st.get_tool_current(id)? else {
+                return Err(anyhow!(
+                    "Tool '{}' (id {}) has no current version {}",
+                    info.name,
+                    info.id,
+                    info.current_version
+                ));
+            };
+            Ok(Some((info, version)))
+        })?;
+        let Some((info, ver)) = current else {
             return Ok(None);
         };
         let example = self.with_reader(|st| st.tool_example(id))?;
@@ -11470,10 +11484,10 @@ impl Daemon {
         toolreg::validate_name(&base)?;
         // Collision imports as a NEW tool, never overwrites versions (§7.8).
         let mut name = base.clone();
-        if self.with_store(|st| st.get_tool_by_name(&name))?.is_some() {
+        if self.with_store(|st| st.tool_info_by_name(&name))?.is_some() {
             name = format!("{base}_imported");
             let mut n = 2;
-            while self.with_store(|st| st.get_tool_by_name(&name))?.is_some() {
+            while self.with_store(|st| st.tool_info_by_name(&name))?.is_some() {
                 name = format!("{base}_imported{n}");
                 n += 1;
             }
@@ -11841,7 +11855,7 @@ impl Daemon {
         let mut capability_families = std::collections::BTreeMap::<String, usize>::new();
         for t in list("tools") {
             if let Some(name) = t["name"].as_str() {
-                if self.with_reader(|st| st.get_tool_by_name(name))?.is_some() {
+                if self.with_reader(|st| st.tool_info_by_name(name))?.is_some() {
                     count(&mut skipped_existing, "tools");
                     continue;
                 }
