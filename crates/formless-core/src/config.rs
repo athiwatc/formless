@@ -3097,6 +3097,22 @@ pub fn load_api_key(paths: &Paths) -> Option<String> {
     None
 }
 
+/// Read only credentials stored for this profile, without consulting process
+/// environment variables. Profile transfer operations must not copy an
+/// unrelated environment-provided key.
+pub fn stored_api_key(paths: &Paths) -> Option<String> {
+    read_secret_file(&paths.key_fallback_file())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            keyring::Entry::new(KEYRING_SERVICE, &keyring_user(paths))
+                .ok()
+                .and_then(|entry| entry.get_password().ok())
+                .map(|key| key.trim().to_string())
+                .filter(|key| !key.is_empty())
+        })
+}
+
 /// The API key of a named provider (SPEC §4.5): `FORMLESS_API_KEY_<NAME>`
 /// (upper-case, non-alphanumerics as `_`), else the file that
 /// `FORMLESS_API_KEY_<NAME>_FILE` names, else the keychain/0600 secret.
@@ -3123,6 +3139,41 @@ pub fn provider_key(paths: &Paths, name: &str) -> Option<String> {
     }
     crate::auth::load_named_secret(paths, &format!("provider-key-{name}"))
         .and_then(|v| v.as_str().map(str::to_string))
+}
+
+/// Read a named provider's persisted key without consulting environment
+/// overrides. Profile transfer must not promote a process-wide override into
+/// a profile credential.
+pub fn stored_provider_key(paths: &Paths, name: &str) -> Option<String> {
+    if !provider_secret_name_is_safe(name) {
+        return None;
+    }
+    crate::auth::load_named_secret(paths, &format!("provider-key-{name}"))
+        .and_then(|value| value.as_str().map(str::to_string))
+}
+
+/// Stored named-provider keys declared by this profile's config, excluding
+/// environment and file-path overrides.
+pub fn stored_provider_keys(paths: &Paths) -> Result<Vec<(String, String)>> {
+    let config = Config::load_file_only(paths)?;
+    let mut keys = Vec::new();
+    for name in config.providers.keys() {
+        anyhow::ensure!(
+            provider_secret_name_is_safe(name),
+            "provider name cannot be safely transferred as a stored credential: {name:?}"
+        );
+        if let Some(key) = stored_provider_key(paths, name) {
+            keys.push((name.clone(), key));
+        }
+    }
+    Ok(keys)
+}
+
+fn provider_secret_name_is_safe(name: &str) -> bool {
+    !name.is_empty()
+        && !name
+            .chars()
+            .any(|character| character.is_control() || "/\\:*?\"<>|".contains(character))
 }
 
 pub fn save_provider_key(paths: &Paths, name: &str, key: &str) -> Result<()> {
@@ -3513,6 +3564,21 @@ pub fn load_relay_secret(paths: &Paths) -> Option<String> {
         }
     }
     None
+}
+
+/// Read only this profile's persisted relay secret, without using the
+/// process-wide override.
+pub fn stored_relay_secret(paths: &Paths) -> Option<String> {
+    read_secret_file(&paths.relay_secret_file())
+        .map(|secret| secret.trim().to_string())
+        .filter(|secret| !secret.is_empty())
+        .or_else(|| {
+            keyring::Entry::new(KEYRING_SERVICE, &relay_keyring_user(paths))
+                .ok()
+                .and_then(|entry| entry.get_password().ok())
+                .map(|secret| secret.trim().to_string())
+                .filter(|secret| !secret.is_empty())
+        })
 }
 
 /// Load the pairing secret, generating and saving one on first use.
