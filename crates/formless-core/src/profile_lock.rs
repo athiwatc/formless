@@ -293,6 +293,64 @@ impl MaintenanceGate {
             roots,
         })
     }
+
+    pub fn freeze_pair(self, other: Self) -> Result<MaintenanceGuard> {
+        let Self {
+            paths: first_paths,
+            shared: first_shared,
+            launch: first_launch,
+            roots: first_roots,
+        } = self;
+        let Self {
+            paths: second_paths,
+            shared: second_shared,
+            launch: second_launch,
+            roots: second_roots,
+        } = other;
+        drop(first_shared);
+        drop(second_shared);
+        if root_identities(&first_paths)? != first_roots
+            || root_identities(&second_paths)? != second_roots
+        {
+            anyhow::bail!("profile namespace changed during preparation; maintenance was refused");
+        }
+
+        let mut roots = first_roots.clone();
+        roots.extend(second_roots.iter().cloned());
+        roots.sort();
+        roots.dedup();
+        let exclusive = try_plan(hierarchy_roots(&roots, true)?)?.ok_or_else(|| {
+            anyhow!(
+                "profile family is in use; close TUIs and stop named profiles before maintenance"
+            )
+        })?;
+
+        let mut owner_plan = lock_paths(&first_paths, false)?
+            .into_iter()
+            .chain(lock_paths(&second_paths, false)?)
+            .map(|path| (path, LockMode::Exclusive))
+            .collect::<Vec<_>>();
+        owner_plan.sort_by(|left, right| left.0.cmp(&right.0));
+        owner_plan.dedup_by(|left, right| left.0 == right.0);
+        let owner = try_plan(owner_plan)?
+            .ok_or_else(|| anyhow!("a profile is still owned; profile maintenance was refused"))?;
+        if root_identities(&first_paths)? != first_roots
+            || root_identities(&second_paths)? != second_roots
+        {
+            anyhow::bail!("profile namespace changed while freezing; maintenance was refused");
+        }
+
+        let mut launch_files = first_launch._files;
+        launch_files.extend(second_launch._files);
+        Ok(MaintenanceGuard {
+            _owner: owner,
+            _exclusive: exclusive,
+            _launch: ProfileLock {
+                _files: launch_files,
+            },
+            roots,
+        })
+    }
 }
 
 impl MaintenanceGuard {
@@ -365,6 +423,29 @@ impl ProfileLock {
             launch,
             roots,
         })
+    }
+
+    pub fn maintenance_pair(
+        first: &Paths,
+        second: &Paths,
+        timeout: Duration,
+    ) -> Result<(MaintenanceGate, MaintenanceGate)> {
+        let first_roots = root_identities(first)?;
+        let second_roots = root_identities(second)?;
+        anyhow::ensure!(
+            first_roots != second_roots,
+            "profiles share the same configured namespace"
+        );
+        if first_roots < second_roots {
+            Ok((
+                Self::maintenance(first, timeout)?,
+                Self::maintenance(second, timeout)?,
+            ))
+        } else {
+            let second_gate = Self::maintenance(second, timeout)?;
+            let first_gate = Self::maintenance(first, timeout)?;
+            Ok((first_gate, second_gate))
+        }
     }
 
     pub fn owner(paths: &Paths) -> Result<Self> {
