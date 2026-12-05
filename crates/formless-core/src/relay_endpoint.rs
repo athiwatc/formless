@@ -301,11 +301,12 @@ impl Endpoint {
                         },
                         Input::Packet(OwnedPacket{packet,_lease})=>match packet {
                             Packet::Delivery{receipt,fragment,..}=>{
+                                let mut complete_input = false;
                                 let result=async {
                                     ensure!(ready,"bulk relay data before readiness");
                                     if assembly.is_none(){assembly=Some(Assembly::first(&fragment,&self.memory).await?)}
-                                    let finished=assembly.as_mut().expect("installed").push(fragment)?;
-                                    if finished {
+                                    complete_input=assembly.as_mut().expect("installed").push(fragment)?;
+                                    if complete_input {
                                         let complete=assembly.take().expect("installed").finish();
                                         let plain=transport::decrypt(channel.as_mut().expect("proved"),complete)?;
                                         core.as_mut().expect("started").write(plain,sending.as_ref().and_then(Sending::deadline)).await?;
@@ -316,6 +317,10 @@ impl Endpoint {
                                 // receipt is acknowledged as discarded, never on enqueue.
                                 if result.is_err(){drop(assembly.take());}
                                 drop(_lease); self.ack(&receipt)?; result?;
+                                if complete_input {
+                                    // Let the receipt be observed before a queued large reply is sealed.
+                                    tokio::task::yield_now().await;
+                                }
                             },
                             Packet::Grant{send_id:id,permit,..}=>{
                                 ensure!(ready,"relay grant before readiness");
@@ -546,7 +551,6 @@ mod tests {
                 true,
             );
             tokio::pin!(actor);
-            let mut early_needs = Vec::<transport::Wire>::new();
             for (index, data) in encrypted.as_bytes().chunks(transport::CHUNK).enumerate() {
                 let receipt = format!("{index:022}");
                 tx.try_send(Input::Packet(OwnedPacket {
@@ -574,16 +578,8 @@ mod tests {
                             let packet:serde_json::Value=serde_json::from_str(&frame.text).unwrap();
                             match packet["relay"].as_str(){
                                 Some("ack")=>{assert_eq!(packet["receipt"],receipt);break;},
-                                Some("need")=>{
-                                    // Fair scheduling gives data a turn after eight
-                                    // controls. The first DOWN need may precede the
-                                    // final input ACK, but never an earlier fragment.
-                                    assert_eq!(index+1,encrypted.len().div_ceil(transport::CHUNK));
-                                    assert_eq!(packet["cid"],"one");assert_eq!(packet["g"],g);
-                                    let id=packet["send_id"].as_u64().unwrap();assert!((1..=transport::WINDOW as u64).contains(&id));
-                                    assert!(!early_needs.iter().any(|old|serde_json::from_str::<serde_json::Value>(&old.text).unwrap()["send_id"]==id));
-                                    assert!(early_needs.len()<transport::WINDOW);early_needs.push(frame);
-                                },_=>panic!("unexpected actor output before final input acknowledgement: {packet}"),
+                                Some("need")=>panic!("queued output started before the final input receipt: {packet}"),
+                                _=>panic!("unexpected actor output before final input acknowledgement: {packet}"),
                             }
                         }
                         tokio::task::yield_now().await;
@@ -606,11 +602,25 @@ mod tests {
             tokio::time::timeout(Duration::from_secs(5), async {
                 loop {
                     assert!(futures_util::poll!(&mut actor).is_pending());
-                    if let Some(frame) = early_needs.pop().or_else(|| out.pop()) {
+                    if let Some(frame) = out.pop() {
                         let packet: serde_json::Value = serde_json::from_str(&frame.text).unwrap();
                         assert_eq!(packet["relay"], "need");
                         assert_eq!(packet["cid"], "one");
                         assert_eq!(packet["g"], g);
+                        let mut send_ids = vec![packet["send_id"].as_u64().unwrap()];
+                        while let Some(frame) = out.pop() {
+                            let packet: serde_json::Value =
+                                serde_json::from_str(&frame.text).unwrap();
+                            assert_eq!(packet["relay"], "need");
+                            assert_eq!(packet["cid"], "one");
+                            assert_eq!(packet["g"], g);
+                            let id = packet["send_id"].as_u64().unwrap();
+                            assert!((1..=transport::WINDOW as u64).contains(&id));
+                            assert!(!send_ids.contains(&id));
+                            send_ids.push(id);
+                        }
+                        assert!((1..=transport::WINDOW as u64).contains(&send_ids[0]));
+                        assert_eq!(send_ids.len(), transport::WINDOW);
                         break;
                     }
                     tokio::task::yield_now().await;
