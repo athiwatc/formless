@@ -53,6 +53,12 @@ function setup(names, extras = {}) {
     document: { activeElement: null }, dialogStack: [], popoverTrigger: null, focusBefore: {}, openDialog() {}, closeDialog() {}, activeDialog: () => null,
     renderChips() {}, renderOutbox() {}, renderComposer() {}, setView() {}, note() {}, ask: async () => null, autosize() {}, currentTopicAttempt: () => null,
     renderTopicNavigation() {}, topicSessionIds: () => new Set(),
+    isImageAttachment: file => (file.type || '').startsWith('image/'),
+    chooseAttachmentOptions: async () => ({ preserveOriginal: false }),
+    hasPendingAttachmentTransfers: () => false,
+    attachmentTransferSequence: 0,
+    addAttachmentTransfer() {},
+    removeAttachmentTransfer() {},
     ...extras,
     request: async req => req.type === 'ping'
       ? { features: extras.pingFeatures || ['durable_outbox_v1'] }
@@ -279,11 +285,22 @@ test('the composer disables Send and submit refuses while share attachment work 
 
 test('discarding a permanently failed shared file is explicit and leaves the caption unsent', async () => {
   const oversized = new File(['too big'], 'oversized.pdf', { type: 'application/pdf' });
+  const unrelated = new File(['other'], 'other.pdf', { type: 'application/pdf' });
+  const transfers = new Map();
+  const revoked = [];
   const stored = [], prompts = [];
   let sends = 0;
-  const c = setup(['incomingShareText', 'incomingShareFile', 'applyIncomingShare', 'saveDraft', 'shareSendBlocked', 'submit'], {
+  const c = setup(['incomingShareText', 'incomingShareFile', 'applyIncomingShare', 'saveDraft', 'shareSendBlocked', 'submit', 'discardAttachmentTransfers'], {
     File, Blob,
-    attachFiles: async files => files,
+    attachmentTransfers: transfers,
+    URL: { revokeObjectURL: url => revoked.push(url) },
+    attachFiles: async files => {
+      transfers.set('A', [
+        { id: 'failed', sourceFile: files[0], previewUrl: 'blob:failed' },
+        { id: 'unrelated', sourceFile: unrelated, previewUrl: 'blob:unrelated' },
+      ]);
+      return files;
+    },
     ask: async options => { prompts.push(options); return true; },
     storeIncomingShare: async share => stored.push({ ...share, files: [...share.files] }),
     submit: () => { sends++; },
@@ -294,6 +311,12 @@ test('discarding a permanently failed shared file is explicit and leaves the cap
   assert.match(prompts[0].text, /will not be sent/);
   assert.equal(prompts[0].ok, 'Discard failed files');
   assert.deepEqual(stored.at(-1).files, []);
+  const remainingTransfers = transfers.get('A');
+  assert.equal(remainingTransfers.length, 1);
+  assert.equal(remainingTransfers[0].id, 'unrelated');
+  assert.equal(remainingTransfers[0].sourceFile, unrelated);
+  assert.equal(remainingTransfers[0].previewUrl, 'blob:unrelated');
+  assert.deepEqual(revoked, ['blob:failed']);
   assert.equal(c.$('input').value, 'caption');
   assert.equal(c.shareSendBlocked(), false);
   assert.equal(sends, 0);
@@ -598,6 +621,7 @@ test('staged share attachments restore as chips after the inbox record is comple
     'refreshAttachmentInventory', 'saveAttachmentInventory', 'loadAttachmentInventory', 'attachmentStorageKey',
   ], {
     prefs, File, Blob,
+    chooseAttachmentOptions: async () => ({ preserveOriginal: true }),
     uploadFile: async (sessionId, file) => ({ ...attachment, name: file.name, session_id: sessionId }),
     request: async request => request.type === 'list_pending_attachments' ? { attachments: [attachment] } : {},
     storeIncomingShare: async () => {},
