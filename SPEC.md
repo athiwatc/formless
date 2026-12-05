@@ -1404,7 +1404,15 @@ pasting paths.
   - Attaching an image when the current model doesn't look vision-capable
     (`provider.model_meta[model].vision`, `provider.vision`, else a guess
     from the name) warns that it will get a reference instead.
-  The web composer has a 📎 file picker and accepts pasted images.
+  The web composer has a 📎 file picker (`image/*`, PDF, plain text,
+  Markdown, JSON, CSV, WAV and MP3) and accepts pasted images. By default, web images
+  are decoded and re-encoded as JPEG with a 1568 px longest side; an explicit
+  checkbox can retain the original bytes instead. A format the browser cannot
+  decode reports its format and can only be uploaded unchanged by explicit
+  choice. Files over 10 MiB show their sizes and require a proceed/cancel
+  choice before upload. Pending image chips show a thumbnail, per-file upload
+  progress or failure, and revoke temporary previews when removed or sent.
+  Pasted file names use the clipboard MIME type's extension.
 - **`@` mentions:** typing `@` in the input opens a completion popup of
   files under the client's working directory (TUI) or the daemon's (web),
   fuzzy-matched on the path. Ranking prepares the full and basename queries
@@ -2063,13 +2071,18 @@ pattern (§4.4).
     Pinned Tools are marked ⚲ in lists.
 - **Validation gate at creation:** name rules (§7.3), both schemas validated
   (JSON Schema draft 2020-12), JS syntax-checked, and smoke-tested in the
-  replay-style sandbox (§8.4) with a schema-minimal input. Any failure ⇒
-  creation is rejected with the error; nothing broken is ever saved. The
-  smoke test is conclusive only until the Tool is first handed a stub (a
-  stubbed fetch/process/llm/agent/env/clipboard result, `tools.call`, or
-  an input-bound scope it cannot bind): a failure after that point is
-  reported as **inconclusive** and the Tool is saved, since the fake data
-  rather than the Tool may be at fault. Failures before any stub, and
+  replay-style sandbox (§8.4) with a generated input that validates against
+  `input_schema`. Generation uses schema values and local schema composition;
+  the generated input is validated before the Tool runs, and an input that
+  cannot be generated validly makes the smoke result **inconclusive**. A
+  successful run's output must validate against the full `output_schema`; a
+  mismatch rejects creation unless the Tool was first handed stubbed data, in
+  which case it is **inconclusive**. The smoke test is conclusive only until
+  the Tool is first handed a stub (a stubbed fetch/process/llm/agent/env/
+  clipboard result, `tools.call`, or an input-bound scope it cannot bind): a
+  failure or output mismatch after that point is reported as **inconclusive**
+  and the Tool is saved, since the fake data rather than the Tool may be at
+  fault. Failures before any stub, and
   denials of undeclared Capabilities, still reject.
 - **Schema compatibility.** Every new Tool version is structurally classified
   against the currently selected immutable version before persistence. Input
@@ -6923,10 +6936,10 @@ or an operating-system process sandbox.
   receives preview only. **JS infinite loop:** burns its own sandbox thread
   until user cancel (§6.1); daemon stays responsive.
 - **Malformed model tool-calls:** correction loop (§4.4), separately
-  counted. **Empty-input smoke test failing at creation:** creation
-  rejected (§7.1) — Tools must tolerate the smoke input or declare why via
-  schema (schemas requiring fields will fail empty input; the smoke test
-  uses a schema-minimal generated input in that case).
+  counted. **Schema-valid synthetic smoke input failing at creation:** creation
+  rejected (§7.1) — Tools must tolerate the generated input or declare their
+  input constraints in the schema. If no valid synthetic input can be
+  generated, the smoke result is inconclusive rather than a rejection.
 
 ## 17. Non-goals (after v2)
 
