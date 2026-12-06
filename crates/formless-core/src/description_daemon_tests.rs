@@ -46,7 +46,7 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
                 "initialize"=>json!({"protocolVersion":request["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"private fixture","version":"1"}}),
                 "tools/list"=>{
                     if fail_list.load(Relaxed) {
-                        return axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32603,"message":"fixture listing unavailable"}})).into_response();
+                        return axum::http::StatusCode::FORBIDDEN.into_response();
                     }
                     let tools=vec![
                     json!({"name":remote_name.locked().clone(),"description":remote.locked().clone(),"inputSchema":{"type":"object"}}),
@@ -84,12 +84,24 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     *remote_name.locked() = "Count".into();
     let name = crate::mcp::registry_name("private-server", "count");
     *missing_tool.locked() = Some("other".into());
+    fail_list.store(true, Relaxed);
+    assert!(daemon
+        .handle(Request::ListMcpTools {
+            name: "private-server".into(),
+        })
+        .await
+        .is_err());
+    let auth_status = daemon.handle(Request::ListMcpServers).await.unwrap();
+    assert_eq!(auth_status[0]["state"], "auth needed");
+    fail_list.store(false, Relaxed);
     let unsynced = daemon
         .handle(Request::ListMcpTools {
             name: "private-server".into(),
         })
         .await
         .unwrap();
+    let recovered_status = daemon.handle(Request::ListMcpServers).await.unwrap();
+    assert_eq!(recovered_status[0]["state"], "ready");
     let unsynced_count = unsynced["tools"]
         .as_array()
         .unwrap()
@@ -312,42 +324,27 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         .await
         .unwrap();
     assert_eq!(failed_disable["sync_pending"], true);
-    assert_eq!(failed_disable["affected_sessions"][0]["id"], session);
-    fail_list.store(false, Relaxed);
-    let pending_listing = daemon
-        .handle(Request::ListMcpTools {
-            name: "private-server".into(),
-        })
-        .await
-        .unwrap();
-    let pending_count = pending_listing["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|tool| tool["name"] == "count")
-        .unwrap();
-    assert_eq!(pending_count["enabled"], false, "preference was saved");
-    assert_eq!(pending_count["listed_in_new_session_prefix"], true);
-    assert_eq!(pending_count["reachable_via_find_tools"], true);
-    assert_eq!(pending_count["tokens"], json!(expected_session_tokens));
-    assert_eq!(pending_listing["enabled_tokens"], live["enabled_tokens"]);
-    let pending_status = daemon.handle(Request::ListMcpServers).await.unwrap();
-    assert_eq!(pending_status[0]["state"], "failed");
-    let disabled = daemon
-        .handle(Request::SetMcpToolEnabled {
-            name: "private-server".into(),
-            tool: "count".into(),
-            enabled: false,
-        })
-        .await
-        .unwrap();
-    assert_eq!(disabled["sync_pending"], false);
-    assert_eq!(disabled["affected_sessions"].as_array().unwrap().len(), 1);
-    assert_eq!(disabled["affected_sessions"][0]["id"], session);
     assert_eq!(
-        disabled["affected_sessions"][0]["tokens"],
+        failed_disable["affected_sessions"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(failed_disable["affected_sessions"][0]["id"], session);
+    assert_eq!(
+        failed_disable["affected_sessions"][0]["tokens"],
         json!(expected_session_tokens)
     );
+    let pending_status = daemon.handle(Request::ListMcpServers).await.unwrap();
+    assert_eq!(pending_status[0]["state"], "auth needed");
+    assert_eq!(pending_status[0]["last_error_http_status"], 403);
+    assert!(daemon
+        .with_store(|st| toolreg::tool_definitions(st, None, 2))
+        .unwrap()
+        .iter()
+        .any(|definition| definition["function"]["name"] == name));
+    fail_list.store(false, Relaxed);
     let disabled_listing = daemon
         .handle(Request::ListMcpTools {
             name: "private-server".into(),
@@ -361,7 +358,11 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         .find(|tool| tool["name"] == "count")
         .unwrap();
     assert_eq!(disabled_count["enabled"], false);
+    assert_eq!(disabled_count["listed_in_new_session_prefix"], false);
+    assert_eq!(disabled_count["reachable_via_find_tools"], false);
     assert_eq!(disabled_count["tokens"], json!(expected_session_tokens));
+    let recovered_status = daemon.handle(Request::ListMcpServers).await.unwrap();
+    assert_eq!(recovered_status[0]["state"], "ready");
     assert_eq!(
         daemon
             .with_store(|st| toolreg::tool_definitions(st, Some(&session), 2))

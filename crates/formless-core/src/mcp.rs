@@ -1909,8 +1909,9 @@ impl Manager {
                     .get(server)
                     .is_some_and(|config| !config.disabled)
                 {
-                    let identity = connection_config_identity(&cfg.servers[server]);
-                    if last_synced.get(server) == Some(&identity)
+                    if last_synced
+                        .get(server)
+                        .is_some_and(|synced| same_connection_config(synced, &cfg.servers[server]))
                         && !registry_retired.contains(server)
                     {
                         registry_refresh.remove(server);
@@ -2028,11 +2029,15 @@ impl Manager {
         let mut pending = self.registry_refresh_pending.locked();
         let mut retired = self.registry_refresh_retired.locked();
         let mut last_synced = self.last_synced_configs.locked();
-        let value = operation(pending.contains(server))?;
+        let refresh_registry = pending.contains(server)
+            || last_synced
+                .get(server)
+                .is_none_or(|synced| synced.disabled_tools != config.disabled_tools);
+        let value = operation(refresh_registry)?;
         changed.remove(server);
         pending.remove(server);
         retired.remove(server);
-        last_synced.insert(server.to_string(), identity);
+        last_synced.insert(server.to_string(), config.clone());
         Ok(Some(value))
     }
 
@@ -2052,7 +2057,7 @@ impl Manager {
             self.registry_refresh_retired.locked().remove(server);
             self.last_synced_configs
                 .locked()
-                .insert(server.to_string(), identity);
+                .insert(server.to_string(), config.clone());
         }
     }
 
