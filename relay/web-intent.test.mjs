@@ -970,14 +970,46 @@ test('web image budgets account for optimized bytes and check originals separate
     assert.deepEqual(Array.from(failed, file => file.name), preserveOriginal ? ['camera.png'] : []);
   }
 });
+test('web skips photo optimization when the aggregate budget is already full', async () => {
+  const photo = new File(['image'], 'photo.png', { type: 'image/png' });
+  const nextPhoto = new File(['other'], 'other.png', { type: 'image/png' });
+  const fixed = new File(['four'], 'fixed.txt');
+  const smaller = new File(['ok'], 'smaller.txt');
+  const budgetError = 'attachment budget exceeded: a message may contain at most 4 attachments and 6 bytes total';
+  for (const { files, expectedDecodes, expectedUploads, rejected } of [
+    { files: [photo, fixed], expectedDecodes: [], expectedUploads: [], rejected: true },
+    { files: [photo, nextPhoto, smaller], expectedDecodes: [photo.name], expectedUploads: [], rejected: true },
+    { files: [fixed], expectedDecodes: [], expectedUploads: [fixed.name], rejected: false },
+    { files: [photo, smaller], expectedDecodes: [photo.name], expectedUploads: ['optimized.jpg', smaller.name], rejected: false },
+  ]) {
+    const notes = [], uploads = [], decodes = [];
+    const c = setup(['attachFiles'], {
+      request: async () => ({
+        attachments: [{ bytes: 2 }],
+        attachment_limits: { max_count: 4, max_total_bytes: 6, max_file_bytes: 6 },
+      }),
+      prepareImageAttachment: async file => {
+        decodes.push(file.name);
+        return new File(['ok'], 'optimized.jpg', { type: 'image/jpeg' });
+      },
+      uploadFile: async (_session, file) => { uploads.push(file.name); return { name: file.name }; },
+      note: message => notes.push(message),
+    });
+    const failed = await c.attachFiles(files);
+    assert.deepEqual(decodes, expectedDecodes);
+    assert.deepEqual(uploads, expectedUploads);
+    assert.deepEqual(Array.from(failed), rejected ? files : []);
+    assert.deepEqual(notes, rejected ? [budgetError] : []);
+  }
+});
 test('web preflight rejects an over-budget optimized batch before uploading any file', async () => {
-  const notes = [], uploads = [];
+  const notes = [], uploads = [], decodes = [];
   const c = setup(['attachFiles'], {
     request: async () => ({
       attachments: [{ bytes: 2 }],
       attachment_limits: { max_count: 3, max_total_bytes: 6, max_file_bytes: 4 },
     }),
-    prepareImageAttachment: async file => file,
+    prepareImageAttachment: async file => { decodes.push(file.name); return file; },
     uploadFile: async (_session, file) => { uploads.push(file.name); return {}; },
     note: message => notes.push(message),
   });
@@ -987,6 +1019,7 @@ test('web preflight rejects an over-budget optimized batch before uploading any 
   ];
   const failed = await c.attachFiles(files);
   assert.deepEqual(Array.from(failed, file => file.name), ['small.txt', 'photo.jpg']);
+  assert.deepEqual(decodes, ['photo.jpg']);
   assert.deepEqual(uploads, []);
   assert.deepEqual(notes, ['attachment budget exceeded: a message may contain at most 3 attachments and 6 bytes total']);
 });

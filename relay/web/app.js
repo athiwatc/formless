@@ -12244,6 +12244,7 @@
       let prepared = file;
       const image = isImageAttachment(file);
       if (image && !options.preserveOriginal) {
+        if (totalBytes >= limits.max_total_bytes) return rejectBudget();
         transfer.preparing = true;
         if (S.current === sid) renderChips();
         try { prepared = await prepareImageAttachment(file); }
