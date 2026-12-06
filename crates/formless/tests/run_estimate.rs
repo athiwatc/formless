@@ -420,7 +420,7 @@ fn live_estimate_formats_synthetic_history_without_altering_machine_output() {
             socket.set_nonblocking(true).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut pending = Vec::new();
-            while let Some(line) =
+            if let Some(line) =
                 fixture_read_frame(&mut socket, &mut pending, &stopped, deadline).unwrap()
             {
                 let envelope: RequestEnvelope = serde_json::from_slice(&line).unwrap();
@@ -446,9 +446,7 @@ fn live_estimate_formats_synthetic_history_without_altering_machine_output() {
                     result: Some(result),
                     error: None,
                 };
-                if !fixture_write_frame(&mut socket, &reply, &stopped, deadline).unwrap() {
-                    break;
-                }
+                fixture_write_frame(&mut socket, &reply, &stopped, deadline).unwrap();
             }
         }
     });
