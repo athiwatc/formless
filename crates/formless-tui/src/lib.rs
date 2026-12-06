@@ -4254,7 +4254,11 @@ impl App {
                                 if confirmed || (!always_confirm && preview.dependents.is_empty()) {
                                     self.lifecycle_review = None;
                                     self.clear_registry_impact_arms(&mutation);
-                                    self.fire(mutation);
+                                    if matches!(mutation, Request::RollbackModule { .. }) {
+                                        self.request(Pending::UpdateModule, mutation);
+                                    } else {
+                                        self.fire(mutation);
+                                    }
                                 } else {
                                     self.lifecycle_review = Some(LifecycleImpactReview {
                                         preview: preview.clone(),
