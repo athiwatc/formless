@@ -213,6 +213,7 @@ test('a preview that fails during upload is not restored after the upload comple
   let c;
   c = vm.createContext({
     S: { current: 'session-1', chips: { 'session-1': [] } },
+    request: async () => ({ attachments: [], attachment_limits: { max_count: 2, max_total_bytes: 16, max_file_bytes: 8 } }),
     attachmentTransfers: transfers,
     attachmentPreviewUrls: previews,
     attachmentTransferSequence: 0,
@@ -254,6 +255,7 @@ test('every batch file blocks Send before decoding and between sequential photos
   let chooseOptions = async () => { choiceStarted(); await choiceGate.promise; return { preserveOriginal: false }; };
   const c = vm.createContext({
     S: { current: 'session-1', storageScope: 'scope', chips: { 'session-1': [] } },
+    request: async () => ({ attachments: [], attachment_limits: { max_count: 2, max_total_bytes: 16, max_file_bytes: 8 } }),
     attachmentTransfers: transfers,
     attachmentPreviewUrls: previews,
     attachmentTransferSequence: 0,
