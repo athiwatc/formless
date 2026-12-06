@@ -105,6 +105,16 @@ pub struct Store {
     description_notifications: std::sync::Mutex<(Vec<formless_protocol::DescriptionReview>, bool)>,
 }
 
+#[derive(Default)]
+pub(crate) struct DatabaseMaintenanceStats {
+    pub checkpointed_pages: i64,
+    pub page_size: i64,
+    pub freelist_pages: i64,
+    pub maintenance_busy: bool,
+    pub truncate_attempted: bool,
+    pub truncate_busy: bool,
+}
+
 #[derive(Debug, Clone)]
 pub(crate) enum ProfilePathRebase {
     Artifact {
@@ -2268,6 +2278,55 @@ PRAGMA foreign_keys=ON;\
 PRAGMA temp_store=MEMORY;\
 PRAGMA cache_size=-32000;";
 
+struct ScopedBusyTimeout<'a> {
+    connection: &'a Connection,
+    previous: std::time::Duration,
+    restore_on_drop: bool,
+}
+
+impl<'a> ScopedBusyTimeout<'a> {
+    fn nonblocking(connection: &'a Connection) -> Result<Self> {
+        let timeout_ms =
+            connection.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))?;
+        let timeout = Self {
+            connection,
+            previous: std::time::Duration::from_millis(timeout_ms.max(0) as u64),
+            restore_on_drop: true,
+        };
+        connection.busy_timeout(std::time::Duration::ZERO)?;
+        Ok(timeout)
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        if self.restore_on_drop {
+            self.connection.busy_timeout(self.previous)?;
+            self.restore_on_drop = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ScopedBusyTimeout<'_> {
+    fn drop(&mut self) {
+        if self.restore_on_drop {
+            if let Err(error) = self.connection.busy_timeout(self.previous) {
+                tracing::warn!("restore SQLite busy timeout after maintenance: {error}");
+            }
+        }
+    }
+}
+
+fn is_sqlite_busy_or_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(error, _)
+            if matches!(
+                error.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
 /// Keep the newest `retention` finished Invocations of a Tool. The old
 /// `rowid NOT IN (… ORDER BY rowid DESC LIMIT n)` form made SQLite read the
 /// Tool's whole index range on every call; finding the cutoff rowid once
@@ -3919,6 +3978,16 @@ impl Store {
             )
             .ok())
     }
+
+    pub(crate) fn running_run_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM runs WHERE status='running'")?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
+    }
     /// Record a built-in call: outcome and a short kind, never its input
     /// or output.
     pub fn record_builtin_call(
@@ -4864,6 +4933,127 @@ impl Store {
             .query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
         let size: i64 = self.conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
         Ok((free * size).max(0) as u64)
+    }
+
+    pub(crate) fn maintenance_checkpoint(
+        &self,
+        truncate_when_idle: bool,
+    ) -> Result<DatabaseMaintenanceStats> {
+        self.maintenance_checkpoint_inner(truncate_when_idle, |_| Ok(()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maintenance_checkpoint_with_hook(
+        &self,
+        truncate_when_idle: bool,
+        before_maintenance: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<DatabaseMaintenanceStats> {
+        self.maintenance_checkpoint_inner(truncate_when_idle, before_maintenance)
+    }
+
+    fn maintenance_checkpoint_inner(
+        &self,
+        truncate_when_idle: bool,
+        before_maintenance: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<DatabaseMaintenanceStats> {
+        let mut timeout = ScopedBusyTimeout::nonblocking(&self.conn)?;
+        let maintenance_result = (|| {
+            before_maintenance(&self.conn)?;
+            let mut stats = DatabaseMaintenanceStats::default();
+            match self
+                .conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                }) {
+                Ok((busy, _, checkpointed)) => {
+                    stats.checkpointed_pages = checkpointed.max(0);
+                    stats.maintenance_busy = busy != 0;
+                }
+                Err(error) if is_sqlite_busy_or_locked(&error) => {
+                    stats.maintenance_busy = true;
+                }
+                Err(error) => return Err(error.into()),
+            }
+
+            let mut optimize_error = None;
+            if truncate_when_idle && !stats.maintenance_busy {
+                match self.conn.execute_batch("PRAGMA optimize;") {
+                    Ok(()) => {}
+                    Err(error) if is_sqlite_busy_or_locked(&error) => {
+                        stats.maintenance_busy = true;
+                    }
+                    Err(error) => optimize_error = Some(error),
+                }
+                if !stats.maintenance_busy {
+                    stats.truncate_attempted = true;
+                    match self
+                        .conn
+                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, i64>(2)?,
+                            ))
+                        }) {
+                        Ok((busy, _, truncated)) => {
+                            stats.truncate_busy = busy != 0;
+                            stats.maintenance_busy = busy != 0;
+                            stats.checkpointed_pages += truncated.max(0);
+                        }
+                        Err(error) if is_sqlite_busy_or_locked(&error) => {
+                            stats.truncate_busy = true;
+                            stats.maintenance_busy = true;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+
+            match self
+                .conn
+                .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+            {
+                Ok(page_size) => stats.page_size = page_size,
+                Err(error) if is_sqlite_busy_or_locked(&error) => {
+                    stats.maintenance_busy = true;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            match self
+                .conn
+                .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
+            {
+                Ok(freelist_pages) => stats.freelist_pages = freelist_pages,
+                Err(error) if is_sqlite_busy_or_locked(&error) => {
+                    stats.maintenance_busy = true;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            if let Some(error) = optimize_error {
+                return Err(error.into());
+            }
+            Ok(stats)
+        })();
+        timeout.restore()?;
+        maintenance_result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn busy_timeout_millis(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_busy_timeout_millis(&self, timeout_ms: u64) -> Result<()> {
+        self.conn
+            .busy_timeout(std::time::Duration::from_millis(timeout_ms))?;
+        Ok(())
     }
 
     pub fn vacuum(&self) -> Result<()> {
