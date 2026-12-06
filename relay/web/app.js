@@ -7973,7 +7973,11 @@
       skills.length ? h("table", { class: "table" },
         h("tbody", null, skills.map((sk) => h("tr", null,
           h("td", null, h("strong", null, sk.name + " v" + sk.version), h("div", { class: "muted" }, sk.description), descriptionReviewCard(sk.description_review, []),
-            sk.has_scripts ? h("div", { class: "muted" }, "bundles scripts (never run on the host)") : null,
+            sk.script_classification_error
+              ? h("div", { class: "muted" }, sk.script_classification_error)
+              : sk.script_flags && sk.script_flags.length
+              ? h("div", { class: "muted" }, "Flagged files: " + sk.script_flags.map((flag) => flag.path + " (" + flag.reasons.join("; ") + ")").join(", "))
+              : sk.has_scripts ? h("div", { class: "muted" }, "bundles executable content (never run on the host)") : null,
             sk.author === "auto" ? h("div", { class: "muted" }, sk.retired ? "auto-created · retired (enable to restore)" : "auto-created from a successful Run") : null,
             sk.retired && sk.retire_reason ? h("div", { class: "muted" }, "Retired: " + sk.retire_reason) : null),
           h("td", { class: "num" }, sk.loads + " loads" + (sk.runs ? " · " + uiFormat(sk.runs_completed / sk.runs, { style: "percent", maximumFractionDigits: 0 }) + " of " + sk.runs + " Runs completed" : "")),
@@ -8589,7 +8593,11 @@
   async function reviewSkill(name) {
     const r = await act({ type: "get_skill", name });
     if (!r) return;
-    await ask({ title: r.skill.name + " v" + r.skill.version, text: r.body + "\n\nFiles: " + r.files.join(", "), body: descriptionReviewCard(r.skill.description_review, r.skill.description_reviews), ok: "Close" });
+    const flags = (r.script_flags || []).map((flag) => flag.path + ": " + flag.reasons.join("; "));
+    const flagged = flags.length
+      ? "\n\nFlagged executable/script-like files (never run on the host):\n- " + flags.join("\n- ")
+      : "";
+    await ask({ title: r.skill.name + " v" + r.skill.version, text: r.body + "\n\nFiles: " + r.files.join(", ") + flagged, body: descriptionReviewCard(r.skill.description_review, r.skill.description_reviews), ok: "Close" });
   }
   function namingDownloadInfo(naming) {
     const model = typeof naming?.model === "string" ? naming.model.trim() : "";

@@ -7990,6 +7990,8 @@ impl Store {
             source: r.get("source")?,
             author: r.get("author")?,
             has_scripts: r.get::<_, i64>("has_scripts")? != 0,
+            script_flags: Vec::new(),
+            script_classification_error: None,
             retired: r.get::<_, i64>("retired")? != 0,
             loads: r.get("loads")?,
             runs: r.get("runs")?,
