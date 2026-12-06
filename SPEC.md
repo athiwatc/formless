@@ -2772,13 +2772,31 @@ None ship by default (principle 1).
   log (`formless mcp log NAME`, TUI `/mcp log NAME` in the pager, web Log
   button); the web shows Login (the `formless mcp login` command) for
   `auth needed`.
-- **Turning tools off.** `ListMcpTools {name}` lists a server's tools with
-  whether each is on and its approximate token cost in the tool list
-  (definition JSON ÷ 4), plus the total for the enabled ones.
-  `SetMcpToolEnabled {name, tool, enabled}` edits `disabled_tools`, and the
-  re-sync retires (or brings back) the registry Tool. CLI `formless mcp
-  tools NAME` / `mcp tool NAME TOOL --on|--off`; TUI `/mcp tools NAME`,
-  `/mcp tool NAME TOOL on|off`; web Tools dialog with checkboxes.
+- **Listing costs and access.** `ListMcpTools {name}` returns each live
+  server Tool and each still-active stored registry Tool omitted from the
+  server's latest listing, with its `enabled` state, `listed_in_new_session_prefix` and
+  `reachable_via_find_tools` membership, and `tokens`. When a stored
+  registry definition exists, `tokens` estimates that exact provider-facing
+  `registry_definition` with the shared rough estimator; otherwise it uses
+  the live definition so disabled or not-yet-registered Tools retain a useful
+  estimate. Membership comes from the registry, so live metadata changed
+  since the last sync does not change what a Session lists. `enabled_tokens`
+  sums definitions in a fresh Session prefix;
+  `find_tools_tokens` sums Tools reachable through `find_tools` but omitted
+  from that prefix. Membership and costs reflect the registry even if a
+  saved enable/disable preference is pending sync. CLI `formless mcp tools NAME`, TUI
+  `/mcp tools NAME`, and the web Tools dialog show these distinctions.
+- **Turning tools off.** `SetMcpToolEnabled {name, tool, enabled}` edits
+  `disabled_tools` and re-syncs the server, retiring (or restoring) the
+  registry Tool. When disabling, its response includes `sync_pending` and
+  `affected_sessions` with each non-archived Session's pinned definition cost.
+  After successful sync, new Sessions reflect the availability change
+  immediately; an existing Session keeps its pinned definition until its
+  next actual compaction, when the cached prefix is rebuilt. Replacement
+  filler may occupy freed prefix slots, so disabling a Tool does not guarantee
+  a net reduction in prefix tokens. If sync is pending, new Sessions do not
+  reflect the availability change until sync succeeds. CLI, TUI, and web
+  report this timing and the affected Session costs.
 - **Catalog safety.** Every packaged stdio entry pins an exact npm/PyPI version.
   Catalog lists and Add review show its command/URL and warn that stdio entries
   download and run registry code on first use; Add requires explicit execution
@@ -3818,6 +3836,14 @@ such as `read_file`, `read_text_file` and `file_read`.
    timeout, in-memory temp tables, a 32 MiB page cache, a 256 MiB read map
    and a 64 MiB WAL cap. A statement cache keeps the few dozen statements the
    loop re-runs from being re-parsed, and `PRAGMA optimize` runs on close.
+ - **Idle database maintenance.** Hourly, the daemon passively checkpoints
+   the WAL without waiting for readers. It runs `PRAGMA optimize` and truncates
+   the WAL only when no Run, Invocation or pending handle is active and no
+   daemon reader connection is in use. The checkpoint, optimize and statistics
+   phase uses a zero busy timeout, then restores the ordinary connection timeout.
+   SQLite busy/locked results skip the remaining best-effort maintenance; they
+   are logged, not returned to clients. The maintenance log reports checkpointed
+   WAL bytes, freelist pages and cache counts.
  - **The Sessions list is one scan:** `sessions.message_count`, `preview` and
    `last_run_status` are columns kept true by triggers on `messages` and
    `runs` (schema v39, backfilled from the rows that existed) instead of
@@ -6567,6 +6593,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `daemon.delete_undo_secs` | 30 | Undo window for Session deletes (§5.1) |
 | `daemon.backups_keep` | 7 | Daily database backups kept in `<data>/backups` (`formless backup` / `restore`); 0 = no automatic backups (§9.6) |
 | `daemon.backup_restore_drill` | false | After a daily backup, rehearse restoration in a private throwaway profile and read its Sessions with an offline daemon; never start providers, MCP, hooks or jobs (§9.6) |
+| `daemon.context_cache_entries` / `file_index_cache_entries` | 32 / 8 | LRU caps for cached Session provider contexts and @-mention file indexes; 0 disables that cache |
 | `artifacts.max_total_mb` / `max_age_days` | 1024 / 30 | Artifact retention (§9.6); 0 disables a limit. Attachments count too: a removed one shows as expired in its message (§5.6) |
 | `run_files.max_files_per_run` / `max_bytes_per_run` | 128 / 16777216 | Recovery admission caps per Run, counting original bytes plus descriptor metadata; overflow keeps paths with a reason; 0 keeps no new recovery payload (§5.7) |
 | `run_files.keep_runs_per_session` / `max_age_days` / `max_total_mb` | 10 / 30 / 256 | Recovery retention per Session, age and profile MiB; 0 expires eligible payload, active/latest Runs remain protected, expired paths stay listed (§5.7) |

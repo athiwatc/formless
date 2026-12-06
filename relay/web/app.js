@@ -8859,22 +8859,121 @@
     const r = await act({ type: "mcp_server_log", name, lines: 200 });
     if (r) modal("MCP " + name + " log", h("pre", { class: "diff" }, r.lines.length ? r.lines.join("\n") : "(no output yet)"), { trigger });
   }
-  // Turn an MCP server's tools on or off, with each one's token cost.
+  function mcpToolAccessLabel(tool) {
+    if (typeof tool.enabled !== "boolean") return "unknown";
+    if (typeof tool.listed_in_new_session_prefix !== "boolean"
+      || typeof tool.reachable_via_find_tools !== "boolean") return "unknown";
+    if (tool.listed_in_new_session_prefix) return "fresh Session";
+    if (tool.reachable_via_find_tools) return "find_tools";
+    return tool.enabled ? "unavailable" : "off";
+  }
+  function mcpToolListingReported(listing) {
+    return Number.isFinite(listing.enabled_tokens)
+      && Number.isFinite(listing.find_tools_tokens)
+      && Array.isArray(listing.tools)
+      && listing.tools.every((tool) => typeof tool.enabled === "boolean"
+        && typeof tool.listed_in_new_session_prefix === "boolean"
+        && typeof tool.reachable_via_find_tools === "boolean");
+  }
+  function mcpToolCostSummary(listing) {
+    if (!mcpToolListingReported(listing)) return "MCP prefix and find_tools token totals: not reported by this daemon.";
+    return "Fresh Session MCP prefix: ~" + listing.enabled_tokens
+      + " tokens; ~" + listing.find_tools_tokens
+      + " tokens are reachable via find_tools but not listed in that prefix.";
+  }
+  function mcpToolCostBasis(listing) {
+    return mcpToolListingReported(listing)
+      ? "Costs use the stored registry definition when available; otherwise they use the live definition."
+      : "Cost source not reported by this daemon.";
+  }
+  function mcpToolDisableMessages(result) {
+    if (typeof result.sync_pending !== "boolean" || !Array.isArray(result.affected_sessions)) {
+      return ["MCP sync and affected-Session status not reported by this daemon."];
+    }
+    const sessions = Array.isArray(result.affected_sessions) ? result.affected_sessions : [];
+    if (!sessions.length) return [result.sync_pending
+      ? "No active Session has this Tool pinned; availability changes for new Sessions after a successful MCP server sync."
+      : "No active Session has this Tool pinned; new Sessions reflect the availability change now."];
+    return sessions.map((session) => {
+      const name = session.name || "unnamed";
+      const id = session.id || "unknown";
+      const tokens = Number.isFinite(session.tokens) ? session.tokens : 0;
+      return result.sync_pending
+        ? "Session '" + name + "' (" + id + ") retains ~" + tokens + " tokens of this Tool's pinned definition until its next compaction after a successful server sync. Replacement filler may offset the prefix change."
+        : "Session '" + name + "' (" + id + ") retains ~" + tokens + " tokens of this Tool's pinned definition until its next compaction. New Sessions reflect the availability change now; replacement filler may offset the prefix change.";
+    });
+  }
+
+  // Turn an MCP server's tools on or off, with registry access and token cost.
   async function showMcpTools(name) {
     const trigger = document.activeElement;
-    const r = await act({ type: "list_mcp_tools", name }, null, 60000);
-    if (!r) return;
-    const total = h("p", { class: "muted" }, "Enabled tools cost ~" + r.enabled_tokens + " tokens per request.");
-    const rows = r.tools.map((t) => {
-      const box = h("input", { type: "checkbox", "aria-label": "Enable " + t.name });
-      box.checked = t.enabled;
-      box.onchange = async () => {
-        if (!(await act({ type: "set_mcp_tool_enabled", name, tool: t.name, enabled: box.checked }))) box.checked = !box.checked;
-        else refreshSettings();
-      };
-      return h("tr", null, h("td", null, box), h("td", null, h("code", null, t.name), h("div", { class: "muted" }, t.description || ""), descriptionReviewCard(t.description_review, t.description_reviews)), h("td", { class: "num" }, "~" + t.tokens));
-    });
-    modal("MCP " + name + " tools", h("div", null, total, h("table", { class: "table" }, h("tbody", null, rows))), { trigger });
+    const list = () => act({ type: "list_mcp_tools", name }, null, 60000);
+    const initial = await list();
+    if (!initial) return;
+    const body = h("div");
+    function render(listing, focusTool) {
+      const total = h("p", { class: "muted" }, mcpToolCostSummary(listing));
+      const basis = h("p", { class: "muted" }, mcpToolCostBasis(listing));
+      const status = h("p", { class: "muted", role: "status" });
+      const boxes = [];
+      let focusBox;
+      let busy = false;
+      const rows = listing.tools.map((t) => {
+        const box = h("input", { type: "checkbox", "aria-label": "Enable " + t.name });
+        boxes.push(box);
+        if (t.name === focusTool) focusBox = box;
+        let enabled = t.enabled;
+        box.checked = enabled;
+        box.onchange = async () => {
+          if (busy || !box.isConnected) {
+            box.checked = enabled;
+            return;
+          }
+          const desired = box.checked;
+          busy = true;
+          for (const input of boxes) input.disabled = true;
+          try {
+            const updated = await act({ type: "set_mcp_tool_enabled", name, tool: t.name, enabled: desired });
+            if (!updated) {
+              box.checked = enabled;
+              return;
+            }
+            enabled = desired;
+            if (!enabled) for (const message of mcpToolDisableMessages(updated)) note(message);
+            refreshSettings();
+            if (!body.isConnected) return;
+            const fresh = await list();
+            if (!body.isConnected) return;
+            if (fresh) {
+              const restoreFocus = activeDialog()?.node.contains(body)
+                && (document.activeElement === document.body || document.activeElement === box);
+              render(fresh, restoreFocus ? t.name : null);
+            } else {
+              status.textContent = "Tool access and token totals could not refresh. Reopen this list to retry.";
+            }
+          } finally {
+            busy = false;
+            for (const input of boxes) input.disabled = false;
+          }
+        };
+        return h("tr", null,
+          h("td", null, box),
+          h("td", null, h("code", null, t.name), h("div", { class: "muted" }, t.description || ""), descriptionReviewCard(t.description_review, t.description_reviews)),
+          h("td", { class: "muted" }, mcpToolAccessLabel(t)),
+          h("td", { class: "num" }, "~" + t.tokens));
+      });
+      const table = h("table", { class: "table" },
+        h("thead", null, h("tr", null,
+          h("th", null, "ON"),
+          h("th", null, "TOOL"),
+          h("th", null, "ACCESS"),
+          h("th", { class: "num" }, "TOKENS"))),
+        h("tbody", null, rows));
+      body.replaceChildren(total, basis, status, table);
+      focusBox?.focus();
+    }
+    render(initial);
+    modal("MCP " + name + " tools", body, { trigger });
   }
   // The curated catalog of popular servers (SPEC §7.9).
   async function showMcpCatalog() {
