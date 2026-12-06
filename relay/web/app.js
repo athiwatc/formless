@@ -8899,39 +8899,73 @@
   // Turn an MCP server's tools on or off, with registry access and token cost.
   async function showMcpTools(name) {
     const trigger = document.activeElement;
-    const r = await act({ type: "list_mcp_tools", name }, null, 60000);
-    if (!r) return;
-    const total = h("p", { class: "muted" }, mcpToolCostSummary(r));
-    const basis = h("p", { class: "muted" }, mcpToolCostBasis(r));
-    let close;
-    const rows = r.tools.map((t) => {
-      const box = h("input", { type: "checkbox", "aria-label": "Enable " + t.name });
-      box.checked = t.enabled;
-      box.onchange = async () => {
-        const updated = await act({ type: "set_mcp_tool_enabled", name, tool: t.name, enabled: box.checked });
-        if (!updated) {
-          box.checked = !box.checked;
-          return;
-        }
-        if (!box.checked) for (const message of mcpToolDisableMessages(updated)) note(message);
-        close();
-        refreshSettings();
-        await showMcpTools(name);
-      };
-      return h("tr", null,
-        h("td", null, box),
-        h("td", null, h("code", null, t.name), h("div", { class: "muted" }, t.description || ""), descriptionReviewCard(t.description_review, t.description_reviews)),
-        h("td", { class: "muted" }, mcpToolAccessLabel(t)),
-        h("td", { class: "num" }, "~" + t.tokens));
-    });
-    const table = h("table", { class: "table" },
-      h("thead", null, h("tr", null,
-        h("th", null, "ON"),
-        h("th", null, "TOOL"),
-        h("th", null, "ACCESS"),
-        h("th", { class: "num" }, "TOKENS"))),
-      h("tbody", null, rows));
-    close = modal("MCP " + name + " tools", h("div", null, total, basis, table), { trigger });
+    const list = () => act({ type: "list_mcp_tools", name }, null, 60000);
+    const initial = await list();
+    if (!initial) return;
+    const body = h("div");
+    function render(listing, focusTool) {
+      const total = h("p", { class: "muted" }, mcpToolCostSummary(listing));
+      const basis = h("p", { class: "muted" }, mcpToolCostBasis(listing));
+      const status = h("p", { class: "muted", role: "status" });
+      const boxes = [];
+      let focusBox;
+      let busy = false;
+      const rows = listing.tools.map((t) => {
+        const box = h("input", { type: "checkbox", "aria-label": "Enable " + t.name });
+        boxes.push(box);
+        if (t.name === focusTool) focusBox = box;
+        let enabled = t.enabled;
+        box.checked = enabled;
+        box.onchange = async () => {
+          if (busy || !box.isConnected) {
+            box.checked = enabled;
+            return;
+          }
+          const desired = box.checked;
+          busy = true;
+          for (const input of boxes) input.disabled = true;
+          try {
+            const updated = await act({ type: "set_mcp_tool_enabled", name, tool: t.name, enabled: desired });
+            if (!updated) {
+              box.checked = enabled;
+              return;
+            }
+            enabled = desired;
+            if (!enabled) for (const message of mcpToolDisableMessages(updated)) note(message);
+            refreshSettings();
+            if (!body.isConnected) return;
+            const fresh = await list();
+            if (!body.isConnected) return;
+            if (fresh) {
+              const restoreFocus = activeDialog()?.node.contains(body)
+                && (document.activeElement === document.body || document.activeElement === box);
+              render(fresh, restoreFocus ? t.name : null);
+            } else {
+              status.textContent = "Tool access and token totals could not refresh. Reopen this list to retry.";
+            }
+          } finally {
+            busy = false;
+            for (const input of boxes) input.disabled = false;
+          }
+        };
+        return h("tr", null,
+          h("td", null, box),
+          h("td", null, h("code", null, t.name), h("div", { class: "muted" }, t.description || ""), descriptionReviewCard(t.description_review, t.description_reviews)),
+          h("td", { class: "muted" }, mcpToolAccessLabel(t)),
+          h("td", { class: "num" }, "~" + t.tokens));
+      });
+      const table = h("table", { class: "table" },
+        h("thead", null, h("tr", null,
+          h("th", null, "ON"),
+          h("th", null, "TOOL"),
+          h("th", null, "ACCESS"),
+          h("th", { class: "num" }, "TOKENS"))),
+        h("tbody", null, rows));
+      body.replaceChildren(total, basis, status, table);
+      focusBox?.focus();
+    }
+    render(initial);
+    modal("MCP " + name + " tools", body, { trigger });
   }
   // The curated catalog of popular servers (SPEC §7.9).
   async function showMcpCatalog() {

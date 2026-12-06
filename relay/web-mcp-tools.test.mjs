@@ -2,17 +2,18 @@ import { readFileSync } from 'node:fs';
 import vm from 'node:vm';
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { setImmediate } from 'node:timers/promises';
 
 const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
-function fn(name) {
-  const start = source.indexOf('  function ' + name + '(');
+function fn(name, prefix = '') {
+  const start = source.indexOf('  ' + prefix + 'function ' + name + '(');
   assert.ok(start >= 0, name);
   return source.slice(start, source.indexOf('\n  }', start) + 4);
 }
 
 const context = vm.createContext({});
 vm.runInContext(
-  ['mcpToolAccessLabel', 'mcpToolListingReported', 'mcpToolCostSummary', 'mcpToolCostBasis', 'mcpToolDisableMessages'].map(fn).join('\n'),
+  ['mcpToolAccessLabel', 'mcpToolListingReported', 'mcpToolCostSummary', 'mcpToolCostBasis', 'mcpToolDisableMessages'].map((name) => fn(name)).join('\n'),
   context,
 );
 
@@ -28,6 +29,11 @@ test('MCP tool view distinguishes the fresh prefix from find_tools reachability'
     reachable_via_find_tools: true,
   }), 'find_tools');
   assert.equal(context.mcpToolAccessLabel({ enabled: true }), 'unknown');
+  assert.equal(context.mcpToolAccessLabel({
+    enabled: false,
+    listed_in_new_session_prefix: true,
+    reachable_via_find_tools: true,
+  }), 'fresh Session', 'a saved off preference does not change access before sync');
   assert.equal(context.mcpToolCostSummary({
     enabled_tokens: 21,
     find_tools_tokens: 34,
@@ -54,6 +60,88 @@ test('MCP tool view distinguishes the fresh prefix from find_tools reachability'
   }), true);
   assert.equal(context.mcpToolCostBasis({ enabled_tokens: 21 }),
     'Cost source not reported by this daemon.');
+});
+
+test('MCP modal serializes toggles and refreshes in place without reopening after dismissal', async () => {
+  const pending = [];
+  const dialogs = [];
+  let open = false;
+  const client = vm.createContext({
+    document: { activeElement: {} },
+    h(tag, props, ...children) {
+      return {
+        tag, props, children: children.flat(Infinity),
+        get isConnected() { return open; },
+        replaceChildren(...children) { this.children = children; },
+      };
+    },
+    activeDialog() { return null; },
+    act(request) {
+      return new Promise((resolve) => pending.push({ request, resolve }));
+    },
+    descriptionReviewCard() {},
+    modal(_title, body) { dialogs.push(body); open = true; },
+    note() {},
+    refreshSettings() {},
+  });
+  vm.runInContext(
+    ['mcpToolAccessLabel', 'mcpToolListingReported', 'mcpToolCostSummary', 'mcpToolCostBasis', 'mcpToolDisableMessages'].map((name) => fn(name)).join('\n')
+      + '\n' + fn('showMcpTools', 'async '),
+    client,
+  );
+  function boxes(node) {
+    if (node?.tag === 'input') return [node];
+    return node?.children?.flatMap(boxes) ?? [];
+  }
+  function respond(type, result) {
+    const call = pending.shift();
+    assert.equal(call?.request.type, type);
+    call.resolve(result);
+  }
+  function listing(firstEnabled) {
+    return {
+      enabled_tokens: firstEnabled ? 21 : 10,
+      find_tools_tokens: 0,
+      tools: ['first', 'second'].map((name, i) => ({
+        name, enabled: i !== 0 || firstEnabled,
+        listed_in_new_session_prefix: i !== 0 || firstEnabled,
+        reachable_via_find_tools: i !== 0 || firstEnabled,
+        tokens: 10,
+      })),
+    };
+  }
+  const disableResult = { sync_pending: false, affected_sessions: [] };
+  const setup = client.showMcpTools('inventory');
+  respond('list_mcp_tools', listing(true));
+  await setup;
+  const [first, second] = boxes(dialogs[0]);
+  first.checked = false;
+  const toggle = first.onchange();
+  assert.ok(second.disabled);
+  second.checked = false;
+  await second.onchange();
+  assert.equal(second.checked, true);
+  assert.equal(pending.length, 1);
+  respond('set_mcp_tool_enabled', disableResult);
+  await setImmediate();
+  assert.ok(second.disabled, 'keep controls locked during the refresh');
+  respond('list_mcp_tools', listing(false));
+  await toggle;
+  assert.equal(dialogs.length, 1, 'replace content, not the dialog');
+  const [updatedFirst, updatedSecond] = boxes(dialogs[0]);
+  assert.notEqual(updatedFirst, first);
+  assert.equal(updatedFirst.checked, false);
+  assert.equal(updatedSecond.checked, true);
+
+  updatedSecond.checked = false;
+  const dismissedToggle = updatedSecond.onchange();
+  respond('set_mcp_tool_enabled', disableResult);
+  await setImmediate();
+  open = false;
+  respond('list_mcp_tools', listing(true));
+  await dismissedToggle;
+  assert.equal(dialogs.length, 1);
+  assert.equal(boxes(dialogs[0])[0], updatedFirst, 'ignore a refresh result after dismissal');
 });
 
 test('disabling an MCP tool reports each pinned Session and compaction timing', () => {
