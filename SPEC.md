@@ -3391,6 +3391,14 @@ safety bounds are stated explicitly.
 A guidance proposal is measured on **what the agent does**, not on what
 it says.
 
+- Proposal generation caps each recorded error at 300 characters (including
+  a truncation marker when shortened), Tool signals at 4,000, and all signals
+  at 12,000, preserving UTF-8 boundaries and room for recurring scripts, Run
+  outcomes, and earlier proposals. Both the initial request and the one
+  duplicate-proposal retry check the complete rendered message text, including
+  structured-output framing, against an estimated 16,384-token budget at four
+  UTF-8 bytes per token. The retry keeps the original signals and includes at
+  most 300 characters of rationale and 800 of the matching earlier proposal.
 - Each scenario is a scripted conversation (a task, sometimes with an
   earlier `find_tools` result) sent with the real built-in Tool
   definitions, plus any registry Tools the scenario has loaded.
