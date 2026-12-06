@@ -12548,7 +12548,7 @@
       } });
       children.push(h("p", null, "Images are converted to JPEG and resized to a maximum 1568 px longest side."));
       children.push(h("label", { class: "attachment-original-choice" }, originalCheckbox,
-        " Upload original image bytes unchanged instead (some providers may not support them)."));
+        h("span", null, "Upload original image bytes unchanged instead (some providers may not support them).")));
     }
     const accepted = await ask({
       title: large.length ? "Review large attachments" : "Prepare images for chat",

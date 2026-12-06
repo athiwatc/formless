@@ -2415,7 +2415,8 @@ impl App {
             cfg.provider.is_configured() && cfg.provider.oauth() && !has_credential;
         let mut app = Self {
             wizard: if needs_wizard {
-                Some(Wizard::start(&cfg, &paths))
+                // Setup choices can be saved; runtime overrides cannot seed them.
+                Some(Wizard::start(&Config::load_file_only(&paths)?, &paths))
             } else {
                 None
             },
@@ -9395,10 +9396,10 @@ impl App {
             "setup" => {
                 // The wizard again, at the key step of the saved provider:
                 // re-enter a key, or Esc back to change provider (§10.1).
-                match Config::load(&self.paths) {
+                match Config::load_file_only(&self.paths) {
                     Ok(cfg) => {
                         let mut w = Wizard::new_for_profile(&cfg, &self.paths);
-                        w.can_cancel = cfg.provider.is_configured();
+                        w.can_cancel = true;
                         if w.step == WizardStep::PickPreset {
                             w.offer_local();
                         }
@@ -9934,7 +9935,7 @@ impl App {
         let mut cfg = Config::load_file_only(&self.paths)?;
         let key_update = w.key_update(
             &cfg.provider.base_url,
-            formless_core::config::load_api_key(&self.paths).is_some(),
+            formless_core::config::stored_api_key(&self.paths).is_some(),
         );
         if key_update == WizardKeyUpdate::ConfirmClear {
             w.confirm_key_change = true;
@@ -10140,7 +10141,7 @@ impl App {
                             if !saved.provider.base_url.trim().is_empty()
                                 && saved.provider.base_url.trim() == w.base_url.trim()
                             {
-                                w.api_key = formless_core::config::load_api_key(&self.paths)
+                                w.api_key = formless_core::config::stored_api_key(&self.paths)
                                     .unwrap_or_default();
                             }
                         }
@@ -26871,7 +26872,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn empty_key_enter_reuses_a_saved_key_only_for_its_endpoint() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _env = credential_env::EnvGuard::isolated();
+        let env = credential_env::EnvGuard::isolated();
+        env.set("FORMLESS_API_KEY", "synthetic-runtime-key");
         for changed_endpoint in [false, true] {
             let mut app = test_app();
             let saved_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -26922,6 +26924,7 @@ mod tests {
             app.wizard_key(key(KeyCode::Enter));
             let headers = server.await.unwrap();
             assert!(headers.starts_with("get /v1/models "));
+            assert!(!headers.contains("synthetic-runtime-key"));
             assert_eq!(
                 headers.contains("authorization: bearer synthetic-saved-key"),
                 !changed_endpoint,
@@ -27127,6 +27130,116 @@ mod tests {
             app.wizard.as_ref().unwrap().setup_hint.as_deref(),
             Some(hint.as_str())
         );
+    }
+
+    #[test]
+    fn wizard_setup_does_not_persist_runtime_defaults() {
+        const FILE_URL: &str = "https://file-provider.example.invalid/v1";
+        const RUNTIME_URL: &str = "https://runtime-provider.example.invalid/v1";
+        const RUNTIME_MODEL: &str = "runtime-model";
+        const FILE_MODEL: &str = "file-model";
+        const CHOSEN_MODEL: &str = "chosen-model";
+        // Exercise the real environment loader without changing other tests' environment.
+        if std::env::var("FORMLESS_BASE_URL").as_deref() != Ok(RUNTIME_URL)
+            || std::env::var("FORMLESS_MODEL").as_deref() != Ok(RUNTIME_MODEL)
+            || std::env::var("FORMLESS_SECURE").as_deref() != Ok("1")
+        {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_clear();
+            for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"] {
+                if let Some(value) = std::env::var_os(name) {
+                    child.env(name, value);
+                }
+            }
+            let output = child
+                .args([
+                    "--exact",
+                    "tests::wizard_setup_does_not_persist_runtime_defaults",
+                ])
+                .env("FORMLESS_BASE_URL", RUNTIME_URL)
+                .env("FORMLESS_MODEL", RUNTIME_MODEL)
+                .env("FORMLESS_SECURE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        for (reopen, expected_model) in [(false, FILE_MODEL), (true, CHOSEN_MODEL)] {
+            let mut app = test_app();
+            app.paths.profile = format!("test-{}", uuid::Uuid::new_v4().simple());
+            let mut file = Config::default();
+            file.provider.base_url = FILE_URL.into();
+            file.provider.model = FILE_MODEL.into();
+            file.security.secure = false;
+            file.daemon.start_timeout_secs = 1;
+            file.save(&app.paths).unwrap();
+            // The real completion path may reconnect, but must not launch services.
+            let owner = formless_core::profile_lock::ProfileLock::owner(&app.paths).unwrap();
+            if reopen {
+                app.slash("setup");
+            } else {
+                app = App::new(app.paths.clone()).unwrap();
+                assert_eq!(app.model_label, RUNTIME_MODEL);
+            }
+            let wizard = app.wizard.as_mut().unwrap();
+            wizard.step = WizardStep::FetchModels;
+            wizard
+                .job_tx
+                .send(WizardJob::Models(
+                    wizard.generation,
+                    Ok(vec![
+                        RUNTIME_MODEL.into(),
+                        CHOSEN_MODEL.into(),
+                        FILE_MODEL.into(),
+                    ]),
+                ))
+                .unwrap();
+            app.wizard_poll();
+            if reopen {
+                assert_eq!(app.wizard.as_ref().unwrap().model(), FILE_MODEL);
+                for ch in CHOSEN_MODEL.chars() {
+                    app.wizard_key(key(KeyCode::Char(ch)));
+                }
+            }
+            app.wizard_key(key(KeyCode::Enter));
+            let wizard = app.wizard.as_mut().unwrap();
+            assert_eq!(wizard.step, WizardStep::PickEffort);
+            wizard.step = WizardStep::Probing;
+            wizard
+                .job_tx
+                .send(WizardJob::Probe(
+                    wizard.generation,
+                    Ok(ProbeResult {
+                        models: vec![],
+                        streaming: true,
+                        tool_calling: true,
+                        prompt_fallback: false,
+                    }),
+                ))
+                .unwrap();
+            app.wizard_poll();
+            assert!(
+                app.wizard.is_none(),
+                "the synthetic probe must complete setup"
+            );
+            let persisted = Config::load_file_only(&app.paths).unwrap();
+            assert_eq!(persisted.provider.base_url, FILE_URL);
+            assert_eq!(persisted.provider.model, expected_model);
+            assert!(!persisted.security.secure);
+            let effective = Config::load(&app.paths).unwrap();
+            assert_eq!(effective.provider.base_url, RUNTIME_URL);
+            assert_eq!(effective.provider.model, RUNTIME_MODEL);
+            assert!(effective.security.secure);
+            drop(owner);
+            std::fs::remove_dir_all(app.paths.data_dir.parent().unwrap()).unwrap();
+        }
     }
 
     #[test]
