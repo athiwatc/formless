@@ -2776,6 +2776,37 @@ impl Daemon {
         Box::pin(self.handle_inner(req))
     }
 
+    fn update_job_options(
+        &self,
+        id: String,
+        overlap: Option<String>,
+        deliver: Option<serde_json::Value>,
+        patch_delivery: bool,
+    ) -> Result<serde_json::Value> {
+        check_overlap(overlap.as_deref())?;
+        let updated = self.with_store(|st| {
+            st.transaction(|st| {
+                let current = st
+                    .get_job(&id)?
+                    .with_context(|| RequestFailure::not_found(format!("no job '{id}'")))?;
+                let updated_delivery = if patch_delivery {
+                    deliver
+                        .as_ref()
+                        .map(|patch| patch_job_delivery(current.deliver.as_ref(), patch))
+                        .transpose()?
+                } else {
+                    deliver.clone()
+                };
+                st.set_job_options(&id, overlap.as_deref(), updated_delivery.as_ref())?;
+                st.get_job(&id)?
+                    .with_context(|| RequestFailure::not_found(format!("no job '{id}'")))
+            })
+        })?;
+        let _ = self.with_store(|st| st.audit("user", "job.options", &id));
+        self.broadcast(Event::JobsChanged);
+        Ok(serde_json::to_value(updated)?)
+    }
+
     async fn handle_inner(self: &Arc<Self>, req: Request) -> Result<serde_json::Value> {
         self.flush_routing()?;
         match req {
@@ -5010,19 +5041,12 @@ impl Daemon {
                 id,
                 overlap,
                 deliver,
-            } => {
-                check_overlap(overlap.as_deref())?;
-                self.with_store(|st| st.get_job(&id))?
-                    .with_context(|| RequestFailure::not_found(format!("no job '{id}'")))?;
-                self.with_store(|st| {
-                    st.set_job_options(&id, overlap.as_deref(), deliver.as_ref())
-                })?;
-                let _ = self.with_store(|st| st.audit("user", "job.options", &id));
-                self.broadcast(Event::JobsChanged);
-                Ok(serde_json::to_value(
-                    self.with_store(|st| st.get_job(&id))?,
-                )?)
-            }
+            } => self.update_job_options(id, overlap, deliver, false),
+            Request::PatchJobOptions {
+                id,
+                overlap,
+                deliver,
+            } => self.update_job_options(id, overlap, Some(deliver), true),
             Request::SetJobEnabled { id, enabled } => {
                 if !self.with_store(|st| st.set_job_enabled(&id, enabled))? {
                     return Err(anyhow::Error::new(RequestFailure::not_found(format!(
@@ -14894,16 +14918,21 @@ impl Daemon {
             .send_message(sid.clone(), job.prompt.clone(), SendMode::Queue)
             .await
         {
-            Ok(_) => {
+            Ok(outcome) => {
                 let ahead = usize::from(busy) + queued;
                 self.job_pending
                     .lock()
                     .unwrap()
                     .insert(sid.clone(), (run_row, job.id.clone(), ahead));
-                if late.is_empty() {
-                    format!("started in session {sid}")
+                let disposition = if outcome["queued"].as_bool().unwrap_or(false) {
+                    "accepted"
                 } else {
-                    format!("started in session {sid} ({late})")
+                    "started"
+                };
+                if late.is_empty() {
+                    format!("{disposition} in session {sid}")
+                } else {
+                    format!("{disposition} in session {sid} ({late})")
                 }
             }
             Err(e) => {
@@ -18940,6 +18969,31 @@ fn check_overlap(overlap: Option<&str>) -> Result<()> {
         None | Some("skip") | Some("queue") => Ok(()),
         Some(o) => Err(anyhow!("overlap must be skip or queue, not {o}")),
     }
+}
+
+fn patch_job_delivery(
+    current: Option<&serde_json::Value>,
+    patch: &serde_json::Value,
+) -> Result<serde_json::Value> {
+    let patch = patch
+        .as_object()
+        .context("job delivery patch must be an object")?;
+    let mut delivery = current
+        .and_then(serde_json::Value::as_object)
+        .cloned()
+        .unwrap_or_default();
+    if patch.is_empty() {
+        delivery.clear();
+    } else {
+        for (target, value) in patch {
+            if value.is_null() {
+                delivery.remove(target);
+            } else {
+                delivery.insert(target.clone(), value.clone());
+            }
+        }
+    }
+    Ok(serde_json::Value::Object(delivery))
 }
 
 /// Would trusted folders/hosts in config approve this one spec?

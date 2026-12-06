@@ -38,6 +38,7 @@ To create a recurring Job:
 ```sh
 formless jobs add "Summarize this project's open work" --every "every weekday at 9am"
 formless jobs add "Summarize this project's open work" --cron "0 9 * * 1-5"
+formless jobs add "Check the build" --at "in 30m" --json
 ```
 
 These are alternatives: create the one you want. Recurring schedules use
@@ -78,6 +79,32 @@ Delivery options can be added when creating a Job:
 Delivery destinations receive the answer. Check that the path or endpoint
 belongs to the host or service you intend. Inspect history if delivery fails.
 
+## Inspect or edit job options
+
+View the stored overlap and delivery options, including exact targets in JSON:
+
+```sh
+formless jobs options JOB_ID
+formless jobs options JOB_ID --json
+```
+
+Change options after creation. Delivery flags update only their named target,
+preserving other targets; concurrent edits are merged against the latest saved
+targets using an atomic patch request. A daemon that does not support this
+request returns an explicit unsupported error instead of applying a replacement.
+`--clear-delivery` removes all delivery targets.
+
+```sh
+formless jobs options JOB_ID --overlap queue
+formless jobs options JOB_ID --notify --to-file /absolute/path/to/briefing.md
+formless jobs options JOB_ID --clear-webhook
+formless jobs options JOB_ID --clear-delivery
+```
+
+Use `--no-notify`, `--clear-file` and `--clear-webhook` to remove individual
+targets. `--overlap` accepts `skip` or `queue`. `jobs options --json` prints
+the complete stored Job after a change, including exact delivery targets.
+
 ## Keep the daemon available
 
 Jobs need a running daemon and an awake host. By default the daemon can
@@ -100,10 +127,15 @@ firing instead of replaying every missed slot. See
 formless jobs history JOB_ID
 formless jobs disable JOB_ID
 formless jobs run JOB_ID
+formless jobs run JOB_ID --json
 formless jobs rm JOB_ID
 ```
 
 History shows recent firing outcomes and their Sessions. `disable` pauses future
 firings. `run` explicitly fires once now without enabling a paused schedule
-or changing it. `rm` removes the schedule. The TUI's `/jobs` and the web
+or changing it. A manual firing succeeds when its Run starts or its message is
+accepted into the Session queue; skipped, paused, or error results exit with
+status 1 (including with `--json`, which prints the result before exiting).
+`jobs add --json` prints the created Job, with any keep-alive warning,
+as one JSON object. `rm` removes the schedule. The TUI's `/jobs` and the web
 Settings Jobs section also let you inspect, approve and manage Jobs.
