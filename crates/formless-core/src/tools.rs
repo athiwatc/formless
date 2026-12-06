@@ -1011,10 +1011,35 @@ fn word_match(a: &str, b: &str) -> bool {
 /// (`requireModule("y")` or `modules.load("y")`), each sorted and deduplicated.
 /// Only literal names count; a name built at run time can't be known.
 pub fn code_dependencies(code: &str) -> (Vec<String>, Vec<String>) {
-    fn literal_args(code: &str, call: &str) -> Vec<String> {
+    fn skip_trivia(mut text: &str) -> &str {
+        loop {
+            text = text.trim_start();
+            if let Some(comment) = text.strip_prefix("/*") {
+                text = comment.split_once("*/").map_or("", |(_, rest)| rest);
+            } else if let Some(comment) = text.strip_prefix("//") {
+                text = comment
+                    .find(['\n', '\r', '\u{2028}', '\u{2029}'])
+                    .map_or("", |end| &comment[end..]);
+            } else {
+                return text;
+            }
+        }
+    }
+
+    fn literal_args(code: &str, callee: &str) -> Vec<String> {
         let mut out = Vec::new();
-        for (i, _) in code.match_indices(call) {
-            let rest = code[i + call.len()..].trim_start();
+        for (i, _) in code.match_indices(callee) {
+            if code[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || matches!(c, '_' | '$'))
+            {
+                continue;
+            }
+            let Some(args) = skip_trivia(&code[i + callee.len()..]).strip_prefix('(') else {
+                continue;
+            };
+            let rest = skip_trivia(args);
             let Some(q) = rest
                 .chars()
                 .next()
@@ -1024,7 +1049,7 @@ pub fn code_dependencies(code: &str) -> (Vec<String>, Vec<String>) {
             };
             if let Some(end) = rest[1..].find(q) {
                 let name = &rest[1..1 + end];
-                let suffix = rest[2 + end..].trim_start();
+                let suffix = skip_trivia(&rest[2 + end..]);
                 if !name.is_empty()
                     && !name.contains("${")
                     && (suffix.starts_with(')') || suffix.starts_with(','))
@@ -1035,7 +1060,7 @@ pub fn code_dependencies(code: &str) -> (Vec<String>, Vec<String>) {
         }
         out
     }
-    let mut tools = literal_args(code, "tools.call(");
+    let mut tools = literal_args(code, "tools.call");
     // Scripts saved as Tools list what they may call (scripts.rs).
     if let Some(i) = code.find("const __uses = ") {
         let rest = &code[i + "const __uses = ".len()..];
@@ -1045,8 +1070,8 @@ pub fn code_dependencies(code: &str) -> (Vec<String>, Vec<String>) {
             }
         }
     }
-    let mut modules = literal_args(code, "requireModule(");
-    modules.extend(literal_args(code, "modules.load("));
+    let mut modules = literal_args(code, "requireModule");
+    modules.extend(literal_args(code, "modules.load"));
     for list in [&mut tools, &mut modules] {
         list.sort();
         list.dedup();
@@ -3178,6 +3203,20 @@ mod skeleton_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn code_dependencies_allow_comments_but_not_computed_names() {
+        assert_eq!(
+            code_dependencies(
+                "tools.call /*callee*/ (/*argument*/ 'target' /*delimiter*/, {});
+                 modules.load('utility' // delimiter
+                 );
+                 requireModule('part' /* computed */ + '_name');
+                 notrequireModule('unrelated');"
+            ),
+            (vec!["target".into()], vec!["utility".into()])
+        );
+    }
 
     #[test]
     fn bm25_searches_thai_chinese_and_english_fixture_descriptions() {

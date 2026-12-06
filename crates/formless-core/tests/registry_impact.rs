@@ -188,7 +188,7 @@ async fn tool_dependency_path_selection_is_stable_and_preserves_each_edge_source
     tool(
         &store,
         "beta",
-        "function run() { return tools.call('target', {}); }",
+        "function run() { return tools.call('target' /* fixture target */, {}); }",
     );
     tool(
         &store,
@@ -215,9 +215,13 @@ async fn tool_dependency_path_selection_is_stable_and_preserves_each_edge_source
             })
             .await
             .unwrap();
-        let consumer = result["dependents"]
-            .as_array()
-            .unwrap()
+        let dependents = result["dependents"].as_array().unwrap();
+        let beta = dependents
+            .iter()
+            .find(|item| item["name"] == "beta")
+            .unwrap();
+        assert_eq!(beta["paths"][0], serde_json::json!(["beta", "target"]));
+        let consumer = dependents
             .iter()
             .find(|item| item["name"] == "consumer")
             .unwrap();
@@ -251,7 +255,7 @@ async fn module_preview_finds_historical_tool_versions_and_is_read_only() {
         .create_module_version(
             "wrapper",
             "fixture wrapper",
-            "module.exports = modules.load( 'text_utils');",
+            "module.exports = modules.load( 'text_utils' /* wrapped */);",
             "fixture",
         )
         .unwrap();
