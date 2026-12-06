@@ -1583,6 +1583,7 @@ pub struct Daemon {
     pub(crate) relay_memory: Arc<crate::relay_buffers::Pool>,
     /// Chunked attachment uploads in progress (#909).
     uploads: StdMutex<HashMap<String, Upload>>,
+    attachment_limits: formless_protocol::AttachmentLimits,
     /// Spending warnings already given ("run:<id>:<limit>", "day:<date>"),
     /// and Sessions allowed past the limits for their next Run (Resume
     /// from a budget pause).
@@ -1883,6 +1884,7 @@ impl Daemon {
             attention: tokio::sync::broadcast::channel(16).0,
             relay_clients: StdMutex::new(Default::default()),
             uploads: StdMutex::new(HashMap::new()),
+            attachment_limits: attachment_limits(),
             relay_kick: StdMutex::new(None),
             relay_memory: Arc::new(crate::relay_buffers::Pool::default()),
             budget_warned: StdMutex::new(Default::default()),
@@ -2848,6 +2850,7 @@ impl Daemon {
                     self.model_listing_health.locked().report();
                 Ok(json!({
                     "rate_limits": crate::provider::rate_limits(),
+                    "attachment_limits": self.attachment_limits,
                     "missing_models": missing,
                     "model_listing_checked_at": model_checked_at,
                     "model_listing_checks_skipped": model_checks_skipped,
@@ -4216,7 +4219,9 @@ impl Daemon {
             }
             Request::ListPendingAttachments { session_id } => {
                 let attachments = reviewed_send::inventory(self, &session_id)?;
-                Ok(json!({"session_id":session_id,"attachments":attachments}))
+                Ok(
+                    json!({"session_id":session_id,"attachments":attachments,"attachment_limits":self.attachment_limits}),
+                )
             }
             Request::ReadSteerReview { session_id } => {
                 let _admission = self.forecast_admission.locked();
@@ -13966,6 +13971,85 @@ impl Daemon {
         })
     }
 
+    fn check_attachment_budget_with_uploads(
+        &self,
+        session_id: &str,
+        uploads: &mut HashMap<String, Upload>,
+        additional_bytes: u64,
+    ) -> Result<()> {
+        self.check_attachment_budget_with_uploads_excluding(
+            session_id,
+            uploads,
+            additional_bytes,
+            None,
+        )
+    }
+
+    fn check_attachment_budget_with_uploads_excluding(
+        &self,
+        session_id: &str,
+        uploads: &mut HashMap<String, Upload>,
+        additional_bytes: u64,
+        excluded_upload_id: Option<&str>,
+    ) -> Result<()> {
+        self.expire_uploads_locked(uploads, excluded_upload_id);
+        let pending = self.with_store(|st| st.pending_attachment_inventory(session_id))?;
+        let pending_bytes = pending.iter().try_fold(0u64, |total, attachment| {
+            let bytes = attachment["bytes"]
+                .as_u64()
+                .context("cannot determine pending attachment size")?;
+            total
+                .checked_add(bytes)
+                .context("pending attachment size total overflowed")
+        })?;
+        let reserved_count = uploads
+            .iter()
+            .filter(|(id, upload)| {
+                upload.session_id == session_id && excluded_upload_id != Some(id.as_str())
+            })
+            .count();
+        let reserved_bytes = uploads
+            .iter()
+            .filter(|(id, upload)| {
+                upload.session_id == session_id && excluded_upload_id != Some(id.as_str())
+            })
+            .try_fold(0u64, |total, (_, upload)| {
+                total
+                    .checked_add(upload.expected)
+                    .context("pending upload size total overflowed")
+            })?;
+        let limits = self.attachment_limits;
+        Self::check_attachment_budget_values(
+            &limits,
+            pending.len(),
+            pending_bytes,
+            reserved_count,
+            reserved_bytes,
+            additional_bytes,
+        )
+    }
+
+    fn check_attachment_budget_values(
+        limits: &formless_protocol::AttachmentLimits,
+        pending_count: usize,
+        pending_bytes: u64,
+        reserved_count: usize,
+        reserved_bytes: u64,
+        additional_bytes: u64,
+    ) -> Result<()> {
+        let current_count = pending_count.saturating_add(reserved_count);
+        let current_bytes = pending_bytes.saturating_add(reserved_bytes);
+        if limits.exceeds_budget(current_count, current_bytes, 1, additional_bytes) {
+            return Err(anyhow!(limits.budget_error()));
+        }
+        Ok(())
+    }
+
+    fn check_attachment_budget(&self, session_id: &str, additional_bytes: u64) -> Result<()> {
+        let mut uploads = self.uploads.locked();
+        self.check_attachment_budget_with_uploads(session_id, &mut uploads, additional_bytes)
+    }
+
     /// Start a chunked upload: checked against the limit before any byte
     /// is sent, written to a part file as pieces arrive, attached only on
     /// finish (#909). Unfinished uploads expire.
@@ -13979,19 +14063,21 @@ impl Daemon {
         self.reject_main_harness_attachment(session_id)?;
         self.with_store(|st| st.get_session(session_id))?
             .context(RequestFailure::not_found("session not found"))?;
-        if bytes as usize > MAX_ATTACHMENT_BYTES {
+        let limits = self.attachment_limits;
+        if bytes > limits.max_file_bytes {
             bail!(
                 "attachment is larger than {} MB",
-                MAX_ATTACHMENT_BYTES / 1024 / 1024
+                limits.max_file_bytes / 1024 / 1024
             );
         }
-        self.expire_uploads();
+        let mut uploads = self.uploads.locked();
+        self.check_attachment_budget_with_uploads(session_id, &mut uploads, bytes)?;
         let dir = self.paths.data_dir.join("artifacts").join(".uploads");
         std::fs::create_dir_all(&dir)?;
         let id = uuid::Uuid::new_v4().simple().to_string();
         let part = dir.join(format!("{id}.part"));
         std::fs::File::create(&part)?;
-        self.uploads.locked().insert(
+        uploads.insert(
             id.clone(),
             Upload {
                 session_id: session_id.to_string(),
@@ -14005,7 +14091,7 @@ impl Daemon {
             },
         );
         Ok(
-            json!({"upload_id": id, "chunk_bytes": UPLOAD_CHUNK_BYTES, "max_bytes": MAX_ATTACHMENT_BYTES}),
+            json!({"upload_id": id, "chunk_bytes": UPLOAD_CHUNK_BYTES, "max_bytes": limits.max_file_bytes, "attachment_limits": limits}),
         )
     }
 
@@ -14019,6 +14105,7 @@ impl Daemon {
             .decode(data_b64.trim())
             .context("piece is not valid base64")?;
         let mut uploads = self.uploads.locked();
+        self.expire_uploads_locked(&mut uploads, None);
         let u = uploads
             .get_mut(upload_id)
             .context(RequestFailure::not_found(
@@ -14044,46 +14131,56 @@ impl Daemon {
     }
 
     fn attach_finish(&self, upload_id: &str) -> Result<Value> {
-        let u = self
-            .uploads
-            .locked()
-            .remove(upload_id)
+        let mut uploads = self.uploads.locked();
+        self.expire_uploads_locked(&mut uploads, None);
+        let u = uploads
+            .get(upload_id)
+            .cloned()
             .context(RequestFailure::not_found(
                 "no such upload (finished, aborted or expired)",
             ))?;
-        if let Err(error) = self.reject_main_harness_attachment(&u.session_id) {
+        let result = (|| {
+            self.reject_main_harness_attachment(&u.session_id)?;
+            if u.received != u.expected {
+                bail!(
+                    "the upload is incomplete ({} of {} bytes); nothing was attached",
+                    u.received,
+                    u.expected
+                );
+            }
+            let mut head = vec![0u8; 4096.min(u.received as usize)];
+            {
+                use std::io::Read;
+                std::fs::File::open(&u.part)?.read_exact(&mut head)?;
+            }
+            self.store_attachment(
+                &mut uploads,
+                Some(upload_id),
+                &u.session_id,
+                &u.name,
+                u.mime.clone(),
+                &head,
+                Some(&u.part),
+                None,
+                u.received as usize,
+            )
+        })();
+        uploads.remove(upload_id);
+        drop(uploads);
+        if result.is_err() {
             self.discard_artifact_path(&u.part);
-            return Err(error);
         }
-        if u.received != u.expected {
-            self.discard_artifact_path(&u.part);
-            bail!(
-                "the upload is incomplete ({} of {} bytes); nothing was attached",
-                u.received,
-                u.expected
-            );
-        }
-        let mut head = vec![0u8; 4096.min(u.received as usize)];
-        {
-            use std::io::Read;
-            std::fs::File::open(&u.part)?.read_exact(&mut head)?;
-        }
-        self.store_attachment(
-            &u.session_id,
-            &u.name,
-            u.mime,
-            &head,
-            Some(&u.part),
-            None,
-            u.received as usize,
-        )
+        result
     }
 
     /// Uploads untouched for two minutes are dropped with their part files.
-    fn expire_uploads(&self) {
-        let mut uploads = self.uploads.locked();
-        uploads.retain(|_, u| {
-            let live = u.touched.elapsed() < UPLOAD_TTL;
+    fn expire_uploads_locked(
+        &self,
+        uploads: &mut HashMap<String, Upload>,
+        excluded_upload_id: Option<&str>,
+    ) {
+        uploads.retain(|id, u| {
+            let live = excluded_upload_id == Some(id.as_str()) || u.touched.elapsed() < UPLOAD_TTL;
             if !live {
                 self.discard_artifact_path(&u.part);
             }
@@ -14104,24 +14201,48 @@ impl Daemon {
         use base64::Engine;
         self.with_store(|st| st.get_session(session_id))?
             .context(RequestFailure::not_found("session not found"))?;
+        let limits = self.attachment_limits;
         // Judged on the encoded size first, before decoding a copy (#888).
-        if data_b64.trim().len() / 4 * 3 > MAX_ATTACHMENT_BYTES + 3 {
+        let encoded = data_b64.trim();
+        if encoded.len() / 4 * 3 > limits.max_file_bytes as usize + 3 {
             return Err(anyhow!(
                 "attachment is larger than {} MB",
-                MAX_ATTACHMENT_BYTES / 1024 / 1024
+                limits.max_file_bytes / 1024 / 1024
             ));
         }
+        if encoded.len() % 4 == 0 {
+            let padding = encoded
+                .as_bytes()
+                .iter()
+                .rev()
+                .take_while(|byte| **byte == b'=')
+                .count()
+                .min(2) as u64;
+            let declared_bytes = (encoded.len() / 4 * 3) as u64 - padding;
+            self.check_attachment_budget(session_id, declared_bytes)?;
+        }
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data_b64.trim())
+            .decode(encoded)
             .context("attachment is not valid base64")?;
-        if bytes.len() > MAX_ATTACHMENT_BYTES {
+        if bytes.len() as u64 > limits.max_file_bytes {
             return Err(anyhow!(
                 "attachment is larger than {} MB",
-                MAX_ATTACHMENT_BYTES / 1024 / 1024
+                limits.max_file_bytes / 1024 / 1024
             ));
         }
         let len = bytes.len();
-        self.store_attachment(session_id, name, mime, &bytes, None, Some(&bytes), len)
+        let mut uploads = self.uploads.locked();
+        self.store_attachment(
+            &mut uploads,
+            None,
+            session_id,
+            name,
+            mime,
+            &bytes,
+            None,
+            Some(&bytes),
+            len,
+        )
     }
 
     /// Keep an attachment: `head` is its first bytes (for the type), and
@@ -14130,6 +14251,8 @@ impl Daemon {
     #[allow(clippy::too_many_arguments)]
     fn store_attachment(
         &self,
+        uploads: &mut HashMap<String, Upload>,
+        excluded_upload_id: Option<&str>,
         session_id: &str,
         name: &str,
         mime: Option<String>,
@@ -14147,6 +14270,12 @@ impl Daemon {
         } else {
             resolve_mime(claimed.as_deref(), &name, head)
         };
+        self.check_attachment_budget_with_uploads_excluding(
+            session_id,
+            uploads,
+            len as u64,
+            excluded_upload_id,
+        )?;
         let dir = self.paths.data_dir.join("artifacts");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}-{name}", uuid::Uuid::new_v4().simple()));
@@ -14167,8 +14296,12 @@ impl Daemon {
         let mut att = json!({"id": id, "name": name, "mime": mime, "bytes": len, "path": path_s});
         let warning =
             attachment_read_warning(&mime).or_else(|| attachment_read_warning_for(&name, &mime));
+        let inline_warning = attachment_inline_warning(&mime, len as u64, &self.attachment_limits);
         if let Some(warning) = warning {
             att["warning"] = json!(warning);
+        }
+        if let Some(warning) = &inline_warning {
+            att["inline_warning"] = json!(warning);
         }
         if full_name != name {
             att["full_name"] = json!(full_name);
@@ -14178,6 +14311,10 @@ impl Daemon {
         if let Some(warning) = warning {
             result["warning"] = json!(warning);
         }
+        if let Some(warning) = inline_warning {
+            result["inline_warning"] = json!(warning);
+        }
+        result["attachment_limits"] = json!(self.attachment_limits);
         Ok(result)
     }
 
@@ -14264,6 +14401,8 @@ impl Daemon {
     /// directories go as a reference the agent can read with its Tools.
     fn attach_path(&self, session_id: &str, path: &str, root: Option<&str>) -> Result<Value> {
         self.reject_main_harness_attachment(session_id)?;
+        self.with_store(|st| st.get_session(session_id))?
+            .context(RequestFailure::not_found("session not found"))?;
         let session_root = self.session_cwd(session_id);
         let root_hint = root.or(session_root.as_deref());
         let cwd = std::env::current_dir()?;
@@ -14332,11 +14471,12 @@ impl Daemon {
         let mime = guess_mime(&name);
         let inline_limit =
             if is_raster_image(mime) || mime == "application/pdf" || audio_format_claim(mime) {
-                MAX_INLINE_IMAGE_BYTES
+                usize::try_from(self.attachment_limits.inline_image_bytes).unwrap_or(usize::MAX)
             } else {
                 MAX_MENTION_INLINE_BYTES
             };
-        if meta.is_file() && meta.len() as usize <= inline_limit {
+        if meta.is_file() && meta.len() <= inline_limit as u64 {
+            self.check_attachment_budget(session_id, meta.len())?;
             use base64::Engine;
             let bytes=crate::attachment_access::read_rooted_file(authority_root,&full,inline_limit)
                 .context("inline attachment could not be read safely; the file may have changed or used a symbolic link")?;
@@ -14345,10 +14485,15 @@ impl Daemon {
             r["reference"] = json!(false);
             return Ok(r);
         }
-        self.with_store(|st| st.get_session(session_id))?
-            .context(RequestFailure::not_found("session not found"))?;
-        let att = json!({"reference": true, "name": attachment_name(&name), "path": full,
-                         "dir": meta.is_dir(), "bytes": if meta.is_dir() { 0 } else { meta.len() }});
+        let mut uploads = self.uploads.locked();
+        let bytes = if meta.is_dir() { 0 } else { meta.len() };
+        self.check_attachment_budget_with_uploads(session_id, &mut uploads, bytes)?;
+        let mut att = json!({"reference": true, "name": attachment_name(&name), "path": full,
+                         "dir": meta.is_dir(), "bytes": bytes});
+        if let Some(warning) = attachment_inline_warning(mime, bytes, &self.attachment_limits) {
+            att["inline_warning"] = json!(warning);
+        }
+        att["attachment_limits"] = json!(self.attachment_limits);
         self.with_store(|st| st.add_pending_attachment(session_id, &att))?;
         Ok(att)
     }
@@ -20298,9 +20443,12 @@ pub fn builtin_outcome(name: &str, text: &str) -> (bool, &'static str) {
     }
 }
 
-/// Largest attachment accepted (SPEC §5.6).
 /// Largest file an attachment may be (SPEC §5.6).
 pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+/// Maximum attachments held for one user message (SPEC §5.6).
+pub const MAX_ATTACHMENT_COUNT: usize = 10;
+/// Maximum combined source bytes held for one user message (SPEC §5.6).
+pub const MAX_TOTAL_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Largest piece of a chunked upload: well under the relay's 1 MB message
 /// limit once encoded and encrypted (#909).
@@ -20310,6 +20458,7 @@ pub const UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
 const UPLOAD_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// A chunked attachment upload in progress.
+#[derive(Clone)]
 struct Upload {
     session_id: String,
     name: String,
@@ -20325,6 +20474,412 @@ struct Upload {
 pub const MAX_MENTION_INLINE_BYTES: usize = 256 * 1024;
 /// Images sent inline to vision models (SPEC §5.6).
 pub const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+pub fn attachment_limits() -> formless_protocol::AttachmentLimits {
+    formless_protocol::AttachmentLimits {
+        max_count: MAX_ATTACHMENT_COUNT,
+        max_total_bytes: MAX_TOTAL_ATTACHMENT_BYTES,
+        max_file_bytes: MAX_ATTACHMENT_BYTES as u64,
+        inline_image_bytes: MAX_INLINE_IMAGE_BYTES as u64,
+    }
+}
+
+pub fn attachment_inline_warning(
+    mime: &str,
+    bytes: u64,
+    limits: &formless_protocol::AttachmentLimits,
+) -> Option<String> {
+    (is_raster_image(mime) && bytes > limits.inline_image_bytes)
+        .then(|| limits.image_reference_warning())
+}
+
+#[cfg(test)]
+mod attachment_budget_admission_tests {
+    use super::*;
+
+    #[test]
+    fn pending_and_inflight_attachments_share_the_advertised_budget() {
+        let limits = formless_protocol::AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 10,
+            max_file_bytes: 8,
+            inline_image_bytes: 4,
+        };
+        let error = Daemon::check_attachment_budget_values(&limits, 1, 4, 1, 2, 1).unwrap_err();
+        assert_eq!(error.to_string(), limits.budget_error());
+
+        let total_limits = formless_protocol::AttachmentLimits {
+            max_count: 3,
+            ..limits
+        };
+        let error =
+            Daemon::check_attachment_budget_values(&total_limits, 1, 4, 1, 2, 5).unwrap_err();
+        assert_eq!(error.to_string(), total_limits.budget_error());
+        Daemon::check_attachment_budget_values(&total_limits, 1, 4, 1, 2, 4).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod attachment_budget_request_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    fn fixture() -> (Arc<Daemon>, String, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "formless-attachment-requests-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = Paths {
+            data_dir: root.join("data"),
+            config_dir: root.join("config"),
+            profile: "attachment-request-test".into(),
+        };
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let mut config = Config::default();
+        config.naming.enabled = false;
+        config.save(&paths).unwrap();
+        let session_id = Store::open(&paths.db_file())
+            .unwrap()
+            .create_session(None)
+            .unwrap()
+            .id;
+        let mut daemon = Daemon::new(paths).unwrap();
+        daemon.attachment_limits = formless_protocol::AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 6,
+            max_file_bytes: 4,
+            inline_image_bytes: 1,
+        };
+        (Arc::new(daemon), session_id, root)
+    }
+
+    fn encoded(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn file_request(session_id: &str, name: &str, bytes: &[u8]) -> Request {
+        Request::AttachFile {
+            session_id: session_id.into(),
+            name: name.into(),
+            data_b64: encoded(bytes),
+            mime: Some("text/plain".into()),
+        }
+    }
+
+    async fn begin_upload(
+        daemon: &Arc<Daemon>,
+        session_id: &str,
+        bytes: u64,
+    ) -> (String, std::path::PathBuf) {
+        let response = daemon
+            .handle(Request::AttachBegin {
+                session_id: session_id.into(),
+                name: "stale.bin".into(),
+                bytes,
+                mime: Some("application/octet-stream".into()),
+            })
+            .await
+            .unwrap();
+        let upload_id = response["upload_id"].as_str().unwrap().to_string();
+        let part = daemon.uploads.locked()[&upload_id].part.clone();
+        (upload_id, part)
+    }
+
+    fn expire_upload_for_test(daemon: &Daemon, upload_id: &str) {
+        daemon.uploads.locked().get_mut(upload_id).unwrap().touched =
+            std::time::Instant::now() - UPLOAD_TTL - std::time::Duration::from_secs(1);
+    }
+
+    async fn inventory(daemon: &Arc<Daemon>, session_id: &str) -> Value {
+        daemon
+            .handle(Request::ListPendingAttachments {
+                session_id: session_id.into(),
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn attach_file_enforces_count_and_exact_total_boundary() {
+        let (daemon, session_id, root) = fixture();
+        let limits = daemon.attachment_limits;
+        let first = daemon
+            .handle(file_request(&session_id, "first.txt", b"1234"))
+            .await
+            .unwrap();
+        assert_eq!(first["attachment_limits"]["max_total_bytes"], 6);
+        let second = daemon
+            .handle(file_request(&session_id, "second.txt", b"56"))
+            .await
+            .unwrap();
+        assert_eq!(second["bytes"], 2);
+        let error = daemon
+            .handle(file_request(&session_id, "third.txt", b"x"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), limits.budget_error());
+        let pending = inventory(&daemon, &session_id).await;
+        let attachments = pending["attachments"].as_array().unwrap();
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|a| a["bytes"].as_u64().unwrap())
+                .sum::<u64>(),
+            6
+        );
+        assert_eq!(pending["attachment_limits"]["max_count"], 2);
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn chunked_requests_reserve_finish_abort_and_reuse_budget() {
+        let (daemon, session_id, root) = fixture();
+        let limits = daemon.attachment_limits;
+        let begin = |bytes| Request::AttachBegin {
+            session_id: session_id.clone(),
+            name: "upload.bin".into(),
+            bytes,
+            mime: Some("application/octet-stream".into()),
+        };
+        let first_reserved = daemon.handle(begin(0)).await.unwrap();
+        let second_reserved = daemon.handle(begin(0)).await.unwrap();
+        let count_error = daemon.handle(begin(0)).await.unwrap_err();
+        assert_eq!(count_error.to_string(), limits.budget_error());
+        for reservation in [first_reserved, second_reserved] {
+            daemon
+                .handle(Request::AttachAbort {
+                    upload_id: reservation["upload_id"].as_str().unwrap().to_string(),
+                })
+                .await
+                .unwrap();
+        }
+        let first = daemon.handle(begin(4)).await.unwrap();
+        assert_eq!(first["attachment_limits"]["max_file_bytes"], 4);
+        let first_id = first["upload_id"].as_str().unwrap().to_string();
+        let error = daemon.handle(begin(3)).await.unwrap_err();
+        assert_eq!(error.to_string(), limits.budget_error());
+        daemon
+            .handle(Request::AttachChunk {
+                upload_id: first_id.clone(),
+                index: 0,
+                data_b64: encoded(b"1234"),
+            })
+            .await
+            .unwrap();
+        daemon
+            .handle(Request::AttachFinish {
+                upload_id: first_id,
+            })
+            .await
+            .unwrap();
+
+        let aborted = daemon.handle(begin(2)).await.unwrap();
+        let aborted_id = aborted["upload_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            daemon
+                .handle(Request::AttachAbort {
+                    upload_id: aborted_id,
+                })
+                .await
+                .unwrap()["aborted"],
+            true
+        );
+
+        let incomplete = daemon.handle(begin(2)).await.unwrap();
+        let incomplete_id = incomplete["upload_id"].as_str().unwrap().to_string();
+        assert!(daemon
+            .handle(Request::AttachFinish {
+                upload_id: incomplete_id,
+            })
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("upload is incomplete"));
+
+        let final_upload = daemon.handle(begin(2)).await.unwrap();
+        let final_id = final_upload["upload_id"].as_str().unwrap().to_string();
+        daemon
+            .handle(Request::AttachChunk {
+                upload_id: final_id.clone(),
+                index: 0,
+                data_b64: encoded(b"56"),
+            })
+            .await
+            .unwrap();
+        daemon
+            .handle(Request::AttachFinish {
+                upload_id: final_id,
+            })
+            .await
+            .unwrap();
+        let pending = inventory(&daemon, &session_id).await;
+        let attachments = pending["attachments"].as_array().unwrap();
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|a| a["bytes"].as_u64().unwrap())
+                .sum::<u64>(),
+            6
+        );
+        assert_eq!(
+            daemon.handle(begin(1)).await.unwrap_err().to_string(),
+            limits.budget_error()
+        );
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_file_admission_expires_stale_upload_reservations() {
+        let (mut daemon, session_id, root) = fixture();
+        Arc::get_mut(&mut daemon)
+            .unwrap()
+            .attachment_limits
+            .max_count = 1;
+        let (upload_id, part) = begin_upload(&daemon, &session_id, 1).await;
+        expire_upload_for_test(&daemon, &upload_id);
+
+        let result = daemon
+            .handle(file_request(&session_id, "new.txt", b"x"))
+            .await;
+        assert!(
+            result.is_ok(),
+            "stale reservation blocked AttachFile: {result:?}"
+        );
+        assert!(!daemon.uploads.locked().contains_key(&upload_id));
+        assert!(!part.exists());
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_path_admission_expires_stale_upload_reservations() {
+        let (mut daemon, session_id, root) = fixture();
+        Arc::get_mut(&mut daemon)
+            .unwrap()
+            .attachment_limits
+            .max_count = 1;
+        let (upload_id, part) = begin_upload(&daemon, &session_id, 1).await;
+        expire_upload_for_test(&daemon, &upload_id);
+        let files = root.join("mention-root");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("image.png"), b"ab").unwrap();
+
+        let result = daemon
+            .handle(Request::AttachPath {
+                session_id: session_id.clone(),
+                path: "image.png".into(),
+                root: Some(files.to_string_lossy().into_owned()),
+            })
+            .await;
+        assert!(
+            result.is_ok(),
+            "stale reservation blocked AttachPath: {result:?}"
+        );
+        assert_eq!(result.unwrap()["reference"], true);
+        assert!(!daemon.uploads.locked().contains_key(&upload_id));
+        assert!(!part.exists());
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_finish_discards_expired_upload_reservations() {
+        let (daemon, session_id, root) = fixture();
+        let (upload_id, part) = begin_upload(&daemon, &session_id, 1).await;
+        daemon
+            .handle(Request::AttachChunk {
+                upload_id: upload_id.clone(),
+                index: 0,
+                data_b64: encoded(b"x"),
+            })
+            .await
+            .unwrap();
+        expire_upload_for_test(&daemon, &upload_id);
+
+        let result = daemon
+            .handle(Request::AttachFinish {
+                upload_id: upload_id.clone(),
+            })
+            .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("no such upload (finished, aborted or expired)"));
+        assert!(!daemon.uploads.locked().contains_key(&upload_id));
+        assert!(!part.exists());
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_chunk_rejects_expired_upload_reservations() {
+        let (daemon, session_id, root) = fixture();
+        let (upload_id, part) = begin_upload(&daemon, &session_id, 1).await;
+        expire_upload_for_test(&daemon, &upload_id);
+
+        let result = daemon
+            .handle(Request::AttachChunk {
+                upload_id: upload_id.clone(),
+                index: 0,
+                data_b64: encoded(b"x"),
+            })
+            .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("no such upload (finished, aborted or expired)"));
+        assert!(!daemon.uploads.locked().contains_key(&upload_id));
+        assert!(!part.exists());
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_path_reference_obeys_advertised_exact_boundary() {
+        let (daemon, session_id, root) = fixture();
+        let limits = daemon.attachment_limits;
+        daemon
+            .handle(file_request(&session_id, "first.txt", b"1234"))
+            .await
+            .unwrap();
+        let files = root.join("mention-root");
+        std::fs::create_dir_all(&files).unwrap();
+        let image = files.join("small.png");
+        std::fs::write(&image, b"ab").unwrap();
+        let attached = daemon
+            .handle(Request::AttachPath {
+                session_id: session_id.clone(),
+                path: "small.png".into(),
+                root: Some(files.to_string_lossy().into_owned()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(attached["reference"], true);
+        assert_eq!(attached["bytes"], 2);
+        assert_eq!(attached["inline_warning"], limits.image_reference_warning());
+        let extra = files.join("extra.png");
+        std::fs::write(&extra, b"x").unwrap();
+        let error = daemon
+            .handle(Request::AttachPath {
+                session_id: session_id.clone(),
+                path: "extra.png".into(),
+                root: Some(files.to_string_lossy().into_owned()),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), limits.budget_error());
+        let pending = inventory(&daemon, &session_id).await;
+        assert_eq!(pending["attachments"].as_array().unwrap().len(), 2);
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 const FILE_INDEX_SECS: u64 = 30;
 
 type FileIndex = (
