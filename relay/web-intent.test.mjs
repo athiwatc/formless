@@ -907,6 +907,20 @@ test('attachment batches use daemon limits before starting file reads', async ()
     assert.deepEqual(notes, ['attachment budget exceeded: a message may contain at most 2 attachments and 6 bytes total']);
   }
 });
+test('one oversized shared file does not block eligible files', async () => {
+  const uploads = [];
+  const c = setup(['attachFiles'], {
+    request: async () => ({
+      attachments: [],
+      attachment_limits: { max_count: 1, max_total_bytes: 6, max_file_bytes: 4 },
+    }),
+    uploadFile: async (_session, file) => { uploads.push(file.name); return { name: file.name }; },
+    refreshAttachmentInventory: async () => [],
+  });
+  const failed = await c.attachFiles([{ name: 'large.txt', size: 5 }, { name: 'small.txt', size: 4 }]);
+  assert.deepEqual(uploads, ['small.txt']);
+  assert.deepEqual(Array.from(failed, file => file.name), ['large.txt']);
+});
 test('large inline image references show the daemon warning when attached by path', async () => {
   const warning = 'This image exceeds the 4-byte inline limit and will be sent as a reference, not inline.';
   const notes = [];

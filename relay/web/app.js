@@ -11604,6 +11604,8 @@
     const sid = sessionId;
     if (!sid) { note("Open a session first", true); return files; }
     const incoming = Array.from(files);
+    let eligible = incoming;
+    const failed = new Set();
     if (incoming.length) {
       let inventory;
       try {
@@ -11623,36 +11625,36 @@
       }
       const pendingBytes = attachments.reduce((total, attachment) =>
         Number.isSafeInteger(attachment.bytes) && attachment.bytes >= 0 ? total + attachment.bytes : NaN, 0);
-      const additionalBytes = incoming.reduce((total, file) =>
-        Number.isSafeInteger(file.size) && file.size >= 0 ? total + file.size : NaN, 0);
-      if (!Number.isSafeInteger(pendingBytes) || !Number.isSafeInteger(additionalBytes)) {
+      if (!Number.isSafeInteger(pendingBytes)
+        || incoming.some(file => !Number.isSafeInteger(file.size) || file.size < 0)) {
         note("Could not determine attachment sizes.", true);
         return incoming;
       }
-      if (incoming.some(file => file.size > limits.max_file_bytes)) {
-        const file = incoming.find(candidate => candidate.size > limits.max_file_bytes);
+      eligible = incoming.filter(file => {
+        if (file.size <= limits.max_file_bytes) return true;
         note(file.name + ": attachment is larger than " + Math.floor(limits.max_file_bytes / 1048576) + " MB", true);
-        return incoming;
-      }
-      if (attachments.length + incoming.length > limits.max_count
-        || pendingBytes + additionalBytes > limits.max_total_bytes) {
+        failed.add(file);
+        return false;
+      });
+      const additionalBytes = eligible.reduce((total, file) => total + file.size, 0);
+      if (eligible.length && (attachments.length + eligible.length > limits.max_count
+        || pendingBytes + additionalBytes > limits.max_total_bytes)) {
         note("attachment budget exceeded: a message may contain at most " + limits.max_count
           + " attachments and " + limits.max_total_bytes + " bytes total", true);
         return incoming;
       }
     }
-    const failed = [];
-    for (const file of incoming) {
+    for (const file of eligible) {
       const r = await uploadFile(sid, file);
       if (r) {
         (S.chips[sid] = S.chips[sid] || []).push(r);
         if (r.warning) note(file.name + ": " + r.warning);
         if (r.inline_warning) note(file.name + ": " + r.inline_warning);
         if (S.current === sid) renderChips();
-      } else failed.push(file);
+      } else failed.add(file);
     }
     await refreshAttachmentInventory(sid, storageScope);
-    return failed;
+    return incoming.filter(file => failed.has(file));
   }
   /** A sent message's attachments by name; one retention removed says
    * so instead of vanishing (#858). */
