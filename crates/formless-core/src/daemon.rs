@@ -18633,9 +18633,21 @@ impl Daemon {
             .cloned()
             .collect();
         self.mcp
-            .with_config_synced(name, server, |refresh_registry| {
-                if !listing_only || refresh_registry {
-                    self.with_store(|store| crate::mcp::sync_registry(store, name, &enabled))?;
+            .with_config_synced(name, server, |previous_filter| {
+                match (listing_only, previous_filter) {
+                    (true, Some(previous)) if previous == server.disabled_tools => {}
+                    (true, Some(previous)) => self.with_store(|store| {
+                        crate::mcp::sync_registry_filter(
+                            store,
+                            name,
+                            &enabled,
+                            previous,
+                            &server.disabled_tools,
+                        )
+                    })?,
+                    _ => {
+                        self.with_store(|store| crate::mcp::sync_registry(store, name, &enabled))?;
+                    }
                 }
                 Ok(server.disabled_tools.clone())
             })

@@ -314,6 +314,10 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         .find(|definition| definition["function"]["name"] == name)
         .unwrap();
     let expected_session_tokens = crate::storage::estimate_tokens(&count_definition.to_string());
+    daemon
+        .handle(Request::RetireTool { id: other_info.id })
+        .await
+        .unwrap();
     fail_list.store(true, Relaxed);
     let failed_disable = daemon
         .handle(Request::SetMcpToolEnabled {
@@ -361,6 +365,15 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     assert_eq!(disabled_count["listed_in_new_session_prefix"], false);
     assert_eq!(disabled_count["reachable_via_find_tools"], false);
     assert_eq!(disabled_count["tokens"], json!(expected_session_tokens));
+    let retired_other = disabled_listing["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "other")
+        .unwrap();
+    assert_eq!(retired_other["enabled"], true);
+    assert_eq!(retired_other["listed_in_new_session_prefix"], false);
+    assert_eq!(retired_other["reachable_via_find_tools"], false);
     let recovered_status = daemon.handle(Request::ListMcpServers).await.unwrap();
     assert_eq!(recovered_status[0]["state"], "ready");
     assert_eq!(
@@ -404,6 +417,31 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     assert!(!after_compaction
         .iter()
         .any(|definition| definition["function"]["name"] == name));
+    fail_list.store(true, Relaxed);
+    daemon
+        .handle(Request::SetMcpToolEnabled {
+            name: "private-server".into(),
+            tool: "zz_hidden".into(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    assert!(daemon
+        .with_store(|st| Ok(st.get_tool_by_name(&search_only_name)?.unwrap().0.retired))
+        .unwrap());
+    fail_list.store(false, Relaxed);
+    let restored = daemon
+        .handle(Request::ListMcpTools {
+            name: "private-server".into(),
+        })
+        .await
+        .unwrap();
+    let tools = restored["tools"].as_array().unwrap();
+    let tool_access =
+        |name| &tools.iter().find(|tool| tool["name"] == name).unwrap()["reachable_via_find_tools"];
+    assert_eq!(tool_access("zz_hidden"), true);
+    assert_eq!(tool_access("other"), false);
+    assert_eq!(tool_access("count"), false);
     daemon.mcp.stop_all().await;
     drop(provider);
     drop(daemon);

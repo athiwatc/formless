@@ -2018,7 +2018,7 @@ impl Manager {
         &self,
         server: &str,
         config: &McpServerCfg,
-        operation: impl FnOnce(bool) -> Result<T>,
+        operation: impl FnOnce(Option<&[String]>) -> Result<T>,
     ) -> Result<Option<T>> {
         let configs = self.configs.locked();
         let identity = connection_config_identity(config);
@@ -2029,11 +2029,11 @@ impl Manager {
         let mut pending = self.registry_refresh_pending.locked();
         let mut retired = self.registry_refresh_retired.locked();
         let mut last_synced = self.last_synced_configs.locked();
-        let refresh_registry = pending.contains(server)
-            || last_synced
-                .get(server)
-                .is_none_or(|synced| synced.disabled_tools != config.disabled_tools);
-        let value = operation(refresh_registry)?;
+        let previous_filter = last_synced
+            .get(server)
+            .filter(|_| !pending.contains(server))
+            .map(|synced| synced.disabled_tools.as_slice());
+        let value = operation(previous_filter)?;
         changed.remove(server);
         pending.remove(server);
         retired.remove(server);
@@ -2259,52 +2259,8 @@ pub fn sync_registry(store: &Store, server: &str, tools: &[McpTool]) -> Result<u
     let mut seen = std::collections::HashSet::new();
     for t in tools {
         let name = registry_name(server, &t.name);
-        let normalized_description = crate::descriptions::screen(&t.description).text;
         seen.insert(name.to_lowercase());
-        let schema = t.input_schema.to_string();
-        // The server's own tool name rides in the version's code field (never
-        // executed): registry names are sanitised, calls need the original.
-        let code = format!("// MCP tool {}\n// annotations {}", t.name, t.annotations);
-        match store.get_tool_by_name(&name)? {
-            Some((info, v))
-                if info.description == normalized_description
-                    && v.input_schema == schema
-                    && v.code == code =>
-            {
-                if info.retired {
-                    store.set_tool_retired(&info.id, false)?;
-                }
-            }
-            Some((info, _)) => {
-                if info.retired {
-                    store.set_tool_retired(&info.id, false)?;
-                }
-                store.create_tool_version_with_schema_policy(
-                    &name,
-                    &t.description,
-                    &schema,
-                    "{}",
-                    &code,
-                    &caps,
-                    256,
-                    "mcp",
-                    crate::tool_compatibility::SchemaWritePolicy::ExternalDefinition,
-                )?;
-            }
-            None => {
-                store.create_tool_version_with_schema_policy(
-                    &name,
-                    &t.description,
-                    &schema,
-                    "{}",
-                    &code,
-                    &caps,
-                    256,
-                    "mcp",
-                    crate::tool_compatibility::SchemaWritePolicy::ExternalDefinition,
-                )?;
-            }
-        }
+        sync_registry_tool(store, &name, t, &caps)?;
     }
     let prefix = registry_name(server, "").to_lowercase();
     let mut retired = 0;
@@ -2316,6 +2272,72 @@ pub fn sync_registry(store: &Store, server: &str, tools: &[McpTool]) -> Result<u
         }
     }
     Ok(retired)
+}
+
+pub(crate) fn sync_registry_filter(
+    store: &Store,
+    server: &str,
+    enabled_tools: &[McpTool],
+    previous: &[String],
+    current: &[String],
+) -> Result<()> {
+    let capability = format!("mcp:{server}");
+    let caps = formless_runtime::Capabilities::parse(std::slice::from_ref(&capability))
+        .map_err(|e| anyhow!(e))?;
+    for name in current.iter().filter(|name| !previous.contains(name)) {
+        if let Some((info, version)) = store.get_tool_by_name(&registry_name(server, name))? {
+            if !info.retired
+                && version.author == "mcp"
+                && version.capabilities.contains(&capability)
+                && server_tool_name(&version.code) == Some(name)
+            {
+                store.set_tool_retired(&info.id, true)?;
+            }
+        }
+    }
+    for tool in enabled_tools
+        .iter()
+        .filter(|tool| previous.contains(&tool.name))
+    {
+        sync_registry_tool(store, &registry_name(server, &tool.name), tool, &caps)?;
+    }
+    Ok(())
+}
+
+fn sync_registry_tool(
+    store: &Store,
+    name: &str,
+    tool: &McpTool,
+    caps: &formless_runtime::Capabilities,
+) -> Result<()> {
+    let description = crate::descriptions::screen(&tool.description).text;
+    let schema = tool.input_schema.to_string();
+    // Registry names are sanitised; calls need the server's original name.
+    let code = format!(
+        "// MCP tool {}\n// annotations {}",
+        tool.name, tool.annotations
+    );
+    if let Some((info, version)) = store.get_tool_by_name(name)? {
+        if info.retired {
+            store.set_tool_retired(&info.id, false)?;
+        }
+        if info.description == description && version.input_schema == schema && version.code == code
+        {
+            return Ok(());
+        }
+    }
+    store.create_tool_version_with_schema_policy(
+        name,
+        &tool.description,
+        &schema,
+        "{}",
+        &code,
+        caps,
+        256,
+        "mcp",
+        crate::tool_compatibility::SchemaWritePolicy::ExternalDefinition,
+    )?;
+    Ok(())
 }
 
 /// The server's own name for a registry MCP tool (from its version code).

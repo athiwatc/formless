@@ -2815,8 +2815,8 @@ None ship by default (principle 1).
   filler may occupy freed prefix slots, so disabling a Tool does not guarantee
   a net reduction in prefix tokens. If sync is pending, new Sessions do not
   reflect the availability change until sync succeeds. A successful
-  `ListMcpTools` retries any pending filter change. CLI, TUI, and web report
-  this timing and the affected Session costs.
+  `ListMcpTools` retries pending filter changes without republishing unrelated
+  Tools. CLI, TUI, and web report this timing and the affected Session costs.
 - **Catalog safety.** Every packaged stdio entry pins an exact npm/PyPI version.
   Catalog lists and Add review show its command/URL and warn that stdio entries
   download and run registry code on first use; Add requires explicit execution
