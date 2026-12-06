@@ -9295,6 +9295,8 @@ fn registry_impact(
 }
 
 fn print_registry_impact(preview: &RegistryImpactPreview, json: bool) -> Result<()> {
+    use std::io::IsTerminal;
+
     if json {
         // Keep stdout machine-readable while still showing the impact before
         // an interactive confirmation.
