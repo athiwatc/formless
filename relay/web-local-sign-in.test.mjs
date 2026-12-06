@@ -26,3 +26,27 @@ test('a local Session destination survives sign-in in the same tab', () => {
   assert.equal(signIns, 1);
   assert.equal(S.linkedSession, 'linked-session');
 });
+
+test('a local listener shutdown leaves the offline workspace open and schedules a retry', async () => {
+  const start = source.indexOf('  async function connectLocal(');
+  const connectLocal = source.slice(start, source.indexOf('\n  }', start) + 4);
+  const S = { channel: { local: true }, localConnected: true, daemonOnline: true, pending: new Map() };
+  let workspaceUpdates = 0, signInPrompts = 0, retries = 0;
+  const context = vm.createContext({
+    S, URL, location: { origin: 'http://127.0.0.1:4040', protocol: 'http:' }, WebSocket: class {},
+    LOCAL_PROTOCOL: 'formless-local-v1',
+    localSession: () => 'inert-fixture-marker', validLocalSession: () => true,
+    clearTimeout() {}, clearLiveState() {}, activateStorageScope() {},
+    renderAll() { workspaceUpdates++; },
+    showPair() { signInPrompts++; },
+    scheduleReconnect() { retries++; },
+  });
+
+  vm.runInContext(connectLocal, context);
+  await context.connectLocal(null);
+  S.ws.onclose({ code: 1001 });
+  assert.equal(S.daemonOnline, false);
+  assert.equal(workspaceUpdates, 1);
+  assert.equal(retries, 1);
+  assert.equal(signInPrompts, 0);
+});

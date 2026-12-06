@@ -307,19 +307,22 @@ async fn ws(State(st): State<AppState>, headers: HeaderMap, upgrade: WebSocketUp
         return forbidden();
     };
     // Negotiate only the public protocol name; do not echo the credential.
-    upgrade.protocols([LOCAL_PROTOCOL]).on_upgrade(move |mut socket| async move {
-        tokio::select! {
-            biased;
-            _ = session.cancelled() => {
-                let close = Message::Close(Some(CloseFrame {
-                    code: close_code::POLICY,
-                    reason: "local sign-in ended".into(),
-                }));
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(1), socket.send(close)).await;
-            }
-            _ = bridge(st.paths, &mut socket) => {}
-        }
-    })
+    upgrade
+        .protocols([LOCAL_PROTOCOL])
+        .on_upgrade(move |mut socket| async move {
+            let (code, reason) = tokio::select! {
+                biased;
+                _ = st.ui.stop.cancelled() => (close_code::AWAY, "local listener stopped"),
+                _ = session.cancelled() => (close_code::POLICY, "local sign-in ended"),
+                _ = bridge(st.paths, &mut socket) => return,
+            };
+            let close = Message::Close(Some(CloseFrame {
+                code,
+                reason: reason.into(),
+            }));
+            let _ =
+                tokio::time::timeout(std::time::Duration::from_secs(1), socket.send(close)).await;
+        })
 }
 
 #[cfg(test)]
@@ -457,7 +460,7 @@ mod tests {
             web.stop();
             assert!(
                 matches!(socket.next().await, Some(Ok(ClientMessage::Close(Some(frame))))
-                if u16::from(frame.code) == close_code::POLICY)
+                if u16::from(frame.code) == close_code::AWAY)
             );
             server.await.unwrap();
         })
