@@ -15459,9 +15459,13 @@ fn status_lines(v: &serde_json::Value) -> Vec<String> {
         ));
     }
     if r["memory_bytes"].is_u64() {
+        let cpu_semantics = formless_core::housekeeping::cpu_percent_semantics_label(
+            r["cpu_percent_semantics"].as_str(),
+        );
         out.push(format!(
-            "memory      {} · cpu {}% (total {})",
+            "memory      {} · CPU {} {}% (total {})",
             b("memory_bytes"),
+            cpu_semantics,
             r["cpu_percent"]
                 .as_f64()
                 .map_or("?".into(), |c| format!("{c:.1}")),
@@ -39974,5 +39978,30 @@ mod tests {
             screens.push(screen);
         }
         assert_eq!(screens[0], screens[1]);
+    }
+
+    #[test]
+    fn daemon_status_labels_cpu_using_daemon_semantics() {
+        for (semantics, label) in [
+            ("lifetime_average", "CPU lifetime average 12.5%"),
+            ("decaying_average", "CPU decaying average 12.5%"),
+            ("best_effort", "CPU best-effort 12.5%"),
+            ("unknown", "CPU best-effort 12.5%"),
+        ] {
+            let lines = status_lines(&serde_json::json!({
+                "pid": 1,
+                "version": "1.0",
+                "protocol": 1,
+                "sessions": 0,
+                "running_sessions": [],
+                "resources": {
+                    "memory_bytes": 1024,
+                    "cpu_percent": 12.5,
+                    "cpu_percent_semantics": semantics,
+                    "cpu_time": "00:01:00"
+                }
+            }));
+            assert!(lines.iter().any(|line| line.contains(label)));
+        }
     }
 }

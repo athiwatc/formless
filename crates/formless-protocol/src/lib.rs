@@ -5781,6 +5781,7 @@ mod future_attempt_wire_tests {
         assert!(FEATURES.contains(&"future_transcript_attempts_v1"));
         assert!(FEATURES.contains(&DURABLE_OUTBOX_FEATURE));
     }
+
     #[test]
     fn scoped_search_round_trips_without_changing_the_legacy_request() {
         for (wire, expected) in [
