@@ -2586,10 +2586,14 @@ pattern (§4.4).
   proposes one short learned-guidance addendum (kind `prompt`) from Tool
   metrics/failure patterns (user preferences belong to user memory,
   §7.11). Memory-kind proposals from older builds become optimiser memory
-  notes when applied. Applying one refuses a matching disabled note; a
-  matching enabled note can satisfy the proposal without being linked.
-  Rollback deletes only the note linked to the proposal, preserving a
-  pre-existing duplicate. The optimiser measures the proposal against the
+  notes when applied. A matching enabled note satisfies the proposal without
+  being modified or linked; a matching disabled note blocks application until
+  the user enables or edits it. Rollback removes a
+  proposal-created note only after no other matching memory proposal remains
+  applied, preserving pre-existing notes and shared proposal memories. Changes
+  to a proposal-created note's text, scope, or enabled state detach it from
+  rollback ownership; no-op updates preserve ownership. The
+  optimiser measures the proposal against the
   current prompt on the scenario eval suite (§8.6; baseline vs
   candidate scores are stored), and only a measured proposal that beats
   the baseline by the promotion margin can be applied — always by the
@@ -3025,10 +3029,13 @@ suite cannot measure preferences.
 - Every change is audit-logged and broadcasts `MemoryUpdated`.
 - Optimiser notes (author `optimiser`, up to 800 characters) come from
   applied memory-kind proposals (§8). Schema v18 migrated applicable applied
-  proposals into notes linked to their proposal IDs. Application refuses a
-  matching disabled note with a named error. A matching enabled note can
-  satisfy a proposal without being linked; rollback deletes only a linked
-  note, preserving the pre-existing duplicate.
+  proposals into notes linked to their proposal IDs. A matching enabled note
+  satisfies a proposal without being modified or linked; a matching disabled
+  note blocks application until the user enables or edits it.
+  Rollback removes a proposal-created note only after no other matching memory
+  proposal remains applied, preserving pre-existing notes and shared proposal
+  memories. Changes to a proposal-created note's text, scope, or enabled state
+  detach it from rollback ownership; no-op updates preserve ownership.
 
 ### 7.12 Orchestration scripts (`run_script`, v2.3)
 
