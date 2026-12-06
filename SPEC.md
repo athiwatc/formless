@@ -787,6 +787,29 @@ The main auto-model quality gate requires `provider.routing_min_samples` (5)
 and `provider.routing_quality_bar` (0.8); roles retain their separate
 `tools.task_min_samples` and `tools.task_quality_bar` thresholds. Existing
 fast/strong subsets and configured-order ties remain effective.
+The routing window selects evidence; it does not delete older receipts.
+Routing receipts are retained unless that provider explicitly sets
+`provider.routing_retention_days` and `formless gc` is run; when set, it must
+be a positive number of days. GC uses the larger of the configured retention
+and current routing window, retaining entries exactly on the cutoff and
+expiring only older entries. It only expires final
+tasks; incomplete tasks are retained, and calls referenced by any retained
+task are kept even when the call predates the task's window. A receipt's
+storage time protects late-finalized tasks and delayed receipt batches for at
+least that same horizon. The internal storage time is in the receipt payload;
+legacy payloads without it fall back to the receipt's `finished_at_ms` event
+time. A call linked to a task not yet persisted is protected, and a one-ended
+link is preserved unless its persisted task has expired under the configured
+retention policy. With retention disabled, GC does not collect links, including
+fully orphaned links. When retention is enabled for any provider, GC also
+removes links whose call and task rows are both absent; links to an expired
+task are removed with that task. For a `resource_only` call whose provider
+column is null (such as server-side compaction), GC attributes retention only
+when every captured attempt names the same non-empty provider. This attribution
+does not make the call quality evidence; missing or mixed provider attempts and
+unconfigured providers remain untouched. This keeps current supported windows
+unchanged, but cannot restore history after a later window expansion; choose
+retention with expected future windows in mind.
 Model alias chains resolve to a fixed point at raw selection; cycles, `auto`,
 and collisions with known built-in IDs are rejected when saving and reported by
 doctor and `ListProviders`. A remote custom-ID collision is checked by
@@ -897,6 +920,12 @@ task, with quality as a gate**.
   have null lineage rather than guessed parents. Parent deletion never deletes
   children or erases their recorded parent ID. Forks copy transcript data and
   settings, not the parent's Runs or usage charges.
+  CLI imports from ChatGPT, Claude and chat JSONL are local-only. Preview
+  validates and counts without claiming or writing a profile. Saving takes
+  offline profile ownership and creates tagged, searchable roots in one
+  transaction. Source titles and timestamps stay in message metadata. ChatGPT
+  imports only the active branch. Unsupported parts and source system/tool
+  turns are transcript notes, with no local tool or attachment authority.
   New Runs record the current transcript-tail message ID/sequence when their row is
   created, and the closing message ID/sequence on their first transition out
   of `running`. Resuming creates a new Run; relabelling an old Run never moves
@@ -1381,7 +1410,15 @@ pasting paths.
   - Attaching an image when the current model doesn't look vision-capable
     (`provider.model_meta[model].vision`, `provider.vision`, else a guess
     from the name) warns that it will get a reference instead.
-  The web composer has a 📎 file picker and accepts pasted images.
+  The web composer has a 📎 file picker (`image/*`, PDF, plain text,
+  Markdown, JSON, CSV, WAV and MP3) and accepts pasted images. By default, web images
+  are decoded and re-encoded as JPEG with a 1568 px longest side; an explicit
+  checkbox can retain the original bytes instead. A format the browser cannot
+  decode reports its format and can only be uploaded unchanged by explicit
+  choice. Files over 10 MiB show their sizes and require a proceed/cancel
+  choice before upload. Pending image chips show a thumbnail, per-file upload
+  progress or failure, and revoke temporary previews when removed or sent.
+  Pasted file names use the clipboard MIME type's extension.
 - **`@` mentions:** typing `@` in the input opens a completion popup of
   files under the client's working directory (TUI) or the daemon's (web),
   fuzzy-matched on the path. Ranking prepares the full and basename queries
@@ -1449,6 +1486,17 @@ pasting paths.
   messages (an earlier one drops the turns after it, and says so), Fork
   from here (`ForkSession` up to that message), and copying a Tool call's
   input or a result's output.
+- **Touch controls (web).** Coarse-pointer interactive targets are at least
+  44 CSS pixels in each axis without changing fine-pointer sizing. The Sessions
+  drawer opens with a horizontal edge swipe from a blank, noninteractive edge
+  surface and closes with a leftward swipe in the drawer, including from a
+  Session row, or a tap on its scrim. A recognized row swipe does not activate
+  the row; controls such as its checkbox and menu remain interactive. Message
+  text does not start drawer gestures, and vertical movement remains native
+  scroll. Long-pressing the blank action strip above a message opens its action
+  menu, while long-press and drag on bubble text remain available for native
+  text selection. Code Copy and other hover-revealed controls remain visible
+  without hover.
 - **Accessible dialogs (web).** Every modal (including output viewers,
   model pickers, Session switchers, help and detail dialogs) uses shared
   focus management: Tab and Shift+Tab stay in the top dialog and its feedback
@@ -2040,13 +2088,18 @@ pattern (§4.4).
     Pinned Tools are marked ⚲ in lists.
 - **Validation gate at creation:** name rules (§7.3), both schemas validated
   (JSON Schema draft 2020-12), JS syntax-checked, and smoke-tested in the
-  replay-style sandbox (§8.4) with a schema-minimal input. Any failure ⇒
-  creation is rejected with the error; nothing broken is ever saved. The
-  smoke test is conclusive only until the Tool is first handed a stub (a
-  stubbed fetch/process/llm/agent/env/clipboard result, `tools.call`, or
-  an input-bound scope it cannot bind): a failure after that point is
-  reported as **inconclusive** and the Tool is saved, since the fake data
-  rather than the Tool may be at fault. Failures before any stub, and
+  replay-style sandbox (§8.4) with a generated input that validates against
+  `input_schema`. Generation uses schema values and local schema composition;
+  the generated input is validated before the Tool runs, and an input that
+  cannot be generated validly makes the smoke result **inconclusive**. A
+  successful run's output must validate against the full `output_schema`; a
+  mismatch rejects creation unless the Tool was first handed stubbed data, in
+  which case it is **inconclusive**. The smoke test is conclusive only until
+  the Tool is first handed a stub (a stubbed fetch/process/llm/agent/env/
+  clipboard result, `tools.call`, or an input-bound scope it cannot bind): a
+  failure or output mismatch after that point is reported as **inconclusive**
+  and the Tool is saved, since the fake data rather than the Tool may be at
+  fault. Failures before any stub, and
   denials of undeclared Capabilities, still reject.
 - **Schema compatibility.** Every new Tool version is structurally classified
   against the currently selected immutable version before persistence. Input
@@ -2553,10 +2606,14 @@ pattern (§4.4).
   proposes one short learned-guidance addendum (kind `prompt`) from Tool
   metrics/failure patterns (user preferences belong to user memory,
   §7.11). Memory-kind proposals from older builds become optimiser memory
-  notes when applied. Applying one refuses a matching disabled note; a
-  matching enabled note can satisfy the proposal without being linked.
-  Rollback deletes only the note linked to the proposal, preserving a
-  pre-existing duplicate. The optimiser measures the proposal against the
+  notes when applied. A matching enabled note satisfies the proposal without
+  being modified or linked; a matching disabled note blocks application until
+  the user enables or edits it. Rollback removes a
+  proposal-created note only after no other matching memory proposal remains
+  applied, preserving pre-existing notes and shared proposal memories. Changes
+  to a proposal-created note's text, scope, or enabled state detach it from
+  rollback ownership; no-op updates preserve ownership. The
+  optimiser measures the proposal against the
   current prompt on the scenario eval suite (§8.6; baseline vs
   candidate scores are stored), and only a measured proposal that beats
   the baseline by the promotion margin can be applied — always by the
@@ -2735,13 +2792,31 @@ None ship by default (principle 1).
   log (`formless mcp log NAME`, TUI `/mcp log NAME` in the pager, web Log
   button); the web shows Login (the `formless mcp login` command) for
   `auth needed`.
-- **Turning tools off.** `ListMcpTools {name}` lists a server's tools with
-  whether each is on and its approximate token cost in the tool list
-  (definition JSON ÷ 4), plus the total for the enabled ones.
-  `SetMcpToolEnabled {name, tool, enabled}` edits `disabled_tools`, and the
-  re-sync retires (or brings back) the registry Tool. CLI `formless mcp
-  tools NAME` / `mcp tool NAME TOOL --on|--off`; TUI `/mcp tools NAME`,
-  `/mcp tool NAME TOOL on|off`; web Tools dialog with checkboxes.
+- **Listing costs and access.** `ListMcpTools {name}` returns each live
+  server Tool and each still-active stored registry Tool omitted from the
+  server's latest listing, with its `enabled` state, `listed_in_new_session_prefix` and
+  `reachable_via_find_tools` membership, and `tokens`. When a stored
+  registry definition exists, `tokens` estimates that exact provider-facing
+  `registry_definition` with the shared rough estimator; otherwise it uses
+  the live definition so disabled or not-yet-registered Tools retain a useful
+  estimate. Membership comes from the registry, so live metadata changed
+  since the last sync does not change what a Session lists. `enabled_tokens`
+  sums definitions in a fresh Session prefix;
+  `find_tools_tokens` sums Tools reachable through `find_tools` but omitted
+  from that prefix. Membership and costs reflect the registry even if a
+  saved enable/disable preference is pending sync. CLI `formless mcp tools NAME`, TUI
+  `/mcp tools NAME`, and the web Tools dialog show these distinctions.
+- **Turning tools off.** `SetMcpToolEnabled {name, tool, enabled}` edits
+  `disabled_tools` and re-syncs the server, retiring (or restoring) the
+  registry Tool. When disabling, its response includes `sync_pending` and
+  `affected_sessions` with each non-archived Session's pinned definition cost.
+  After successful sync, new Sessions reflect the availability change
+  immediately; an existing Session keeps its pinned definition until its
+  next actual compaction, when the cached prefix is rebuilt. Replacement
+  filler may occupy freed prefix slots, so disabling a Tool does not guarantee
+  a net reduction in prefix tokens. If sync is pending, new Sessions do not
+  reflect the availability change until sync succeeds. CLI, TUI, and web
+  report this timing and the affected Session costs.
 - **Catalog safety.** Every packaged stdio entry pins an exact npm/PyPI version.
   Catalog lists and Add review show its command/URL and warn that stdio entries
   download and run registry code on first use; Add requires explicit execution
@@ -2957,9 +3032,14 @@ suite cannot measure preferences.
   - CLI: `formless memory list [--json]|add|rm|edit`
   - TUI: `/memory`, `/memory rm|on|off ID`, `/memory edit ID TEXT`,
     `/remember TEXT` (saved as the user), `/forget TEXT` (lists the
-    notes that mention it; the same command again deletes them) and
+    notes that mention it; repeating the same command within 30 seconds
+    confirms deletion of exactly those listed IDs; any other submitted
+    command or chat message, or switching Sessions, cancels it; more than
+    five matches also requires typing `delete`) and
     `/memory used` (the notes the latest Run carried)
   - web: the Settings "Memory" section.
+  The confirmation is a TUI-side UX safeguard; the daemon `DeleteMemory`
+  request remains unchanged.
 - **Confirm writes.** `memory.confirm_writes` (`never` by default,
   `sensitive`, `always`) asks the user before an agent note is kept.
   `sensitive` asks only for personal details (health, money, contacts,
@@ -2987,10 +3067,13 @@ suite cannot measure preferences.
 - Every change is audit-logged and broadcasts `MemoryUpdated`.
 - Optimiser notes (author `optimiser`, up to 800 characters) come from
   applied memory-kind proposals (§8). Schema v18 migrated applicable applied
-  proposals into notes linked to their proposal IDs. Application refuses a
-  matching disabled note with a named error. A matching enabled note can
-  satisfy a proposal without being linked; rollback deletes only a linked
-  note, preserving the pre-existing duplicate.
+  proposals into notes linked to their proposal IDs. A matching enabled note
+  satisfies a proposal without being modified or linked; a matching disabled
+  note blocks application until the user enables or edits it.
+  Rollback removes a proposal-created note only after no other matching memory
+  proposal remains applied, preserving pre-existing notes and shared proposal
+  memories. Changes to a proposal-created note's text, scope, or enabled state
+  detach it from rollback ownership; no-op updates preserve ownership.
 
 ### 7.12 Orchestration scripts (`run_script`, v2.3)
 
@@ -3693,8 +3776,19 @@ such as `read_file`, `read_text_file` and `file_read`.
   uninstall refuses while ambiguous/unreadable legacy entries remain, rather
   than recursively erasing hidden profile state. Back up the reported paths
   outside Formless roots and recover them manually into a valid profile before
-  retrying cleanup. No automatic migration, rename or legacy cleanup occurs;
-  clone/rename features are separate work.
+  retrying cleanup. No automatic migration or legacy cleanup occurs. Explicit
+  `profiles clone SRC DST` stops and waits for the source daemon, copies the
+  profile data and config (but not discovered named profiles when the source is
+  default), re-keys stored default and named-provider API keys and OAuth tokens,
+  and generates a fresh relay pairing secret. Environment-provided credentials
+  are not copied. Artifact and skill paths under profile data are rebased for
+  clone and rename; references to external files are preserved. `--config-only`
+  omits profile data; `--without-sessions`
+  removes Sessions and their owned artifacts from the copied database while
+  retaining Tools. `profiles rename OLD NEW` refuses the default profile and
+  any running source daemon, moves its data and config, and re-keys stored API,
+  named-provider and OAuth credentials plus the relay secret for the new profile
+  name.
   Ownership is acquired before opening/migrating the store or performing startup
   recovery. It holds private per-user locks for both the configured absolute
   lexical path (without resolving symlinks) and the current canonical data
@@ -3722,7 +3816,9 @@ such as `read_file`, `read_text_file` and `file_read`.
   deletion and asks for a retry.
   `formless profiles list [--json]` shows
   each profile (default first), whether its daemon runs, when it was last
-  used and its data dir, and marks the current one. `formless profiles rm
+  used, its data dir and owned data/config size in bytes, and marks the current
+  one. The default profile's size excludes discovered named-profile directories.
+  JSON rows include `size_bytes`. `formless profiles rm
   NAME [--yes]` asks for the name to be typed, stops that profile's daemon
   and deletes its data, config, API key, OAuth tokens and relay secret. The
   default profile cannot be removed this way (`formless reset`).
@@ -3823,16 +3919,30 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
 - **Disk use.** `StorageUsage` (`formless storage [--json]`, TUI
   `/storage`, web Settings → Storage → Disk use) lists the database (and
   roughly what fills it: messages, Invocation logs, Tool versions, file
-  snapshots), artifacts, daemon and MCP logs, skills and backups, with the
-  data folder's total. The report reuses measurements where path and category
-  rules agree. Concurrent changes can affect counts within one report.
+  snapshots, routing calls/tasks/links and their logical UTF-8 payload and
+  link-ID bytes), artifacts, daemon and MCP logs, skills and backups, with the
+  data folder's total. Routing byte figures exclude indexes and SQLite page
+  overhead; they are not added to the data-folder total. The report reuses
+  measurements where path and category rules agree. Concurrent changes can
+  affect counts within one report.
 - **Clean-up.** `Gc {dry_run}` (`formless gc [--dry-run]`, TUI `/gc` then
   `/gc run`, web Clean up… which shows the dry run before "Free"):
   artifacts past their retention, `/rewind` payload beyond `run_files.*`
   limits (paths remain listed; active/latest Runs are protected), MCP logs cut to their last 1 MB, all but the two newest
   pre-migration copies by their recorded timestamp (not schema version),
-  and the database's free pages (VACUUM). Each row
-  says how many items and bytes; a real run is audit-logged.
+  and, only for providers with `routing_retention_days` configured, expired
+  routing receipts. Routing preview and collection use the same age and
+  dependency rules: final tasks only, active windows protected, nonfinal tasks
+  kept, calls retained while any task depends on them, and unresolved one-ended
+  links preserved unless their persisted task expires under retention. With
+  retention disabled no routing links are collected;
+  with retention enabled fully orphaned links (both endpoints absent) are
+  explicitly reported and removed. The routing row reports eligible
+  calls/tasks/links and their logical bytes;
+  `DELETE` frees pages for SQLite reuse but its logical-byte count is not an
+  immediate database-file shrink estimate. The database's free pages are
+  reported separately and VACUUM is a separate compaction step. Each row says
+  how many items and bytes; a real run is audit-logged.
   In the daemon, manual GC and backup return `BUSY` while a Run, Invocation,
   or pending handle is active; maintenance serializes new Run admissions while
   it runs. If the daemon is unreachable, the offline GC/backup fallback first
@@ -4696,7 +4806,14 @@ run_tool = "network_policy"     # a registry Tool, or…
   model. `formless naming remove --all` removes those files for every
   supported naming model. Removal respects the same lock as downloads and
   model loading. If `naming.auto_download` is enabled, a future naming attempt
-  can fetch the configured model again.
+  can fetch the configured model again. The in-memory model cache validates
+  its model specification and weight/tokenizer sizes and modification times
+  before reuse; changed files are loaded again, and an inference failure
+  evicts the cache. A failed model load allows one delete-and-download retry;
+  if that load also fails, the failure is persisted for that specification and
+  file, so naming falls back to a heuristic without downloading again until
+  the specification or files change. Cached weights are unloaded after 15
+  minutes without a generated title (checked every 30 seconds).
 - **Title cleanup.** Model and fallback heuristic titles strip balanced
   quote/backtick/emphasis wrappers and a leading Markdown heading marker only
   when followed by whitespace. Unpaired punctuation is retained: `C#`,
@@ -5145,7 +5262,13 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   Human-readable file labels escape terminal controls and directional formatting;
   JSON retains the original metadata path strings.
   Plain mode uses the current Session working directory and preserves built-in
-  precedence, including its `/exit` and `/switch` aliases. Expanded bodies are
+  precedence, including its `/exit` and `/switch` aliases. It also handles
+  `/retry [--model X]`, `/limit N|off`, `/good [comment]`, `/bad [comment]`,
+  `/unrate` and list-only `/queue`; `/help` lists these controls. An empty line
+  resumes a paused or interrupted Run. When forecast confirmation is required,
+  plain `/retry` and empty-line resume show the estimate and dispatch only after
+  an explicit `y` or `yes`; other responses cancel. `/good` and `/bad` rate the
+  Session's latest Run. Expanded bodies are
   sent as literal message text and never redispatched as slash commands; `//`
   remains the raw slash-text escape. Invalid-template invocations report the
   current filename and reason even after a diagnostic note was dismissed.
@@ -5448,7 +5571,8 @@ undo, redo and replacements invalidate prior asynchronous editor previews.
   command groups, the most-used command descriptions, help, and the
   plan, queue, recap, step-mode and paused-Run blocks; on the web also
   the composer, its buttons and the run banners.
-- `tui.language` (`auto`, `en`, `th`) chooses it; `auto` follows the
+- `tui.language` (`auto`, `en`, `th`, or an `en`/`th` locale such as
+  `th-TH` or `th_TH.UTF-8`) chooses it; `auto` follows the
   system locale (`LC_ALL`, `LC_MESSAGES`, `LANG`) in the TUI and the
   browser's language on the web. Message times use the language's day
   and month names (`3 มี.ค. 14:02`), the web formats dates and numbers
@@ -5554,6 +5678,14 @@ whether the install directory is a complete PATH entry and, when missing,
 prints a quoted, shell-appropriate PATH command and its startup-file location.
 It does not edit shell startup files. Unsupported prebuilt platforms name
 the source-install alternative and its Rust/cargo and C compiler prerequisites.
+For a prebuilt macOS install, a process translated by Rosetta selects the
+Apple Silicon release. On Linux, the installer rejects musl before downloading
+because no musl artifact is published, and points to the source-install
+alternative. After copying a prebuilt binary, it runs
+`$PREFIX/bin/formless --version`; failure exits with a likely architecture or
+libc mismatch hint rather than reporting a successful install. The
+`FORMLESS_FROM_SOURCE=1` branch exits before these prebuilt compatibility
+checks.
 
 The Windows executable reserves 8 MiB of virtual address space for its main
 thread, committed on demand, to accommodate the finite generated CLI command
@@ -5605,7 +5737,7 @@ the TUI. Command-specific arguments and defaults are available through
 | `formless modules` | `list`, `show`; `show --version N` | Read all modules, inspect metadata/history/dependents, or emit an exact stored source version. |
 | `formless naming` | `status`, `pull`, `test` | Inspect, install, or preview the embedded Session-naming model. |
 | `formless prices` | `import`, `list` | Import a model-price catalog or inspect prices and configured model references offline. |
-| `formless profiles` | `list`, `rm` | List or remove isolated profiles. |
+| `formless profiles` | `list [--json]`, `clone SRC DST [--config-only\|--without-sessions]`, `rename OLD NEW`, `rm NAME` | List, clone, rename, or remove isolated profiles. |
 | `formless prompts` | `list`, `diff`, `generate`, `apply`, `reject`, `rollback` | Inspect existing proposal comparisons and manage measured prompt/memory proposals. |
 | `formless providers` | `list`, `add`, `remove`, `test` | Manage named model providers and test a connection. |
 | `formless relay` | `enable`, `disable`, `status` | Manage encrypted browser access through the relay. |
@@ -5894,11 +6026,14 @@ previous headless Run's Session.
   picks what is printed:
   - `text` (default): the answer streams, progress on stderr;
   - `final`: only the last answer, on stdout when the Run ends, with
-    progress on stderr only when it's a terminal;
+    ordinary progress on stderr only when it's a terminal;
   - `json`: one `{session_id, status, answer, result, error}` object at the end;
     `answer` retains its text form. `result` carries the validated JSON value
     on a successful schema Run and is null otherwise;
   - `jsonl-events`: every event, one per line; `--json` is the same for a Run.
+  Text and final modes write provider retry reason, wait, attempt and Ctrl-C
+  guidance to stderr unless `--quiet`; final retains this retry-only notice
+  when stderr is redirected. JSON output and JSON event output are unchanged.
   - With `--estimate`, `text` prints the human forecast and `json` prints one
     forecast object. `--json` is an alias for the forecast object in this
     mode. `final` and `jsonl-events` are usage errors for estimates.
@@ -6330,7 +6465,11 @@ platform APIs leave the feature inactive and do not retry automatically.
     client made up. Settings reports notifications as on only after the
     room acknowledges the subscription; a refusal explains the reason,
     including a full device list, invalid subscription, or push not being
-    configured on the relay.
+    configured on the relay. At the ten-device limit, a request without a
+    safely identified previous subscription is refused without evicting any
+    entry. Settings explains that the subscription was not added, no other
+    device was removed, and—if this is a rotation—the previous subscription
+    could not be identified for safe replacement.
   - When an approval or `ask_user` question starts waiting, the daemon
     sends the relay `{"relay":"push"}` immediately, then coalesces further
     attention during the 30-second gap into one trailing push when the gap
@@ -6341,6 +6480,13 @@ platform APIs leave the feature inactive and do not retry automatically.
     opt-in with the relay's VAPID key and re-registers it after the current
     authenticated relay handshake; it never asks permission again. The room
     replaces the previous endpoint during rotation, even at the device cap.
+    After `push_subscribed`, the app records the acknowledged endpoint in the
+    origin's service-worker storage while push remains opted in. If a browser
+    supplies a new subscription without the old one, this same-device lineage
+    identifies the prior endpoint for replacement; reconnect also uses it if
+    the event was not processed before the app opened. The lineage is cleared
+    on opt-out or Forget. If no acknowledged lineage is available, the client
+    does not guess an endpoint or remove another device.
     If no app window is open, the service worker retains the pending rotation
     until the next authenticated app connection. A failed VAPID-key lookup
     leaves the old subscription intact and retries the pending rotation on a
@@ -6461,6 +6607,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `relay.url` | `wss://formless.athiwat.xyz` | Relay websocket base URL |
 | `provider.extra_headers` | {} | Free-form headers per request (§4.1) |
 | `provider.model` / `reasoning_effort` | — (wizard) | Daemon-wide defaults (§4.2) |
+| `provider.utility_model` | unset | Cheaper model for compaction, approval summaries, skill distillation and prompt proposals when their task-specific models are unset; utility failure retries once with the main model (§4.2) |
 | `provider.context_tokens` (per model) | 128000 | Compaction trigger basis (§4.2, §11) |
 | `provider.model_context_tokens` | {} | Context size per model id, overriding the endpoint-reported size and `context_tokens` for that model (§4.2, §11) |
 | `provider.model_meta` | {} | Per-model corrections to reported/inferred vision, tools and reasoning efforts (§4.2) |
@@ -6484,6 +6631,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `provider.routing_fast_models` / `routing_strong_models` | [] | Optional simple/complex subsets |
 | `provider.routing_complex_chars` | 20000 | Character-equivalent threshold (÷4 tokens) for calibrated prompt complexity |
 | `provider.routing_window_days` | 30 | Recent event window used by call and role auto-routing; positive days (§4.6) |
+| `provider.routing_retention_days` | — (disabled) | Optional minimum age before `formless gc` collects this provider's routing receipts; GC keeps at least the routing window and task dependencies (§4.6, §9.6) |
 | `provider.routing_min_samples` / `provider.routing_quality_bar` | 5 / 0.8 | Main auto-model quality gate before USD-per-success ranking; role thresholds remain separate (§4.6) |
 | `provider.vision` | (by model name) | Default vision setting when no `provider.model_meta[model].vision` override exists (§5.6) |
 | `provider.audio_input` / `provider.pdf_input` | known endpoint/model only | Permit native audio/PDF attachments (§5.6); unknown adapters/models retain references. API-style gates still apply. |
@@ -6558,7 +6706,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `tui.multi_pane` | false | Persistent multi-pane layout on wide terminals (§10.5) |
 | `tui.timestamps` | true | Message times (`now`, `2m`, `3h`, `Tue 14:02`) on chat headers and a separator when the date changes; `/timestamps` toggles it (§10.2) |
 | `tui.animations` | true | Moving indicators in the TUI and web. False shows a static TUI `●` and a steady cursor, and reduces web motion like the OS preference. Live changes apply on the next TUI frame and web settings refresh; re-enabling restores the terminal's default cursor and web motion unless an environment/OS preference still requests reduced motion. `REDUCED_MOTION` / `FORMLESS_REDUCED_MOTION` set to anything but empty, `0`, `false`, `no` or `off` force reduced motion in the TUI (§10.2). |
-| `tui.language` | auto | UI language: `auto` (the system locale: `LC_ALL`, `LC_MESSAGES`, `LANG`), `en` or `th`; the web follows it, else the browser's language (§10.8) |
+| `tui.language` | auto | UI language: `auto` (the system locale: `LC_ALL`, `LC_MESSAGES`, `LANG`), `en` or `th` (locale variants such as `th-TH` and `th_TH.UTF-8` are accepted); the web follows it, else the browser's language (§10.8) |
 | `tui.hyperlinks` | auto | Clickable OSC 8 links for URLs in the TUI chat: `on`, `off`, or `auto` (on except Terminal.app and the Linux console) (§10.2) |
 | `tui.theme` | auto | `dark` (pinned colours), `light` (deeper hues for white backgrounds), `high-contrast` (bright variants), `colorblind` (Okabe–Ito-derived sky blue/orange differences with yellow warnings and explicit status words), or `auto` (light when `COLORFGBG` reports a light background, else when the terminal answers an OSC 11 background query within 150 ms; dark otherwise). Every text colour of `dark` and `light` has at least 4.5:1 contrast on its background; a `[tui.colors]` override below that is used but noted at start, and a named override goes through the theme like any other colour (§10.6) |
 | `tui.colors` | {} | Per-role colour overrides: `user`, `assistant`, `tool`, `note`, `error`, `accent` → a name (`light-cyan`) or `#rrggbb` (§10.6) |
@@ -6872,10 +7020,10 @@ or an operating-system process sandbox.
   receives preview only. **JS infinite loop:** burns its own sandbox thread
   until user cancel (§6.1); daemon stays responsive.
 - **Malformed model tool-calls:** correction loop (§4.4), separately
-  counted. **Empty-input smoke test failing at creation:** creation
-  rejected (§7.1) — Tools must tolerate the smoke input or declare why via
-  schema (schemas requiring fields will fail empty input; the smoke test
-  uses a schema-minimal generated input in that case).
+  counted. **Schema-valid synthetic smoke input failing at creation:** creation
+  rejected (§7.1) — Tools must tolerate the generated input or declare their
+  input constraints in the schema. If no valid synthetic input can be
+  generated, the smoke result is inconclusive rather than a rejection.
 
 ## 17. Non-goals (after v2)
 
