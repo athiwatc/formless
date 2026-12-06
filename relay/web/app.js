@@ -12150,48 +12150,8 @@
     const sid = sessionId;
     if (!sid) { note("Open a session first", true); return files; }
     const incoming = Array.from(files);
-    let eligible = incoming;
-    const failed = new Set();
-    if (incoming.length) {
-      let inventory;
-      try {
-        inventory = await request({ type: "list_pending_attachments", session_id: sid });
-      } catch (error) {
-        note("Could not check the attachment budget: " + error.message, true);
-        return incoming;
-      }
-      const limits = inventory && inventory.attachment_limits;
-      const attachments = inventory && inventory.attachments;
-      if (!limits || !Number.isSafeInteger(limits.max_count)
-        || !Number.isSafeInteger(limits.max_total_bytes)
-        || !Number.isSafeInteger(limits.max_file_bytes)
-        || !Array.isArray(attachments)) {
-        note("The daemon did not advertise attachment limits.", true);
-        return incoming;
-      }
-      const pendingBytes = attachments.reduce((total, attachment) =>
-        Number.isSafeInteger(attachment.bytes) && attachment.bytes >= 0 ? total + attachment.bytes : NaN, 0);
-      if (!Number.isSafeInteger(pendingBytes)
-        || incoming.some(file => !Number.isSafeInteger(file.size) || file.size < 0)) {
-        note("Could not determine attachment sizes.", true);
-        return incoming;
-      }
-      eligible = incoming.filter(file => {
-        if (file.size <= limits.max_file_bytes) return true;
-        note(file.name + ": attachment is larger than " + Math.floor(limits.max_file_bytes / 1048576) + " MB", true);
-        failed.add(file);
-        return false;
-      });
-      const additionalBytes = eligible.reduce((total, file) => total + file.size, 0);
-      if (eligible.length && (attachments.length + eligible.length > limits.max_count
-        || pendingBytes + additionalBytes > limits.max_total_bytes)) {
-        note("attachment budget exceeded: a message may contain at most " + limits.max_count
-          + " attachments and " + limits.max_total_bytes + " bytes total", true);
-        return incoming;
-      }
-    }
-    if (!eligible.length) return incoming;
-    const transfers = eligible.map((file) => ({
+    if (!incoming.length) return incoming;
+    const transfers = incoming.map((file) => ({
       id: "attachment-" + (++attachmentTransferSequence),
       sourceFile: file,
       name: file.name || "Attachment",
@@ -12206,17 +12166,68 @@
     }));
     for (const transfer of transfers) addAttachmentTransfer(sid, transfer);
     if (S.current === sid) renderChips();
+    const rejectBatch = () => {
+      for (const transfer of transfers) removeAttachmentTransfer(sid, transfer.id);
+      if (S.current === sid) renderChips();
+      return incoming;
+    };
+    let eligible = incoming;
+    const failed = new Set();
+    {
+      let inventory;
+      try {
+        inventory = await request({ type: "list_pending_attachments", session_id: sid });
+      } catch (error) {
+        note("Could not check the attachment budget: " + error.message, true);
+        return rejectBatch();
+      }
+      const limits = inventory && inventory.attachment_limits;
+      const attachments = inventory && inventory.attachments;
+      if (!limits || !Number.isSafeInteger(limits.max_count)
+        || !Number.isSafeInteger(limits.max_total_bytes)
+        || !Number.isSafeInteger(limits.max_file_bytes)
+        || !Array.isArray(attachments)) {
+        note("The daemon did not advertise attachment limits.", true);
+        return rejectBatch();
+      }
+      const pendingBytes = attachments.reduce((total, attachment) =>
+        Number.isSafeInteger(attachment.bytes) && attachment.bytes >= 0 ? total + attachment.bytes : NaN, 0);
+      if (!Number.isSafeInteger(pendingBytes)
+        || incoming.some(file => !Number.isSafeInteger(file.size) || file.size < 0)) {
+        note("Could not determine attachment sizes.", true);
+        return rejectBatch();
+      }
+      eligible = incoming.filter(file => {
+        if (file.size <= limits.max_file_bytes) return true;
+        note(file.name + ": attachment is larger than " + Math.floor(limits.max_file_bytes / 1048576) + " MB", true);
+        failed.add(file);
+        return false;
+      });
+      const additionalBytes = eligible.reduce((total, file) => total + file.size, 0);
+      if (eligible.length && (attachments.length + eligible.length > limits.max_count
+        || pendingBytes + additionalBytes > limits.max_total_bytes)) {
+        note("attachment budget exceeded: a message may contain at most " + limits.max_count
+          + " attachments and " + limits.max_total_bytes + " bytes total", true);
+        return rejectBatch();
+      }
+    }
+    const eligibleTransfers = transfers.filter(transfer => !failed.has(transfer.sourceFile));
+    for (const transfer of transfers) {
+      if (failed.has(transfer.sourceFile)) removeAttachmentTransfer(sid, transfer.id);
+    }
+    if (eligibleTransfers.length !== transfers.length && S.current === sid) renderChips();
+    if (!eligibleTransfers.length) return incoming;
     let options;
     try { options = await chooseAttachmentOptions(eligible); }
     catch (error) {
       const message = error.message || String(error);
-      for (const transfer of transfers) { transfer.waiting = false; transfer.error = message; }
+      for (const transfer of eligibleTransfers) { transfer.waiting = false; transfer.error = message; }
       note("Attachment review failed: " + message, true);
       if (S.current === sid) renderChips();
       return incoming;
     }
     if (!options) {
-      for (const transfer of transfers) {
+      for (const transfer of eligibleTransfers) {
         removeAttachmentTransfer(sid, transfer.id);
         if (transfer.previewUrl) URL.revokeObjectURL(transfer.previewUrl);
       }
@@ -12226,7 +12237,7 @@
     }
     for (let index = 0; index < eligible.length; index++) {
       const file = eligible[index];
-      const transfer = transfers[index];
+      const transfer = eligibleTransfers[index];
       transfer.waiting = false;
       let prepared = file;
       if (isImageAttachment(file) && !options.preserveOriginal) {
