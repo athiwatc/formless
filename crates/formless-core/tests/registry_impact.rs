@@ -262,7 +262,7 @@ async fn module_preview_finds_historical_tool_versions_and_is_read_only() {
     tool(
         &store,
         "wrapper_user",
-        "function run() { return modules.load( 'wrapper'); }",
+        "function run() { return modules.load('wrapper'); }",
     );
     tool(
         &store,

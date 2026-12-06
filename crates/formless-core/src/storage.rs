@@ -6357,8 +6357,17 @@ impl Store {
         if missing_current_version {
             return Err(rusqlite::Error::QueryReturnedNoRows.into());
         }
+        let lower = name.to_lowercase();
+        let patterns = ["requiremodule", "modules.load"]
+            .map(|function| ["\"", "'", "`"].map(|q| format!("{function}({q}{lower}{q}")));
         Ok(self
-            .lifecycle_module_dependency_versions(name)?
+            .scan_module_dependency_versions(|code| {
+                let code = code.to_lowercase();
+                patterns
+                    .iter()
+                    .flatten()
+                    .any(|pattern| code.contains(pattern))
+            })?
             .into_iter()
             .filter(|(_, _, version, current_version, retired)| {
                 version == current_version && !retired
@@ -6374,6 +6383,18 @@ impl Store {
         name: &str,
     ) -> Result<Vec<(String, String, i64, i64, bool)>> {
         let lower = name.to_lowercase();
+        self.scan_module_dependency_versions(|code| {
+            crate::tools::code_dependencies(code)
+                .1
+                .iter()
+                .any(|module| module.to_lowercase() == lower)
+        })
+    }
+
+    fn scan_module_dependency_versions(
+        &self,
+        references_module: impl Fn(&str) -> bool,
+    ) -> Result<Vec<(String, String, i64, i64, bool)>> {
         let mut stmt = self.ps(
             "SELECT t.id, t.name, v.version, t.current_version, t.retired, v.code
              FROM tools AS t
@@ -6397,12 +6418,7 @@ impl Store {
             ))
         })?;
         rows.filter_map(|row| match row {
-            Ok((id, tool, version, current_version, retired, code))
-                if crate::tools::code_dependencies(&code)
-                    .1
-                    .iter()
-                    .any(|module| module.to_lowercase() == lower) =>
-            {
+            Ok((id, tool, version, current_version, retired, code)) if references_module(&code) => {
                 Some(Ok((id, tool, version, current_version, retired)))
             }
             Ok(_) => None,
