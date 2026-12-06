@@ -18551,10 +18551,10 @@ impl Daemon {
                         &tools,
                         listing_only,
                     )?;
-                    if published.is_some() {
+                    if published.as_ref().is_some_and(|(_, synced)| *synced) {
                         self.mcp.set_error(name, None);
                     }
-                    Ok(published)
+                    Ok(published.map(|(disabled_tools, _)| disabled_tools))
                 },
             ) else {
                 return Ok(None);
@@ -18616,7 +18616,7 @@ impl Daemon {
         expected: &crate::config::McpServerCfg,
         tools: &[crate::mcp::McpTool],
         listing_only: bool,
-    ) -> Result<Option<Vec<String>>> {
+    ) -> Result<Option<(Vec<String>, bool)>> {
         let _config_edit = self.config_guard();
         let cfg = self.config()?;
         let Some(server) = cfg.mcp.servers.get(name).filter(|server| !server.disabled) else {
@@ -18634,10 +18634,11 @@ impl Daemon {
             .collect();
         self.mcp
             .with_config_synced(name, server, |restore_reconfigured| {
-                if !listing_only || restore_reconfigured {
+                let synced = !listing_only || restore_reconfigured;
+                if synced {
                     self.with_store(|store| crate::mcp::sync_registry(store, name, &enabled))?;
                 }
-                Ok(server.disabled_tools.clone())
+                Ok((server.disabled_tools.clone(), synced))
             })
     }
 

@@ -331,6 +331,8 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     assert_eq!(pending_count["reachable_via_find_tools"], true);
     assert_eq!(pending_count["tokens"], json!(expected_session_tokens));
     assert_eq!(pending_listing["enabled_tokens"], live["enabled_tokens"]);
+    let pending_status = daemon.handle(Request::ListMcpServers).await.unwrap();
+    assert_eq!(pending_status[0]["state"], "failed");
     let disabled = daemon
         .handle(Request::SetMcpToolEnabled {
             name: "private-server".into(),
