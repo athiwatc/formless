@@ -290,7 +290,9 @@ async fn candidate_request_with_oversized_recording_requires_an_independent_hold
             })
             .unwrap()
     };
-    let large = json!({"oversized_marker":"🚲".repeat(256 * 1024)}).to_string();
+    let secret = "fixtureOversizedTokenForRedaction";
+    let large = json!({"oversized_marker":format!("Bearer {secret} {}", "🚲".repeat(256 * 1024))})
+        .to_string();
     assert!(large.len() >= 1024 * 1024);
     let large_id = record(&large, "oversized_private_error");
     let db = rusqlite::Connection::open_with_flags(
@@ -298,14 +300,18 @@ async fn candidate_request_with_oversized_recording_requires_an_independent_hold
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
     )
     .unwrap();
-    let stored: String = db
+    let (stored_bytes, stored_prefix): (usize, String) = db
         .query_row(
-            "SELECT input FROM invocations WHERE id=?1",
+            "SELECT length(CAST(input AS BLOB)), substr(input,1,64) FROM invocations WHERE id=?1",
             [&large_id],
-            |row| row.get(0),
+            |row| Ok((row.get(0)?, row.get(1)?)),
         )
         .unwrap();
-    assert_eq!(stored, "[input omitted: over 256 KiB]");
+    assert_eq!(
+        stored_bytes,
+        large.len() - secret.len() + "[REDACTED]".len()
+    );
+    assert!(stored_prefix.starts_with(r#"{"oversized_marker":"Bearer [REDACTED] 🚲"#));
     drop(db);
 
     let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
@@ -362,6 +368,7 @@ async fn candidate_request_with_oversized_recording_requires_an_independent_hold
     assert!(prompt.contains("[REDACTED]") && !prompt.contains("fixtureTokenForRedaction"));
     assert!(!prompt.contains("oversized_marker"));
     assert!(!prompt.contains("🚲"));
+    assert!(!prompt.contains(secret));
     assert!(!prompt.contains("oversized_private_error"));
     let attempts = daemon
         .with_store(|st| st.list_attempts(&tool.id, 10))

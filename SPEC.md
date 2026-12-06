@@ -3321,10 +3321,8 @@ safety bounds are stated explicitly.
   four times that many recent records, then continue if the pool is short of
   distinct inputs. Stop at 8,192 terminal records or 32 MiB of additional input,
   with at most 256 KiB per raw input and an 8 MiB manifest. Invalid or oversized
-  inputs and samples outside the bounded pool are counted as exclusions and
-  never claimed as tested. New Invocation rows omit input text over 256 KiB
-  instead of storing an input excerpt; legacy oversized inputs remain
-  ineligible. The snapshot records source Invocation IDs, canonical input
+  inputs and samples outside the bounded pool are counted as exclusions and never claimed
+  as tested. The snapshot records source Invocation IDs, canonical input
   digests, selection bounds and partitions.
 - Group semantically identical JSON inputs before splitting, ignoring object
   key order and normalizing numbers as JavaScript receives them. Repeated
