@@ -7388,12 +7388,17 @@ impl Store {
     pub fn lifecycle_session_tools(
         &self,
     ) -> Result<Vec<(String, String, String, String, bool, bool)>> {
-        let mut stmt = self.ps("SELECT s.id, s.name, t.id, t.name,
-                    st.source!='unloaded',
-                    st.pinned_def IS NOT NULL OR st.source='pinned' OR t.user_pinned!=0
-             FROM session_tools st
-             JOIN sessions s ON s.id=st.session_id
-             JOIN tools t ON t.id=st.tool_id
+        let mut stmt = self.ps("WITH membership AS (
+                 SELECT session_id, tool_id FROM session_tools
+                 UNION SELECT session_id, tool_id FROM invocations WHERE session_id IS NOT NULL
+             )
+             SELECT s.id, s.name, t.id, t.name,
+                    COALESCE(st.source!='unloaded', 1),
+                    st.pinned_def IS NOT NULL OR COALESCE(st.source='pinned', 0) OR t.user_pinned!=0
+             FROM membership m
+             JOIN sessions s ON s.id=m.session_id
+             JOIN tools t ON t.id=m.tool_id
+             LEFT JOIN session_tools st ON st.session_id=m.session_id AND st.tool_id=m.tool_id
              WHERE s.deleted_at IS NULL
              ORDER BY s.name COLLATE NOCASE, s.id, t.name_lower")?;
         let rows = stmt.query_map([], |row| {
