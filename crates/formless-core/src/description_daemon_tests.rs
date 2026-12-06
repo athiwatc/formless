@@ -442,6 +442,44 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
     assert_eq!(tool_access("zz_hidden"), true);
     assert_eq!(tool_access("other"), false);
     assert_eq!(tool_access("count"), false);
+    *remote_name.locked() = "zz.hidden".into();
+    assert_eq!(
+        crate::mcp::registry_name("private-server", "zz.hidden"),
+        search_only_name
+    );
+    fail_list.store(true, Relaxed);
+    let failed_disable = daemon
+        .handle(Request::SetMcpToolEnabled {
+            name: "private-server".into(),
+            tool: "zz_hidden".into(),
+            enabled: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(failed_disable["sync_pending"], true);
+    fail_list.store(false, Relaxed);
+    let recovered = daemon
+        .handle(Request::ListMcpTools {
+            name: "private-server".into(),
+        })
+        .await
+        .unwrap();
+    let sibling = recovered["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "zz.hidden")
+        .unwrap();
+    assert_eq!(sibling["enabled"], true);
+    assert_eq!(sibling["reachable_via_find_tools"], true);
+    let (info, version) = daemon
+        .with_store(|st| Ok(st.get_tool_by_name(&search_only_name)?.unwrap()))
+        .unwrap();
+    assert!(!info.retired);
+    assert_eq!(
+        crate::mcp::server_tool_name(&version.code),
+        Some("zz.hidden")
+    );
     daemon.mcp.stop_all().await;
     drop(provider);
     drop(daemon);

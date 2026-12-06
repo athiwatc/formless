@@ -2284,22 +2284,42 @@ pub(crate) fn sync_registry_filter(
     let capability = format!("mcp:{server}");
     let caps = formless_runtime::Capabilities::parse(std::slice::from_ref(&capability))
         .map_err(|e| anyhow!(e))?;
-    for name in current.iter().filter(|name| !previous.contains(name)) {
-        if let Some((info, version)) = store.get_tool_by_name(&registry_name(server, name))? {
-            if !info.retired
-                && version.author == "mcp"
-                && version.capabilities.contains(&capability)
-                && server_tool_name(&version.code) == Some(name)
-            {
-                store.set_tool_retired(&info.id, true)?;
-            }
-        }
-    }
-    for tool in enabled_tools
+    let registry_key = |name: &str| registry_name(server, name).to_ascii_lowercase();
+    let changed_keys: std::collections::BTreeSet<_> = current
         .iter()
-        .filter(|tool| previous.contains(&tool.name))
-    {
-        sync_registry_tool(store, &registry_name(server, &tool.name), tool, &caps)?;
+        .filter(|name| !previous.contains(name))
+        .chain(previous.iter().filter(|name| !current.contains(name)))
+        .map(|name| registry_key(name))
+        .collect();
+    for key in changed_keys {
+        let candidate = match store.get_tool_by_name(&key)? {
+            Some((_, version))
+                if version.author != "mcp" || !version.capabilities.contains(&capability) =>
+            {
+                continue;
+            }
+            Some((info, version)) if !info.retired => {
+                let owner_disabled = server_tool_name(&version.code)
+                    .is_some_and(|owner| current.iter().any(|name| name == owner));
+                if !owner_disabled {
+                    continue;
+                }
+                let replacement = enabled_tools
+                    .iter()
+                    .rfind(|tool| registry_key(&tool.name) == key);
+                if replacement.is_none() {
+                    store.set_tool_retired(&info.id, true)?;
+                }
+                replacement
+            }
+            // An inactive entry is restored only by an explicit enable.
+            _ => enabled_tools
+                .iter()
+                .rfind(|tool| previous.contains(&tool.name) && registry_key(&tool.name) == key),
+        };
+        if let Some(tool) = candidate {
+            sync_registry_tool(store, &registry_name(server, &tool.name), tool, &caps)?;
+        }
     }
     Ok(())
 }
