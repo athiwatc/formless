@@ -23,6 +23,7 @@ async fn status_keeps_resources_and_uses_aggregate_counts() {
 
     let status = daemon.handle(Request::Status).await.unwrap();
     assert_eq!(status["sessions"], 1);
+    assert_eq!(status["attachment_limits"], json!(daemon.attachment_limits));
     assert_eq!(status["resources"]["artifacts_bytes"], 13);
     assert!(status["resources"]["uptime_secs"].is_u64());
     assert!(status["resources"]["client_queues"].is_array());
