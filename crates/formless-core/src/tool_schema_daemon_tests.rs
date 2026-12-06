@@ -275,6 +275,10 @@ async fn agent_retire_tool_previews_dependents_and_requires_confirmation() {
                 "fixture",
             )?;
             let session = st.create_session(None)?.id;
+            let unrelated = st
+                .create_session(Some("unrelated private fixture".into()))?
+                .id;
+            st.load_session_tools(&unrelated, std::slice::from_ref(&target.id), "found")?;
             st.load_session_tools(&session, &[target.id.clone(), caller.id], "found")?;
             let run = st.create_run(&session)?;
             Ok((session, run))
@@ -335,6 +339,10 @@ async fn agent_retire_tool_previews_dependents_and_requires_confirmation() {
         .to_string();
     assert_eq!(first_result["impact"]["dependents"][0]["name"], "caller");
     assert_eq!(first_result["impact"]["sessions"][0]["id"], session_id);
+    assert_eq!(
+        first_result["impact"]["sessions"].as_array().unwrap().len(),
+        1
+    );
     assert!(
         !daemon
             .with_store(|st| st.get_tool_by_name("target"))

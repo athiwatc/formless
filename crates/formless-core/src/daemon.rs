@@ -10870,6 +10870,10 @@ impl Daemon {
                                 ));
                             }
                         };
+                        let mut visible_impact = impact.clone();
+                        visible_impact
+                            .sessions
+                            .retain(|session| session.id == session_id);
                         let confirmation_token =
                             args["confirmation_token"].as_str().unwrap_or_default();
                         let acknowledged = args["confirm"] == true
@@ -10888,7 +10892,7 @@ impl Daemon {
                                 "requires_confirmation": true,
                                 "dependent_count": impact.dependents.len(),
                                 "confirmation_token": confirmation_token,
-                                "impact": impact
+                                "impact": visible_impact
                             })
                             .to_string();
                         }
@@ -10923,7 +10927,8 @@ impl Daemon {
                             )
                         });
                         self.broadcast(Event::ToolUpdated { tool: t });
-                        json!({"retired": name, "reason": reason, "impact": impact}).to_string()
+                        json!({"retired": name, "reason": reason, "impact": visible_impact})
+                            .to_string()
                     }
                     _ => call_failed(format!("error: no tool named '{name}'")),
                 }
