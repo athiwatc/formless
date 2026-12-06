@@ -210,6 +210,12 @@ fn known_word_kind(w: &str) -> Option<&'static str> {
 
 /// What kind of secret a single word is, if it is one.
 fn word_kind(w: &str) -> Option<&'static str> {
+    if w.strip_suffix(['.', ':', '!'])
+        .and_then(generic_sk_payload)
+        .is_some_and(looks_like_sk_name)
+    {
+        return None;
+    }
     known_word_kind(w)
         .or_else(|| looks_random(w.trim_end_matches(['.', ':'])).then_some("random-looking token"))
 }
@@ -371,6 +377,8 @@ mod tests {
     fn ordinary_sk_names_survive_scanning_in_text_and_url_paths() {
         for text in [
             "sk-learn",
+            "Use sk-projection-matrix.",
+            "For sk-vertex-shader-code: see the docs.",
             "Compile `sk-projection-matrix` with (sk-vertex-shader-code).",
             "https://example.test/assets/sk-projection-matrix/sk-vertex-shader-code",
         ] {
