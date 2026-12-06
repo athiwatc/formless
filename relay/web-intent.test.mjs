@@ -945,6 +945,51 @@ test('one oversized shared file does not block eligible files', async () => {
   assert.deepEqual(uploads, ['small.txt']);
   assert.deepEqual(Array.from(failed, file => file.name), ['large.txt']);
 });
+test('web image budgets account for optimized bytes and check originals separately', async () => {
+  for (const preserveOriginal of [false, true]) {
+    const uploads = [], decodes = [];
+    const c = setup(['attachFiles'], {
+      request: async () => ({
+        attachments: [{ bytes: 2 }],
+        attachment_limits: { max_count: 3, max_total_bytes: 6, max_file_bytes: 4 },
+      }),
+      chooseAttachmentOptions: async () => ({ preserveOriginal }),
+      prepareImageAttachment: async file => {
+        decodes.push(file.name);
+        return new File(['ok'], 'optimized.jpg', { type: 'image/jpeg' });
+      },
+      uploadFile: async (_session, file) => { uploads.push(file.name); return {}; },
+      refreshAttachmentInventory: async () => [],
+    });
+    const failed = await c.attachFiles([
+      new File(['12345'], 'camera.png', { type: 'image/png' }),
+      new File(['ok'], 'small.txt', { type: 'text/plain' }),
+    ]);
+    assert.deepEqual(decodes, preserveOriginal ? [] : ['camera.png']);
+    assert.deepEqual(uploads, preserveOriginal ? ['small.txt'] : ['optimized.jpg', 'small.txt']);
+    assert.deepEqual(Array.from(failed, file => file.name), preserveOriginal ? ['camera.png'] : []);
+  }
+});
+test('web preflight rejects an over-budget optimized batch before uploading any file', async () => {
+  const notes = [], uploads = [];
+  const c = setup(['attachFiles'], {
+    request: async () => ({
+      attachments: [{ bytes: 2 }],
+      attachment_limits: { max_count: 3, max_total_bytes: 6, max_file_bytes: 4 },
+    }),
+    prepareImageAttachment: async file => file,
+    uploadFile: async (_session, file) => { uploads.push(file.name); return {}; },
+    note: message => notes.push(message),
+  });
+  const files = [
+    new File(['ok'], 'small.txt', { type: 'text/plain' }),
+    new File(['jpg'], 'photo.jpg', { type: 'image/jpeg' }),
+  ];
+  const failed = await c.attachFiles(files);
+  assert.deepEqual(Array.from(failed, file => file.name), ['small.txt', 'photo.jpg']);
+  assert.deepEqual(uploads, []);
+  assert.deepEqual(notes, ['attachment budget exceeded: a message may contain at most 3 attachments and 6 bytes total']);
+});
 test('large inline image references show the daemon warning when attached by path', async () => {
   const warning = 'This image exceeds the 4-byte inline limit and will be sent as a reference, not inline.';
   const notes = [];
