@@ -13322,6 +13322,25 @@ fn paint_inline_images(app: &mut App, out: &mut impl Write, links_ready: bool) {
 }
 
 fn draw_app_frame(f: &mut Frame, app: &mut App) {
+    let stale_rollback_review = app.rollback_pick.as_ref().is_some_and(|pick| {
+        pick.armed_version.is_some_and(|armed| {
+            !app.tool_detail.as_ref().is_some_and(|detail| {
+                detail.tool.id == pick.tool_id
+                    && detail.tool.current_version != armed
+                    && detail
+                        .versions
+                        .get(pick.idx.min(detail.versions.len().saturating_sub(1)))
+                        .is_some_and(|version| version.version == armed)
+            })
+        })
+    });
+    if stale_rollback_review {
+        if let Some(pick) = app.rollback_pick.as_mut() {
+            pick.armed_version = None;
+        }
+        app.lifecycle_review = None;
+        app.cancel_pending_registry_impact();
+    }
     app.invalidate_rollback_viewport();
     app.click_targets.borrow_mut().clear();
     app.list_wheel_region.set(None);
@@ -13490,13 +13509,20 @@ fn draw_app_frame(f: &mut Frame, app: &mut App) {
         pager_view::draw(f, p, app.color);
     }
     external_editor_ui::draw_confirmation(f, app);
-    let lifecycle_review_visible = draw_lifecycle_impact_review(f, app);
+    let lifecycle_review_visible = modal.is_none()
+        && app.forecast.modal.is_none()
+        && !app.quit_confirm
+        && app.switcher.is_none()
+        && app.pager.is_none()
+        && draw_lifecycle_impact_review(f, app);
     // Dismissing a modal in an input burst must wait for an unobscured
     // frame before the list can receive wheel events.
     if app.list_wheel_blocked() {
         app.list_wheel_region.set(None);
     }
-    if let Some(target) = rollback.filter(|target| target.is_visible(f.buffer_mut())) {
+    if let Some(target) = rollback
+        .filter(|target| app.lifecycle_review.is_none() && target.is_visible(f.buffer_mut()))
+    {
         app.rollback_visible_version.set(Some(target.version));
     } else if lifecycle_review_visible {
         if let Some(version) = app
@@ -15219,7 +15245,7 @@ fn draw_lifecycle_impact_review(f: &mut Frame, app: &App) -> bool {
         return false;
     };
     let area = f.area();
-    if area.width == 0 || area.height == 0 {
+    if area.width < 28 || area.height < 8 {
         return false;
     }
     let width = area.width.saturating_sub(4).min(96).max(1);
@@ -28233,10 +28259,51 @@ mod tests {
         app
     }
 
+    fn lifecycle_test_transport(
+        app: &mut App,
+    ) -> (mpsc::Sender<ServerMessage>, mpsc::Receiver<String>) {
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        (reply, sent)
+    }
+
+    fn lifecycle_test_reply(
+        app: &mut App,
+        reply: &mpsc::Sender<ServerMessage>,
+        sent: &mpsc::Receiver<String>,
+        target: &str,
+        action: &str,
+    ) {
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let Request::PreviewRegistryImpact { id, .. } = request.request else {
+            panic!(
+                "expected lifecycle preview before mutation, got {:?}",
+                request.request
+            );
+        };
+        reply
+            .send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                error: None,
+                result: Some(serde_json::json!({
+                    "target":target, "action":action, "id":id, "name":"fixture",
+                    "dependents":[{"id":"caller", "name":"caller", "versions":[1], "paths":[],
+                        "derived_from":["code_reference"]}],
+                    "sessions":[], "recent_invocations":[], "store_namespaces":[]
+                })),
+            })
+            .unwrap();
+        app.drain_daemon();
+    }
+
     #[test]
     fn rollback_picker_chooses_any_version_and_confirms() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = rollback_test_app(3);
+        let (reply, sent) = lifecycle_test_transport(&mut app);
         app.key(key(KeyCode::Char('b')));
         assert_eq!(
             app.rollback_pick.as_ref().map(|p| p.idx),
@@ -28251,6 +28318,7 @@ mod tests {
         app.key(key(KeyCode::Up));
         let _ = render(&mut app, 100, 30);
         app.key(key(KeyCode::Enter));
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
         assert!(
             app.rollback_pick.as_ref().unwrap().armed_version == Some(1),
             "first Enter only arms"
@@ -28258,11 +28326,12 @@ mod tests {
         let _ = render(&mut app, 100, 30);
         app.key(key(KeyCode::Enter));
         assert!(app.rollback_pick.is_none());
-        assert!(
-            app.notes.last().unwrap().contains("back to v1"),
-            "{:?}",
-            app.notes
-        );
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
+        let mutation: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            mutation.request,
+            Request::RollbackTool { version: 1, .. }
+        ));
         // Any other key cancels.
         app.key(key(KeyCode::Char('b')));
         app.key(key(KeyCode::Char('x')));
@@ -28273,29 +28342,22 @@ mod tests {
     fn rollback_picker_keeps_the_confirmation_footer_after_resize() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = rollback_test_app(40);
+        let (reply, sent) = lifecycle_test_transport(&mut app);
         app.key(key(KeyCode::Char('b')));
         let normal = render(&mut app, 80, 20);
         assert!(normal.contains("› v39"), "{normal}");
         assert!(normal.contains("39/40"), "{normal}");
         assert!(normal.contains("Enter roll back · Esc cancel"), "{normal}");
         app.key(key(KeyCode::Enter));
-        for height in 4..=7 {
-            let compact = render(&mut app, 80, height);
-            assert!(compact.contains("› v39"), "{compact}");
-            assert!(
-                compact.contains("Enter again to confirm · Esc cancel"),
-                "{compact}"
-            );
-        }
-        let narrow = render(&mut app, 32, 5);
-        assert!(narrow.contains("Enter again"), "{narrow}");
-        let tiny = render(&mut app, 80, 3);
-        assert!(tiny.contains("Resize for rollback"), "{tiny}");
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
+        let compact = render(&mut app, 80, 7);
+        assert!(!compact.contains("Lifecycle impact review"), "{compact}");
+        app.key(key(KeyCode::Enter));
+        assert!(sent.try_recv().is_err(), "a hidden review cannot confirm");
+        let narrow = render(&mut app, 32, 10);
+        assert!(narrow.contains("Lifecycle impact review"), "{narrow}");
         let restored = render(&mut app, 80, 20);
-        assert!(
-            restored.contains("Enter again to confirm · Esc cancel"),
-            "{restored}"
-        );
+        assert!(restored.contains("press Enter again"), "{restored}");
     }
 
     #[test]
@@ -28319,39 +28381,42 @@ mod tests {
     fn rollback_picker_rearms_for_a_different_version_after_refresh() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = rollback_test_app(40);
+        let (reply, sent) = lifecycle_test_transport(&mut app);
         app.key(key(KeyCode::Char('b')));
         let _ = render(&mut app, 80, 20);
         app.key(key(KeyCode::Enter));
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
         assert_eq!(app.rollback_pick.as_ref().unwrap().armed_version, Some(39));
+
         app.tool_detail.as_mut().unwrap().versions.truncate(28);
         let changed = render(&mut app, 80, 20);
         assert!(changed.contains("› v28"), "{changed}");
-        assert!(
-            changed.contains("Enter roll back · Esc cancel"),
-            "{changed}"
-        );
+        assert!(!changed.contains("Lifecycle impact review"), "{changed}");
         app.key(key(KeyCode::Enter));
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
         assert_eq!(app.rollback_pick.as_ref().unwrap().armed_version, Some(28));
-        assert!(app.notes.last().unwrap().contains("press Enter again"));
+        assert!(render(&mut app, 80, 20).contains("back to v28"));
 
         app.tool_detail.as_mut().unwrap().versions.clear();
         let empty = render(&mut app, 80, 20);
         assert!(empty.contains("No versions · Esc cancel"), "{empty}");
         app.key(key(KeyCode::Enter));
         assert!(app.rollback_pick.is_none());
-        assert!(app.notes.last().unwrap().contains("press Enter again"));
+        assert!(sent.try_recv().is_err());
     }
 
     #[test]
     fn rollback_picker_only_accepts_enter_for_a_visible_version() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = rollback_test_app(40);
+        let (reply, sent) = lifecycle_test_transport(&mut app);
         app.key(key(KeyCode::Char('b')));
         app.key(key(KeyCode::Enter));
         assert_eq!(app.rollback_pick.as_ref().unwrap().armed_version, None);
 
         let _ = render(&mut app, 80, 20);
         app.key(key(KeyCode::Enter));
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
         let notes = app.notes.len();
         app.invalidate_rollback_viewport();
         app.key(key(KeyCode::Enter));
@@ -28361,34 +28426,37 @@ mod tests {
         assert_eq!(app.notes.len(), notes);
         assert_eq!(app.rollback_pick.as_ref().unwrap().armed_version, Some(39));
 
-        let restored = render(&mut app, 80, 4);
+        let restored = render(&mut app, 80, 20);
         assert!(
-            restored.contains("› v39") && restored.contains("Enter again to confirm"),
+            restored.contains("Lifecycle impact review") && restored.contains("back to v39"),
             "{restored}"
         );
         app.key(key(KeyCode::Enter));
         assert!(app.rollback_pick.is_none());
-        assert!(app
-            .notes
-            .last()
-            .unwrap()
-            .contains("rolled page_title back to v39"));
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
+        let mutation: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            mutation.request,
+            Request::RollbackTool { version: 39, .. }
+        ));
     }
 
     #[test]
     fn rollback_picker_waits_for_the_confirmation_frame_and_foreground() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = rollback_test_app(40);
+        let (reply, sent) = lifecycle_test_transport(&mut app);
         app.key(key(KeyCode::Char('b')));
         let _ = render(&mut app, 80, 20);
         app.key(key(KeyCode::Enter));
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
         let notes = app.notes.len();
         app.key(key(KeyCode::Enter));
         assert_eq!(app.notes.len(), notes);
         assert_eq!(app.rollback_pick.as_ref().unwrap().armed_version, Some(39));
 
         let confirmed = render(&mut app, 80, 20);
-        assert!(confirmed.contains("Enter again to confirm"), "{confirmed}");
+        assert!(confirmed.contains("press Enter again"), "{confirmed}");
         app.on_event(Event::PromotionApprovalRequested {
             promotion_id: "background-approval".into(),
             tool_name: "fixture".into(),
@@ -28397,7 +28465,7 @@ mod tests {
             memory_mb: 64,
         });
         let obscured = render(&mut app, 80, 20);
-        assert!(!obscured.contains("Enter again to confirm"), "{obscured}");
+        assert!(!obscured.contains("Lifecycle impact review"), "{obscured}");
         let notes = app.notes.len();
         app.key(key(KeyCode::Enter));
         assert_eq!(app.notes.len(), notes);
@@ -28407,14 +28475,15 @@ mod tests {
             promotion_id: "background-approval".into(),
         });
         let restored = render(&mut app, 80, 20);
-        assert!(restored.contains("Enter again to confirm"), "{restored}");
+        assert!(restored.contains("press Enter again"), "{restored}");
         app.key(key(KeyCode::Enter));
         assert!(app.rollback_pick.is_none());
-        assert!(app
-            .notes
-            .last()
-            .unwrap()
-            .contains("rolled page_title back to v39"));
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "rollback");
+        let mutation: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            mutation.request,
+            Request::RollbackTool { version: 39, .. }
+        ));
     }
 
     #[test]
@@ -30266,15 +30335,19 @@ mod tests {
         assert!(screen.contains("module text_utils"), "{screen}");
         assert!(screen.contains("used by   shout"), "{screen}");
         assert!(screen.contains("module.exports = 2;"), "{screen}");
-        // Deleting a module others load takes a second command.
+        // Deleting a module others load takes a second command after reviewing impact.
+        let (reply, sent) = lifecycle_test_transport(&mut app);
         app.slash("module text_utils delete");
+        lifecycle_test_reply(&mut app, &reply, &sent, "module", "delete");
         assert!(app
             .notes
             .last()
             .unwrap()
             .contains("Repeat /module text_utils delete"));
         app.slash("module text_utils delete");
-        assert_eq!(app.notes.last().unwrap(), "Deleted module text_utils.");
+        lifecycle_test_reply(&mut app, &reply, &sent, "module", "delete");
+        let mutation: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(mutation.request, Request::DeleteModule { id } if id == "m1"));
         app.slash("module text_utils edit");
         let ed = app.editor.as_ref().expect("module editor");
         assert_eq!(ed.mode, EditMode::Module);
