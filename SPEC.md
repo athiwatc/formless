@@ -2781,9 +2781,10 @@ None ship by default (principle 1).
   the live definition so disabled or not-yet-registered Tools retain a useful
   estimate. Membership comes from the registry, so live metadata changed
   since the last sync does not change what a Session lists. `enabled_tokens`
-  sums only enabled definitions in a fresh Session prefix;
-  `find_tools_tokens` sums enabled Tools reachable through `find_tools` but
-  omitted from that prefix. CLI `formless mcp tools NAME`, TUI
+  sums definitions in a fresh Session prefix;
+  `find_tools_tokens` sums Tools reachable through `find_tools` but omitted
+  from that prefix. Membership and costs reflect the registry even if a
+  saved enable/disable preference is pending sync. CLI `formless mcp tools NAME`, TUI
   `/mcp tools NAME`, and the web Tools dialog show these distinctions.
 - **Turning tools off.** `SetMcpToolEnabled {name, tool, enabled}` edits
   `disabled_tools` and re-syncs the server, retiring (or restoring) the

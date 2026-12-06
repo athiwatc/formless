@@ -8853,12 +8853,11 @@
   }
   function mcpToolAccessLabel(tool) {
     if (typeof tool.enabled !== "boolean") return "unknown";
-    if (!tool.enabled) return "off";
     if (typeof tool.listed_in_new_session_prefix !== "boolean"
       || typeof tool.reachable_via_find_tools !== "boolean") return "unknown";
     if (tool.listed_in_new_session_prefix) return "fresh Session";
     if (tool.reachable_via_find_tools) return "find_tools";
-    return "unavailable";
+    return tool.enabled ? "unavailable" : "off";
   }
   function mcpToolListingReported(listing) {
     return Number.isFinite(listing.enabled_tokens)

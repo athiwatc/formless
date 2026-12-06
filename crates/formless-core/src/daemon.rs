@@ -5470,8 +5470,8 @@ impl Daemon {
                         "description": description.text,
                         "description_review": description,
                         "enabled": enabled,
-                        "listed_in_new_session_prefix": enabled && listed_names.contains(canonical_name),
-                        "reachable_via_find_tools": enabled && findable_names.contains(canonical_name),
+                        "listed_in_new_session_prefix": listed_names.contains(canonical_name),
+                        "reachable_via_find_tools": findable_names.contains(canonical_name),
                         "tokens": crate::storage::estimate_tokens(&definition.to_string()),
                     }));
                 }
@@ -5493,8 +5493,8 @@ impl Daemon {
                         "description": description.text,
                         "description_review": description,
                         "enabled": enabled,
-                        "listed_in_new_session_prefix": enabled && listed_names.contains(&info.name),
-                        "reachable_via_find_tools": enabled && findable_names.contains(&info.name),
+                        "listed_in_new_session_prefix": listed_names.contains(&info.name),
+                        "reachable_via_find_tools": findable_names.contains(&info.name),
                         "tokens": crate::storage::estimate_tokens(&definition.to_string()),
                     }));
                 }

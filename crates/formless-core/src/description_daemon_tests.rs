@@ -36,13 +36,18 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         Arc::new(StdMutex::new("Returns a private inventory count".into()));
     let remote_name: Arc<StdMutex<String>> = Arc::new(StdMutex::new("count".into()));
     let missing_tool: Arc<StdMutex<Option<String>>> = Arc::new(StdMutex::new(None));
+    let fail_list = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    use std::sync::atomic::Ordering::Relaxed;
     let model_requests: Arc<StdMutex<Vec<Value>>> = Arc::default();
     let app=axum::Router::new()
-        .route("/mcp",axum::routing::post({let remote=remote.clone();let remote_name=remote_name.clone();let missing_tool=missing_tool.clone();move |axum::Json(request):axum::Json<Value>|{let remote=remote.clone();let remote_name=remote_name.clone();let missing_tool=missing_tool.clone();async move {
+        .route("/mcp",axum::routing::post({let remote=remote.clone();let remote_name=remote_name.clone();let missing_tool=missing_tool.clone();let fail_list=fail_list.clone();move |axum::Json(request):axum::Json<Value>|{let remote=remote.clone();let remote_name=remote_name.clone();let missing_tool=missing_tool.clone();let fail_list=fail_list.clone();async move {
             if request["id"].is_null(){return axum::http::StatusCode::ACCEPTED.into_response();}
             let result=match request["method"].as_str().unwrap_or_default(){
                 "initialize"=>json!({"protocolVersion":request["params"]["protocolVersion"],"capabilities":{"tools":{}},"serverInfo":{"name":"private fixture","version":"1"}}),
                 "tools/list"=>{
+                    if fail_list.load(Relaxed) {
+                        return axum::Json(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32603,"message":"fixture listing unavailable"}})).into_response();
+                    }
                     let tools=vec![
                     json!({"name":remote_name.locked().clone(),"description":remote.locked().clone(),"inputSchema":{"type":"object"}}),
                     json!({"name":"other","description":"Another private fixture tool","inputSchema":{"type":"object"}}),
@@ -297,6 +302,35 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         .find(|definition| definition["function"]["name"] == name)
         .unwrap();
     let expected_session_tokens = crate::storage::estimate_tokens(&count_definition.to_string());
+    fail_list.store(true, Relaxed);
+    let failed_disable = daemon
+        .handle(Request::SetMcpToolEnabled {
+            name: "private-server".into(),
+            tool: "count".into(),
+            enabled: false,
+        })
+        .await
+        .unwrap();
+    assert_eq!(failed_disable["sync_pending"], true);
+    assert_eq!(failed_disable["affected_sessions"][0]["id"], session);
+    fail_list.store(false, Relaxed);
+    let pending_listing = daemon
+        .handle(Request::ListMcpTools {
+            name: "private-server".into(),
+        })
+        .await
+        .unwrap();
+    let pending_count = pending_listing["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|tool| tool["name"] == "count")
+        .unwrap();
+    assert_eq!(pending_count["enabled"], false, "preference was saved");
+    assert_eq!(pending_count["listed_in_new_session_prefix"], true);
+    assert_eq!(pending_count["reachable_via_find_tools"], true);
+    assert_eq!(pending_count["tokens"], json!(expected_session_tokens));
+    assert_eq!(pending_listing["enabled_tokens"], live["enabled_tokens"]);
     let disabled = daemon
         .handle(Request::SetMcpToolEnabled {
             name: "private-server".into(),

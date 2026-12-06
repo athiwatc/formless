@@ -15202,16 +15202,14 @@ fn mcp_tool_access_label(tool: &serde_json::Value) -> &'static str {
     let Some(enabled) = tool["enabled"].as_bool() else {
         return "unknown";
     };
-    if !enabled {
-        return "off";
-    }
     match (
         tool["listed_in_new_session_prefix"].as_bool(),
         tool["reachable_via_find_tools"].as_bool(),
     ) {
         (Some(true), _) => "fresh Session",
         (Some(false), Some(true)) => "find_tools",
-        (Some(false), Some(false)) => "unavailable",
+        (Some(false), Some(false)) if enabled => "unavailable",
+        (Some(false), Some(false)) => "off",
         _ => "unknown",
     }
 }
