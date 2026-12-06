@@ -2350,7 +2350,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
         } else {
             None
         };
-        use std::io::{IsTerminal, Read};
+        use std::io::{BufRead, IsTerminal, Read};
         let stdin = std::io::stdin();
         let schema_stdin = pipeline.schema.as_deref() == Some(std::path::Path::new("-"));
         let task_stdin = task.as_str() == "-";
@@ -2359,7 +2359,11 @@ fn run_cli(mut cli: Cli) -> Result<()> {
         }
         let (limits, current_count, current_bytes) = if attachment_budget_negotiation_required(
             attach.len(),
-            stdin.is_terminal(),
+            stdin.is_terminal()
+                || (attach.is_empty()
+                    && !task_stdin
+                    && !schema_stdin
+                    && stdin.lock().fill_buf()?.is_empty()),
             task_stdin,
             schema_stdin,
         ) {
@@ -2872,7 +2876,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             } else {
                 session
             };
-            use std::io::{IsTerminal, Read};
+            use std::io::{BufRead, IsTerminal, Read};
             let stdin = std::io::stdin();
             let schema_stdin = pipeline.schema.as_deref() == Some(std::path::Path::new("-"));
             let task_stdin = task.as_str() == "-";
@@ -2881,7 +2885,11 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             }
             let (limits, current_count, current_bytes) = if attachment_budget_negotiation_required(
                 attach.len(),
-                stdin.is_terminal(),
+                stdin.is_terminal()
+                    || (attach.is_empty()
+                        && !task_stdin
+                        && !schema_stdin
+                        && stdin.lock().fill_buf()?.is_empty()),
                 task_stdin,
                 schema_stdin,
             ) {
@@ -5164,7 +5172,7 @@ fn preflight_attachment_metadata(
 }
 
 fn read_piped_attachment<R: std::io::Read>(
-    reader: R,
+    mut reader: R,
     limits: formless_protocol::AttachmentLimits,
     current_count: usize,
     current_bytes: u64,
@@ -5187,11 +5195,28 @@ fn read_piped_attachment<R: std::io::Read>(
         0
     };
     let mut bytes = Vec::new();
-    reader
+    (&mut reader)
         .take(allowed.saturating_add(1))
         .read_to_end(&mut bytes)
         .map_err(|error| format!("could not read piped Run input: {error}"))?;
     if bytes.len() as u64 > allowed {
+        // A blank stream isn't an attachment. If the part we retained is
+        // blank, check the rest using fixed space and the normal input cap.
+        if allowed < limits.max_file_bytes && bytes.iter().all(u8::is_ascii_whitespace) {
+            let mut scratch = [0; 4096];
+            let mut rest = reader.take(limits.max_file_bytes - allowed);
+            while rest.limit() > 0 {
+                let len = rest
+                    .read(&mut scratch)
+                    .map_err(|error| format!("could not read piped Run input: {error}"))?;
+                if len == 0 {
+                    return Ok(Vec::new());
+                }
+                if !scratch[..len].iter().all(u8::is_ascii_whitespace) {
+                    break;
+                }
+            }
+        }
         return Err(if !count_room || allowed < limits.max_file_bytes {
             limits.budget_error()
         } else {
@@ -11772,6 +11797,41 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
             .unwrap_err()
             .contains("no role 'nope'"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn whitespace_piped_input_at_full_attachment_count_is_discarded() {
+        let limits = formless_protocol::AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 6,
+            max_file_bytes: 4,
+            inline_image_bytes: 1,
+        };
+        let whitespace = read_piped_attachment(
+            std::io::Cursor::new(b"\n"),
+            limits,
+            limits.max_count,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            run_input("keep this task".into(), Some(whitespace)).unwrap(),
+            ("keep this task".to_string(), None)
+        );
+        assert_eq!(
+            read_piped_attachment(
+                std::io::Cursor::new(b"\nnonempty"),
+                limits,
+                limits.max_count,
+                0,
+                0,
+                0,
+            )
+            .unwrap_err(),
+            limits.budget_error()
+        );
     }
 
     #[test]
