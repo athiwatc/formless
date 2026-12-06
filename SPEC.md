@@ -1314,6 +1314,16 @@ pasting paths.
   files retain credential classification. This convention does not certify their contents;
   credential ancestors, resolved secret targets, protected profile/key sources
   and configured sensitive-path rules still take precedence.
+- **Message budgets and references.** The daemon advertises its attachment
+  limits in Status, pending-attachment inventories, and upload replies. Defaults
+  are 10 attachments per message, 50 MiB combined source bytes, 20 MiB per file,
+  and an 8 MiB inline raster-image threshold. Held attachments and active upload
+  reservations count toward the message budget. Clients check daemon-reported
+  limits before reading whole files; the daemon also enforces the same limits
+  when accepting each attachment. A count or combined-size violation uses the
+  same error everywhere: `attachment budget exceeded: a message may contain at most {count} attachments and {bytes} bytes total`.
+  Raster images above the inline threshold are retained as references and
+  identified with an attach-time warning.
 - **Image capability guess.** `provider.model_meta[model].vision` overrides
   `provider.vision`; if both are unset, image-part preparation and the TUI
   attachment warning share the model-name heuristic.
@@ -3829,6 +3839,14 @@ such as `read_file`, `read_text_file` and `file_read`.
    timeout, in-memory temp tables, a 32 MiB page cache, a 256 MiB read map
    and a 64 MiB WAL cap. A statement cache keeps the few dozen statements the
    loop re-runs from being re-parsed, and `PRAGMA optimize` runs on close.
+ - **Idle database maintenance.** Hourly, the daemon passively checkpoints
+   the WAL without waiting for readers. It runs `PRAGMA optimize` and truncates
+   the WAL only when no Run, Invocation or pending handle is active and no
+   daemon reader connection is in use. The checkpoint, optimize and statistics
+   phase uses a zero busy timeout, then restores the ordinary connection timeout.
+   SQLite busy/locked results skip the remaining best-effort maintenance; they
+   are logged, not returned to clients. The maintenance log reports checkpointed
+   WAL bytes, freelist pages and cache counts.
  - **The Sessions list is one scan:** `sessions.message_count`, `preview` and
    `last_run_status` are columns kept true by triggers on `messages` and
    `runs` (schema v39, backfilled from the rows that existed) instead of
@@ -6578,6 +6596,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `daemon.delete_undo_secs` | 30 | Undo window for Session deletes (§5.1) |
 | `daemon.backups_keep` | 7 | Daily database backups kept in `<data>/backups` (`formless backup` / `restore`); 0 = no automatic backups (§9.6) |
 | `daemon.backup_restore_drill` | false | After a daily backup, rehearse restoration in a private throwaway profile and read its Sessions with an offline daemon; never start providers, MCP, hooks or jobs (§9.6) |
+| `daemon.context_cache_entries` / `file_index_cache_entries` | 32 / 8 | LRU caps for cached Session provider contexts and @-mention file indexes; 0 disables that cache |
 | `artifacts.max_total_mb` / `max_age_days` | 1024 / 30 | Artifact retention (§9.6); 0 disables a limit. Attachments count too: a removed one shows as expired in its message (§5.6) |
 | `run_files.max_files_per_run` / `max_bytes_per_run` | 128 / 16777216 | Recovery admission caps per Run, counting original bytes plus descriptor metadata; overflow keeps paths with a reason; 0 keeps no new recovery payload (§5.7) |
 | `run_files.keep_runs_per_session` / `max_age_days` / `max_total_mb` | 10 / 30 / 256 | Recovery retention per Session, age and profile MiB; 0 expires eligible payload, active/latest Runs remain protected, expired paths stay listed (§5.7) |
