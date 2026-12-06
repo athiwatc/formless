@@ -16,10 +16,17 @@ function fixture() {
     act: async req => { calls.push(JSON.parse(JSON.stringify(req))); return { applies: req.key === 'tui.on_start' ? 'on_tui_start' : 'now' }; },
     note: text => notes.push(text), toast: text => errors.push(text), refreshSettings: () => {},
   });
-  vm.runInContext(['settingsRows', 'settingDisplay', 'parseSettingInput', 'namingDownloadInfo', 'settingChoiceValues', 'editSetting', 'editMemory'].map(fn).join('\n'), c);
+  vm.runInContext(['settingsRows', 'settingDisplay', 'parseSettingInput', 'namingDownloadInfo', 'settingChoiceValues', 'editSetting', 'editMemory', 'mcpLoginVisible'].map(fn).join('\n'), c);
   return c;
 }
 const plain = value => JSON.parse(JSON.stringify(value));
+
+test('MCP Login is offered only for HTTP servers needing authorization', () => {
+  const c = fixture();
+  assert.equal(c.mcpLoginVisible({ transport: 'http', state: 'auth needed' }), true);
+  assert.equal(c.mcpLoginVisible({ transport: 'stdio', state: 'auth needed' }), false);
+  assert.equal(c.mcpLoginVisible({ transport: 'http', state: 'failed' }), false);
+});
 
 test('documented values generate all rows and kinds without a hardcoded key list', () => {
   const c = fixture();
