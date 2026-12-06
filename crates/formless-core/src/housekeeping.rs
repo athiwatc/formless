@@ -282,6 +282,15 @@ fn usage_report(
     let (artifact_count, artifact_bytes) = crate::artifacts::usage(store)?;
     let inside = store.content_bytes()?;
     let snapshots = store.run_file_usage()?;
+    let routing = &inside["routing"];
+    let routing_calls = routing["calls"]["rows"].as_u64().unwrap_or(0);
+    let routing_tasks = routing["tasks"]["rows"].as_u64().unwrap_or(0);
+    let routing_links = routing["links"]["rows"].as_u64().unwrap_or(0);
+    let routing_payload_bytes = routing["calls"]["payload_bytes"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(routing["tasks"]["payload_bytes"].as_u64().unwrap_or(0));
+    let routing_link_id_bytes = routing["links"]["id_bytes"].as_u64().unwrap_or(0);
     let oversized_mcp_logs = crate::mcp_log::over_limit(paths);
     let log_detail = if oversized_mcp_logs == 0 {
         "daemon and MCP server logs".to_owned()
@@ -299,6 +308,7 @@ fn usage_report(
         json!({"kind": "invocation logs", "bytes": inside["invocations"], "detail": "Tool inputs and outputs, inside the database", "inside_db": true}),
         json!({"kind": "tool versions", "bytes": inside["tool_versions"], "detail": "every version's code, inside the database", "inside_db": true}),
         json!({"kind": "file snapshots", "bytes": snapshots.retained_bytes.saturating_add(snapshots.after_state_bytes), "rows": snapshots.rows, "retained_files": snapshots.retained_files, "before_bytes": snapshots.before_bytes, "metadata_bytes": snapshots.metadata_bytes, "after_state_bytes": snapshots.after_state_bytes, "detail": format!("{} recorded paths, {} retained snapshots, inside the database", snapshots.rows, snapshots.retained_files), "inside_db": true}),
+        json!({"kind": "routing receipts", "bytes": routing_payload_bytes.saturating_add(routing_link_id_bytes), "calls": routing_calls, "tasks": routing_tasks, "links": routing_links, "payload_bytes": routing_payload_bytes, "link_id_bytes": routing_link_id_bytes, "detail": format!("{routing_calls} calls, {routing_tasks} tasks, {routing_links} links; UTF-8 payload and link-ID bytes are logical only, excluding indexes and SQLite page overhead"), "inside_db": true}),
         json!({"kind": "artifacts", "bytes": artifact_bytes, "detail": format!("{artifact_count} stored outputs")}),
         json!({"kind": "logs", "bytes": crate::logs::log_usage(paths) + disk.mcp_logs, "detail": log_detail, "oversized_mcp_logs": oversized_mcp_logs}),
         json!({"kind": "skills", "bytes": disk.skills, "detail": "installed skill files"}),
@@ -312,7 +322,15 @@ fn usage_report(
 
 /// What `gc` would free (dry run) or freed: one row per kind.
 pub fn gc(paths: &Paths, store: &Store, cfg: &Config, dry_run: bool) -> Result<Value> {
-    gc_inner(paths, store, cfg, dry_run, true).map(|(report, _)| report)
+    gc_inner(
+        paths,
+        store,
+        cfg,
+        dry_run,
+        true,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .map(|(report, _)| report)
 }
 
 pub(crate) fn gc_deferred_vacuum(
@@ -321,7 +339,25 @@ pub(crate) fn gc_deferred_vacuum(
     cfg: &Config,
     dry_run: bool,
 ) -> Result<(Value, bool)> {
-    gc_inner(paths, store, cfg, dry_run, false)
+    gc_inner(
+        paths,
+        store,
+        cfg,
+        dry_run,
+        false,
+        chrono::Utc::now().timestamp_millis(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn gc_at(
+    paths: &Paths,
+    store: &Store,
+    cfg: &Config,
+    dry_run: bool,
+    now_ms: i64,
+) -> Result<Value> {
+    gc_inner(paths, store, cfg, dry_run, true, now_ms).map(|(report, _)| report)
 }
 
 fn gc_inner(
@@ -330,6 +366,7 @@ fn gc_inner(
     cfg: &Config,
     dry_run: bool,
     vacuum_here: bool,
+    now_ms: i64,
 ) -> Result<(Value, bool)> {
     let free = store.free_bytes()?;
     let mut rows = Vec::new();
@@ -356,6 +393,12 @@ fn gc_inner(
         "bytes": snapshots.bytes, "pinned_bytes": snapshots.pinned_bytes,
         "remaining_bytes": snapshots.remaining_bytes, "over_budget_bytes": snapshots.over_budget_bytes,
         "detail": format!("keep {} Runs per Session, {} days, {} MiB (run_files.*); active/latest Runs protected; expired paths remain listed", cfg.run_files.keep_runs_per_session, cfg.run_files.max_age_days, cfg.run_files.max_total_mb)}));
+    let routing = store.routing_receipt_gc(cfg, now_ms, dry_run)?;
+    rows.push(json!({"kind": "routing receipts", "items": routing.items(), "bytes": 0,
+        "calls": routing.calls, "tasks": routing.tasks, "links": routing.links,
+        "fully_orphaned_links": routing.fully_orphaned_links,
+        "logical_bytes": routing.logical_bytes(),
+        "detail": format!("{} calls, {} tasks, {} links ({} fully orphaned); per-provider opt-in via provider.routing_retention_days, effective horizon max(retention, routing_window_days); fully orphaned links are removed only with retention enabled, unresolved one-ended links are preserved unless their persisted task expires; {} logical bytes are not immediate database-file shrinkage", routing.calls, routing.tasks, routing.links, routing.fully_orphaned_links, routing.logical_bytes())}));
     // MCP logs cut to their last part.
     let (n, bytes) = crate::mcp_log::compact_logs(paths, crate::mcp_log::KEEP_BYTES, dry_run)?;
     rows.push(json!({"kind": "MCP logs", "items": n, "bytes": bytes,
@@ -1955,6 +1998,7 @@ mod tests {
                     {"kind": "invocation logs", "bytes": 5, "detail": "Tool inputs and outputs, inside the database", "inside_db": true},
                     {"kind": "tool versions", "bytes": tool_code.len() + 4, "detail": "every version's code, inside the database", "inside_db": true},
                     {"kind": "file snapshots", "bytes": 6 + 2 + after_state.len(), "rows": 1, "retained_files": 1, "before_bytes": 6, "metadata_bytes": 2, "after_state_bytes": after_state.len(), "detail": "1 recorded paths, 1 retained snapshots, inside the database", "inside_db": true},
+                    {"kind": "routing receipts", "bytes": 0, "calls": 0, "tasks": 0, "links": 0, "payload_bytes": 0, "link_id_bytes": 0, "detail": "0 calls, 0 tasks, 0 links; UTF-8 payload and link-ID bytes are logical only, excluding indexes and SQLite page overhead", "inside_db": true},
                     {"kind": "artifacts", "bytes": 11, "detail": "1 stored outputs"},
                     {"kind": "logs", "bytes": 2 + 3 + 5 + expected.mcp_logs, "detail": "daemon and MCP server logs", "oversized_mcp_logs": 0},
                     {"kind": "skills", "bytes": expected.skills, "detail": "installed skill files"},

@@ -643,6 +643,56 @@ fn tool_definitions_exclude_tools_without_a_current_version() {
 }
 
 #[test]
+fn current_tools_skip_tools_with_a_missing_current_version() {
+    let db = temp_db("current-tools-missing-version");
+    let store = Store::open(&db).unwrap();
+    let caps = formless_runtime::Capabilities::parse(&[]).unwrap();
+    let (valid, _) = store
+        .create_tool_version(
+            "valid_current_tools_fixture",
+            "valid current Tools fixture",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){}",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let (dangling, _) = store
+        .create_tool_version(
+            "dangling_current_tools_fixture",
+            "dangling current Tools fixture",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){}",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    drop(store);
+
+    let connection = Connection::open(&db).unwrap();
+    connection
+        .execute(
+            "UPDATE tools SET current_version=0 WHERE id=?1",
+            params![&dangling.id],
+        )
+        .unwrap();
+    drop(connection);
+
+    let store = Store::open(&db).unwrap();
+    assert!(store.get_tool_current(&dangling.id).unwrap().is_none());
+    assert!(store.set_approval(&dangling.id, &caps, 64).is_err());
+    let current = store.current_tools().unwrap();
+    assert!(current.iter().any(|(tool, _)| tool.id == valid.id));
+    assert!(!current.iter().any(|(tool, _)| tool.id == dangling.id));
+    drop(store);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn windowed_successes_ignores_retired_and_attention_tools() {
     let db = temp_db("windowed-eligible-tools");
     let store = Store::open(&db).unwrap();

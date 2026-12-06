@@ -20,6 +20,7 @@ mod cli_run_memories;
 mod cli_run_report;
 #[cfg(test)]
 mod cli_runs_filter_tests;
+mod cli_session_import;
 mod cli_session_lookup;
 mod cli_session_org;
 mod cli_session_report;
@@ -45,6 +46,7 @@ mod update_http;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use formless_core::capability::cap_family;
 use formless_core::daemon::{daemon_reachable, Daemon};
 use formless_core::provider::probe_blocking;
 use formless_core::{Config, Paths};
@@ -335,8 +337,10 @@ enum Cmd {
         #[command(subcommand)]
         action: PricesAction,
     },
-    /// List or remove profiles (isolated data dirs made with --profile)
-    #[command(after_help = "Examples:\n  formless profiles list\n  formless profiles list --json")]
+    /// List, clone, rename or remove isolated profiles
+    #[command(
+        after_help = "Examples:\n  formless profiles list\n  formless profiles clone default scratch\n  formless profiles rename work2 work\n  formless profiles list --json"
+    )]
     Profiles {
         #[command(subcommand)]
         action: ProfilesAction,
@@ -1517,11 +1521,6 @@ enum ApprovalsAction {
     },
 }
 
-/// A Capability's family: "fs" for fs:read:/x, "net" for net:host.
-fn cap_family(cap: &str) -> &str {
-    cap.split(':').next().unwrap_or(cap)
-}
-
 fn approvals_cmd(paths: &Paths, action: ApprovalsAction) -> Result<()> {
     let action = match action {
         ApprovalsAction::Pending { json } => return cli_attach::pending(paths, json),
@@ -1744,6 +1743,30 @@ enum ProfilesAction {
         #[arg(long)]
         json: bool,
     },
+    /// Copy a profile into a new isolated profile
+    Clone {
+        /// Name of the profile to copy
+        #[arg(value_parser = parse_profile_name)]
+        source: String,
+        /// Name for the new profile
+        #[arg(value_parser = parse_profile_name)]
+        destination: String,
+        /// Copy configuration only, without profile data
+        #[arg(long, conflicts_with = "without_sessions")]
+        config_only: bool,
+        /// Copy profile data but omit Sessions
+        #[arg(long)]
+        without_sessions: bool,
+    },
+    /// Move a stopped profile to a new name
+    Rename {
+        /// Current profile name
+        #[arg(value_parser = parse_profile_name)]
+        old: String,
+        /// New profile name
+        #[arg(value_parser = parse_profile_name)]
+        new: String,
+    },
     /// Delete a profile's data, config and stored secrets
     Rm {
         /// Name of the non-default profile to remove
@@ -1753,6 +1776,79 @@ enum ProfilesAction {
         #[arg(long, visible_alias = "yes")]
         force: bool,
     },
+}
+
+fn profile_owned_path_bytes(path: &std::path::Path, excluded_profiles: &[String]) -> u64 {
+    if excluded_profiles.is_empty() {
+        return formless_core::housekeeping::path_bytes(path);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => std::fs::read_dir(path)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        let excluded = entry.file_name().to_str().is_some_and(|name| {
+                            excluded_profiles.iter().any(|profile| profile == name)
+                        });
+                        !excluded || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    })
+                    .map(|entry| formless_core::housekeeping::path_bytes(&entry.path()))
+                    .sum()
+            })
+            .unwrap_or(0),
+        _ => formless_core::housekeeping::path_bytes(path),
+    }
+}
+
+fn profile_size_bytes(paths: &Paths) -> u64 {
+    let excluded_profiles = if paths.profile == "default" {
+        let mut excluded = vec!["profiles".to_owned()];
+        excluded.extend(
+            paths
+                .list_profiles()
+                .into_iter()
+                .filter(|profile| profile.profile != "default")
+                .map(|profile| profile.profile),
+        );
+        excluded
+    } else {
+        Vec::new()
+    };
+    let data = profile_owned_path_bytes(&paths.data_dir, &excluded_profiles);
+    if paths.data_dir == paths.config_dir {
+        data
+    } else {
+        data.saturating_add(profile_owned_path_bytes(
+            &paths.config_dir,
+            &excluded_profiles,
+        ))
+    }
+}
+
+fn profile_list_row(paths: &Paths, current_profile: &str) -> Value {
+    let last_used = std::fs::metadata(paths.db_file())
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .map(|modified| {
+            chrono::DateTime::<chrono::Local>::from(modified)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        });
+    serde_json::json!({
+        "name": paths.profile,
+        "current": paths.profile == current_profile,
+        "daemon_running": daemon_reachable(paths),
+        "backup_bytes": formless_core::backup_verification::copies(paths)
+            .iter()
+            .map(|file| formless_core::housekeeping::path_bytes(file))
+            .sum::<u64>(),
+        "size_bytes": profile_size_bytes(paths),
+        "backups": formless_core::backup_verification::list(paths),
+        "last_used": last_used,
+        "data_dir": paths.data_dir,
+        "config_dir": paths.config_dir,
+    })
 }
 
 /// Pure preflight: no daemon, service, keychain or destructive callbacks.
@@ -1781,36 +1877,23 @@ fn profiles_cmd(paths: &Paths, action: ProfilesAction) -> Result<()> {
             for diagnostic in &inventory.diagnostics {
                 eprintln!("warning: {diagnostic}");
             }
-            let rows: Vec<Value> = inventory.profiles
+            let rows: Vec<Value> = inventory
+                .profiles
                 .iter()
-                .map(|p| {
-                    let running = daemon_reachable(p);
-                    let last_used = std::fs::metadata(p.db_file())
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .map(|t| {
-                            chrono::DateTime::<chrono::Local>::from(t)
-                                .format("%Y-%m-%d %H:%M")
-                                .to_string()
-                        });
-                    serde_json::json!({
-                        "name": p.profile,
-                        "current": p.profile == paths.profile,
-                        "daemon_running": running,
-                        "backup_bytes": formless_core::backup_verification::copies(p).iter().map(|f|formless_core::housekeeping::path_bytes(f)).sum::<u64>(),
-                        "backups": formless_core::backup_verification::list(p),
-                        "last_used": last_used,
-                        "data_dir": p.data_dir,
-                        "config_dir": p.config_dir,
-                    })
-                })
+                .map(|profile| profile_list_row(profile, &paths.profile))
                 .collect();
             if json {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
                 return Ok(());
             }
-            let mut tbl =
-                Table::new(&["PROFILE", "DAEMON", "LAST USED", "BACKUP BYTES", "DATA DIR"]);
+            let mut tbl = Table::new(&[
+                "PROFILE",
+                "DAEMON",
+                "LAST USED",
+                "BACKUP BYTES",
+                "SIZE BYTES",
+                "DATA DIR",
+            ]);
             for r in &rows {
                 let mut name = r["name"].as_str().unwrap_or_default().to_string();
                 if r["current"] == true {
@@ -1825,10 +1908,26 @@ fn profiles_cmd(paths: &Paths, action: ProfilesAction) -> Result<()> {
                     },
                     c(r["last_used"].as_str().unwrap_or("never")),
                     c(r["backup_bytes"].to_string()),
+                    c(r["size_bytes"].to_string()),
                     c(r["data_dir"].as_str().unwrap_or_default()),
                 ]);
             }
             tbl.print();
+            Ok(())
+        }
+        ProfilesAction::Clone {
+            source,
+            destination,
+            config_only,
+            without_sessions,
+        } => {
+            clone_profile(paths, &source, &destination, config_only, without_sessions)?;
+            println!("cloned profile '{source}' to '{destination}'");
+            Ok(())
+        }
+        ProfilesAction::Rename { old, new } => {
+            rename_profile(paths, &old, &new)?;
+            println!("renamed profile '{old}' to '{new}'");
             Ok(())
         }
         ProfilesAction::Rm { name, force } => {
@@ -1853,6 +1952,158 @@ fn profiles_cmd(paths: &Paths, action: ProfilesAction) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn profile_source(paths: &Paths, name: &str) -> Result<Paths> {
+    let source = paths.named(name)?;
+    if name != "default"
+        && !paths
+            .list_profiles()
+            .iter()
+            .any(|profile| profile.profile == name)
+    {
+        return Err(usage(format!(
+            "no profile named {name:?} (see `formless profiles list`)"
+        )));
+    }
+    Ok(source)
+}
+
+fn profile_destination(paths: &Paths, name: &str) -> Result<Paths> {
+    if name == "default" {
+        anyhow::bail!("the default profile can't be replaced or renamed");
+    }
+    let destination = paths.named(name)?;
+    let mut roots = std::collections::HashSet::new();
+    for path in [&destination.data_dir, &destination.config_dir] {
+        if !roots.insert(path.clone()) {
+            continue;
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => anyhow::bail!(
+                "profile destination already exists at {path:?}; existing files are preserved"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error).context("inspect profile destination"),
+        }
+    }
+    Ok(destination)
+}
+
+fn profile_maintenance_pair<T>(
+    source: &Paths,
+    destination: &Paths,
+    prepare: impl FnOnce() -> Result<()>,
+    stop: impl FnOnce() -> Result<()>,
+    change: impl FnOnce(
+        &formless_core::profile_lock::MaintenanceGuard,
+        &formless_core::profile_lock::MaintenanceGuard,
+    ) -> Result<T>,
+) -> Result<T> {
+    source.validate_cleanup_namespace()?;
+    destination.validate_profile_namespace()?;
+    if source.profile == "default" {
+        return profile_maintenance(source, prepare, stop, |source_guard| {
+            if !source_guard.covers(destination)? {
+                anyhow::bail!("profile destination is outside the protected profile namespace");
+            }
+            if formless_core::daemon::endpoint_occupied(destination)? {
+                anyhow::bail!("profile destination became active; no profile data was changed");
+            }
+            change(source_guard, source_guard)
+        });
+    }
+
+    let (source_gate, destination_gate) =
+        formless_core::profile_lock::ProfileLock::maintenance_pair(
+            source,
+            destination,
+            std::time::Duration::from_secs(30),
+        )?;
+    prepare()?;
+    stop()?;
+    let guard = source_gate.freeze_pair(destination_gate)?;
+    if !guard.covers(source)? || !guard.covers(destination)? {
+        anyhow::bail!("profile namespace changed during maintenance; no profile data was changed");
+    }
+    if formless_core::daemon::endpoint_occupied(source)?
+        || formless_core::daemon::endpoint_occupied(destination)?
+    {
+        anyhow::bail!("a profile daemon became reachable; profile data was not changed");
+    }
+    change(&guard, &guard)
+}
+
+fn clone_profile(
+    paths: &Paths,
+    source_name: &str,
+    destination_name: &str,
+    config_only: bool,
+    without_sessions: bool,
+) -> Result<()> {
+    if source_name == destination_name {
+        anyhow::bail!("source and destination profiles must be different");
+    }
+    let source = profile_source(paths, source_name)?;
+    let destination = profile_destination(paths, destination_name)?;
+
+    profile_maintenance_pair(
+        &source,
+        &destination,
+        || {
+            profile_source(paths, source_name)?;
+            profile_destination(paths, destination_name)?;
+            Ok(())
+        },
+        || stop_daemon(&source),
+        |source_guard, destination_guard| {
+            formless_core::profile_transfer::clone_profile(
+                &source,
+                &destination,
+                formless_core::profile_transfer::CloneOptions {
+                    config_only,
+                    without_sessions,
+                },
+                source_guard,
+                destination_guard,
+            )
+        },
+    )
+}
+
+fn rename_profile(paths: &Paths, old_name: &str, new_name: &str) -> Result<()> {
+    if old_name == new_name {
+        anyhow::bail!("old and new profile names must be different");
+    }
+    if old_name == "default" {
+        anyhow::bail!("the default profile can't be renamed");
+    }
+    let source = profile_source(paths, old_name)?;
+    let destination = profile_destination(paths, new_name)?;
+
+    profile_maintenance_pair(
+        &source,
+        &destination,
+        || {
+            profile_source(paths, old_name)?;
+            profile_destination(paths, new_name)?;
+            if formless_core::daemon::daemon_reachable(&source)
+                || formless_core::profile_lock::owner_held(&source)?
+            {
+                anyhow::bail!("cannot rename a running profile; stop its daemon and retry");
+            }
+            Ok(())
+        },
+        || Ok(()),
+        |source_guard, destination_guard| {
+            formless_core::profile_transfer::rename_profile(
+                &source,
+                &destination,
+                source_guard,
+                destination_guard,
+            )
+        },
+    )
 }
 
 #[derive(Subcommand)]
@@ -2286,6 +2537,17 @@ fn run_cli(mut cli: Cli) -> Result<()> {
     {
         let paths = Paths::resolve_read_only(cli.profile.as_deref())?;
         return sessions_compare_cmd(&paths, left, right, *json);
+    }
+    if let Some(Cmd::Sessions {
+        action:
+            SessionsAction::Import {
+                file,
+                from: Some(from),
+                dry_run,
+            },
+    }) = &cli.cmd
+    {
+        return cli_session_import::run(file, from.parse()?, *dry_run, cli.profile.as_deref());
     }
     if let Some(Cmd::Run {
         estimate: true,
@@ -4480,6 +4742,24 @@ fn doctor_model_alias_problem(
     })
 }
 
+fn doctor_utility_model_recommendation(
+    name: &str,
+    provider: &formless_core::config::ProviderCfg,
+) -> Option<(String, String)> {
+    if provider.utility_model.is_some() {
+        return None;
+    }
+    let listed_models: Vec<String> = provider.prices.keys().cloned().collect();
+    let model =
+        provider.utility_model_suggestion(&provider.model, &listed_models, &provider.prices)?;
+    let setting = if name == "default" {
+        "provider.utility_model".to_string()
+    } else {
+        format!("providers.{name:?}.utility_model")
+    };
+    Some((setting, model))
+}
+
 fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
     // `quiet`: only the problems (for --json and bug reports).
     macro_rules! say {
@@ -4524,6 +4804,17 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
     ) {
         if let Some(problem) = doctor_model_alias_problem(name, provider, &[]) {
             problems.push(problem);
+        }
+        if let Some(model) = provider.utility_model.as_deref() {
+            let model = crate::table::cell_text(model);
+            say!(
+                "background utility model ({name}): {model} serves compaction, approval summaries, skill distillation and prompt proposals unless a task-specific model is set"
+            );
+        } else if let Some((setting, model)) = doctor_utility_model_recommendation(name, provider) {
+            let model = crate::table::cell_text(&model);
+            say!(
+                "utility model suggestion ({name}): {model} is at least 50% cheaper for input and output than the main model in cached endpoint prices; set {setting} to use it for compaction, approval summaries, skill distillation and prompt proposals unless a task-specific model is set"
+            );
         }
     }
     for (name, role) in &cfg.roles {
@@ -6587,10 +6878,16 @@ enum SessionsAction {
         #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
         id: String,
     },
-    /// Import a Session bundle (from `sessions export --format json`)
+    /// Import a Formless Session bundle or an external chat export
     Import {
-        /// Path to an exported JSON Session bundle
+        /// Path to a bundle, or a file or directory of external exports
         file: std::path::PathBuf,
+        /// External export format; omit for a Formless Session bundle
+        #[arg(long, value_parser = ["chatgpt", "claude", "jsonl"])]
+        from: Option<String>,
+        /// Count external conversations, messages, and skips without writing
+        #[arg(long, requires = "from")]
+        dry_run: bool,
     },
     /// Search every Session's messages
     Search {
@@ -6849,11 +7146,16 @@ fn sessions_cmd(paths: Paths, action: SessionsAction) -> Result<()> {
             let s: SessionInfo = serde_json::from_value(daemon(Request::RestoreSession { id })?)?;
             println!("restored {}", s.name);
         }
-        SessionsAction::Import { file } => {
+        SessionsAction::Import {
+            file, from: None, ..
+        } => {
             let bundle = formless_core::bundle_json::read(&file)?;
             let s: SessionInfo =
                 serde_json::from_value(daemon(Request::ImportSession { bundle })?)?;
             println!("imported {}  ({})", s.name, s.id);
+        }
+        SessionsAction::Import { from: Some(_), .. } => {
+            unreachable!("handled before profile setup")
         }
         SessionsAction::Subagents { id, json } => {
             let session = find_session(&paths, &id)?;
@@ -7457,6 +7759,18 @@ fn set_archived(paths: &Paths, id: &str, archived: bool) -> Result<()> {
 
 /// `formless prices import` (#809): the endpoint's own prices, dated, so
 /// dollar limits can count the models in use.
+fn configured_price_models(
+    pcfg: &formless_core::config::ProviderCfg,
+) -> std::collections::BTreeSet<String> {
+    let mut wanted = std::collections::BTreeSet::new();
+    wanted.insert(pcfg.model.clone());
+    wanted.extend(pcfg.fallback_models.iter().cloned());
+    if let Some(utility) = pcfg.utility_model.as_deref() {
+        wanted.insert(pcfg.resolve_alias(utility));
+    }
+    wanted
+}
+
 fn prices_import_cmd(
     paths: Paths,
     provider: Option<String>,
@@ -7482,11 +7796,9 @@ fn prices_import_cmd(
             "{name}'s /models listing has no prices; add them to provider.prices by hand"
         ));
     }
-    // The models in use: the provider's model and fallbacks, Roles on it,
-    // and any it has served (from usage).
-    let mut wanted: std::collections::BTreeSet<String> = Default::default();
-    wanted.insert(pcfg.model.clone());
-    wanted.extend(pcfg.fallback_models.iter().cloned());
+    // The models in use: configured models, Roles on this provider, and any
+    // it has served (from usage).
+    let mut wanted = configured_price_models(&pcfg);
     for r in live.roles.values() {
         if r.provider.as_deref().unwrap_or("default") == name {
             if !r.model.is_empty() {
@@ -7538,6 +7850,27 @@ fn prices_import_cmd(
         println!("saved {} price(s) to provider.prices", changed.len());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod price_import_tests {
+    use super::*;
+
+    #[test]
+    fn configured_utility_is_selected_before_any_usage_exists() {
+        let mut cfg = Config::default();
+        cfg.provider.model = "main".into();
+        cfg.provider.utility_model = Some("utility-alias".into());
+        cfg.provider
+            .aliases
+            .insert("utility-alias".into(), "utility-model".into());
+
+        let wanted = configured_price_models(&cfg.provider);
+
+        assert!(wanted.contains("main"));
+        assert!(wanted.contains("utility-model"));
+        assert!(!wanted.contains("unrelated"));
+    }
 }
 
 fn providers_cmd(paths: Paths, action: ProvidersAction) -> Result<()> {
@@ -8150,6 +8483,159 @@ fn memory_cmd(paths: Paths, action: MemoryAction) -> Result<()> {
     Ok(())
 }
 
+fn mcp_tool_access_label(tool: &Value) -> &'static str {
+    let Some(enabled) = tool["enabled"].as_bool() else {
+        return "unknown";
+    };
+    match (
+        tool["listed_in_new_session_prefix"].as_bool(),
+        tool["reachable_via_find_tools"].as_bool(),
+    ) {
+        (Some(true), _) => "fresh Session",
+        (Some(false), Some(true)) => "find_tools",
+        (Some(false), Some(false)) if enabled => "unavailable",
+        (Some(false), Some(false)) => "off",
+        _ => "unknown",
+    }
+}
+
+fn mcp_tool_listing_reported(listing: &Value) -> bool {
+    let (Some(_prefix), Some(_search), Some(tools)) = (
+        listing["enabled_tokens"].as_u64(),
+        listing["find_tools_tokens"].as_u64(),
+        listing["tools"].as_array(),
+    ) else {
+        return false;
+    };
+    tools.iter().all(|tool| {
+        tool["enabled"].as_bool().is_some()
+            && tool["listed_in_new_session_prefix"].as_bool().is_some()
+            && tool["reachable_via_find_tools"].as_bool().is_some()
+    })
+}
+
+fn mcp_tool_cost_summary(listing: &Value) -> String {
+    if !mcp_tool_listing_reported(listing) {
+        return "MCP prefix and find_tools token totals: not reported by this daemon. Cost source: not reported by this daemon.".into();
+    }
+    format!(
+        "Fresh Session MCP prefix: ~{} tokens; ~{} tokens are reachable via find_tools but not listed in that prefix. Costs use the stored registry definition when available; otherwise the live definition.",
+        listing["enabled_tokens"], listing["find_tools_tokens"]
+    )
+}
+
+fn mcp_tool_disable_messages(result: &Value) -> Vec<String> {
+    let (Some(sync_pending), Some(sessions)) = (
+        result["sync_pending"].as_bool(),
+        result["affected_sessions"].as_array(),
+    ) else {
+        return vec!["MCP sync and affected-Session status not reported by this daemon.".into()];
+    };
+    if sessions.is_empty() {
+        return vec![if sync_pending {
+            "No active Session has this Tool pinned; availability changes for new Sessions after a successful MCP server sync.".into()
+        } else {
+            "No active Session has this Tool pinned; new Sessions reflect the availability change now."
+                .into()
+        }];
+    }
+    sessions
+        .iter()
+        .map(|session| {
+            let name = session["name"].as_str().unwrap_or("unnamed");
+            let id = session["id"].as_str().unwrap_or("unknown");
+            let tokens = session["tokens"].as_u64().unwrap_or(0);
+            if sync_pending {
+                format!(
+                    "Session '{name}' ({id}) retains ~{tokens} tokens of this Tool's pinned definition until its next compaction after a successful server sync. Replacement filler may offset the prefix change."
+                )
+            } else {
+                format!(
+                    "Session '{name}' ({id}) retains ~{tokens} tokens of this Tool's pinned definition until its next compaction. New Sessions reflect the availability change now; replacement filler may offset the prefix change."
+                )
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod mcp_tool_listing_output_tests {
+    use super::*;
+
+    #[test]
+    fn output_distinguishes_prefix_tools_from_find_tools_and_delayed_savings() {
+        assert_eq!(
+            mcp_tool_access_label(&serde_json::json!({
+                "enabled": true,
+                "listed_in_new_session_prefix": true,
+                "reachable_via_find_tools": true,
+            })),
+            "fresh Session"
+        );
+        assert_eq!(
+            mcp_tool_access_label(&serde_json::json!({
+                "enabled": true,
+                "listed_in_new_session_prefix": false,
+                "reachable_via_find_tools": true,
+            })),
+            "find_tools"
+        );
+        assert_eq!(
+            mcp_tool_access_label(&serde_json::json!({"enabled": true})),
+            "unknown"
+        );
+        assert_eq!(
+            mcp_tool_cost_summary(&serde_json::json!({
+                "enabled_tokens": 21,
+                "find_tools_tokens": 34,
+                "tools": [{
+                    "enabled": true,
+                    "listed_in_new_session_prefix": true,
+                    "reachable_via_find_tools": true
+                }],
+            })),
+            "Fresh Session MCP prefix: ~21 tokens; ~34 tokens are reachable via find_tools but not listed in that prefix. Costs use the stored registry definition when available; otherwise the live definition."
+        );
+        assert_eq!(
+            mcp_tool_cost_summary(&serde_json::json!({"enabled_tokens": 21})),
+            "MCP prefix and find_tools token totals: not reported by this daemon. Cost source: not reported by this daemon."
+        );
+        assert_eq!(
+            mcp_tool_cost_summary(&serde_json::json!({
+                "enabled_tokens": 21,
+                "find_tools_tokens": 34,
+                "tools": [{"enabled": true}],
+            })),
+            "MCP prefix and find_tools token totals: not reported by this daemon. Cost source: not reported by this daemon."
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({
+                "sync_pending": false,
+                "affected_sessions": [{"id":"s1", "name":"Draft", "tokens":55}],
+            })),
+            ["Session 'Draft' (s1) retains ~55 tokens of this Tool's pinned definition until its next compaction. New Sessions reflect the availability change now; replacement filler may offset the prefix change."]
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({"enabled": false})),
+            ["MCP sync and affected-Session status not reported by this daemon."]
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({
+                "sync_pending": false,
+                "affected_sessions": []
+            })),
+            ["No active Session has this Tool pinned; new Sessions reflect the availability change now."]
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({
+                "sync_pending": true,
+                "affected_sessions": []
+            })),
+            ["No active Session has this Tool pinned; availability changes for new Sessions after a successful MCP server sync."]
+        );
+    }
+}
+
 fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
     if let McpAction::Prompt { args, .. } = &action {
         cli_mcp_prompts::arguments(args)?;
@@ -8499,7 +8985,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
         }
         McpAction::Tools { name } => {
             let r = daemon(Request::ListMcpTools { name: name.clone() })?;
-            let mut tbl = Table::new(&["TOOL", "ON", "TOKENS", "DESCRIPTION"]);
+            let mut tbl = Table::new(&["TOOL", "ON", "ACCESS", "TOKENS", "DESCRIPTION"]);
             for tool in r["tools"].as_array().into_iter().flatten() {
                 let on = tool["enabled"] == true;
                 tbl.row(vec![
@@ -8512,6 +8998,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                     } else {
                         t("off", Tone::Dim)
                     },
+                    t(mcp_tool_access_label(tool), Tone::Dim),
                     c(tool["tokens"].to_string()),
                     t(
                         tool["description"]
@@ -8528,10 +9015,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             for tool in r["tools"].as_array().into_iter().flatten() {
                 print_description_evidence(tool);
             }
-            println!(
-                "tool list cost: ~{} tokens per request (enabled tools)",
-                r["enabled_tokens"]
-            );
+            println!("{}", mcp_tool_cost_summary(&r));
         }
         McpAction::Tool {
             name,
@@ -8542,12 +9026,17 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             if on == off {
                 return Err(usage("pass --on or --off"));
             }
-            daemon(Request::SetMcpToolEnabled {
+            let r = daemon(Request::SetMcpToolEnabled {
                 name: name.clone(),
                 tool: tool.clone(),
                 enabled: on,
             })?;
             println!("{name}: {tool} is {}", if on { "on" } else { "off" });
+            if !on {
+                for message in mcp_tool_disable_messages(&r) {
+                    println!("{message}");
+                }
+            }
         }
         McpAction::Test { name, json } => {
             if !cli_mcp_test::run(&name, json, daemon, &mut std::io::stdout().lock())? {
@@ -10011,6 +10500,69 @@ mod cli_doctor_tests;
 
 #[cfg(test)]
 mod tests {
+    #[derive(Default)]
+    struct SharedMockBuilder(
+        std::sync::Mutex<
+            std::collections::HashMap<
+                (Option<String>, String, String),
+                std::sync::Arc<keyring::mock::MockCredential>,
+            >,
+        >,
+    );
+
+    struct SharedMockCredential(std::sync::Arc<keyring::mock::MockCredential>);
+
+    impl keyring::credential::CredentialApi for SharedMockCredential {
+        fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
+            keyring::credential::CredentialApi::set_secret(self.0.as_ref(), secret)
+        }
+
+        fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+            keyring::credential::CredentialApi::get_secret(self.0.as_ref())
+        }
+
+        fn delete_credential(&self) -> keyring::Result<()> {
+            keyring::credential::CredentialApi::delete_credential(self.0.as_ref())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl keyring::credential::CredentialBuilderApi for SharedMockBuilder {
+        fn build(
+            &self,
+            target: Option<&str>,
+            service: &str,
+            user: &str,
+        ) -> keyring::Result<Box<keyring::credential::Credential>> {
+            let credential = self
+                .0
+                .lock()
+                .unwrap()
+                .entry((target.map(str::to_string), service.into(), user.into()))
+                .or_default()
+                .clone();
+            Ok(Box::new(SharedMockCredential(credential)))
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn persistence(&self) -> keyring::credential::CredentialPersistence {
+            keyring::credential::CredentialPersistence::UntilDelete
+        }
+    }
+
+    fn install_profile_test_keyring() {
+        static MOCK: std::sync::Once = std::sync::Once::new();
+        MOCK.call_once(|| {
+            keyring::set_default_credential_builder(Box::<SharedMockBuilder>::default())
+        });
+    }
+
     #[test]
     fn headless_progress_is_quiet_and_json_safe() {
         assert!(super::headless_progress_enabled(
@@ -10387,6 +10939,182 @@ mod tests {
             "list"
         ])
         .is_ok());
+        assert!(super::Cli::try_parse_from([
+            "formless",
+            "profiles",
+            "clone",
+            "default",
+            "scratch",
+            "--config-only"
+        ])
+        .is_ok());
+        assert!(super::Cli::try_parse_from([
+            "formless",
+            "profiles",
+            "clone",
+            "default",
+            "scratch",
+            "--config-only",
+            "--without-sessions"
+        ])
+        .is_err());
+        for name in ["../outside", "a/b", ".hidden"] {
+            assert!(
+                super::Cli::try_parse_from(["formless", "profiles", "clone", "default", name])
+                    .is_err()
+            );
+            assert!(
+                super::Cli::try_parse_from(["formless", "profiles", "rename", "work", name])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn profile_clone_copies_tools_and_sessions_and_rekeys_only_stored_credentials() {
+        install_profile_test_keyring();
+        let (_fixture, base) = MaintenanceFixture::new();
+        let suffix = std::process::id().to_string();
+        let source_name = format!("clone-source-{suffix}");
+        let source = base.named(&source_name).unwrap();
+        std::fs::create_dir_all(&source.data_dir).unwrap();
+        std::fs::create_dir_all(&source.config_dir).unwrap();
+        std::fs::write(source.config_file(), "fixture = true\n").unwrap();
+
+        let store = formless_core::Store::open(&source.db_file()).unwrap();
+        store
+            .create_session(Some("fixture session".into()))
+            .unwrap();
+        store
+            .create_tool_version(
+                "fixture-tool",
+                "synthetic profile clone fixture",
+                r#"{"type":"object"}"#,
+                "{}",
+                "function run(input){return input;}",
+                &formless_runtime::caps::Capabilities::default(),
+                64,
+                "test",
+            )
+            .unwrap();
+        drop(store);
+        formless_core::config::save_api_key(&source, "synthetic-profile-api-key").unwrap();
+        formless_core::config::save_relay_secret(&source, "synthetic-source-relay-secret").unwrap();
+
+        let clone_name = format!("clone-full-{suffix}");
+        super::clone_profile(&base, &source_name, &clone_name, false, false).unwrap();
+        let cloned = base.named(&clone_name).unwrap();
+        let cloned_store = formless_core::Store::open(&cloned.db_file()).unwrap();
+        assert_eq!(cloned_store.list_sessions().unwrap().len(), 1);
+        assert!(cloned_store
+            .list_tools(false)
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == "fixture-tool"));
+        drop(cloned_store);
+        std::fs::remove_file(cloned.key_fallback_file()).unwrap();
+        assert_eq!(
+            formless_core::config::stored_api_key(&cloned).as_deref(),
+            Some("synthetic-profile-api-key")
+        );
+        assert_ne!(
+            formless_core::config::stored_relay_secret(&cloned),
+            formless_core::config::stored_relay_secret(&source)
+        );
+
+        let without_sessions_name = format!("clone-tools-{suffix}");
+        super::clone_profile(&base, &source_name, &without_sessions_name, false, true).unwrap();
+        let without_sessions = base.named(&without_sessions_name).unwrap();
+        let without_sessions_store =
+            formless_core::Store::open(&without_sessions.db_file()).unwrap();
+        assert!(without_sessions_store.list_sessions().unwrap().is_empty());
+        assert!(without_sessions_store
+            .list_tools(false)
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == "fixture-tool"));
+        drop(without_sessions_store);
+
+        let config_only_name = format!("clone-config-{suffix}");
+        super::clone_profile(&base, &source_name, &config_only_name, true, false).unwrap();
+        let config_only = base.named(&config_only_name).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(config_only.config_file()).unwrap(),
+            "fixture = true\n"
+        );
+        assert!(!config_only.data_dir.exists());
+    }
+
+    #[test]
+    fn profile_rename_refuses_owned_profiles_and_rekeys_stored_secrets() {
+        install_profile_test_keyring();
+        let (_fixture, base) = MaintenanceFixture::new();
+        let suffix = std::process::id().to_string();
+        let source_name = format!("rename-source-{suffix}");
+        let destination_name = format!("rename-target-{suffix}");
+        let source = base.named(&source_name).unwrap();
+        std::fs::create_dir_all(&source.data_dir).unwrap();
+        std::fs::create_dir_all(&source.config_dir).unwrap();
+        std::fs::write(source.config_file(), "fixture = true\n").unwrap();
+
+        let owner = formless_core::profile_lock::ProfileLock::owner(&source).unwrap();
+        let error = super::rename_profile(&base, &source_name, &destination_name).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("running profile"),
+            "{error:#}"
+        );
+        assert!(source.config_file().exists());
+        drop(owner);
+
+        formless_core::config::save_api_key(&source, "synthetic-rename-api-key").unwrap();
+        formless_core::config::save_relay_secret(&source, "synthetic-rename-relay-secret").unwrap();
+        super::rename_profile(&base, &source_name, &destination_name).unwrap();
+        let destination = base.named(&destination_name).unwrap();
+        assert!(!source.config_dir.exists());
+        assert!(destination.config_file().exists());
+        std::fs::remove_file(destination.key_fallback_file()).unwrap();
+        std::fs::remove_file(destination.relay_secret_file()).unwrap();
+        assert_eq!(
+            formless_core::config::stored_api_key(&destination).as_deref(),
+            Some("synthetic-rename-api-key")
+        );
+        assert_eq!(
+            formless_core::config::stored_relay_secret(&destination).as_deref(),
+            Some("synthetic-rename-relay-secret")
+        );
+        assert_eq!(formless_core::config::stored_api_key(&source), None);
+        assert_eq!(formless_core::config::stored_relay_secret(&source), None);
+    }
+
+    #[test]
+    fn profile_size_counts_data_and_config_once_each() {
+        let (_fixture, base) = MaintenanceFixture::new();
+        let profile = base.named("size-fixture").unwrap();
+        std::fs::create_dir_all(&profile.data_dir).unwrap();
+        std::fs::create_dir_all(&profile.config_dir).unwrap();
+        std::fs::write(profile.data_dir.join("data.bin"), b"1234").unwrap();
+        std::fs::write(profile.config_dir.join("config.toml"), b"abc").unwrap();
+        assert_eq!(super::profile_size_bytes(&profile), 7);
+        assert_eq!(
+            super::profile_list_row(&profile, "default")["size_bytes"],
+            7
+        );
+    }
+
+    #[test]
+    fn default_profile_size_excludes_nested_named_profile_bytes() {
+        let (_fixture, base) = MaintenanceFixture::new();
+        std::fs::write(base.data_dir.join("owned.bin"), b"data").unwrap();
+        std::fs::write(base.config_dir.join("config.toml"), b"cfg").unwrap();
+        let nested = base.named("nested-size").unwrap();
+        std::fs::create_dir_all(&nested.data_dir).unwrap();
+        std::fs::create_dir_all(&nested.config_dir).unwrap();
+        std::fs::write(nested.data_dir.join("data.bin"), b"nested data").unwrap();
+        std::fs::write(nested.config_dir.join("config.toml"), b"nested config").unwrap();
+
+        assert_eq!(super::profile_size_bytes(&base), 7);
+        assert_eq!(super::profile_list_row(&base, "default")["size_bytes"], 7);
+        assert_eq!(super::profile_size_bytes(&nested), 24);
     }
 
     #[test]
@@ -10553,7 +11281,7 @@ mod tests {
         // Diagnostics still try the keyring before falling back to files.
         // This test binary uses only private in-memory entries; never restore
         // an OS backend after the serialized fixture has finished.
-        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+        install_profile_test_keyring();
         let (_fixture, mut paths) = MaintenanceFixture::new();
         paths.profile = format!("oauth-status-{}", std::process::id());
         std::fs::create_dir_all(&paths.config_dir).unwrap();
