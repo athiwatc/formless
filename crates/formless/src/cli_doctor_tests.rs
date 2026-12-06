@@ -56,6 +56,61 @@ fn doctor_reports_model_alias_cycles_without_a_configured_provider() {
 }
 
 #[test]
+fn doctor_low_space_warning_names_consumers_and_threshold() {
+    let fixture = Fixture::new();
+    let actual_consumers = formless_core::housekeeping::largest_consumers(&fixture.paths);
+    for name in [
+        "formless.db",
+        "-wal",
+        "artifacts",
+        "rotated logs",
+        "backups (including .bak files)",
+    ] {
+        assert!(
+            actual_consumers
+                .iter()
+                .any(|(consumer, _)| consumer == name),
+            "{actual_consumers:?}"
+        );
+    }
+    let problem = super::doctor_storage_space_problem(
+        formless_core::housekeeping::STORAGE_FREE_SPACE_WARNING_BYTES - 1,
+        vec![
+            ("formless.db".into(), 900),
+            ("-wal".into(), 800),
+            ("artifacts".into(), 700),
+            ("rotated logs".into(), 600),
+            ("backups (including .bak files)".into(), 500),
+        ],
+    )
+    .expect("doctor should warn below the documented free-space threshold");
+    for name in [
+        "formless.db",
+        "-wal",
+        "artifacts",
+        "rotated logs",
+        ".bak files",
+    ] {
+        assert!(problem.what.contains(name), "{}", problem.what);
+    }
+    assert!(
+        problem.what.contains("warning threshold"),
+        "{}",
+        problem.what
+    );
+    assert!(problem
+        .next
+        .as_deref()
+        .unwrap()
+        .contains("formless gc --dry-run"));
+    assert!(super::doctor_storage_space_problem(
+        formless_core::housekeeping::STORAGE_FREE_SPACE_WARNING_BYTES,
+        Vec::new(),
+    )
+    .is_none());
+}
+
+#[test]
 fn doctor_reports_aliases_shadowing_listed_custom_model_ids() {
     let provider = formless_core::config::ProviderCfg {
         aliases: [("custom-real-id".into(), "friendly".into())].into(),
