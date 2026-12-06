@@ -295,7 +295,10 @@ async fn module_preview_finds_historical_tool_versions_and_is_read_only() {
     store
         .load_session_tools(&session.id, std::slice::from_ref(&user.id), "found")
         .unwrap();
-    assert!(store.module_dependents("text_utils").unwrap().is_empty());
+    assert_eq!(
+        store.module_dependents("text_utils").unwrap(),
+        ["computed_module_user"]
+    );
     assert_eq!(
         store.module_dependents("wrapper").unwrap(),
         ["wrapper_user"]
