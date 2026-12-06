@@ -332,6 +332,35 @@ fn clipboard_raster_paste_queues_raw_bytes_for_client_task_conversion(cx: &mut T
 }
 
 #[gpui_kit::test]
+fn clipboard_paste_rechecks_inventory_when_cached_count_is_full(cx: &mut TestAppContext) {
+    let (handle, shell) = setup(cx);
+    step(cx, handle, |window, cx| {
+        shell.update(cx, |shell, cx| shell.attach_paths(vec!["/file".into()], cx));
+        let operation = queued(&shell, cx).pop().unwrap();
+        let full = (0..10)
+            .map(|index| {
+                let mut row = file(&index.to_string(), "kept.txt", "text/plain");
+                row["bytes"] = json!(1);
+                row
+            })
+            .collect();
+        complete(&shell, operation, full, window, cx);
+    });
+    cx.write_to_clipboard(ClipboardItem::new_image(&gpui_kit::Image::from_bytes(
+        gpui_kit::ImageFormat::Png,
+        vec![1, 2, 3],
+    )));
+    step(cx, handle, |window, cx| window.press(&chord("v"), cx));
+    cx.run_until_parked();
+    step(cx, handle, |_, cx| {
+        let operation = queued(&shell, cx)
+            .pop()
+            .expect("paste must query fresh inventory");
+        assert!(matches!(operation.intake, Intake::ClipboardImage { .. }));
+    });
+}
+
+#[gpui_kit::test]
 fn oversized_clipboard_images_are_rejected_before_copy_or_conversion(cx: &mut TestAppContext) {
     let (handle, shell) = setup(cx);
     for format in [gpui_kit::ImageFormat::Png, gpui_kit::ImageFormat::Tiff] {

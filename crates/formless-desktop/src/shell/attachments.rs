@@ -190,20 +190,6 @@ impl Shell {
                 cx.notify();
                 return true;
             };
-            let Some(current_bytes) = report
-                .rows
-                .iter()
-                .try_fold(0u64, |total, row| total.checked_add(row.bytes))
-            else {
-                self.attachment_notice(limits.budget_error());
-                cx.notify();
-                return true;
-            };
-            if limits.exceeds_budget(report.rows.len(), current_bytes, 1, 0) {
-                self.attachment_notice(limits.budget_error());
-                cx.notify();
-                return true;
-            }
             if image.bytes().len() as u64 > limits.max_file_bytes {
                 let limit = usize::try_from(limits.max_file_bytes)
                     .map(crate::memory::format_bytes)
