@@ -21,11 +21,10 @@ CREATE TRIGGER immutable_optimiser_replay_binding BEFORE UPDATE ON optimiser_att
  BEGIN SELECT RAISE(ABORT,'Replay evidence binding is immutable'); END;
 CREATE INDEX idx_optimiser_replay_created ON optimiser_replay_snapshots(created_at);
 "#;
-const MAX_INPUT: usize = 256 * 1024;
 const MAX_SCAN_ROWS: usize = 8192;
 const MAX_EXTENSION_BYTES: usize = 32 * 1024 * 1024;
 const REPLAY_POOL_SQL: &str = "SELECT id,
-    CASE WHEN length(CAST(input AS BLOB))<=?2 THEN input ELSE NULL END,
+    CASE WHEN length(CAST(input AS BLOB))<=?2 AND input<>?4 THEN input ELSE NULL END,
     substr(error,1,2048), substr(tag,1,128), status
     FROM invocations
     WHERE tool_id=?1 AND status IN ('success','failure') ORDER BY rowid DESC LIMIT ?3";
@@ -85,7 +84,12 @@ impl Store {
         // scanning the same newest-first index within fixed row and byte caps.
         let recent = limit * 4;
         let mut statement = self.ps(REPLAY_POOL_SQL)?;
-        let mut rows = statement.query(params![tool_id, MAX_INPUT as i64, MAX_SCAN_ROWS as i64])?;
+        let mut rows = statement.query(params![
+            tool_id,
+            MAX_RECORDED_INPUT_BYTES as i64,
+            MAX_SCAN_ROWS as i64,
+            OMITTED_INVOCATION_INPUT,
+        ])?;
         let mut groups = BTreeMap::<String, Group>::new();
         let mut order = Vec::new();
         let mut source_count = 0;

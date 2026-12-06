@@ -3309,7 +3309,8 @@ safety bounds are stated explicitly.
   capabilities and strategy at 2 KiB each; schemas at 4 KiB each; code at
   16 KiB; and each recorded input or error at 2 KiB. Truncation preserves
   UTF-8 boundaries and adds a marker; failure and success examples are added
-  alternately until the total budget is reached.
+  alternately until the total budget is reached. For excluded records the
+  generation prompt includes only the aggregate exclusion count, not examples.
 
 ### 8.4 Sandboxed replay (the promotion gate)
 
@@ -3320,8 +3321,10 @@ safety bounds are stated explicitly.
   four times that many recent records, then continue if the pool is short of
   distinct inputs. Stop at 8,192 terminal records or 32 MiB of additional input,
   with at most 256 KiB per raw input and an 8 MiB manifest. Invalid or oversized
-  inputs and samples outside the bounded pool are counted as exclusions and never claimed
-  as tested. The snapshot records source Invocation IDs, canonical input
+  inputs and samples outside the bounded pool are counted as exclusions and
+  never claimed as tested. New Invocation rows omit input text over 256 KiB
+  instead of storing an input excerpt; legacy oversized inputs remain
+  ineligible. The snapshot records source Invocation IDs, canonical input
   digests, selection bounds and partitions.
 - Group semantically identical JSON inputs before splitting, ignoring object
   key order and normalizing numbers as JavaScript receives them. Repeated
@@ -3334,9 +3337,10 @@ safety bounds are stated explicitly.
   regression checks retain the any-known-success guard. Rank groups deterministically by
   a digest of Tool identity, base version and canonical input, independently of
   recorded outcomes. `optimiser.replay_holdout_percent` defaults to 50 (10–90).
-  Only the generation partition may appear in the candidate prompt; held-out
-  inputs, their errors and source contents are never included. Generation and
-  promotion do not resample the snapshot.
+  Only the generation partition can supply examples to the candidate prompt;
+  held-out inputs, their errors and source contents are never included.
+  If there is no genuine holdout, there is no candidate request. Generation
+  and promotion do not resample the snapshot.
 - Schema v65 stores the immutable manifest and an immutable one-to-one attempt
   binding separately from candidate JSON and attempt presentation. A binding
   verifies the exact Tool and base version; arbitrary detail/provenance fields

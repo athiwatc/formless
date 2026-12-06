@@ -65,6 +65,18 @@ mod optimiser_attempt_schema;
 mod replay_storage;
 pub use replay_storage::ReplaySnapshot;
 
+const MAX_RECORDED_INPUT_BYTES: usize = 256 * 1024;
+// Deliberately not JSON: an omitted input must never become a replay sample.
+const OMITTED_INVOCATION_INPUT: &str = "[input omitted: over 256 KiB]";
+
+fn bounded_invocation_input(input: &str) -> &str {
+    if input.len() > MAX_RECORDED_INPUT_BYTES {
+        OMITTED_INVOCATION_INPUT
+    } else {
+        input
+    }
+}
+
 #[path = "runfile_storage.rs"]
 mod runfile_storage;
 pub use runfile_storage::{
@@ -7592,7 +7604,7 @@ impl Store {
         }
         tx.execute(
             "INSERT INTO invocations(id,tool_id,version,session_id,run_id,parent_id,status,tag,input,output,error,duration_ms,created_at) VALUES(?1,?2,?3,?4,?5,?6,'running','',?7,'','',0,?8)",
-            params![id, tool_id, version, session_id, run_id, parent_id, input, now()],
+            params![id, tool_id, version, session_id, run_id, parent_id, bounded_invocation_input(input), now()],
         )?;
         tx.commit()?;
         Ok(id.to_owned())
@@ -7671,8 +7683,14 @@ impl Store {
         }
         let id = uuid::Uuid::new_v4().to_string();
         // Stored text goes through the one secret scanner (#709).
-        let (input, output, error) = (
-            crate::secrets::redact(input).0,
+        let redacted_input =
+            (input.len() <= MAX_RECORDED_INPUT_BYTES).then(|| crate::secrets::redact(input).0);
+        let input = bounded_invocation_input(
+            redacted_input
+                .as_deref()
+                .unwrap_or(OMITTED_INVOCATION_INPUT),
+        );
+        let (output, error) = (
             crate::secrets::redact(output).0,
             crate::secrets::redact(error).0,
         );

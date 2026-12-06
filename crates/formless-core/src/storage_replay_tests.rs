@@ -110,7 +110,12 @@ fn duplicate_heavy_scan_stays_bounded_and_uses_the_recency_index() {
         .conn
         .query_row(
             &format!("EXPLAIN QUERY PLAN {REPLAY_POOL_SQL}"),
-            params![tool, MAX_INPUT as i64, MAX_SCAN_ROWS as i64],
+            params![
+                tool,
+                MAX_RECORDED_INPUT_BYTES as i64,
+                MAX_SCAN_ROWS as i64,
+                OMITTED_INVOCATION_INPUT
+            ],
             |row| row.get::<_, String>(3),
         )
         .unwrap();
@@ -123,7 +128,12 @@ fn duplicate_heavy_scan_stays_bounded_and_uses_the_recency_index() {
             .prepare(&format!("EXPLAIN QUERY PLAN {REPLAY_POOL_SQL}"))
             .unwrap()
             .query_map(
-                params![tool, MAX_INPUT as i64, MAX_SCAN_ROWS as i64],
+                params![
+                    tool,
+                    MAX_RECORDED_INPUT_BYTES as i64,
+                    MAX_SCAN_ROWS as i64,
+                    OMITTED_INVOCATION_INPUT
+                ],
                 |row| { row.get::<_, String>(3) }
             )
             .unwrap()
@@ -145,11 +155,53 @@ fn duplicate_heavy_scan_stays_bounded_and_uses_the_recency_index() {
     let (pool, count, excluded) = st.replay_pool(&tool, 2).unwrap();
     assert_eq!((pool.len(), count, excluded), (1, MAX_SCAN_ROWS, 0));
 
-    let large = format!("\"{}\"", "a".repeat(MAX_INPUT - 2));
+    let large = format!("\"{}\"", "a".repeat(MAX_RECORDED_INPUT_BYTES - 2));
     let additional = MAX_EXTENSION_BYTES / large.len();
     fill(&large, additional + 9, "large-");
     let (pool, count, excluded) = st.replay_pool(&tool, 2).unwrap();
     assert_eq!((pool.len(), count, excluded), (1, additional + 8, 0));
+}
+
+#[test]
+fn oversized_invocation_inputs_are_omitted_and_legacy_rows_stay_excluded() {
+    let st = Store::open_in_memory().unwrap();
+    let tool = fixture(&st);
+    let at_limit = format!("\"{}\"", "a".repeat(MAX_RECORDED_INPUT_BYTES - 2));
+    let oversized = at_limit.clone() + " ";
+    let running = st
+        .start_invocation(&tool, 1, None, None, None, &oversized)
+        .unwrap();
+    let stored_input = |id: &str| -> String {
+        st.conn
+            .query_row("SELECT input FROM invocations WHERE id=?1", [id], |row| {
+                row.get(0)
+            })
+            .unwrap()
+    };
+    assert_eq!(stored_input(&running), OMITTED_INVOCATION_INPUT);
+    st.finish_invocation(&running, &tool, "success", "", "{}", "", 1, 10)
+        .unwrap();
+    record(&st, &tool, &at_limit, true);
+    assert_eq!(
+        st.recorded_output("replay_target", &at_limit)
+            .unwrap()
+            .as_deref(),
+        Some("{}")
+    );
+    assert!(st
+        .recorded_output("replay_target", &oversized)
+        .unwrap()
+        .is_none());
+    // Older profiles can have oversized inputs written before the storage cap.
+    st.ex(
+        "INSERT INTO invocations(id,tool_id,version,status,input,created_at)
+         VALUES('legacy-oversized',?1,1,'success',?2,'')",
+        params![tool, oversized],
+    )
+    .unwrap();
+    let (pool, count, excluded) = st.replay_pool(&tool, 2).unwrap();
+    assert_eq!((pool.len(), count, excluded), (1, 3, 2));
+    assert!(pool[0].item.input == at_limit);
 }
 
 #[test]
@@ -187,7 +239,7 @@ fn canonical_input_groups_do_not_leak_or_inflate_and_split_ignores_outcomes() {
     let after = st.create_replay_snapshot(&tool, 1, 100, 50).unwrap();
     assert_eq!(inputs(&before.generation), inputs(&after.generation));
     assert_eq!(inputs(&before.holdout), inputs(&after.holdout));
-    let huge = json!({"x":"x".repeat(MAX_INPUT+1)}).to_string();
+    let huge = json!({"x":"x".repeat(MAX_RECORDED_INPUT_BYTES + 1)}).to_string();
     record(&st, &tool, &huge, false);
     record(&st, &tool, "not JSON", false);
     let excluded = st.create_replay_snapshot(&tool, 1, 100, 50).unwrap();
