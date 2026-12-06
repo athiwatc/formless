@@ -138,6 +138,9 @@ pub trait HostOps: Send + Sync {
     fn data_observed(&self, _kind: &str, _origin: &str) -> Result<(), String> {
         Ok(())
     }
+    /// A live operation successfully exercised this target; unlike a
+    /// Capability or its input, this is evidence that the operation ran.
+    fn operation_succeeded(&self, _kind: &str, _target: &str) {}
 
     /// `progress(fraction, label)` from a running Tool (SPEC §7.5).
     fn progress(&self, _fraction: Option<f64>, _label: &str) {}
@@ -1716,7 +1719,11 @@ impl State {
                     None => {}
                 }
                 self.guard_read(a["path"].as_str().unwrap_or_default(), &p, "file contents")?;
-                read_capped(&p).map(|b| encode(&b, enc))
+                let bytes = read_capped(&p)?;
+                if self.mode == HostMode::Live {
+                    self.ops.operation_succeeded("path", &p.to_string_lossy());
+                }
+                Ok(encode(&bytes, enc))
             }
             "fs_write" => {
                 let enc = enc_of(&a["encoding"])?;
@@ -1769,15 +1776,22 @@ impl State {
                     std::fs::write(&p, &data)
                 }
                 .map_err(|e| format!("{}: {e}", p.display()))?;
+                if self.mode == HostMode::Live {
+                    self.ops.operation_succeeded("path", &p.to_string_lossy());
+                }
                 self.changed(a["path"].as_str().unwrap_or_default(), &p, "write");
                 Ok(json!(data.len()))
             }
             "fs_exists" => {
                 let p = self.resolve(a["path"].as_str().unwrap_or_default(), false)?;
-                Ok(json!(match self.overlay_read(&p, |_| ()) {
+                let exists = match self.overlay_read(&p, |_| ()) {
                     Some(v) => v.is_some(),
                     None => p.exists(),
-                }))
+                };
+                if exists && self.mode == HostMode::Live {
+                    self.ops.operation_succeeded("path", &p.to_string_lossy());
+                }
+                Ok(json!(exists))
             }
             "fs_stat" => {
                 let p = self.resolve(a["path"].as_str().unwrap_or_default(), false)?;
@@ -1789,12 +1803,17 @@ impl State {
                     None => {}
                 }
                 match std::fs::symlink_metadata(&p) {
-                    Ok(m) => Ok(json!({
-                        "type": file_type(&m),
-                        "size": m.len(),
-                        "modified_ms": modified_ms(&m),
-                        "readonly": m.permissions().readonly(),
-                    })),
+                    Ok(m) => {
+                        if self.mode == HostMode::Live {
+                            self.ops.operation_succeeded("path", &p.to_string_lossy());
+                        }
+                        Ok(json!({
+                            "type": file_type(&m),
+                            "size": m.len(),
+                            "modified_ms": modified_ms(&m),
+                            "readonly": m.permissions().readonly(),
+                        }))
+                    }
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
                     Err(e) => Err(format!("{}: {e}", p.display())),
                 }
@@ -1806,6 +1825,9 @@ impl State {
                     self.create_tracked_directories(&p)?;
                 } else if self.mode == HostMode::DryRun {
                     self.would(format!("create the folder {}", p.display()));
+                }
+                if self.mode == HostMode::Live {
+                    self.ops.operation_succeeded("path", &p.to_string_lossy());
                 }
                 Ok(Value::Null)
             }
@@ -1888,6 +1910,9 @@ impl State {
                     self.create_tracked_directories(parent)?;
                 }
                 std::fs::rename(&from, &to).map_err(|e| rename_error(&from, &to, e))?;
+                if self.mode == HostMode::Live {
+                    self.ops.operation_succeeded("path", &to.to_string_lossy());
+                }
                 self.changed(a["from"].as_str().unwrap_or_default(), &from, "rename");
                 self.changed(a["to"].as_str().unwrap_or_default(), &to, "rename");
                 Ok(Value::Null)
@@ -1924,6 +1949,9 @@ impl State {
                     _ => buf.len(),
                 };
                 let next = offset + n as u64;
+                if self.mode == HostMode::Live {
+                    self.ops.operation_succeeded("path", &p.to_string_lossy());
+                }
                 Ok(
                     json!({"data": encode(&buf[..n], enc), "next_offset": next, "eof": next >= total}),
                 )
@@ -2074,11 +2102,15 @@ impl State {
                 }
             }
         }
-        Ok(if details {
+        let output = if details {
             json!(entries.into_values().collect::<Vec<_>>())
         } else {
             json!(entries.into_keys().collect::<Vec<_>>())
-        })
+        };
+        if self.mode == HostMode::Live && p.is_dir() {
+            self.ops.operation_succeeded("path", &p.to_string_lossy());
+        }
+        Ok(output)
     }
 
     /// Scope-check a URL against the `net` grant. In Smoke mode a host
@@ -2277,6 +2309,7 @@ impl State {
         let ops = self.ops.clone();
         let (mut meta, bytes) = self.cancellable(move || {
             let mut resp = send_request(req)?;
+            let successful_status = resp.status().is_success();
             let meta = Self::response_meta(&resp);
             if let Some(url) = meta["url"].as_str() {
                 ops.data_observed("url", url)?;
@@ -2304,6 +2337,11 @@ impl State {
                     "stream it with fetchChunks",
                 ));
             }
+            if successful_status {
+                if let Some(url) = meta["url"].as_str() {
+                    ops.operation_succeeded("host", url);
+                }
+            }
             Ok((meta, bytes))
         })?;
         meta["body"] = encode(&bytes, enc);
@@ -2328,6 +2366,9 @@ impl State {
         let mut meta = Self::response_meta(&resp);
         if let Some(url) = meta["url"].as_str() {
             self.ops.data_observed("url", url)?;
+            if resp.status().is_success() {
+                self.ops.operation_succeeded("host", url);
+            }
         }
         let id = self.next_stream.fetch_add(1, Ordering::SeqCst) + 1;
         self.streams.locked().insert(
@@ -2537,6 +2578,9 @@ impl State {
         let process = processes::Process::start(command, stdin, timeout, self.cancel.clone(), enc)
             .map_err(|error| format!("{cmd}: {error}"))?;
         self.ops.data_observed("process", cmd)?;
+        if self.mode == HostMode::Live {
+            self.ops.operation_succeeded("binary", cmd);
+        }
         Ok(Some(process))
     }
 
@@ -3387,7 +3431,31 @@ const RUNNER: &str = r#"
   (function (heapLimitBytes) {
     // QuickJS throws null when it cannot even allocate the out-of-memory
     // error, so a null exception is reported as out of memory.
-    const fail = (e) => { globalThis.__result_json = JSON.stringify({ ok: false, error: e === null ? "out of memory (heap limit reached) (configured limit: " + heapLimitBytes + " bytes)" : String((e && e.message) || e) + "\n" + String((e && e.stack) || ""), nested: __nestedError(e) }); };
+    const errorText = (e) => {
+      let name = "";
+      let message;
+      try {
+        if (e !== null && (typeof e === "object" || typeof e === "function")) {
+          if (typeof e.name === "string") name = e.name;
+          const detail = e.message;
+          if (detail !== undefined && detail !== null && detail !== "") message = String(detail);
+        }
+      } catch (_) {}
+      if (message === undefined) {
+        try { message = String(e); } catch (_) { message = "<unprintable thrown value>"; }
+      }
+      return name && name !== "Error" && message !== name ? name + ": " + message : message;
+    };
+    const errorStack = (e) => {
+      try { return String((e && e.stack) || ""); } catch (_) { return ""; }
+    };
+    const fail = (e) => {
+      const message = e === null
+        ? "out of memory (heap limit reached) (configured limit: " + heapLimitBytes + " bytes)"
+        : errorText(e);
+      const stack = errorStack(e);
+      globalThis.__result_json = JSON.stringify({ ok: false, error: stack ? message + "\n" + stack : message, nested: __nestedError(e) });
+    };
     const done = (v) => {
       try {
         const encoded = JSON.stringify(v === undefined ? null : v);

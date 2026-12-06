@@ -1,8 +1,9 @@
 use anyhow::{anyhow, Context, Result};
 use formless_protocol::{
-    MessageInfo, ModuleInfo, PromptProposalInfo, SearchHit, SessionInfo, SubagentInfo,
-    TemplateInfo, ToolInfo, ToolMetricsInfo, ToolSummary, ToolVersionInfo, TopicAttemptInfo,
-    TopicFeatureInfo, TopicInfo,
+    FailureSignatureInvocationInfo, MessageInfo, ModuleInfo, PromptProposalInfo, SearchHit,
+    SessionInfo, SubagentInfo, TemplateInfo, ToolFailureHoldInfo, ToolFailureImpact,
+    ToolFailureSignatureInfo, ToolInfo, ToolMetricsInfo, ToolSummary, ToolVersionInfo,
+    TopicAttemptInfo, TopicFeatureInfo, TopicInfo,
 };
 use formless_runtime::Capabilities;
 use rusqlite::{params, Connection, OptionalExtension};
@@ -60,6 +61,9 @@ mod pipeline_storage;
 
 #[path = "optimiser_attempt_schema.rs"]
 mod optimiser_attempt_schema;
+
+#[path = "failure_signatures_storage.rs"]
+pub(crate) mod failure_signatures_storage;
 
 #[path = "storage_replay.rs"]
 mod replay_storage;
@@ -1298,7 +1302,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 84;
+pub const SCHEMA_VERSION: i64 = 86;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1606,7 +1610,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 82] = [
+const MIGRATIONS: [(i64, MigrationStep); 84] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -1979,6 +1983,50 @@ const MIGRATIONS: [(i64, MigrationStep); 82] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, |c| {
+        c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS failure_signatures (
+               id TEXT PRIMARY KEY,
+               error_class TEXT NOT NULL,
+               target_kind TEXT NOT NULL,
+               target TEXT NOT NULL,
+               message_template TEXT NOT NULL,
+               environmental INTEGER NOT NULL CHECK(environmental IN (0,1)),
+               example TEXT NOT NULL,
+               first_seen TEXT NOT NULL,
+               last_seen TEXT NOT NULL
+             );
+             CREATE TABLE IF NOT EXISTS failure_signature_targets (
+               signature_id TEXT NOT NULL REFERENCES failure_signatures(id) ON DELETE CASCADE,
+               tool_id TEXT NOT NULL,
+               tool_name TEXT NOT NULL,
+               first_seen TEXT NOT NULL,
+               last_failed_at TEXT NOT NULL,
+               cleared_at TEXT,
+               PRIMARY KEY(signature_id,tool_id)
+             );
+             CREATE TABLE IF NOT EXISTS failure_signature_events (
+               id INTEGER PRIMARY KEY AUTOINCREMENT,
+               signature_id TEXT NOT NULL REFERENCES failure_signatures(id) ON DELETE CASCADE,
+               invocation_id TEXT NOT NULL,
+               tool_id TEXT NOT NULL,
+               tool_name TEXT NOT NULL,
+               session_id TEXT,
+               outcome TEXT NOT NULL CHECK(outcome IN ('failure','recovery')),
+               created_at TEXT NOT NULL,
+               UNIQUE(signature_id,invocation_id,outcome)
+             );
+             CREATE INDEX IF NOT EXISTS idx_failure_events_signature ON failure_signature_events(signature_id,created_at);
+             CREATE INDEX IF NOT EXISTS idx_failure_targets_tool ON failure_signature_targets(tool_id,cleared_at);",
+        )?;
+        Ok(())
+    }),
+    (86, |c| {
+        Ok(c.execute_batch(
+            "CREATE INDEX IF NOT EXISTS idx_failure_events_cursor
+             ON failure_signature_events(signature_id,id);",
+        )?)
+    }),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -2775,6 +2823,70 @@ impl Store {
         Ok(rows)
     }
 
+    fn purge_failure_signature_session_data(&self, session_id: &str) -> Result<()> {
+        self.ex(
+            "DELETE FROM failure_signature_events WHERE session_id=?1",
+            params![session_id],
+        )?;
+        self.ex(
+            "DELETE FROM failure_signature_events AS event
+             WHERE event.outcome='recovery' AND NOT EXISTS(
+               SELECT 1 FROM failure_signature_events failure
+               WHERE failure.signature_id=event.signature_id
+                 AND failure.tool_id=event.tool_id AND failure.outcome='failure')",
+            [],
+        )?;
+        self.ex(
+            "DELETE FROM failure_signature_targets AS target
+             WHERE NOT EXISTS(
+               SELECT 1 FROM failure_signature_events event
+               WHERE event.signature_id=target.signature_id
+                 AND event.tool_id=target.tool_id AND event.outcome='failure')",
+            [],
+        )?;
+        self.ex(
+            "UPDATE failure_signature_targets AS target
+             SET first_seen=(SELECT MIN(event.created_at) FROM failure_signature_events event
+                             WHERE event.signature_id=target.signature_id AND event.tool_id=target.tool_id
+                               AND event.outcome='failure'),
+                 tool_name=(SELECT event.tool_name FROM failure_signature_events event
+                            WHERE event.signature_id=target.signature_id AND event.tool_id=target.tool_id
+                              AND event.outcome='failure' ORDER BY event.created_at DESC,event.id DESC LIMIT 1),
+                 last_failed_at=(SELECT MAX(event.created_at) FROM failure_signature_events event
+                                 WHERE event.signature_id=target.signature_id AND event.tool_id=target.tool_id
+                                   AND event.outcome='failure'),
+                 cleared_at=(SELECT recovery.created_at
+                             FROM failure_signature_events recovery
+                             WHERE recovery.signature_id=target.signature_id AND recovery.tool_id=target.tool_id
+                               AND recovery.outcome='recovery'
+                               AND recovery.id>(SELECT MAX(failure.id) FROM failure_signature_events failure
+                                               WHERE failure.signature_id=target.signature_id
+                                                 AND failure.tool_id=target.tool_id AND failure.outcome='failure')
+                             ORDER BY recovery.id LIMIT 1)
+             WHERE EXISTS(SELECT 1 FROM failure_signature_events event
+                          WHERE event.signature_id=target.signature_id AND event.tool_id=target.tool_id
+                            AND event.outcome='failure')",
+            [],
+        )?;
+        self.ex(
+            "UPDATE failure_signatures AS signature
+             SET first_seen=(SELECT MIN(event.created_at) FROM failure_signature_events event
+                             WHERE event.signature_id=signature.id AND event.outcome='failure'),
+                 last_seen=(SELECT MAX(event.created_at) FROM failure_signature_events event
+                            WHERE event.signature_id=signature.id AND event.outcome='failure')
+             WHERE EXISTS(SELECT 1 FROM failure_signature_events event
+                          WHERE event.signature_id=signature.id AND event.outcome='failure')",
+            [],
+        )?;
+        self.ex(
+            "DELETE FROM failure_signatures AS signature
+             WHERE NOT EXISTS(SELECT 1 FROM failure_signature_events event
+                              WHERE event.signature_id=signature.id AND event.outcome='failure')",
+            [],
+        )?;
+        Ok(())
+    }
+
     pub(crate) fn topic_session_family(&self, id: &str) -> Result<Vec<String>> {
         let descendants = self
             .conn
@@ -2797,6 +2909,7 @@ impl Store {
             let descendants=st.topic_session_family(id)?;
             let mut deleted=false;
             for session_id in descendants {
+                st.purge_failure_signature_session_data(&session_id)?;
                 st.ex("DELETE FROM topics WHERE source_session_id=?1 AND status IN ('pending_approval','rejected')",params![session_id])?;
                 st.ex("DELETE FROM run_files WHERE session_id=?1 OR run_id IN (SELECT id FROM runs WHERE session_id=?1)", params![session_id])?;
                 st.ex("DELETE FROM run_recaps WHERE session_id=?1 OR run_id IN (SELECT id FROM runs WHERE session_id=?1)",params![session_id])?;
@@ -6828,6 +6941,7 @@ impl Store {
             tool,
             versions,
             metrics,
+            failure_holds: Vec::new(),
             optimiser_attempts,
             version_metrics,
             approval,
@@ -7420,16 +7534,124 @@ impl Store {
         duration_ms: i64,
         retention: usize,
     ) -> Result<()> {
+        self.finish_invocation_with_observed_targets(
+            id,
+            tool_id,
+            status,
+            tag,
+            output,
+            error,
+            duration_ms,
+            retention,
+            &[],
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_invocation_with_observed_targets(
+        &self,
+        id: &str,
+        tool_id: &str,
+        status: &str,
+        tag: &str,
+        output: &str,
+        error: &str,
+        duration_ms: i64,
+        retention: usize,
+        observed_targets: &[failure_signatures_storage::ObservedTarget],
+    ) -> Result<()> {
+        self.finish_invocation_with_observed_targets_and_signature_error(
+            id,
+            tool_id,
+            status,
+            tag,
+            output,
+            error,
+            None,
+            duration_ms,
+            retention,
+            observed_targets,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn finish_invocation_with_observed_targets_and_signature_error(
+        &self,
+        id: &str,
+        tool_id: &str,
+        status: &str,
+        tag: &str,
+        output: &str,
+        error: &str,
+        signature_error: Option<&str>,
+        duration_ms: i64,
+        retention: usize,
+        observed_targets: &[failure_signatures_storage::ObservedTarget],
+    ) -> Result<()> {
         // Stored text goes through the one secret scanner (#709).
         let (output, error) = (
             crate::secrets::redact(output).0,
             crate::secrets::redact(error).0,
         );
+        let signature_error = signature_error
+            .map(|error| crate::secrets::redact(error).0)
+            .unwrap_or_else(|| error.clone());
+        let failed_target = if status == "failure" {
+            failure_signatures_storage::normalized_failure_target(&signature_error)
+        } else {
+            None
+        };
         let tx = self.conn.unchecked_transaction()?;
         tx.execute(
             "UPDATE invocations SET status=?2, tag=?3, output=?4, error=?5, duration_ms=?6 WHERE id=?1",
             params![id, status, tag, output, error, duration_ms],
         )?;
+        if let Some(session_id) = tx
+            .query_row(
+                "SELECT session_id FROM invocations WHERE id=?1",
+                params![id],
+                |row| row.get::<_, Option<String>>(0),
+            )
+            .optional()?
+        {
+            let tool_name: String = tx.query_row(
+                "SELECT name FROM tools WHERE id=?1",
+                params![tool_id],
+                |row| row.get(0),
+            )?;
+            failure_signatures_storage::record_signature_event(
+                &tx,
+                id,
+                tool_id,
+                &tool_name,
+                session_id.as_deref(),
+                status,
+                &signature_error,
+            )?;
+            match status {
+                "success" => failure_signatures_storage::record_signature_recoveries(
+                    &tx,
+                    id,
+                    tool_id,
+                    &tool_name,
+                    session_id.as_deref(),
+                    observed_targets,
+                    None,
+                    true,
+                )?,
+                "failure" => failure_signatures_storage::record_signature_recoveries(
+                    &tx,
+                    id,
+                    tool_id,
+                    &tool_name,
+                    session_id.as_deref(),
+                    observed_targets,
+                    failed_target.as_ref(),
+                    false,
+                )?,
+                _ => {}
+            }
+        }
         prune_invocations(&tx, tool_id, retention)?;
         tx.commit()?;
         Ok(())
@@ -7489,6 +7711,14 @@ impl Store {
         tx.execute(
             "INSERT INTO invocations(id,tool_id,version,session_id,run_id,parent_id,status,tag,input,output,error,duration_ms,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13)",
             params![id, tool_id, version, session_id, run_id, parent_id, status, tag, input, output, error, duration_ms, now()],
+        )?;
+        let tool_name: String = tx.query_row(
+            "SELECT name FROM tools WHERE id=?1",
+            params![tool_id],
+            |row| row.get(0),
+        )?;
+        failure_signatures_storage::record_signature_event(
+            &tx, &id, tool_id, &tool_name, session_id, status, &error,
         )?;
         prune_invocations(&tx, tool_id, retention)?;
         tx.commit()?;

@@ -3257,6 +3257,27 @@ All thresholds in this section are **configurable** (§13); defaults stated.
   automatically. Wrappers `find_tools` brings in beside a raw MCP tool
   count toward its limit, and only the Tools it returns are loaded.
 
+- **Failure signatures.** Terminal Invocation failures are normalized locally
+  into signatures that group the same error class, target and redacted message
+  template across Tools and Sessions. Environmental signatures (recognized
+  HTTP/network failures and target-specific missing paths or binaries) hold
+  Candidate generation for each affected Tool until a successful live
+  operation by that Tool exercises the same target, or the configured
+  optimiser cooldown expires. Cooldown expiry releases generation without
+  marking the signature cleared; only matching observed success clears it.
+  Capabilities and Invocation inputs are not recovery evidence. Code-shaped
+  failures do not hold Candidates. Signature history and affected-Tool state
+  remain visible after recovery. Signature storage contains normalized
+  examples and opaque path identities, never raw Invocation inputs.
+  Missing-path targets use a domain-separated hash of the full normalized
+  path, not a shared parent/root identity, so sibling paths remain distinct
+  and recovery is exact without persisting raw paths.
+  Invocation history is returned in pages of 100, oldest first. Requests carry
+  an optional event-ID cursor (`--cursor EVENT_ID` in the CLI; omitted for the
+  first page); responses include invocations and a nullable `next_cursor` event
+  ID. The CLI prints the continuation cursor, the TUI uses n in the Invocation
+  pager, and the web Metrics view offers Load more Invocations.
+
 - **Trigger:** success rate **< 90%** over the last **≥20** Invocations
   (rolling window: last 100). Only the primary metric triggers.
 - A **background optimiser job** in the daemon queues on trigger and executes
@@ -4961,7 +4982,10 @@ run_tool = "network_policy"     # a registry Tool, or…
   changes, clamps when removed and scrolls into view. Enter loads the highlighted
   Tool's existing all-time detail; unrelated cached detail stays hidden behind
   an activation hint. Mouse rows use the same identity/order. General paging
-  keys and visible-capacity movement follow the list-key rules below.
+  keys and visible-capacity movement follow the list-key rules below. The
+  Metrics view also lists failure signatures, their affected Tools/Sessions,
+  failure counts and first/last-seen times, with redacted examples and
+  Invocation-history drilldowns; the web Metrics view provides the same detail.
 - **Bulk actions.** In the TUI Sessions view, Space marks rows (✓, with
   the count in the panel title) and Esc clears the marks. With marks:
   `a` archives them (or restores them if all are archived), `e` exports
@@ -6132,6 +6156,10 @@ previous headless Run's Session.
     visible countdown.
 - `formless tools list|show|run|export|import …` — registry inspection,
   direct runs and transfer.
+  - `formless tools failures` lists normalized failure signatures and their
+    affected-Tool Invocation history. `--signature ID --cursor EVENT_ID`
+    retrieves a page of up to 100 Invocations; pass the printed event-ID cursor
+    to continue.
   - `show NAME [--json]` prints the description, Capabilities, memory,
     stats, attention reasons, versions and schemas.
   - `run NAME --input JSON [--yes] [--session ID]` runs the Tool through

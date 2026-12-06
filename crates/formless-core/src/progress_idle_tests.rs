@@ -145,6 +145,7 @@ async fn live_tool_progress_flushes_without_another_host_call() {
         cfg,
         handle: tokio::runtime::Handle::current(),
         emitted: StdMutex::new(None),
+        observed_targets: StdMutex::new(Vec::new()),
         artifact_dir: root.join("artifacts"),
     };
     let (tx, mut rx) = mpsc::channel(8);
