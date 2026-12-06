@@ -6791,9 +6791,11 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
   `:`/`=` and quoted assignments keep conservative masking. This heuristic
   cannot distinguish an unquoted plain-word secret from ordinary prose;
   masking known submitted credential values and configured patterns remains
-  unconditional. A Tool result holding
-  one is still sent to the model, with a one-time note per Tool and kind
-  in the Run.
+  unconditional. The generic `sk-` rule leaves lowercase names made of
+  short, hyphen-separated words intact in text and URL path segments.
+  Provider namespaces, opaque values and credential contexts still use
+  conservative masking. A Tool result holding a secret is still sent to
+  the model, with a one-time note per Tool and kind in the Run.
   Recorded payloads never leave the data dir except redacted, to the user's
   own endpoint, for optimisation.
 - **Uninstalling.** `formless uninstall [--keep-data] [--keep-binary]
