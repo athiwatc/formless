@@ -776,10 +776,11 @@ async fn the_agent_loads_enabled_skills() {
     );
     assert_eq!(store.get_skill("report-writer").unwrap().unwrap().loads, 1);
     // Bundled scripts are listed with how (not) to run them.
-    assert_eq!(
-        loaded["scripts"],
-        serde_json::json!(["SKILL.md", "bin/fake-elf", "scripts/run"])
-    );
+    #[cfg(unix)]
+    let expected_paths = ["SKILL.md", "bin/fake-elf", "scripts/run"];
+    #[cfg(not(unix))]
+    let expected_paths = ["bin/fake-elf", "scripts/run"];
+    assert_eq!(loaded["scripts"], serde_json::json!(expected_paths));
     assert_eq!(
         loaded["script_flags"],
         serde_json::to_value(&info.script_flags).unwrap()

@@ -656,6 +656,33 @@ fn source_directory_name(
     None
 }
 
+/// Resolve the selected ZIP directory to its on-disk spelling for matching
+/// archive evidence. Use directory identity, not a case-insensitive string
+/// comparison, so distinct directories never share evidence.
+fn zip_root_spelling(staging: &Path, relative: &Path) -> Result<PathBuf> {
+    let mut actual = staging.to_path_buf();
+    for component in relative.components() {
+        let name = component.as_os_str();
+        let entries = std::fs::read_dir(&actual)?.collect::<std::io::Result<Vec<_>>>()?;
+        if entries.iter().any(|entry| entry.file_name() == name) {
+            actual.push(name);
+            continue;
+        }
+        let selected = same_file::Handle::from_path(actual.join(name))?;
+        let mut matched = None;
+        for entry in entries {
+            if entry.file_type()?.is_dir()
+                && same_file::Handle::from_path(entry.path())? == selected
+            {
+                matched = Some(entry.path());
+                break;
+            }
+        }
+        actual = matched.context("could not identify the selected ZIP Skill directory")?;
+    }
+    Ok(actual.strip_prefix(staging)?.to_path_buf())
+}
+
 /// A fetched, validated skill not yet installed (no database access, so
 /// slow fetches never hold the store).
 pub struct Staged {
@@ -732,20 +759,18 @@ fn prepare_inner(
             }
         }
     }
-    let selected_root = staged.root.strip_prefix(&staging)?.to_path_buf();
-    staged.zip_executable_files = archive_executable_files
-        .into_iter()
-        .filter_map(|path| {
-            let path = Path::new(&path);
-            let relative = if selected_root.as_os_str().is_empty() {
-                path
-            } else {
-                path.strip_prefix(&selected_root).ok()?
-            };
-            (!relative.as_os_str().is_empty())
-                .then(|| relative.to_string_lossy().replace('\\', "/"))
-        })
-        .collect();
+    let selected_root = staged.root.strip_prefix(&staging)?;
+    if !archive_executable_files.is_empty() {
+        let selected_root = zip_root_spelling(&staging, selected_root)?;
+        staged.zip_executable_files = archive_executable_files
+            .into_iter()
+            .filter_map(|path| {
+                let relative = Path::new(&path).strip_prefix(&selected_root).ok()?;
+                (!relative.as_os_str().is_empty())
+                    .then(|| relative.to_string_lossy().replace('\\', "/"))
+            })
+            .collect();
+    }
     staged.zip_executable_files.sort();
     staged.zip_executable_files.dedup();
     staged.files = files(&staged.root)?;
