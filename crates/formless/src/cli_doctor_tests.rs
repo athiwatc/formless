@@ -33,6 +33,86 @@ fn naming_status_reports_auto_download_and_model_size() {
     assert!(status.contains("409 MiB"), "{status}");
 }
 
+#[test]
+fn doctor_reports_model_alias_cycles_without_a_configured_provider() {
+    let f = Fixture::new();
+    std::fs::write(
+        &f.paths.config_file(),
+        "[provider]\nbase_url = \"\"\nmodel = \"\"\n\n[provider.aliases]\nfast = \"middle\"\nmiddle = \"fast\"\n",
+    )
+    .unwrap();
+
+    let problems = super::doctor_report(&f.paths, true).unwrap();
+    let alias_problem = problems
+        .iter()
+        .find(|problem| problem.what.contains("invalid model aliases"))
+        .expect("doctor should report the invalid alias configuration");
+    assert!(
+        alias_problem.what.contains("cycle"),
+        "{}",
+        alias_problem.what
+    );
+    f.assert_no_provider_calls();
+}
+
+#[test]
+fn doctor_reports_aliases_shadowing_listed_custom_model_ids() {
+    let provider = formless_core::config::ProviderCfg {
+        aliases: [("custom-real-id".into(), "friendly".into())].into(),
+        ..Default::default()
+    };
+    let problem =
+        super::doctor_model_alias_problem("default", &provider, &["custom-real-id".into()])
+            .expect("doctor should reject aliases that shadow listed endpoint IDs");
+
+    assert!(
+        problem.what.contains("shadows a real model id"),
+        "{}",
+        problem.what
+    );
+}
+
+#[test]
+fn doctor_suggests_a_cheaper_imported_model_for_background_tasks() {
+    let f = Fixture::new();
+    let mut cfg = Config::load_file_only(&f.paths).unwrap();
+    cfg.provider.model = "main".into();
+    cfg.provider.base_url.clear();
+    let retrieved_at = chrono::Utc::now().to_rfc3339();
+    cfg.provider.prices.insert(
+        "main".into(),
+        formless_core::config::ModelPrice {
+            input: 10.0,
+            output: 20.0,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: Some(retrieved_at.clone()),
+        },
+    );
+    cfg.provider.prices.insert(
+        "cheap".into(),
+        formless_core::config::ModelPrice {
+            input: 2.0,
+            output: 4.0,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: Some(retrieved_at),
+        },
+    );
+    cfg.save(&f.paths).unwrap();
+
+    let output = f.run("p", &["doctor"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("set provider.utility_model to use it"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("cheap is at least 50% cheaper"), "{stdout}");
+    assert!(stdout.contains("approval summaries"), "{stdout}");
+    assert!(!stdout.contains("Making provider request"), "{stdout}");
+    f.assert_no_provider_calls();
+}
+
 struct OwnedChild(Child);
 impl Drop for OwnedChild {
     fn drop(&mut self) {

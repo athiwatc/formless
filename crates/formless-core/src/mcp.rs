@@ -11,7 +11,7 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-use tokio::sync::{oneshot, watch, Mutex};
+use tokio::sync::{oneshot, watch, Mutex, RwLock};
 
 use crate::auth::OAuthTokenFailure;
 use crate::config::{McpCfg, McpServerCfg};
@@ -249,6 +249,44 @@ mod response_error_tests {
     }
 }
 
+#[derive(Default)]
+struct HttpSession {
+    id: Option<String>,
+    generation: u64,
+}
+
+#[derive(Clone)]
+struct HttpSessionSnapshot {
+    id: Option<String>,
+    generation: u64,
+}
+
+#[derive(Debug)]
+struct HttpSessionExpired {
+    generation: u64,
+}
+
+impl std::fmt::Display for HttpSessionExpired {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Streamable HTTP session expired")
+    }
+}
+
+impl std::error::Error for HttpSessionExpired {}
+
+struct SessionRecoveryGuard<'a> {
+    alive: &'a AtomicBool,
+    completed: bool,
+}
+
+impl Drop for SessionRecoveryGuard<'_> {
+    fn drop(&mut self) {
+        if !self.completed {
+            self.alive.store(false, Ordering::SeqCst);
+        }
+    }
+}
+
 /// How messages reach the server.
 enum Io {
     /// A child process: newline-delimited JSON-RPC on stdin/stdout.
@@ -262,7 +300,9 @@ enum Io {
         client: reqwest::Client,
         url: String,
         headers: Vec<(String, String)>,
-        session: StdMutex<Option<String>>,
+        session: StdMutex<HttpSession>,
+        session_gate: RwLock<()>,
+        cached_bearer: StdMutex<Option<String>>,
         /// For OAuth tokens (`formless mcp login`): (paths, server name).
         auth: (Paths, String),
     },
@@ -286,8 +326,29 @@ pub struct Connection {
     next_id: AtomicU64,
     alive: Arc<AtomicBool>,
     last_used: AtomicU64,
+    active_requests: StdMutex<usize>,
+    http_cleanup_tasks: StdMutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Set when the server announces `notifications/tools/list_changed`.
     pub tools_changed: Arc<AtomicBool>,
+}
+
+struct ActiveRequest(Arc<Connection>);
+
+impl Drop for ActiveRequest {
+    fn drop(&mut self) {
+        let mut active_requests = self.0.active_requests.locked();
+        debug_assert!(*active_requests > 0);
+        *active_requests -= 1;
+        self.0.last_used.store(now_secs(), Ordering::SeqCst);
+    }
+}
+
+fn initialize_params() -> Value {
+    json!({
+        "protocolVersion": PROTOCOL_VERSION,
+        "capabilities": {},
+        "clientInfo": {"name": "formless", "version": env!("CARGO_PKG_VERSION")}
+    })
 }
 
 fn now_secs() -> u64 {
@@ -348,6 +409,28 @@ fn with_headers(
     req
 }
 
+const HTTP_SESSION_DELETE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
+
+fn http_session_delete_request(
+    client: reqwest::Client,
+    url: &str,
+    headers: &[(String, String)],
+    session_id: String,
+    bearer: Option<String>,
+) -> reqwest::RequestBuilder {
+    let mut request = with_headers(client.delete(url), headers)
+        .header("mcp-session-id", session_id)
+        .header("mcp-protocol-version", PROTOCOL_VERSION);
+    if let Some(token) = bearer {
+        request = request.bearer_auth(token);
+    }
+    request
+}
+
+async fn bound_http_session_delete(future: impl std::future::Future<Output = ()>) {
+    let _ = tokio::time::timeout(HTTP_SESSION_DELETE_TIMEOUT, future).await;
+}
+
 impl Connection {
     /// Connect to a configured server and complete the MCP handshake.
     pub async fn start(paths: &Paths, name: &str, cfg: &McpServerCfg) -> Result<Arc<Self>> {
@@ -406,15 +489,7 @@ impl Connection {
     }
 
     async fn initialize(self: &Arc<Self>) -> Result<()> {
-        self.request(
-            "initialize",
-            json!({
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {},
-                "clientInfo": {"name": "formless", "version": env!("CARGO_PKG_VERSION")}
-            }),
-        )
-        .await?;
+        self.request("initialize", initialize_params()).await?;
         self.notify("notifications/initialized", json!({})).await
     }
 
@@ -452,6 +527,8 @@ impl Connection {
             next_id: AtomicU64::new(1),
             alive,
             last_used: AtomicU64::new(now_secs()),
+            active_requests: StdMutex::new(0),
+            http_cleanup_tasks: StdMutex::new(Vec::new()),
             tools_changed: changed,
         })
     }
@@ -533,7 +610,9 @@ impl Connection {
                 client: reqwest::Client::new(),
                 url: cfg.url.clone(),
                 headers: cfg.headers.clone().into_iter().collect(),
-                session: StdMutex::new(None),
+                session: StdMutex::new(HttpSession::default()),
+                session_gate: RwLock::new(()),
+                cached_bearer: StdMutex::new(None),
                 auth: (paths.clone(), name.to_string()),
             },
             Default::default(),
@@ -615,6 +694,38 @@ impl Connection {
         self.alive.load(Ordering::SeqCst)
     }
 
+    fn begin_request(self: &Arc<Self>) -> Result<Option<ActiveRequest>> {
+        if !matches!(&self.io, Io::Http { .. }) {
+            if !self.is_alive() {
+                return Err(anyhow!("MCP server is not running"));
+            }
+            self.last_used.store(now_secs(), Ordering::SeqCst);
+            return Ok(None);
+        }
+        let mut active_requests = self.active_requests.locked();
+        if !self.is_alive() {
+            return Err(anyhow!("MCP server is not running"));
+        }
+        *active_requests += 1;
+        self.last_used.store(now_secs(), Ordering::SeqCst);
+        drop(active_requests);
+        Ok(Some(ActiveRequest(self.clone())))
+    }
+
+    fn should_reap_idle(&self, now: u64, idle_secs: u64) -> bool {
+        let active_requests = self.active_requests.locked();
+        if !self.is_alive() {
+            return true;
+        }
+        if *active_requests > 0
+            || now.saturating_sub(self.last_used.load(Ordering::SeqCst)) < idle_secs
+        {
+            return false;
+        }
+        self.alive.store(false, Ordering::SeqCst);
+        true
+    }
+
     /// Send a message whose answer (if any) arrives through `route`.
     async fn write(&self, msg: &Value) -> Result<()> {
         match &self.io {
@@ -649,12 +760,38 @@ impl Connection {
     /// Streamable HTTP: POST one message; with `want`, read its answer
     /// from the JSON or SSE body. 429/5xx are retried with jittered backoff.
     async fn http_post(&self, msg: &Value, want: Option<u64>) -> Result<Option<Value>> {
+        let Io::Http { session_gate, .. } = &self.io else {
+            return Err(anyhow!("not an HTTP connection"));
+        };
+        let (response, session) = {
+            let _session_gate = session_gate.read().await;
+            if !self.is_alive() {
+                return Err(anyhow!("MCP server is not running"));
+            }
+            self.http_post_request_inner(msg, None, true).await?
+        };
+        self.http_post_response_inner(response, session, want).await
+    }
+
+    async fn http_post_unlocked(&self, msg: &Value, want: Option<u64>) -> Result<Option<Value>> {
+        let (response, session) = self.http_post_request_inner(msg, None, true).await?;
+        self.http_post_response_inner(response, session, want).await
+    }
+
+    async fn http_post_request_inner(
+        &self,
+        msg: &Value,
+        session_override: Option<HttpSessionSnapshot>,
+        update_session: bool,
+    ) -> Result<(reqwest::Response, HttpSessionSnapshot)> {
         let Io::Http {
             client,
             url,
             headers,
             session,
+            cached_bearer,
             auth: (paths, server),
+            ..
         } = &self.io
         else {
             return Err(anyhow!("not an HTTP connection"));
@@ -669,14 +806,24 @@ impl Connection {
         } else {
             crate::mcp_auth::bearer(paths, server, url).await?
         };
+        if !fixed_auth {
+            *cached_bearer.locked() = bearer.clone();
+        }
         let mut refreshed = false;
         let mut attempt = 0u32;
+        let request_session = session_override.unwrap_or_else(|| {
+            let session = session.locked();
+            HttpSessionSnapshot {
+                id: session.id.clone(),
+                generation: session.generation,
+            }
+        });
         let resp = loop {
             let mut req = with_headers(client.post(url), headers)
                 .header("accept", "application/json, text/event-stream")
                 .header("mcp-protocol-version", PROTOCOL_VERSION)
                 .json(msg);
-            if let Some(id) = session.locked().clone() {
+            if let Some(id) = &request_session.id {
                 req = req.header("mcp-session-id", id);
             }
             if let Some(token) = &bearer {
@@ -690,9 +837,11 @@ impl Connection {
                     Ok(token) => token,
                     Err(error) => return Err(refresh_request_failure(server, status, error)),
                 });
+                *cached_bearer.locked() = bearer.clone();
                 continue;
             }
             if matches!(status, 401 | 403) {
+                self.mark_http_session_dead(request_session.generation);
                 return Err(McpRequestFailure {
                     message: format!(
                         "MCP server '{server}' needs authorization: run `formless mcp login {server}`"
@@ -711,19 +860,56 @@ impl Connection {
                 attempt += 1;
                 continue;
             }
+            if status == 404 && request_session.id.is_some() {
+                return Err(HttpSessionExpired {
+                    generation: request_session.generation,
+                }
+                .into());
+            }
             // Servers without Streamable HTTP reject the initialize POST.
             if msg["method"] == "initialize" && matches!(status, 404 | 405) {
                 return Err(LegacySseFallback.into());
             }
             break resp.error_for_status()?;
         };
-        if let Some(id) = resp
-            .headers()
-            .get("mcp-session-id")
-            .and_then(|v| v.to_str().ok())
-        {
-            *session.locked() = Some(id.to_string());
+        if update_session {
+            if let Some(id) = resp
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|v| v.to_str().ok())
+            {
+                let mut session = session.locked();
+                if !self.is_alive() {
+                    session.id = None;
+                    session.generation = session.generation.wrapping_add(1);
+                    drop(session);
+                    self.schedule_http_session_delete(id.to_string(), bearer.clone());
+                } else if session.generation == request_session.generation
+                    && session.id.as_deref() != Some(id)
+                {
+                    session.id = Some(id.to_string());
+                    session.generation = session.generation.wrapping_add(1);
+                }
+            }
         }
+        let response_session = if update_session {
+            let session = session.locked();
+            HttpSessionSnapshot {
+                id: session.id.clone(),
+                generation: session.generation,
+            }
+        } else {
+            request_session
+        };
+        Ok((resp, response_session))
+    }
+
+    async fn http_post_response_inner(
+        &self,
+        resp: reqwest::Response,
+        session: HttpSessionSnapshot,
+        want: Option<u64>,
+    ) -> Result<Option<Value>> {
         let Some(want) = want else {
             return Ok(None);
         };
@@ -746,10 +932,33 @@ impl Connection {
             if m["id"].as_u64() == Some(want) && m.get("method").is_none() {
                 answer = Some(m);
             } else if let Some(reply) = route(&m, &self.pending, &self.tools_changed) {
-                let _ = Box::pin(self.http_post(&reply, None)).await;
+                let _ = Box::pin(self.http_post_server_reply(&reply, session.clone())).await;
             }
         }
+        if let Some(error) = answer.as_ref().and_then(|reply| reply.get("error")) {
+            let error = response_error(error);
+            if error
+                .downcast_ref::<McpRequestFailure>()
+                .is_some_and(|failure| failure.auth_required)
+            {
+                self.mark_http_session_dead(session.generation);
+            }
+            return Err(error);
+        }
         Ok(answer)
+    }
+
+    async fn http_post_server_reply(
+        &self,
+        msg: &Value,
+        session: HttpSessionSnapshot,
+    ) -> Result<()> {
+        let (response, session) = self
+            .http_post_request_inner(msg, Some(session), false)
+            .await?;
+        self.http_post_response_inner(response, session, None)
+            .await?;
+        Ok(())
     }
 
     async fn notify(&self, method: &str, params: Value) -> Result<()> {
@@ -757,13 +966,102 @@ impl Connection {
             .await
     }
 
-    /// Send a request and wait for its answer. Dropping the future (the
-    /// call was cancelled) tells the server with `notifications/cancelled`.
-    pub async fn request(self: &Arc<Self>, method: &str, params: Value) -> Result<Value> {
+    async fn recover_http_session(self: &Arc<Self>, expired_generation: u64) -> Result<()> {
+        let Io::Http {
+            session,
+            session_gate,
+            ..
+        } = &self.io
+        else {
+            return Err(anyhow!("not an HTTP connection"));
+        };
+        let _recovery = session_gate.write().await;
         if !self.is_alive() {
             return Err(anyhow!("MCP server is not running"));
         }
-        self.last_used.store(now_secs(), Ordering::SeqCst);
+        let should_initialize = {
+            let mut session = session.locked();
+            if session.generation == expired_generation {
+                session.id = None;
+                session.generation = session.generation.wrapping_add(1);
+                true
+            } else {
+                false
+            }
+        };
+        if should_initialize {
+            let mut recovery = SessionRecoveryGuard {
+                alive: &self.alive,
+                completed: false,
+            };
+            if let Err(error) = self.initialize_http_session_inner().await {
+                return Err(error).context("reinitialize expired Streamable HTTP session");
+            }
+            if !self.is_alive() {
+                self.stop_http_session();
+                return Err(anyhow!("MCP server is not running"));
+            }
+            recovery.completed = true;
+        }
+        Ok(())
+    }
+
+    async fn initialize_http_session_inner(&self) -> Result<()> {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let msg = json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "initialize",
+            "params": initialize_params(),
+        });
+        self.http_post_unlocked(&msg, Some(id))
+            .await?
+            .context("the server sent no answer")?;
+        self.http_post_unlocked(
+            &json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized",
+                "params": {},
+            }),
+            None,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn http_request(self: &Arc<Self>, msg: &Value, id: u64) -> Result<Option<Value>> {
+        match self.http_post(msg, Some(id)).await {
+            Ok(response) => Ok(response),
+            Err(error) => {
+                let Some(expired) = error.downcast_ref::<HttpSessionExpired>() else {
+                    return Err(error);
+                };
+                self.recover_http_session(expired.generation).await?;
+                match self.http_post(msg, Some(id)).await {
+                    Err(error) => {
+                        if let Some(expired) = error.downcast_ref::<HttpSessionExpired>() {
+                            self.mark_http_session_dead(expired.generation);
+                        }
+                        Err(error)
+                    }
+                    response => response,
+                }
+            }
+        }
+    }
+
+    fn mark_http_session_dead(&self, generation: u64) {
+        if let Io::Http { session, .. } = &self.io {
+            if session.locked().generation == generation {
+                self.alive.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+
+    /// Send a request and wait for its answer. Dropping the future (the
+    /// call was cancelled) tells the server with `notifications/cancelled`.
+    pub async fn request(self: &Arc<Self>, method: &str, params: Value) -> Result<Value> {
+        let _activity = self.begin_request()?;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         struct CancelOnDrop(Option<(Arc<Connection>, u64)>);
         impl Drop for CancelOnDrop {
@@ -786,29 +1084,10 @@ impl Connection {
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let mut guard = CancelOnDrop(Some((self.clone(), id)));
         let answer = if let Io::Http { .. } = self.io {
-            match self.http_post(&msg, Some(id)).await {
-                Ok(Some(reply)) => match reply.get("error") {
-                    Some(e) => {
-                        let error = response_error(e);
-                        if error
-                            .downcast_ref::<McpRequestFailure>()
-                            .is_some_and(|failure| failure.auth_required)
-                        {
-                            self.alive.store(false, Ordering::SeqCst);
-                        }
-                        Err(error)
-                    }
-                    None => Ok(reply["result"].clone()),
-                },
-                Ok(None) => {
-                    self.alive.store(false, Ordering::SeqCst);
-                    Err(anyhow!("the server sent no answer"))
-                }
-                Err(error) => {
-                    self.alive.store(false, Ordering::SeqCst);
-                    Err(error)
-                }
-            }
+            self.http_request(&msg, id)
+                .await
+                .and_then(|reply| reply.context("the server sent no answer"))
+                .map(|reply| reply["result"].clone())
         } else {
             let (tx, rx) = oneshot::channel();
             {
@@ -877,7 +1156,67 @@ impl Connection {
         }
     }
 
-    /// Stop the server: kill a stdio process group, close an event stream.
+    fn stop_http_session(&self) {
+        let (session_id, bearer) = if let Io::Http {
+            session,
+            cached_bearer,
+            ..
+        } = &self.io
+        {
+            let mut session = session.locked();
+            session.generation = session.generation.wrapping_add(1);
+            (session.id.take(), cached_bearer.locked().take())
+        } else {
+            (None, None)
+        };
+        let Some(session_id) = session_id else {
+            return;
+        };
+        self.schedule_http_session_delete(session_id, bearer);
+    }
+
+    fn schedule_http_session_delete(&self, session_id: String, bearer: Option<String>) {
+        let Io::Http {
+            client,
+            url,
+            headers,
+            ..
+        } = &self.io
+        else {
+            return;
+        };
+        let (client, url, headers) = (client.clone(), url.clone(), headers.clone());
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            let task = runtime.spawn(async move {
+                bound_http_session_delete(async move {
+                    let request =
+                        http_session_delete_request(client, &url, &headers, session_id, bearer);
+                    match request.send().await {
+                        Ok(response)
+                            if response.status().is_success()
+                                || response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED => {
+                        }
+                        _ => {}
+                    }
+                })
+                .await;
+            });
+            self.http_cleanup_tasks.locked().push(task);
+        }
+    }
+
+    pub(crate) async fn await_http_session_cleanup(&self) {
+        let tasks = {
+            let mut tasks = self.http_cleanup_tasks.locked();
+            std::mem::take(&mut *tasks)
+        };
+        for task in tasks {
+            let _ = task.await;
+        }
+    }
+
+    /// Stop the server: kill a stdio process group, close an event stream,
+    /// or terminate an HTTP session best-effort.
     pub fn stop(&self) {
         self.alive.store(false, Ordering::SeqCst);
         self.stop_signal.send_replace(true);
@@ -904,7 +1243,7 @@ impl Connection {
                 }
             }
             Io::LegacySse { reader, .. } => reader.abort(),
-            Io::Http { .. } => {}
+            Io::Http { .. } => self.stop_http_session(),
         }
         if let Some(mut reader) = self.stderr_reader.locked().take() {
             if let Ok(runtime) = tokio::runtime::Handle::try_current() {
@@ -935,6 +1274,183 @@ impl Drop for Connection {
 fn fail_pending(pending: &Pending, message: &str) {
     for (_, sender) in std::mem::take(&mut *pending.locked()) {
         let _ = sender.send(Err(message.to_string()));
+    }
+}
+
+#[cfg(test)]
+mod http_cleanup_tests {
+    use super::*;
+    use tokio::sync::oneshot;
+
+    fn synthetic_connection() -> Arc<Connection> {
+        let paths = Paths {
+            data_dir: std::path::PathBuf::from("/nonexistent/mcp-stop-test"),
+            config_dir: std::path::PathBuf::from("/nonexistent/mcp-stop-test"),
+            profile: "default".into(),
+        };
+        Connection::new(
+            Io::Http {
+                client: reqwest::Client::new(),
+                url: String::new(),
+                headers: Vec::new(),
+                session: StdMutex::new(HttpSession {
+                    id: None,
+                    generation: 1,
+                }),
+                session_gate: RwLock::new(()),
+                cached_bearer: StdMutex::new(None),
+                auth: (paths, "synthetic-server".into()),
+            },
+            Default::default(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        )
+    }
+
+    fn add_pending_http_cleanup(
+        connection: &Connection,
+    ) -> (oneshot::Sender<()>, oneshot::Receiver<()>, Arc<AtomicBool>) {
+        let (release, pending) = oneshot::channel();
+        let (started, started_signal) = oneshot::channel();
+        let completed = Arc::new(AtomicBool::new(false));
+        let handler_completed = completed.clone();
+        connection
+            .http_cleanup_tasks
+            .locked()
+            .push(tokio::spawn(async move {
+                let _ = started.send(());
+                let _ = pending.await;
+                handler_completed.store(true, Ordering::SeqCst);
+            }));
+        (release, started_signal, completed)
+    }
+
+    #[test]
+    fn http_session_delete_request_uses_cached_bearer() {
+        let request = http_session_delete_request(
+            reqwest::Client::new(),
+            "http://example.invalid/mcp",
+            &[],
+            "synthetic-session".into(),
+            Some("synthetic-cached-token".into()),
+        )
+        .build()
+        .unwrap();
+
+        assert_eq!(request.method(), reqwest::Method::DELETE);
+        assert_eq!(
+            request
+                .headers()
+                .get("mcp-session-id")
+                .and_then(|value| value.to_str().ok()),
+            Some("synthetic-session")
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get("mcp-protocol-version")
+                .and_then(|value| value.to_str().ok()),
+            Some(PROTOCOL_VERSION)
+        );
+        assert_eq!(
+            request
+                .headers()
+                .get("authorization")
+                .and_then(|value| value.to_str().ok()),
+            Some("Bearer synthetic-cached-token")
+        );
+    }
+
+    #[tokio::test]
+    async fn stop_all_waits_for_http_session_cleanup_to_complete() {
+        let connection = synthetic_connection();
+        let (release, started, completed) = add_pending_http_cleanup(&connection);
+        started.await.expect("cleanup task started");
+        let manager = Manager::default();
+        manager
+            .conns
+            .lock()
+            .await
+            .insert("synthetic".into(), connection);
+        let stopping = tokio::spawn(async move { manager.stop_all().await });
+
+        tokio::task::yield_now().await;
+        assert!(
+            !stopping.is_finished(),
+            "stop_all waits while HTTP cleanup is pending"
+        );
+        release.send(()).expect("release pending cleanup");
+        stopping.await.unwrap();
+
+        assert!(completed.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test]
+    async fn http_session_delete_timeout_bounds_a_pending_request() {
+        use tokio::time::{timeout, Duration, Instant};
+
+        assert_eq!(HTTP_SESSION_DELETE_TIMEOUT, Duration::from_secs(1));
+        let started = Instant::now();
+        timeout(
+            Duration::from_secs(5),
+            bound_http_session_delete(std::future::pending::<()>()),
+        )
+        .await
+        .expect("the one-second cleanup timeout bounds the pending request");
+        let elapsed = started.elapsed();
+        assert!(elapsed >= Duration::from_millis(700));
+        assert!(elapsed < Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn manager_stop_returns_while_http_cleanup_is_pending() {
+        use tokio::time::{timeout, Duration};
+
+        let connection = synthetic_connection();
+        let (release, started, completed) = add_pending_http_cleanup(&connection);
+        started.await.expect("cleanup task started");
+        let manager = Manager::default();
+        manager
+            .conns
+            .lock()
+            .await
+            .insert("synthetic".into(), connection.clone());
+        let stop_completed_before_cleanup =
+            timeout(Duration::from_secs(5), manager.stop("synthetic"))
+                .await
+                .is_ok();
+        assert!(!completed.load(Ordering::SeqCst));
+        release.send(()).expect("release pending cleanup");
+        connection.await_http_session_cleanup().await;
+        assert!(completed.load(Ordering::SeqCst));
+        assert!(
+            stop_completed_before_cleanup,
+            "ordinary stop returns without waiting for HTTP cleanup"
+        );
+    }
+}
+
+#[cfg(test)]
+mod request_activity_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn non_http_connections_remain_idle_reapable() {
+        let connection = Connection::new(
+            Io::LegacySse {
+                client: reqwest::Client::new(),
+                post_url: String::new(),
+                headers: Vec::new(),
+                reader: tokio::spawn(async {}),
+            },
+            Default::default(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(AtomicBool::new(false)),
+        );
+        let activity = connection.begin_request().unwrap();
+        assert!(activity.is_none());
+        connection.last_used.store(0, Ordering::SeqCst);
+        assert!(connection.should_reap_idle(now_secs() + 1, 1));
     }
 }
 
@@ -1023,6 +1539,9 @@ fn request_failure(error: &anyhow::Error) -> (Option<u16>, bool) {
         auth_required |= failure.auth_required;
     }
     for cause in error.chain() {
+        if cause.downcast_ref::<HttpSessionExpired>().is_some() {
+            http_status.get_or_insert(404);
+        }
         if let Some(failure) = cause.downcast_ref::<McpRequestFailure>() {
             http_status = http_status.or(failure.http_status);
             auth_required |= failure.auth_required;
@@ -1104,7 +1623,7 @@ impl Manager {
         Some(operation())
     }
 
-    fn invalidate_connection_start(&self, server: &str) {
+    fn invalidate_connection_start(&self, server: &str) -> Option<Arc<Connection>> {
         let pending = {
             let mut states = self.connection_start_states.locked();
             let state = states
@@ -1118,9 +1637,10 @@ impl Manager {
             state.lock = Arc::new(Mutex::new(()));
             state.pending_connection.take()
         };
-        if let Some(connection) = pending {
+        if let Some(connection) = &pending {
             connection.stop();
         }
+        pending
     }
 
     fn advance_connection_start_generation(
@@ -1548,10 +2068,7 @@ impl Manager {
         let mut conns = self.conns.lock().await;
         let expired = conns
             .iter()
-            .filter(|(_, connection)| {
-                !connection.is_alive()
-                    || now.saturating_sub(connection.last_used.load(Ordering::SeqCst)) >= idle_secs
-            })
+            .filter(|(_, connection)| connection.should_reap_idle(now, idle_secs))
             .map(|(server, _)| server.clone())
             .collect::<Vec<_>>();
         for server in &expired {
@@ -1672,22 +2189,29 @@ impl Manager {
     }
 
     pub async fn stop_all(&self) {
-        let _reconcile = self.reconcile_lock.lock().await;
-        let mut conns = self.conns.lock().await;
-        let mut servers = self
-            .connection_start_states
-            .locked()
-            .keys()
-            .cloned()
-            .collect::<HashSet<_>>();
-        servers.extend(conns.keys().cloned());
-        for server in servers {
-            self.invalidate_connection_start(&server);
+        let connections = {
+            let _reconcile = self.reconcile_lock.lock().await;
+            let mut conns = self.conns.lock().await;
+            let servers = self
+                .connection_start_states
+                .locked()
+                .keys()
+                .cloned()
+                .collect::<Vec<_>>();
+            let mut connections = servers
+                .into_iter()
+                .filter_map(|server| self.invalidate_connection_start(&server))
+                .collect::<Vec<_>>();
+            for (_, connection) in conns.drain() {
+                connection.stop();
+                connections.push(connection);
+            }
+            self.running_connections.locked().clear();
+            connections
+        };
+        for connection in connections {
+            connection.await_http_session_cleanup().await;
         }
-        for (_, c) in conns.drain() {
-            c.stop();
-        }
-        self.running_connections.locked().clear();
     }
 }
 
@@ -1725,23 +2249,6 @@ pub fn prompt_text(result: &Value) -> String {
 /// Bring the registry in line with a server's tool list: new tools are
 /// added, changed ones get a new version, vanished ones are retired.
 pub fn sync_registry(store: &Store, server: &str, tools: &[McpTool]) -> Result<usize> {
-    sync_registry_inner(store, server, tools, false)
-}
-
-pub fn sync_registry_preserving_retired(
-    store: &Store,
-    server: &str,
-    tools: &[McpTool],
-) -> Result<usize> {
-    store.transaction(|store| sync_registry_inner(store, server, tools, true))
-}
-
-fn sync_registry_inner(
-    store: &Store,
-    server: &str,
-    tools: &[McpTool],
-    preserve_retired: bool,
-) -> Result<usize> {
     let caps = formless_runtime::Capabilities::parse(&[format!("mcp:{server}")])
         .map_err(|e| anyhow!(e))?;
     let mut seen = std::collections::HashSet::new();
@@ -1759,12 +2266,11 @@ fn sync_registry_inner(
                     && v.input_schema == schema
                     && v.code == code =>
             {
-                if info.retired && !preserve_retired {
+                if info.retired {
                     store.set_tool_retired(&info.id, false)?;
                 }
             }
             Some((info, _)) => {
-                let keep_retired = info.retired && preserve_retired;
                 if info.retired {
                     store.set_tool_retired(&info.id, false)?;
                 }
@@ -1779,9 +2285,6 @@ fn sync_registry_inner(
                     "mcp",
                     crate::tool_compatibility::SchemaWritePolicy::ExternalDefinition,
                 )?;
-                if keep_retired {
-                    store.set_tool_retired(&info.id, true)?;
-                }
             }
             None => {
                 store.create_tool_version_with_schema_policy(

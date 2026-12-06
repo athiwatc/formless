@@ -185,6 +185,15 @@ fn usage_report(
     let (artifact_count, artifact_bytes) = crate::artifacts::usage(store)?;
     let inside = store.content_bytes()?;
     let snapshots = store.run_file_usage()?;
+    let routing = &inside["routing"];
+    let routing_calls = routing["calls"]["rows"].as_u64().unwrap_or(0);
+    let routing_tasks = routing["tasks"]["rows"].as_u64().unwrap_or(0);
+    let routing_links = routing["links"]["rows"].as_u64().unwrap_or(0);
+    let routing_payload_bytes = routing["calls"]["payload_bytes"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(routing["tasks"]["payload_bytes"].as_u64().unwrap_or(0));
+    let routing_link_id_bytes = routing["links"]["id_bytes"].as_u64().unwrap_or(0);
     let oversized_mcp_logs = crate::mcp_log::over_limit(paths);
     let log_detail = if oversized_mcp_logs == 0 {
         "daemon and MCP server logs".to_owned()
@@ -202,6 +211,7 @@ fn usage_report(
         json!({"kind": "invocation logs", "bytes": inside["invocations"], "detail": "Tool inputs and outputs, inside the database", "inside_db": true}),
         json!({"kind": "tool versions", "bytes": inside["tool_versions"], "detail": "every version's code, inside the database", "inside_db": true}),
         json!({"kind": "file snapshots", "bytes": snapshots.retained_bytes.saturating_add(snapshots.after_state_bytes), "rows": snapshots.rows, "retained_files": snapshots.retained_files, "before_bytes": snapshots.before_bytes, "metadata_bytes": snapshots.metadata_bytes, "after_state_bytes": snapshots.after_state_bytes, "detail": format!("{} recorded paths, {} retained snapshots, inside the database", snapshots.rows, snapshots.retained_files), "inside_db": true}),
+        json!({"kind": "routing receipts", "bytes": routing_payload_bytes.saturating_add(routing_link_id_bytes), "calls": routing_calls, "tasks": routing_tasks, "links": routing_links, "payload_bytes": routing_payload_bytes, "link_id_bytes": routing_link_id_bytes, "detail": format!("{routing_calls} calls, {routing_tasks} tasks, {routing_links} links; UTF-8 payload and link-ID bytes are logical only, excluding indexes and SQLite page overhead"), "inside_db": true}),
         json!({"kind": "artifacts", "bytes": artifact_bytes, "detail": format!("{artifact_count} stored outputs")}),
         json!({"kind": "logs", "bytes": crate::logs::log_usage(paths) + disk.mcp_logs, "detail": log_detail, "oversized_mcp_logs": oversized_mcp_logs}),
         json!({"kind": "skills", "bytes": disk.skills, "detail": "installed skill files"}),
@@ -215,6 +225,53 @@ fn usage_report(
 
 /// What `gc` would free (dry run) or freed: one row per kind.
 pub fn gc(paths: &Paths, store: &Store, cfg: &Config, dry_run: bool) -> Result<Value> {
+    gc_inner(
+        paths,
+        store,
+        cfg,
+        dry_run,
+        true,
+        chrono::Utc::now().timestamp_millis(),
+    )
+    .map(|(report, _)| report)
+}
+
+pub(crate) fn gc_deferred_vacuum(
+    paths: &Paths,
+    store: &Store,
+    cfg: &Config,
+    dry_run: bool,
+) -> Result<(Value, bool)> {
+    gc_inner(
+        paths,
+        store,
+        cfg,
+        dry_run,
+        false,
+        chrono::Utc::now().timestamp_millis(),
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn gc_at(
+    paths: &Paths,
+    store: &Store,
+    cfg: &Config,
+    dry_run: bool,
+    now_ms: i64,
+) -> Result<Value> {
+    gc_inner(paths, store, cfg, dry_run, true, now_ms).map(|(report, _)| report)
+}
+
+fn gc_inner(
+    paths: &Paths,
+    store: &Store,
+    cfg: &Config,
+    dry_run: bool,
+    vacuum_here: bool,
+    now_ms: i64,
+) -> Result<(Value, bool)> {
+    let free = store.free_bytes()?;
     let mut rows = Vec::new();
     // Artifacts past their retention.
     let (n, bytes) = if dry_run {
@@ -239,6 +296,12 @@ pub fn gc(paths: &Paths, store: &Store, cfg: &Config, dry_run: bool) -> Result<V
         "bytes": snapshots.bytes, "pinned_bytes": snapshots.pinned_bytes,
         "remaining_bytes": snapshots.remaining_bytes, "over_budget_bytes": snapshots.over_budget_bytes,
         "detail": format!("keep {} Runs per Session, {} days, {} MiB (run_files.*); active/latest Runs protected; expired paths remain listed", cfg.run_files.keep_runs_per_session, cfg.run_files.max_age_days, cfg.run_files.max_total_mb)}));
+    let routing = store.routing_receipt_gc(cfg, now_ms, dry_run)?;
+    rows.push(json!({"kind": "routing receipts", "items": routing.items(), "bytes": 0,
+        "calls": routing.calls, "tasks": routing.tasks, "links": routing.links,
+        "fully_orphaned_links": routing.fully_orphaned_links,
+        "logical_bytes": routing.logical_bytes(),
+        "detail": format!("{} calls, {} tasks, {} links ({} fully orphaned); per-provider opt-in via provider.routing_retention_days, effective horizon max(retention, routing_window_days); fully orphaned links are removed only with retention enabled, unresolved one-ended links are preserved unless their persisted task expires; {} logical bytes are not immediate database-file shrinkage", routing.calls, routing.tasks, routing.links, routing.fully_orphaned_links, routing.logical_bytes())}));
     // MCP logs cut to their last part.
     let (n, bytes) = crate::mcp_log::compact_logs(paths, crate::mcp_log::KEEP_BYTES, dry_run)?;
     rows.push(json!({"kind": "MCP logs", "items": n, "bytes": bytes,
@@ -336,8 +399,8 @@ pub fn gc(paths: &Paths, store: &Store, cfg: &Config, dry_run: bool) -> Result<V
     rows.push(json!({"kind":"migration backups","items":removed.len(),"bytes":bytes,
         "detail":format!("keep newest {MIGRATION_BACKUPS_KEEP} and receipt-pinned recovery; verify newest before pruning"),"verification_error":verification_error}));
     // Free pages left behind in the database.
-    let free = store.free_bytes()?;
-    if !dry_run && free > 0 {
+    let vacuum_needed = !dry_run && store.free_bytes()? > 0;
+    if vacuum_here && vacuum_needed {
         store.vacuum()?;
     }
     rows.push(
@@ -345,7 +408,10 @@ pub fn gc(paths: &Paths, store: &Store, cfg: &Config, dry_run: bool) -> Result<V
         "detail": "reclaimed with VACUUM"}),
     );
     let total: u64 = rows.iter().map(|r| r["bytes"].as_u64().unwrap_or(0)).sum();
-    Ok(json!({"dry_run": dry_run, "total_bytes": total, "kinds": rows}))
+    Ok((
+        json!({"dry_run": dry_run, "total_bytes": total, "kinds": rows}),
+        vacuum_needed,
+    ))
 }
 
 fn parse_backup_stamp(stamp: &str) -> Option<chrono::NaiveDateTime> {
@@ -365,13 +431,52 @@ fn backup_stamp() -> String {
 /// A consistent copy of the database into `backups/`, keeping the newest
 /// `keep` (SPEC §9.6). Returns the new file.
 pub fn backup(paths: &Paths, store: &Store, keep: usize) -> Result<PathBuf> {
-    let dir = backup_dir(paths);
-    std::fs::create_dir_all(&dir)?;
-    let stamp = backup_stamp();
-    let dest = dir.join(format!("formless-{stamp}.db"));
+    let dest = backup_destination(paths)?;
     store.backup_into(&dest)?;
-    crate::backup_verification::verify(paths, &dest)
-        .context("verify new backup before retention")?;
+    verify_backup_snapshot(paths, &dest)?;
+    finish_backup(paths, store, keep, dest)
+}
+
+pub(crate) fn create_backup_snapshot(paths: &Paths, source: &Store) -> Result<PathBuf> {
+    create_backup_snapshot_with_compactor(paths, source, Store::vacuum_database)
+}
+
+fn create_backup_snapshot_with_compactor(
+    paths: &Paths,
+    source: &Store,
+    compact: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    let dest = backup_destination(paths)?;
+    source.backup_incrementally_into(&dest, compact)?;
+    verify_backup_snapshot(paths, &dest)?;
+    Ok(dest)
+}
+
+fn verify_backup_snapshot(paths: &Paths, dest: &Path) -> Result<()> {
+    if let Err(error) = crate::backup_verification::verify(paths, dest)
+        .context("verify new backup before retention")
+    {
+        if let Err(cleanup_error) = crate::backup_verification::remove_copy(paths, dest) {
+            tracing::warn!(
+                "could not remove unverified backup {}: {cleanup_error:#}",
+                dest.display()
+            );
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", dest.display()));
+            let _ = std::fs::remove_file(sidecar);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) fn finish_backup(
+    paths: &Paths,
+    store: &Store,
+    keep: usize,
+    dest: PathBuf,
+) -> Result<PathBuf> {
     let mut all = list_backups(paths);
     all.reverse(); // newest first
                    // Always retain this verified destination, including after clock rollback
@@ -398,6 +503,13 @@ pub fn backup(paths: &Paths, store: &Store, keep: usize) -> Result<PathBuf> {
         )?;
     }
     Ok(dest)
+}
+
+fn backup_destination(paths: &Paths) -> Result<PathBuf> {
+    let dir = backup_dir(paths);
+    std::fs::create_dir_all(&dir)?;
+    let stamp = backup_stamp();
+    Ok(dir.join(format!("formless-{stamp}.db")))
 }
 
 /// Daily snapshots, oldest first (independent from restore retention).
@@ -837,6 +949,110 @@ mod tests {
             before_restore,
             last_daily: list_copies(paths, "formless-", ".db").pop(),
         }
+    }
+
+    #[test]
+    fn reader_backup_snapshot_is_verified_and_contains_current_rows() {
+        let (fixture, paths) = Fixture::new();
+        let store = Store::open(&paths.db_file()).unwrap();
+        let session = store.create_session(Some("backup fixture".into())).unwrap();
+        let database = paths.db_file();
+        {
+            let connection = rusqlite::Connection::open(&database).unwrap();
+            connection
+                .execute_batch("CREATE TABLE backup_compaction_fixture(payload BLOB NOT NULL)")
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO backup_compaction_fixture(payload) VALUES (?1)",
+                    rusqlite::params![vec![0x5au8; 2 * 1024 * 1024]],
+                )
+                .unwrap();
+            connection
+                .execute("DELETE FROM backup_compaction_fixture", [])
+                .unwrap();
+            connection
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
+        }
+        let source_stats = rusqlite::Connection::open(&database).unwrap();
+        let source_freelist: i64 = source_stats
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap();
+        let source_bytes = path_bytes(&database);
+        assert!(
+            source_freelist > 0,
+            "fixture should retain unused source pages"
+        );
+        let reader = Store::open_reader(&paths.db_file()).unwrap();
+
+        let destination = create_backup_snapshot(&paths, &reader).unwrap();
+        assert!(crate::backup_verification::verified(&paths, &destination).is_some());
+        let copy = Store::open(&destination).unwrap();
+        assert!(copy.get_session(&session.id).unwrap().is_some());
+        let copied_stats = rusqlite::Connection::open(&destination).unwrap();
+        let copied_freelist: i64 = copied_stats
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(copied_freelist, 0, "backup should discard unused pages");
+        assert!(
+            path_bytes(&destination) < source_bytes,
+            "compacted backup should be smaller than the source database"
+        );
+
+        drop(copy);
+        drop(copied_stats);
+        drop(source_stats);
+        drop(reader);
+        drop(store);
+        drop(fixture);
+    }
+
+    #[test]
+    fn copied_backup_survives_compaction_failure_for_verification() {
+        let (fixture, paths) = Fixture::new();
+        let store = Store::open(&paths.db_file()).unwrap();
+        let session = store
+            .create_session(Some("compaction failure fixture".into()))
+            .unwrap();
+        let destination = create_backup_snapshot_with_compactor(&paths, &store, |_| {
+            Err(anyhow!("injected no-space VACUUM failure"))
+        })
+        .unwrap_or_else(|error| {
+            panic!("a valid copied database must survive compaction failure: {error:#}")
+        });
+
+        assert!(crate::backup_verification::verified(&paths, &destination).is_some());
+        let copy = Store::open(&destination).unwrap();
+        assert!(copy.get_session(&session.id).unwrap().is_some());
+
+        drop(copy);
+        drop(store);
+        drop(fixture);
+    }
+
+    #[test]
+    fn unverified_snapshot_is_discarded_without_replacing_last_backup() {
+        let (fixture, paths) = Fixture::new();
+        let store = Store::open(&paths.db_file()).unwrap();
+        store
+            .create_session(Some("verification failure fixture".into()))
+            .unwrap();
+        let previous = create_backup_snapshot(&paths, &store).unwrap();
+        assert!(crate::backup_verification::verified(&paths, &previous).is_some());
+
+        let failed = create_backup_snapshot_with_compactor(&paths, &store, |dest| {
+            std::fs::write(dest, b"not a SQLite database")?;
+            Ok(())
+        });
+        assert!(failed.is_err(), "corrupted copy should fail verification");
+
+        let (last, _) = last_backup(&paths).expect("previous verified backup remains");
+        assert_eq!(last, previous);
+        assert_eq!(list_backups(&paths), vec![previous]);
+
+        drop(store);
+        drop(fixture);
     }
 
     fn seed_external_references(paths: &Paths, make_files: bool) -> Store {
@@ -1685,6 +1901,7 @@ mod tests {
                     {"kind": "invocation logs", "bytes": 5, "detail": "Tool inputs and outputs, inside the database", "inside_db": true},
                     {"kind": "tool versions", "bytes": tool_code.len() + 4, "detail": "every version's code, inside the database", "inside_db": true},
                     {"kind": "file snapshots", "bytes": 6 + 2 + after_state.len(), "rows": 1, "retained_files": 1, "before_bytes": 6, "metadata_bytes": 2, "after_state_bytes": after_state.len(), "detail": "1 recorded paths, 1 retained snapshots, inside the database", "inside_db": true},
+                    {"kind": "routing receipts", "bytes": 0, "calls": 0, "tasks": 0, "links": 0, "payload_bytes": 0, "link_id_bytes": 0, "detail": "0 calls, 0 tasks, 0 links; UTF-8 payload and link-ID bytes are logical only, excluding indexes and SQLite page overhead", "inside_db": true},
                     {"kind": "artifacts", "bytes": 11, "detail": "1 stored outputs"},
                     {"kind": "logs", "bytes": 2 + 3 + 5 + expected.mcp_logs, "detail": "daemon and MCP server logs", "oversized_mcp_logs": 0},
                     {"kind": "skills", "bytes": expected.skills, "detail": "installed skill files"},

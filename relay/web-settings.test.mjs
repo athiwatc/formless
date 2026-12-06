@@ -16,7 +16,7 @@ function fixture() {
     act: async req => { calls.push(JSON.parse(JSON.stringify(req))); return { applies: req.key === 'tui.on_start' ? 'on_tui_start' : 'now' }; },
     note: text => notes.push(text), toast: text => errors.push(text), refreshSettings: () => {},
   });
-  vm.runInContext(['settingsRows', 'settingDisplay', 'parseSettingInput', 'namingDownloadInfo', 'editSetting', 'editMemory', 'mcpLoginVisible'].map(fn).join('\n'), c);
+  vm.runInContext(['settingsRows', 'settingDisplay', 'parseSettingInput', 'namingDownloadInfo', 'settingChoiceValues', 'editSetting', 'editMemory', 'mcpLoginVisible'].map(fn).join('\n'), c);
   return c;
 }
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -89,6 +89,28 @@ test('Edit submits existing SetSetting requests with typed values and correct st
   assert.deepEqual(c.calls.map(req => req.value), [false, 7, null, [22,26], { fixture: { input: 1, output: 2 } }, 'picker']);
   assert.ok(c.calls.every(req => req.type === 'set_setting'));
   assert.match(c.notes.at(-1), /when the TUI next starts/);
+});
+
+test('editing a regional language without changing it preserves the saved locale', async () => {
+  const c = fixture();
+  c.h = (tag, attrs, ...children) => {
+    if (tag === 'option') return { tag, value: attrs.value, children };
+    if (tag === 'select') {
+      const options = children.flat(Infinity).filter(child => child?.tag === 'option');
+      let value = '';
+      c.select = {
+        options,
+        get value() { return value; },
+        set value(next) { value = options.some(option => option.value === String(next)) ? String(next) : ''; },
+      };
+      return c.select;
+    }
+    return { tag, attrs, children };
+  };
+  c.ask = async () => true;
+  await c.editSetting('tui.language', 'th-TH', 'choice', ['auto', 'en', 'th']);
+  assert.ok(c.select.options.some(option => option.value === 'th-TH'));
+  assert.equal(c.calls[0].value, 'th-TH');
 });
 
 test('cancelled or malformed edits never submit requests', async () => {
