@@ -2292,33 +2292,27 @@ pub(crate) fn sync_registry_filter(
         .map(|name| registry_key(name))
         .collect();
     for key in changed_keys {
-        let candidate = match store.get_tool_by_name(&key)? {
-            Some((_, version))
-                if version.author != "mcp" || !version.capabilities.contains(&capability) =>
-            {
+        let existing = store.get_tool_by_name(&key)?;
+        if let Some((_, version)) = &existing {
+            if version.author != "mcp" || !version.capabilities.contains(&capability) {
                 continue;
             }
-            Some((info, version)) if !info.retired => {
-                let owner_disabled = server_tool_name(&version.code)
-                    .is_some_and(|owner| current.iter().any(|name| name == owner));
-                if !owner_disabled {
-                    continue;
-                }
-                let replacement = enabled_tools
-                    .iter()
-                    .rfind(|tool| registry_key(&tool.name) == key);
-                if replacement.is_none() {
+        }
+        let mut matching = enabled_tools
+            .iter()
+            .filter(|tool| registry_key(&tool.name) == key);
+        if let Some(tool) = matching.clone().rfind(|tool| previous.contains(&tool.name)) {
+            sync_registry_tool(store, &registry_name(server, &tool.name), tool, &caps)?;
+        } else if let Some((info, version)) = existing {
+            let owner_disabled = server_tool_name(&version.code)
+                .is_some_and(|owner| current.iter().any(|name| name == owner));
+            if !info.retired && owner_disabled {
+                if let Some(tool) = matching.next_back() {
+                    sync_registry_tool(store, &registry_name(server, &tool.name), tool, &caps)?;
+                } else {
                     store.set_tool_retired(&info.id, true)?;
                 }
-                replacement
             }
-            // An inactive entry is restored only by an explicit enable.
-            _ => enabled_tools
-                .iter()
-                .rfind(|tool| previous.contains(&tool.name) && registry_key(&tool.name) == key),
-        };
-        if let Some(tool) = candidate {
-            sync_registry_tool(store, &registry_name(server, &tool.name), tool, &caps)?;
         }
     }
     Ok(())

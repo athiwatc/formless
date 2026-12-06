@@ -480,6 +480,34 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         crate::mcp::server_tool_name(&version.code),
         Some("zz.hidden")
     );
+    *remote_name.locked() = "zz_hidden".into();
+    fail_list.store(true, Relaxed);
+    let saved_enable = daemon
+        .handle(Request::SetMcpToolEnabled {
+            name: "private-server".into(),
+            tool: "zz_hidden".into(),
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    assert_eq!(saved_enable["enabled"], true);
+    let pending_status = daemon.handle(Request::ListMcpServers).await.unwrap();
+    assert_eq!(pending_status[0]["state"], "auth needed");
+    fail_list.store(false, Relaxed);
+    daemon
+        .handle(Request::ListMcpTools {
+            name: "private-server".into(),
+        })
+        .await
+        .unwrap();
+    let (info, version) = daemon
+        .with_store(|st| Ok(st.get_tool_by_name(&search_only_name)?.unwrap()))
+        .unwrap();
+    assert!(!info.retired);
+    assert_eq!(
+        crate::mcp::server_tool_name(&version.code),
+        Some("zz_hidden")
+    );
     daemon.mcp.stop_all().await;
     drop(provider);
     drop(daemon);
