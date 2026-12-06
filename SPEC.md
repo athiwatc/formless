@@ -1486,6 +1486,17 @@ pasting paths.
   messages (an earlier one drops the turns after it, and says so), Fork
   from here (`ForkSession` up to that message), and copying a Tool call's
   input or a result's output.
+- **Touch controls (web).** Coarse-pointer interactive targets are at least
+  44 CSS pixels in each axis without changing fine-pointer sizing. The Sessions
+  drawer opens with a horizontal edge swipe from a blank, noninteractive edge
+  surface and closes with a leftward swipe in the drawer, including from a
+  Session row, or a tap on its scrim. A recognized row swipe does not activate
+  the row; controls such as its checkbox and menu remain interactive. Message
+  text does not start drawer gestures, and vertical movement remains native
+  scroll. Long-pressing the blank action strip above a message opens its action
+  menu, while long-press and drag on bubble text remain available for native
+  text selection. Code Copy and other hover-revealed controls remain visible
+  without hover.
 - **Accessible dialogs (web).** Every modal (including output viewers,
   model pickers, Session switchers, help and detail dialogs) uses shared
   focus management: Tab and Shift+Tab stay in the top dialog and its feedback
@@ -2575,10 +2586,14 @@ pattern (§4.4).
   proposes one short learned-guidance addendum (kind `prompt`) from Tool
   metrics/failure patterns (user preferences belong to user memory,
   §7.11). Memory-kind proposals from older builds become optimiser memory
-  notes when applied. Applying one refuses a matching disabled note; a
-  matching enabled note can satisfy the proposal without being linked.
-  Rollback deletes only the note linked to the proposal, preserving a
-  pre-existing duplicate. The optimiser measures the proposal against the
+  notes when applied. A matching enabled note satisfies the proposal without
+  being modified or linked; a matching disabled note blocks application until
+  the user enables or edits it. Rollback removes a
+  proposal-created note only after no other matching memory proposal remains
+  applied, preserving pre-existing notes and shared proposal memories. Changes
+  to a proposal-created note's text, scope, or enabled state detach it from
+  rollback ownership; no-op updates preserve ownership. The
+  optimiser measures the proposal against the
   current prompt on the scenario eval suite (§8.6; baseline vs
   candidate scores are stored), and only a measured proposal that beats
   the baseline by the promotion margin can be applied — always by the
@@ -2757,13 +2772,31 @@ None ship by default (principle 1).
   log (`formless mcp log NAME`, TUI `/mcp log NAME` in the pager, web Log
   button); the web shows Login (the `formless mcp login` command) for
   `auth needed`.
-- **Turning tools off.** `ListMcpTools {name}` lists a server's tools with
-  whether each is on and its approximate token cost in the tool list
-  (definition JSON ÷ 4), plus the total for the enabled ones.
-  `SetMcpToolEnabled {name, tool, enabled}` edits `disabled_tools`, and the
-  re-sync retires (or brings back) the registry Tool. CLI `formless mcp
-  tools NAME` / `mcp tool NAME TOOL --on|--off`; TUI `/mcp tools NAME`,
-  `/mcp tool NAME TOOL on|off`; web Tools dialog with checkboxes.
+- **Listing costs and access.** `ListMcpTools {name}` returns each live
+  server Tool and each still-active stored registry Tool omitted from the
+  server's latest listing, with its `enabled` state, `listed_in_new_session_prefix` and
+  `reachable_via_find_tools` membership, and `tokens`. When a stored
+  registry definition exists, `tokens` estimates that exact provider-facing
+  `registry_definition` with the shared rough estimator; otherwise it uses
+  the live definition so disabled or not-yet-registered Tools retain a useful
+  estimate. Membership comes from the registry, so live metadata changed
+  since the last sync does not change what a Session lists. `enabled_tokens`
+  sums definitions in a fresh Session prefix;
+  `find_tools_tokens` sums Tools reachable through `find_tools` but omitted
+  from that prefix. Membership and costs reflect the registry even if a
+  saved enable/disable preference is pending sync. CLI `formless mcp tools NAME`, TUI
+  `/mcp tools NAME`, and the web Tools dialog show these distinctions.
+- **Turning tools off.** `SetMcpToolEnabled {name, tool, enabled}` edits
+  `disabled_tools` and re-syncs the server, retiring (or restoring) the
+  registry Tool. When disabling, its response includes `sync_pending` and
+  `affected_sessions` with each non-archived Session's pinned definition cost.
+  After successful sync, new Sessions reflect the availability change
+  immediately; an existing Session keeps its pinned definition until its
+  next actual compaction, when the cached prefix is rebuilt. Replacement
+  filler may occupy freed prefix slots, so disabling a Tool does not guarantee
+  a net reduction in prefix tokens. If sync is pending, new Sessions do not
+  reflect the availability change until sync succeeds. CLI, TUI, and web
+  report this timing and the affected Session costs.
 - **Catalog safety.** Every packaged stdio entry pins an exact npm/PyPI version.
   Catalog lists and Add review show its command/URL and warn that stdio entries
   download and run registry code on first use; Add requires explicit execution
@@ -3014,10 +3047,13 @@ suite cannot measure preferences.
 - Every change is audit-logged and broadcasts `MemoryUpdated`.
 - Optimiser notes (author `optimiser`, up to 800 characters) come from
   applied memory-kind proposals (§8). Schema v18 migrated applicable applied
-  proposals into notes linked to their proposal IDs. Application refuses a
-  matching disabled note with a named error. A matching enabled note can
-  satisfy a proposal without being linked; rollback deletes only a linked
-  note, preserving the pre-existing duplicate.
+  proposals into notes linked to their proposal IDs. A matching enabled note
+  satisfies a proposal without being modified or linked; a matching disabled
+  note blocks application until the user enables or edits it.
+  Rollback removes a proposal-created note only after no other matching memory
+  proposal remains applied, preserving pre-existing notes and shared proposal
+  memories. Changes to a proposal-created note's text, scope, or enabled state
+  detach it from rollback ownership; no-op updates preserve ownership.
 
 ### 7.12 Orchestration scripts (`run_script`, v2.3)
 
@@ -3720,8 +3756,19 @@ such as `read_file`, `read_text_file` and `file_read`.
   uninstall refuses while ambiguous/unreadable legacy entries remain, rather
   than recursively erasing hidden profile state. Back up the reported paths
   outside Formless roots and recover them manually into a valid profile before
-  retrying cleanup. No automatic migration, rename or legacy cleanup occurs;
-  clone/rename features are separate work.
+  retrying cleanup. No automatic migration or legacy cleanup occurs. Explicit
+  `profiles clone SRC DST` stops and waits for the source daemon, copies the
+  profile data and config (but not discovered named profiles when the source is
+  default), re-keys stored default and named-provider API keys and OAuth tokens,
+  and generates a fresh relay pairing secret. Environment-provided credentials
+  are not copied. Artifact and skill paths under profile data are rebased for
+  clone and rename; references to external files are preserved. `--config-only`
+  omits profile data; `--without-sessions`
+  removes Sessions and their owned artifacts from the copied database while
+  retaining Tools. `profiles rename OLD NEW` refuses the default profile and
+  any running source daemon, moves its data and config, and re-keys stored API,
+  named-provider and OAuth credentials plus the relay secret for the new profile
+  name.
   Ownership is acquired before opening/migrating the store or performing startup
   recovery. It holds private per-user locks for both the configured absolute
   lexical path (without resolving symlinks) and the current canonical data
@@ -3749,7 +3796,9 @@ such as `read_file`, `read_text_file` and `file_read`.
   deletion and asks for a retry.
   `formless profiles list [--json]` shows
   each profile (default first), whether its daemon runs, when it was last
-  used and its data dir, and marks the current one. `formless profiles rm
+  used, its data dir and owned data/config size in bytes, and marks the current
+  one. The default profile's size excludes discovered named-profile directories.
+  JSON rows include `size_bytes`. `formless profiles rm
   NAME [--yes]` asks for the name to be typed, stops that profile's daemon
   and deletes its data, config, API key, OAuth tokens and relay secret. The
   default profile cannot be removed this way (`formless reset`).
@@ -5676,7 +5725,7 @@ the TUI. Command-specific arguments and defaults are available through
 | `formless modules` | `list`, `show`; `show --version N` | Read all modules, inspect metadata/history/dependents, or emit an exact stored source version. |
 | `formless naming` | `status`, `pull`, `test` | Inspect, install, or preview the embedded Session-naming model. |
 | `formless prices` | `import`, `list` | Import a model-price catalog or inspect prices and configured model references offline. |
-| `formless profiles` | `list`, `rm` | List or remove isolated profiles. |
+| `formless profiles` | `list [--json]`, `clone SRC DST [--config-only\|--without-sessions]`, `rename OLD NEW`, `rm NAME` | List, clone, rename, or remove isolated profiles. |
 | `formless prompts` | `list`, `diff`, `generate`, `apply`, `reject`, `rollback` | Inspect existing proposal comparisons and manage measured prompt/memory proposals. |
 | `formless providers` | `list`, `add`, `remove`, `test` | Manage named model providers and test a connection. |
 | `formless relay` | `enable`, `disable`, `status` | Manage encrypted browser access through the relay. |

@@ -5430,26 +5430,110 @@ impl Daemon {
                 }
                 let conn = self.mcp.connection(&self.paths, &cfg.mcp, &name).await?;
                 let tools = conn.list_tools().await?;
-                let list: Vec<Value> = tools
-                    .iter()
-                    .map(|t| {
-                        // What the tool costs in every request's tool list.
-                        let def = json!({"name": t.name, "description": t.description, "parameters": t.input_schema});
-                        json!({
-                            "name": t.name,
-                            "description": crate::descriptions::screen(&t.description).text,
-                            "description_review": crate::descriptions::screen(&t.description),
-                            "enabled": !server.disabled_tools.contains(&t.name),
-                            "tokens": def.to_string().len().div_ceil(4),
+                let (listed_names, findable_names, registry_tools) = self.with_reader(|st| {
+                    let listed = toolreg::tool_definitions(st, None, cfg.tools.inline_limit)?
+                        .into_iter()
+                        .filter_map(|definition| {
+                            definition["function"]["name"].as_str().map(str::to_owned)
                         })
-                    })
+                        .collect::<std::collections::HashSet<_>>();
+                    let findable = toolreg::search_tools_with(st, "", usize::MAX, "keyword")?
+                        .into_iter()
+                        .map(|tool| tool.name)
+                        .collect::<std::collections::HashSet<_>>();
+                    let server_capability = format!("mcp:{name}");
+                    let mut registry_tools = std::collections::HashMap::new();
+                    for (info, version) in st.current_tools()? {
+                        if version.author == "mcp"
+                            && version
+                                .capabilities
+                                .iter()
+                                .any(|capability| capability == &server_capability)
+                        {
+                            registry_tools.insert(info.name.to_ascii_lowercase(), (info, version));
+                        }
+                    }
+                    for tool in &tools {
+                        let registry_name = crate::mcp::registry_name(&name, &tool.name);
+                        if let Some((info, version)) = st.get_tool_by_name(&registry_name)? {
+                            registry_tools.insert(info.name.to_ascii_lowercase(), (info, version));
+                        }
+                    }
+                    Ok((listed, findable, registry_tools))
+                })?;
+                let live_registry_names: std::collections::HashSet<String> = tools
+                    .iter()
+                    .map(|tool| crate::mcp::registry_name(&name, &tool.name).to_ascii_lowercase())
                     .collect();
+                let mut list = Vec::with_capacity(tools.len() + registry_tools.len());
+                for tool in &tools {
+                    let registry_name = crate::mcp::registry_name(&name, &tool.name);
+                    let stored = registry_tools.get(&registry_name.to_ascii_lowercase());
+                    let canonical_name = stored
+                        .map(|(info, _)| info.name.as_str())
+                        .unwrap_or(&registry_name);
+                    let enabled = !server.disabled_tools.contains(&tool.name);
+                    let description = crate::descriptions::screen(&tool.description);
+                    let live_definition = toolreg::registry_definition_with_input_schema(
+                        &registry_name,
+                        &description.text,
+                        &tool.input_schema.to_string(),
+                    );
+                    let definition = stored
+                        .map(|(info, version)| toolreg::registry_definition(info, version))
+                        .unwrap_or(live_definition);
+                    list.push(json!({
+                        "name": tool.name,
+                        "description": description.text,
+                        "description_review": description,
+                        "enabled": enabled,
+                        "listed_in_new_session_prefix": listed_names.contains(canonical_name),
+                        "reachable_via_find_tools": findable_names.contains(canonical_name),
+                        "tokens": crate::storage::estimate_tokens(&definition.to_string()),
+                    }));
+                }
+                let mut missing_registry_tools: Vec<_> = registry_tools
+                    .iter()
+                    .filter(|(key, _)| !live_registry_names.contains(*key))
+                    .map(|(key, (info, version))| (key, info, version))
+                    .collect();
+                missing_registry_tools.sort_by_key(|(_, info, _)| info.name.clone());
+                for (_, info, version) in missing_registry_tools {
+                    let server_tool_name = crate::mcp::server_tool_name(&version.code)
+                        .unwrap_or(&info.name)
+                        .to_owned();
+                    let enabled = !server.disabled_tools.contains(&server_tool_name);
+                    let description = crate::descriptions::screen(&info.description);
+                    let definition = toolreg::registry_definition(info, version);
+                    list.push(json!({
+                        "name": server_tool_name,
+                        "description": description.text,
+                        "description_review": description,
+                        "enabled": enabled,
+                        "listed_in_new_session_prefix": listed_names.contains(&info.name),
+                        "reachable_via_find_tools": findable_names.contains(&info.name),
+                        "tokens": crate::storage::estimate_tokens(&definition.to_string()),
+                    }));
+                }
                 let enabled_tokens: usize = list
                     .iter()
-                    .filter(|t| t["enabled"] == true)
+                    .filter(|t| t["listed_in_new_session_prefix"] == true)
                     .map(|t| t["tokens"].as_u64().unwrap_or(0) as usize)
                     .sum();
-                Ok(json!({"name": name, "tools": list, "enabled_tokens": enabled_tokens}))
+                let find_tools_tokens: usize = list
+                    .iter()
+                    .filter(|t| {
+                        t["reachable_via_find_tools"] == true
+                            && t["listed_in_new_session_prefix"] != true
+                    })
+                    .map(|t| t["tokens"].as_u64().unwrap_or(0) as usize)
+                    .sum();
+                Ok(json!({
+                    "name": name,
+                    "tools": list,
+                    "enabled_tokens": enabled_tokens,
+                    "find_tools_tokens": find_tools_tokens,
+                }))
             }
             Request::SetMcpToolEnabled {
                 name,
@@ -5473,11 +5557,41 @@ impl Daemon {
                     "mcp.tool_disable"
                 };
                 let _ = self.with_store(|st| st.audit("user", action, &format!("{name}: {tool}")));
-                let tools = self.sync_mcp_server(&cfg, &name).await;
+                let server_disabled = cfg
+                    .mcp
+                    .servers
+                    .get(&name)
+                    .is_none_or(|server| server.disabled);
+                let sync_result = self.sync_mcp_server(&cfg, &name).await;
+                let sync_pending = server_disabled || sync_result.is_err();
                 self.mcp
-                    .set_error(&name, tools.as_ref().err().map(|e| format!("{e:#}")));
+                    .set_error(&name, sync_result.as_ref().err().map(|e| format!("{e:#}")));
                 self.broadcast(Event::McpServersChanged);
-                Ok(json!({"name": name, "tool": tool, "enabled": enabled}))
+                let mut result = json!({"name": name, "tool": tool, "enabled": enabled});
+                if !enabled {
+                    let registry_name = crate::mcp::registry_name(&name, &tool);
+                    let affected_sessions = self.with_reader(|st| {
+                        let Some((info, _)) = st.get_tool_by_name(&registry_name)? else {
+                            return Ok(Vec::<Value>::new());
+                        };
+                        let mut sessions = Vec::new();
+                        for session in st.list_sessions()?.into_iter().filter(|s| !s.archived) {
+                            if let Some((_, definition)) =
+                                st.pinned_definition(&session.id, &info.id)?
+                            {
+                                sessions.push(json!({
+                                    "id": session.id,
+                                    "name": session.name,
+                                    "tokens": crate::storage::estimate_tokens(&definition),
+                                }));
+                            }
+                        }
+                        Ok(sessions)
+                    })?;
+                    result["sync_pending"] = json!(sync_pending);
+                    result["affected_sessions"] = json!(affected_sessions);
+                }
+                Ok(result)
             }
             Request::McpCatalog => {
                 let cfg = self.config()?;
@@ -11457,7 +11571,21 @@ impl Daemon {
     }
 
     fn export_tool_bundle(&self, id: &str) -> Result<Option<Value>> {
-        let Some((info, ver)) = self.with_store(|st| st.get_tool_current(id))? else {
+        let current = self.with_store(|st| {
+            let Some(info) = st.tool_info(id)? else {
+                return Ok(None);
+            };
+            let Some((_, version)) = st.get_tool_current(id)? else {
+                return Err(anyhow!(
+                    "Tool '{}' (id {}) has no current version {}",
+                    info.name,
+                    info.id,
+                    info.current_version
+                ));
+            };
+            Ok(Some((info, version)))
+        })?;
+        let Some((info, ver)) = current else {
             return Ok(None);
         };
         let example = self.with_reader(|st| st.tool_example(id))?;
@@ -11487,10 +11615,10 @@ impl Daemon {
         toolreg::validate_name(&base)?;
         // Collision imports as a NEW tool, never overwrites versions (§7.8).
         let mut name = base.clone();
-        if self.with_store(|st| st.get_tool_by_name(&name))?.is_some() {
+        if self.with_store(|st| st.tool_info_by_name(&name))?.is_some() {
             name = format!("{base}_imported");
             let mut n = 2;
-            while self.with_store(|st| st.get_tool_by_name(&name))?.is_some() {
+            while self.with_store(|st| st.tool_info_by_name(&name))?.is_some() {
                 name = format!("{base}_imported{n}");
                 n += 1;
             }
@@ -11858,7 +11986,7 @@ impl Daemon {
         let mut capability_families = std::collections::BTreeMap::<String, usize>::new();
         for t in list("tools") {
             if let Some(name) = t["name"].as_str() {
-                if self.with_reader(|st| st.get_tool_by_name(name))?.is_some() {
+                if self.with_reader(|st| st.tool_info_by_name(name))?.is_some() {
                     count(&mut skipped_existing, "tools");
                     continue;
                 }
@@ -20044,9 +20172,13 @@ impl HostOps for NestedOps {
         let cap = self.cfg.tools.max_emit_bytes;
         if guard.is_none() {
             crate::artifacts::LiveEmitFile::check_limit(0, chunk, cap)?;
-            *guard = Some(crate::artifacts::LiveEmitFile::new(&self.artifact_dir)?);
+            let mut emitted = crate::artifacts::LiveEmitFile::new(&self.artifact_dir)?;
+            emitted.emit(chunk, cap)?;
+            *guard = Some(emitted);
+            Ok(())
+        } else {
+            guard.as_mut().unwrap().emit(chunk, cap)
         }
-        guard.as_mut().unwrap().emit(chunk, cap)
     }
 }
 
