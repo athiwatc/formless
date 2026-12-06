@@ -573,6 +573,7 @@ struct LifecycleImpactReview {
     instruction: String,
     scroll: usize,
     max_scroll: std::cell::Cell<usize>,
+    visible: std::cell::Cell<bool>,
 }
 
 fn registry_impact_summary(preview: &RegistryImpactPreview) -> String {
@@ -3344,6 +3345,16 @@ impl App {
         always_confirm: bool,
         instruction: String,
     ) {
+        let matching_review = self.lifecycle_review.as_ref().filter(|review| {
+            review.preview.id == id
+                && review.preview.target == target
+                && review.preview.action == action
+        });
+        if confirmed && matching_review.is_some_and(|review| !review.visible.get()) {
+            self.arm_registry_impact(&mutation);
+            return;
+        }
+        let confirmed = confirmed && matching_review.is_some();
         self.cancel_pending_registry_impact();
         if !confirmed {
             self.lifecycle_review = None;
@@ -4265,6 +4276,7 @@ impl App {
                                         instruction: instruction.clone(),
                                         scroll: 0,
                                         max_scroll: std::cell::Cell::new(0),
+                                        visible: std::cell::Cell::new(false),
                                     });
                                     self.arm_registry_impact(&mutation);
                                     self.notes.push(instruction);
@@ -6081,6 +6093,9 @@ impl App {
 
     fn resized(&self) {
         self.invalidate_rollback_viewport();
+        if let Some(review) = &self.lifecycle_review {
+            review.visible.set(false);
+        }
         self.list_wheel_region.set(None);
     }
 
@@ -13341,6 +13356,9 @@ fn draw_app_frame(f: &mut Frame, app: &mut App) {
         app.lifecycle_review = None;
         app.cancel_pending_registry_impact();
     }
+    if let Some(review) = &app.lifecycle_review {
+        review.visible.set(false);
+    }
     app.invalidate_rollback_viewport();
     app.click_targets.borrow_mut().clear();
     app.list_wheel_region.set(None);
@@ -13515,6 +13533,9 @@ fn draw_app_frame(f: &mut Frame, app: &mut App) {
         && app.switcher.is_none()
         && app.pager.is_none()
         && draw_lifecycle_impact_review(f, app);
+    if let Some(review) = &app.lifecycle_review {
+        review.visible.set(lifecycle_review_visible);
+    }
     // Dismissing a modal in an input burst must wait for an unobscured
     // frame before the list can receive wheel events.
     if app.list_wheel_blocked() {
@@ -28339,6 +28360,31 @@ mod tests {
     }
 
     #[test]
+    fn purge_confirmation_requires_a_visible_lifecycle_review() {
+        let mut app = rollback_test_app(3);
+        let (reply, sent) = lifecycle_test_transport(&mut app);
+        let purge = KeyEvent::new(KeyCode::Char('p'), KeyModifiers::NONE);
+        app.key(purge);
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "purge");
+
+        app.key(purge);
+        assert!(sent.try_recv().is_err(), "cannot confirm before rendering");
+        assert!(render(&mut app, 80, 20).contains("Lifecycle impact review"));
+        app.resized();
+        app.key(purge);
+        assert!(sent.try_recv().is_err(), "cannot confirm before redraw");
+        assert!(!render(&mut app, 80, 7).contains("Lifecycle impact review"));
+        app.key(purge);
+        assert!(sent.try_recv().is_err(), "cannot confirm a hidden review");
+
+        assert!(render(&mut app, 80, 20).contains("Lifecycle impact review"));
+        app.key(purge);
+        lifecycle_test_reply(&mut app, &reply, &sent, "tool", "purge");
+        let mutation: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(mutation.request, Request::PurgeTool { id } if id == "t1"));
+    }
+
+    #[test]
     fn rollback_picker_keeps_the_confirmation_footer_after_resize() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = rollback_test_app(40);
@@ -30344,6 +30390,7 @@ mod tests {
             .last()
             .unwrap()
             .contains("Repeat /module text_utils delete"));
+        assert!(render(&mut app, 80, 20).contains("Lifecycle impact review"));
         app.slash("module text_utils delete");
         lifecycle_test_reply(&mut app, &reply, &sent, "module", "delete");
         let mutation: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
