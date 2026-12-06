@@ -1314,6 +1314,16 @@ pasting paths.
   files retain credential classification. This convention does not certify their contents;
   credential ancestors, resolved secret targets, protected profile/key sources
   and configured sensitive-path rules still take precedence.
+- **Message budgets and references.** The daemon advertises its attachment
+  limits in Status, pending-attachment inventories, and upload replies. Defaults
+  are 10 attachments per message, 50 MiB combined source bytes, 20 MiB per file,
+  and an 8 MiB inline raster-image threshold. Held attachments and active upload
+  reservations count toward the message budget. Clients check daemon-reported
+  limits before reading whole files; the daemon also enforces the same limits
+  when accepting each attachment. A count or combined-size violation uses the
+  same error everywhere: `attachment budget exceeded: a message may contain at most {count} attachments and {bytes} bytes total`.
+  Raster images above the inline threshold are retained as references and
+  identified with an attach-time warning.
 - **Image capability guess.** `provider.model_meta[model].vision` overrides
   `provider.vision`; if both are unset, image-part preparation and the TUI
   attachment warning share the model-name heuristic.
@@ -3253,7 +3263,8 @@ API: `harness.read()` and `harness.call(op, args, reason)`.
    prompt-proposal generator (§7.7) as possibly over-specific (hardcoded
    paths/hosts/names); shown in the Tools view.
 
-All thresholds in this section are **configurable** (§13); defaults stated.
+All tunable thresholds in this section are **configurable** (§13); fixed
+safety bounds are stated explicitly.
 
 ### 8.2 Accounting rules
 
@@ -3311,6 +3322,14 @@ All thresholds in this section are **configurable** (§13); defaults stated.
 - Candidate inputs: current Tool version, redacted recorded Invocations
   (§8.4, §15). The optimiser LLM call goes only to the user's configured
   endpoint.
+- Candidate-generation prompts are bounded to an estimated 16,384 tokens,
+  counting all rendered message text, including structured-output instructions
+  and schema framing, at four UTF-8 bytes per token. The Tool name is capped at
+  256 bytes; description, metrics,
+  capabilities and strategy at 2 KiB each; schemas at 4 KiB each; code at
+  16 KiB; and each recorded input or error at 2 KiB. Truncation preserves
+  UTF-8 boundaries and adds a marker; failure and success examples are added
+  alternately until the total budget is reached.
 
 ### 8.4 Sandboxed replay (the promotion gate)
 
@@ -3849,6 +3868,14 @@ such as `read_file`, `read_text_file` and `file_read`.
    timeout, in-memory temp tables, a 32 MiB page cache, a 256 MiB read map
    and a 64 MiB WAL cap. A statement cache keeps the few dozen statements the
    loop re-runs from being re-parsed, and `PRAGMA optimize` runs on close.
+ - **Idle database maintenance.** Hourly, the daemon passively checkpoints
+   the WAL without waiting for readers. It runs `PRAGMA optimize` and truncates
+   the WAL only when no Run, Invocation or pending handle is active and no
+   daemon reader connection is in use. The checkpoint, optimize and statistics
+   phase uses a zero busy timeout, then restores the ordinary connection timeout.
+   SQLite busy/locked results skip the remaining best-effort maintenance; they
+   are logged, not returned to clients. The maintenance log reports checkpointed
+   WAL bytes, freelist pages and cache counts.
  - **The Sessions list is one scan:** `sessions.message_count`, `preview` and
    `last_run_status` are columns kept true by triggers on `messages` and
    `runs` (schema v39, backfilled from the rows that existed) instead of
@@ -4218,14 +4245,17 @@ run_tool = "network_policy"     # a registry Tool, or…
   first message (nothing pre-filled, no starter Tools).
 - **`/setup`** opens the wizard again at the saved provider's key step
   (re-enter the key, or Esc back to change provider); finishing saves and
-  reconnects as on first launch. At the provider step, Esc cancels a
-  re-opened setup and returns to the Session without changing config,
-  credentials or the daemon connection. An empty key preserves a stored
+  reconnects as on first launch. Both entry points prefill saved provider
+  settings, not process-only environment overrides. At the provider step,
+  Esc cancels a re-opened setup and returns to the Session without changing
+  config, credentials or the daemon connection. An empty key preserves a stored
   credential only when the endpoint is unchanged; changing endpoints
   without a new key requires confirmation before clearing the previous
   stored credential. Enter at an empty key step can reuse the stored
   credential for fetching/probing only when the endpoint matches the
-  on-disk provider; it is never reused for a changed endpoint.
+  on-disk provider; it is never reused for a changed endpoint. The wizard
+  does not reuse the runtime `FORMLESS_API_KEY` or `FORMLESS_API_KEY_FILE`
+  as a stored credential.
 - **Accessible first-time setup.** `formless setup` is a numbered, line-mode
   alternative: choose a provider preset, enter an API key without echo, pick a
   listed model or type its ID, and see the endpoint probe verdict. It saves the
@@ -6598,6 +6628,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 | `daemon.delete_undo_secs` | 30 | Undo window for Session deletes (§5.1) |
 | `daemon.backups_keep` | 7 | Daily database backups kept in `<data>/backups` (`formless backup` / `restore`); 0 = no automatic backups (§9.6) |
 | `daemon.backup_restore_drill` | false | After a daily backup, rehearse restoration in a private throwaway profile and read its Sessions with an offline daemon; never start providers, MCP, hooks or jobs (§9.6) |
+| `daemon.context_cache_entries` / `file_index_cache_entries` | 32 / 8 | LRU caps for cached Session provider contexts and @-mention file indexes; 0 disables that cache |
 | `artifacts.max_total_mb` / `max_age_days` | 1024 / 30 | Artifact retention (§9.6); 0 disables a limit. Attachments count too: a removed one shows as expired in its message (§5.6) |
 | `run_files.max_files_per_run` / `max_bytes_per_run` | 128 / 16777216 | Recovery admission caps per Run, counting original bytes plus descriptor metadata; overflow keeps paths with a reason; 0 keeps no new recovery payload (§5.7) |
 | `run_files.keep_runs_per_session` / `max_age_days` / `max_total_mb` | 10 / 30 / 256 | Recovery retention per Session, age and profile MiB; 0 expires eligible payload, active/latest Runs remain protected, expired paths stay listed (§5.7) |
