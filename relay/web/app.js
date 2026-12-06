@@ -11686,6 +11686,21 @@
 
   // Local mode (SPEC §12): `formless web` serves this page on 127.0.0.1
   // and the protocol runs over a same-origin WebSocket, no relay crypto.
+  const LOCAL_SESSION_KEY = "formless_local_session";
+  const LOCAL_PROTOCOL = "formless-local-v1";
+  const LOCAL_SIGN_IN_REQUIRED = "Not signed in to the local daemon: run formless web for a new link.";
+  const validLocalSession = (session) => typeof session === "string" && /^[a-f0-9]{64}$/.test(session);
+  function setLocalSession(session) {
+    S.localSession = session;
+    try {
+      if (session) sessionStorage.setItem(LOCAL_SESSION_KEY, session);
+      else sessionStorage.removeItem(LOCAL_SESSION_KEY);
+    } catch (_) {}
+  }
+  function localSession() {
+    if (S.localSession !== undefined) return S.localSession;
+    try { return sessionStorage.getItem(LOCAL_SESSION_KEY); } catch (_) { return null; }
+  }
   async function connectLocal(token) {
     S.toolVersionDiff = null;
     if (S.relayLink) S.relayLink.endpoint.dispose();
@@ -11695,14 +11710,36 @@
     S.userClosed = false;
     if (token) {
       history.replaceState(null, "", location.pathname);
-      const r = await fetch("auth", { method: "POST", body: token, credentials: "same-origin" }).catch(() => null);
-      if (!r || !r.ok) {
-        $("pair-error").textContent = r ? await r.text() : "Could not reach the local daemon.";
+      S.localLogin?.abort();
+      const attempt = S.localLogin = new AbortController();
+      S.localConnected = false;
+      S.channel = null;
+      S.daemonOnline = false;
+      const r = await fetch(new URL("/auth", location.origin), {
+        method: "POST", body: token, credentials: "omit", redirect: "error",
+        cache: "no-store", signal: attempt.signal,
+      }).catch(() => null);
+      const session = r?.ok ? await r.text().catch(() => null) : null;
+      if (attempt.signal.aborted) return;
+      S.localLogin = null;
+      if (!validLocalSession(session)) {
+        $("pair-error").textContent = r?.status === 401
+          ? "This link was already used or is invalid; run formless web again."
+          : "Could not sign in to the local daemon.";
         showPair();
         return;
       }
+      setLocalSession(session);
     }
-    const ws = new WebSocket((location.protocol === "https:" ? "wss:" : "ws:") + "//" + location.host + "/ws");
+    const session = localSession();
+    if (!validLocalSession(session)) {
+      $("pair-error").textContent = LOCAL_SIGN_IN_REQUIRED;
+      showPair();
+      return;
+    }
+    const url = new URL("/ws", location.origin);
+    url.protocol = location.protocol === "https:" ? "wss:" : "ws:";
+    const ws = new WebSocket(url, [LOCAL_PROTOCOL, "auth." + session]);
     S.ws = ws;
     ws.onopen = () => {
       markStable();
@@ -11723,7 +11760,7 @@
       try { msg = JSON.parse(String(e.data)); } catch (_) { return; }
       onMessage(msg);
     };
-    ws.onclose = () => {
+    ws.onclose = (e) => {
       if (S.ws !== ws) return;
       clearTimeout(S.stableTimer);
       const wasOpen = S.channel != null;
@@ -11733,8 +11770,9 @@
       for (const p of S.pending.values()) p.reject(new Error("local daemon connection closed"));
       S.pending.clear();
       if (S.userClosed) return;
-      if (!wasOpen && !S.localConnected) {
-        $("pair-error").textContent = "Not signed in to the local daemon: run formless web for a new link.";
+      if (e.code === 1008 || (!wasOpen && !S.localConnected)) {
+        if (e.code === 1008) setLocalSession(null);
+        $("pair-error").textContent = LOCAL_SIGN_IN_REQUIRED;
         showPair();
         return;
       }
@@ -11825,6 +11863,10 @@
     S.userClosed = true;
     cancelReconnect();
     try { sessionStorage.removeItem("formless_secret"); } catch (_) {}
+    if (S.local) {
+      S.localLogin?.abort();
+      setLocalSession(null);
+    }
     let warning = "";
     try {
       if (!S.local) {
