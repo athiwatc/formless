@@ -390,10 +390,13 @@ try:
         long_press_labels = mobile.locator(".popover button").all_text_contents()
         check(long_press_labels == labels, "long-press opens the same action menu as ⋯")
         mobile.keyboard.press("Escape")
-        mobile.set_viewport_size({"width": 844, "height": 390})
-        check_empty_composer_hit_area(mobile, "landscape")
         check(not errors, "mobile gestures and controls produce no page errors: " + repr(errors))
         mobile_context.close()
+
+        with browser.new_context(viewport={"width": 844, "height": 390}, is_mobile=True, has_touch=True) as landscape_context:
+            landscape = landscape_context.new_page()
+            install_fixture(landscape, True)
+            check_empty_composer_hit_area(landscape, "landscape")
 
         desktop_context = browser.new_context(viewport={"width": 1280, "height": 900}, has_touch=False)
         desktop = desktop_context.new_page()
