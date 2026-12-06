@@ -4243,6 +4243,14 @@ impl App {
                         } => match serde_json::from_value::<RegistryImpactPreview>(result) {
                             Ok(preview) => {
                                 self.notes.push(registry_impact_summary(&preview));
+                                let confirmed = confirmed
+                                    && (!matches!(mutation, Request::PurgeTool { .. })
+                                        || self.lifecycle_review.as_ref().is_some_and(|review| {
+                                            review.preview.id == preview.id
+                                                && review.preview.store_namespaces
+                                                    == preview.store_namespaces
+                                                && review.preview.dependents == preview.dependents
+                                        }));
                                 if confirmed || (!always_confirm && preview.dependents.is_empty()) {
                                     self.lifecycle_review = None;
                                     self.clear_registry_impact_arms(&mutation);
