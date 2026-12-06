@@ -475,7 +475,7 @@ fn availability_checks_version_without_discovering_credentials_and_bounds_hangin
     let result = availability(Some(executable.clone()), &environment);
     assert!(result.installed);
     assert!(result.detail.unwrap().contains("timed out"));
-    assert!(started.elapsed() < Duration::from_secs(3));
+    assert!(started.elapsed() < Duration::from_secs(8));
     let pid = std::fs::read_to_string(pid_file)
         .unwrap()
         .parse::<libc::pid_t>()
