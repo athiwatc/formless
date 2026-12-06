@@ -12408,14 +12408,16 @@
       }
       return;
     }
-    if (frag.s && !frag.local && S.channel) {
+    const local = document.querySelector('meta[name="formless-local"]');
+    if (frag.s && !frag.local && (S.channel || local)) {
       history.replaceState(null, "", location.pathname);
-      if (S.sessions.some((s) => s.id === frag.s)) openSession(frag.s);
+      if (!S.channel) S.linkedSession = frag.s;
+      else if (S.sessions.some((s) => s.id === frag.s)) openSession(frag.s);
       else note("That Session link points to a Session that no longer exists.", true);
       return;
     }
-    if (!document.querySelector('meta[name="formless-local"]') || !frag.local) return;
-    S.linkedSession = frag.s || null;
+    if (!local || !frag.local) return;
+    if (frag.s) S.linkedSession = frag.s;
     const token = frag.local;
     const old = S.ws;
     S.ws = null;
@@ -12439,6 +12441,7 @@
     // A Session link (#s=…) opens that Session once connected.
     S.linkedSession = frag.s || null;
     if (document.querySelector('meta[name="formless-local"]')) {
+      if (!frag.local && location.hash) history.replaceState(null, "", location.pathname);
       connectLocal(frag.local || null);
       return;
     }
