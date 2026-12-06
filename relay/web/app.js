@@ -4481,10 +4481,11 @@
       const key = sessionCacheKey(S.storageScope, sid);
       (mentionAttached[key] = mentionAttached[key] || new Set()).add(path);
       (S.chips[sid] = S.chips[sid] || []).push({ id: a.reference ? a.path : a.id, name: a.name, mime: a.mime || (a.reference ? "reference" : ""), bytes: a.bytes || 0, path });
+      if (a.inline_warning) note(a.name + ": " + a.inline_warning);
       await refreshAttachmentInventory(sid);
       renderChips();
     } catch (e) {
-      note("cannot attach @" + path + ": " + e.message, true);
+      note(e.message.startsWith("attachment budget exceeded:") ? e.message : "cannot attach @" + path + ": " + e.message, true);
     }
   }
   // ---------------------------------------------------------- / palette
@@ -10325,12 +10326,13 @@
         try {
           const attachment = await request({ type: "attach_path", session_id: sid, path });
           if (scope !== S.storageScope) { saveCurrentDraft(text); return; }
+          if (attachment.inline_warning) note(attachment.name + ": " + attachment.inline_warning);
           (mentionAttached[sessionKey] = mentionAttached[sessionKey] || new Set()).add(path);
           (S.chips[sid] = S.chips[sid] || []).push(attachment);
           fresh.push(attachment.name);
         } catch (error) {
           if (/^.+:\+?[0-9]+$/.test(path) || !/^no file/.test(error.message)) {
-            note("cannot attach @" + path + ": " + error.message, true);
+            note(error.message.startsWith("attachment budget exceeded:") ? error.message : "cannot attach @" + path + ": " + error.message, true);
             if (S.daemonOnline && !/^no file/.test(error.message)) {
               if (fresh.length) {
                 failedMention = path;
@@ -12163,6 +12165,7 @@
       return attachment;
     } catch (error) {
       if (begun && begun.upload_id) request({ type: "attach_abort", upload_id: begun.upload_id }).catch(() => {});
+      if (error.message.startsWith("attachment budget exceeded:")) throw error;
       throw new Error((name || "Attachment") + " wasn't attached: " + error.message);
     }
   }
@@ -12170,7 +12173,9 @@
     if (sessionId === S.current && currentTopicAttempt()) return files;
     const sid = sessionId;
     if (!sid) { note("Open a session first", true); return files; }
-    const transfers = files.map((file) => ({
+    const incoming = Array.from(files);
+    if (!incoming.length) return incoming;
+    const transfers = incoming.map((file) => ({
       id: "attachment-" + (++attachmentTransferSequence),
       sourceFile: file,
       name: file.name || "Attachment",
@@ -12185,31 +12190,84 @@
     }));
     for (const transfer of transfers) addAttachmentTransfer(sid, transfer);
     if (S.current === sid) renderChips();
+    const rejectBatch = () => {
+      for (const transfer of transfers) removeAttachmentTransfer(sid, transfer.id);
+      if (S.current === sid) renderChips();
+      return incoming;
+    };
+    let inventory;
+    try {
+      inventory = await request({ type: "list_pending_attachments", session_id: sid });
+    } catch (error) {
+      note("Could not check the attachment budget: " + error.message, true);
+      return rejectBatch();
+    }
+    const limits = inventory && inventory.attachment_limits;
+    const attachments = inventory && inventory.attachments;
+    if (!limits || !Number.isSafeInteger(limits.max_count)
+      || !Number.isSafeInteger(limits.max_total_bytes)
+      || !Number.isSafeInteger(limits.max_file_bytes)
+      || !Array.isArray(attachments)) {
+      note("The daemon did not advertise attachment limits.", true);
+      return rejectBatch();
+    }
+    const pendingBytes = attachments.reduce((total, attachment) =>
+      Number.isSafeInteger(attachment.bytes) && attachment.bytes >= 0 ? total + attachment.bytes : NaN, 0);
+    if (!Number.isSafeInteger(pendingBytes)
+      || incoming.some(file => !Number.isSafeInteger(file.size) || file.size < 0)) {
+      note("Could not determine attachment sizes.", true);
+      return rejectBatch();
+    }
+    const failed = new Set();
+    const rejectFile = (file, transfer, limit) => {
+      note(file.name + ": attachment is larger than " + limit + " bytes", true);
+      failed.add(file);
+      removeAttachmentTransfer(sid, transfer.id);
+    };
+    const rejectBudget = () => {
+      note("attachment budget exceeded: a message may contain at most " + limits.max_count
+        + " attachments and " + limits.max_total_bytes + " bytes total", true);
+      return rejectBatch();
+    };
+    // Optimization can shrink a source image, but bound each decode before opening it.
+    const eligible = incoming.filter((file, index) => {
+      const limit = isImageAttachment(file) ? limits.max_total_bytes : limits.max_file_bytes;
+      if (file.size <= limit) return true;
+      rejectFile(file, transfers[index], limit);
+      return false;
+    });
+    const fixedBytes = eligible.reduce((total, file) => total + (isImageAttachment(file) ? 0 : file.size), 0);
+    if (eligible.length && (attachments.length + eligible.length > limits.max_count
+      || pendingBytes + fixedBytes > limits.max_total_bytes)) return rejectBudget();
+    const eligibleTransfers = transfers.filter(transfer => !failed.has(transfer.sourceFile));
+    if (eligibleTransfers.length !== transfers.length && S.current === sid) renderChips();
+    if (!eligibleTransfers.length) return incoming;
     let options;
-    try { options = await chooseAttachmentOptions(files); }
+    try { options = await chooseAttachmentOptions(eligible); }
     catch (error) {
       const message = error.message || String(error);
-      for (const transfer of transfers) { transfer.waiting = false; transfer.error = message; }
+      for (const transfer of eligibleTransfers) { transfer.waiting = false; transfer.error = message; }
       note("Attachment review failed: " + message, true);
       if (S.current === sid) renderChips();
-      return files;
+      return incoming;
     }
     if (!options) {
-      for (const transfer of transfers) {
+      for (const transfer of eligibleTransfers) {
         removeAttachmentTransfer(sid, transfer.id);
         if (transfer.previewUrl) URL.revokeObjectURL(transfer.previewUrl);
       }
       if (S.current === sid) renderChips();
       note("Attachment upload canceled.");
-      return files;
+      return incoming;
     }
-    const failed = [];
-    for (let index = 0; index < files.length; index++) {
-      const file = files[index];
-      const transfer = transfers[index];
-      transfer.waiting = false;
+    let totalBytes = pendingBytes + fixedBytes;
+    const preparedFiles = [];
+    for (let index = 0; index < eligible.length; index++) {
+      const file = eligible[index];
+      const transfer = eligibleTransfers[index];
       let prepared = file;
-      if (isImageAttachment(file) && !options.preserveOriginal) {
+      const image = isImageAttachment(file);
+      if (image && !options.preserveOriginal) {
         transfer.preparing = true;
         if (S.current === sid) renderChips();
         try { prepared = await prepareImageAttachment(file); }
@@ -12218,11 +12276,22 @@
           transfer.error = error.message;
           if (S.current === sid) renderChips();
           note(transfer.name + ": " + error.message, true);
-          failed.push(file);
+          failed.add(file);
           continue;
         }
         transfer.preparing = false;
       }
+      if (prepared.size > limits.max_file_bytes) {
+        rejectFile(file, transfer, limits.max_file_bytes);
+        continue;
+      }
+      if (image) totalBytes += prepared.size;
+      if (totalBytes > limits.max_total_bytes) return rejectBudget();
+      preparedFiles.push({ file, prepared, transfer });
+    }
+    if (S.current === sid) renderChips();
+    for (const { file, prepared, transfer } of preparedFiles) {
+      transfer.waiting = false;
       let previewUrl = null;
       if (isImageAttachment(prepared)) {
         try { previewUrl = URL.createObjectURL(prepared); } catch (_) {}
@@ -12241,6 +12310,7 @@
         });
         (S.chips[sid] = S.chips[sid] || []).push(attachment);
         if (attachment.warning) note(file.name + ": " + attachment.warning);
+        if (attachment.inline_warning) note(file.name + ": " + attachment.inline_warning);
         const retainedPreviewUrl = transfer.previewUrl;
         const previewKey = retainedPreviewUrl && attachmentPreviewKey(sid, attachment);
         if (previewKey) {
@@ -12255,13 +12325,13 @@
       } catch (error) {
         transfer.error = error.message;
         transfer.preparing = false;
-        failed.push(file);
+        failed.add(file);
         note(error.message, true);
         if (S.current === sid) renderChips();
       }
     }
     await refreshAttachmentInventory(sid, storageScope);
-    return failed;
+    return incoming.filter(file => failed.has(file));
   }
   const ATTACHMENT_CHUNK_BYTES = 256 * 1024;
   const MAX_HISTORY_ATTACHMENT_BYTES = 20 * 1024 * 1024;
