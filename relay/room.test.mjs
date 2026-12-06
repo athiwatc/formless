@@ -19,6 +19,7 @@ try{
  assert.equal(b3.closed.code,4002);assert.equal(b4.closed.code,4001);
  assert.match(SECURITY_HEADERS['content-security-policy'],/connect-src 'self';/);
  assert.match(SECURITY_HEADERS['content-security-policy'],/media-src blob:;/);
+ assert.match(SECURITY_HEADERS['content-security-policy'],/img-src 'self' data: blob:;/);
  console.log('room ok');
 }finally{f.close();}
 

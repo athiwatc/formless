@@ -36,7 +36,7 @@ const ICON_MASKABLE_192: &[u8] = include_bytes!("../../../relay/web/icon-maskabl
 const ICON_MASKABLE_512: &[u8] = include_bytes!("../../../relay/web/icon-maskable-512.png");
 
 /// Same policy as the hosted relay frontend (relay/worker.js).
-const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; \
+const CSP: &str = "default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; \
 media-src blob:; connect-src 'self' ws:; manifest-src 'self'; worker-src 'self'; base-uri 'none'; form-action 'none'; \
 frame-ancestors 'none'";
 

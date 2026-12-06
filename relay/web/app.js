@@ -340,8 +340,65 @@
     const value = scope && prefs.get(attachmentStorageKey(scope, sessionId), null);
     return Array.isArray(value) ? value : null;
   }
+  const attachmentPreviewUrls = new Map();
+  const attachmentTransfers = new Map();
+  let attachmentTransferSequence = 0;
+  function attachmentPreviewKey(sessionId, attachment) {
+    const id = attachment && (attachment.id || attachment.path || attachment.name);
+    return id ? sessionId + "\0" + id : null;
+  }
+  function revokeAttachmentPreview(key) {
+    const url = attachmentPreviewUrls.get(key);
+    if (!url) return;
+    attachmentPreviewUrls.delete(key);
+    URL.revokeObjectURL(url);
+  }
+  function clearAttachmentPreview(sessionId, attachment, url) {
+    if (attachment.uploading === true) {
+      if (attachment.previewUrl !== url) return;
+      attachment.previewUrl = null;
+    } else {
+      const key = attachmentPreviewKey(sessionId, attachment);
+      if (!key || attachmentPreviewUrls.get(key) !== url) return;
+      attachmentPreviewUrls.delete(key);
+    }
+    URL.revokeObjectURL(url);
+    if (S.current === sessionId) renderChips();
+  }
+  function cleanupAttachmentPreviews(sessionId, attachments) {
+    const prefix = sessionId + "\0";
+    const retained = new Set(attachments.map((attachment) => attachmentPreviewKey(sessionId, attachment)).filter(Boolean));
+    for (const key of attachmentPreviewUrls.keys()) {
+      if (key.startsWith(prefix) && !retained.has(key)) revokeAttachmentPreview(key);
+    }
+  }
+  function addAttachmentTransfer(sessionId, transfer) {
+    const transfers = attachmentTransfers.get(sessionId) || [];
+    transfers.push(transfer);
+    attachmentTransfers.set(sessionId, transfers);
+  }
+  function removeAttachmentTransfer(sessionId, transferId) {
+    const transfers = attachmentTransfers.get(sessionId) || [];
+    const remaining = transfers.filter((transfer) => transfer.id !== transferId);
+    if (remaining.length) attachmentTransfers.set(sessionId, remaining);
+    else attachmentTransfers.delete(sessionId);
+  }
+  function hasPendingAttachmentTransfers(sessionId) {
+    return (attachmentTransfers.get(sessionId) || []).some((transfer) => transfer.uploading && !transfer.error);
+  }
+  function discardAttachmentTransfers(sessionId, files) {
+    const discarded = new Set(files);
+    const remaining = [];
+    for (const transfer of attachmentTransfers.get(sessionId) || []) {
+      if (!discarded.has(transfer.sourceFile)) { remaining.push(transfer); continue; }
+      if (transfer.previewUrl) URL.revokeObjectURL(transfer.previewUrl);
+    }
+    if (remaining.length) attachmentTransfers.set(sessionId, remaining);
+    else attachmentTransfers.delete(sessionId);
+  }
   function saveAttachmentInventory(scope, sessionId, attachments) {
     if (!scope || !sessionId || !Array.isArray(attachments)) return false;
+    if (typeof cleanupAttachmentPreviews === "function") cleanupAttachmentPreviews(sessionId, attachments);
     S.attachmentInventories[sessionId] = attachments;
     S.chips[sessionId] = attachments;
     return prefs.set(attachmentStorageKey(scope, sessionId), attachments);
@@ -817,7 +874,21 @@
       "thinking": "กำลังคิด", "responding": "กำลังตอบ", "waiting for model": "รอโมเดล",
       "provider stalled": "ผู้ให้บริการไม่ตอบสนอง", "awaiting your approval": "รอการอนุมัติจากคุณ",
       "awaiting your answer": "รอคำตอบจากคุณ", "running": "กำลังทำงาน",
-      "just now": "เมื่อกี้", "m ago": " นาทีที่แล้ว", "h ago": " ชม.ที่แล้ว", "d ago": " วันที่แล้ว",
+      "answering": "กำลังตอบ",
+      "rate limited": "ถูกจำกัดอัตราการเรียกใช้",
+      "Esc to stop": "Esc เพื่อหยุด",
+      "just now": "เมื่อกี้",
+      "{}m ago": "{} นาทีที่แล้ว", "{}h ago": "{} ชม.ที่แล้ว", "{}d ago": "{} วันที่แล้ว",
+      "{} · retrying in {}s {} · {}": "{} · ลองใหม่ใน {} วินาที {} · {}",
+      "{} · retrying {} · {}": "{} · ลองใหม่ {} · {}",
+      "{}… {}": "{}… {}",
+      "running {}": "กำลังทำงาน {}",
+      "pulling {}: {}": "กำลังดึง {}: {}",
+      "download progress unavailable for {}; /models checks installed models": "ไม่มีข้อมูลความคืบหน้าการดาวน์โหลด {}; ใช้ /models เพื่อตรวจสอบโมเดลที่ติดตั้ง",
+      "sub-agent {}": "ตัวแทนย่อย {}",
+      "sub-agent step {}": "ตัวแทนย่อย ขั้นที่ {}",
+      "sub-agent step {}: {}": "ตัวแทนย่อย ขั้นที่ {}: {}",
+      "Full arguments are unavailable; this preview cannot be edited.": "ไม่มีอาร์กิวเมนต์ทั้งหมด จึงแก้ไขตัวอย่างนี้ไม่ได้",
       "Session": "เซสชัน", "Run control": "ควบคุมการทำงาน", "Tools": "เครื่องมือ",
       "Integrations": "การเชื่อมต่อ", "Settings": "การตั้งค่า", "App": "แอป",
       "start a new Session, optionally from a template": "เริ่มเซสชันใหม่ (เลือกจากเทมเพลตได้)",
@@ -832,12 +903,17 @@
   function uiLang() {
     const set = S.settings && S.settings.tui && S.settings.tui.language;
     const l = set && set !== "auto" ? set : (navigator.language || "en");
-    return String(l).toLowerCase().startsWith("th") ? "th" : "en";
+    const language = String(l).trim().toLowerCase().split(/[._@-]/, 1)[0];
+    return language === "th" ? "th" : "en";
   }
   /** `s` in the UI language (English when there is no translation). */
   function tr(s) {
     const t = I18N[uiLang()];
     return (t && t[s]) || s;
+  }
+  function trFormat(template, values) {
+    let index = 0;
+    return tr(template).replace(/\{\}/g, () => index < values.length ? String(values[index++]) : "{}");
   }
   /** Match the TUI/ISO calendar and digits, independently of browser defaults. */
   function uiLocale() {
@@ -868,9 +944,9 @@
     if (isNaN(t)) return ts || "";
     const s = Math.max(0, (Date.now() - t) / 1000);
     if (s < 60) return tr("just now");
-    if (s < 3600) return uiFormat(Math.floor(s / 60)) + tr("m ago");
-    if (s < 86400) return uiFormat(Math.floor(s / 3600)) + tr("h ago");
-    if (s < 604800) return uiFormat(Math.floor(s / 86400)) + tr("d ago");
+    if (s < 3600) return trFormat("{}m ago", [uiFormat(Math.floor(s / 60))]);
+    if (s < 86400) return trFormat("{}h ago", [uiFormat(Math.floor(s / 3600))]);
+    if (s < 604800) return trFormat("{}d ago", [uiFormat(Math.floor(s / 86400))]);
     return uiFormat(new Date(t), { year: "numeric", month: "numeric", day: "numeric" });
   }
   /** "in 42m": how long until a future time. */
@@ -1367,16 +1443,53 @@
 
   // ------------------------------------------------------------ activity
   // "thinking… 12s", or "rate limited · retrying in 8s (2/5) · Esc to stop".
+  function subagentStepText(step) {
+    if (typeof step === "string") return step;
+    if (!step || typeof step !== "object") return "";
+    const detail = step.answering ? tr("answering") : step.toolCalls.join(", ");
+    return "step " + step.number + ": " + detail;
+  }
+  function activityLabel(label, isAnswering = false) {
+    if (label.startsWith("running ")) {
+      return trFormat("running {}", [label.slice("running ".length)]);
+    }
+    if (label.startsWith("pulling ")) {
+      const separator = label.indexOf(": ", "pulling ".length);
+      if (separator >= 0) {
+        return trFormat("pulling {}: {}", [label.slice("pulling ".length, separator), label.slice(separator + 2)]);
+      }
+    }
+    const unavailable = "download progress unavailable for ";
+    const suffix = "; /models checks installed models";
+    if (label.startsWith(unavailable) && label.endsWith(suffix)) {
+      return trFormat("download progress unavailable for {}; /models checks installed models", [label.slice(unavailable.length, -suffix.length)]);
+    }
+    if (label.startsWith("sub-agent step ")) {
+      const step = label.slice("sub-agent step ".length);
+      const separator = step.indexOf(": ");
+      if (separator < 0) return trFormat("sub-agent step {}", [step]);
+      const detail = step.slice(separator + 2);
+      const translatedDetail = detail === "answering" && isAnswering ? tr("answering") : detail;
+      return trFormat("sub-agent step {}: {}", [step.slice(0, separator), translatedDetail]);
+    }
+    if (label.startsWith("sub-agent ")) return trFormat("sub-agent {}", [label.slice("sub-agent ".length)]);
+    return tr(label);
+  }
   function activityText(a) {
     if (a.retryAt) {
       const left = Math.ceil((a.retryAt - Date.now()) / 1000);
-      return a.label + " · " + (left > 0 ? "retrying in " + left + "s " : "retrying ") + a.count + " · Esc to stop";
+      const label = activityLabel(a.label, a.isAnswering), stop = tr("Esc to stop");
+      return left > 0
+        ? trFormat("{} · retrying in {}s {} · {}", [label, uiFormat(left), a.count, stop])
+        : trFormat("{} · retrying {} · {}", [label, a.count, stop]);
     }
-    return tr(a.label) + "… " + elapsed(a.since);
+    return trFormat("{}… {}", [activityLabel(a.label, a.isAnswering), elapsed(a.since)]);
   }
-  function setActivity(label) {
+  function setActivity(label, isAnswering = false) {
     if (!label) S.activity = null;
-    else if (!S.activity || S.activity.label !== label) S.activity = { label, since: Date.now() };
+    else if (!S.activity || S.activity.label !== label || S.activity.isAnswering !== isAnswering) {
+      S.activity = { label, since: Date.now(), isAnswering };
+    }
     scheduleEventRender({ status: true, live: true });
   }
   const isRunning = () => S.current != null && S.running.has(S.current);
@@ -1494,6 +1607,14 @@
       openNotificationSession(event.data.session).catch(() => {});
     } else if (event.data?.type === "formless-focus-pending") {
       focusPending();
+    } else if (event.data?.type === "formless-push-subscription-changed") {
+      return restorePushSubscription(S.ws);
+    } else if (event.data?.type === "formless-push-subscription-disabled") {
+      S.pushOptOut = true;
+      return;
+    } else if (event.data?.type === "formless-push-subscription-enabled") {
+      S.pushOptOut = false;
+      return restorePushSubscription(S.ws);
     }
   }
   if ("serviceWorker" in navigator && window.isSecureContext) {
@@ -2218,6 +2339,12 @@
     const focused = document.activeElement;
     const focusedRow = focused?.closest("#sessions [data-session-id]");
     const focusedControl = focusedRow && ["mark", "session-open", "menu"].find((name) => focused.classList.contains(name));
+    const dialogSessionTriggers = dialogStack.map((entry) => {
+      const trigger = entry.trigger;
+      const row = trigger?.closest("#sessions [data-session-id]");
+      const control = trigger && ["mark", "session-open", "menu"].find((name) => trigger.classList.contains(name));
+      return row && control ? { entry, id: row.dataset.sessionId, control } : null;
+    }).filter(Boolean);
     const menuSession = popoverTrigger?.closest("#sessions [data-session-id]")?.dataset.sessionId;
     let replacementMenu = null, replacementFocus = null;
     list.replaceChildren();
@@ -2289,6 +2416,13 @@
         onkeydown: (e) => { if (e.key === "Enter" || e.key === " ") { e.preventDefault(); S.showArchived = !S.showArchived; renderSessions(); } } },
       (S.showArchived ? "▾ " : "▸ ") + "Archived (" + archived.length + ")"));
       if (S.showArchived) appendRows(archived);
+    }
+    if (dialogSessionTriggers.length) {
+      const sessionRowsById = new Map([...list.querySelectorAll("[data-session-id]")].map((row) => [row.dataset.sessionId, row]));
+      for (const { entry, id, control } of dialogSessionTriggers) {
+        const trigger = sessionRowsById.get(id)?.querySelector("." + control);
+        if (trigger) entry.trigger = trigger;
+      }
     }
     if (replacementMenu) {
       const { menu, session } = replacementMenu;
@@ -5392,7 +5526,7 @@
     const status = running ? "Running" : t.status === "ok" ? "Done" : "Failed";
     const duration = t.elapsedMs != null ? recordedDuration(t.elapsedMs) : elapsed(t.started);
     updateText(row.status, status + " · " + duration);
-    const args = t.subagent ? t.step || "" : summarizeArgs(t.arguments || "");
+    const args = t.subagent ? subagentStepText(t.step) : summarizeArgs(t.arguments || "");
     updateText(row.args, args);
     updateText(row.detailLabelText, t.subagent ? ", progress: " : ", arguments: ");
     if (row.detailLabel.hidden !== !args) row.detailLabel.hidden = !args;
@@ -6267,6 +6401,8 @@
     }
     record.files = [];
     await storeIncomingShare(record);
+    discardAttachmentTransfers(destination.sessionId, failedFiles);
+    if (S.current === destination.sessionId) renderChips();
     clearShareAttachmentFailure(token, destination.scope, destination.sessionId);
     note("Discarded failed shared files. The caption remains a draft; nothing was sent.");
     return true;
@@ -6720,9 +6856,19 @@
   }
   function focusReturn(el) {
     const top = activeDialog();
-    if (focusVisible(el) && (!top || dialogAllows(top, el))) {
+    const sessionRow = el?.closest("#sessions [data-session-id]");
+    const sessionControl = sessionRow && ["mark", "session-open", "menu"].find((name) => el.classList.contains(name));
+    const allowed = !top || dialogAllows(top, el);
+    if (allowed && sessionControl === "menu" && !focusVisible(el)) {
+      const sessionOpen = sessionRow.querySelector(".session-open");
+      if (focusVisible(sessionOpen)) sessionOpen.focus({ preventScroll: true });
+    }
+    if (allowed && focusVisible(el)) {
       el.focus({ preventScroll: true });
-      if (document.activeElement === el) return;
+      if (document.activeElement === el) {
+        if (sessionControl) revealSessionControl(el);
+        return;
+      }
     }
     if (top) return focusDialog(top);
     // A re-render or view change can remove/hide the original control.
@@ -7930,7 +8076,7 @@
           ["comfortable", "compact"].map((d) => h("button", { class: "btn small" + (S.density === d ? " primary" : ""), type: "button", "aria-pressed": String(S.density === d), onclick: () => setReading(null, d) }, d)))),
         h("dt", null, "encryption"), h("dd", null, "AES-256-GCM, key held only in this tab"),
         h("dt", null, "notifications"), h("dd", null, browserNotificationControl(),
-          S.local ? null : pushControl())),
+          S.local ? null : " ", S.local ? null : pushControl())),
       h("div", { class: "detail-actions" },
         h("button", { class: "btn danger small", type: "button", onclick: forget }, "Disconnect and forget this device"))));
     box.append(grid, h("p", { class: "muted" }, "Edits are validated and applied by the daemon; rows marked for TUI startup need a TUI restart. Credentials, endpoint and relay configuration use config.toml or their CLI. Manage MCP servers above."));
@@ -8066,43 +8212,133 @@
     navigator.serviceWorker.getRegistration().then(async (reg) => {
       const sub = reg && (await reg.pushManager.getSubscription());
       const refused = sub && S.pushRefusal?.room === S.room && S.pushRefusal?.endpoint === sub.endpoint;
-      box.replaceChildren(sub
-        ? h("span", null, refused ? S.pushRefusal.message + " " : "on · ",
-            refused ? h("button", { class: "btn small", type: "button", onclick: () => pushOn(sub) }, "Retry") : null,
-            h("button", { class: "btn ghost small", type: "button", onclick: () => pushOff(sub) }, "Turn off"))
-        : h("button", { class: "btn small", type: "button", onclick: () => pushOn() }, "Notify me about approvals"));
+      const acknowledged = sub && S.pushAcknowledged?.room === S.room && S.pushAcknowledged?.endpoint === sub.endpoint;
+      const pending = sub && S.pushRegistration?.socket === S.ws && S.pushRegistration?.endpoint === sub.endpoint;
+      const setupProblem = S.pushSetupProblem?.room === S.room ? S.pushSetupProblem.message : null;
+      const test = sub && S.pushTestResult?.room === S.room && S.pushTestResult?.endpoint === sub.endpoint ? S.pushTestResult : null;
+      box.replaceChildren(...[
+        sub
+          ? h("span", null,
+              h("span", { class: "muted" }, refused ? S.pushRefusal.message : acknowledged ? "on ·" : pending ? "waiting for relay confirmation ·" : "not confirmed ·"),
+              refused || (!acknowledged && !pending)
+                ? h("button", { class: "btn small", type: "button", onclick: () => pushOn(sub) }, "Retry") : null,
+              acknowledged ? h("button", { class: "btn small", type: "button", onclick: () => pushTest(sub) }, "Send test notification") : null,
+              h("button", { class: "btn ghost small", type: "button", onclick: () => pushOff(sub) }, "Turn off"))
+          : h("span", null,
+              setupProblem ? h("span", { class: "muted" }, setupProblem + " ") : null,
+              h("button", { class: "btn small", type: "button", onclick: () => pushOn() }, "Notify me about approvals")),
+        test ? h("span", { class: "muted", "aria-live": "polite" }, test.pending ? "Sending test notification…" : test.message || pushTestResultText(test.response)) : null,
+      ].filter(Boolean));
     });
     return box;
+  }
+  function pushTestResultText(result) {
+    if (!result) return "The relay did not return a test notification result.";
+    if (result.state === "off") return result.reason || "Push notifications are not configured on this relay.";
+    if (result.state === "misconfigured") return result.reason || "Push notifications are misconfigured on this relay.";
+    if (result.state !== "ok") return result.reason || "The relay could not test push delivery.";
+    if (!result.subscriptions?.length) return "No notification subscriptions are registered with the relay.";
+    return result.subscriptions.map(item => {
+      const outcome = ({ delivered: "accepted", expired: "expired", rejected: "rejected", failed: "failed", timeout: "timed out", invalid: "invalid" })[item.outcome] || item.outcome || "unknown";
+      const status = Number.isInteger(item.status) ? " (HTTP " + item.status + ")" : "";
+      return (item.service || "Push service") + " · device " + item.device + ": " + outcome + status + ".";
+    }).join(" ");
   }
   function b64uToBytes(s) {
     const b = atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4));
     return Uint8Array.from(b, (c) => c.charCodeAt(0));
+  }
+  function pushReplacementEndpoint(rotation, sub) {
+    if (rotation?.state === "ready") return rotation.relayEndpoint;
+    if (rotation?.state === "acknowledged" && rotation.currentEndpoint !== sub.endpoint) return rotation.currentEndpoint;
+    return null;
   }
   async function pushOn(existing) {
     if (S.forgetting || S.pushRemoval || S.pushEnabling) return;
     S.pushEnabling = true;
     try {
       if (existing) {
-        registerRelayPush(S.ws, existing, true);
+        if (!("serviceWorker" in navigator)) return;
+        const reg = await navigator.serviceWorker.getRegistration();
+        if (!reg?.pushManager) return;
+        const enabled = await enablePushRotation(reg);
+        if (!enabled?.enabled) throw new Error("Couldn't enable notification recovery in this browser.");
+        if (S.forgetting || S.pushRemoval) return;
+        const current = await reg.pushManager.getSubscription();
+        if (!current || S.forgetting || S.pushRemoval) return;
+        S.pushOptOut = false;
+        registerRelayPush(S.ws, current, true, pushReplacementEndpoint(enabled.record, current));
         return;
       }
       if ((await Notification.requestPermission()) !== "granted") return toast("Notifications are blocked for this site.", true);
       const r = await fetch("push/key");
-      if (!r.ok) return toast("This relay hasn't set up notifications.", true);
+      if (!r.ok) {
+        const message = (await r.text().catch(() => "")).trim().slice(0, 240) || "Push notifications are not configured on this relay.";
+        S.pushSetupProblem = { room: S.room, message };
+        return toast(message, true);
+      }
       const { key } = await r.json();
       const reg = await navigator.serviceWorker.ready;
       if (S.forgetting || S.pushRemoval) return;
+      if (!(await enablePushRotation(reg))?.enabled) throw new Error("Couldn't enable notification recovery in this browser.");
+      if (S.forgetting || S.pushRemoval) return;
+      S.pushOptOut = false;
       S.pushSubscribe = reg.pushManager.subscribe({ userVisibleOnly: true, applicationServerKey: b64uToBytes(key) });
       const sub = await S.pushSubscribe;
       if (S.forgetting || S.pushRemoval) return;
+      S.pushSetupProblem = null;
       registerRelayPush(S.ws, sub, true);
     } catch (e) {
+      S.pushSetupProblem = { room: S.room, message: "Couldn't turn on notifications: " + e.message };
       toast("Couldn't turn on notifications: " + e.message, true);
     } finally {
       S.pushSubscribe = null;
       S.pushEnabling = false;
       if (!S.forgetting) renderView();
     }
+  }
+  const PUSH_ROTATION_REQUEST_MS = 1000;
+  const PUSH_ROTATION_CANCEL_MS = 5000;
+  function requestPushRotation(reg, type, endpoint = null, timeoutMs = PUSH_ROTATION_REQUEST_MS) {
+    const worker = reg?.active || navigator.serviceWorker.controller;
+    if (!worker || typeof MessageChannel !== "function") return Promise.resolve({ state: "unavailable" });
+    return new Promise(resolve => {
+      const channel = new MessageChannel();
+      let settled = false;
+      const finish = record => {
+        if (settled) return;
+        settled = true;
+        clearTimeout(timer);
+        channel.port1.close?.();
+        channel.port2.close?.();
+        resolve(record);
+      };
+      const timer = setTimeout(() => finish({ state: "unavailable" }), timeoutMs);
+      channel.port1.onmessage = event => finish(event.data);
+      const message = { type };
+      if (typeof endpoint === "string") message.endpoint = endpoint;
+      try { worker.postMessage(message, [channel.port2]); }
+      catch (_) { finish({ state: "unavailable" }); }
+    });
+  }
+  function pendingPushRotation(reg) {
+    return requestPushRotation(reg, "formless-push-rotation-request");
+  }
+  function cancelPendingPushRotation(reg, endpoint) {
+    return requestPushRotation(reg, "formless-push-rotation-cancel", endpoint, PUSH_ROTATION_CANCEL_MS);
+  }
+  function completePushRotationCancellation(reg) {
+    return requestPushRotation(reg, "formless-push-rotation-cancel-complete", null, PUSH_ROTATION_CANCEL_MS);
+  }
+  function enablePushRotation(reg) {
+    return requestPushRotation(reg, "formless-push-rotation-enable", null, PUSH_ROTATION_CANCEL_MS);
+  }
+  function acknowledgePushRotation(endpoint) {
+    if (!("serviceWorker" in navigator)) return;
+    navigator.serviceWorker.getRegistration().then(reg => {
+      const worker = reg?.active || navigator.serviceWorker.controller;
+      worker?.postMessage({ type: "formless-push-rotation-ack", endpoint });
+    }).catch(() => {});
   }
   /** Re-register only an existing opt-in after an authenticated connection.
    * Room-v3 migration never copies subscriptions from an unverified old room. */
@@ -8111,19 +8347,47 @@
     if (!("serviceWorker" in navigator)) return;
     try {
       const reg = await navigator.serviceWorker.getRegistration();
-      const sub = reg && await reg.pushManager.getSubscription();
-      if (sub && S.pushRefusal?.room === room && S.pushRefusal?.endpoint === sub.endpoint) return;
-      if (sub && !S.forgetting && !S.pushRemoval && S.ws === ws && S.room === room && S.channel && S.daemonOnline && ws.readyState === 1) {
-        registerRelayPush(ws, sub);
+      if (!reg) return;
+      const canRestore = () => !S.forgetting && !S.pushRemoval && !S.pushOptOut && S.ws === ws && S.room === room && S.channel && S.daemonOnline && ws.readyState === 1;
+      if (!canRestore()) return;
+      const rotationWorker = reg.active || navigator.serviceWorker.controller;
+      let pendingRotation = rotationWorker ? await pendingPushRotation(reg) : null;
+      if (!canRestore()) return;
+      if (pendingRotation?.state === "disabled") { S.pushOptOut = true; return; }
+      if (["pending", "unavailable"].includes(pendingRotation?.state)) return;
+      let sub = await reg.pushManager.getSubscription();
+      if (sub && canRestore()) {
+        let replaceEndpoint = pushReplacementEndpoint(pendingRotation, sub);
+        if (S.pushRefusal?.room === room && S.pushRefusal?.endpoint === sub.endpoint && !replaceEndpoint) return;
+        const pending = S.pushRegistration;
+        if (pending?.socket === ws && pending.endpoint !== sub.endpoint) {
+          try { await boundedPushCleanup(pending.settled); }
+          catch (_) { return; }
+          if (!canRestore()) return;
+          if (S.pushRegistration?.socket === ws) return;
+          pendingRotation = rotationWorker ? await pendingPushRotation(reg) : null;
+          if (!canRestore()) return;
+          if (pendingRotation?.state === "disabled") { S.pushOptOut = true; return; }
+          if (["pending", "unavailable"].includes(pendingRotation?.state)) return;
+          sub = await reg.pushManager.getSubscription();
+          if (!sub || !canRestore()) return;
+          replaceEndpoint = pushReplacementEndpoint(pendingRotation, sub);
+          if (S.pushRefusal?.room === room && S.pushRefusal?.endpoint === sub.endpoint && !replaceEndpoint) return;
+        }
+        if (S.pushRegistration?.socket === ws) return;
+        registerRelayPush(ws, sub, false, replaceEndpoint);
       }
     } catch (_) { /* No permission request or automatic new subscription. */ }
   }
   const PUSH_CLEANUP_MS = 1500;
-  function registerRelayPush(ws, sub, interactive = false) {
+  function registerRelayPush(ws, sub, interactive = false, previousEndpoint = null) {
     if (ws?.readyState !== 1) throw new Error("not connected to the relay");
     if (S.pushRegistration?.socket === ws) return;
     const room = S.room;
     const wire = sub.toJSON();
+    const replaceEndpoint = typeof previousEndpoint === "string" && previousEndpoint !== wire.endpoint ? previousEndpoint : null;
+    if (S.pushTest?.room === room && S.pushTest.endpoint !== wire.endpoint) cancelPendingPushTest();
+    if (S.pushTestResult?.room === room && S.pushTestResult.endpoint !== wire.endpoint) S.pushTestResult = null;
     let resolve;
     const settled = new Promise((done) => { resolve = done; });
     const finish = (socket, outcome) => {
@@ -8133,9 +8397,13 @@
         S.pushRegistration = null;
         if (outcome && S.ws === ws && S.room === room) {
           if (outcome === "accepted") {
+            S.pushAcknowledged = { room, endpoint: wire.endpoint };
+            S.pushSetupProblem = null;
+            acknowledgePushRotation(wire.endpoint);
             if (S.pushRefusal?.room === room && S.pushRefusal?.endpoint === wire.endpoint) S.pushRefusal = null;
             if (interactive && !S.forgetting) note("This device gets a notification when an approval or question waits.");
           } else {
+            S.pushAcknowledged = null;
             S.pushRefusal = { room, endpoint: wire.endpoint, message: outcome };
             if (!S.forgetting) toast(outcome, true);
           }
@@ -8145,20 +8413,68 @@
       resolve();
     };
     const closed = () => finish(ws);
-    const pending = { socket: ws, settled, finish };
+    const pending = { socket: ws, endpoint: wire.endpoint, settled, finish };
     S.pushRegistration = pending;
     ws.addEventListener("close", closed, { once: true });
-    try { ws.send(JSON.stringify({ relay: "push_subscribe", sub: wire })); }
+    const request = { relay: "push_subscribe", sub: wire, errorAck: "push_error" };
+    if (replaceEndpoint) request.previousEndpoint = replaceEndpoint;
+    try { ws.send(JSON.stringify(request)); }
     catch (error) { finish(ws); throw error; }
+  }
+  const PUSH_TEST_TIMEOUT_MS = 45000;
+  function cancelPendingPushTest() {
+    const pending = S.pushTest;
+    if (!pending) return;
+    clearTimeout(pending.timer);
+    pending.socket.removeEventListener("close", pending.closed);
+    S.pushTest = null;
+  }
+  function finishPushTest(ws, id, response, message) {
+    const pending = S.pushTest;
+    if (!pending || pending.socket !== ws || pending.id !== id) return;
+    clearTimeout(pending.timer);
+    ws.removeEventListener("close", pending.closed);
+    S.pushTest = null;
+    if (S.ws === ws && S.room === pending.room) {
+      S.pushTestResult = { room: pending.room, endpoint: pending.endpoint, response, message };
+      if (!S.forgetting && S.view === "settings") renderView();
+    }
+  }
+  function pushTest(sub) {
+    const ws = S.ws;
+    const room = S.room;
+    if (!S.pushAcknowledged || S.pushAcknowledged.room !== room || S.pushAcknowledged.endpoint !== sub.endpoint) {
+      return toast("Wait for the relay to confirm this notification subscription.", true);
+    }
+    if (!S.relayReady || ws?.readyState !== 1) return toast("Connect to the relay before testing notifications.", true);
+    if (S.pushTest) return;
+    const id = crypto.randomUUID();
+    const closed = () => finishPushTest(ws, id, null, "The relay connection closed before the test result arrived.");
+    const pending = { socket: ws, room, endpoint: sub.endpoint, id, timer: null, closed };
+    S.pushTest = pending;
+    S.pushTestResult = { room, endpoint: sub.endpoint, pending: true };
+    pending.timer = setTimeout(() => finishPushTest(ws, id, null, "The relay did not return a test notification result."), PUSH_TEST_TIMEOUT_MS);
+    ws.addEventListener("close", closed, { once: true });
+    try { ws.send(JSON.stringify({ relay: "push_test", id })); }
+    catch (_) { finishPushTest(ws, id, null, "Couldn't send the test notification request."); }
+    if (S.view === "settings") renderView();
   }
   function pushRefused(ws, value) {
     if (value.operation === "unsubscribe") {
       S.pushRemovalAck?.(ws, value.id, false);
       return;
     }
+    if (value.operation === "test") {
+      const message = value.reason === "busy" ? "The relay is busy. Retry the notification test." : "The relay refused the test notification request.";
+      finishPushTest(ws, value.id, null, message);
+      return;
+    }
     if (value.operation !== "subscribe") return;
-    const message = value.reason === "capacity" ? "The relay has reached its notification device limit."
+    const message = value.reason === "capacity"
+      ? "The relay has reached its 10-device notification limit. This subscription wasn't added, and no other device was removed. If this browser just rotated its subscription, the previous subscription could not be identified for safe replacement. Turn off notifications on an unused device, then retry."
       : value.reason === "busy" ? "The relay is busy. Retry notification setup."
+      : value.reason === "invalid" ? "The relay refused this browser's notification subscription because it is invalid."
+      : value.reason === "unconfigured" ? value.detail || "Push notifications are not configured on this relay."
       : "The relay refused this browser's notification subscription.";
     S.pushRegistration?.finish(ws, message);
   }
@@ -8201,25 +8517,55 @@
   }
   function removePushSubscription(knownSub) {
     if (S.pushRemoval) return S.pushRemoval;
+    cancelPendingPushTest();
+    if (S.pushTestResult?.room === S.room) S.pushTestResult = null;
+    S.pushOptOut = true;
     S.pushRemoval = (async () => {
       let sub = knownSub;
+      let reg = null;
+      let rotation = null;
+      let cancelWarning = "";
       try {
-        if (!sub) {
-          if (S.pushSubscribe) sub = await boundedPushCleanup(S.pushSubscribe.catch(() => null));
-          sub ||= await boundedPushCleanup(browserPushSubscription());
+        if ("serviceWorker" in navigator) {
+          reg = await navigator.serviceWorker.getRegistration();
+          if (reg) {
+            rotation = await cancelPendingPushRotation(reg, knownSub?.endpoint);
+            if (rotation?.state !== "disabled") cancelWarning = "Could not confirm cancellation of automatic notification recovery.";
+          }
         }
       } catch (_) {
-        return "Could not check this browser's notification subscription or confirm its removal.";
+        cancelWarning = "Could not confirm cancellation of automatic notification recovery.";
       }
-      if (!sub) return "";
+      try {
+        if (S.pushSubscribe) sub = await boundedPushCleanup(S.pushSubscribe.catch(() => null)) || sub;
+        const current = await boundedPushCleanup(browserPushSubscription());
+        if (current) sub = current;
+      } catch (_) {
+        return [cancelWarning, "Could not check this browser's notification subscription or confirm its removal."].filter(Boolean).join(" ");
+      }
+      const endpoints = [...new Set([
+        sub?.endpoint,
+        rotation?.relayEndpoint,
+        rotation?.sourceEndpoint,
+        rotation?.currentEndpoint,
+      ].filter(endpoint => typeof endpoint === "string"))];
+      if (!sub && !endpoints.length) return cancelWarning;
       const [remote, local] = await Promise.all([
-        removeRelayPush(sub.endpoint).catch(() => false),
-        boundedPushCleanup((async () => {
+        (async () => {
+          let confirmed = true;
+          for (const endpoint of endpoints) {
+            confirmed = await removeRelayPush(endpoint).catch(() => false) && confirmed;
+          }
+          return confirmed;
+        })(),
+        sub ? boundedPushCleanup((async () => {
           if (await sub.unsubscribe()) return true;
           return (await browserPushSubscription())?.endpoint !== sub.endpoint;
-        })()).catch(() => false),
+        })()).catch(() => false) : Promise.resolve(true),
       ]);
+      if (reg && rotation?.state === "disabled" && remote && local) await completePushRotationCancellation(reg);
       return [
+        cancelWarning,
         !local && "Could not confirm that notifications are off in this browser. Check this site's notification permissions.",
         !remote && "The relay did not confirm removal of the notification subscription.",
       ].filter(Boolean).join(" ");
@@ -8286,12 +8632,17 @@
     };
   }
 
+  function settingChoiceValues(key, current, choices) {
+    const selected = current == null ? "" : String(current);
+    return key === "tui.language" && selected && !choices.includes(selected) ? [selected, ...choices] : choices;
+  }
+
   async function editSetting(key, current, kind, choices = [], settings = null) {
     let value;
     if (kind === "bool") value = !(current === "on" || current === true);
     else if (kind === "choice") {
       const select = h("select", { id: "setting-choice" },
-        h("option", { value: "" }, "default"), choices.map(choice => h("option", { value: choice }, choice)));
+        h("option", { value: "" }, "default"), settingChoiceValues(key, current, choices).map(choice => h("option", { value: choice }, choice)));
       select.value = current == null ? "" : String(current);
       const body = h("label", null, "Value ", select);
       if (!await ask({ title: "Set " + key, body, ok: "Save" })) return;
@@ -9807,6 +10158,10 @@
   const attachmentDrafts = {};
   async function submit(queued) {
     if (currentTopicAttempt()) return;
+    if (hasPendingAttachmentTransfers(S.current)) {
+      note("Wait for attachments to finish uploading before sending.", true);
+      return;
+    }
     if (shareSendBlocked()) {
       note("Wait for shared files to finish attaching or resolve the failed files before sending.", true);
       return;
@@ -10083,6 +10438,9 @@
   function syncSidebar() {
     const sidebar = $("sidebar"), menu = $("menu-btn");
     const visible = sidebarVisible(sidebar);
+    const scrim = $("sidebar-scrim");
+    if (!visible && document.activeElement === scrim) focusReturn(menu);
+    scrim.hidden = !visible || getComputedStyle(sidebar).position !== "absolute";
     menu.setAttribute("aria-expanded", String(visible));
     syncRunningExposure();
     const focused = document.activeElement;
@@ -10103,6 +10461,176 @@
   document.addEventListener("focusin", () => { sidebarLastFocus = document.activeElement; });
   const sidebarResize = new ResizeObserver(syncSidebar);
   for (const element of [$("app"), $("sidebar"), $("menu-btn")]) sidebarResize.observe(element);
+
+  let drawerGesture = null;
+  let messagePress = null;
+  let longPressContextNode = null;
+  let suppressGestureClick = false;
+  const drawerGestureExcludedTargets = [
+    ".msg[data-message-id] .bubble",
+    "button", "a[href]", "input", "textarea", "select", "summary", "label",
+    "[contenteditable]:not([contenteditable='false'])",
+    "[role='button']", "[role='link']", "[role^='menuitem']", "[role='option']",
+    "[role='checkbox']", "[role='radio']", "[role='switch']", "[role='tab']",
+    "[role='textbox']", "[role='combobox']", "[role='listbox']",
+    "[draggable='true']", "iframe", "audio[controls]", "video[controls]",
+  ].join(", ");
+  function drawerGestureTargetAllowed(target, mode) {
+    if (target.closest(".msg[data-message-id] .bubble")) return false;
+    if (mode === "close" && target.closest("#sessions .session-open")) return true;
+    return !target.closest(drawerGestureExcludedTargets);
+  }
+  function startDrawerGesture(e) {
+    drawerGesture = null;
+    if (e.touches.length !== 1 || activeDialog()) {
+      return;
+    }
+    const touch = e.changedTouches[0];
+    const target = e.target instanceof Element ? e.target : null;
+    if (!touch || !target) return;
+    const sidebar = $("sidebar");
+    if (S.view !== "chat" || getComputedStyle(sidebar).position !== "absolute") return;
+    const open = sidebar.classList.contains("open");
+    if (open && sidebar.contains(target)) {
+      if (!drawerGestureTargetAllowed(target, "close")) return;
+      drawerGesture = { identifier: touch.identifier, mode: "close", x: touch.clientX, y: touch.clientY, claimed: false };
+      return;
+    }
+    if (!open && drawerGestureTargetAllowed(target, "open")
+        && !target.closest(".codeblock, .md pre, .md table, .md-table, .diagram-view")) {
+      const safeLeft = parseFloat(getComputedStyle(document.documentElement).getPropertyValue("--safe-left")) || 0;
+      const edge = Math.min(48, Math.max(24, safeLeft + 12));
+      if (touch.clientX <= edge) {
+        drawerGesture = { identifier: touch.identifier, mode: "open", x: touch.clientX, y: touch.clientY, claimed: false };
+      }
+    }
+  }
+  function moveDrawerGesture(e) {
+    if (!drawerGesture) return;
+    if (e.touches.length !== 1) {
+      drawerGesture = null;
+      return;
+    }
+    const touch = Array.from(e.changedTouches).find(candidate => candidate.identifier === drawerGesture.identifier);
+    if (!touch) {
+      drawerGesture = null;
+      return;
+    }
+    const dx = touch.clientX - drawerGesture.x, dy = touch.clientY - drawerGesture.y;
+    if (!drawerGesture.claimed && Math.abs(dy) >= 10 && Math.abs(dy) > Math.abs(dx) * 1.25) {
+      drawerGesture = null;
+      return;
+    }
+    if (!drawerGesture.claimed && Math.abs(dx) >= 4 && Math.abs(dx) > Math.abs(dy) * 1.35) {
+      const usefulDirection = drawerGesture.mode === "open" ? dx > 0 : dx < 0;
+      if (!usefulDirection) {
+        drawerGesture = null;
+        return;
+      }
+      drawerGesture.claimed = true;
+    }
+    if (drawerGesture.claimed && e.cancelable) e.preventDefault();
+  }
+  function finishDrawerGesture(gesture, x, y) {
+    const dx = x - gesture.x, dy = y - gesture.y;
+    if (!gesture.claimed || Math.abs(dx) < 56 || Math.abs(dx) < Math.abs(dy) * 1.5) return;
+    if ((gesture.mode === "open" && dx > 0) || (gesture.mode === "close" && dx < 0)) {
+      suppressGestureClick = true;
+      window.setTimeout(() => { suppressGestureClick = false; }, 0);
+      if (gesture.mode === "open") openSidebar({ focus: true });
+      else closeSidebar();
+    }
+  }
+  function endDrawerGesture(e) {
+    if (!drawerGesture) return;
+    const gesture = drawerGesture;
+    drawerGesture = null;
+    const touch = Array.from(e.changedTouches).find(candidate => candidate.identifier === gesture.identifier);
+    if (touch) finishDrawerGesture(gesture, touch.clientX, touch.clientY);
+  }
+  function cancelDrawerGesture() {
+    drawerGesture = null;
+  }
+  function startTouchGesture(e) {
+    if (e.pointerType !== "touch" || e.button !== 0 || e.isPrimary === false || activeDialog()) return;
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target) return;
+    const message = target.closest(".msg[data-message-id]");
+    if (!message?.currentMessage || target.closest(".bubble, button, a[href], input, textarea, select, [role=button]")) return;
+    const press = { pointerId: e.pointerId, node: message, x: e.clientX, y: e.clientY, elapsed: false, timer: 0 };
+    press.timer = window.setTimeout(() => {
+      if (messagePress === press && message.isConnected) press.elapsed = true;
+    }, 500);
+    messagePress = press;
+  }
+  function moveTouchGesture(e) {
+    if (messagePress && e.pointerId === messagePress.pointerId
+        && Math.hypot(e.clientX - messagePress.x, e.clientY - messagePress.y) > 10) {
+      window.clearTimeout(messagePress.timer);
+      messagePress = null;
+    }
+  }
+  function messageHasTextSelection(message) {
+    const selection = document.getSelection();
+    return !!selection && !selection.isCollapsed
+      && (message.contains(selection.anchorNode) || message.contains(selection.focusNode));
+  }
+  function endTouchGesture(e) {
+    if (messagePress && e.pointerId === messagePress.pointerId) {
+      const press = messagePress;
+      window.clearTimeout(press.timer);
+      messagePress = null;
+      if (press.elapsed && press.node.isConnected && !messageHasTextSelection(press.node)) {
+        longPressContextNode = press.node;
+        window.setTimeout(() => { if (longPressContextNode === press.node) longPressContextNode = null; }, 1200);
+        const button = press.node.querySelector(":scope > .msg-menu");
+        if (button) messageMenu(button, press.node.currentMessage, press.node);
+      }
+    }
+  }
+  function cancelTouchGesture(e) {
+    if (messagePress && e.pointerId === messagePress.pointerId) {
+      window.clearTimeout(messagePress.timer);
+      messagePress = null;
+    }
+  }
+  document.addEventListener("touchstart", startDrawerGesture, { passive: true, capture: true });
+  document.addEventListener("touchmove", moveDrawerGesture, { passive: false, capture: true });
+  document.addEventListener("touchend", endDrawerGesture, { passive: true, capture: true });
+  document.addEventListener("touchcancel", cancelDrawerGesture, { passive: true, capture: true });
+  document.addEventListener("pointerdown", startTouchGesture, { passive: true });
+  document.addEventListener("pointermove", moveTouchGesture, { passive: false });
+  document.addEventListener("pointerup", endTouchGesture, { passive: true });
+  document.addEventListener("pointercancel", cancelTouchGesture, { passive: true });
+  document.addEventListener("contextmenu", (e) => {
+    const target = e.target instanceof Element ? e.target : null;
+    const message = target?.closest(".msg[data-message-id]");
+    if (!message || (messagePress?.node !== message && longPressContextNode !== message)) return;
+    if (messageHasTextSelection(message)) {
+      if (messagePress?.node === message) {
+        window.clearTimeout(messagePress.timer);
+        messagePress = null;
+      }
+      return;
+    }
+    e.preventDefault();
+    if (messagePress?.node === message) {
+      messagePress.elapsed = true;
+    }
+  }, true);
+  document.addEventListener("click", (e) => {
+    const target = e.target instanceof Element ? e.target : null;
+    if (longPressContextNode && target && longPressContextNode.contains(target)) {
+      longPressContextNode = null;
+      e.preventDefault();
+      e.stopImmediatePropagation();
+      return;
+    }
+    if (!suppressGestureClick || e.detail === 0) return;
+    suppressGestureClick = false;
+    e.preventDefault();
+    e.stopImmediatePropagation();
+  }, true);
 
   // ============================================================== events
   let toolRefresh = null;
@@ -10590,9 +11118,14 @@
         break;
       case "subagent_step":
         if (here) {
+          const isAnswering = ev.tool_calls.length === 0;
           const node = S.liveTools.find((t) => t.subagent === ev.subagent_id);
-          if (node) node.step = "step " + ev.step + ": " + (ev.tool_calls.length ? ev.tool_calls.join(", ") : "answering");
-          if (isRunning()) setActivity("sub-agent " + (node ? node.step : "step " + ev.step));
+          const step = { number: ev.step, toolCalls: [...ev.tool_calls], answering: isAnswering };
+          if (node) node.step = step;
+          const stepLabel = node
+            ? "sub-agent step " + step.number + ": " + (step.answering ? "answering" : step.toolCalls.join(", "))
+            : "sub-agent step " + ev.step;
+          if (isRunning()) setActivity(stepLabel, isAnswering);
           scheduleEventRender({ live: true });
         }
         break;
@@ -11063,6 +11596,8 @@
               if (value.relay === "push_subscribed") { S.pushRegistration?.finish(ws, "accepted"); return; }
               if (value.relay === "push_unsubscribed") { S.pushRemovalAck?.(ws, value.id); return; }
               if (value.relay === "push_refused") { pushRefused(ws, value); return; }
+              if (value.relay === "push_error") { pushRefused(ws, value); return; }
+              if (value.relay === "push_test_result") { finishPushTest(ws, value.id, value); return; }
               if (value.relay === "ready") {
                 if (value.g !== packet.g) throw new Error("stale room readiness");
                 S.relayRoomReady = true;
@@ -11388,45 +11923,243 @@
   $("notes-btn").onclick = () => setActivityDrawer($("notes-panel").classList.contains("hidden"));
   $("notes-close").onclick = () => setActivityDrawer(false);
   // Attachments (SPEC §5.6): stored by the daemon, sent with the next message.
-  /** Upload `file` in pieces (#909): the daemon checks the size first, then
-   * each piece is read, encoded and sent on its own, so neither side holds
-   * the whole file several times over, and no relay message is near its
-   * limit. A failure part-way attaches nothing. */
-  async function uploadFile(sessionId, file) {
-    const name = file.name || "pasted-image.png";
+  function attachmentReadWarning(attachment) {
+    if (attachment?.reference || attachment?.imported) return "";
+    if (typeof attachment?.warning === "string" && attachment.warning) return attachment.warning;
+    const mime = String(attachment?.mime || "application/octet-stream").toLowerCase();
+    const extension = String(attachment?.name || "").split(".").pop().toLowerCase();
+    if (mime === "application/octet-stream" && ["docx", "odt"].includes(extension)) return "";
+    const hasReader = mime.startsWith("text/") || [
+      "application/json", "application/xml", "application/pdf",
+      "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+      "application/vnd.oasis.opendocument.text", "image/svg+xml",
+      "image/png", "image/jpeg", "image/gif", "image/webp",
+    ].includes(mime) || mime.startsWith("audio/");
+    return hasReader ? "" : "The agent can see only the attachment name and size; this binary type has no text extractor.";
+  }
+  const ATTACHMENT_IMAGE_MAX_DIMENSION = 1568;
+  const ATTACHMENT_LARGE_FILE_BYTES = 10 * 1024 * 1024;
+  function isImageAttachment(file) {
+    return (file.type || "").toLowerCase().startsWith("image/")
+      || /\.(avif|bmp|gif|heic|heif|jpe?g|png|svg|tiff?|webp)$/i.test(file.name || "");
+  }
+  function attachmentImageFormat(file) {
+    const mime = (file.type || "").toLowerCase();
+    const name = file.name || "";
+    if (mime.includes("heic") || /\.heic$/i.test(name)) return "HEIC";
+    if (mime.includes("heif") || /\.heif$/i.test(name)) return "HEIF";
+    const type = mime.match(/^image\/([^;]+)/);
+    if (type) return type[1].replace(/[-_].*$/, "").toUpperCase();
+    return (name.match(/\.([^.]+)$/) || [null, "unknown"])[1].toUpperCase();
+  }
+  function attachmentSize(bytes) {
+    if (bytes >= 1024 * 1024) {
+      const tenths = Math.round(bytes / (1024 * 1024) * 10);
+      return Math.floor(tenths / 10) + "." + (tenths % 10) + " MiB";
+    }
+    return Math.max(1, Math.round(bytes / 1024)) + " KiB";
+  }
+  function namePastedAttachment(file, index) {
+    const mime = (file.type || "").toLowerCase().split(";")[0];
+    const extension = ({
+      "image/avif": "avif", "image/bmp": "bmp", "image/gif": "gif", "image/heic": "heic",
+      "image/heif": "heif", "image/jpeg": "jpg", "image/png": "png", "image/svg+xml": "svg",
+      "image/tiff": "tif", "image/webp": "webp", "audio/wav": "wav", "audio/wave": "wav", "audio/x-wav": "wav",
+      "audio/mpeg": "mp3", "audio/mp3": "mp3", "application/pdf": "pdf", "application/json": "json",
+      "text/csv": "csv", "text/markdown": "md", "text/plain": "txt",
+    })[mime];
+    const fallback = mime.startsWith("image/") ? "pasted-image-" + (index + 1) : "pasted-file-" + (index + 1);
+    const original = file.name || fallback;
+    const name = extension ? (original.replace(/\.[^.]+$/, "") || fallback) + "." + extension : original;
+    return name === file.name ? file : new File([file], name, { type: file.type, lastModified: file.lastModified || Date.now() });
+  }
+  async function decodeAttachmentImage(file) {
+    if (typeof createImageBitmap === "function") {
+      try { return await createImageBitmap(file); } catch (_) {}
+    }
+    const url = URL.createObjectURL(file);
+    try {
+      return await new Promise((resolve, reject) => {
+        const image = new Image();
+        image.onload = () => resolve(image);
+        image.onerror = () => reject(new Error("image decoding failed"));
+        image.src = url;
+      });
+    } finally { URL.revokeObjectURL(url); }
+  }
+  async function prepareImageAttachment(file) {
+    let image;
+    try {
+      image = await decodeAttachmentImage(file);
+      const width = image.width || image.naturalWidth;
+      const height = image.height || image.naturalHeight;
+      if (!width || !height) throw new Error("image dimensions are unavailable");
+      const scale = Math.min(1, ATTACHMENT_IMAGE_MAX_DIMENSION / Math.max(width, height));
+      const canvas = document.createElement("canvas");
+      canvas.width = Math.max(1, Math.round(width * scale));
+      canvas.height = Math.max(1, Math.round(height * scale));
+      const context = canvas.getContext("2d");
+      if (!context) throw new Error("canvas is unavailable");
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(image, 0, 0, canvas.width, canvas.height);
+      const blob = await new Promise((resolve) => canvas.toBlob(resolve, "image/jpeg", 0.85));
+      if (!blob || !blob.size) throw new Error("JPEG encoding failed");
+      const base = (file.name || "pasted-image").replace(/\.[^.]*$/, "") || "pasted-image";
+      return new File([blob], base + ".jpg", { type: "image/jpeg", lastModified: file.lastModified || Date.now() });
+    } catch (error) {
+      throw new Error("Could not convert " + attachmentImageFormat(file) + " to JPEG in this browser; choose “Keep original” to upload it unchanged.");
+    } finally {
+      if (image && typeof image.close === "function") image.close();
+    }
+  }
+  async function chooseAttachmentOptions(files) {
+    const images = files.filter(isImageAttachment);
+    const large = files.filter((file) => file.size > ATTACHMENT_LARGE_FILE_BYTES);
+    if (!images.length && !large.length) return { preserveOriginal: false };
+    let preserveOriginal = false;
+    const children = [];
+    if (large.length) {
+      children.push(h("p", null, "These files are over 10 MiB. Review their sizes before uploading."));
+      children.push(h("ul", null, ...large.map((file) => h("li", null, (file.name || "Untitled file") + " — " + attachmentSize(file.size)))));
+    }
+    if (images.length) {
+      const originalCheckbox = h("input", { type: "checkbox", onchange: (event) => {
+        preserveOriginal = event.target.checked;
+        $("ask-ok").textContent = preserveOriginal ? (images.length === 1 ? "Keep original" : "Keep originals")
+          : (images.length === 1 ? "Attach optimized image" : "Attach optimized images");
+      } });
+      children.push(h("p", null, "Images are converted to JPEG and resized to a maximum 1568 px longest side."));
+      children.push(h("label", { class: "attachment-original-choice" }, originalCheckbox,
+        " Upload original image bytes unchanged instead (some providers may not support them)."));
+    }
+    const accepted = await ask({
+      title: large.length ? "Review large attachments" : "Prepare images for chat",
+      text: large.length ? "Choose whether to continue uploading these files." : "Choose how to attach these images.",
+      body: h("div", { class: "attachment-options" }, ...children),
+      ok: images.length ? (images.length === 1 ? "Attach optimized image" : "Attach optimized images") : "Upload selected files",
+      cancelLabel: "Cancel",
+    });
+    return accepted ? { preserveOriginal } : null;
+  }
+  /** Upload `file` in pieces (#909), reporting acknowledged bytes after each chunk. */
+  async function uploadFile(sessionId, file, onProgress) {
+    const name = file.name || "attachment";
     let begun;
     try {
       begun = await request({ type: "attach_begin", session_id: sessionId, name, bytes: file.size, mime: file.type || null });
-    } catch (e) {
-      note(name + ": " + e.message, true);
-      return null;
-    }
-    const step = begun.chunk_bytes;
-    try {
+      const step = Number(begun && begun.chunk_bytes);
+      if (!Number.isFinite(step) || step < 1) throw new Error("the daemon returned an invalid upload chunk size");
+      if (onProgress) onProgress(0);
       for (let index = 0, at = 0; at < file.size; index++, at += step) {
         const piece = new Uint8Array(await file.slice(at, at + step).arrayBuffer());
         let bin = "";
         for (let i = 0; i < piece.length; i += 0x8000) bin += String.fromCharCode.apply(null, piece.subarray(i, i + 0x8000));
         await request({ type: "attach_chunk", upload_id: begun.upload_id, index, data_b64: btoa(bin) });
+        if (onProgress) onProgress(file.size ? Math.min(100, Math.round((at + piece.length) / file.size * 100)) : 100);
       }
-      return await request({ type: "attach_finish", upload_id: begun.upload_id });
-    } catch (e) {
-      request({ type: "attach_abort", upload_id: begun.upload_id }).catch(() => {});
-      note(name + " wasn't attached: " + e.message, true);
-      return null;
+      const attachment = await request({ type: "attach_finish", upload_id: begun.upload_id });
+      if (!attachment) throw new Error("the daemon did not confirm the upload");
+      if (onProgress) onProgress(100);
+      return attachment;
+    } catch (error) {
+      if (begun && begun.upload_id) request({ type: "attach_abort", upload_id: begun.upload_id }).catch(() => {});
+      throw new Error((name || "Attachment") + " wasn't attached: " + error.message);
     }
   }
   async function attachFiles(files, sessionId = S.current, storageScope = S.storageScope) {
     if (sessionId === S.current && currentTopicAttempt()) return files;
     const sid = sessionId;
     if (!sid) { note("Open a session first", true); return files; }
+    const transfers = files.map((file) => ({
+      id: "attachment-" + (++attachmentTransferSequence),
+      sourceFile: file,
+      name: file.name || "Attachment",
+      mime: file.type,
+      bytes: file.size,
+      progress: 0,
+      error: "",
+      uploading: true,
+      waiting: true,
+      preparing: false,
+      previewUrl: null,
+    }));
+    for (const transfer of transfers) addAttachmentTransfer(sid, transfer);
+    if (S.current === sid) renderChips();
+    let options;
+    try { options = await chooseAttachmentOptions(files); }
+    catch (error) {
+      const message = error.message || String(error);
+      for (const transfer of transfers) { transfer.waiting = false; transfer.error = message; }
+      note("Attachment review failed: " + message, true);
+      if (S.current === sid) renderChips();
+      return files;
+    }
+    if (!options) {
+      for (const transfer of transfers) {
+        removeAttachmentTransfer(sid, transfer.id);
+        if (transfer.previewUrl) URL.revokeObjectURL(transfer.previewUrl);
+      }
+      if (S.current === sid) renderChips();
+      note("Attachment upload canceled.");
+      return files;
+    }
     const failed = [];
-    for (const file of files) {
-      const r = await uploadFile(sid, file);
-      if (r) {
-        (S.chips[sid] = S.chips[sid] || []).push(r);
+    for (let index = 0; index < files.length; index++) {
+      const file = files[index];
+      const transfer = transfers[index];
+      transfer.waiting = false;
+      let prepared = file;
+      if (isImageAttachment(file) && !options.preserveOriginal) {
+        transfer.preparing = true;
         if (S.current === sid) renderChips();
-      } else failed.push(file);
+        try { prepared = await prepareImageAttachment(file); }
+        catch (error) {
+          transfer.preparing = false;
+          transfer.error = error.message;
+          if (S.current === sid) renderChips();
+          note(transfer.name + ": " + error.message, true);
+          failed.push(file);
+          continue;
+        }
+        transfer.preparing = false;
+      }
+      let previewUrl = null;
+      if (isImageAttachment(prepared)) {
+        try { previewUrl = URL.createObjectURL(prepared); } catch (_) {}
+      }
+      transfer.name = prepared.name || "Attachment";
+      transfer.mime = prepared.type;
+      transfer.bytes = prepared.size;
+      transfer.progress = 0;
+      transfer.error = "";
+      transfer.previewUrl = previewUrl;
+      if (S.current === sid) renderChips();
+      try {
+        const attachment = await uploadFile(sid, prepared, (progress) => {
+          transfer.progress = progress;
+          if (S.current === sid) renderChips();
+        });
+        (S.chips[sid] = S.chips[sid] || []).push(attachment);
+        if (attachment.warning) note(file.name + ": " + attachment.warning);
+        const retainedPreviewUrl = transfer.previewUrl;
+        const previewKey = retainedPreviewUrl && attachmentPreviewKey(sid, attachment);
+        if (previewKey) {
+          attachmentPreviewUrls.set(previewKey, retainedPreviewUrl);
+          transfer.previewUrl = null;
+        } else if (retainedPreviewUrl) {
+          URL.revokeObjectURL(retainedPreviewUrl);
+          transfer.previewUrl = null;
+        }
+        removeAttachmentTransfer(sid, transfer.id);
+        if (S.current === sid) renderChips();
+      } catch (error) {
+        transfer.error = error.message;
+        transfer.preparing = false;
+        failed.push(file);
+        note(error.message, true);
+        if (S.current === sid) renderChips();
+      }
     }
     await refreshAttachmentInventory(sid, storageScope);
     return failed;
@@ -11467,11 +12200,13 @@
       const a = value && typeof value === "object" ? value : {};
       const mime = typeof a.mime === "string" && a.mime ? a.mime : "unknown type";
       const size = Number.isSafeInteger(a.bytes) && a.bytes >= 0 ? humanBytes(a.bytes) : "size unknown";
+      const warning = attachmentReadWarning(a);
       const row = h("div", { class: "attachment-history-row" },
         h("span", { class: "attach-icon", "aria-hidden": "true" }, a.reference ? "↗" : mime.startsWith("image/") ? "🖼" : "📎"),
         h("span", { class: "attach-name" }, a.name || "attachment"),
         h("span", { class: "muted attachment-meta" }, mime + " · " + size),
         a.expired ? h("span", { class: "muted" }, "expired") : null,
+        warning ? h("span", { class: "muted", title: warning }, "⚠ Agent sees name and size only") : null,
         a.reference ? h("span", { class: "muted" }, "referenced file · not stored") : null,
         a.imported ? h("span", { class: "muted" }, "imported · not stored") : null);
       if (a.expired || a.reference || a.imported || !a.id) return row;
@@ -11504,23 +12239,40 @@
   /** The current Session's pending attachments, each removable (×). */
   function renderChips() {
     const box = $("attach-chips");
+    const sessionId = S.current;
     const previous = [...box.querySelectorAll("button[data-attachment-key]")];
     const focusIndex = previous.indexOf(document.activeElement);
     const focusKey = focusIndex >= 0 ? previous[focusIndex].dataset.attachmentKey : null;
-    const list = S.chips[S.current] || [];
+    const list = [...(S.chips[S.current] || []), ...(attachmentTransfers.get(S.current) || [])];
     box.classList.toggle("hidden", !list.length);
-    box.replaceChildren(...list.map((a) => h("span", { class: "tag attach-chip", title: (a.mime || "file") + " · " + Math.max(1, Math.round(a.bytes / 1024)) + " KB" },
-      h("span", { class: "attach-icon" }, (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
-      h("span", { class: "attach-name" }, a.name),
-      h("button", { class: "btn ghost small", type: "button", "data-attachment-key": a.id || a.path || a.name || "", "aria-label": "Remove " + a.name, onclick: async () => {
-        const sid = S.current;
-        // A referenced file (too big to attach) is named by its path.
-        if (await act({ type: "detach_file", session_id: sid, id: a.id || a.path })) {
-          await refreshAttachmentInventory(sid);
-          // Its @path stays in the text but isn't attached again on send.
-          if (S.current === sid) renderChips();
-        }
-      } }, "×"))));
+    box.replaceChildren(...list.map((a) => {
+      const uploading = a.uploading === true;
+      const name = a.name || "attachment";
+      const previewUrl = uploading ? a.previewUrl : attachmentPreviewUrls.get(attachmentPreviewKey(S.current, a));
+      const key = uploading ? a.id : a.id || a.path || a.name || "";
+      const status = uploading ? (a.error ? "Failed: " + a.error : a.preparing ? "Preparing image" : a.waiting ? "Waiting to upload" : "Uploading " + a.progress + "%") : "";
+      const warning = attachmentReadWarning(a);
+      return h("span", { class: "tag attach-chip" + (a.error ? " attach-chip-error" : ""), title: (a.mime || "file") + " · " + Math.max(1, Math.round(a.bytes / 1024)) + " KB" + (warning ? " · " + warning : "") },
+        previewUrl ? h("img", { class: "attach-preview", src: previewUrl, alt: "", "aria-hidden": true, onerror: () => clearAttachmentPreview(sessionId, a, previewUrl) })
+          : h("span", { class: "attach-icon" }, (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
+        h("span", { class: "attach-name" }, name, warning ? " · ⚠ name and size only" : ""),
+        uploading ? h("span", { class: "attach-progress" + (a.error ? " attach-error" : ""), role: a.error ? "alert" : "status" }, status) : null,
+        h("button", { class: "btn ghost small", type: "button", disabled: uploading && !a.error, "data-attachment-key": key, "aria-label": uploading && !a.error ? "Uploading " + name : "Remove " + name, onclick: async () => {
+          const sid = S.current;
+          if (uploading) {
+            removeAttachmentTransfer(sid, a.id);
+            if (a.previewUrl) URL.revokeObjectURL(a.previewUrl);
+            if (S.current === sid) renderChips();
+            return;
+          }
+          // A referenced file (too big to attach) is named by its path.
+          if (await act({ type: "detach_file", session_id: sid, id: a.id || a.path })) {
+            await refreshAttachmentInventory(sid);
+            // Its @path stays in the text but isn't attached again on send.
+            if (S.current === sid) renderChips();
+          }
+        } }, "×"));
+    }));
     if (focusIndex >= 0) {
       const next = [...box.querySelectorAll("button[data-attachment-key]")];
       // Keep a deliberately focused remaining chip. Otherwise use the next
@@ -11551,7 +12303,7 @@
   $("attach-input").addEventListener("change", (e) => { attachFiles([...e.target.files]); e.target.value = ""; });
   $("input").addEventListener("paste", (e) => {
     const files = [...((e.clipboardData && e.clipboardData.files) || [])];
-    if (files.length) { e.preventDefault(); attachFiles(files); }
+    if (files.length) { e.preventDefault(); attachFiles(files.map((file, index) => namePastedAttachment(file, index))); }
   });
   $("composer").addEventListener("submit", (e) => { e.preventDefault(); submit(false); });
   $("input").addEventListener("input", () => { if (!S.editMessageId) { clearEditedSharedSlashDraft(S.storageScope, S.current, $("input").value); saveDraft(S.current, $("input").value); } palette.sel = 0; autosize(); updatePalette(); updateMentions(); scheduleForecast(); });

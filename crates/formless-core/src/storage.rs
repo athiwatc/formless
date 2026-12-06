@@ -42,6 +42,13 @@ pub type GroupedUsage = (
     bool,
 );
 
+pub(crate) type ImportedChatMessage = (String, String, Option<String>);
+
+pub struct ImportedChat {
+    pub(crate) name: String,
+    pub(crate) messages: Vec<ImportedChatMessage>,
+}
+
 #[path = "storage_forecast.rs"]
 mod forecast_storage;
 
@@ -96,6 +103,21 @@ pub struct Store {
     _forecast_snapshot: Option<forecast_snapshot::SnapshotDir>,
     pub(super) artifact_root: Option<PathBuf>,
     description_notifications: std::sync::Mutex<(Vec<formless_protocol::DescriptionReview>, bool)>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ProfilePathRebase {
+    Artifact {
+        id: String,
+        old_path: String,
+        new_path: String,
+    },
+    Skill {
+        skill_id: String,
+        version: i64,
+        old_path: String,
+        new_path: String,
+    },
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -2787,6 +2809,133 @@ impl Store {
         })
     }
 
+    /// Remove every Session and its owned artifacts from this stored profile.
+    pub fn delete_all_sessions(&self) -> Result<usize> {
+        let mut statement = self.conn.prepare("SELECT id FROM sessions ORDER BY id")?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut removed = 0;
+        for id in ids {
+            crate::artifacts::remove_for_session(self, &id)?;
+            if self.delete_session(&id)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    pub(crate) fn plan_profile_path_rebases(
+        &self,
+        source_data_root: &Path,
+        destination_data_root: &Path,
+    ) -> Result<Vec<ProfilePathRebase>> {
+        match std::fs::symlink_metadata(source_data_root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error).context("inspect source profile data directory"),
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                anyhow::bail!(
+                    "source profile data path is not a real directory: {source_data_root:?}"
+                )
+            }
+            Ok(_) => {}
+        }
+        let root = crate::artifact_delete::Root::open(source_data_root)
+            .context("open source profile data directory")?;
+        let destination_root = std::path::absolute(destination_data_root)?;
+        let mut rebases = Vec::new();
+        for (id, old_path, _, _) in self.list_artifacts()? {
+            let relative = match root.relative(Path::new(&old_path)) {
+                Ok(relative) if relative.starts_with("artifacts") => relative,
+                Ok(_) => continue,
+                Err(error) if crate::artifact_delete::rejection(&error).is_some() => continue,
+                Err(error) => return Err(error).context("plan profile artifact paths"),
+            };
+            let new_path = destination_root
+                .join(relative)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("transferred artifact path is not valid UTF-8"))?;
+            if new_path != old_path {
+                rebases.push(ProfilePathRebase::Artifact {
+                    id,
+                    old_path,
+                    new_path,
+                });
+            }
+        }
+        let skill_versions = self
+            .conn
+            .prepare("SELECT skill_id, version, path FROM skill_versions")?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (skill_id, version, old_path) in skill_versions {
+            let relative = match root.relative(Path::new(&old_path)) {
+                Ok(relative) if relative.starts_with("skills") => relative,
+                Ok(_) => continue,
+                Err(error) if crate::artifact_delete::rejection(&error).is_some() => continue,
+                Err(error) => return Err(error).context("plan profile skill paths"),
+            };
+            let new_path = destination_root
+                .join(relative)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("transferred skill path is not valid UTF-8"))?;
+            if new_path != old_path {
+                rebases.push(ProfilePathRebase::Skill {
+                    skill_id,
+                    version,
+                    old_path,
+                    new_path,
+                });
+            }
+        }
+        Ok(rebases)
+    }
+
+    pub(crate) fn apply_profile_path_rebases(
+        &self,
+        rebases: &[ProfilePathRebase],
+    ) -> Result<usize> {
+        if rebases.is_empty() {
+            return Ok(0);
+        }
+        self.transaction(|store| {
+            for rebase in rebases {
+                let updated = match rebase {
+                    ProfilePathRebase::Artifact {
+                        id,
+                        old_path,
+                        new_path,
+                    } => store.conn.execute(
+                        "UPDATE artifacts SET path=?3 WHERE id=?1 AND path=?2",
+                        params![id, old_path, new_path],
+                    )?,
+                    ProfilePathRebase::Skill {
+                        skill_id,
+                        version,
+                        old_path,
+                        new_path,
+                    } => store.conn.execute(
+                        "UPDATE skill_versions SET path=?4 WHERE skill_id=?1 AND version=?2 AND path=?3",
+                        params![skill_id, version, old_path, new_path],
+                    )?,
+                };
+                anyhow::ensure!(
+                    updated == 1,
+                    "profile path record changed while profile was being transferred"
+                );
+            }
+            Ok(rebases.len())
+        })
+    }
+
     pub(crate) fn read_transaction<T>(&self, action: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         if !self.conn.is_autocommit() {
             return action(self);
@@ -3297,6 +3446,24 @@ impl Store {
             self.save_checkpoint(&s.id, summary, *up_to)?;
         }
         self.get_session(&s.id).map(|o| o.unwrap_or(s))
+    }
+
+    pub fn import_chats(&self, tag: &str, chats: &[ImportedChat]) -> Result<Vec<SessionInfo>> {
+        self.transaction(|store| {
+            let tags = [tag.to_owned()];
+            chats
+                .iter()
+                .map(|chat| {
+                    let session = store.create_session(Some(chat.name.clone()))?;
+                    for (role, content, meta) in &chat.messages {
+                        store.append_message_meta(&session.id, role, content, meta.clone())?;
+                    }
+                    store
+                        .set_session_tags(&session.id, &tags)?
+                        .context("imported Session vanished")
+                })
+                .collect()
+        })
     }
 
     pub(crate) fn imported_session_for_fingerprint(
@@ -4686,6 +4853,7 @@ impl Store {
             "invocations": sum("SELECT SUM(length(input) + length(output) + length(error) + length(served_models)) FROM invocations")?,
             "tool_versions": sum("SELECT SUM(length(code) + length(input_schema) + length(output_schema)) FROM tool_versions")?,
             "run_files": sum("SELECT SUM(COALESCE(length(before),0)) FROM run_files")?,
+            "routing": self.routing_receipt_usage()?,
         }))
     }
 
@@ -4715,6 +4883,54 @@ impl Store {
         self.conn
             .execute("VACUUM INTO ?1", params![dest.to_string_lossy()])
             .with_context(|| format!("back up database to {}", dest.display()))?;
+        Ok(())
+    }
+
+    pub(crate) fn backup_incrementally_into(
+        &self,
+        dest: &Path,
+        compact: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        if dest.exists() {
+            return Err(anyhow!(
+                "backup destination already exists: {}",
+                dest.display()
+            ));
+        }
+        let copied = (|| -> Result<()> {
+            {
+                let mut target = Connection::open(dest)
+                    .with_context(|| format!("open backup {}", dest.display()))?;
+                let backup = rusqlite::backup::Backup::new(&self.conn, &mut target)
+                    .context("start incremental database backup")?;
+                backup
+                    .run_to_completion(128, std::time::Duration::from_millis(10), None)
+                    .context("copy incremental database backup")?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = copied {
+            let _ = std::fs::remove_file(dest);
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let sidecar = PathBuf::from(format!("{}{suffix}", dest.display()));
+                let _ = std::fs::remove_file(sidecar);
+            }
+            return Err(error);
+        }
+        if let Err(error) = compact(dest).context("compact incremental database backup") {
+            tracing::warn!(
+                "could not compact incremental database backup {}; retaining copied snapshot: {error:#}",
+                dest.display()
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn vacuum_database(file: &Path) -> Result<()> {
+        let conn = Connection::open(file).with_context(|| format!("open db {}", file.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("VACUUM")
+            .with_context(|| format!("vacuum database {}", file.display()))?;
         Ok(())
     }
 
@@ -5845,6 +6061,21 @@ impl Store {
         ))
     }
 
+    pub(crate) fn tool_info_by_name(&self, name: &str) -> Result<Option<ToolInfo>> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM tools WHERE name_lower=?1",
+                params![name.to_lowercase()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => self.tool_info(&id),
+            None => Ok(None),
+        }
+    }
+
     pub fn get_tool_by_name(&self, name: &str) -> Result<Option<(ToolInfo, ToolVersionInfo)>> {
         let id: Option<String> = self
             .conn
@@ -5879,7 +6110,10 @@ impl Store {
                     code: r.get(7)?,
                 })
             },
-        )?;
+        ).optional()?;
+        let Some(v) = v else {
+            return Ok(None);
+        };
         Ok(Some((info, v)))
     }
 
@@ -6328,25 +6562,87 @@ impl Store {
             if let Some(p) = p.as_ref().filter(|p| p.kind == "memory") {
                 match status {
                     "applied" => {
-                        let (m, created) =
-                            st.add_memory(&p.content, "global", "optimiser", None)?;
-                        if !created && !m.enabled {
+                        crate::memory::validate_len(
+                            &p.content,
+                            crate::memory::MAX_OPTIMISER_CHARS,
+                        )?;
+                        let dedup_key = crate::memory::dedup_key(&p.content);
+                        let notes = {
+                            let mut stmt = st
+                                .conn
+                                .prepare("SELECT text,enabled FROM memories WHERE scope='global'")?;
+                            let rows = stmt.query_map([], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                            })?;
+                            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                        };
+                        let matches_disabled = notes
+                            .iter()
+                            .any(|(text, enabled)| {
+                                !enabled && crate::memory::dedup_key(text) == dedup_key
+                            });
+                        if matches_disabled {
                             anyhow::bail!(
                                 "memory proposal matches an existing disabled note; enable or edit that note before applying the proposal"
                             );
                         }
-                        if created {
-                            st.ex(
-                                "UPDATE memories SET proposal_id=?2 WHERE id=?1",
-                                params![m.id, p.id],
-                            )?;
+                        let exists = notes
+                            .iter()
+                            .any(|(text, _)| crate::memory::dedup_key(text) == dedup_key);
+                        if !exists {
+                            let (m, created) =
+                                st.add_memory(&p.content, "global", "optimiser", None)?;
+                            if created {
+                                st.ex(
+                                    "UPDATE memories SET proposal_id=?2 WHERE id=?1",
+                                    params![m.id, p.id],
+                                )?;
+                            }
                         }
                     }
                     "rolled_back" => {
-                        st.conn.execute(
-                            "DELETE FROM memories WHERE proposal_id=?1",
-                            params![p.id],
-                        )?;
+                        let dedup_key = crate::memory::dedup_key(&p.content);
+                        let applied_keys = {
+                            let mut stmt = st.conn.prepare(
+                                "SELECT content FROM prompt_proposals WHERE kind='memory' AND status='applied'",
+                            )?;
+                            let contents = stmt
+                                .query_map([], |row| row.get::<_, String>(0))?
+                                .collect::<rusqlite::Result<Vec<_>>>()?;
+                            contents
+                                .iter()
+                                .map(|content| crate::memory::dedup_key(content))
+                                .collect::<Vec<_>>()
+                        };
+                        let proposal_memories = {
+                            let mut stmt = st.conn.prepare(
+                                "SELECT m.id,m.text,p.content FROM memories m
+                                 JOIN prompt_proposals p ON p.id=m.proposal_id
+                                 WHERE m.scope='global' AND m.author='optimiser'
+                                   AND m.proposal_id IS NOT NULL",
+                            )?;
+                            let rows = stmt.query_map([], |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, String>(2)?,
+                                ))
+                            })?;
+                            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                        };
+                        for (memory_id, text, owner_content) in proposal_memories {
+                            let memory_key = crate::memory::dedup_key(&text);
+                            if memory_key != dedup_key
+                                || memory_key != crate::memory::dedup_key(&owner_content)
+                                || applied_keys.iter().any(|key| key == &memory_key)
+                            {
+                                continue;
+                            }
+                            st.ex(
+                                "DELETE FROM memories WHERE id=?1 AND scope='global' AND author='optimiser' AND proposal_id IS NOT NULL",
+                                params![memory_id],
+                            )?;
+                        }
                     }
                     _ => {}
                 }
@@ -7385,9 +7681,11 @@ impl Store {
     /// Store a grant for the Tool's current version: it holds only while
     /// that code runs (#704).
     pub fn set_approval(&self, tool_id: &str, caps: &Capabilities, memory_mb: u32) -> Result<()> {
-        let hash = self
-            .get_tool_current(tool_id)?
-            .map(|(_, v)| crate::daemon::code_hash(&v));
+        let current = self.get_tool_current(tool_id)?;
+        if current.is_none() && self.tool_info(tool_id)?.is_some() {
+            return Err(anyhow!("Tool '{tool_id}' has no current version"));
+        }
+        let hash = current.map(|(_, v)| crate::daemon::code_hash(&v));
         self.ex(
             "INSERT INTO approvals(tool_id,capabilities,memory_mb,approved_at,code_hash) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(tool_id) DO UPDATE SET capabilities=excluded.capabilities, memory_mb=excluded.memory_mb, approved_at=excluded.approved_at, code_hash=excluded.code_hash",
             params![tool_id, serde_json::to_string(&caps.to_specs())?, memory_mb, now(), hash],
@@ -7832,6 +8130,9 @@ impl Store {
         } else {
             cur.text.clone()
         };
+        let detach_proposal = stored_text != cur.text
+            || scope != cur.scope
+            || enabled.unwrap_or(cur.enabled) != cur.enabled;
         self.transaction(|st| {
             let duplicate: Option<String> = st
                 .conn
@@ -7847,14 +8148,15 @@ impl Store {
                 );
             }
             st.ex(
-                "UPDATE memories SET text=?2, dedup_key=?3, scope=?4, enabled=?5, updated_at=?6 WHERE id=?1",
+                "UPDATE memories SET text=?2, dedup_key=?3, scope=?4, enabled=?5, updated_at=?6, proposal_id=CASE WHEN ?7 THEN NULL ELSE proposal_id END WHERE id=?1",
                 params![
                     id,
                     stored_text,
                     dedup_key,
                     scope,
                     enabled.unwrap_or(cur.enabled),
-                    now()
+                    now(),
+                    detach_proposal
                 ],
             )?;
             st.get_memory(id)
@@ -9692,9 +9994,21 @@ pub fn provider_message(m: &MessageInfo) -> Value {
                     ));
                     continue;
                 }
+                let mime = a["mime"].as_str().unwrap_or("application/octet-stream");
+                let warning = a["warning"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| {
+                        crate::daemon::attachment_read_warning_for(
+                            a["name"].as_str().unwrap_or_default(),
+                            mime,
+                        )
+                        .map(str::to_string)
+                    })
+                    .map(|warning| format!(" {warning}"))
+                    .unwrap_or_default();
                 content.push_str(&format!(
-                    "\n[attached: {name} ({}, {} bytes), artifact {}; read it with read_artifact]",
-                    a["mime"].as_str().unwrap_or("application/octet-stream"),
+                    "\n[attached: {name} ({mime}, {} bytes), artifact {}; read it with read_artifact.{warning}]",
                     a["bytes"],
                     a["id"].as_str().unwrap_or_default()
                 ));
@@ -11570,6 +11884,9 @@ mod thinking_metadata_tests;
 #[cfg(test)]
 #[path = "applied_proposal_read_tests.rs"]
 mod applied_proposal_read_tests;
+#[cfg(test)]
+#[path = "proposal_memory_tests.rs"]
+mod proposal_memory_tests;
 
 #[cfg(test)]
 #[path = "pending_attachment_inventory_storage_tests.rs"]

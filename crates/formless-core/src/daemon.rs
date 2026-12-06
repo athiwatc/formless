@@ -482,6 +482,363 @@ mod request_failure_tests {
             );
         }
     }
+
+    #[test]
+    fn busy_backup_retry_delay_is_nonzero_and_idle_grace_aware() {
+        assert_eq!(
+            backup_busy_retry_delay(0),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            backup_busy_retry_delay(1),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            backup_busy_retry_delay(3),
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(
+            backup_busy_retry_delay(60),
+            std::time::Duration::from_secs(10)
+        );
+    }
+
+    #[tokio::test]
+    async fn gc_and_manual_and_daily_backup_defer_while_a_run_is_active() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-maintenance-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        daemon
+            .with_store(|store| {
+                let session = store.create_session(None)?;
+                let run = store.create_run(&session.id)?;
+                store.set_run_status(&run, "running")
+            })
+            .unwrap();
+
+        let daily_error = daemon.create_backup_if_idle(1).unwrap_err();
+        assert_eq!(
+            daily_error.downcast_ref::<RequestFailure>().unwrap().code,
+            codes::BUSY
+        );
+        for request in [Request::Gc { dry_run: false }, Request::Backup] {
+            let error = daemon.handle(request).await.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<RequestFailure>().unwrap().code,
+                codes::BUSY
+            );
+        }
+        assert!(!crate::housekeeping::backup_dir(&paths).exists());
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn maintenance_ignores_completed_unconsumed_handles_but_blocks_live_ones() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root =
+            std::env::temp_dir().join(format!("fl-maintenance-handles-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let session = daemon
+            .with_store(|store| store.create_session(None))
+            .unwrap()
+            .id;
+        let add_handle = |completed: bool| {
+            let handle = uuid::Uuid::new_v4().to_string();
+            let run_id = uuid::Uuid::new_v4().to_string();
+            let entry = Arc::new(PendingEntry {
+                progress: Arc::new(Default::default()),
+                _pipeline: StdMutex::new(None),
+                routing_task: None,
+                taint_scope: daemon.taint_scope(&session, &run_id),
+                tool_name: "maintenance_fixture".into(),
+                run_id,
+                started_ms: epoch_ms(),
+                session_id: session.clone(),
+                result: StdMutex::new(completed.then(|| (true, "finished".into()))),
+                delivered: AtomicBool::new(false),
+                abandoned: AtomicBool::new(false),
+                stalled_noted: AtomicBool::new(false),
+                activity: Arc::new(std::sync::atomic::AtomicU64::new(epoch_ms())),
+                notify: tokio::sync::Notify::new(),
+                cancel: CancellationToken::new(),
+                order: 0,
+            });
+            daemon
+                .with_store(|store| store.add_pending_handle(&handle, &session, &entry.tool_name))
+                .unwrap();
+            daemon.pending.locked().insert(handle.clone(), entry);
+            handle
+        };
+
+        let completed = add_handle(true);
+        assert!(
+            daemon.ensure_maintenance_idle().is_ok(),
+            "a completed, unconsumed handle must not defer maintenance: {completed}"
+        );
+        add_handle(false);
+        let error = daemon.ensure_maintenance_idle().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<RequestFailure>().unwrap().code,
+            codes::BUSY
+        );
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_run_tool_waits_for_maintenance_admission() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root =
+            std::env::temp_dir().join(format!("fl-run-tool-admission-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let session_id = daemon
+            .with_store(|store| store.create_session(None))
+            .unwrap()
+            .id;
+        let (tool, _) = daemon
+            .with_store(|store| {
+                store.create_tool_version(
+                    "maintenance_run_tool",
+                    "",
+                    "{}",
+                    "{}",
+                    "function run(input) { return input; }",
+                    &formless_runtime::Capabilities::default(),
+                    64,
+                    "user",
+                )
+            })
+            .unwrap();
+        let admission = daemon.forecast_admission.locked();
+        let run_daemon = Arc::clone(&daemon);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let mut task = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            run_daemon
+                .handle_inner(Request::RunTool {
+                    id: tool.id,
+                    input: json!({"value": 1}),
+                    session_id,
+                })
+                .await
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut task)
+                .await
+                .is_err(),
+            "RunTool should wait until maintenance admission ends"
+        );
+        drop(admission);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), &mut task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response["ok"], true);
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn backup_snapshot_does_not_hold_writer_store_mutex() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-backup-lock-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_daemon = Arc::clone(&daemon);
+        let worker = std::thread::spawn(move || {
+            worker_daemon.create_backup_if_idle_with(1, |_paths, _source| {
+                started_tx.send(()).context("signal snapshot start")?;
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .context("wait for snapshot release")?;
+                Err(anyhow!("test snapshot finished"))
+            })
+        });
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let writer = daemon.store.try_lock();
+        assert!(
+            writer.is_ok(),
+            "snapshot work must not hold the writer Store mutex"
+        );
+        drop(writer);
+        release_tx.send(()).unwrap();
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("test snapshot finished"));
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn overdue_startup_backup_retries_before_idle_grace() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-backup-startup-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 3;
+        cfg.daemon.backups_keep = 1;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let backup_daemon = Arc::clone(&daemon);
+        let backup = tokio::spawn(async move { backup_daemon.backup_loop().await });
+
+        let created = tokio::time::timeout(std::time::Duration::from_millis(2800), async {
+            loop {
+                if crate::housekeeping::last_backup(&paths).is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        backup.abort();
+        let _ = backup.await;
+        assert!(created, "overdue startup backup missed the idle grace");
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn busy_backup_retry_completes_before_short_idle_shutdown() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-backup-busy-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 3;
+        cfg.daemon.backups_keep = 1;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let run = daemon
+            .with_store(|store| {
+                let session = store.create_session(None)?;
+                let run = store.create_run(&session.id)?;
+                store.set_run_status(&run, "running")?;
+                Ok(run)
+            })
+            .unwrap();
+        let backup_daemon = Arc::clone(&daemon);
+        let backup = tokio::spawn(async move { backup_daemon.backup_loop().await });
+
+        let deferred = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !daemon.backup_retry_pending.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(deferred, "active Run did not defer the overdue backup");
+        daemon
+            .with_store(|store| store.set_run_status(&run, "completed"))
+            .unwrap();
+
+        let watcher_daemon = Arc::clone(&daemon);
+        let watcher = tokio::spawn(async move { watcher_daemon.idle_watcher().await });
+        let created = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            loop {
+                if crate::housekeeping::last_backup(&paths).is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let idle_shutdown = daemon.shutdown.is_cancelled();
+        backup.abort();
+        watcher.abort();
+        let _ = backup.await;
+        let _ = watcher.await;
+        assert!(
+            created,
+            "BUSY backup retry missed the short idle grace (shutdown={idle_shutdown})"
+        );
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn idle_watcher_keeps_daemon_alive_during_maintenance_admission() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root =
+            std::env::temp_dir().join(format!("fl-idle-maintenance-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 0;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let watcher_daemon = Arc::clone(&daemon);
+        let watcher = tokio::spawn(async move { watcher_daemon.idle_watcher().await });
+        let admission = daemon.forecast_admission.locked();
+
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        assert!(!daemon.shutdown.is_cancelled());
+        drop(admission);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            daemon.shutdown.cancelled(),
+        )
+        .await
+        .expect("idle watcher should resume after maintenance admission ends");
+        watcher.abort();
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn idle_watcher_keeps_daemon_alive_for_pending_backup_retry() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-idle-backup-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 0;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        daemon.backup_retry_pending.store(true, Ordering::SeqCst);
+        let watcher_daemon = Arc::clone(&daemon);
+        let watcher = tokio::spawn(async move { watcher_daemon.idle_watcher().await });
+
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        assert!(
+            !daemon.shutdown.is_cancelled(),
+            "idle watcher must preserve a pending backup retry"
+        );
+        daemon.backup_retry_pending.store(false, Ordering::SeqCst);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            daemon.shutdown.cancelled(),
+        )
+        .await
+        .expect("idle watcher should resume after backup retry ends");
+        watcher.abort();
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 struct EventFilter {
@@ -817,6 +1174,40 @@ pub(crate) async fn counted<F: std::future::Future>(
         .await
 }
 
+pub(crate) async fn with_utility_model_fallback<T, Utility, Main>(
+    source: &'static str,
+    utility_model: Option<&str>,
+    main_model: &str,
+    utility: Utility,
+    main: Main,
+) -> Result<T>
+where
+    Utility: std::future::Future<Output = Result<T>>,
+    Main: std::future::Future<Output = Result<T>>,
+{
+    let Some(utility_model) = utility_model.filter(|model| *model != main_model) else {
+        return utility.await;
+    };
+    match utility.await {
+        Ok(value) => Ok(value),
+        Err(error) if error.is::<crate::provider::UsageAccountingFailure>() => Err(error),
+        Err(error) => {
+            tracing::warn!(
+                source,
+                utility_model,
+                main_model,
+                error = %error,
+                "utility model failed; retrying once with the main model"
+            );
+            main.await.with_context(|| {
+                format!(
+                    "{source} utility model {utility_model:?} failed; main-model fallback {main_model:?} also failed"
+                )
+            })
+        }
+    }
+}
+
 tokio::task_local! {
     /// The connection (id, label) a request came from, for attribution.
     static CLIENT: (u64, String);
@@ -854,6 +1245,22 @@ impl EventFilter {
 type ExecFuture = std::pin::Pin<
     Box<dyn std::future::Future<Output = std::result::Result<(Value, String), String>> + Send>,
 >;
+
+const BACKUP_STARTUP_GRACE_SECS: u64 = 5;
+const BACKUP_BUSY_RETRY_SECS: u64 = 10;
+const BACKUP_CHECK_INTERVAL_SECS: u64 = 3600;
+
+fn backup_startup_retry_delay(idle_grace_secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(BACKUP_STARTUP_GRACE_SECS.min(idle_grace_secs.saturating_sub(1)))
+}
+
+fn backup_busy_retry_delay(idle_grace_secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        BACKUP_BUSY_RETRY_SECS
+            .min(idle_grace_secs.saturating_sub(1))
+            .max(1),
+    )
+}
 
 pub(crate) struct PendingEntry {
     progress: Arc<crate::invocation_progress::InvocationProgress>,
@@ -1166,6 +1573,7 @@ pub struct Daemon {
     budget_waived: Arc<StdMutex<std::collections::HashSet<String>>>,
     budget_admission: Arc<crate::budget::Admission>,
     forecast_admission: StdMutex<()>,
+    backup_retry_pending: AtomicBool,
     forecast_consents: StdMutex<HashMap<String, ForecastConsent>>,
     run_admissions: StdMutex<HashMap<String, Arc<RunAdmission>>>,
     pipeline_policies: Arc<StdMutex<crate::pipeline_policy::Registry>>,
@@ -1464,6 +1872,7 @@ impl Daemon {
             budget_waived: Arc::new(StdMutex::new(Default::default())),
             budget_admission: Arc::new(Default::default()),
             forecast_admission: StdMutex::new(()),
+            backup_retry_pending: AtomicBool::new(false),
             forecast_consents: StdMutex::new(Default::default()),
             run_admissions: StdMutex::new(Default::default()),
             pipeline_policies: Arc::new(StdMutex::new(Default::default())),
@@ -2220,6 +2629,41 @@ impl Daemon {
             Err(error) => self.broadcast(Event::Note {session_id:None,text:format!("Description review notification failed; inspect the retained Description reviews: {error}")}),
         }
         result
+    }
+
+    fn ensure_maintenance_idle(&self) -> Result<()> {
+        let (pending_live, completed_handles) = self.review_pending_status(None);
+        if pending_live || !self.runs.locked().is_empty() {
+            return Err(RequestFailure::busy("maintenance deferred while a Run is active").into());
+        }
+        self.with_store(|store| {
+            if store.review_profile_busy(&completed_handles)? {
+                return Err(RequestFailure::busy(
+                    "maintenance deferred while Runs or tool invocations are active",
+                )
+                .into());
+            }
+            Ok(())
+        })
+    }
+
+    fn create_backup_if_idle(&self, keep: usize) -> Result<std::path::PathBuf> {
+        self.create_backup_if_idle_with(keep, |paths, source| {
+            crate::housekeeping::create_backup_snapshot(paths, source)
+        })
+    }
+
+    fn create_backup_if_idle_with(
+        &self,
+        keep: usize,
+        snapshot: impl FnOnce(&Paths, &Store) -> Result<std::path::PathBuf>,
+    ) -> Result<std::path::PathBuf> {
+        let _admission = self.forecast_admission.locked();
+        self.ensure_maintenance_idle()?;
+        let snapshot = self.with_reader(|source| snapshot(&self.paths, source))?;
+        self.with_store(|store| {
+            crate::housekeeping::finish_backup(&self.paths, store, keep, snapshot)
+        })
     }
 
     pub(crate) fn propose_topic_request(
@@ -4874,16 +5318,23 @@ impl Daemon {
                 self.with_reader(|st| crate::housekeeping::storage_usage(&self.paths, st))
             }
             Request::Gc { dry_run } => {
+                let _admission = self.forecast_admission.locked();
+                self.ensure_maintenance_idle()?;
                 let cfg = self.config()?;
-                let r = self.with_store(|st| {
-                    crate::housekeeping::gc_with_expiry_notifications(
+                let (r, vacuum_needed) = self.with_store(|st| {
+                    crate::housekeeping::gc_deferred_vacuum(
                         &self.paths,
                         st,
                         &cfg,
                         dry_run,
-                        |session_id| self.notify_attachment_metadata_expired(session_id),
+                        |session_id| {
+                            self.notify_attachment_metadata_expired(session_id);
+                        },
                     )
                 })?;
+                if vacuum_needed {
+                    Store::vacuum_database(&self.paths.db_file())?;
+                }
                 if !dry_run {
                     let _ = self.with_store(|st| {
                         st.audit("user", "gc", &format!("{} bytes", r["total_bytes"]))
@@ -4893,7 +5344,7 @@ impl Daemon {
             }
             Request::Backup => {
                 let keep = self.config()?.daemon.backups_keep.max(1);
-                let f = self.with_store(|st| crate::housekeeping::backup(&self.paths, st, keep))?;
+                let f = self.create_backup_if_idle(keep)?;
                 Ok(
                     json!({"file": f.display().to_string(), "bytes": crate::housekeeping::path_bytes(&f)}),
                 )
@@ -6126,7 +6577,28 @@ impl Daemon {
         ver: &ToolVersionInfo,
     ) -> Result<String> {
         let target = self.target(cfg, session_id, None).await?;
-        let model = self.resolve_model_named(&target.model, cfg, target.provider.name(), false)?;
+        let main_model =
+            self.resolve_model_named(&target.model, cfg, target.provider.name(), false)?;
+        let provider_cfg = cfg.provider_cfg_ref(Some(target.provider.name()))?;
+        let utility_model = provider_cfg
+            .utility_model
+            .as_deref()
+            .map(|model| {
+                let model = provider_cfg.resolve_alias(model);
+                self.resolve_model_named(&model, cfg, target.provider.name(), false)
+            })
+            .transpose()?;
+        let task_provider = if utility_model
+            .as_deref()
+            .is_some_and(|utility| utility != main_model)
+        {
+            target.provider.without_fallback_models()
+        } else {
+            target.provider.clone()
+        };
+        let model = utility_model.as_deref().unwrap_or(&main_model).to_string();
+        let summary_provider = task_provider.resolved_dispatch(&model);
+        let main_summary_provider = task_provider.resolved_dispatch(&main_model);
         // Quoted to the provider: secrets in the code stay here (#709).
         let code: String =
             crate::secrets::redact(&ver.code.chars().take(8000).collect::<String>()).0;
@@ -6143,7 +6615,13 @@ impl Daemon {
             "approval-summary",
             pipeline.as_ref().map_or("", |_| session_id),
             pipeline.as_ref().map_or("", |_| run_id),
-            target.provider.complete_with_usage(&messages, &model, None),
+            with_utility_model_fallback(
+                "approval-summary",
+                utility_model.as_deref(),
+                &main_model,
+                summary_provider.complete_with_usage(&messages, &model, None),
+                main_summary_provider.complete_with_usage(&messages, &main_model, None),
+            ),
         )
         .await?;
         Ok(text
@@ -7886,31 +8364,52 @@ impl Daemon {
         existing: &[formless_protocol::SkillInfo],
         session_model: Option<String>,
     ) -> Result<()> {
-        let requested = cfg
-            .skills
-            .model
-            .clone()
-            .or(session_model)
-            .unwrap_or_else(|| cfg.provider.model.clone());
-        let model = self.resolve_model(&requested, cfg, false)?;
+        let requested_main = session_model.as_deref().unwrap_or(&cfg.provider.model);
+        let provider = self.provider(cfg).await?;
+        let configured_utility_model = provider.settings().utility_model.as_deref();
+        let requested = provider
+            .settings()
+            .background_model(cfg.skills.model.as_deref(), requested_main);
+        let model = self.resolve_model(requested, cfg, false)?;
+        let utility_model = (cfg.skills.model.is_none() && configured_utility_model.is_some())
+            .then(|| model.clone());
+        let main_model = if utility_model.is_some() {
+            self.resolve_model(requested_main, cfg, false)?
+        } else {
+            model.clone()
+        };
+        let task_provider = match (utility_model.as_deref(), configured_utility_model) {
+            (Some(utility), _) if utility != main_model => provider.without_fallback_models(),
+            (None, Some(utility))
+                if provider.settings().resolve_alias(utility)
+                    != provider.settings().resolve_alias(requested_main) =>
+            {
+                provider.without_fallback_model(utility)
+            }
+            _ => provider.clone(),
+        };
         let input = crate::skills::distil_input(task, calls, outcome, existing);
-        let distiller = self.provider(cfg).await?.resolved_dispatch(&model);
+        let distiller = task_provider.resolved_dispatch(&model);
+        let main_distiller = task_provider.resolved_dispatch(&main_model);
         // A pipeline's automatic background work retains the originating
         // policy until the physical request and accounting finish. Ordinary
         // profile maintenance keeps its existing internal attribution.
         let usage_session = pipeline.as_ref().map_or("", |_| session_id);
         let usage_run = pipeline.as_ref().map_or("", |_| run_id);
+        let messages = [
+            json!({"role": "system", "content": crate::skills::DISTIL_PROMPT}),
+            json!({"role": "user", "content": input}),
+        ];
         let reply = counted(
             "skill-distil",
             usage_session,
             usage_run,
-            distiller.complete(
-                &[
-                    json!({"role": "system", "content": crate::skills::DISTIL_PROMPT}),
-                    json!({"role": "user", "content": input}),
-                ],
-                &model,
-                None,
+            with_utility_model_fallback(
+                "skill-distil",
+                utility_model.as_deref(),
+                &main_model,
+                distiller.complete(&messages, &model, None),
+                main_distiller.complete(&messages, &main_model, None),
             ),
         )
         .await?;
@@ -10993,7 +11492,21 @@ impl Daemon {
     }
 
     fn export_tool_bundle(&self, id: &str) -> Result<Option<Value>> {
-        let Some((info, ver)) = self.with_store(|st| st.get_tool_current(id))? else {
+        let current = self.with_store(|st| {
+            let Some(info) = st.tool_info(id)? else {
+                return Ok(None);
+            };
+            let Some((_, version)) = st.get_tool_current(id)? else {
+                return Err(anyhow!(
+                    "Tool '{}' (id {}) has no current version {}",
+                    info.name,
+                    info.id,
+                    info.current_version
+                ));
+            };
+            Ok(Some((info, version)))
+        })?;
+        let Some((info, ver)) = current else {
             return Ok(None);
         };
         let example = self.with_reader(|st| st.tool_example(id))?;
@@ -11023,10 +11536,10 @@ impl Daemon {
         toolreg::validate_name(&base)?;
         // Collision imports as a NEW tool, never overwrites versions (§7.8).
         let mut name = base.clone();
-        if self.with_store(|st| st.get_tool_by_name(&name))?.is_some() {
+        if self.with_store(|st| st.tool_info_by_name(&name))?.is_some() {
             name = format!("{base}_imported");
             let mut n = 2;
-            while self.with_store(|st| st.get_tool_by_name(&name))?.is_some() {
+            while self.with_store(|st| st.tool_info_by_name(&name))?.is_some() {
                 name = format!("{base}_imported{n}");
                 n += 1;
             }
@@ -11394,7 +11907,7 @@ impl Daemon {
         let mut capability_families = std::collections::BTreeMap::<String, usize>::new();
         for t in list("tools") {
             if let Some(name) = t["name"].as_str() {
-                if self.with_reader(|st| st.get_tool_by_name(name))?.is_some() {
+                if self.with_reader(|st| st.tool_info_by_name(name))?.is_some() {
                     count(&mut skipped_existing, "tools");
                     continue;
                 }
@@ -12333,20 +12846,45 @@ impl Daemon {
     }
 
     /// The smoke test of the save gate (SPEC §7.1): the draft runs in the
-    /// stubbed sandbox on a schema-minimal input. `Ok(Some(note))` when the
-    /// result is inconclusive, an error when it fails.
+    /// stubbed sandbox on a schema-valid synthetic input. `Ok(Some(note))` when
+    /// input generation or a stubbed result makes the check inconclusive.
+    fn smoke_output_validation_note(
+        schema: &Value,
+        output: &Value,
+        after_stub: bool,
+    ) -> Result<Option<String>> {
+        if let Err(error) = toolreg::validate_smoke_output(schema, output) {
+            if after_stub {
+                return Ok(Some(format!(
+                    "inconclusive (output did not match output_schema after a stubbed effect: {error}); call the Tool or test_tool it with real input"
+                )));
+            }
+            return Err(anyhow!("smoke test failed: {error}"));
+        }
+        Ok(None)
+    }
+
     async fn smoke_gate(
         &self,
         d: &ToolDraft,
         cfg: &Config,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<String>> {
-        // Smoke test in the stubbed sandbox with a schema-minimal input.
+        let input = match toolreg::smoke_input(&d.input_schema) {
+            Ok(input) => input,
+            Err(error) => {
+                return Ok(Some(format!(
+                    "inconclusive (could not generate a valid input: {error}); call the Tool or test_tool it with real input"
+                )))
+            }
+        };
+        // Smoke test in the stubbed sandbox with an input validated against
+        // the draft's schema before any Tool code runs.
         // Input-bound scopes stay as templates: the runtime stubs them.
         let req = ExecRequest {
             output_schema: Some(d.output_schema.clone()),
             code: d.code.clone(),
-            input: toolreg::minimal_input(&d.input_schema),
+            input,
             caps: d.caps.clone(),
             memory_mb: d.memory_mb,
             mode: HostMode::Smoke,
@@ -12359,7 +12897,11 @@ impl Daemon {
         // synthetic input, not user work.
         let limit = std::time::Duration::from_secs(cfg.tools.smoke_timeout_secs.max(1));
         let note = match execute_bounded(req, Arc::new(formless_runtime::GuardedNoHostOps(crate::sensitive_reads::policy(&self.paths, &cfg.security, &self.sensitive_anchors).map_err(|e| anyhow!(e))?)), cancel, limit).await {
-            Bounded::Done(Ok(_)) => None,
+            Bounded::Done(Ok(out)) => Self::smoke_output_validation_note(
+                &d.output_schema,
+                &out.output,
+                out.after_stub,
+            )?,
             Bounded::Done(Err(e)) if e.after_stub && e.kind != ExecErrorKind::Resource => Some(format!(
                 "inconclusive (failed after a stubbed effect: {}); call the Tool or test_tool it with real input",
                 e.message.lines().next().unwrap_or_default()
@@ -12376,9 +12918,8 @@ impl Daemon {
     }
 
     /// Create a Tool version through the validation gate (SPEC §7.1).
-    /// Returns a note when the smoke test was inconclusive: the Tool failed
-    /// only after a stubbed effect (fake fetch body, unbound input scope,
-    /// ...), which says more about the stub than about the Tool.
+    /// Returns a note when input generation or a result depending on a stubbed
+    /// effect is inconclusive.
     async fn create_tool_as(
         self: &Arc<Self>,
         args: &Value,
@@ -13538,7 +14079,11 @@ impl Daemon {
         let name = cap_name(&full_name, 120);
         // What the bytes are, not what the client or the name claims (#855).
         let claimed = mime.filter(|m| !m.is_empty());
-        let mime = resolve_mime(claimed.as_deref(), &name, head);
+        let mime = if part.is_some() && head.len() < len {
+            resolve_mime_probe(claimed.as_deref(), &name, head)
+        } else {
+            resolve_mime(claimed.as_deref(), &name, head)
+        };
         let dir = self.paths.data_dir.join("artifacts");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}-{name}", uuid::Uuid::new_v4().simple()));
@@ -13557,11 +14102,20 @@ impl Daemon {
             )
         })?;
         let mut att = json!({"id": id, "name": name, "mime": mime, "bytes": len, "path": path_s});
+        let warning =
+            attachment_read_warning(&mime).or_else(|| attachment_read_warning_for(&name, &mime));
+        if let Some(warning) = warning {
+            att["warning"] = json!(warning);
+        }
         if full_name != name {
             att["full_name"] = json!(full_name);
         }
         self.with_store(|st| st.add_pending_attachment(session_id, &att))?;
-        Ok(json!({"id": id, "name": name, "mime": mime, "bytes": len}))
+        let mut result = json!({"id": id, "name": name, "mime": mime, "bytes": len});
+        if let Some(warning) = warning {
+            result["warning"] = json!(warning);
+        }
+        Ok(result)
     }
 
     /// Even process-created upload paths are removed through the same pinned
@@ -14829,7 +15383,40 @@ impl Daemon {
                 RequestFailure::not_found(format!("no artifact '{id}' in this session"))
             })?;
         let source = crate::attachment_access::read_artifact_record(&self.paths, &path, bytes)?;
-        let text = String::from_utf8_lossy(&source);
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("artifact");
+        let mime = resolve_mime(None, name, &source);
+        let text = match crate::office_documents::extract(name, &source)? {
+            Some(text) => text,
+            None => {
+                if !is_text_content(&source) {
+                    if let Some(warning) = attachment_read_warning(&mime) {
+                        return Err(anyhow!(
+                            "read_artifact cannot extract text from this attachment. {warning}"
+                        ));
+                    }
+                    return Err(anyhow!(
+                        "read_artifact cannot extract binary MIME type {mime} as text"
+                    ));
+                }
+                if mime == "application/pdf" || mime.starts_with("audio/") || is_raster_image(&mime)
+                {
+                    return Err(anyhow!(
+                        "read_artifact has no text extractor for provider-native binary type {mime}"
+                    ));
+                }
+                if let Some(warning) = attachment_read_warning(&mime) {
+                    return Err(anyhow!(
+                        "read_artifact cannot extract text from this attachment. {warning}"
+                    ));
+                }
+                String::from_utf8(source).map_err(|_| {
+                    anyhow!("read_artifact cannot extract text from this binary attachment")
+                })?
+            }
+        };
         if let Some(needle) = args["grep"].as_str().filter(|g| !g.is_empty()) {
             let needle = needle.to_lowercase();
             let hits: Vec<Value> = text
@@ -16518,7 +17105,8 @@ impl Daemon {
                 self.record_data_origin(&session_id, &run_id, &name, "mcp", server)
                     .map_err(|e| e.to_string())?;
             }
-            let inv_id = match self.with_store(|st| {
+            let admission = self.forecast_admission.locked();
+            let invocation = self.with_store(|st| {
                 st.start_invocation_with_id(
                     &progress.id,
                     &info.id,
@@ -16528,7 +17116,9 @@ impl Daemon {
                     parent.as_deref(),
                     &input_text,
                 )
-            }) {
+            });
+            drop(admission);
+            let inv_id = match invocation {
                 Ok(id) => id,
                 Err(e) => return Err(e.to_string()),
             };
@@ -16923,9 +17513,36 @@ impl Daemon {
                     .filter(|m| m.seq > prev_up_to && m.seq <= compact_up_to),
             ))
         })?;
-        let cmodel = provider
-            .settings()
-            .resolve_alias(cfg.compaction.model.as_deref().unwrap_or(model));
+        let provider_cfg = cfg.provider_cfg_ref(Some(provider.name()))?;
+        let configured_utility_model = provider_cfg
+            .utility_model
+            .as_deref()
+            .map(|utility| provider_cfg.resolve_alias(utility));
+        let utility_model = if cfg.compaction.model.is_none() {
+            configured_utility_model.clone()
+        } else {
+            None
+        };
+        let main_model = provider.settings().resolve_alias(model);
+        let task_provider = match (
+            utility_model.as_deref(),
+            configured_utility_model.as_deref(),
+        ) {
+            (Some(utility), _) if utility != main_model => provider.without_fallback_models(),
+            (None, Some(utility)) if utility != main_model => {
+                provider.without_fallback_model(utility)
+            }
+            _ => provider.clone(),
+        };
+        let cmodel = provider.settings().resolve_alias(
+            cfg.compaction
+                .model
+                .as_deref()
+                .or(utility_model.as_deref())
+                .unwrap_or(model),
+        );
+        let compact_provider = task_provider.resolved_dispatch(&cmodel);
+        let main_provider = task_provider.resolved_dispatch(&main_model);
         let previous = self.with_store(|st| {
             Ok(st
                 .latest_checkpoint(session_id)?
@@ -16952,12 +17569,57 @@ impl Daemon {
             Some(f) => format!("The user asked this summary to focus on: {f}\n\n{input}"),
             None => input,
         };
+        let daemon_model = if cfg.compaction.server_side && utility_model.is_some() {
+            &main_model
+        } else {
+            &cmodel
+        };
+        let daemon_utility_model = if cfg.compaction.server_side {
+            None
+        } else {
+            utility_model.as_deref()
+        };
+        let fallback_enabled = daemon_utility_model.is_some_and(|utility| utility != main_model);
+        let mut summary_models = vec![daemon_model.clone()];
+        if fallback_enabled && !summary_models.contains(&main_model) {
+            summary_models.push(main_model.clone());
+        }
+        for fallback in compact_provider.settings().fallback_models.iter().chain(
+            fallback_enabled
+                .then_some(main_provider.settings().fallback_models.iter())
+                .into_iter()
+                .flatten(),
+        ) {
+            if !summary_models.contains(fallback) {
+                summary_models.push(fallback.clone());
+            }
+        }
+        let mut summary_budgets = Vec::with_capacity(summary_models.len());
+        for summary_model in summary_models {
+            let model_context_tokens = if summary_model == main_model {
+                context_tokens
+            } else {
+                self.context_window(&task_provider, &summary_model).await.0
+            };
+            let model_ratio = self.with_reader(|st| st.token_ratio(&key, &summary_model))?;
+            summary_budgets.push(SummaryModelBudget {
+                model: summary_model,
+                context_tokens: model_context_tokens as usize,
+                ratio: model_ratio,
+            });
+        }
         let summary = if cfg.compaction.server_side {
             match counted(
                 "compaction",
                 session_id,
                 usage_run,
-                provider.compact_server(&input, &cmodel),
+                with_utility_model_fallback(
+                    "compaction",
+                    utility_model.as_deref(),
+                    &main_model,
+                    compact_provider.compact_server(&input, &cmodel),
+                    main_provider.compact_server(&input, &main_model),
+                ),
             )
             .await
             {
@@ -16968,26 +17630,28 @@ impl Daemon {
                         text: format!("Server-side compaction unavailable ({e}); using daemon-side compaction."),
                     });
                     summarize_in_chunks(
-                        provider,
+                        &task_provider,
                         &input,
-                        &cmodel,
-                        context_tokens,
+                        daemon_model,
+                        daemon_utility_model,
+                        &main_model,
+                        &summary_budgets,
                         session_id,
                         usage_run,
-                        ratio,
                     )
                     .await?
                 }
             }
         } else {
             summarize_in_chunks(
-                provider,
+                &task_provider,
                 &input,
-                &cmodel,
-                context_tokens,
+                daemon_model,
+                daemon_utility_model,
+                &main_model,
+                &summary_budgets,
                 session_id,
                 usage_run,
-                ratio,
             )
             .await?
         };
@@ -17792,7 +18456,9 @@ impl Daemon {
     /// A database backup when the newest is a day old (checked hourly),
     /// keeping `daemon.backups_keep` (SPEC §9.6).
     async fn backup_loop(self: Arc<Self>) {
+        let mut initial_tick = true;
         loop {
+            let mut retry_delay = None;
             let paths = self.paths.clone();
             match tokio::task::spawn_blocking(move || {
                 crate::mcp_log::compact_logs(&paths, crate::mcp_log::MAX_BYTES, false)
@@ -17808,9 +18474,16 @@ impl Daemon {
                 let due = crate::housekeeping::last_backup(&self.paths).is_none_or(|(_, at)| {
                     at.elapsed().unwrap_or_default() >= std::time::Duration::from_secs(86_400)
                 });
-                if keep > 0 && due {
-                    match self.with_store(|st| crate::housekeeping::backup(&self.paths, st, keep)) {
+                if keep > 0 && due && initial_tick {
+                    initial_tick = false;
+                    let delay = backup_startup_retry_delay(cfg.daemon.idle_grace_secs);
+                    tracing::info!("daily database backup retrying after startup grace: {delay:?}");
+                    tokio::time::sleep(delay).await;
+                    continue;
+                } else if keep > 0 && due {
+                    match self.create_backup_if_idle(keep) {
                         Ok(f) => {
+                            self.backup_retry_pending.store(false, Ordering::SeqCst);
                             tracing::info!("database backed up to {}", f.display());
                             if cfg.daemon.backup_restore_drill {
                                 match crate::backup_verification::drill(&self.paths, &f).await {
@@ -17823,11 +18496,29 @@ impl Daemon {
                                 }
                             }
                         }
-                        Err(e) => tracing::warn!("database backup failed: {e:#}"),
+                        Err(e)
+                            if e.downcast_ref::<RequestFailure>()
+                                .is_some_and(|failure| failure.code == codes::BUSY) =>
+                        {
+                            tracing::warn!("database backup deferred: {e:#}");
+                            self.backup_retry_pending.store(true, Ordering::SeqCst);
+                            retry_delay = Some(backup_busy_retry_delay(cfg.daemon.idle_grace_secs));
+                        }
+                        Err(e) => {
+                            self.backup_retry_pending.store(false, Ordering::SeqCst);
+                            tracing::warn!("database backup failed: {e:#}");
+                        }
                     }
+                } else {
+                    self.backup_retry_pending.store(false, Ordering::SeqCst);
                 }
+            } else {
+                self.backup_retry_pending.store(false, Ordering::SeqCst);
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            initial_tick = false;
+            let delay = retry_delay
+                .unwrap_or_else(|| std::time::Duration::from_secs(BACKUP_CHECK_INTERVAL_SECS));
+            tokio::time::sleep(delay).await;
         }
     }
 
@@ -17909,6 +18600,7 @@ impl Daemon {
             .values()
             .any(|e| e.result.locked().is_none());
         !held
+            && !self.backup_retry_pending.load(Ordering::SeqCst)
             && self.runs.locked().is_empty()
             && !self.topic_work_in_flight()
             && self.subscriber_count() == 0
@@ -17983,9 +18675,15 @@ impl Daemon {
                 && self.with_store(|st| st.has_active_jobs()).unwrap_or(false);
             // `daemon serve --stay` (the login service) never idles out.
             let stay = std::env::var_os(STAY_ENV).is_some();
+            let maintenance_in_flight = matches!(
+                self.forecast_admission.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
             let busy = pending_running
                 || stay
                 || jobs_waiting
+                || maintenance_in_flight
+                || self.backup_retry_pending.load(Ordering::SeqCst)
                 || !self.runs.locked().is_empty()
                 || self.topic_work_in_flight()
                 || self.subscriber_count() > 0;
@@ -19218,7 +19916,7 @@ impl HostOps for NestedOps {
             let tokens = (u.prompt_tokens + u.completion_tokens) as i64;
             let cost = self.cfg.cost_of_known_physical(
                 provider.name(),
-                &result.model_used,
+                &result.accounting_model,
                 u.prompt_tokens as i64,
                 u.completion_tokens as i64,
                 u.cached_tokens as i64,
@@ -19324,9 +20022,13 @@ impl HostOps for NestedOps {
         let cap = self.cfg.tools.max_emit_bytes;
         if guard.is_none() {
             crate::artifacts::LiveEmitFile::check_limit(0, chunk, cap)?;
-            *guard = Some(crate::artifacts::LiveEmitFile::new(&self.artifact_dir)?);
+            let mut emitted = crate::artifacts::LiveEmitFile::new(&self.artifact_dir)?;
+            emitted.emit(chunk, cap)?;
+            *guard = Some(emitted);
+            Ok(())
+        } else {
+            guard.as_mut().unwrap().emit(chunk, cap)
         }
-        guard.as_mut().unwrap().emit(chunk, cap)
     }
 }
 
@@ -19360,6 +20062,24 @@ pub(crate) fn tool_result_meta(
         meta["elapsed_ms"] = json!(elapsed_ms);
     }
     meta.to_string()
+}
+
+#[cfg(test)]
+#[test]
+fn smoke_output_mismatch_after_stub_is_inconclusive() {
+    let schema = json!({"type": "string", "minLength": 1});
+    let note = Daemon::smoke_output_validation_note(&schema, &json!(""), true)
+        .unwrap()
+        .unwrap();
+    assert!(note.contains("inconclusive"));
+    assert!(note.contains("output_schema"));
+
+    let error = Daemon::smoke_output_validation_note(&schema, &json!(""), false).unwrap_err();
+    assert!(error.to_string().contains("smoke test failed"));
+    assert_eq!(
+        Daemon::smoke_output_validation_note(&schema, &json!("ok"), true).unwrap(),
+        None
+    );
 }
 
 #[cfg(test)]
@@ -19565,18 +20285,175 @@ fn audio_format_claim(mime: &str) -> bool {
 }
 
 pub fn resolve_mime(claimed: Option<&str>, name: &str, bytes: &[u8]) -> String {
-    if let Some(real) = sniff_mime(bytes) {
-        return real.to_string();
-    }
-    let said = claimed.unwrap_or_else(|| guess_mime(name));
-    if is_raster_image(said) || said == "application/pdf" || audio_format_claim(said) {
-        return if std::str::from_utf8(bytes).is_ok() {
+    resolve_mime_inner(claimed, name, bytes, false)
+}
+
+fn resolve_mime_probe(claimed: Option<&str>, name: &str, bytes: &[u8]) -> String {
+    resolve_mime_inner(claimed, name, bytes, true)
+}
+
+fn resolve_mime_inner(
+    claimed: Option<&str>,
+    name: &str,
+    bytes: &[u8],
+    allow_truncated_text: bool,
+) -> String {
+    let text_content = |bytes: &[u8]| {
+        if allow_truncated_text {
+            is_text_content_prefix(bytes)
+        } else {
+            is_text_content(bytes)
+        }
+    };
+    let guessed = guess_mime(name);
+    let said = claimed.unwrap_or(guessed);
+    if office_document_mime(guessed) || office_document_mime(said) {
+        let office_mime = if office_document_mime(guessed) {
+            guessed
+        } else {
+            said
+        };
+        return if is_zip_container(bytes) {
+            office_mime.to_string()
+        } else if let Some(real) = sniff_mime(bytes) {
+            real.to_string()
+        } else if text_content(bytes) {
             "text/plain".into()
         } else {
             "application/octet-stream".into()
         };
     }
+    if is_zip_container(bytes) {
+        return "application/zip".into();
+    }
+    if let Some(real) = sniff_mime(bytes) {
+        return real.to_string();
+    }
+    if is_raster_image(said) || said == "application/pdf" || audio_format_claim(said) {
+        return if text_content(bytes) {
+            "text/plain".into()
+        } else {
+            "application/octet-stream".into()
+        };
+    }
+    if said == "application/octet-stream" {
+        return if text_content(bytes) {
+            "text/plain".into()
+        } else {
+            said.to_string()
+        };
+    }
+    if said.starts_with("text/") || matches!(said, "application/json" | "application/xml") {
+        return if text_content(bytes) {
+            said.to_string()
+        } else {
+            "application/octet-stream".into()
+        };
+    }
     said.to_string()
+}
+
+fn office_document_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.oasis.opendocument.text"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+}
+
+fn is_zip_container(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+}
+
+fn is_text_content(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| is_text_content_str(text, false))
+}
+
+fn is_text_content_prefix(bytes: &[u8]) -> bool {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) if error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap()
+        }
+        Err(_) => return false,
+    };
+    is_text_content_str(text, true)
+}
+
+fn is_text_content_str(text: &str, allow_truncated_escape: bool) -> bool {
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if !ch.is_control() {
+            continue;
+        }
+        if matches!(ch, '\n' | '\r' | '\t') {
+            continue;
+        }
+        if ch != '\u{1b}' {
+            return false;
+        }
+        match chars.next() {
+            Some('[') => {}
+            None if allow_truncated_escape => return true,
+            _ => return false,
+        }
+        let mut final_byte = false;
+        for parameter in chars.by_ref() {
+            if ('@'..='~').contains(&parameter) {
+                final_byte = true;
+                break;
+            }
+            if !('\u{20}'..='\u{3f}').contains(&parameter) {
+                return false;
+            }
+        }
+        if !final_byte && !allow_truncated_escape {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn attachment_read_warning(mime: &str) -> Option<&'static str> {
+    let has_reader = mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/xml"
+                | "application/pdf"
+                | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                | "application/vnd.oasis.opendocument.text"
+                | "image/svg+xml"
+        )
+        || mime.starts_with("audio/")
+        || is_raster_image(mime);
+    (!has_reader).then_some(NO_TEXT_READER_WARNING)
+}
+
+const NO_TEXT_READER_WARNING: &str =
+    "The agent can see only the attachment name and size; this binary type has no text extractor.";
+
+pub fn attachment_read_warning_for(name: &str, mime: &str) -> Option<&'static str> {
+    let ext = name
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let office_mime_mismatch = match mime {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => ext != "docx",
+        "application/vnd.oasis.opendocument.text" => ext != "odt",
+        _ => false,
+    };
+    if office_mime_mismatch {
+        Some(NO_TEXT_READER_WARNING)
+    } else if mime == "application/octet-stream" && matches!(ext.as_str(), "docx" | "odt") {
+        None
+    } else {
+        attachment_read_warning(mime)
+    }
 }
 
 /// Shared credential-directory policy for attachment guards and MCP exposure.
@@ -19698,6 +20575,9 @@ pub fn guess_mime(name: &str) -> &'static str {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "wav" => "audio/wav",
         "mp3" => "audio/mpeg",
         "json" => "application/json",
@@ -20618,6 +21498,26 @@ mod backpressure_tests {
 mod internal_usage_tests {
     use super::*;
 
+    async fn daemon_with_mock_provider(
+        app: axum::Router,
+        mut cfg: Config,
+    ) -> (Arc<Daemon>, Config, std::path::PathBuf) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = std::env::temp_dir().join(format!("fl-bg-model-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        cfg.provider.base_url = base;
+        cfg.provider.max_retries = 0;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let cfg = daemon.config().unwrap();
+        (daemon, cfg, root)
+    }
+
     /// The daemon's own calls (here a compaction summary) are recorded
     /// with their purpose and serving provider, so usage views and the
     /// daily limit see them; calls outside `counted` are not (#806).
@@ -20810,6 +21710,998 @@ mod internal_usage_tests {
             (rows[1].0.as_str(), rows[1].1.as_str()),
             ("internal", "default")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn utility_fallback_does_not_retry_usage_accounting_failures() {
+        let main_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = main_calls.clone();
+        let error =
+            anyhow::anyhow!("store write failed").context(crate::provider::UsageAccountingFailure);
+        let result = with_utility_model_fallback(
+            "compaction",
+            Some("utility"),
+            "main",
+            async move { Err::<(), _>(error) },
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        assert!(result
+            .unwrap_err()
+            .is::<crate::provider::UsageAccountingFailure>());
+        assert_eq!(main_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn approval_summary_uses_utility_without_fallback_and_prices_the_served_model() {
+        use axum::{extract::Json as AxumJson, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let models = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = models.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(body["model"].as_str().unwrap().to_string());
+                    AxumJson(json!({
+                        "model": "approval-served",
+                        "choices": [{"message": {"content": "Reads the requested file."}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config
+            .provider
+            .aliases
+            .insert("utility-alias".into(), "utility".into());
+        config.provider.utility_model = Some("utility-alias".into());
+        config.provider.fallback_models = vec!["main".into()];
+        let price = |input, output| crate::config::ModelPrice {
+            input,
+            output,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: None,
+        };
+        config
+            .provider
+            .prices
+            .insert("main".into(), price(100.0, 200.0));
+        config
+            .provider
+            .prices
+            .insert("approval-served".into(), price(2.0, 4.0));
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let session_id = daemon
+            .with_store(|store| Ok(store.create_session(None)?.id))
+            .unwrap();
+        let info = ToolInfo {
+            id: "tool-id".into(),
+            name: "reader".into(),
+            title: String::new(),
+            tags: Vec::new(),
+            pinned: false,
+            disabled: false,
+            description: "Reads a file".into(),
+            retired: false,
+            current_version: 1,
+            capabilities: Vec::new(),
+            memory_mb: 16,
+            invocations: 0,
+            success_rate: None,
+            needs_attention: false,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            last_used_at: None,
+            recent: String::new(),
+            author: String::new(),
+        };
+        let version = ToolVersionInfo {
+            version: 1,
+            author: "test".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            capabilities: Vec::new(),
+            memory_mb: 16,
+            input_schema: "{}".into(),
+            output_schema: "{}".into(),
+            code: "function run() {}".into(),
+        };
+
+        let summary = daemon
+            .write_tool_summary(&cfg, &session_id, "", None, &info, &version)
+            .await
+            .unwrap();
+        assert_eq!(summary, "Reads the requested file.");
+        assert_eq!(*models.lock().unwrap(), ["utility"]);
+        let rows = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1.as_str(), rows[0].2.as_str()),
+            ("approval-summary", "default", "approval-served")
+        );
+        let actual_cost = cfg
+            .cost_of_known_physical("default", "approval-served", 12, 3, 0, 0, None, false)
+            .unwrap();
+        let requested_cost = cfg
+            .cost_of_known_physical("default", "main", 12, 3, 0, 0, None, false)
+            .unwrap();
+        let usage = daemon.usage_info(None, None, &cfg).unwrap();
+        assert_ne!(actual_cost, requested_cost);
+        assert_eq!(usage.cost, Some(actual_cost));
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn skill_distillation_falls_back_once_and_explicit_model_never_uses_utility() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let models = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = models.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    seen.lock().unwrap().push(model.clone());
+                    if model == "utility" || model == "task-specific" {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline model failure"})),
+                        )
+                            .into_response()
+                    } else {
+                        AxumJson(json!({
+                            "model": "skill-served-main",
+                            "choices": [{"message": {"content": "not a distilled skill"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config.provider.fallback_models = vec!["utility".into()];
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+
+        daemon
+            .distil_skill(&cfg, "", "", None, "task", &[], "completed", &[], None)
+            .await
+            .unwrap();
+        let mut explicit_cfg = cfg.clone();
+        explicit_cfg.skills.model = Some("task-specific".into());
+        assert!(daemon
+            .distil_skill(
+                &explicit_cfg,
+                "",
+                "",
+                None,
+                "task",
+                &[],
+                "completed",
+                &[],
+                None,
+            )
+            .await
+            .is_err());
+
+        let mut invalid_unused_cfg = cfg.clone();
+        invalid_unused_cfg.provider.model = "auto".into();
+        invalid_unused_cfg.provider.utility_model = Some("auto".into());
+        invalid_unused_cfg.provider.fallback_models.clear();
+        invalid_unused_cfg.provider.routing_models.clear();
+        invalid_unused_cfg.skills.model = Some("task-specific-lazy".into());
+        daemon
+            .distil_skill(
+                &invalid_unused_cfg,
+                "",
+                "",
+                None,
+                "task",
+                &[],
+                "completed",
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *models.lock().unwrap(),
+            ["utility", "main", "task-specific", "task-specific-lazy"]
+        );
+        let rows = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1.as_str(), rows[0].2.as_str()),
+            ("skill-distil", "default", "skill-served-main")
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_compaction_fallback_uses_one_pair_then_one_daemon_request() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let compact_calls = calls.clone();
+        let chat_calls = calls.clone();
+        let app = axum::Router::new()
+            .route(
+                "/compact",
+                axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                    let calls = compact_calls.clone();
+                    async move {
+                        calls.lock().unwrap().push((
+                            "compact".to_string(),
+                            body["model"].as_str().unwrap().to_string(),
+                        ));
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "server compaction unavailable"})),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/chat/completions",
+                axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                    let calls = chat_calls.clone();
+                    async move {
+                        calls.lock().unwrap().push((
+                            "chat".to_string(),
+                            body["model"].as_str().unwrap().to_string(),
+                        ));
+                        AxumJson(json!({
+                            "model": "server-fallback-served",
+                            "choices": [{"message": {"content": "summary"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                        }))
+                        .into_response()
+                    }
+                }),
+            );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config.provider.fallback_models = vec!["utility".into()];
+        config.compaction.server_side = true;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let last = store.append_message(&session_id, "user", "hello")?.seq;
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 100_000, last, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                ("compact".into(), "utility".into()),
+                ("compact".into(), "main".into()),
+                ("chat".into(), "main".into())
+            ]
+        );
+        let usage = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(usage.len(), 1, "{usage:?}");
+        assert_eq!(
+            (
+                usage[0].0.as_str(),
+                usage[0].1.as_str(),
+                usage[0].2.as_str()
+            ),
+            ("compaction", "default", "server-fallback-served")
+        );
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chunked_compaction_retries_each_failed_utility_request_once() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let models = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = models.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let first_part = body["messages"][1]["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("Part 1 of "));
+                    seen.lock().unwrap().push((model.clone(), first_part));
+                    if model == "utility-alias" || (model == "utility" && first_part) {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline model failure"})),
+                        )
+                            .into_response()
+                    } else {
+                        AxumJson(json!({
+                            "model": if model == "utility" { "chunk-served-utility" } else { "chunk-served-main" },
+                            "choices": [{"message": {"content": "summary"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config
+            .provider
+            .aliases
+            .insert("utility-alias".into(), "utility".into());
+        config.provider.utility_model = Some("utility-alias".into());
+        config.provider.fallback_models = vec!["utility-alias".into()];
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon
+            .provider(&cfg)
+            .await
+            .unwrap()
+            .resolved_dispatch("main");
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..4 {
+                    let text = format!("turn {index}: {}", "word ".repeat(2_000));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 1_000, last, None)
+            .await
+            .unwrap();
+        let models = models.lock().unwrap();
+        assert!(
+            models.len() >= 4,
+            "expected multiple chunks and a merge: {models:?}"
+        );
+        assert_eq!(models[0], ("utility".into(), true), "{models:?}");
+        assert_eq!(models[1], ("main".into(), true), "{models:?}");
+        assert!(
+            models[2..].iter().all(|(model, _)| model == "utility"),
+            "successful utility calls must not fall back: {models:?}"
+        );
+        assert_eq!(
+            models.iter().filter(|(model, _)| model == "main").count(),
+            1,
+            "one main request for the one failed utility request: {models:?}"
+        );
+        drop(models);
+        let usage = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(usage.len(), 2, "{usage:?}");
+        assert!(usage
+            .iter()
+            .all(|row| row.0 == "compaction" && row.1 == "default"));
+        let served_models: std::collections::HashSet<_> =
+            usage.iter().map(|row| row.2.as_str()).collect();
+        assert_eq!(
+            served_models,
+            ["chunk-served-main", "chunk-served-utility"]
+                .into_iter()
+                .collect()
+        );
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chunked_compaction_fits_utility_merge_and_main_fallback_windows() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let failed_utility = Arc::new(AtomicBool::new(false));
+        let failed = failed_utility.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                let failed = failed.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let user = body["messages"][1]["content"].as_str().unwrap_or_default();
+                    let first_part = user.contains("Part 1 of ");
+                    let merge = user.contains("Merge them into one");
+                    seen.lock().unwrap().push((
+                        model.clone(),
+                        prompt_tokens,
+                        merge,
+                        first_part,
+                    ));
+                    let context_limit = if model == "utility" { 4_096 } else { 8_192 };
+                    if prompt_tokens > context_limit {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt exceeds model context"})),
+                        )
+                            .into_response();
+                    }
+                    if model == "utility" && first_part && !failed.swap(true, Ordering::SeqCst) {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline model failure"})),
+                        )
+                            .into_response();
+                    }
+                    AxumJson(json!({
+                        "model": format!("{model}-served"),
+                        "choices": [{"message": {"content": "summary ".repeat(80)}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 160}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config
+            .provider
+            .model_context_tokens
+            .insert("utility".into(), 4_096);
+        config
+            .provider
+            .model_context_tokens
+            .insert("main".into(), 8_192);
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..80 {
+                    let text = format!("turn {index}: {}", "word ".repeat(1_000));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 8_192, last, None)
+            .await
+            .unwrap();
+
+        assert!(failed_utility.load(Ordering::SeqCst));
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .filter(|(model, _, merge, _)| model == "utility" && !merge)
+                .count()
+                > 20,
+            "expected multiple source chunks: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .filter(|(model, _, merge, _)| model == "utility" && *merge)
+                .count()
+                > 1,
+            "large merges should be grouped across requests: {requests:?}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(model, _, _, _)| model == "main")
+                .count(),
+            1,
+            "only the single failed utility request should use main: {requests:?}"
+        );
+        assert!(
+            requests.iter().all(|(model, tokens, _, _)| {
+                *tokens <= if model == "utility" { 4_096 } else { 8_192 }
+            }),
+            "a request exceeded its model context window: {requests:?}"
+        );
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compaction_merge_budgets_pair_each_models_context_with_its_ratio() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let merge = body["messages"][1]["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("Merge them into one"));
+                    seen.lock()
+                        .unwrap()
+                        .push((model.clone(), prompt_tokens, merge));
+                    let context_limit = if model == "utility" { 16_384 } else { 4_096 };
+                    if prompt_tokens > context_limit {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt exceeds model context"})),
+                        )
+                            .into_response();
+                    }
+                    AxumJson(json!({
+                        "choices": [{"message": {"content": "fact ".repeat(310)}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 310}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config
+            .provider
+            .model_context_tokens
+            .insert("main".into(), 4_096);
+        config
+            .provider
+            .model_context_tokens
+            .insert("utility".into(), 16_384);
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let key = crate::tokens::provider_key("default", &cfg.provider);
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                for _ in 0..30 {
+                    store.observe_prompt_tokens(&key, "utility", 100, 400)?;
+                }
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..80 {
+                    let text = format!("turn {index}: {}", "word ".repeat(1_000));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 4_096, last, None)
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.iter().any(|(_, _, merge)| *merge),
+            "expected merge requests: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|(model, tokens, _)| { model == "utility" && *tokens <= 16_384 }),
+            "requests should fit their model and preserve utility-first routing: {requests:?}"
+        );
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chunked_compaction_bounds_long_summaries_to_small_model_window() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let max_output = body["max_tokens"].as_u64().unwrap_or_default() as usize;
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let user = body["messages"][1]["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let merge = user.contains("Merge them into one");
+                    if prompt_tokens + max_output > 2_048 {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt and output exceed model context"})),
+                        )
+                            .into_response();
+                    }
+                    let output_words = if max_output == 0 {
+                        600
+                    } else {
+                        (max_output / 2).min(600).max(1)
+                    };
+                    seen.lock().unwrap().push((
+                        model.clone(),
+                        prompt_tokens,
+                        max_output,
+                        output_words,
+                        merge,
+                        user,
+                    ));
+                    AxumJson(json!({
+                        "choices": [{"message": {"content": "fact ".repeat(output_words)}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": output_words}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config
+            .provider
+            .model_context_tokens
+            .insert("main".into(), 2_048);
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..12 {
+                    let text = format!("source_marker_{index} {}", "fact ".repeat(1_000));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 2_048, last, None)
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert!(requests.len() < 100, "merging must make bounded progress");
+        assert!(requests.iter().any(|(_, _, _, _, merge, _)| *merge));
+        assert!(requests
+            .iter()
+            .all(|(model, prompt, max_output, output_words, _, _)| {
+                model == "main"
+                    && *max_output > 0
+                    && *output_words <= *max_output
+                    && prompt + max_output <= 2_048
+            }));
+        for index in 0..12 {
+            let marker = format!("source_marker_{index}");
+            assert!(
+                requests
+                    .iter()
+                    .any(|(_, _, _, _, merge, user)| !merge && user.contains(&marker)),
+                "source content {marker} was not sent"
+            );
+        }
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_compaction_override_chunks_for_its_fallback_window() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let max_output = body["max_tokens"].as_u64().unwrap_or_default() as usize;
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let context_limit = if model == "small" { 2_048 } else { 8_192 };
+                    seen.lock()
+                        .unwrap()
+                        .push((model.clone(), prompt_tokens, max_output));
+                    if prompt_tokens + max_output > context_limit {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt and output exceed model context"})),
+                        )
+                            .into_response();
+                    }
+                    if model == "large" {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline primary model failure"})),
+                        )
+                            .into_response();
+                    }
+                    AxumJson(json!({
+                        "choices": [{"message": {"content": "short summary"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 2}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.fallback_models = vec!["small".into()];
+        config.provider.max_retries = 0;
+        config
+            .provider
+            .model_context_tokens
+            .insert("large".into(), 8_192);
+        config
+            .provider
+            .model_context_tokens
+            .insert("small".into(), 2_048);
+        config.compaction.model = Some("large".into());
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..4 {
+                    let text = format!("fallback_marker_{index} {}", "fact ".repeat(800));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 8_192, last, None)
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.len() >= 4,
+            "input should be split for the small fallback: {requests:?}"
+        );
+        assert_eq!(requests[0].0, "large", "keep the configured dispatch order");
+        assert_eq!(
+            requests[1].0, "small",
+            "keep the provider fallback behavior"
+        );
+        assert!(requests.iter().any(|(model, _, _)| model == "small"));
+        assert!(requests.iter().all(|(model, prompt, output)| {
+            prompt + output <= if model == "small" { 2_048 } else { 8_192 }
+        }));
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compaction_falls_back_once_and_records_the_provider_reported_model() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let models = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = models.clone();
+        let fail_main = Arc::new(AtomicBool::new(true));
+        let main_fails = fail_main.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                let main_fails = main_fails.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    seen.lock().unwrap().push(model.clone());
+                    if model == "utility" || main_fails.load(Ordering::SeqCst) {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline model failure"})),
+                        )
+                            .into_response()
+                    } else {
+                        AxumJson(json!({
+                            "model": "served-main",
+                            "choices": [{
+                                "message": {"content": "summary"},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = std::env::temp_dir().join(format!("fl-cmp-utility-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let mut config = Config::default();
+        config.provider.base_url = base;
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config.provider.max_retries = 0;
+        config.provider.fallback_models = vec!["utility".into()];
+        let price = |input, output| crate::config::ModelPrice {
+            input,
+            output,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: None,
+        };
+        config
+            .provider
+            .prices
+            .insert("main".into(), price(100.0, 200.0));
+        config
+            .provider
+            .prices
+            .insert("served-main".into(), price(2.0, 4.0));
+        config.compaction.server_side = false;
+        config.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let cfg = daemon.config().unwrap();
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let last = store.append_message(&session_id, "user", "hello")?.seq;
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        let error = daemon
+            .compact(&provider, &cfg, &session_id, "main", 100_000, last, None)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("main-model fallback"));
+        assert_eq!(*models.lock().unwrap(), ["utility", "main"]);
+
+        fail_main.store(false, Ordering::SeqCst);
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 100_000, last, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *models.lock().unwrap(),
+            ["utility", "main", "utility", "main"]
+        );
+        let by_model = daemon
+            .with_reader(|store| store.usage_by_model(None))
+            .unwrap();
+        assert!(by_model.contains_key("served-main"), "{by_model:?}");
+        assert!(!by_model.contains_key("main"), "{by_model:?}");
+        let usage = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(usage.len(), 1, "{usage:?}");
+        assert_eq!(
+            (
+                usage[0].0.as_str(),
+                usage[0].1.as_str(),
+                usage[0].2.as_str()
+            ),
+            ("compaction", "default", "served-main")
+        );
+        let served_cost = cfg
+            .cost_of_known_physical("default", "served-main", 12, 3, 0, 0, None, false)
+            .unwrap();
+        let requested_cost = cfg
+            .cost_of_known_physical("default", "main", 12, 3, 0, 0, None, false)
+            .unwrap();
+        let usage_info = daemon.usage_info(None, None, &cfg).unwrap();
+        assert_ne!(served_cost, requested_cost);
+        assert_eq!(usage_info.cost, Some(served_cost));
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 
@@ -21242,42 +23134,123 @@ fn compaction_text<'a>(msgs: impl Iterator<Item = &'a formless_protocol::Message
 
 /// Summarise `input`, in pieces when it is bigger than half the context
 /// the summary is made in, then merge the pieces' summaries (#619).
+#[derive(Clone)]
+struct SummaryModelBudget {
+    model: String,
+    context_tokens: usize,
+    ratio: f64,
+}
+
 async fn summarize_in_chunks(
     provider: &Provider,
     input: &str,
     model: &str,
-    context_tokens: u32,
+    utility_model: Option<&str>,
+    main_model: &str,
+    budgets: &[SummaryModelBudget],
     session_id: &str,
     run_id: &str,
-    ratio: f64,
 ) -> Result<String> {
-    let budget = (context_tokens as usize / 2).max(1000);
-    let estimate = |text: &str| crate::tokens::calibrated(crate::tokens::text(text), ratio);
-    if estimate(input) <= budget {
+    let compact_provider = provider.resolved_dispatch(model);
+    let main_provider = provider.resolved_dispatch(main_model);
+    let max_output_tokens = budgets
+        .iter()
+        .map(|budget| ((budget.context_tokens as f64 / (8.0 * budget.ratio)).floor() as u64).max(1))
+        .min()
+        .unwrap_or(1);
+    let estimate_request = |text: &str, budget: &SummaryModelBudget| {
+        let messages = [
+            json!({
+                "role": "system",
+                "content": crate::provider::summarize_prompt(Some(max_output_tokens))
+            }),
+            json!({
+                "role": "user",
+                "content": crate::provenance::frame("conversation_history", &[], text)
+            }),
+        ];
+        crate::tokens::calibrated(
+            provider.prompt_tokens(&messages, &[], &budget.model),
+            budget.ratio,
+        )
+    };
+    let fallback_enabled = utility_model.is_some_and(|utility| utility != main_model);
+    let request_fits = |text: &str| {
+        budgets.iter().all(|budget| {
+            estimate_request(text, budget).saturating_add(max_output_tokens as usize)
+                <= budget.context_tokens
+        })
+    };
+    if request_fits(input) {
         return counted(
             "compaction",
             session_id,
             run_id,
-            provider.summarize(input, model),
+            with_utility_model_fallback(
+                "compaction",
+                utility_model,
+                main_model,
+                compact_provider.summarize_with_output_limit(input, model, max_output_tokens),
+                main_provider.summarize_with_output_limit(input, main_model, max_output_tokens),
+            ),
         )
         .await;
     }
+
+    let worst_part_header = format!(
+        "Part {} of {} of the conversation, in order:\n",
+        usize::MAX,
+        usize::MAX
+    );
+    let part_fits = |text: &str| request_fits(&format!("{worst_part_header}{text}"));
     let mut chunks: Vec<String> = vec![String::new()];
     for line in input.lines() {
-        let last = chunks.last_mut().expect("one chunk");
-        if !last.is_empty() && estimate(last) + estimate(line) > budget {
+        let last = chunks.last().expect("one chunk");
+        let candidate = if last.is_empty() {
+            line.to_string()
+        } else {
+            format!("{last}\n{line}")
+        };
+        if part_fits(&candidate) {
+            *chunks.last_mut().expect("one chunk") = candidate;
+            continue;
+        }
+        if !last.is_empty() {
             chunks.push(String::new());
         }
-        let last = chunks.last_mut().expect("one chunk");
-        if !last.is_empty() {
-            last.push('\n');
+        if part_fits(line) {
+            *chunks.last_mut().expect("one chunk") = line.to_string();
+            continue;
         }
-        // A single line longer than the budget is cut to it.
-        let room = ((budget as f64
-            / ratio.clamp(crate::tokens::MIN_RATIO, crate::tokens::MAX_RATIO))
-        .floor() as usize)
-            .saturating_mul(4);
-        last.push_str(&line.chars().take(room).collect::<String>());
+        let chars: Vec<char> = line.chars().collect();
+        let mut start = 0;
+        while start < chars.len() {
+            let mut low = start + 1;
+            let mut high = chars.len() + 1;
+            while low < high {
+                let middle = (low + high) / 2;
+                let candidate = chars[start..middle].iter().collect::<String>();
+                if part_fits(&candidate) {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            let end = low.saturating_sub(1);
+            if end == start {
+                bail!("the compaction model context window is too small for its summary prompt");
+            }
+            let segment = chars[start..end].iter().collect::<String>();
+            chunks.last_mut().expect("one chunk").push_str(&segment);
+            start = end;
+            if start < chars.len() {
+                chunks.push(String::new());
+            }
+        }
+    }
+    chunks.retain(|chunk| !chunk.is_empty());
+    if chunks.is_empty() {
+        bail!("the compaction model context window is too small for its summary prompt");
     }
     let mut parts = Vec::with_capacity(chunks.len());
     for (i, chunk) in chunks.iter().enumerate() {
@@ -21291,26 +23264,90 @@ async fn summarize_in_chunks(
                 "compaction",
                 session_id,
                 run_id,
-                provider.summarize(&framed, model),
+                with_utility_model_fallback(
+                    "compaction",
+                    utility_model,
+                    main_model,
+                    compact_provider.summarize_with_output_limit(&framed, model, max_output_tokens),
+                    main_provider.summarize_with_output_limit(
+                        &framed,
+                        main_model,
+                        max_output_tokens,
+                    ),
+                ),
             )
             .await?,
         );
     }
-    let merged = format!(
-        "Summaries of consecutive parts of one conversation, in order. Merge them into one:\n\n{}",
-        parts
-            .iter()
-            .map(|part| crate::provenance::frame("conversation_summary", &[], part))
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    );
-    counted(
-        "compaction",
-        session_id,
-        run_id,
-        provider.summarize(&merged, model),
-    )
-    .await
+    let merge_input = |parts: &[String]| {
+        format!(
+            "Summaries of consecutive parts of one conversation, in order. Merge them into one:\n\n{}",
+            parts
+                .iter()
+                .map(|part| crate::provenance::frame("conversation_summary", &[], part))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        )
+    };
+    let merge_fits = |parts: &[String]| request_fits(&merge_input(parts));
+    let mut summaries = parts;
+    while summaries.len() > 1 {
+        let mut groups = Vec::<Vec<String>>::new();
+        let mut group = Vec::<String>::new();
+        for summary in summaries {
+            group.push(summary);
+            if !merge_fits(&group) {
+                let last = group.pop().expect("one summary");
+                if group.is_empty() {
+                    bail!("a compaction summary exceeds the selected model context window");
+                }
+                groups.push(std::mem::take(&mut group));
+                group.push(last);
+                if !merge_fits(&group) {
+                    bail!("a compaction summary exceeds the selected model context window");
+                }
+            }
+        }
+        if !group.is_empty() {
+            groups.push(group);
+        }
+        if !groups.iter().any(|group| group.len() > 1) {
+            bail!("compaction summaries cannot fit together in the selected model context window");
+        }
+        let mut next = Vec::with_capacity(groups.len());
+        for group in groups {
+            if group.len() == 1 {
+                next.push(group.into_iter().next().expect("one summary"));
+                continue;
+            }
+            let merged = merge_input(&group);
+            next.push(
+                counted(
+                    "compaction",
+                    session_id,
+                    run_id,
+                    with_utility_model_fallback(
+                        "compaction",
+                        utility_model,
+                        main_model,
+                        compact_provider.summarize_with_output_limit(
+                            &merged,
+                            model,
+                            max_output_tokens,
+                        ),
+                        main_provider.summarize_with_output_limit(
+                            &merged,
+                            main_model,
+                            max_output_tokens,
+                        ),
+                    ),
+                )
+                .await?,
+            );
+        }
+        summaries = next;
+    }
+    Ok(summaries.pop().unwrap_or_default())
 }
 
 #[cfg(test)]

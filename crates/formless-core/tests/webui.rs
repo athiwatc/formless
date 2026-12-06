@@ -107,6 +107,7 @@ async fn local_web_ui_is_locked_to_this_origin_and_a_one_time_token() {
         .unwrap()
         .to_string();
     assert!(csp.contains("manifest-src 'self'") && csp.contains("worker-src 'self'"));
+    assert!(csp.contains("img-src 'self' data: blob:"));
     // DNS rebinding: another Host name is refused.
     let rebound = http
         .get(format!("{origin}/"))
