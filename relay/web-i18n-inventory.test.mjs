@@ -265,7 +265,7 @@ function assertInventory(inventory) {
   }
   for (const key of [
     'just now', '{}m ago', '{}h ago', '{}d ago',
-    '{} · retrying in {}s {} · {}', '{} · retrying {} · {}',
+    '{} · retrying in {}s {} · {}', '{} · retrying… {} · {}', '{} · failed model {}',
     'running {}', 'pulling {}: {}',
     'download progress unavailable for {}; /models checks installed models',
     'sub-agent step {}', 'sub-agent step {}: {}', 'answering', 'Esc to stop',
