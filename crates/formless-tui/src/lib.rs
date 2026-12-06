@@ -564,6 +564,7 @@ struct LifecycleImpactReview {
     preview: RegistryImpactPreview,
     instruction: String,
     scroll: usize,
+    max_scroll: std::cell::Cell<usize>,
 }
 
 fn registry_impact_summary(preview: &RegistryImpactPreview) -> String {
@@ -4082,6 +4083,7 @@ impl App {
                                         preview: preview.clone(),
                                         instruction: instruction.clone(),
                                         scroll: 0,
+                                        max_scroll: std::cell::Cell::new(0),
                                     });
                                     self.arm_registry_impact(&mutation);
                                     self.notes.push(instruction);
@@ -10329,6 +10331,7 @@ impl App {
             }
         }
         if let Some(review) = self.lifecycle_review.as_mut() {
+            review.scroll = review.scroll.min(review.max_scroll.get());
             let scroll_by: Option<isize> = match key.code {
                 KeyCode::Up if key.modifiers.is_empty() => Some(-1),
                 KeyCode::Down if key.modifiers.is_empty() => Some(1),
@@ -10343,7 +10346,7 @@ impl App {
                     review.scroll = review
                         .scroll
                         .saturating_add(amount as usize)
-                        .min(u16::MAX as usize);
+                        .min(review.max_scroll.get());
                 }
                 return;
             }
@@ -14941,8 +14944,10 @@ fn draw_lifecycle_impact_review(f: &mut Frame, app: &App) -> bool {
     let paragraph = Paragraph::new(content).wrap(Wrap { trim: false });
     let max_scroll = paragraph
         .line_count(inner.width)
-        .saturating_sub(usize::from(inner.height));
-    let scroll = review.scroll.min(max_scroll).min(u16::MAX as usize) as u16;
+        .saturating_sub(usize::from(inner.height))
+        .min(u16::MAX as usize);
+    review.max_scroll.set(max_scroll);
+    let scroll = review.scroll.min(max_scroll) as u16;
     f.render_widget(Clear, rect);
     f.render_widget(paragraph.block(block).scroll((scroll, 0)), rect);
     true
@@ -32339,6 +32344,9 @@ mod tests {
             app.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::NONE));
         }
         let bottom = render(&mut app, 80, 24);
+        let review = app.lifecycle_review.as_ref().unwrap();
+        assert_eq!(review.scroll, review.max_scroll.get());
+        assert!(review.max_scroll.get() > 0);
         for expected in [
             "caller_19",
             "fixture-session",
@@ -32347,6 +32355,14 @@ mod tests {
         ] {
             assert!(bottom.contains(expected), "missing {expected:?}: {bottom}");
         }
+        let bottom_offset = review.scroll;
+        app.key(KeyEvent::new(KeyCode::Up, KeyModifiers::NONE));
+        assert_eq!(
+            app.lifecycle_review.as_ref().unwrap().scroll,
+            bottom_offset - 1
+        );
+        let one_row_up = render(&mut app, 80, 24);
+        assert_ne!(bottom, one_row_up, "Up should move the bottom viewport");
         for _ in 0..12 {
             app.key(KeyEvent::new(KeyCode::PageUp, KeyModifiers::NONE));
         }
