@@ -5421,8 +5421,11 @@ fn read_run_attachment_input(
             return Err(usage(format!("{error:#}")));
         }
     };
-    let path_bytes =
-        preflight_attachment_metadata(paths, limits, count, bytes, 0).map_err(usage)?;
+    let path_bytes = if paths.is_empty() {
+        0
+    } else {
+        preflight_attachment_metadata(paths, limits, count, bytes, 0).map_err(usage)?
+    };
     let piped = stdin
         .map(|reader| read_piped_attachment(reader, limits, count, bytes, paths.len(), path_bytes))
         .transpose()
@@ -5537,6 +5540,9 @@ fn read_attachments(
     extra_count: usize,
     extra_bytes: u64,
 ) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if paths.is_empty() && extra_count == 0 {
+        return Ok(Vec::new());
+    }
     let additional_count = paths
         .len()
         .checked_add(extra_count)
@@ -12705,6 +12711,33 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
         })
         .unwrap();
         assert!(piped.is_none());
+    }
+
+    #[test]
+    fn empty_attachment_stdin_does_not_reject_an_over_budget_legacy_draft() {
+        let limits = formless_protocol::AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 6,
+            max_file_bytes: 4,
+            inline_image_bytes: 1,
+        };
+        for (count, bytes) in [(3, 3), (2, 7)] {
+            let (_, piped) = read_run_attachment_input(&[], Some(std::io::empty()), || {
+                Ok((limits, count, bytes))
+            })
+            .unwrap();
+            let (_, attachment) = run_input("task".into(), piped).unwrap();
+            assert!(attachment.is_none());
+            assert!(read_attachments(&[], limits, count, bytes, 0, 0)
+                .unwrap()
+                .is_empty());
+
+            let error = read_run_attachment_input(&[], Some(std::io::Cursor::new(b"x")), || {
+                Ok((limits, count, bytes))
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), limits.budget_error());
+        }
     }
 
     use super::*;
