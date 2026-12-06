@@ -1314,6 +1314,16 @@ pasting paths.
   files retain credential classification. This convention does not certify their contents;
   credential ancestors, resolved secret targets, protected profile/key sources
   and configured sensitive-path rules still take precedence.
+- **Message budgets and references.** The daemon advertises its attachment
+  limits in Status, pending-attachment inventories, and upload replies. Defaults
+  are 10 attachments per message, 50 MiB combined source bytes, 20 MiB per file,
+  and an 8 MiB inline raster-image threshold. Held attachments and active upload
+  reservations count toward the message budget. Clients check daemon-reported
+  limits before reading whole files; the daemon also enforces the same limits
+  when accepting each attachment. A count or combined-size violation uses the
+  same error everywhere: `attachment budget exceeded: a message may contain at most {count} attachments and {bytes} bytes total`.
+  Raster images above the inline threshold are retained as references and
+  identified with an attach-time warning.
 - **Image capability guess.** `provider.model_meta[model].vision` overrides
   `provider.vision`; if both are unset, image-part preparation and the TUI
   attachment warning share the model-name heuristic.
@@ -4215,14 +4225,17 @@ run_tool = "network_policy"     # a registry Tool, or…
   first message (nothing pre-filled, no starter Tools).
 - **`/setup`** opens the wizard again at the saved provider's key step
   (re-enter the key, or Esc back to change provider); finishing saves and
-  reconnects as on first launch. At the provider step, Esc cancels a
-  re-opened setup and returns to the Session without changing config,
-  credentials or the daemon connection. An empty key preserves a stored
+  reconnects as on first launch. Both entry points prefill saved provider
+  settings, not process-only environment overrides. At the provider step,
+  Esc cancels a re-opened setup and returns to the Session without changing
+  config, credentials or the daemon connection. An empty key preserves a stored
   credential only when the endpoint is unchanged; changing endpoints
   without a new key requires confirmation before clearing the previous
   stored credential. Enter at an empty key step can reuse the stored
   credential for fetching/probing only when the endpoint matches the
-  on-disk provider; it is never reused for a changed endpoint.
+  on-disk provider; it is never reused for a changed endpoint. The wizard
+  does not reuse the runtime `FORMLESS_API_KEY` or `FORMLESS_API_KEY_FILE`
+  as a stored credential.
 - **Accessible first-time setup.** `formless setup` is a numbered, line-mode
   alternative: choose a provider preset, enter an API key without echo, pick a
   listed model or type its ID, and see the endpoint probe verdict. It saves the
