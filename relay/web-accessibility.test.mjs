@@ -39,12 +39,14 @@ function fixture() {
     note: () => {},
     summarizeArgs: () => 'args',
     elapsed: () => '2s',
+    tr: key => key,
     uiFixed: value => value.toFixed(1),
     uiFormat: String,
   });
   const announceStart = app.indexOf('  const chatAnnouncement =');
   const announceEnd = app.indexOf('\n\n  // -------------------------------------------------------- ask dialogs', announceStart);
   vm.runInContext(fn('updateText') + fn('toast') + fn('act') + fn('recordedDuration') + app.slice(announceStart, announceEnd), c);
+  vm.runInContext(fn('subagentStepText'), c);
   function advance(ms) {
     now += ms;
     while (true) {
@@ -357,7 +359,7 @@ test('live tool disclosure labels arguments and subagent progress separately in 
   c.updateLiveTool(row, 0);
   assert.doesNotMatch(accessibleText(row.summary), /arguments:/);
 
-  const subagent = { status: 'running', name: 'sub-agent: worker', version: 0, arguments: '', depth: 0, started: 0, subagent: 'child', step: 'step 2: answering' };
+  const subagent = { status: 'running', name: 'sub-agent: worker', version: 0, arguments: '', depth: 0, started: 0, subagent: 'child', step: { number: 2, toolCalls: [], answering: true } };
   const subagentRow = prepareRow(subagent);
   c.updateLiveTool(subagentRow, 0);
   const subagentName = accessibleText(subagentRow.summary);

@@ -874,7 +874,7 @@ fn shipped_sessions_explain_archive_emptiness_and_present_stored_metadata() {
         for expected in [
             "Unicode transcript 日本語\nsecond line",
             "tool result: tool first",
-            "Run paused\nResume this Session in the TUI or web after reviewing the cause.",
+            "Run paused\nResume this Session by pressing Enter on an empty line in plain mode, or in the TUI/web, after reviewing the cause.",
         ] {
             assert!(text.contains(expected), "{text}");
         }

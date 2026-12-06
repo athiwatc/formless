@@ -1223,6 +1223,40 @@ pub(crate) async fn counted<F: std::future::Future>(
         .await
 }
 
+pub(crate) async fn with_utility_model_fallback<T, Utility, Main>(
+    source: &'static str,
+    utility_model: Option<&str>,
+    main_model: &str,
+    utility: Utility,
+    main: Main,
+) -> Result<T>
+where
+    Utility: std::future::Future<Output = Result<T>>,
+    Main: std::future::Future<Output = Result<T>>,
+{
+    let Some(utility_model) = utility_model.filter(|model| *model != main_model) else {
+        return utility.await;
+    };
+    match utility.await {
+        Ok(value) => Ok(value),
+        Err(error) if error.is::<crate::provider::UsageAccountingFailure>() => Err(error),
+        Err(error) => {
+            tracing::warn!(
+                source,
+                utility_model,
+                main_model,
+                error = %error,
+                "utility model failed; retrying once with the main model"
+            );
+            main.await.with_context(|| {
+                format!(
+                    "{source} utility model {utility_model:?} failed; main-model fallback {main_model:?} also failed"
+                )
+            })
+        }
+    }
+}
+
 tokio::task_local! {
     /// The connection (id, label) a request came from, for attribution.
     static CLIENT: (u64, String);
@@ -6543,7 +6577,28 @@ impl Daemon {
         ver: &ToolVersionInfo,
     ) -> Result<String> {
         let target = self.target(cfg, session_id, None).await?;
-        let model = self.resolve_model_named(&target.model, cfg, target.provider.name(), false)?;
+        let main_model =
+            self.resolve_model_named(&target.model, cfg, target.provider.name(), false)?;
+        let provider_cfg = cfg.provider_cfg_ref(Some(target.provider.name()))?;
+        let utility_model = provider_cfg
+            .utility_model
+            .as_deref()
+            .map(|model| {
+                let model = provider_cfg.resolve_alias(model);
+                self.resolve_model_named(&model, cfg, target.provider.name(), false)
+            })
+            .transpose()?;
+        let task_provider = if utility_model
+            .as_deref()
+            .is_some_and(|utility| utility != main_model)
+        {
+            target.provider.without_fallback_models()
+        } else {
+            target.provider.clone()
+        };
+        let model = utility_model.as_deref().unwrap_or(&main_model).to_string();
+        let summary_provider = task_provider.resolved_dispatch(&model);
+        let main_summary_provider = task_provider.resolved_dispatch(&main_model);
         // Quoted to the provider: secrets in the code stay here (#709).
         let code: String =
             crate::secrets::redact(&ver.code.chars().take(8000).collect::<String>()).0;
@@ -6560,7 +6615,13 @@ impl Daemon {
             "approval-summary",
             pipeline.as_ref().map_or("", |_| session_id),
             pipeline.as_ref().map_or("", |_| run_id),
-            target.provider.complete_with_usage(&messages, &model, None),
+            with_utility_model_fallback(
+                "approval-summary",
+                utility_model.as_deref(),
+                &main_model,
+                summary_provider.complete_with_usage(&messages, &model, None),
+                main_summary_provider.complete_with_usage(&messages, &main_model, None),
+            ),
         )
         .await?;
         Ok(text
@@ -8303,31 +8364,52 @@ impl Daemon {
         existing: &[formless_protocol::SkillInfo],
         session_model: Option<String>,
     ) -> Result<()> {
-        let requested = cfg
-            .skills
-            .model
-            .clone()
-            .or(session_model)
-            .unwrap_or_else(|| cfg.provider.model.clone());
-        let model = self.resolve_model(&requested, cfg, false)?;
+        let requested_main = session_model.as_deref().unwrap_or(&cfg.provider.model);
+        let provider = self.provider(cfg).await?;
+        let configured_utility_model = provider.settings().utility_model.as_deref();
+        let requested = provider
+            .settings()
+            .background_model(cfg.skills.model.as_deref(), requested_main);
+        let model = self.resolve_model(requested, cfg, false)?;
+        let utility_model = (cfg.skills.model.is_none() && configured_utility_model.is_some())
+            .then(|| model.clone());
+        let main_model = if utility_model.is_some() {
+            self.resolve_model(requested_main, cfg, false)?
+        } else {
+            model.clone()
+        };
+        let task_provider = match (utility_model.as_deref(), configured_utility_model) {
+            (Some(utility), _) if utility != main_model => provider.without_fallback_models(),
+            (None, Some(utility))
+                if provider.settings().resolve_alias(utility)
+                    != provider.settings().resolve_alias(requested_main) =>
+            {
+                provider.without_fallback_model(utility)
+            }
+            _ => provider.clone(),
+        };
         let input = crate::skills::distil_input(task, calls, outcome, existing);
-        let distiller = self.provider(cfg).await?.resolved_dispatch(&model);
+        let distiller = task_provider.resolved_dispatch(&model);
+        let main_distiller = task_provider.resolved_dispatch(&main_model);
         // A pipeline's automatic background work retains the originating
         // policy until the physical request and accounting finish. Ordinary
         // profile maintenance keeps its existing internal attribution.
         let usage_session = pipeline.as_ref().map_or("", |_| session_id);
         let usage_run = pipeline.as_ref().map_or("", |_| run_id);
+        let messages = [
+            json!({"role": "system", "content": crate::skills::DISTIL_PROMPT}),
+            json!({"role": "user", "content": input}),
+        ];
         let reply = counted(
             "skill-distil",
             usage_session,
             usage_run,
-            distiller.complete(
-                &[
-                    json!({"role": "system", "content": crate::skills::DISTIL_PROMPT}),
-                    json!({"role": "user", "content": input}),
-                ],
-                &model,
-                None,
+            with_utility_model_fallback(
+                "skill-distil",
+                utility_model.as_deref(),
+                &main_model,
+                distiller.complete(&messages, &model, None),
+                main_distiller.complete(&messages, &main_model, None),
             ),
         )
         .await?;
@@ -11414,7 +11496,21 @@ impl Daemon {
     }
 
     fn export_tool_bundle(&self, id: &str) -> Result<Option<Value>> {
-        let Some((info, ver)) = self.with_store(|st| st.get_tool_current(id))? else {
+        let current = self.with_store(|st| {
+            let Some(info) = st.tool_info(id)? else {
+                return Ok(None);
+            };
+            let Some((_, version)) = st.get_tool_current(id)? else {
+                return Err(anyhow!(
+                    "Tool '{}' (id {}) has no current version {}",
+                    info.name,
+                    info.id,
+                    info.current_version
+                ));
+            };
+            Ok(Some((info, version)))
+        })?;
+        let Some((info, ver)) = current else {
             return Ok(None);
         };
         let example = self.with_reader(|st| st.tool_example(id))?;
@@ -11444,10 +11540,10 @@ impl Daemon {
         toolreg::validate_name(&base)?;
         // Collision imports as a NEW tool, never overwrites versions (§7.8).
         let mut name = base.clone();
-        if self.with_store(|st| st.get_tool_by_name(&name))?.is_some() {
+        if self.with_store(|st| st.tool_info_by_name(&name))?.is_some() {
             name = format!("{base}_imported");
             let mut n = 2;
-            while self.with_store(|st| st.get_tool_by_name(&name))?.is_some() {
+            while self.with_store(|st| st.tool_info_by_name(&name))?.is_some() {
                 name = format!("{base}_imported{n}");
                 n += 1;
             }
@@ -11815,7 +11911,7 @@ impl Daemon {
         let mut capability_families = std::collections::BTreeMap::<String, usize>::new();
         for t in list("tools") {
             if let Some(name) = t["name"].as_str() {
-                if self.with_reader(|st| st.get_tool_by_name(name))?.is_some() {
+                if self.with_reader(|st| st.tool_info_by_name(name))?.is_some() {
                     count(&mut skipped_existing, "tools");
                     continue;
                 }
@@ -12754,20 +12850,45 @@ impl Daemon {
     }
 
     /// The smoke test of the save gate (SPEC §7.1): the draft runs in the
-    /// stubbed sandbox on a schema-minimal input. `Ok(Some(note))` when the
-    /// result is inconclusive, an error when it fails.
+    /// stubbed sandbox on a schema-valid synthetic input. `Ok(Some(note))` when
+    /// input generation or a stubbed result makes the check inconclusive.
+    fn smoke_output_validation_note(
+        schema: &Value,
+        output: &Value,
+        after_stub: bool,
+    ) -> Result<Option<String>> {
+        if let Err(error) = toolreg::validate_smoke_output(schema, output) {
+            if after_stub {
+                return Ok(Some(format!(
+                    "inconclusive (output did not match output_schema after a stubbed effect: {error}); call the Tool or test_tool it with real input"
+                )));
+            }
+            return Err(anyhow!("smoke test failed: {error}"));
+        }
+        Ok(None)
+    }
+
     async fn smoke_gate(
         &self,
         d: &ToolDraft,
         cfg: &Config,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<String>> {
-        // Smoke test in the stubbed sandbox with a schema-minimal input.
+        let input = match toolreg::smoke_input(&d.input_schema) {
+            Ok(input) => input,
+            Err(error) => {
+                return Ok(Some(format!(
+                    "inconclusive (could not generate a valid input: {error}); call the Tool or test_tool it with real input"
+                )))
+            }
+        };
+        // Smoke test in the stubbed sandbox with an input validated against
+        // the draft's schema before any Tool code runs.
         // Input-bound scopes stay as templates: the runtime stubs them.
         let req = ExecRequest {
             output_schema: Some(d.output_schema.clone()),
             code: d.code.clone(),
-            input: toolreg::minimal_input(&d.input_schema),
+            input,
             caps: d.caps.clone(),
             memory_mb: d.memory_mb,
             mode: HostMode::Smoke,
@@ -12780,7 +12901,11 @@ impl Daemon {
         // synthetic input, not user work.
         let limit = std::time::Duration::from_secs(cfg.tools.smoke_timeout_secs.max(1));
         let note = match execute_bounded(req, Arc::new(formless_runtime::GuardedNoHostOps(crate::sensitive_reads::policy(&self.paths, &cfg.security, &self.sensitive_anchors).map_err(|e| anyhow!(e))?)), cancel, limit).await {
-            Bounded::Done(Ok(_)) => None,
+            Bounded::Done(Ok(out)) => Self::smoke_output_validation_note(
+                &d.output_schema,
+                &out.output,
+                out.after_stub,
+            )?,
             Bounded::Done(Err(e)) if e.after_stub && e.kind != ExecErrorKind::Resource => Some(format!(
                 "inconclusive (failed after a stubbed effect: {}); call the Tool or test_tool it with real input",
                 e.message.lines().next().unwrap_or_default()
@@ -12797,9 +12922,8 @@ impl Daemon {
     }
 
     /// Create a Tool version through the validation gate (SPEC §7.1).
-    /// Returns a note when the smoke test was inconclusive: the Tool failed
-    /// only after a stubbed effect (fake fetch body, unbound input scope,
-    /// ...), which says more about the stub than about the Tool.
+    /// Returns a note when input generation or a result depending on a stubbed
+    /// effect is inconclusive.
     async fn create_tool_as(
         self: &Arc<Self>,
         args: &Value,
@@ -17377,9 +17501,36 @@ impl Daemon {
                     .filter(|m| m.seq > prev_up_to && m.seq <= compact_up_to),
             ))
         })?;
-        let cmodel = provider
-            .settings()
-            .resolve_alias(cfg.compaction.model.as_deref().unwrap_or(model));
+        let provider_cfg = cfg.provider_cfg_ref(Some(provider.name()))?;
+        let configured_utility_model = provider_cfg
+            .utility_model
+            .as_deref()
+            .map(|utility| provider_cfg.resolve_alias(utility));
+        let utility_model = if cfg.compaction.model.is_none() {
+            configured_utility_model.clone()
+        } else {
+            None
+        };
+        let main_model = provider.settings().resolve_alias(model);
+        let task_provider = match (
+            utility_model.as_deref(),
+            configured_utility_model.as_deref(),
+        ) {
+            (Some(utility), _) if utility != main_model => provider.without_fallback_models(),
+            (None, Some(utility)) if utility != main_model => {
+                provider.without_fallback_model(utility)
+            }
+            _ => provider.clone(),
+        };
+        let cmodel = provider.settings().resolve_alias(
+            cfg.compaction
+                .model
+                .as_deref()
+                .or(utility_model.as_deref())
+                .unwrap_or(model),
+        );
+        let compact_provider = task_provider.resolved_dispatch(&cmodel);
+        let main_provider = task_provider.resolved_dispatch(&main_model);
         let previous = self.with_store(|st| {
             Ok(st
                 .latest_checkpoint(session_id)?
@@ -17406,12 +17557,57 @@ impl Daemon {
             Some(f) => format!("The user asked this summary to focus on: {f}\n\n{input}"),
             None => input,
         };
+        let daemon_model = if cfg.compaction.server_side && utility_model.is_some() {
+            &main_model
+        } else {
+            &cmodel
+        };
+        let daemon_utility_model = if cfg.compaction.server_side {
+            None
+        } else {
+            utility_model.as_deref()
+        };
+        let fallback_enabled = daemon_utility_model.is_some_and(|utility| utility != main_model);
+        let mut summary_models = vec![daemon_model.clone()];
+        if fallback_enabled && !summary_models.contains(&main_model) {
+            summary_models.push(main_model.clone());
+        }
+        for fallback in compact_provider.settings().fallback_models.iter().chain(
+            fallback_enabled
+                .then_some(main_provider.settings().fallback_models.iter())
+                .into_iter()
+                .flatten(),
+        ) {
+            if !summary_models.contains(fallback) {
+                summary_models.push(fallback.clone());
+            }
+        }
+        let mut summary_budgets = Vec::with_capacity(summary_models.len());
+        for summary_model in summary_models {
+            let model_context_tokens = if summary_model == main_model {
+                context_tokens
+            } else {
+                self.context_window(&task_provider, &summary_model).await.0
+            };
+            let model_ratio = self.with_reader(|st| st.token_ratio(&key, &summary_model))?;
+            summary_budgets.push(SummaryModelBudget {
+                model: summary_model,
+                context_tokens: model_context_tokens as usize,
+                ratio: model_ratio,
+            });
+        }
         let (summary, retry_run_id) = if cfg.compaction.server_side {
             match counted(
                 "compaction",
                 session_id,
                 usage_run,
-                provider.compact_server(&input, &cmodel),
+                with_utility_model_fallback(
+                    "compaction",
+                    utility_model.as_deref(),
+                    &main_model,
+                    compact_provider.compact_server(&input, &cmodel),
+                    main_provider.compact_server(&input, &main_model),
+                ),
             )
             .await
             {
@@ -17422,13 +17618,14 @@ impl Daemon {
                         text: format!("Server-side compaction unavailable ({e}); using daemon-side compaction."),
                     });
                     let summary = summarize_in_chunks(
-                        provider,
+                        &task_provider,
                         &input,
-                        &cmodel,
-                        context_tokens,
+                        daemon_model,
+                        daemon_utility_model,
+                        &main_model,
+                        &summary_budgets,
                         session_id,
                         usage_run,
-                        ratio,
                     )
                     .await?;
                     (summary, (!run_id.is_empty()).then(|| run_id.to_string()))
@@ -17436,13 +17633,14 @@ impl Daemon {
             }
         } else {
             let summary = summarize_in_chunks(
-                provider,
+                &task_provider,
                 &input,
-                &cmodel,
-                context_tokens,
+                daemon_model,
+                daemon_utility_model,
+                &main_model,
+                &summary_budgets,
                 session_id,
                 usage_run,
-                ratio,
             )
             .await?;
             (summary, (!run_id.is_empty()).then(|| run_id.to_string()))
@@ -19690,7 +19888,7 @@ impl HostOps for NestedOps {
             let tokens = (u.prompt_tokens + u.completion_tokens) as i64;
             let cost = self.cfg.cost_of_known_physical(
                 provider.name(),
-                &result.model_used,
+                &result.accounting_model,
                 u.prompt_tokens as i64,
                 u.completion_tokens as i64,
                 u.cached_tokens as i64,
@@ -19796,9 +19994,13 @@ impl HostOps for NestedOps {
         let cap = self.cfg.tools.max_emit_bytes;
         if guard.is_none() {
             crate::artifacts::LiveEmitFile::check_limit(0, chunk, cap)?;
-            *guard = Some(crate::artifacts::LiveEmitFile::new(&self.artifact_dir)?);
+            let mut emitted = crate::artifacts::LiveEmitFile::new(&self.artifact_dir)?;
+            emitted.emit(chunk, cap)?;
+            *guard = Some(emitted);
+            Ok(())
+        } else {
+            guard.as_mut().unwrap().emit(chunk, cap)
         }
-        guard.as_mut().unwrap().emit(chunk, cap)
     }
 }
 
@@ -19832,6 +20034,24 @@ pub(crate) fn tool_result_meta(
         meta["elapsed_ms"] = json!(elapsed_ms);
     }
     meta.to_string()
+}
+
+#[cfg(test)]
+#[test]
+fn smoke_output_mismatch_after_stub_is_inconclusive() {
+    let schema = json!({"type": "string", "minLength": 1});
+    let note = Daemon::smoke_output_validation_note(&schema, &json!(""), true)
+        .unwrap()
+        .unwrap();
+    assert!(note.contains("inconclusive"));
+    assert!(note.contains("output_schema"));
+
+    let error = Daemon::smoke_output_validation_note(&schema, &json!(""), false).unwrap_err();
+    assert!(error.to_string().contains("smoke test failed"));
+    assert_eq!(
+        Daemon::smoke_output_validation_note(&schema, &json!("ok"), true).unwrap(),
+        None
+    );
 }
 
 #[cfg(test)]
@@ -21250,6 +21470,26 @@ mod backpressure_tests {
 mod internal_usage_tests {
     use super::*;
 
+    async fn daemon_with_mock_provider(
+        app: axum::Router,
+        mut cfg: Config,
+    ) -> (Arc<Daemon>, Config, std::path::PathBuf) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = std::env::temp_dir().join(format!("fl-bg-model-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        cfg.provider.base_url = base;
+        cfg.provider.max_retries = 0;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let cfg = daemon.config().unwrap();
+        (daemon, cfg, root)
+    }
+
     /// The daemon's own calls (here a compaction summary) are recorded
     /// with their purpose and serving provider, so usage views and the
     /// daily limit see them; calls outside `counted` are not (#806).
@@ -21442,6 +21682,998 @@ mod internal_usage_tests {
             (rows[1].0.as_str(), rows[1].1.as_str()),
             ("internal", "default")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn utility_fallback_does_not_retry_usage_accounting_failures() {
+        let main_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = main_calls.clone();
+        let error =
+            anyhow::anyhow!("store write failed").context(crate::provider::UsageAccountingFailure);
+        let result = with_utility_model_fallback(
+            "compaction",
+            Some("utility"),
+            "main",
+            async move { Err::<(), _>(error) },
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        assert!(result
+            .unwrap_err()
+            .is::<crate::provider::UsageAccountingFailure>());
+        assert_eq!(main_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn approval_summary_uses_utility_without_fallback_and_prices_the_served_model() {
+        use axum::{extract::Json as AxumJson, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let models = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = models.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(body["model"].as_str().unwrap().to_string());
+                    AxumJson(json!({
+                        "model": "approval-served",
+                        "choices": [{"message": {"content": "Reads the requested file."}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config
+            .provider
+            .aliases
+            .insert("utility-alias".into(), "utility".into());
+        config.provider.utility_model = Some("utility-alias".into());
+        config.provider.fallback_models = vec!["main".into()];
+        let price = |input, output| crate::config::ModelPrice {
+            input,
+            output,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: None,
+        };
+        config
+            .provider
+            .prices
+            .insert("main".into(), price(100.0, 200.0));
+        config
+            .provider
+            .prices
+            .insert("approval-served".into(), price(2.0, 4.0));
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let session_id = daemon
+            .with_store(|store| Ok(store.create_session(None)?.id))
+            .unwrap();
+        let info = ToolInfo {
+            id: "tool-id".into(),
+            name: "reader".into(),
+            title: String::new(),
+            tags: Vec::new(),
+            pinned: false,
+            disabled: false,
+            description: "Reads a file".into(),
+            retired: false,
+            current_version: 1,
+            capabilities: Vec::new(),
+            memory_mb: 16,
+            invocations: 0,
+            success_rate: None,
+            needs_attention: false,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            last_used_at: None,
+            recent: String::new(),
+            author: String::new(),
+        };
+        let version = ToolVersionInfo {
+            version: 1,
+            author: "test".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            capabilities: Vec::new(),
+            memory_mb: 16,
+            input_schema: "{}".into(),
+            output_schema: "{}".into(),
+            code: "function run() {}".into(),
+        };
+
+        let summary = daemon
+            .write_tool_summary(&cfg, &session_id, "", None, &info, &version)
+            .await
+            .unwrap();
+        assert_eq!(summary, "Reads the requested file.");
+        assert_eq!(*models.lock().unwrap(), ["utility"]);
+        let rows = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1.as_str(), rows[0].2.as_str()),
+            ("approval-summary", "default", "approval-served")
+        );
+        let actual_cost = cfg
+            .cost_of_known_physical("default", "approval-served", 12, 3, 0, 0, None, false)
+            .unwrap();
+        let requested_cost = cfg
+            .cost_of_known_physical("default", "main", 12, 3, 0, 0, None, false)
+            .unwrap();
+        let usage = daemon.usage_info(None, None, &cfg).unwrap();
+        assert_ne!(actual_cost, requested_cost);
+        assert_eq!(usage.cost, Some(actual_cost));
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn skill_distillation_falls_back_once_and_explicit_model_never_uses_utility() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let models = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = models.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    seen.lock().unwrap().push(model.clone());
+                    if model == "utility" || model == "task-specific" {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline model failure"})),
+                        )
+                            .into_response()
+                    } else {
+                        AxumJson(json!({
+                            "model": "skill-served-main",
+                            "choices": [{"message": {"content": "not a distilled skill"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config.provider.fallback_models = vec!["utility".into()];
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+
+        daemon
+            .distil_skill(&cfg, "", "", None, "task", &[], "completed", &[], None)
+            .await
+            .unwrap();
+        let mut explicit_cfg = cfg.clone();
+        explicit_cfg.skills.model = Some("task-specific".into());
+        assert!(daemon
+            .distil_skill(
+                &explicit_cfg,
+                "",
+                "",
+                None,
+                "task",
+                &[],
+                "completed",
+                &[],
+                None,
+            )
+            .await
+            .is_err());
+
+        let mut invalid_unused_cfg = cfg.clone();
+        invalid_unused_cfg.provider.model = "auto".into();
+        invalid_unused_cfg.provider.utility_model = Some("auto".into());
+        invalid_unused_cfg.provider.fallback_models.clear();
+        invalid_unused_cfg.provider.routing_models.clear();
+        invalid_unused_cfg.skills.model = Some("task-specific-lazy".into());
+        daemon
+            .distil_skill(
+                &invalid_unused_cfg,
+                "",
+                "",
+                None,
+                "task",
+                &[],
+                "completed",
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *models.lock().unwrap(),
+            ["utility", "main", "task-specific", "task-specific-lazy"]
+        );
+        let rows = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1.as_str(), rows[0].2.as_str()),
+            ("skill-distil", "default", "skill-served-main")
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_compaction_fallback_uses_one_pair_then_one_daemon_request() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let compact_calls = calls.clone();
+        let chat_calls = calls.clone();
+        let app = axum::Router::new()
+            .route(
+                "/compact",
+                axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                    let calls = compact_calls.clone();
+                    async move {
+                        calls.lock().unwrap().push((
+                            "compact".to_string(),
+                            body["model"].as_str().unwrap().to_string(),
+                        ));
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "server compaction unavailable"})),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/chat/completions",
+                axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                    let calls = chat_calls.clone();
+                    async move {
+                        calls.lock().unwrap().push((
+                            "chat".to_string(),
+                            body["model"].as_str().unwrap().to_string(),
+                        ));
+                        AxumJson(json!({
+                            "model": "server-fallback-served",
+                            "choices": [{"message": {"content": "summary"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                        }))
+                        .into_response()
+                    }
+                }),
+            );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config.provider.fallback_models = vec!["utility".into()];
+        config.compaction.server_side = true;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let last = store.append_message(&session_id, "user", "hello")?.seq;
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 100_000, last, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                ("compact".into(), "utility".into()),
+                ("compact".into(), "main".into()),
+                ("chat".into(), "main".into())
+            ]
+        );
+        let usage = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(usage.len(), 1, "{usage:?}");
+        assert_eq!(
+            (
+                usage[0].0.as_str(),
+                usage[0].1.as_str(),
+                usage[0].2.as_str()
+            ),
+            ("compaction", "default", "server-fallback-served")
+        );
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chunked_compaction_retries_each_failed_utility_request_once() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let models = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = models.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let first_part = body["messages"][1]["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("Part 1 of "));
+                    seen.lock().unwrap().push((model.clone(), first_part));
+                    if model == "utility-alias" || (model == "utility" && first_part) {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline model failure"})),
+                        )
+                            .into_response()
+                    } else {
+                        AxumJson(json!({
+                            "model": if model == "utility" { "chunk-served-utility" } else { "chunk-served-main" },
+                            "choices": [{"message": {"content": "summary"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config
+            .provider
+            .aliases
+            .insert("utility-alias".into(), "utility".into());
+        config.provider.utility_model = Some("utility-alias".into());
+        config.provider.fallback_models = vec!["utility-alias".into()];
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon
+            .provider(&cfg)
+            .await
+            .unwrap()
+            .resolved_dispatch("main");
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..4 {
+                    let text = format!("turn {index}: {}", "word ".repeat(2_000));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 1_000, last, None)
+            .await
+            .unwrap();
+        let models = models.lock().unwrap();
+        assert!(
+            models.len() >= 4,
+            "expected multiple chunks and a merge: {models:?}"
+        );
+        assert_eq!(models[0], ("utility".into(), true), "{models:?}");
+        assert_eq!(models[1], ("main".into(), true), "{models:?}");
+        assert!(
+            models[2..].iter().all(|(model, _)| model == "utility"),
+            "successful utility calls must not fall back: {models:?}"
+        );
+        assert_eq!(
+            models.iter().filter(|(model, _)| model == "main").count(),
+            1,
+            "one main request for the one failed utility request: {models:?}"
+        );
+        drop(models);
+        let usage = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(usage.len(), 2, "{usage:?}");
+        assert!(usage
+            .iter()
+            .all(|row| row.0 == "compaction" && row.1 == "default"));
+        let served_models: std::collections::HashSet<_> =
+            usage.iter().map(|row| row.2.as_str()).collect();
+        assert_eq!(
+            served_models,
+            ["chunk-served-main", "chunk-served-utility"]
+                .into_iter()
+                .collect()
+        );
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chunked_compaction_fits_utility_merge_and_main_fallback_windows() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let failed_utility = Arc::new(AtomicBool::new(false));
+        let failed = failed_utility.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                let failed = failed.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let user = body["messages"][1]["content"].as_str().unwrap_or_default();
+                    let first_part = user.contains("Part 1 of ");
+                    let merge = user.contains("Merge them into one");
+                    seen.lock().unwrap().push((
+                        model.clone(),
+                        prompt_tokens,
+                        merge,
+                        first_part,
+                    ));
+                    let context_limit = if model == "utility" { 4_096 } else { 8_192 };
+                    if prompt_tokens > context_limit {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt exceeds model context"})),
+                        )
+                            .into_response();
+                    }
+                    if model == "utility" && first_part && !failed.swap(true, Ordering::SeqCst) {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline model failure"})),
+                        )
+                            .into_response();
+                    }
+                    AxumJson(json!({
+                        "model": format!("{model}-served"),
+                        "choices": [{"message": {"content": "summary ".repeat(80)}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 160}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config
+            .provider
+            .model_context_tokens
+            .insert("utility".into(), 4_096);
+        config
+            .provider
+            .model_context_tokens
+            .insert("main".into(), 8_192);
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..80 {
+                    let text = format!("turn {index}: {}", "word ".repeat(1_000));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 8_192, last, None)
+            .await
+            .unwrap();
+
+        assert!(failed_utility.load(Ordering::SeqCst));
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .filter(|(model, _, merge, _)| model == "utility" && !merge)
+                .count()
+                > 20,
+            "expected multiple source chunks: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .filter(|(model, _, merge, _)| model == "utility" && *merge)
+                .count()
+                > 1,
+            "large merges should be grouped across requests: {requests:?}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(model, _, _, _)| model == "main")
+                .count(),
+            1,
+            "only the single failed utility request should use main: {requests:?}"
+        );
+        assert!(
+            requests.iter().all(|(model, tokens, _, _)| {
+                *tokens <= if model == "utility" { 4_096 } else { 8_192 }
+            }),
+            "a request exceeded its model context window: {requests:?}"
+        );
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compaction_merge_budgets_pair_each_models_context_with_its_ratio() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let merge = body["messages"][1]["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("Merge them into one"));
+                    seen.lock()
+                        .unwrap()
+                        .push((model.clone(), prompt_tokens, merge));
+                    let context_limit = if model == "utility" { 16_384 } else { 4_096 };
+                    if prompt_tokens > context_limit {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt exceeds model context"})),
+                        )
+                            .into_response();
+                    }
+                    AxumJson(json!({
+                        "choices": [{"message": {"content": "fact ".repeat(310)}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 310}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config
+            .provider
+            .model_context_tokens
+            .insert("main".into(), 4_096);
+        config
+            .provider
+            .model_context_tokens
+            .insert("utility".into(), 16_384);
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let key = crate::tokens::provider_key("default", &cfg.provider);
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                for _ in 0..30 {
+                    store.observe_prompt_tokens(&key, "utility", 100, 400)?;
+                }
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..80 {
+                    let text = format!("turn {index}: {}", "word ".repeat(1_000));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 4_096, last, None)
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.iter().any(|(_, _, merge)| *merge),
+            "expected merge requests: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|(model, tokens, _)| { model == "utility" && *tokens <= 16_384 }),
+            "requests should fit their model and preserve utility-first routing: {requests:?}"
+        );
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chunked_compaction_bounds_long_summaries_to_small_model_window() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let max_output = body["max_tokens"].as_u64().unwrap_or_default() as usize;
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let user = body["messages"][1]["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let merge = user.contains("Merge them into one");
+                    if prompt_tokens + max_output > 2_048 {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt and output exceed model context"})),
+                        )
+                            .into_response();
+                    }
+                    let output_words = if max_output == 0 {
+                        600
+                    } else {
+                        (max_output / 2).min(600).max(1)
+                    };
+                    seen.lock().unwrap().push((
+                        model.clone(),
+                        prompt_tokens,
+                        max_output,
+                        output_words,
+                        merge,
+                        user,
+                    ));
+                    AxumJson(json!({
+                        "choices": [{"message": {"content": "fact ".repeat(output_words)}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": output_words}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config
+            .provider
+            .model_context_tokens
+            .insert("main".into(), 2_048);
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..12 {
+                    let text = format!("source_marker_{index} {}", "fact ".repeat(1_000));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 2_048, last, None)
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert!(requests.len() < 100, "merging must make bounded progress");
+        assert!(requests.iter().any(|(_, _, _, _, merge, _)| *merge));
+        assert!(requests
+            .iter()
+            .all(|(model, prompt, max_output, output_words, _, _)| {
+                model == "main"
+                    && *max_output > 0
+                    && *output_words <= *max_output
+                    && prompt + max_output <= 2_048
+            }));
+        for index in 0..12 {
+            let marker = format!("source_marker_{index}");
+            assert!(
+                requests
+                    .iter()
+                    .any(|(_, _, _, _, merge, user)| !merge && user.contains(&marker)),
+                "source content {marker} was not sent"
+            );
+        }
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_compaction_override_chunks_for_its_fallback_window() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let max_output = body["max_tokens"].as_u64().unwrap_or_default() as usize;
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let context_limit = if model == "small" { 2_048 } else { 8_192 };
+                    seen.lock()
+                        .unwrap()
+                        .push((model.clone(), prompt_tokens, max_output));
+                    if prompt_tokens + max_output > context_limit {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt and output exceed model context"})),
+                        )
+                            .into_response();
+                    }
+                    if model == "large" {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline primary model failure"})),
+                        )
+                            .into_response();
+                    }
+                    AxumJson(json!({
+                        "choices": [{"message": {"content": "short summary"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 2}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.fallback_models = vec!["small".into()];
+        config.provider.max_retries = 0;
+        config
+            .provider
+            .model_context_tokens
+            .insert("large".into(), 8_192);
+        config
+            .provider
+            .model_context_tokens
+            .insert("small".into(), 2_048);
+        config.compaction.model = Some("large".into());
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..4 {
+                    let text = format!("fallback_marker_{index} {}", "fact ".repeat(800));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 8_192, last, None)
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.len() >= 4,
+            "input should be split for the small fallback: {requests:?}"
+        );
+        assert_eq!(requests[0].0, "large", "keep the configured dispatch order");
+        assert_eq!(
+            requests[1].0, "small",
+            "keep the provider fallback behavior"
+        );
+        assert!(requests.iter().any(|(model, _, _)| model == "small"));
+        assert!(requests.iter().all(|(model, prompt, output)| {
+            prompt + output <= if model == "small" { 2_048 } else { 8_192 }
+        }));
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compaction_falls_back_once_and_records_the_provider_reported_model() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let models = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = models.clone();
+        let fail_main = Arc::new(AtomicBool::new(true));
+        let main_fails = fail_main.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                let main_fails = main_fails.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    seen.lock().unwrap().push(model.clone());
+                    if model == "utility" || main_fails.load(Ordering::SeqCst) {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline model failure"})),
+                        )
+                            .into_response()
+                    } else {
+                        AxumJson(json!({
+                            "model": "served-main",
+                            "choices": [{
+                                "message": {"content": "summary"},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = std::env::temp_dir().join(format!("fl-cmp-utility-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let mut config = Config::default();
+        config.provider.base_url = base;
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config.provider.max_retries = 0;
+        config.provider.fallback_models = vec!["utility".into()];
+        let price = |input, output| crate::config::ModelPrice {
+            input,
+            output,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: None,
+        };
+        config
+            .provider
+            .prices
+            .insert("main".into(), price(100.0, 200.0));
+        config
+            .provider
+            .prices
+            .insert("served-main".into(), price(2.0, 4.0));
+        config.compaction.server_side = false;
+        config.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let cfg = daemon.config().unwrap();
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let last = store.append_message(&session_id, "user", "hello")?.seq;
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        let error = daemon
+            .compact(&provider, &cfg, &session_id, "main", 100_000, last, None)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("main-model fallback"));
+        assert_eq!(*models.lock().unwrap(), ["utility", "main"]);
+
+        fail_main.store(false, Ordering::SeqCst);
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 100_000, last, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *models.lock().unwrap(),
+            ["utility", "main", "utility", "main"]
+        );
+        let by_model = daemon
+            .with_reader(|store| store.usage_by_model(None))
+            .unwrap();
+        assert!(by_model.contains_key("served-main"), "{by_model:?}");
+        assert!(!by_model.contains_key("main"), "{by_model:?}");
+        let usage = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(usage.len(), 1, "{usage:?}");
+        assert_eq!(
+            (
+                usage[0].0.as_str(),
+                usage[0].1.as_str(),
+                usage[0].2.as_str()
+            ),
+            ("compaction", "default", "served-main")
+        );
+        let served_cost = cfg
+            .cost_of_known_physical("default", "served-main", 12, 3, 0, 0, None, false)
+            .unwrap();
+        let requested_cost = cfg
+            .cost_of_known_physical("default", "main", 12, 3, 0, 0, None, false)
+            .unwrap();
+        let usage_info = daemon.usage_info(None, None, &cfg).unwrap();
+        assert_ne!(served_cost, requested_cost);
+        assert_eq!(usage_info.cost, Some(served_cost));
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 
@@ -21874,42 +23106,123 @@ fn compaction_text<'a>(msgs: impl Iterator<Item = &'a formless_protocol::Message
 
 /// Summarise `input`, in pieces when it is bigger than half the context
 /// the summary is made in, then merge the pieces' summaries (#619).
+#[derive(Clone)]
+struct SummaryModelBudget {
+    model: String,
+    context_tokens: usize,
+    ratio: f64,
+}
+
 async fn summarize_in_chunks(
     provider: &Provider,
     input: &str,
     model: &str,
-    context_tokens: u32,
+    utility_model: Option<&str>,
+    main_model: &str,
+    budgets: &[SummaryModelBudget],
     session_id: &str,
     run_id: &str,
-    ratio: f64,
 ) -> Result<String> {
-    let budget = (context_tokens as usize / 2).max(1000);
-    let estimate = |text: &str| crate::tokens::calibrated(crate::tokens::text(text), ratio);
-    if estimate(input) <= budget {
+    let compact_provider = provider.resolved_dispatch(model);
+    let main_provider = provider.resolved_dispatch(main_model);
+    let max_output_tokens = budgets
+        .iter()
+        .map(|budget| ((budget.context_tokens as f64 / (8.0 * budget.ratio)).floor() as u64).max(1))
+        .min()
+        .unwrap_or(1);
+    let estimate_request = |text: &str, budget: &SummaryModelBudget| {
+        let messages = [
+            json!({
+                "role": "system",
+                "content": crate::provider::summarize_prompt(Some(max_output_tokens))
+            }),
+            json!({
+                "role": "user",
+                "content": crate::provenance::frame("conversation_history", &[], text)
+            }),
+        ];
+        crate::tokens::calibrated(
+            provider.prompt_tokens(&messages, &[], &budget.model),
+            budget.ratio,
+        )
+    };
+    let fallback_enabled = utility_model.is_some_and(|utility| utility != main_model);
+    let request_fits = |text: &str| {
+        budgets.iter().all(|budget| {
+            estimate_request(text, budget).saturating_add(max_output_tokens as usize)
+                <= budget.context_tokens
+        })
+    };
+    if request_fits(input) {
         return counted(
             "compaction",
             session_id,
             run_id,
-            provider.summarize(input, model),
+            with_utility_model_fallback(
+                "compaction",
+                utility_model,
+                main_model,
+                compact_provider.summarize_with_output_limit(input, model, max_output_tokens),
+                main_provider.summarize_with_output_limit(input, main_model, max_output_tokens),
+            ),
         )
         .await;
     }
+
+    let worst_part_header = format!(
+        "Part {} of {} of the conversation, in order:\n",
+        usize::MAX,
+        usize::MAX
+    );
+    let part_fits = |text: &str| request_fits(&format!("{worst_part_header}{text}"));
     let mut chunks: Vec<String> = vec![String::new()];
     for line in input.lines() {
-        let last = chunks.last_mut().expect("one chunk");
-        if !last.is_empty() && estimate(last) + estimate(line) > budget {
+        let last = chunks.last().expect("one chunk");
+        let candidate = if last.is_empty() {
+            line.to_string()
+        } else {
+            format!("{last}\n{line}")
+        };
+        if part_fits(&candidate) {
+            *chunks.last_mut().expect("one chunk") = candidate;
+            continue;
+        }
+        if !last.is_empty() {
             chunks.push(String::new());
         }
-        let last = chunks.last_mut().expect("one chunk");
-        if !last.is_empty() {
-            last.push('\n');
+        if part_fits(line) {
+            *chunks.last_mut().expect("one chunk") = line.to_string();
+            continue;
         }
-        // A single line longer than the budget is cut to it.
-        let room = ((budget as f64
-            / ratio.clamp(crate::tokens::MIN_RATIO, crate::tokens::MAX_RATIO))
-        .floor() as usize)
-            .saturating_mul(4);
-        last.push_str(&line.chars().take(room).collect::<String>());
+        let chars: Vec<char> = line.chars().collect();
+        let mut start = 0;
+        while start < chars.len() {
+            let mut low = start + 1;
+            let mut high = chars.len() + 1;
+            while low < high {
+                let middle = (low + high) / 2;
+                let candidate = chars[start..middle].iter().collect::<String>();
+                if part_fits(&candidate) {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            let end = low.saturating_sub(1);
+            if end == start {
+                bail!("the compaction model context window is too small for its summary prompt");
+            }
+            let segment = chars[start..end].iter().collect::<String>();
+            chunks.last_mut().expect("one chunk").push_str(&segment);
+            start = end;
+            if start < chars.len() {
+                chunks.push(String::new());
+            }
+        }
+    }
+    chunks.retain(|chunk| !chunk.is_empty());
+    if chunks.is_empty() {
+        bail!("the compaction model context window is too small for its summary prompt");
     }
     let mut parts = Vec::with_capacity(chunks.len());
     for (i, chunk) in chunks.iter().enumerate() {
@@ -21923,26 +23236,90 @@ async fn summarize_in_chunks(
                 "compaction",
                 session_id,
                 run_id,
-                provider.summarize(&framed, model),
+                with_utility_model_fallback(
+                    "compaction",
+                    utility_model,
+                    main_model,
+                    compact_provider.summarize_with_output_limit(&framed, model, max_output_tokens),
+                    main_provider.summarize_with_output_limit(
+                        &framed,
+                        main_model,
+                        max_output_tokens,
+                    ),
+                ),
             )
             .await?,
         );
     }
-    let merged = format!(
-        "Summaries of consecutive parts of one conversation, in order. Merge them into one:\n\n{}",
-        parts
-            .iter()
-            .map(|part| crate::provenance::frame("conversation_summary", &[], part))
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    );
-    counted(
-        "compaction",
-        session_id,
-        run_id,
-        provider.summarize(&merged, model),
-    )
-    .await
+    let merge_input = |parts: &[String]| {
+        format!(
+            "Summaries of consecutive parts of one conversation, in order. Merge them into one:\n\n{}",
+            parts
+                .iter()
+                .map(|part| crate::provenance::frame("conversation_summary", &[], part))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        )
+    };
+    let merge_fits = |parts: &[String]| request_fits(&merge_input(parts));
+    let mut summaries = parts;
+    while summaries.len() > 1 {
+        let mut groups = Vec::<Vec<String>>::new();
+        let mut group = Vec::<String>::new();
+        for summary in summaries {
+            group.push(summary);
+            if !merge_fits(&group) {
+                let last = group.pop().expect("one summary");
+                if group.is_empty() {
+                    bail!("a compaction summary exceeds the selected model context window");
+                }
+                groups.push(std::mem::take(&mut group));
+                group.push(last);
+                if !merge_fits(&group) {
+                    bail!("a compaction summary exceeds the selected model context window");
+                }
+            }
+        }
+        if !group.is_empty() {
+            groups.push(group);
+        }
+        if !groups.iter().any(|group| group.len() > 1) {
+            bail!("compaction summaries cannot fit together in the selected model context window");
+        }
+        let mut next = Vec::with_capacity(groups.len());
+        for group in groups {
+            if group.len() == 1 {
+                next.push(group.into_iter().next().expect("one summary"));
+                continue;
+            }
+            let merged = merge_input(&group);
+            next.push(
+                counted(
+                    "compaction",
+                    session_id,
+                    run_id,
+                    with_utility_model_fallback(
+                        "compaction",
+                        utility_model,
+                        main_model,
+                        compact_provider.summarize_with_output_limit(
+                            &merged,
+                            model,
+                            max_output_tokens,
+                        ),
+                        main_provider.summarize_with_output_limit(
+                            &merged,
+                            main_model,
+                            max_output_tokens,
+                        ),
+                    ),
+                )
+                .await?,
+            );
+        }
+        summaries = next;
+    }
+    Ok(summaries.pop().unwrap_or_default())
 }
 
 #[cfg(test)]
