@@ -10940,6 +10940,10 @@ mod tests {
 
     #[test]
     fn profile_clone_copies_tools_and_sessions_and_rekeys_only_stored_credentials() {
+        isolated_maintenance_assertions("clone");
+    }
+
+    fn profile_clone_assertions() {
         install_profile_test_keyring();
         let (_fixture, base) = MaintenanceFixture::new();
         let suffix = std::process::id().to_string();
@@ -11015,6 +11019,10 @@ mod tests {
 
     #[test]
     fn profile_rename_refuses_owned_profiles_and_rekeys_stored_secrets() {
+        isolated_maintenance_assertions("rename");
+    }
+
+    fn profile_rename_assertions() {
         install_profile_test_keyring();
         let (_fixture, base) = MaintenanceFixture::new();
         let suffix = std::process::id().to_string();
@@ -11491,7 +11499,7 @@ mod tests {
     fn isolated_maintenance_assertions(mode: &str) {
         assert!(matches!(
             mode,
-            "failure" | "inventory" | "release" | "refusal"
+            "clone" | "failure" | "inventory" | "release" | "refusal" | "rename"
         ));
         let mut child = IsolatedMaintenanceProcess(
             std::process::Command::new(std::env::current_exe().unwrap())
@@ -11540,10 +11548,12 @@ mod tests {
     #[ignore = "private subprocess fixture for immediate maintenance lock assertions"]
     fn maintenance_isolation_child_fixture() {
         match std::env::var("FORMLESS_TEST_MAINTENANCE_ISOLATION").as_deref() {
+            Ok("clone") => profile_clone_assertions(),
             Ok("failure") => uninstall_failure_assertions(),
             Ok("inventory") => uninstall_inventory_change_assertions(),
             Ok("release") => maintenance_release_assertions(),
             Ok("refusal") => maintenance_refusal_assertions(),
+            Ok("rename") => profile_rename_assertions(),
             _ => panic!("invoke only through the isolated maintenance parent tests"),
         }
     }
