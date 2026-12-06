@@ -2298,18 +2298,23 @@ pub(crate) fn sync_registry_filter(
                 continue;
             }
         }
-        let mut matching = enabled_tools
+        let mut live_matches = enabled_tools
             .iter()
             .filter(|tool| registry_key(&tool.name) == key);
-        if let Some(tool) = matching.clone().rfind(|tool| previous.contains(&tool.name)) {
-            sync_registry_tool(store, &registry_name(server, &tool.name), tool, &caps)?;
-        } else if let Some((info, version)) = existing {
-            let owner_disabled = server_tool_name(&version.code)
-                .is_some_and(|owner| current.iter().any(|name| name == owner));
-            if !info.retired && owner_disabled {
-                if let Some(tool) = matching.next_back() {
-                    sync_registry_tool(store, &registry_name(server, &tool.name), tool, &caps)?;
-                } else {
+        let active = existing.filter(|(info, _)| !info.retired);
+        // An explicit enable can restore an inactive key; the last live match wins
+        // just as in a full sync.
+        if active.is_some()
+            || live_matches
+                .clone()
+                .any(|tool| previous.contains(&tool.name))
+        {
+            if let Some(tool) = live_matches.next_back() {
+                sync_registry_tool(store, &registry_name(server, &tool.name), tool, &caps)?;
+            } else if let Some((info, version)) = active {
+                if server_tool_name(&version.code)
+                    .is_some_and(|owner| current.iter().any(|name| name == owner))
+                {
                     store.set_tool_retired(&info.id, true)?;
                 }
             }

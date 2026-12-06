@@ -447,6 +447,37 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         crate::mcp::registry_name("private-server", "zz.hidden"),
         search_only_name
     );
+    for enabled in [false, true] {
+        daemon
+            .with_config_edit(|cfg| {
+                let disabled = &mut cfg
+                    .mcp
+                    .servers
+                    .get_mut("private-server")
+                    .unwrap()
+                    .disabled_tools;
+                if enabled {
+                    disabled.retain(|tool| tool != "zz.hidden");
+                } else {
+                    disabled.push("zz.hidden".into());
+                }
+                Ok(true)
+            })
+            .unwrap();
+        daemon
+            .handle(Request::ListMcpTools {
+                name: "private-server".into(),
+            })
+            .await
+            .unwrap();
+        let (_, version) = daemon
+            .with_store(|st| Ok(st.get_tool_by_name(&search_only_name)?.unwrap()))
+            .unwrap();
+        assert_eq!(
+            crate::mcp::server_tool_name(&version.code),
+            Some("zz_hidden")
+        );
+    }
     fail_list.store(true, Relaxed);
     let failed_disable = daemon
         .handle(Request::SetMcpToolEnabled {
@@ -480,7 +511,7 @@ async fn private_http_mcp_listing_costs_and_deferred_savings_match_registry() {
         crate::mcp::server_tool_name(&version.code),
         Some("zz.hidden")
     );
-    *remote_name.locked() = "zz_hidden".into();
+    *remote_name.locked() = "count".into();
     fail_list.store(true, Relaxed);
     let saved_enable = daemon
         .handle(Request::SetMcpToolEnabled {
