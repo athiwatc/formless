@@ -133,7 +133,7 @@ test('push refusals settle only the matching operation and leave the socket open
   b.control({relay:'push_refused',operation:'unsubscribe',reason:'busy',id},'C'.repeat(22));
   await until(()=>b.sent.some(frame=>frame.relay==='ack_control'&&frame.receipt==='C'.repeat(22)));
   assert.deepEqual(registration,[
-    {socket:b.ws,outcome:'The relay has reached its notification device limit.'},
+    {socket:b.ws,outcome:"The relay has reached its 10-device notification limit. This subscription wasn't added, and no other device was removed. If this browser just rotated its subscription, the previous subscription could not be identified for safe replacement. Turn off notifications on an unused device, then retry."},
     {socket:b.ws,outcome:"The relay refused this browser's notification subscription because it is invalid."},
   ]);
   assert.deepEqual(removal,[{socket:b.ws,id,confirmed:false}]);
