@@ -2073,9 +2073,10 @@ pub struct RunSummary {
     pub paused: f64,
     pub edited: f64,
     pub corrected: f64,
-    /// Shares of finished Runs the user rated 👍 / 👎.
+    /// Non-additive share of finished Runs the user rated 👍.
     #[serde(default)]
     pub rated_good: f64,
+    /// Share of finished Runs whose outcome is `rated_bad` (👎).
     #[serde(default)]
     pub rated_bad: f64,
     pub avg_steps: f64,
@@ -3113,7 +3114,8 @@ pub enum Request {
     },
     /// The user's verdict on a Run's answer (👍/👎, SPEC §8.7): `rating`
     /// "good", "bad" or "" to clear; `run_id` defaults to the Session's
-    /// latest finished Run.
+    /// latest finished Run, except a newer unfinished Run with an existing
+    /// legacy rating is selected rather than targeting an older finished Run.
     RateRun {
         session_id: String,
         #[serde(default)]

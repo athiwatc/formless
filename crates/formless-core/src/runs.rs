@@ -125,7 +125,7 @@ pub fn summarize(runs: &[RunMetricsInfo]) -> RunSummary {
 /// One line for the optimiser's proposal signals and the Metrics title.
 pub fn summary_line(s: &RunSummary) -> String {
     format!(
-        "Runs: {} · {:.0}% completed · {:.0}% interrupted · {:.0}% paused · {:.0}% edited · {:.0}% corrected · {:.0}% 👍 · {:.0}% 👎 · {:.1} steps · {:.1} tool calls · {:.0} tokens avg",
+        "Runs: {} · {:.0}% completed · {:.0}% interrupted · {:.0}% paused · {:.0}% edited · {:.0}% corrected · {:.0}% 👍 rating (non-additive) · {:.0}% 👎 · {:.1} steps · {:.1} tool calls · {:.0} tokens avg",
         s.runs,
         s.completed * 100.0,
         s.interrupted * 100.0,
