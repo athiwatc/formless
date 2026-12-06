@@ -39,7 +39,7 @@ async fn tool_preview_covers_transitive_calls_sessions_invocations_and_store_wit
     let b = tool(
         &store,
         "b",
-        "function run() { tools.call('a', {}); return store.get('k', {ns: 'team'}); }",
+        r#"function run() { tools.call('a', {}); return store.get('k', {"ns": "team"}); }"#,
     );
     tool(
         &store,
@@ -47,6 +47,9 @@ async fn tool_preview_covers_transitive_calls_sessions_invocations_and_store_wit
         "function run() { return tools.call('b', {}); }",
     );
     let listed = store.create_session(Some("listed fixture".into())).unwrap();
+    let invoked = store
+        .create_session(Some("invoked only fixture".into()))
+        .unwrap();
     let global_pin = store
         .create_session(Some("global pin fixture".into()))
         .unwrap();
@@ -70,7 +73,7 @@ async fn tool_preview_covers_transitive_calls_sessions_invocations_and_store_wit
         .unwrap();
 
     let parent = store
-        .start_invocation(&b.id, 1, Some(&listed.id), None, None, "{}")
+        .start_invocation(&b.id, 1, Some(&invoked.id), None, None, "{}")
         .unwrap();
     store
         .start_invocation(&a.id, 1, Some(&listed.id), None, Some(&parent), "{}")
@@ -116,6 +119,13 @@ async fn tool_preview_covers_transitive_calls_sessions_invocations_and_store_wit
     );
 
     let sessions = result["sessions"].as_array().unwrap();
+    assert_eq!(
+        sessions
+            .iter()
+            .find(|entry| entry["id"] == invoked.id)
+            .unwrap()["listed_tools"],
+        serde_json::json!(["b"])
+    );
     let listed_impact = sessions
         .iter()
         .find(|session| session["id"] == listed.id)
@@ -237,6 +247,24 @@ async fn module_preview_finds_historical_tool_versions_and_is_read_only() {
     let (module, _) = store
         .create_module_version("text_utils", "fixture", "module.exports = {};", "fixture")
         .unwrap();
+    store
+        .create_module_version(
+            "wrapper",
+            "fixture wrapper",
+            "module.exports = requireModule('text_utils');",
+            "fixture",
+        )
+        .unwrap();
+    tool(
+        &store,
+        "wrapper_user",
+        "function run() { return requireModule('wrapper'); }",
+    );
+    tool(
+        &store,
+        "wrapper_caller",
+        "function run() { return tools.call('wrapper_user', {}); }",
+    );
     let user = tool(
         &store,
         "module_user",
@@ -272,6 +300,10 @@ async fn module_preview_finds_historical_tool_versions_and_is_read_only() {
             .unwrap();
         assert_eq!(result["dependents"][0]["name"], "module_user");
         assert_eq!(result["dependents"][0]["versions"], serde_json::json!([1]));
+        assert_eq!(
+            result["dependents"][1]["paths"][0],
+            serde_json::json!(["wrapper_caller", "wrapper_user", "wrapper", "text_utils"])
+        );
         assert_eq!(result["sessions"][0]["id"], session.id);
         assert_eq!(
             store.find_module(&module.id).unwrap().unwrap().name,

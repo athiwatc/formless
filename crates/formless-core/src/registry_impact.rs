@@ -14,148 +14,202 @@ pub(crate) fn preview(
     target: RegistryImpactTarget,
     action: RegistryImpactAction,
 ) -> Result<RegistryImpactPreview> {
-    let (name, mut dependents, affected_tools) = match target {
+    let active = store.current_tools()?;
+    let current_versions = active
+        .iter()
+        .map(|(tool, version)| (tool.id.as_str(), version.version))
+        .collect::<HashMap<_, _>>();
+    let mut target_tool = None;
+    let mut dependents: BTreeMap<String, RegistryImpactDependency> = BTreeMap::new();
+    let mut queue = VecDeque::new();
+    let name = match target {
         RegistryImpactTarget::Tool => {
             let tool = store.tool_info(id)?.context("tool not found")?;
-            let active = store.current_tools()?;
-            let active_by_name = active
-                .iter()
-                .map(|(tool, _)| (tool.name.to_lowercase(), tool.id.clone()))
-                .collect::<HashMap<_, _>>();
-            let active_by_id = active
-                .iter()
-                .map(|(tool, version)| (tool.id.clone(), (tool, version)))
-                .collect::<HashMap<_, _>>();
-            let mut edges: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-            for (caller, version) in &active {
-                for called in crate::tools::code_dependencies(&version.code).0 {
-                    if let Some(called_id) =
-                        active_by_name.get(&called.to_lowercase()).or_else(|| {
-                            (called.to_lowercase() == tool.name.to_lowercase()).then_some(&tool.id)
-                        })
-                    {
-                        if caller.id != *called_id {
-                            edges
-                                .entry((caller.id.clone(), called_id.clone()))
-                                .or_default()
-                                .insert("code_reference".into());
-                        }
-                    }
-                }
-            }
-            for (caller, caller_version, called) in store.lifecycle_nested_invocation_edges()? {
-                if caller != called
-                    && active_by_id
-                        .get(&caller)
-                        .is_some_and(|(_, version)| version.version == caller_version)
-                    && (called == tool.id || active_by_id.contains_key(&called))
-                {
-                    edges
-                        .entry((caller, called))
-                        .or_default()
-                        .insert("recorded_invocation".into());
-                }
-            }
-
-            let mut reverse_edges: BTreeMap<String, Vec<(String, BTreeSet<String>)>> =
-                BTreeMap::new();
-            for ((caller_id, called_id), causes) in edges {
-                reverse_edges
-                    .entry(called_id)
-                    .or_default()
-                    .push((caller_id, causes));
-            }
-            for callers in reverse_edges.values_mut() {
-                callers.sort_by(|(left_id, _), (right_id, _)| {
-                    let left = &active_by_id[left_id].0.name;
-                    let right = &active_by_id[right_id].0.name;
-                    left.to_lowercase()
-                        .cmp(&right.to_lowercase())
-                        .then_with(|| left.cmp(right))
-                        .then_with(|| left_id.cmp(right_id))
-                });
-            }
-
-            let mut dependents: BTreeMap<String, RegistryImpactDependency> = BTreeMap::new();
-            let mut queue = VecDeque::from([(
+            queue.push_back((
                 tool.id.clone(),
                 vec![tool.name.clone()],
                 Vec::<Vec<String>>::new(),
-            )]);
-            let mut visited = HashSet::from([tool.id.clone()]);
-            while let Some((called_id, path_to_target, provenance_to_target)) = queue.pop_front() {
-                for (caller_id, causes) in reverse_edges.get(&called_id).into_iter().flatten() {
-                    if visited.contains(caller_id) {
-                        continue;
-                    }
-                    let Some((caller, version)) = active_by_id.get(caller_id) else {
-                        continue;
-                    };
-                    let mut path = Vec::with_capacity(path_to_target.len() + 1);
-                    path.push(caller.name.clone());
-                    path.extend(path_to_target.iter().cloned());
-                    let mut path_provenance = Vec::with_capacity(path.len() - 1);
-                    path_provenance.push(causes.iter().cloned().collect::<Vec<_>>());
-                    path_provenance.extend(provenance_to_target.iter().cloned());
-                    let derived_from = path_provenance
-                        .iter()
-                        .flatten()
-                        .cloned()
-                        .collect::<BTreeSet<_>>()
-                        .into_iter()
-                        .collect();
-                    dependents.insert(
-                        caller_id.clone(),
-                        RegistryImpactDependency {
-                            id: caller_id.clone(),
-                            name: caller.name.clone(),
-                            versions: vec![version.version],
-                            paths: vec![path.clone()],
-                            path_provenance: vec![path_provenance.clone()],
-                            derived_from,
-                        },
-                    );
-                    visited.insert(caller_id.clone());
-                    queue.push_back((caller_id.clone(), path, path_provenance));
-                }
-            }
-            let affected = std::iter::once((tool.id.clone(), tool.name.clone()))
-                .chain(
-                    dependents
-                        .values()
-                        .map(|dependent| (dependent.id.clone(), dependent.name.clone())),
-                )
-                .collect();
-            (tool.name, dependents.into_values().collect(), affected)
+            ));
+            let name = tool.name.clone();
+            target_tool = Some(tool);
+            name
         }
         RegistryImpactTarget::Module => {
             let module = store.find_module(id)?.context("module not found")?;
-            let mut by_tool: BTreeMap<String, RegistryImpactDependency> = BTreeMap::new();
-            for (tool_id, tool_name, version, _, _) in
-                store.lifecycle_module_dependency_versions(&module.name)?
-            {
-                let dependent =
-                    by_tool
-                        .entry(tool_id.clone())
-                        .or_insert_with(|| RegistryImpactDependency {
-                            id: tool_id,
-                            name: tool_name.clone(),
-                            versions: Vec::new(),
-                            paths: vec![vec![tool_name, module.name.clone()]],
-                            path_provenance: vec![vec![vec!["code_reference".into()]]],
-                            derived_from: vec!["code_reference".into()],
-                        });
-                dependent.versions.push(version);
+            let mut reverse_modules: BTreeMap<String, Vec<String>> = BTreeMap::new();
+            for (name, code) in store.list_module_code()? {
+                for required in crate::tools::code_dependencies(&code).1 {
+                    reverse_modules
+                        .entry(required.to_lowercase())
+                        .or_default()
+                        .push(name.clone());
+                }
             }
-            let affected = by_tool
-                .values()
-                .map(|dependent| (dependent.id.clone(), dependent.name.clone()))
-                .collect::<Vec<_>>();
-            let dependents: Vec<_> = by_tool.into_values().collect();
-            (module.name, dependents, affected)
+            let mut module_paths = VecDeque::from([vec![module.name.clone()]]);
+            let mut visited_modules = HashSet::from([module.name.to_lowercase()]);
+            while let Some(path) = module_paths.pop_front() {
+                for (tool_id, tool_name, version, _, _) in
+                    store.lifecycle_module_dependency_versions(&path[0])?
+                {
+                    let mut tool_path = vec![tool_name.clone()];
+                    tool_path.extend(path.iter().cloned());
+                    let provenance = vec![vec!["code_reference".into()]; path.len()];
+                    let dependent = dependents.entry(tool_id.clone()).or_insert_with(|| {
+                        RegistryImpactDependency {
+                            id: tool_id.clone(),
+                            name: tool_name,
+                            versions: Vec::new(),
+                            paths: Vec::new(),
+                            path_provenance: Vec::new(),
+                            derived_from: vec!["code_reference".into()],
+                        }
+                    });
+                    dependent.versions.push(version);
+                    if !dependent.paths.contains(&tool_path) {
+                        dependent.paths.push(tool_path.clone());
+                        dependent.path_provenance.push(provenance.clone());
+                    }
+                    if current_versions.get(tool_id.as_str()) == Some(&version)
+                        && !queue.iter().any(|(id, _, _)| id == &tool_id)
+                    {
+                        queue.push_back((tool_id, tool_path, provenance));
+                    }
+                }
+                for name in reverse_modules
+                    .get(&path[0].to_lowercase())
+                    .into_iter()
+                    .flatten()
+                {
+                    if visited_modules.insert(name.to_lowercase()) {
+                        let mut next = vec![name.clone()];
+                        next.extend(path.iter().cloned());
+                        module_paths.push_back(next);
+                    }
+                }
+            }
+            module.name
         }
     };
 
+    let active_by_name = active
+        .iter()
+        .map(|(tool, _)| (tool.name.to_lowercase(), tool.id.clone()))
+        .collect::<HashMap<_, _>>();
+    let active_by_id = active
+        .iter()
+        .map(|(tool, version)| (tool.id.clone(), (tool, version)))
+        .collect::<HashMap<_, _>>();
+    let mut edges: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
+    for (caller, version) in &active {
+        for called in crate::tools::code_dependencies(&version.code).0 {
+            if let Some(called_id) = active_by_name.get(&called.to_lowercase()).or_else(|| {
+                target_tool
+                    .as_ref()
+                    .filter(|tool| called.eq_ignore_ascii_case(&tool.name))
+                    .map(|tool| &tool.id)
+            }) {
+                if caller.id != *called_id {
+                    edges
+                        .entry((caller.id.clone(), called_id.clone()))
+                        .or_default()
+                        .insert("code_reference".into());
+                }
+            }
+        }
+    }
+    for (caller, caller_version, called) in store.lifecycle_nested_invocation_edges()? {
+        if caller != called
+            && active_by_id
+                .get(&caller)
+                .is_some_and(|(_, version)| version.version == caller_version)
+            && (target_tool.as_ref().is_some_and(|tool| called == tool.id)
+                || active_by_id.contains_key(&called))
+        {
+            edges
+                .entry((caller, called))
+                .or_default()
+                .insert("recorded_invocation".into());
+        }
+    }
+
+    let mut reverse_edges: BTreeMap<String, Vec<(String, BTreeSet<String>)>> = BTreeMap::new();
+    for ((caller_id, called_id), causes) in edges {
+        reverse_edges
+            .entry(called_id)
+            .or_default()
+            .push((caller_id, causes));
+    }
+    for callers in reverse_edges.values_mut() {
+        callers.sort_by(|(left_id, _), (right_id, _)| {
+            let left = &active_by_id[left_id].0.name;
+            let right = &active_by_id[right_id].0.name;
+            left.to_lowercase()
+                .cmp(&right.to_lowercase())
+                .then_with(|| left.cmp(right))
+                .then_with(|| left_id.cmp(right_id))
+        });
+    }
+
+    let mut visited = queue
+        .iter()
+        .map(|(id, _, _)| id.clone())
+        .collect::<HashSet<_>>();
+    while let Some((called_id, path_to_target, provenance_to_target)) = queue.pop_front() {
+        for (caller_id, causes) in reverse_edges.get(&called_id).into_iter().flatten() {
+            if visited.contains(caller_id) {
+                continue;
+            }
+            let Some((caller, version)) = active_by_id.get(caller_id) else {
+                continue;
+            };
+            let mut path = Vec::with_capacity(path_to_target.len() + 1);
+            path.push(caller.name.clone());
+            path.extend(path_to_target.iter().cloned());
+            let mut path_provenance = Vec::with_capacity(path.len() - 1);
+            path_provenance.push(causes.iter().cloned().collect::<Vec<_>>());
+            path_provenance.extend(provenance_to_target.iter().cloned());
+            let derived_from: Vec<String> = path_provenance
+                .iter()
+                .flatten()
+                .cloned()
+                .collect::<BTreeSet<_>>()
+                .into_iter()
+                .collect();
+            let dependent =
+                dependents
+                    .entry(caller_id.clone())
+                    .or_insert_with(|| RegistryImpactDependency {
+                        id: caller_id.clone(),
+                        name: caller.name.clone(),
+                        versions: Vec::new(),
+                        paths: Vec::new(),
+                        path_provenance: Vec::new(),
+                        derived_from: Vec::new(),
+                    });
+            dependent.versions.push(version.version);
+            dependent.paths.push(path.clone());
+            dependent.path_provenance.push(path_provenance.clone());
+            dependent.derived_from.extend(derived_from);
+            visited.insert(caller_id.clone());
+            queue.push_back((caller_id.clone(), path, path_provenance));
+        }
+    }
+    let affected_tools = target_tool
+        .into_iter()
+        .map(|tool| (tool.id, tool.name))
+        .chain(
+            dependents
+                .values()
+                .map(|dependent| (dependent.id.clone(), dependent.name.clone())),
+        )
+        .collect::<Vec<_>>();
+    let mut dependents = dependents.into_values().collect::<Vec<_>>();
+    for dependent in &mut dependents {
+        dependent.versions.sort_unstable();
+        dependent.versions.dedup();
+        dependent.derived_from.sort();
+        dependent.derived_from.dedup();
+    }
     dependents.sort_by(|left, right| {
         left.name
             .to_lowercase()
