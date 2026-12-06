@@ -3243,7 +3243,8 @@ API: `harness.read()` and `harness.call(op, args, reason)`.
    prompt-proposal generator (§7.7) as possibly over-specific (hardcoded
    paths/hosts/names); shown in the Tools view.
 
-All thresholds in this section are **configurable** (§13); defaults stated.
+All tunable thresholds in this section are **configurable** (§13); fixed
+safety bounds are stated explicitly.
 
 ### 8.2 Accounting rules
 
@@ -3301,6 +3302,14 @@ All thresholds in this section are **configurable** (§13); defaults stated.
 - Candidate inputs: current Tool version, redacted recorded Invocations
   (§8.4, §15). The optimiser LLM call goes only to the user's configured
   endpoint.
+- Candidate-generation prompts are bounded to an estimated 16,384 tokens,
+  counting all rendered message text, including structured-output instructions
+  and schema framing, at four UTF-8 bytes per token. The Tool name is capped at
+  256 bytes; description, metrics,
+  capabilities and strategy at 2 KiB each; schemas at 4 KiB each; code at
+  16 KiB; and each recorded input or error at 2 KiB. Truncation preserves
+  UTF-8 boundaries and adds a marker; failure and success examples are added
+  alternately until the total budget is reached.
 
 ### 8.4 Sandboxed replay (the promotion gate)
 
@@ -4216,14 +4225,17 @@ run_tool = "network_policy"     # a registry Tool, or…
   first message (nothing pre-filled, no starter Tools).
 - **`/setup`** opens the wizard again at the saved provider's key step
   (re-enter the key, or Esc back to change provider); finishing saves and
-  reconnects as on first launch. At the provider step, Esc cancels a
-  re-opened setup and returns to the Session without changing config,
-  credentials or the daemon connection. An empty key preserves a stored
+  reconnects as on first launch. Both entry points prefill saved provider
+  settings, not process-only environment overrides. At the provider step,
+  Esc cancels a re-opened setup and returns to the Session without changing
+  config, credentials or the daemon connection. An empty key preserves a stored
   credential only when the endpoint is unchanged; changing endpoints
   without a new key requires confirmation before clearing the previous
   stored credential. Enter at an empty key step can reuse the stored
   credential for fetching/probing only when the endpoint matches the
-  on-disk provider; it is never reused for a changed endpoint.
+  on-disk provider; it is never reused for a changed endpoint. The wizard
+  does not reuse the runtime `FORMLESS_API_KEY` or `FORMLESS_API_KEY_FILE`
+  as a stored credential.
 - **Accessible first-time setup.** `formless setup` is a numbered, line-mode
   alternative: choose a provider preset, enter an API key without echo, pick a
   listed model or type its ID, and see the endpoint probe verdict. It saves the
