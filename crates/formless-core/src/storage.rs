@@ -7364,12 +7364,14 @@ impl Store {
         Ok(rows)
     }
 
-    /// Invocation edges created by nested Tool calls: (caller tool, called tool).
-    pub fn lifecycle_nested_invocation_edges(&self) -> Result<Vec<(String, String)>> {
-        let mut stmt = self.ps("SELECT parent.tool_id, child.tool_id FROM invocations child
+    /// Invocation edges with the caller version that produced the nested call.
+    pub fn lifecycle_nested_invocation_edges(&self) -> Result<Vec<(String, i64, String)>> {
+        let mut stmt = self.ps(
+            "SELECT DISTINCT parent.tool_id, parent.version, child.tool_id FROM invocations child
              JOIN invocations parent ON parent.id=child.parent_id
-             ORDER BY parent.tool_id, child.tool_id")?;
-        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+             ORDER BY parent.tool_id, parent.version, child.tool_id",
+        )?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
 

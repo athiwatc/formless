@@ -43,9 +43,11 @@ pub(crate) fn preview(
                     }
                 }
             }
-            for (caller, called) in store.lifecycle_nested_invocation_edges()? {
+            for (caller, caller_version, called) in store.lifecycle_nested_invocation_edges()? {
                 if caller != called
-                    && active_by_id.contains_key(&caller)
+                    && active_by_id
+                        .get(&caller)
+                        .is_some_and(|(_, version)| version.version == caller_version)
                     && (called == tool.id || active_by_id.contains_key(&called))
                 {
                     edges
