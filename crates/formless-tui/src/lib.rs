@@ -9637,7 +9637,7 @@ impl App {
         let mut cfg = Config::load_file_only(&self.paths)?;
         let key_update = w.key_update(
             &cfg.provider.base_url,
-            formless_core::config::load_api_key(&self.paths).is_some(),
+            formless_core::config::stored_api_key(&self.paths).is_some(),
         );
         if key_update == WizardKeyUpdate::ConfirmClear {
             w.confirm_key_change = true;
@@ -9843,7 +9843,7 @@ impl App {
                             if !saved.provider.base_url.trim().is_empty()
                                 && saved.provider.base_url.trim() == w.base_url.trim()
                             {
-                                w.api_key = formless_core::config::load_api_key(&self.paths)
+                                w.api_key = formless_core::config::stored_api_key(&self.paths)
                                     .unwrap_or_default();
                             }
                         }
@@ -26299,7 +26299,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn empty_key_enter_reuses_a_saved_key_only_for_its_endpoint() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _env = credential_env::EnvGuard::isolated();
+        let env = credential_env::EnvGuard::isolated();
+        env.set("FORMLESS_API_KEY", "synthetic-runtime-key");
         for changed_endpoint in [false, true] {
             let mut app = test_app();
             let saved_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -26350,6 +26351,7 @@ mod tests {
             app.wizard_key(key(KeyCode::Enter));
             let headers = server.await.unwrap();
             assert!(headers.starts_with("get /v1/models "));
+            assert!(!headers.contains("synthetic-runtime-key"));
             assert_eq!(
                 headers.contains("authorization: bearer synthetic-saved-key"),
                 !changed_endpoint,

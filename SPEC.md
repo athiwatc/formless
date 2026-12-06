@@ -4188,7 +4188,9 @@ run_tool = "network_policy"     # a registry Tool, or…
   without a new key requires confirmation before clearing the previous
   stored credential. Enter at an empty key step can reuse the stored
   credential for fetching/probing only when the endpoint matches the
-  on-disk provider; it is never reused for a changed endpoint.
+  on-disk provider; it is never reused for a changed endpoint. The wizard
+  does not reuse the runtime `FORMLESS_API_KEY` or `FORMLESS_API_KEY_FILE`
+  as a stored credential.
 - **Accessible first-time setup.** `formless setup` is a numbered, line-mode
   alternative: choose a provider preset, enter an API key without echo, pick a
   listed model or type its ID, and see the endpoint probe verdict. It saves the
