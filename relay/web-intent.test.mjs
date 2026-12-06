@@ -970,17 +970,17 @@ test('web image budgets account for optimized bytes and check originals separate
     assert.deepEqual(Array.from(failed, file => file.name), preserveOriginal ? ['camera.png'] : []);
   }
 });
-test('web skips photo optimization when the aggregate budget is already full', async () => {
+test('web skips photos with no room without blocking exact-fit files in the batch', async () => {
   const photo = new File(['image'], 'photo.png', { type: 'image/png' });
   const nextPhoto = new File(['other'], 'other.png', { type: 'image/png' });
   const fixed = new File(['four'], 'fixed.txt');
   const smaller = new File(['ok'], 'smaller.txt');
   const budgetError = 'attachment budget exceeded: a message may contain at most 4 attachments and 6 bytes total';
-  for (const { files, expectedDecodes, expectedUploads, rejected } of [
-    { files: [photo, fixed], expectedDecodes: [], expectedUploads: [], rejected: true },
-    { files: [photo, nextPhoto, smaller], expectedDecodes: [photo.name], expectedUploads: [], rejected: true },
-    { files: [fixed], expectedDecodes: [], expectedUploads: [fixed.name], rejected: false },
-    { files: [photo, smaller], expectedDecodes: [photo.name], expectedUploads: ['optimized.jpg', smaller.name], rejected: false },
+  for (const { files, expectedDecodes, expectedUploads, expectedFailures } of [
+    { files: [photo, fixed, nextPhoto], expectedDecodes: [], expectedUploads: [fixed.name], expectedFailures: [photo, nextPhoto] },
+    { files: [photo, nextPhoto, smaller], expectedDecodes: [photo.name], expectedUploads: ['optimized.jpg', smaller.name], expectedFailures: [nextPhoto] },
+    { files: [fixed], expectedDecodes: [], expectedUploads: [fixed.name], expectedFailures: [] },
+    { files: [photo, smaller], expectedDecodes: [photo.name], expectedUploads: ['optimized.jpg', smaller.name], expectedFailures: [] },
   ]) {
     const notes = [], uploads = [], decodes = [];
     const c = setup(['attachFiles'], {
@@ -999,8 +999,8 @@ test('web skips photo optimization when the aggregate budget is already full', a
     const failed = await c.attachFiles(files);
     assert.deepEqual(decodes, expectedDecodes);
     assert.deepEqual(uploads, expectedUploads);
-    assert.deepEqual(Array.from(failed), rejected ? files : []);
-    assert.deepEqual(notes, rejected ? [budgetError] : []);
+    assert.deepEqual(Array.from(failed), expectedFailures);
+    assert.deepEqual(notes, expectedFailures.length ? [budgetError] : []);
   }
 });
 test('web preflight rejects an over-budget optimized batch before uploading any file', async () => {
