@@ -1575,6 +1575,8 @@ pub struct Daemon {
     #[cfg(test)]
     run_terminal_status_recorded_test: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
+    storage_full_before_publish_test: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
     run_final_decision_test: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     run_step_test: StdMutex<Option<RunStepTest>>,
@@ -1897,6 +1899,8 @@ impl Daemon {
             run_publication_test: StdMutex::new(None),
             #[cfg(test)]
             run_terminal_status_recorded_test: StdMutex::new(None),
+            #[cfg(test)]
+            storage_full_before_publish_test: StdMutex::new(None),
             #[cfg(test)]
             run_final_decision_test: StdMutex::new(None),
             #[cfg(test)]
@@ -2657,7 +2661,7 @@ impl Daemon {
 
     pub(crate) fn with_store<T>(&self, f: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         let guard = self.store.lock().map_err(|_| anyhow!("store poisoned"))?;
-        let result = f(&guard).map_err(crate::storage::normalize_storage_error);
+        let result = f(&guard).map_err(|error| guard.normalize_write_error(error));
         let notifications = guard.take_description_notifications();
         drop(guard);
         match notifications {
@@ -2683,26 +2687,14 @@ impl Daemon {
         let Some(reason) = crate::storage::storage_full_message(error) else {
             return;
         };
-        let active: Vec<_> = self
-            .runs
-            .locked()
-            .iter()
-            .map(|(session_id, run)| {
-                (
-                    session_id.clone(),
-                    run.run_id.clone(),
-                    run.steering.clone(),
-                    run.cancel.clone(),
-                    run.cancel_flag.clone(),
-                )
-            })
-            .collect();
-        let active_ids: HashSet<_> = active
-            .iter()
-            .map(|(session_id, run_id, _, _, _)| (session_id.clone(), run_id.clone()))
-            .collect();
         let mut cancels = Vec::new();
         let mut events = Vec::new();
+        // A Run must not register between choosing which Runs to pause and publishing the outage.
+        let runs = self.runs.locked();
+        #[cfg(test)]
+        if let Some(hook) = self.storage_full_before_publish_test.locked().take() {
+            hook();
+        }
         let mut state = self.storage_full.locked();
         let storage = state.get_or_insert_with(|| StorageFullState {
             generation: 0,
@@ -2713,25 +2705,25 @@ impl Daemon {
         });
         storage.generation = storage.generation.saturating_add(1);
         storage.reason = reason.clone();
-        for (session_id, run_id, steering, cancel, cancel_flag) in active {
-            if !steering.mark_storage_full() {
+        for (session_id, run) in runs.iter() {
+            if !run.steering.mark_storage_full() {
                 continue;
             }
             storage
                 .affected_runs
-                .insert(run_id.clone(), session_id.clone());
-            if storage.notified_runs.insert(run_id.clone()) {
+                .insert(run.run_id.clone(), session_id.clone());
+            if storage.notified_runs.insert(run.run_id.clone()) {
                 events.push(Event::RunPaused {
-                    session_id,
-                    run_id,
+                    session_id: session_id.clone(),
+                    run_id: run.run_id.clone(),
                     error: reason.clone(),
                     explained: None,
                 });
             }
-            cancels.push((cancel, cancel_flag));
+            cancels.push((run.cancel.clone(), run.cancel_flag.clone()));
         }
         if let Some((session_id, run_id)) = current_run {
-            if !active_ids.contains(&(session_id.to_string(), run_id.to_string())) {
+            if !runs.get(session_id).is_some_and(|run| run.run_id == run_id) {
                 storage
                     .affected_runs
                     .insert(run_id.to_string(), session_id.to_string());
@@ -2746,6 +2738,7 @@ impl Daemon {
             }
         }
         drop(state);
+        drop(runs);
         for (cancel, cancel_flag) in cancels {
             cancel_flag.store(true, Ordering::SeqCst);
             cancel.cancel();

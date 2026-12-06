@@ -556,3 +556,64 @@ fn artifact_io_storage_full_error_latches_the_active_run() {
         .as_ref()
         .is_some_and(|state| state.affected_runs.contains_key(&run_id)));
 }
+
+#[test]
+fn run_registration_cannot_cross_storage_outage_publication() {
+    let root = TestDirectory::new();
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let (active, waiting, run_id) = daemon
+        .with_store(|store| {
+            let active = store.create_session(None)?;
+            let waiting = store.create_session(None)?;
+            let run_id = store.create_run(&active.id)?;
+            Ok((active.id, waiting.id, run_id))
+        })
+        .unwrap();
+    let cancel = CancellationToken::new();
+    let (steer_tx, _) = mpsc::unbounded_channel();
+    daemon.runs.locked().insert(
+        active,
+        RunCtl {
+            run_id: run_id.clone(),
+            cancel: cancel.clone(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            steer_tx,
+            steering: Arc::new(Default::default()),
+            retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
+        },
+    );
+
+    let reached = Arc::new(std::sync::Barrier::new(2));
+    let resume = Arc::new(std::sync::Barrier::new(2));
+    *daemon.storage_full_before_publish_test.locked() = Some(Arc::new({
+        let reached = reached.clone();
+        let resume = resume.clone();
+        move || {
+            reached.wait();
+            resume.wait();
+        }
+    }));
+    let registration_blocked = std::thread::scope(|scope| {
+        let outage = scope.spawn(|| {
+            daemon.remember_storage_full(&daemon.storage_full_error(), None);
+        });
+        reached.wait();
+        let blocked = matches!(
+            daemon.runs.try_lock(),
+            Err(std::sync::TryLockError::WouldBlock)
+        );
+        resume.wait();
+        outage.join().unwrap();
+        blocked
+    });
+
+    assert!(
+        registration_blocked,
+        "run registration was open before outage publication"
+    );
+    assert!(cancel.is_cancelled());
+    assert!(daemon.storage_full_run_notified(&run_id));
+    let error = daemon.start_run_forecast(waiting, None).unwrap_err();
+    assert!(crate::storage::is_storage_full_error(&error));
+}

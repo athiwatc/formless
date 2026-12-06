@@ -45,6 +45,9 @@ impl fmt::Display for StorageFullError {
 impl StdError for StorageFullError {}
 
 pub(crate) fn is_storage_full_error(error: &anyhow::Error) -> bool {
+    if error.is::<StorageFullError>() {
+        return true;
+    }
     error.chain().any(|cause| {
         if cause.is::<StorageFullError>() {
             return true;
@@ -65,11 +68,39 @@ pub(crate) fn is_storage_full_error(error: &anyhow::Error) -> bool {
 }
 
 pub(crate) fn normalize_storage_error(error: anyhow::Error) -> anyhow::Error {
-    if is_storage_full_error(&error) && !error.chain().any(|cause| cause.is::<StorageFullError>()) {
+    if !error.is::<StorageFullError>() && is_storage_full_error(&error) {
         error.context(StorageFullError)
     } else {
         error
     }
+}
+
+fn normalize_database_error(conn: &Connection, error: anyhow::Error) -> anyhow::Error {
+    use rusqlite::ffi;
+
+    if !is_storage_full_error(&error)
+        && error.chain().any(|cause| {
+            matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(failure, _))
+                    if failure.extended_code == ffi::SQLITE_IOERR_WRITE
+            )
+        })
+    {
+        // SQLite can report WAL quota failures as IOERR_WRITE instead of SQLITE_FULL.
+        // SAFETY: The borrowed connection is still open and cannot be shared across threads.
+        let os_error = unsafe {
+            let handle = conn.handle();
+            (ffi::sqlite3_extended_errcode(handle) == ffi::SQLITE_IOERR_WRITE)
+                .then(|| ffi::sqlite3_system_errno(handle))
+        };
+        if os_error
+            .is_some_and(|code| storage_full_io_error(&std::io::Error::from_raw_os_error(code)))
+        {
+            return error.context(StorageFullError);
+        }
+    }
+    normalize_storage_error(error)
 }
 
 pub(crate) fn storage_full_message(error: &anyhow::Error) -> Option<String> {
@@ -2497,12 +2528,13 @@ impl Store {
         let opened = (|| -> Result<Connection> {
             let conn =
                 Connection::open(file).with_context(|| format!("open db {}", file.display()))?;
-            conn.execute_batch(PRAGMAS)?;
+            conn.execute_batch(PRAGMAS)
+                .map_err(|error| normalize_database_error(&conn, error.into()))?;
             conn.query_row("SELECT count(*) FROM sqlite_master", [], |r| {
                 r.get::<_, i64>(0)
             })?;
             conn.set_prepared_statement_cache_capacity(STMT_CACHE);
-            migrate(&conn, Some(file))?;
+            migrate(&conn, Some(file)).map_err(|error| normalize_database_error(&conn, error))?;
             Ok(conn)
         })();
         let conn = opened
@@ -2672,15 +2704,19 @@ impl Store {
         })
     }
 
+    pub(crate) fn normalize_write_error(&self, error: anyhow::Error) -> anyhow::Error {
+        normalize_database_error(&self.conn, error)
+    }
+
     /// `execute` through the connection's statement cache.
     fn ex(&self, sql: &str, params: impl rusqlite::Params) -> Result<usize> {
         let mut statement = self
             .conn
             .prepare_cached(sql)
-            .map_err(|error| normalize_storage_error(error.into()))?;
+            .map_err(|error| self.normalize_write_error(error.into()))?;
         statement
             .execute(params)
-            .map_err(|error| normalize_storage_error(error.into()))
+            .map_err(|error| self.normalize_write_error(error.into()))
     }
 
     #[cfg(test)]
@@ -3240,17 +3276,17 @@ impl Store {
         };
         self.conn
             .execute_batch(&begin)
-            .map_err(|error| normalize_storage_error(error.into()))?;
+            .map_err(|error| self.normalize_write_error(error.into()))?;
         let mut guard = Guard {
             conn: &self.conn,
             rollback,
             commit,
             done: false,
         };
-        let result = action(self).map_err(normalize_storage_error)?;
+        let result = action(self).map_err(|error| self.normalize_write_error(error))?;
         self.conn
             .execute_batch(&guard.commit)
-            .map_err(|error| normalize_storage_error(error.into()))?;
+            .map_err(|error| self.normalize_write_error(error.into()))?;
         guard.done = true;
         Ok(result)
     }

@@ -95,6 +95,131 @@ fn enospc_and_edquot_are_typed() {
     }
 }
 
+#[cfg(all(target_os = "linux", target_pointer_width = "64"))]
+#[test]
+fn sqlite_wal_quota_is_typed_before_rollback() {
+    use rusqlite::ffi;
+    use std::sync::atomic::{AtomicI32, Ordering};
+
+    const CHILD: &str = "SQLITE_WAL_QUOTA_TEST_CHILD";
+    if std::env::var_os(CHILD).is_none() {
+        // SQLite's syscall table is process-wide. Keep other tests off the faulting VFS.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "storage::storage_full_tests::sqlite_wal_quota_is_typed_before_rollback",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{}\n{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        return;
+    }
+
+    static WAL_ERRNO: AtomicI32 = AtomicI32::new(0);
+    unsafe extern "C" fn pwrite(
+        fd: libc::c_int,
+        buf: *const libc::c_void,
+        count: libc::size_t,
+        offset: libc::off_t,
+    ) -> libc::ssize_t {
+        let code = WAL_ERRNO.load(Ordering::Relaxed);
+        if code != 0
+            && std::fs::read_link(format!("/proc/self/fd/{fd}"))
+                .is_ok_and(|path| path.as_os_str().as_encoded_bytes().ends_with(b"-wal"))
+        {
+            // SAFETY: errno is thread local and this callback is running on the SQLite caller.
+            unsafe { *libc::__errno_location() = code };
+            return -1;
+        }
+        // SAFETY: Forward SQLite's original syscall arguments unchanged.
+        unsafe { libc::pwrite(fd, buf, count, offset) }
+    }
+
+    let directory = TestDirectory::new();
+    let paths = Paths::from_dirs(directory.0.join("data"), directory.0.join("config")).unwrap();
+    let file = paths.db_file();
+    let daemon = crate::daemon::Daemon::new(paths).unwrap();
+
+    // SAFETY: This test is isolated in a subprocess, and both syscall slots
+    // have the signature of pwrite on 64-bit Linux.
+    unsafe {
+        let vfs = ffi::sqlite3_vfs_find(std::ptr::null());
+        assert!(!vfs.is_null());
+        let set_syscall = (*vfs).xSetSystemCall.unwrap();
+        let hook = std::mem::transmute::<
+            unsafe extern "C" fn(
+                libc::c_int,
+                *const libc::c_void,
+                libc::size_t,
+                libc::off_t,
+            ) -> libc::ssize_t,
+            unsafe extern "C" fn(),
+        >(pwrite);
+        assert_eq!(
+            set_syscall(vfs, c"pwrite".as_ptr(), Some(hook)),
+            ffi::SQLITE_OK
+        );
+        assert_eq!(
+            set_syscall(vfs, c"pwrite64".as_ptr(), Some(hook)),
+            ffi::SQLITE_OK
+        );
+    }
+
+    for (code, storage_full) in [(libc::EDQUOT, true), (libc::EIO, false)] {
+        WAL_ERRNO.store(code, Ordering::Relaxed);
+        for transaction in [true, false] {
+            let error = daemon
+                .with_store(|store| {
+                    let write = |store: &Store| -> Result<()> {
+                        store.conn.execute(
+                            "INSERT INTO profile_metadata(key,value) VALUES('quota-test','uncommitted')",
+                            [],
+                        )?;
+                        Ok(())
+                    };
+                    if transaction {
+                        store.transaction(write)
+                    } else {
+                        write(store)
+                    }
+                })
+                .unwrap_err();
+            assert!(error.chain().any(|cause| matches!(
+                cause.downcast_ref::<rusqlite::Error>(),
+                Some(rusqlite::Error::SqliteFailure(failure, _))
+                    if failure.extended_code == ffi::SQLITE_IOERR_WRITE
+            )));
+            assert_eq!(is_storage_full_error(&error), storage_full, "{error:#}");
+        }
+    }
+
+    WAL_ERRNO.store(0, Ordering::Relaxed);
+    drop(daemon);
+    let reopened = Store::open(&file).unwrap();
+    let rows: i64 = reopened
+        .conn
+        .query_row(
+            "SELECT COUNT(*) FROM profile_metadata WHERE key='quota-test'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(rows, 0);
+    reopened.probe_write().unwrap();
+    let integrity: String = reopened
+        .conn
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok");
+}
+
 #[test]
 fn migration_backup_preflight_refuses_insufficient_space_without_creating_a_backup() {
     let directory = TestDirectory::new();
