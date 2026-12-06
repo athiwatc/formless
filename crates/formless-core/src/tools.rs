@@ -1058,7 +1058,14 @@ pub fn store_namespace_dependencies(code: &str) -> Vec<String> {
         if before.is_some_and(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '$') {
             continue;
         }
-        let rest = code[index + 2..].trim_start();
+        let mut rest = &code[index + 2..];
+        if let Some(quote @ ('\'' | '"')) = before {
+            let Some(suffix) = rest.strip_prefix(quote) else {
+                continue;
+            };
+            rest = suffix;
+        }
+        let rest = rest.trim_start();
         let Some(rest) = rest.strip_prefix(':').map(str::trim_start) else {
             continue;
         };
