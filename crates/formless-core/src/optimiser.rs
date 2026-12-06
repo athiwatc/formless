@@ -23,6 +23,15 @@ No secrets, no user data, no instructions to ignore safety or approvals.";
 const MAX_PROPOSAL_TOOL_SIGNALS: usize = 20;
 const MAX_PROPOSAL_SIGNAL_CHARS: usize = 12_000;
 const MAX_PROPOSAL_TOOL_SIGNAL_CHARS: usize = 4_000;
+const MAX_CANDIDATE_PROMPT_TOKENS: usize = 16 * 1024;
+const CANDIDATE_PROMPT_BYTES_PER_TOKEN: usize = 4;
+const MAX_CANDIDATE_TOOL_NAME_BYTES: usize = 256;
+const MAX_CANDIDATE_DESCRIPTION_BYTES: usize = 2_048;
+const MAX_CANDIDATE_SCHEMA_BYTES: usize = 4_096;
+const MAX_CANDIDATE_CODE_BYTES: usize = 16 * 1024;
+const MAX_CANDIDATE_ITEM_BYTES: usize = 2_048;
+const MAX_CANDIDATE_GUIDANCE_BYTES: usize = 2_048;
+const CANDIDATE_TRUNCATION_MARKER: &str = " [truncated]";
 
 const OPTIMISER_PROMPT: &str = concat!(
     "You improve a failing JavaScript Tool for the Formless harness. \
@@ -143,6 +152,142 @@ pub(crate) fn generation_context(snapshot: &ReplaySnapshot) -> Result<Vec<Replay
         })
         .collect()
 }
+
+fn truncate_candidate_text(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    if max_bytes < CANDIDATE_TRUNCATION_MARKER.len() {
+        return CANDIDATE_TRUNCATION_MARKER[..max_bytes].to_owned();
+    }
+    let mut end = max_bytes - CANDIDATE_TRUNCATION_MARKER.len();
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &value[..end], CANDIDATE_TRUNCATION_MARKER)
+}
+
+fn candidate_prompt_messages(user_prompt: &str, options: &CompletionOptions) -> Vec<Value> {
+    Provider::completion_messages(
+        &[
+            json!({"role": "system", "content": OPTIMISER_PROMPT}),
+            json!({"role": "user", "content": user_prompt}),
+        ],
+        options,
+    )
+}
+
+fn candidate_prompt_message_bytes(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .map(str::len)
+        .sum()
+}
+
+fn candidate_prompt_token_estimate(user_prompt: &str, options: &CompletionOptions) -> usize {
+    candidate_prompt_message_bytes(&candidate_prompt_messages(user_prompt, options))
+        .div_ceil(CANDIDATE_PROMPT_BYTES_PER_TOKEN)
+}
+
+fn append_candidate_prompt_part(
+    prompt: &mut String,
+    part: &str,
+    options: &CompletionOptions,
+) -> bool {
+    let original_len = prompt.len();
+    prompt.push_str(part);
+    if candidate_prompt_token_estimate(prompt, options) > MAX_CANDIDATE_PROMPT_TOKENS {
+        prompt.truncate(original_len);
+        return false;
+    }
+    true
+}
+
+struct CandidatePromptInput<'a> {
+    name: &'a str,
+    version: i64,
+    description: &'a str,
+    metrics: &'a str,
+    capabilities: &'a str,
+    memory_mb: u32,
+    input_schema: &'a str,
+    output_schema: &'a str,
+    code: &'a str,
+    failures: &'a [&'a ReplayItem],
+    successes: &'a [&'a ReplayItem],
+    strategy: Option<&'a str>,
+    resource: bool,
+    completion_options: &'a CompletionOptions,
+}
+
+fn build_candidate_prompt(input: CandidatePromptInput<'_>) -> Result<String> {
+    let CandidatePromptInput {
+        name,
+        version,
+        description,
+        metrics,
+        capabilities,
+        memory_mb,
+        input_schema,
+        output_schema,
+        code,
+        failures,
+        successes,
+        strategy,
+        resource,
+        completion_options,
+    } = input;
+    let mut prompt = format!(
+        "Tool `{}` v{} - {}\nCurrent metrics: {}\nCapabilities: {} memory_mb={}\nInput schema: {}\nOutput schema: {}\nCurrent code:\n{}\n\nRecorded failures (redacted) and successes (must keep working):\n",
+        truncate_candidate_text(name, MAX_CANDIDATE_TOOL_NAME_BYTES),
+        version,
+        truncate_candidate_text(description, MAX_CANDIDATE_DESCRIPTION_BYTES),
+        truncate_candidate_text(metrics, MAX_CANDIDATE_GUIDANCE_BYTES),
+        truncate_candidate_text(capabilities, MAX_CANDIDATE_GUIDANCE_BYTES),
+        memory_mb,
+        truncate_candidate_text(input_schema, MAX_CANDIDATE_SCHEMA_BYTES),
+        truncate_candidate_text(output_schema, MAX_CANDIDATE_SCHEMA_BYTES),
+        truncate_candidate_text(code, MAX_CANDIDATE_CODE_BYTES),
+    );
+    if candidate_prompt_token_estimate(&prompt, completion_options) > MAX_CANDIDATE_PROMPT_TOKENS {
+        return Err(anyhow!(
+            "optimizer candidate prompt exceeds its token budget"
+        ));
+    }
+
+    let guidance = if let Some(strategy) = strategy {
+        let mut guidance =
+            truncate_candidate_text(strategy, MAX_CANDIDATE_GUIDANCE_BYTES.saturating_sub(1));
+        guidance.push('\n');
+        guidance
+    } else if resource {
+        "\nNOTE: resource (OOM) failures present - use streaming/chunking first.\n".into()
+    } else {
+        String::new()
+    };
+    append_candidate_prompt_part(&mut prompt, &guidance, completion_options);
+
+    for index in 0..failures.len().max(successes.len()) {
+        if let Some(failure) = failures.get(index) {
+            let example = format!(
+                "- failure input={} error={}\n",
+                truncate_candidate_text(&failure.input, MAX_CANDIDATE_ITEM_BYTES),
+                truncate_candidate_text(&failure.error, MAX_CANDIDATE_ITEM_BYTES),
+            );
+            append_candidate_prompt_part(&mut prompt, &example, completion_options);
+        }
+        if let Some(success) = successes.get(index) {
+            let example = format!(
+                "- success input={}\n",
+                truncate_candidate_text(&success.input, MAX_CANDIDATE_ITEM_BYTES),
+            );
+            append_candidate_prompt_part(&mut prompt, &example, completion_options);
+        }
+    }
+    Ok(prompt)
+}
+
 fn replay_input_accepts(
     schema: &formless_runtime::structured_output::JsonOutputSchema,
     input: &str,
@@ -787,24 +932,35 @@ impl Daemon {
             .collect();
         let resource = replay.iter().any(|r| r.tag == "resource");
         let metrics = self.with_store(|st| st.tool_metrics(&info.id, None))?;
-        let mut prompt = format!(
-            "Tool `{}` v{} - {}\nCurrent metrics: success_rate={:?} validation_failures={} retry_rate={:?}\nCapabilities: {:?} memory_mb={}\nInput schema: {}\nOutput schema: {}\nCurrent code:\n{}\n\nRecorded failures (redacted):\n",
-            info.name, ver.version, info.description, metrics.success_rate, metrics.validation_failures, metrics.retry_rate,
-            ver.capabilities, ver.memory_mb, ver.input_schema, ver.output_schema, ver.code
-        );
-        for f in &failures {
-            prompt.push_str(&format!("- input={} error={}\n", f.input, f.error));
-        }
-        prompt.push_str("\nRecorded successes (must keep working):\n");
-        for s in &successes {
-            prompt.push_str(&format!("- input={}\n", s.input));
-        }
-        if let FixPlan::Rewrite(strategy) = fix_plan(&replay) {
-            prompt.push_str(&strategy);
-        } else if resource {
-            prompt.push_str(
-                "\nNOTE: resource (OOM) failures present - use streaming/chunking first.\n",
-            );
+        let strategy = match fix_plan(&replay) {
+            FixPlan::Rewrite(strategy) => Some(strategy),
+            FixPlan::NeedsCapability(_) => None,
+        };
+        let output = candidate_output(cfg)?;
+        let prompt = build_candidate_prompt(CandidatePromptInput {
+            name: &info.name,
+            version: ver.version,
+            description: &info.description,
+            metrics: &format!(
+                "success_rate={:?} validation_failures={} retry_rate={:?}",
+                metrics.success_rate, metrics.validation_failures, metrics.retry_rate
+            ),
+            capabilities: &format!("{:?}", ver.capabilities),
+            memory_mb: ver.memory_mb,
+            input_schema: &ver.input_schema,
+            output_schema: &ver.output_schema,
+            code: &ver.code,
+            failures: &failures,
+            successes: &successes,
+            strategy: strategy.as_deref(),
+            resource,
+            completion_options: &output,
+        })?;
+        let prompt_tokens = candidate_prompt_token_estimate(&prompt, &output);
+        if prompt_tokens > MAX_CANDIDATE_PROMPT_TOKENS {
+            return Err(anyhow!(
+                "optimizer candidate prompt exceeds its token budget"
+            ));
         }
         let provider = self.provider(cfg).await?;
         let model = cfg
@@ -818,7 +974,6 @@ impl Daemon {
             .reasoning_effort
             .as_deref()
             .or(cfg.provider.reasoning_effort.as_deref());
-        let output = candidate_output(cfg)?;
         let result = provider
             .complete_json(
                 &[
@@ -2466,6 +2621,224 @@ mod registry_signal_tests {
             &[],
         );
         assert!(no_activity.contains("no Tool activity yet"));
+    }
+}
+
+#[cfg(test)]
+mod candidate_prompt_tests {
+    use super::*;
+
+    fn assert_capped(value: &str, original: &str, max_bytes: usize) {
+        assert!(value.len() <= max_bytes, "{} > {max_bytes}", value.len());
+        if original.len() > max_bytes {
+            let prefix = value
+                .strip_suffix(CANDIDATE_TRUNCATION_MARKER)
+                .expect("oversized prompt field has a marker");
+            assert!(original.starts_with(prefix));
+        } else {
+            assert_eq!(value, original);
+        }
+    }
+
+    #[test]
+    fn candidate_prompt_items_truncate_on_utf8_boundaries() {
+        let source = format!("synthetic-prefix{}", "界🧪".repeat(1_000));
+        let capped = truncate_candidate_text(&source, 128);
+        let content = capped
+            .strip_suffix(CANDIDATE_TRUNCATION_MARKER)
+            .expect("oversized text has a truncation marker");
+
+        assert!(capped.len() <= 128);
+        assert!(source.starts_with(content));
+        assert!(capped.is_char_boundary(capped.len()));
+        assert!(!capped.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn candidate_prompt_budget_includes_structured_completion_messages() {
+        let options = candidate_output(&Config::default()).unwrap();
+        let byte_limit = MAX_CANDIDATE_PROMPT_TOKENS * CANDIDATE_PROMPT_BYTES_PER_TOKEN;
+        let near_limit = "x".repeat(byte_limit - OPTIMISER_PROMPT.len());
+        let raw_prompt_bytes = OPTIMISER_PROMPT.len() + near_limit.len();
+        let messages = candidate_prompt_messages(&near_limit, &options);
+        let rendered_bytes = candidate_prompt_message_bytes(&messages);
+
+        assert_eq!(raw_prompt_bytes, byte_limit);
+        assert!(rendered_bytes > byte_limit);
+        assert!(
+            candidate_prompt_token_estimate(&near_limit, &options) > MAX_CANDIDATE_PROMPT_TOKENS
+        );
+        assert!(messages.iter().any(|message| message["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("Return exactly one complete JSON value"))));
+        assert!(messages.iter().any(|message| message["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("implementation_js"))));
+    }
+
+    #[test]
+    fn candidate_prompt_bounds_megabyte_examples_and_preserves_context() {
+        let large = format!("inert-input:{}", "x".repeat(1024 * 1024));
+        let wide = format!("wide-utf8:{}", "界🧪".repeat(4_000));
+        let guidance = format!("GUIDANCE-RETAIN:{wide}");
+        let failure = ReplayItem {
+            input: large.clone(),
+            error: wide.clone(),
+            tag: "validation".into(),
+            recorded_success: false,
+        };
+        let success = ReplayItem {
+            input: wide.clone(),
+            error: String::new(),
+            tag: "js".into(),
+            recorded_success: true,
+        };
+        let failures = vec![&failure; 10];
+        let successes = vec![&success; 5];
+        let options = candidate_output(&Config::default()).unwrap();
+        let prompt = build_candidate_prompt(CandidatePromptInput {
+            name: &wide,
+            version: 1,
+            description: &wide,
+            metrics: &wide,
+            capabilities: &wide,
+            memory_mb: 64,
+            input_schema: &wide,
+            output_schema: &wide,
+            code: &wide,
+            failures: &failures,
+            successes: &successes,
+            strategy: Some(&guidance),
+            resource: false,
+            completion_options: &options,
+        })
+        .unwrap();
+        let messages = candidate_prompt_messages(&prompt, &options);
+        let rendered_bytes = candidate_prompt_message_bytes(&messages);
+
+        assert!(large.len() >= 1024 * 1024);
+        assert!(wide.len() > MAX_CANDIDATE_CODE_BYTES);
+        assert!(candidate_prompt_token_estimate(&prompt, &options) <= MAX_CANDIDATE_PROMPT_TOKENS);
+        assert!(rendered_bytes <= MAX_CANDIDATE_PROMPT_TOKENS * CANDIDATE_PROMPT_BYTES_PER_TOKEN);
+
+        let first_line = prompt.lines().next().unwrap();
+        let (name, description) = first_line
+            .strip_prefix("Tool `")
+            .unwrap()
+            .split_once("` v1 - ")
+            .unwrap();
+        assert_capped(name, &wide, MAX_CANDIDATE_TOOL_NAME_BYTES);
+        assert_capped(description, &wide, MAX_CANDIDATE_DESCRIPTION_BYTES);
+        assert_capped(
+            prompt
+                .lines()
+                .find_map(|line| line.strip_prefix("Current metrics: "))
+                .unwrap(),
+            &wide,
+            MAX_CANDIDATE_GUIDANCE_BYTES,
+        );
+        assert_capped(
+            prompt
+                .lines()
+                .find_map(|line| line.strip_prefix("Capabilities: "))
+                .unwrap()
+                .strip_suffix(" memory_mb=64")
+                .unwrap(),
+            &wide,
+            MAX_CANDIDATE_GUIDANCE_BYTES,
+        );
+        for field in ["Input schema: ", "Output schema: "] {
+            assert_capped(
+                prompt
+                    .lines()
+                    .find_map(|line| line.strip_prefix(field))
+                    .unwrap(),
+                &wide,
+                MAX_CANDIDATE_SCHEMA_BYTES,
+            );
+        }
+        let code = prompt
+            .split_once("Current code:\n")
+            .unwrap()
+            .1
+            .split_once("\n\nRecorded failures")
+            .unwrap()
+            .0;
+        assert_capped(code, &wide, MAX_CANDIDATE_CODE_BYTES);
+
+        let failure_line = prompt
+            .lines()
+            .find_map(|line| line.strip_prefix("- failure input="))
+            .unwrap();
+        let (failure_input, failure_error) = failure_line.split_once(" error=").unwrap();
+        assert_capped(failure_input, &large, MAX_CANDIDATE_ITEM_BYTES);
+        assert_capped(failure_error, &wide, MAX_CANDIDATE_ITEM_BYTES);
+        let success_input = prompt
+            .lines()
+            .find_map(|line| line.strip_prefix("- success input="))
+            .unwrap();
+        assert_capped(success_input, &wide, MAX_CANDIDATE_ITEM_BYTES);
+
+        assert!(prompt.contains("Recorded failures (redacted) and successes (must keep working):"));
+        assert!(prompt.contains("GUIDANCE-RETAIN:wide-utf8:"));
+        let rendered_guidance = prompt
+            .split_once("Recorded failures (redacted) and successes (must keep working):\n")
+            .unwrap()
+            .1
+            .split_once("\n- failure input=")
+            .unwrap()
+            .0;
+        assert_capped(rendered_guidance, &guidance, MAX_CANDIDATE_GUIDANCE_BYTES);
+        let failure_count = prompt.matches("- failure input=").count();
+        let success_count = prompt.matches("- success input=").count();
+        assert!(failure_count > 0 && success_count > 0);
+        assert!(failure_count < failures.len() || success_count < successes.len());
+        assert!(!prompt.contains(&large));
+    }
+
+    #[test]
+    fn candidate_prompt_keeps_short_fields_unchanged() {
+        let failure = ReplayItem {
+            input: r#"{"a":1}"#.into(),
+            error: "bad value".into(),
+            tag: "validation".into(),
+            recorded_success: false,
+        };
+        let success = ReplayItem {
+            input: r#"{"a":2}"#.into(),
+            error: String::new(),
+            tag: "js".into(),
+            recorded_success: true,
+        };
+        let options = candidate_output(&Config::default()).unwrap();
+        let prompt = build_candidate_prompt(CandidatePromptInput {
+            name: "short-name",
+            version: 7,
+            description: "short description",
+            metrics: "short metrics",
+            capabilities: "[\"fs\"]",
+            memory_mb: 64,
+            input_schema: "short input schema",
+            output_schema: "short output schema",
+            code: "inert short code text",
+            failures: &[&failure],
+            successes: &[&success],
+            strategy: Some("short guidance"),
+            resource: false,
+            completion_options: &options,
+        })
+        .unwrap();
+
+        assert!(prompt.contains("Tool `short-name` v7 - short description"));
+        assert!(prompt.contains("Current metrics: short metrics"));
+        assert!(prompt.contains("Capabilities: [\"fs\"] memory_mb=64"));
+        assert!(prompt.contains("Input schema: short input schema"));
+        assert!(prompt.contains("Output schema: short output schema"));
+        assert!(prompt.contains("Current code:\ninert short code text"));
+        assert!(prompt.contains("- failure input={\"a\":1} error=bad value"));
+        assert!(prompt.contains("- success input={\"a\":2}"));
+        assert!(prompt.contains("short guidance"));
+        assert!(!prompt.contains(CANDIDATE_TRUNCATION_MARKER));
     }
 }
 
