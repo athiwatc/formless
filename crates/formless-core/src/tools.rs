@@ -1335,7 +1335,7 @@ pub fn registry_definition(info: &ToolInfo, v: &formless_protocol::ToolVersionIn
     registry_definition_with_input_schema(&info.name, &info.description, &v.input_schema)
 }
 
-fn registry_definition_with_input_schema(
+pub(crate) fn registry_definition_with_input_schema(
     name: &str,
     description: &str,
     input_schema: &str,
