@@ -993,6 +993,7 @@ test('web skips photo optimization when the aggregate budget is already full', a
         return new File(['ok'], 'optimized.jpg', { type: 'image/jpeg' });
       },
       uploadFile: async (_session, file) => { uploads.push(file.name); return { name: file.name }; },
+      refreshAttachmentInventory: async () => [],
       note: message => notes.push(message),
     });
     const failed = await c.attachFiles(files);
