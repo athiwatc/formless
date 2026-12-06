@@ -176,6 +176,51 @@ fn every_visible_path_renders_short_and_long_help_without_running_commands() {
 }
 
 #[test]
+fn lifecycle_commands_accept_force_and_json_flags() {
+    for args in [
+        vec![
+            "formless", "tools", "disable", "target", "--force", "--json",
+        ],
+        vec!["formless", "tools", "retire", "target", "--force", "--json"],
+        vec![
+            "formless", "tools", "rollback", "target", "--to", "1", "--force", "--json",
+        ],
+        vec!["formless", "tools", "purge", "target", "--force", "--json"],
+    ] {
+        assert!(
+            super::Cli::try_parse_from(args.iter()).is_ok(),
+            "{}",
+            args.join(" ")
+        );
+    }
+}
+
+#[test]
+fn lifecycle_json_output_is_valid_script_document() {
+    let impact: super::RegistryImpactPreview = serde_json::from_value(serde_json::json!({
+        "target":"module", "action":"delete", "id":"m", "name":"text_utils",
+        "dependents":[{"id":"t", "name":"consumer", "versions":[1,3],
+            "paths":[["consumer", "text_utils"]],
+            "path_provenance":[[["code_reference"]]], "derived_from":["code_reference"]}],
+        "sessions":[], "recent_invocations":[], "store_namespaces":[]
+    }))
+    .unwrap();
+    let output =
+        super::lifecycle_json_output(Some(&impact), &serde_json::json!({"deleted":"text_utils"}))
+            .unwrap();
+    let parsed: serde_json::Value = serde_json::from_str(&output).unwrap();
+    assert_eq!(
+        parsed["impact"]["dependents"][0]["versions"],
+        serde_json::json!([1, 3])
+    );
+    assert_eq!(
+        parsed["impact"]["dependents"][0]["path_provenance"][0][0][0],
+        "code_reference"
+    );
+    assert_eq!(parsed["result"]["deleted"], "text_utils");
+}
+
+#[test]
 fn root_and_command_groups_have_rendered_examples() {
     let root = command_tree();
     for command in std::iter::once(&root).chain(root.get_subcommands().filter(|child| {

@@ -2240,6 +2240,26 @@ pattern (§4.4).
   Session). Retirement is instant and global (uncallable everywhere), data
   retained, restorable from the Tool browser. **Purge** (permanent deletion
   of code, history, and metric tallies) is user-only, from the TUI.
+- **Lifecycle impact preview:** `PreviewRegistryImpact` is a read-only daemon
+  request used before retire, purge, rollback, switch-off and module delete or
+  rollback. It reports direct and transitive dependent Tools (from literal code
+  references and recorded nested Invocations), including affected Tool
+  versions and per-edge provenance for each dependency path, Sessions that list
+  or pin the affected Tools, counts of retained Invocations from the last 30 days, and
+  affected Tool-store namespace key/byte totals. Module previews include saved
+  consumer versions; module-browser `used_by` remains the current active
+  consumer list. It never returns store keys or values;
+  purge marks only the target Tool's `tool:<id>` namespace for deletion, while
+  shared namespaces and other Tool data are retained. Only literal shared
+  namespace declarations can be attributed to Tools. The CLI, TUI and web
+  show this preview before the lifecycle request; dependent Tools require an
+  explicit second confirmation. `retire_tool` returns the preview with
+  `requires_confirmation` when dependent Tools exist and retires only after a
+  confirming call with the matching one-use token. The token is bound to the
+  Session, Tool and preview, expires after five minutes, and cannot be replaced
+  by setting `confirm=true` on the first call. Retirement reasons must contain
+  at least eight non-whitespace characters. The preview itself changes no
+  registry, Session or store state.
 - Name collisions at creation are serialised by the daemon: a second creator
   gets the existing Tool and creates a new version instead of a duplicate.
 

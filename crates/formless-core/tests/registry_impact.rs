@@ -1,0 +1,342 @@
+use formless_core::{Config, Paths, Store};
+use formless_protocol::{RegistryImpactAction, RegistryImpactTarget, Request};
+use formless_runtime::Capabilities;
+use std::sync::Arc;
+
+fn fixture_paths(label: &str) -> (std::path::PathBuf, Paths) {
+    let root = std::env::temp_dir().join(format!(
+        "fl-registry-impact-{label}-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+    std::fs::create_dir_all(&paths.data_dir).unwrap();
+    std::fs::create_dir_all(&paths.config_dir).unwrap();
+    Config::default().save(&paths).unwrap();
+    (root, paths)
+}
+
+fn tool(store: &Store, name: &str, code: &str) -> formless_protocol::ToolInfo {
+    store
+        .create_tool_version(
+            name,
+            "fixture",
+            "{}",
+            "{}",
+            code,
+            &Capabilities::default(),
+            64,
+            "fixture",
+        )
+        .unwrap()
+        .0
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_preview_covers_transitive_calls_sessions_invocations_and_store_without_mutation() {
+    let (root, paths) = fixture_paths("tool");
+    let store = Store::open(&paths.db_file()).unwrap();
+    let a = tool(&store, "a", "function run() { return 'a'; }");
+    let b = tool(
+        &store,
+        "b",
+        r#"function run() { tools.call('a', {}); return store.get('k', {"ns": "team"}); }"#,
+    );
+    tool(
+        &store,
+        "c",
+        "function run() { return tools.call('b', {}); }",
+    );
+    let listed = store.create_session(Some("listed fixture".into())).unwrap();
+    let invoked = store
+        .create_session(Some("invoked only fixture".into()))
+        .unwrap();
+    let global_pin = store
+        .create_session(Some("global pin fixture".into()))
+        .unwrap();
+    store
+        .load_session_tools(&listed.id, &[a.id.clone(), b.id.clone()], "found")
+        .unwrap();
+    store.set_tool_pinned(&b.id, true).unwrap();
+    store
+        .kv_set(
+            &format!("tool:{}", a.id),
+            "local",
+            &serde_json::json!("opaque-fixture-value"),
+        )
+        .unwrap();
+    store
+        .kv_set(
+            "shared:team",
+            "shared-key",
+            &serde_json::json!("opaque-fixture-value"),
+        )
+        .unwrap();
+
+    let parent = store
+        .start_invocation(&b.id, 1, Some(&invoked.id), None, None, "{}")
+        .unwrap();
+    store
+        .start_invocation(&a.id, 1, Some(&listed.id), None, Some(&parent), "{}")
+        .unwrap();
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    let result = daemon
+        .handle(Request::PreviewRegistryImpact {
+            id: a.id.clone(),
+            target: RegistryImpactTarget::Tool,
+            action: RegistryImpactAction::Purge,
+        })
+        .await
+        .unwrap();
+
+    let dependents = result["dependents"].as_array().unwrap();
+    let names = dependents
+        .iter()
+        .map(|item| item["name"].as_str().unwrap())
+        .collect::<Vec<_>>();
+    let mut names = names;
+    names.sort();
+    assert_eq!(names, ["b", "c"]);
+    let b_impact = dependents.iter().find(|item| item["name"] == "b").unwrap();
+    assert_eq!(b_impact["paths"][0], serde_json::json!(["b", "a"]));
+    assert_eq!(
+        b_impact["derived_from"],
+        serde_json::json!(["code_reference", "recorded_invocation"])
+    );
+    assert_eq!(
+        b_impact["path_provenance"][0],
+        serde_json::json!([["code_reference", "recorded_invocation"]])
+    );
+    assert_eq!(
+        dependents.iter().find(|item| item["name"] == "c").unwrap()["paths"][0],
+        serde_json::json!(["c", "b", "a"])
+    );
+    assert_eq!(
+        dependents.iter().find(|item| item["name"] == "c").unwrap()["path_provenance"][0],
+        serde_json::json!([
+            ["code_reference"],
+            ["code_reference", "recorded_invocation"]
+        ])
+    );
+
+    let sessions = result["sessions"].as_array().unwrap();
+    assert_eq!(
+        sessions
+            .iter()
+            .find(|entry| entry["id"] == invoked.id)
+            .unwrap()["listed_tools"],
+        serde_json::json!(["b"])
+    );
+    let listed_impact = sessions
+        .iter()
+        .find(|session| session["id"] == listed.id)
+        .unwrap();
+    assert_eq!(listed_impact["listed_tools"], serde_json::json!(["a", "b"]));
+    assert_eq!(listed_impact["pinned_tools"], serde_json::json!(["b"]));
+    let global_pin_impact = sessions
+        .iter()
+        .find(|session| session["id"] == global_pin.id)
+        .unwrap();
+    assert_eq!(global_pin_impact["listed_tools"], serde_json::json!(["b"]));
+    assert_eq!(global_pin_impact["pinned_tools"], serde_json::json!(["b"]));
+
+    let invocations = result["recent_invocations"].as_array().unwrap();
+    assert_eq!(
+        invocations
+            .iter()
+            .map(|entry| (
+                entry["tool"].as_str().unwrap(),
+                entry["count"].as_i64().unwrap()
+            ))
+            .collect::<Vec<_>>(),
+        [("a", 1), ("b", 1), ("c", 0)]
+    );
+    let namespaces = result["store_namespaces"].as_array().unwrap();
+    let own = namespaces
+        .iter()
+        .find(|namespace| namespace["name"] == format!("tool:{}", a.id))
+        .unwrap();
+    assert_eq!(own["key_count"], 1);
+    assert_eq!(own["bytes"], 27);
+    assert_eq!(own["deleted"], true);
+    let shared = namespaces
+        .iter()
+        .find(|namespace| namespace["name"] == "shared:team")
+        .unwrap();
+    assert_eq!(shared["used_by"], serde_json::json!(["b"]));
+    assert_eq!(shared["bytes"], 32);
+    assert_eq!(shared["deleted"], false);
+    let serialized = result.to_string();
+    assert!(!serialized.contains("shared-key"));
+    assert!(!serialized.contains("opaque-fixture-value"));
+    assert_eq!(
+        store.kv_get(&format!("tool:{}", a.id), "local").unwrap(),
+        Some(serde_json::json!("opaque-fixture-value"))
+    );
+    assert_eq!(store.get_tool_by_name("a").unwrap().unwrap().0.name, "a");
+    assert_eq!(store.get_tool_by_name("b").unwrap().unwrap().0.name, "b");
+    drop(daemon);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn tool_dependency_path_selection_is_stable_and_preserves_each_edge_source() {
+    let (root, paths) = fixture_paths("diamond");
+    let store = Store::open(&paths.db_file()).unwrap();
+    let target = tool(&store, "target", "function run() { return 'target'; }");
+    let alpha = tool(&store, "alpha", "function run() { return 'alpha'; }");
+    tool(
+        &store,
+        "beta",
+        "function run() { return tools.call('target' /* fixture target */, {}); }",
+    );
+    tool(
+        &store,
+        "consumer",
+        "function run() { tools.call('beta', {}); return tools.call('alpha', {}); }",
+    );
+    let session = store
+        .create_session(Some("diamond fixture".into()))
+        .unwrap();
+    let parent = store
+        .start_invocation(&alpha.id, 1, Some(&session.id), None, None, "{}")
+        .unwrap();
+    store
+        .start_invocation(&target.id, 1, Some(&session.id), None, Some(&parent), "{}")
+        .unwrap();
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+
+    for _ in 0..5 {
+        let result = daemon
+            .handle(Request::PreviewRegistryImpact {
+                id: target.id.clone(),
+                target: RegistryImpactTarget::Tool,
+                action: RegistryImpactAction::Retire,
+            })
+            .await
+            .unwrap();
+        let dependents = result["dependents"].as_array().unwrap();
+        let beta = dependents
+            .iter()
+            .find(|item| item["name"] == "beta")
+            .unwrap();
+        assert_eq!(beta["paths"][0], serde_json::json!(["beta", "target"]));
+        let consumer = dependents
+            .iter()
+            .find(|item| item["name"] == "consumer")
+            .unwrap();
+        assert_eq!(
+            consumer["paths"][0],
+            serde_json::json!(["consumer", "alpha", "target"])
+        );
+        assert_eq!(
+            consumer["path_provenance"][0],
+            serde_json::json!([["code_reference"], ["recorded_invocation"]])
+        );
+        assert_eq!(
+            consumer["derived_from"],
+            serde_json::json!(["code_reference", "recorded_invocation"])
+        );
+    }
+
+    drop(daemon);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn module_preview_finds_historical_tool_versions_and_is_read_only() {
+    let (root, paths) = fixture_paths("module");
+    let store = Store::open(&paths.db_file()).unwrap();
+    let (module, _) = store
+        .create_module_version("text_utils", "fixture", "module.exports = {};", "fixture")
+        .unwrap();
+    store
+        .create_module_version(
+            "wrapper",
+            "fixture wrapper",
+            "module.exports = modules.load( 'text_utils' /* wrapped */);",
+            "fixture",
+        )
+        .unwrap();
+    tool(
+        &store,
+        "wrapper_user",
+        "function run() { return modules.load('wrapper'); }",
+    );
+    tool(
+        &store,
+        "wrapper_caller",
+        "function run() { return tools.call('wrapper_user', {}); }",
+    );
+    tool(
+        &store,
+        "computed_module_user",
+        "function run() { return modules.load('text_utils' + '_csv'); }",
+    );
+    let user = tool(
+        &store,
+        "module_user",
+        "function run() { return requireModule('text_utils').read(); }",
+    );
+    store
+        .create_tool_version(
+            "module_user",
+            "fixture",
+            "{}",
+            "{}",
+            "function run() { return 'new current version'; }",
+            &Capabilities::default(),
+            64,
+            "fixture",
+        )
+        .unwrap();
+    let session = store.create_session(Some("module fixture".into())).unwrap();
+    store
+        .load_session_tools(&session.id, std::slice::from_ref(&user.id), "found")
+        .unwrap();
+    assert_eq!(
+        store.module_dependents("text_utils").unwrap(),
+        ["computed_module_user"]
+    );
+    assert_eq!(
+        store.module_dependents("wrapper").unwrap(),
+        ["wrapper_user"]
+    );
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+
+    for action in [RegistryImpactAction::Delete, RegistryImpactAction::Rollback] {
+        let result = daemon
+            .handle(Request::PreviewRegistryImpact {
+                id: module.id.clone(),
+                target: RegistryImpactTarget::Module,
+                action,
+            })
+            .await
+            .unwrap();
+        assert_eq!(result["dependents"][0]["name"], "module_user");
+        assert_eq!(result["dependents"][0]["versions"], serde_json::json!([1]));
+        assert_eq!(
+            result["dependents"][1]["paths"][0],
+            serde_json::json!(["wrapper_caller", "wrapper_user", "wrapper", "text_utils"])
+        );
+        assert_eq!(result["sessions"][0]["id"], session.id);
+        assert_eq!(
+            store.find_module(&module.id).unwrap().unwrap().name,
+            "text_utils"
+        );
+        assert_eq!(
+            store
+                .get_tool_by_name("module_user")
+                .unwrap()
+                .unwrap()
+                .0
+                .current_version,
+            2
+        );
+    }
+
+    drop(daemon);
+    drop(store);
+    std::fs::remove_dir_all(root).unwrap();
+}

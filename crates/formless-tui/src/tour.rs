@@ -40,7 +40,7 @@ impl App {
         if !self
             .pending
             .values()
-            .any(|kind| *kind == Pending::TourSession)
+            .any(|kind| matches!(kind, Pending::TourSession))
         {
             self.request(Pending::TourSession, Request::CreateTourSession);
         }

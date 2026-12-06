@@ -51,7 +51,8 @@ use formless_core::daemon::{daemon_reachable, Daemon};
 use formless_core::provider::probe_blocking;
 use formless_core::{Config, Paths};
 use formless_protocol::{
-    ApprovalScope, Event, Question, QuestionAnswer, Request, SendMode, ServerMessage, SessionInfo,
+    ApprovalScope, Event, Question, QuestionAnswer, RegistryImpactAction, RegistryImpactPreview,
+    RegistryImpactTarget, Request, SendMode, ServerMessage, SessionInfo,
 };
 use formless_tui::local_timestamp;
 use serde_json::Value;
@@ -805,10 +806,16 @@ enum ToolsAction {
         #[arg(long)]
         show_pinned: bool,
     },
-    /// Switch a Tool off: hidden from the agent and uncallable, nothing else changes
+    /// Preview the impact before switching a Tool off
     Disable {
         /// Tool name or ID
         name: String,
+        /// Skip dependency confirmation; the impact preview is still printed
+        #[arg(long)]
+        force: bool,
+        /// Print the impact and result as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Switch a Tool back on
     Enable {
@@ -853,9 +860,12 @@ enum ToolsAction {
     Retire {
         /// Tool name or ID
         name: String,
-        /// Retire even when other Tools use it (required when not on a terminal)
+        /// Skip dependency confirmation; the impact preview is still printed
         #[arg(long)]
         force: bool,
+        /// Print the impact and result as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Bring a retired Tool back
     Restore {
@@ -869,14 +879,23 @@ enum ToolsAction {
         /// Version number to make current; omit for the preceding version
         #[arg(long)]
         to: Option<i64>,
+        /// Skip dependency confirmation; the impact preview is still printed
+        #[arg(long)]
+        force: bool,
+        /// Print the impact and result as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Delete a Tool and all its versions and history for good
     Purge {
         /// Tool name or ID
         name: String,
-        /// Required without a terminal to confirm on
+        /// Skip interactive and name confirmations; the impact preview is still printed
         #[arg(long)]
         force: bool,
+        /// Print the impact and result as JSON
+        #[arg(long)]
+        json: bool,
     },
     /// Run a Tool directly; sensitive Capabilities are denied unless --yes
     Run {
@@ -9501,23 +9520,242 @@ fn naming_model_status(paths: &Paths, cfg: &Config) -> String {
 }
 
 /// `tools disable|enable`.
-fn set_tool_disabled(paths: &Paths, name: &str, disabled: bool) -> Result<()> {
+fn set_tool_disabled(
+    paths: &Paths,
+    name: &str,
+    disabled: bool,
+    force: bool,
+    json: bool,
+) -> Result<()> {
     use formless_tui::client::request_once;
     let tool = find_tool(paths, name)?;
-    request_once(
+    let preview = if disabled {
+        Some(registry_impact(
+            paths,
+            &tool.id,
+            RegistryImpactTarget::Tool,
+            RegistryImpactAction::Disable,
+        )?)
+    } else {
+        None
+    };
+    if let Some(preview) = &preview {
+        print_registry_impact(preview, json)?;
+        confirm_registry_impact(
+            preview,
+            force,
+            "Switch it off anyway? [y/N] ",
+            "not switched off",
+        )?;
+    }
+    let result = request_once(
         paths,
         Request::SetToolDisabled {
-            id: tool.id,
+            id: tool.id.clone(),
             disabled,
         },
     )?;
-    if disabled {
+    if json {
+        println!("{}", lifecycle_json_output(preview.as_ref(), &result)?);
+    } else if disabled {
         println!(
             "switched off {}: the agent can't find or call it until `formless tools enable {}`",
             tool.name, tool.name
         );
     } else {
         println!("switched on {}", tool.name);
+    }
+    Ok(())
+}
+
+fn registry_impact(
+    paths: &Paths,
+    id: &str,
+    target: RegistryImpactTarget,
+    action: RegistryImpactAction,
+) -> Result<RegistryImpactPreview> {
+    let value = formless_tui::client::request_once(
+        paths,
+        Request::PreviewRegistryImpact {
+            id: id.to_string(),
+            target,
+            action,
+        },
+    )?;
+    Ok(serde_json::from_value(value)?)
+}
+
+fn print_registry_impact(preview: &RegistryImpactPreview, json: bool) -> Result<()> {
+    use std::io::IsTerminal;
+
+    if json {
+        // Keep stdout machine-readable while still showing the impact before
+        // an interactive confirmation.
+        if std::io::stdin().is_terminal() {
+            eprintln!("{}", serde_json::to_string_pretty(preview)?);
+        }
+        return Ok(());
+    }
+    println!(
+        "Impact preview: {} {}",
+        preview.name,
+        impact_action_name(preview.action)
+    );
+    if preview.dependents.is_empty() {
+        println!("  dependent Tools: none");
+    } else {
+        println!("  dependent Tools: {}", impact_dependency_count(preview));
+        for dependent in &preview.dependents {
+            let path_index = 0;
+            let path = dependent
+                .paths
+                .get(path_index)
+                .map(|path| {
+                    registry_impact_path(
+                        path,
+                        dependent
+                            .path_provenance
+                            .get(path_index)
+                            .map(Vec::as_slice)
+                            .unwrap_or_default(),
+                        &dependent.derived_from,
+                    )
+                })
+                .unwrap_or_else(|| dependent.name.clone());
+            let versions = dependent
+                .versions
+                .iter()
+                .map(|version| format!("v{version}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            println!(
+                "    {path}{}",
+                if versions.is_empty() {
+                    String::new()
+                } else {
+                    format!(" ({versions})")
+                }
+            );
+        }
+    }
+    if preview.sessions.is_empty() {
+        println!("  affected Sessions: none");
+    } else {
+        println!("  affected Sessions: {}", preview.sessions.len());
+        for session in &preview.sessions {
+            println!(
+                "    {} — listed: {}; pinned: {}",
+                session.name,
+                session.listed_tools.join(", "),
+                session.pinned_tools.join(", ")
+            );
+        }
+    }
+    if !preview.recent_invocations.is_empty() {
+        println!(
+            "  Retained Invocations in the last 30 days: {}",
+            preview
+                .recent_invocations
+                .iter()
+                .map(|entry| format!("{} {}", entry.count, entry.tool))
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+    }
+    if !preview.store_namespaces.is_empty() {
+        println!("  store data:");
+        for namespace in &preview.store_namespaces {
+            let disposition = if namespace.deleted {
+                "deleted by purge"
+            } else {
+                "retained"
+            };
+            let users = if namespace.used_by.is_empty() {
+                String::new()
+            } else {
+                format!("; used by {}", namespace.used_by.join(", "))
+            };
+            println!(
+                "    {}: {} keys, {} bytes ({disposition}{users})",
+                namespace.name, namespace.key_count, namespace.bytes
+            );
+        }
+    }
+    Ok(())
+}
+
+fn registry_impact_path(
+    path: &[String],
+    provenance: &[Vec<String>],
+    fallback: &[String],
+) -> String {
+    let path_text = path.join(" → ");
+    let edge_sources = provenance
+        .iter()
+        .enumerate()
+        .filter_map(|(index, sources)| {
+            Some(format!(
+                "{}→{}: {}",
+                path.get(index)?,
+                path.get(index + 1)?,
+                sources.join("+")
+            ))
+        })
+        .collect::<Vec<_>>();
+    let source_text = if edge_sources.is_empty() {
+        fallback.join(", ")
+    } else {
+        edge_sources.join("; ")
+    };
+    if source_text.is_empty() {
+        path_text
+    } else {
+        format!("{path_text} [{source_text}]")
+    }
+}
+
+fn lifecycle_json_output(
+    impact: Option<&RegistryImpactPreview>,
+    result: &serde_json::Value,
+) -> Result<String> {
+    Ok(serde_json::to_string_pretty(
+        &serde_json::json!({"impact": impact, "result": result}),
+    )?)
+}
+
+fn impact_dependency_count(preview: &RegistryImpactPreview) -> usize {
+    preview.dependents.len()
+}
+
+fn impact_action_name(action: RegistryImpactAction) -> &'static str {
+    match action {
+        RegistryImpactAction::Retire => "retire",
+        RegistryImpactAction::Purge => "purge",
+        RegistryImpactAction::Rollback => "rollback",
+        RegistryImpactAction::Disable => "disable",
+        RegistryImpactAction::Delete => "delete",
+    }
+}
+
+fn confirm_registry_impact(
+    preview: &RegistryImpactPreview,
+    force: bool,
+    question: &str,
+    refusal: &str,
+) -> Result<()> {
+    if preview.dependents.is_empty() || force {
+        return Ok(());
+    }
+    use std::io::IsTerminal;
+    let count = impact_dependency_count(preview);
+    eprintln!("{} Tools call this", count);
+    if !std::io::stdin().is_terminal() {
+        return Err(usage(&format!(
+            "{refusal}: pass --force to confirm without a terminal"
+        )));
+    }
+    if !confirm(question)? {
+        return Err(usage(refusal));
     }
     Ok(())
 }
@@ -9693,8 +9931,10 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
             println!("undone: {}", v["undone"].as_str().unwrap_or_default());
             Ok(())
         }
-        ToolsAction::Disable { name } => set_tool_disabled(&paths, &name, true),
-        ToolsAction::Enable { name } => set_tool_disabled(&paths, &name, false),
+        ToolsAction::Disable { name, force, json } => {
+            set_tool_disabled(&paths, &name, true, force, json)
+        }
+        ToolsAction::Enable { name } => set_tool_disabled(&paths, &name, false, false, false),
         ToolsAction::Pin { name } => set_tool_pinned(&paths, &name, true),
         ToolsAction::Unpin { name } => set_tool_pinned(&paths, &name, false),
         ToolsAction::Tag { name, tags, clear } => {
@@ -9717,9 +9957,16 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
             println!("{name}: {tags}");
             Ok(())
         }
-        ToolsAction::Retire { name, force } => set_tool_retired(&paths, &name, true, force),
-        ToolsAction::Restore { name } => set_tool_retired(&paths, &name, false, false),
-        ToolsAction::Rollback { name, to } => {
+        ToolsAction::Retire { name, force, json } => {
+            set_tool_retired(&paths, &name, true, force, json)
+        }
+        ToolsAction::Restore { name } => set_tool_retired(&paths, &name, false, false, false),
+        ToolsAction::Rollback {
+            name,
+            to,
+            force,
+            json,
+        } => {
             let tool = find_tool(&paths, &name)?;
             let version = to.unwrap_or(tool.current_version - 1);
             if version < 1 || version == tool.current_version {
@@ -9729,27 +9976,44 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
                 );
                 exit_cli(2);
             }
-            request_once(
+            let preview = registry_impact(
+                &paths,
+                &tool.id,
+                RegistryImpactTarget::Tool,
+                RegistryImpactAction::Rollback,
+            )?;
+            print_registry_impact(&preview, json)?;
+            confirm_registry_impact(
+                &preview,
+                force,
+                "Roll it back anyway? [y/N] ",
+                "not rolled back",
+            )?;
+            let result = request_once(
                 &paths,
                 Request::RollbackTool {
                     id: tool.id.clone(),
                     version,
                 },
             )?;
-            println!("{} now runs v{version}", tool.name);
+            if json {
+                println!("{}", lifecycle_json_output(Some(&preview), &result)?);
+            } else {
+                println!("{} now runs v{version}", tool.name);
+            }
             Ok(())
         }
-        ToolsAction::Purge { name, force } => {
+        ToolsAction::Purge { name, force, json } => {
             use std::io::{BufRead, IsTerminal, Write};
             let tool = find_tool(&paths, &name)?;
-            let dependents = tool_dependents(&paths, &tool.id);
-            if !dependents.is_empty() {
-                eprintln!(
-                    "warning: {} is used by {}; their calls to it will fail",
-                    tool.name,
-                    dependents.join(", ")
-                );
-            }
+            let preview = registry_impact(
+                &paths,
+                &tool.id,
+                RegistryImpactTarget::Tool,
+                RegistryImpactAction::Purge,
+            )?;
+            print_registry_impact(&preview, json)?;
+            confirm_registry_impact(&preview, force, "Purge it anyway? [y/N] ", "not purged")?;
             if !force {
                 if !std::io::stdin().is_terminal() {
                     eprintln!(
@@ -9770,13 +10034,17 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
                     exit_cli(2);
                 }
             }
-            request_once(
+            let result = request_once(
                 &paths,
                 Request::PurgeTool {
                     id: tool.id.clone(),
                 },
             )?;
-            println!("purged {}", tool.name);
+            if json {
+                println!("{}", lifecycle_json_output(Some(&preview), &result)?);
+            } else {
+                println!("purged {}", tool.name);
+            }
             Ok(())
         }
         ToolsAction::Import { file, yes } => {
@@ -9901,43 +10169,31 @@ fn confirm(question: &str) -> Result<bool> {
     Ok(matches!(line.trim().to_lowercase().as_str(), "y" | "yes"))
 }
 
-/// Tools whose code calls this one (SPEC §10.4).
-fn tool_dependents(paths: &Paths, id: &str) -> Vec<String> {
-    formless_tui::client::request_once(paths, Request::GetTool { id: id.into() })
-        .ok()
-        .and_then(|v| serde_json::from_value(v["used_by"].clone()).ok())
-        .unwrap_or_default()
-}
-
-/// Retire or restore a Tool by name or id. Retiring one that others call
-/// warns, and asks on a terminal.
-fn set_tool_retired(paths: &Paths, name: &str, retire: bool, force: bool) -> Result<()> {
+/// Retire or restore a Tool by name or id.
+fn set_tool_retired(
+    paths: &Paths,
+    name: &str,
+    retire: bool,
+    force: bool,
+    json: bool,
+) -> Result<()> {
     let tool = find_tool(paths, name)?;
     let id = tool.id.clone();
-    let dependents = if retire {
-        tool_dependents(paths, &id)
+    let preview = if retire {
+        Some(registry_impact(
+            paths,
+            &id,
+            RegistryImpactTarget::Tool,
+            RegistryImpactAction::Retire,
+        )?)
     } else {
-        Vec::new()
+        None
     };
-    if !dependents.is_empty() {
-        eprintln!(
-            "warning: {} is used by {}; their calls to it will fail until it is restored",
-            tool.name,
-            dependents.join(", ")
-        );
-        use std::io::IsTerminal;
-        if !force {
-            if !std::io::stdin().is_terminal() {
-                return Err(usage(
-                    "not retired: pass --force to retire a Tool others use when not on a terminal",
-                ));
-            }
-            if !confirm("Retire it anyway? [y/N] ")? {
-                return Err(usage("not retired"));
-            }
-        }
+    if let Some(preview) = &preview {
+        print_registry_impact(preview, json)?;
+        confirm_registry_impact(preview, force, "Retire it anyway? [y/N] ", "not retired")?;
     }
-    formless_tui::client::request_once(
+    let result = formless_tui::client::request_once(
         paths,
         if retire {
             Request::RetireTool { id }
@@ -9945,11 +10201,15 @@ fn set_tool_retired(paths: &Paths, name: &str, retire: bool, force: bool) -> Res
             Request::RestoreTool { id }
         },
     )?;
-    println!(
-        "{} {}",
-        if retire { "retired" } else { "restored" },
-        tool.name
-    );
+    if json {
+        println!("{}", lifecycle_json_output(preview.as_ref(), &result)?);
+    } else {
+        println!(
+            "{} {}",
+            if retire { "retired" } else { "restored" },
+            tool.name
+        );
+    }
     Ok(())
 }
 
@@ -11231,6 +11491,10 @@ mod tests {
 
     #[test]
     fn profile_clone_copies_tools_and_sessions_and_rekeys_only_stored_credentials() {
+        isolated_maintenance_assertions("clone");
+    }
+
+    fn profile_clone_assertions() {
         install_profile_test_keyring();
         let (_fixture, base) = MaintenanceFixture::new();
         let suffix = std::process::id().to_string();
@@ -11782,7 +12046,7 @@ mod tests {
     fn isolated_maintenance_assertions(mode: &str) {
         assert!(matches!(
             mode,
-            "failure" | "inventory" | "release" | "refusal"
+            "clone" | "failure" | "inventory" | "release" | "refusal"
         ));
         let mut child = IsolatedMaintenanceProcess(
             std::process::Command::new(std::env::current_exe().unwrap())
@@ -11831,6 +12095,7 @@ mod tests {
     #[ignore = "private subprocess fixture for immediate maintenance lock assertions"]
     fn maintenance_isolation_child_fixture() {
         match std::env::var("FORMLESS_TEST_MAINTENANCE_ISOLATION").as_deref() {
+            Ok("clone") => profile_clone_assertions(),
             Ok("failure") => uninstall_failure_assertions(),
             Ok("inventory") => uninstall_inventory_change_assertions(),
             Ok("release") => maintenance_release_assertions(),
