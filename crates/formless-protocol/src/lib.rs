@@ -3622,6 +3622,16 @@ pub enum Request {
         #[serde(default)]
         length: Option<usize>,
     },
+    /// Read a bounded binary slice of an attachment recorded by this Session.
+    /// The daemon verifies the message reference and never returns its path.
+    GetAttachment {
+        session_id: String,
+        id: String,
+        #[serde(default)]
+        offset: Option<usize>,
+        #[serde(default)]
+        length: Option<usize>,
+    },
     /// Providers and Roles (SPEC §4.5): `{"providers": [...], "roles": {...}}`
     /// (never API keys; `has_key` says whether one is stored).
     ListProviders,
@@ -5465,6 +5475,19 @@ mod tests {
         assert!(matches!(newer.request, Request::Ping));
         let round = serde_json::to_string(&newer).unwrap();
         assert!(serde_json::from_str::<RequestEnvelope>(&round).is_ok());
+    }
+
+    #[test]
+    fn get_attachment_ranges_default_to_the_first_page() {
+        let envelope: RequestEnvelope = serde_json::from_value(serde_json::json!({
+            "id": 6,
+            "protocol": 1,
+            "request": {"type": "get_attachment", "session_id": "s1", "id": "a1"}
+        }))
+        .unwrap();
+        assert!(matches!(envelope.request, Request::GetAttachment {
+            session_id, id, offset: None, length: None
+        } if session_id == "s1" && id == "a1"));
     }
 
     #[test]

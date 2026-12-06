@@ -50,6 +50,10 @@ async fn local_web_ui_is_locked_to_this_origin_and_a_one_time_token() {
         .to_str()
         .unwrap()
         .contains("default-src 'none'"));
+    assert!(page.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .contains("media-src blob:"));
     assert!(page.text().await.unwrap().contains("formless-local"));
     // The installable shell: manifest, service worker and icons.
     for (path, kind) in [
