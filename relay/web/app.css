@@ -719,8 +719,9 @@ h3 { font-size: 0.9375rem; margin: 1.375rem 0 0.5rem; }
 .attachment-options { display: grid; gap: 0.5rem; }
 .attachment-options p, .attachment-options ul { margin: 0; }
 .attachment-options ul { padding-left: 1.25rem; }
-.attachment-original-choice { display: flex; align-items: flex-start; gap: 0.5rem; }
-.attachment-original-choice input { flex-shrink: 0; }
+.attachment-original-choice { display: grid; grid-template-columns: auto minmax(0, 1fr); align-items: start; gap: 0.5rem; overflow-wrap: anywhere; }
+/* The modal's full-width text-input style must not size the native checkbox. */
+.attachment-original-choice > input { width: auto; padding: 0; margin: 0.25em 0 0; }
 .attach-chip .btn { flex-shrink: 0; padding: 0 0.25rem; line-height: 1; }
 .attachment-history { display: grid; gap: 0.25rem; margin-top: 0.35rem; }
 .attachment-history-row { display: flex; align-items: center; flex-wrap: wrap; gap: 0.35rem; min-width: 0; }

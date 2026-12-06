@@ -421,7 +421,21 @@ fn real_daemon_provider_send_navigation_resources_and_reconnect() {
     // fixture's runtime before deleting files that Windows still has open.
     drop(runtime);
     // Keep private fixture evidence on panic; remove only this test's tree.
-    std::fs::remove_dir_all(root).unwrap();
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::remove_dir_all(&root) {
+            Ok(()) => break,
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(32) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Windows fixture handles did not close before cleanup: {}: {error}",
+                    root.display()
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => panic!("cannot remove fixture {}: {error}", root.display()),
+        }
+    }
 }
 
 async fn exercise_daemon_reconnect(root: &std::path::Path) {
@@ -1469,6 +1483,7 @@ async fn exercise_daemon_reconnect(root: &std::path::Path) {
         .unwrap()
         .unwrap();
     provider.abort();
+    let _ = provider.await;
     let retired = Arc::downgrade(&daemon2);
     drop(daemon2);
     tokio::time::timeout(Duration::from_secs(10), async {
