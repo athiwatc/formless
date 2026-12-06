@@ -9866,7 +9866,7 @@
       lines.push("• " + session.name + " · listed: " + (session.listed_tools || []).join(", ") + " · pinned: " + (session.pinned_tools || []).join(", "));
     }
     const calls = impact.recent_invocations || [];
-    if (calls.length) lines.push("Invocations (last 30 days): " + calls.map((entry) => entry.count + " " + entry.tool).join(", "));
+    if (calls.length) lines.push("Retained Invocations (last 30 days): " + calls.map((entry) => entry.count + " " + entry.tool).join(", "));
     for (const namespace of impact.store_namespaces || []) {
       lines.push("Store " + namespace.name + ": " + namespace.key_count + " keys, " + namespace.bytes + " bytes" + (namespace.deleted ? " · deleted" : " · retained") + ((namespace.used_by || []).length ? " · used by " + namespace.used_by.join(", ") : ""));
     }

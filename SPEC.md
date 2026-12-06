@@ -2235,7 +2235,7 @@ pattern (§4.4).
   rollback. It reports direct and transitive dependent Tools (from literal code
   references and recorded nested Invocations), including affected Tool
   versions and per-edge provenance for each dependency path, Sessions that list
-  or pin the affected Tools, their Invocation counts from the last 30 days, and
+  or pin the affected Tools, counts of retained Invocations from the last 30 days, and
   affected Tool-store namespace key/byte totals. Module previews include saved
   consumer versions; module-browser `used_by` remains the current active
   consumer list. It never returns store keys or values;

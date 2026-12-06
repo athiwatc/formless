@@ -637,7 +637,7 @@ fn registry_impact_summary(preview: &RegistryImpactPreview) -> String {
     }
     if !preview.recent_invocations.is_empty() {
         lines.push(format!(
-            "Invocations (last 30 days): {}",
+            "Retained Invocations (last 30 days): {}",
             preview
                 .recent_invocations
                 .iter()

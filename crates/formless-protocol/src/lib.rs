@@ -1862,6 +1862,7 @@ pub struct RegistryImpactPreview {
     pub name: String,
     pub dependents: Vec<RegistryImpactDependency>,
     pub sessions: Vec<RegistryImpactSession>,
+    /// Retained Invocation records from the last 30 days; excludes pruned records.
     pub recent_invocations: Vec<RegistryImpactInvocationCount>,
     pub store_namespaces: Vec<RegistryImpactStoreNamespace>,
 }

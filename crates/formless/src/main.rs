@@ -9360,7 +9360,7 @@ fn print_registry_impact(preview: &RegistryImpactPreview, json: bool) -> Result<
     }
     if !preview.recent_invocations.is_empty() {
         println!(
-            "  Invocations in the last 30 days: {}",
+            "  Retained Invocations in the last 30 days: {}",
             preview
                 .recent_invocations
                 .iter()
