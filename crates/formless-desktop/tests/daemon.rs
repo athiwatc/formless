@@ -403,10 +403,28 @@ async fn until(client: &Client, stage: &'static str, mut predicate: impl FnMut(U
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_daemon_provider_send_navigation_resources_and_reconnect() {
+#[test]
+fn real_daemon_provider_send_navigation_resources_and_reconnect() {
     let env = credential_env::EnvGuard::isolated();
     env.set("FORMLESS_API_KEY", "private-desktop-fixture-key");
+    let root = std::env::temp_dir().join(format!(
+        "fl-desk-{}",
+        &uuid::Uuid::new_v4().to_string()[..8]
+    ));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(exercise_daemon_reconnect(&root));
+    // A zero Arc count can precede the daemon's field destructors. Join the
+    // fixture's runtime before deleting files that Windows still has open.
+    drop(runtime);
+    // Keep private fixture evidence on panic; remove only this test's tree.
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+async fn exercise_daemon_reconnect(root: &std::path::Path) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
@@ -453,10 +471,6 @@ async fn real_daemon_provider_send_navigation_resources_and_reconnect() {
         }));
     let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let root = std::env::temp_dir().join(format!(
-        "fl-desk-{}",
-        &uuid::Uuid::new_v4().to_string()[..8]
-    ));
     let paths = Paths::from_dirs(root.join("d"), root.join("c")).unwrap();
     let mut config = Config::default();
     config.provider.base_url = base_url;
@@ -1464,8 +1478,6 @@ async fn real_daemon_provider_send_navigation_resources_and_reconnect() {
     })
     .await
     .expect("fixture tasks retained the Profile lease during cleanup");
-    // Keep private fixture evidence on panic; remove only this test's tree.
-    std::fs::remove_dir_all(root).unwrap();
 }
 
 #[cfg(unix)]
