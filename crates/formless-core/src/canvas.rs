@@ -1,5 +1,5 @@
 use crate::{storage::CanvasArtifactRecord, Paths, Store};
-use anyhow::{anyhow, bail, Context, Result};
+use anyhow::{bail, Context, Result};
 use formless_protocol::CanvasVersionInfo;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
