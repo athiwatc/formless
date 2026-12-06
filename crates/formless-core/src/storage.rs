@@ -6374,8 +6374,6 @@ impl Store {
         name: &str,
     ) -> Result<Vec<(String, String, i64, i64, bool)>> {
         let lower = name.to_lowercase();
-        let patterns = ["requiremodule", "modules.load"]
-            .map(|function| ["\"", "'", "`"].map(|q| format!("{function}({q}{lower}{q}")));
         let mut stmt = self.ps(
             "SELECT t.id, t.name, v.version, t.current_version, t.retired, v.code
              FROM tools AS t
@@ -6400,10 +6398,10 @@ impl Store {
         })?;
         rows.filter_map(|row| match row {
             Ok((id, tool, version, current_version, retired, code))
-                if patterns
+                if crate::tools::code_dependencies(&code)
+                    .1
                     .iter()
-                    .flatten()
-                    .any(|pattern| code.to_lowercase().contains(pattern)) =>
+                    .any(|module| module.to_lowercase() == lower) =>
             {
                 Some(Ok((id, tool, version, current_version, retired)))
             }

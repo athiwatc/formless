@@ -251,14 +251,14 @@ async fn module_preview_finds_historical_tool_versions_and_is_read_only() {
         .create_module_version(
             "wrapper",
             "fixture wrapper",
-            "module.exports = requireModule('text_utils');",
+            "module.exports = modules.load( 'text_utils');",
             "fixture",
         )
         .unwrap();
     tool(
         &store,
         "wrapper_user",
-        "function run() { return requireModule('wrapper'); }",
+        "function run() { return modules.load( 'wrapper'); }",
     );
     tool(
         &store,
@@ -287,6 +287,10 @@ async fn module_preview_finds_historical_tool_versions_and_is_read_only() {
         .load_session_tools(&session.id, std::slice::from_ref(&user.id), "found")
         .unwrap();
     assert!(store.module_dependents("text_utils").unwrap().is_empty());
+    assert_eq!(
+        store.module_dependents("wrapper").unwrap(),
+        ["wrapper_user"]
+    );
     let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
 
     for action in [RegistryImpactAction::Delete, RegistryImpactAction::Rollback] {

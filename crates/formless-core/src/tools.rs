@@ -1008,7 +1008,7 @@ fn word_match(a: &str, b: &str) -> bool {
 
 /// What a Tool's code depends on: the Tools it calls (`tools.call("x")`,
 /// or a saved script's `uses` list) and the modules it loads
-/// (`requireModule("y")`), each sorted and deduplicated. Only literal
+/// (`requireModule("y")` or `modules.load("y")`), each sorted and deduplicated. Only literal
 /// names count; a name built at run time can't be known.
 pub fn code_dependencies(code: &str) -> (Vec<String>, Vec<String>) {
     fn literal_args(code: &str, call: &str) -> Vec<String> {
@@ -1042,6 +1042,7 @@ pub fn code_dependencies(code: &str) -> (Vec<String>, Vec<String>) {
         }
     }
     let mut modules = literal_args(code, "requireModule(");
+    modules.extend(literal_args(code, "modules.load("));
     for list in [&mut tools, &mut modules] {
         list.sort();
         list.dedup();
