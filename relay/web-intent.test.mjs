@@ -50,9 +50,15 @@ function setup(names, extras = {}) {
     forecastRevision: 0, scheduleForecast() {}, invalidateBranchSummary() {}, branchSummaryEvent() {}, setTimeout: f => f(), rememberFocus() {}, restoreFocus() {},
     // These tests isolate intent/data behavior; real focus/inert behavior runs
     // against the complete shipped UI in web-focus.browser-test.py.
-    document: { activeElement: null }, popoverTrigger: null, focusBefore: {}, openDialog() {}, closeDialog() {}, activeDialog: () => null,
+    document: { activeElement: null }, dialogStack: [], popoverTrigger: null, focusBefore: {}, openDialog() {}, closeDialog() {}, activeDialog: () => null,
     renderChips() {}, renderOutbox() {}, renderComposer() {}, setView() {}, note() {}, ask: async () => null, autosize() {}, currentTopicAttempt: () => null,
     renderTopicNavigation() {}, topicSessionIds: () => new Set(),
+    isImageAttachment: file => (file.type || '').startsWith('image/'),
+    chooseAttachmentOptions: async () => ({ preserveOriginal: false }),
+    hasPendingAttachmentTransfers: () => false,
+    attachmentTransferSequence: 0,
+    addAttachmentTransfer() {},
+    removeAttachmentTransfer() {},
     ...extras,
     request: async req => req.type === 'ping'
       ? { features: extras.pingFeatures || ['durable_outbox_v1'] }
@@ -66,7 +72,7 @@ function setup(names, extras = {}) {
     vm.runInContext(['currentRunTarget', 'ensureRunTarget'].map(fn).join('\n'), context);
   }
   const storageFunctions = ['outboxStorageKey','draftStorageKey','attachmentStorageKey','sessionCacheKey','outboxLockName','sessionStorageKey','loadDraft','normalizeTextareaValue','sharedSlashDraftKey','sharedSlashDraftValue','rememberSharedSlashDraft','clearSharedSlashDraft','clearEditedSharedSlashDraft','isSharedSlashDraft','shareSendBlocked','clearShareAttachmentFailure','resolveFailedSharedFiles','clearSubmittedDraft','loadOutbox','saveDraft','restoreDraft','persistOutbox','hasOutboxLock','withOutboxLock','refreshOutbox','activateStorageScope','loadAttachmentInventory','saveAttachmentInventory','refreshAttachmentInventory','fetchFreshAttachmentInventory','enqueueOutbox','canFlushOutbox','discardOutbox','flushOutbox','onStorage'];
-  const dependencies = [...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
+  const dependencies = [...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview'] : []), ...(names.some(name => ['pushOn', 'restorePushSubscription'].includes(name)) ? ['pushReplacementEndpoint'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
   if (names.includes('showNextAsk')) vm.runInContext(source.slice(source.indexOf('  let askResolve'), source.indexOf('  /** Promise-based prompt')), context);
   if (names.includes('renderApproval') || names.includes('branchSummaryReviewText')) {
     const start = source.indexOf('  const BIDI =');
@@ -279,11 +285,22 @@ test('the composer disables Send and submit refuses while share attachment work 
 
 test('discarding a permanently failed shared file is explicit and leaves the caption unsent', async () => {
   const oversized = new File(['too big'], 'oversized.pdf', { type: 'application/pdf' });
+  const unrelated = new File(['other'], 'other.pdf', { type: 'application/pdf' });
+  const transfers = new Map();
+  const revoked = [];
   const stored = [], prompts = [];
   let sends = 0;
-  const c = setup(['incomingShareText', 'incomingShareFile', 'applyIncomingShare', 'saveDraft', 'shareSendBlocked', 'submit'], {
+  const c = setup(['incomingShareText', 'incomingShareFile', 'applyIncomingShare', 'saveDraft', 'shareSendBlocked', 'submit', 'discardAttachmentTransfers'], {
     File, Blob,
-    attachFiles: async files => files,
+    attachmentTransfers: transfers,
+    URL: { revokeObjectURL: url => revoked.push(url) },
+    attachFiles: async files => {
+      transfers.set('A', [
+        { id: 'failed', sourceFile: files[0], previewUrl: 'blob:failed' },
+        { id: 'unrelated', sourceFile: unrelated, previewUrl: 'blob:unrelated' },
+      ]);
+      return files;
+    },
     ask: async options => { prompts.push(options); return true; },
     storeIncomingShare: async share => stored.push({ ...share, files: [...share.files] }),
     submit: () => { sends++; },
@@ -294,6 +311,12 @@ test('discarding a permanently failed shared file is explicit and leaves the cap
   assert.match(prompts[0].text, /will not be sent/);
   assert.equal(prompts[0].ok, 'Discard failed files');
   assert.deepEqual(stored.at(-1).files, []);
+  const remainingTransfers = transfers.get('A');
+  assert.equal(remainingTransfers.length, 1);
+  assert.equal(remainingTransfers[0].id, 'unrelated');
+  assert.equal(remainingTransfers[0].sourceFile, unrelated);
+  assert.equal(remainingTransfers[0].previewUrl, 'blob:unrelated');
+  assert.deepEqual(revoked, ['blob:failed']);
   assert.equal(c.$('input').value, 'caption');
   assert.equal(c.shareSendBlocked(), false);
   assert.equal(sends, 0);
@@ -598,6 +621,7 @@ test('staged share attachments restore as chips after the inbox record is comple
     'refreshAttachmentInventory', 'saveAttachmentInventory', 'loadAttachmentInventory', 'attachmentStorageKey',
   ], {
     prefs, File, Blob,
+    chooseAttachmentOptions: async () => ({ preserveOriginal: true }),
     uploadFile: async (sessionId, file) => ({ ...attachment, name: file.name, session_id: sessionId }),
     request: async request => request.type === 'list_pending_attachments' ? {
       attachments: [attachment],
@@ -3168,7 +3192,7 @@ test('a rotated subscription waits for and follows an outstanding relay acknowle
   const rotated = { endpoint: 'https://fcm.googleapis.com/new-token', toJSON: () => ({ endpoint: 'https://fcm.googleapis.com/new-token' }) };
   let current = old;
   const frames = [];
-  const c = setup(['restorePushSubscription', 'registerRelayPush', 'boundedPushCleanup'], {
+  const c = setup(['restorePushSubscription', 'registerRelayPush', 'boundedPushCleanup', 'acknowledgePushRotation'], {
     navigator: { serviceWorker: { getRegistration: async () => ({ pushManager: { getSubscription: async () => current } }) } },
   });
   const ws = {
@@ -3188,6 +3212,80 @@ test('a rotated subscription waits for and follows an outstanding relay acknowle
   first.finish(ws, 'accepted');
   await restore;
   assert.deepEqual(frames.map(frame => frame.sub.endpoint), [old.endpoint, rotated.endpoint]);
+});
+
+test('reconnect rereads PushManager subscription after waiting for an earlier registration', async () => {
+  const relayEndpoint = 'https://push.invalid/fixture/reconnect-relay-a';
+  const intermediateEndpoint = 'https://push.invalid/fixture/reconnect-intermediate-b';
+  const waitingEndpoint = 'https://push.invalid/fixture/reconnect-waiting-b';
+  const currentEndpoint = 'https://push.invalid/fixture/reconnect-current-c';
+  const initial = { endpoint: relayEndpoint, toJSON: () => ({ endpoint: relayEndpoint }) };
+  const waiting = { endpoint: waitingEndpoint, toJSON: () => ({ endpoint: waitingEndpoint }) };
+  const currentSubscription = { endpoint: currentEndpoint, toJSON: () => ({ endpoint: currentEndpoint }) };
+  let current = initial;
+  let rotation = {
+    state: 'acknowledged', relayEndpoint, sourceEndpoint: relayEndpoint,
+    currentEndpoint: relayEndpoint, revision: 'acknowledged-a',
+  };
+  const frames = [], cleanupStarted = deferred();
+  let timerCount = 0;
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-request') ports[0].postMessage({ ...rotation });
+      else if (message.type === 'formless-push-rotation-ack' && message.endpoint === current?.endpoint) {
+        rotation = {
+          state: 'acknowledged', relayEndpoint: message.endpoint,
+          sourceEndpoint: message.endpoint, currentEndpoint: message.endpoint,
+        };
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const c = setup([
+    'restorePushSubscription', 'registerRelayPush', 'pendingPushRotation', 'requestPushRotation',
+    'pushReplacementEndpoint', 'boundedPushCleanup', 'acknowledgePushRotation',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    PUSH_CLEANUP_MS: 1500,
+    setTimeout: () => {
+      timerCount++;
+      if (timerCount >= 3) cleanupStarted.resolve();
+      return timerCount;
+    },
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+
+  await c.restorePushSubscription(ws);
+  const first = c.S.pushRegistration;
+  current = waiting;
+  rotation = {
+    state: 'ready', relayEndpoint, sourceEndpoint: intermediateEndpoint,
+    currentEndpoint: waitingEndpoint, revision: 'ready-b',
+  };
+  const restore = c.restorePushSubscription(ws);
+  await cleanupStarted.promise;
+
+  current = currentSubscription;
+  rotation = {
+    state: 'ready', relayEndpoint, sourceEndpoint: intermediateEndpoint,
+    currentEndpoint, revision: 'ready-c',
+  };
+  first.finish(ws, 'accepted');
+  await restore;
+
+  assert.equal(frames.length, 2);
+  assert.equal(frames[1].sub.endpoint === currentEndpoint, true, 'reconnect uses the subscription current after cleanup');
+  assert.equal(frames[1].previousEndpoint === relayEndpoint, true, 'reconnect retains the original relay lineage');
 });
 
 test('a persisted service-worker rotation replaces the old endpoint after the app reconnects', async () => {
@@ -3462,6 +3560,7 @@ test('Forget uses the same notification removal path', async () => {
 
 test('explicit notification opt-in clears a disabled rotation record before registering', async () => {
   const messages = [], frames = [];
+  const subscription = { endpoint: 'https://fcm.googleapis.com/new-opt-in', toJSON() { return { endpoint: this.endpoint }; } };
   class MessageChannelFixture {
     constructor() {
       this.port1 = { onmessage: null, close() {} };
@@ -3473,9 +3572,9 @@ test('explicit notification opt-in clears a disabled rotation record before regi
       messages.push(message.type);
       if (message.type === 'formless-push-rotation-enable') ports[0].postMessage({ enabled: true, record: null });
     } },
+    pushManager: { getSubscription: async () => subscription },
   };
   const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
-  const subscription = { endpoint: 'https://fcm.googleapis.com/new-opt-in', toJSON() { return { endpoint: this.endpoint }; } };
   const c = setup(['pushOn', 'enablePushRotation', 'requestPushRotation', 'registerRelayPush'], {
     navigator: { serviceWorker: { getRegistration: async () => registration } },
     MessageChannel: MessageChannelFixture,
@@ -3498,7 +3597,7 @@ test('relay reconnect skips a refused endpoint and a successful manual retry cle
     readyState: 1, addEventListener() {}, removeEventListener() {},
     send: frame => frames.push(JSON.parse(frame)),
   });
-  const c = setup(['restorePushSubscription', 'registerRelayPush', 'pushRefused'], {
+  const c = setup(['restorePushSubscription', 'registerRelayPush', 'pushRefused', 'acknowledgePushRotation'], {
     navigator: { serviceWorker: { getRegistration: async () => ({
       pushManager: { getSubscription: async () => subscription },
     }) } },
@@ -3537,6 +3636,317 @@ test('same subscription re-registration preserves its completed test result', ()
   assert.equal(c.S.pushTestResult, result);
 });
 
+test('accepted initial registration persists same-device lineage through the service worker', async () => {
+  const endpoint = 'https://fcm.googleapis.com/fixture/acknowledged-device';
+  const posted = [], frames = [];
+  const registration = { active: { postMessage: message => posted.push(message) } };
+  const c = setup(['registerRelayPush', 'acknowledgePushRotation'], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room' });
+
+  c.registerRelayPush(ws, { endpoint, toJSON: () => ({ endpoint }) });
+  assert.deepEqual(frames, [{ relay: 'push_subscribe', sub: { endpoint }, errorAck: 'push_error' }]);
+  c.S.pushRegistration.finish(ws, 'accepted');
+  await Promise.resolve();
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, 'formless-push-rotation-ack');
+  assert.equal(posted[0].endpoint, endpoint);
+});
+
+test('reconnect replaces with the last acknowledged endpoint when old subscription is absent', async () => {
+  const oldEndpoint = 'https://fcm.googleapis.com/fixture/acknowledged-old';
+  const endpoint = 'https://fcm.googleapis.com/fixture/rotated-current';
+  const subscription = { endpoint, toJSON: () => ({ endpoint }) };
+  const frames = [];
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-request') {
+        ports[0].postMessage({
+          state: 'acknowledged', relayEndpoint: oldEndpoint, sourceEndpoint: oldEndpoint,
+          currentEndpoint: oldEndpoint, revision: 'acknowledged-1',
+        });
+      }
+    } },
+    pushManager: { getSubscription: async () => subscription },
+  };
+  const c = setup([
+    'restorePushSubscription', 'registerRelayPush', 'pendingPushRotation', 'requestPushRotation', 'acknowledgePushRotation',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+
+  await c.restorePushSubscription(ws);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].previousEndpoint, oldEndpoint);
+  assert.equal(frames[0].sub.endpoint, endpoint);
+});
+
+test('reconnect replaces the original relay endpoint and acknowledges the browser current subscription', async () => {
+  const oldEndpoint = 'https://fcm.googleapis.com/fixture/ready-relay';
+  const intermediateEndpoint = 'https://fcm.googleapis.com/fixture/ready-intermediate';
+  const endpoint = 'https://fcm.googleapis.com/fixture/ready-current';
+  const subscription = { endpoint, toJSON: () => ({ endpoint }) };
+  const frames = [], posted = [];
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-request') {
+        ports[0].postMessage({
+          state: 'ready', relayEndpoint: oldEndpoint, sourceEndpoint: intermediateEndpoint,
+          currentEndpoint: intermediateEndpoint, revision: 'ready-rotation',
+        });
+      } else posted.push(message);
+    } },
+    pushManager: { getSubscription: async () => subscription },
+  };
+  const c = setup([
+    'restorePushSubscription', 'registerRelayPush', 'pendingPushRotation', 'requestPushRotation', 'acknowledgePushRotation',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_REQUEST_MS: 1000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+  });
+  const ws = { readyState: 1, addEventListener() {}, removeEventListener() {}, send: frame => frames.push(JSON.parse(frame)) };
+  Object.assign(c.S, { ws, room: 'room', channel: {}, daemonOnline: true });
+
+  await c.restorePushSubscription(ws);
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].previousEndpoint, oldEndpoint);
+  assert.equal(frames[0].sub.endpoint, endpoint);
+  c.S.pushRegistration.finish(ws, 'accepted');
+  await Promise.resolve();
+  assert.equal(posted.length, 1);
+  assert.equal(posted[0].type, 'formless-push-rotation-ack');
+  assert.equal(posted[0].endpoint, endpoint);
+});
+
+test('Retry replaces the original relay endpoint so Turn off preserves unrelated subscriptions', async () => {
+  const relayEndpoint = 'https://push.invalid/fixture/acknowledged-a';
+  const intermediateEndpoint = 'https://push.invalid/fixture/intermediate-b';
+  const currentEndpoint = 'https://push.invalid/fixture/current-c';
+  const subscription = {
+    endpoint: currentEndpoint,
+    toJSON: () => ({ endpoint: currentEndpoint }),
+    async unsubscribe() { current = null; return true; },
+  };
+  const rotation = {
+    state: 'ready', relayEndpoint, sourceEndpoint: intermediateEndpoint,
+    currentEndpoint: intermediateEndpoint, revision: 'ready-rotation',
+  };
+  const unrelatedEndpoints = Array.from({ length: 8 }, (_, index) => `https://push.invalid/fixture/unrelated-${index}`);
+  const relaySubscriptions = new Map([[relayEndpoint, { endpoint: relayEndpoint }]]);
+  for (const endpoint of unrelatedEndpoints) relaySubscriptions.set(endpoint, { endpoint });
+  const frames = [];
+  let current = subscription, c;
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-enable') {
+        ports[0].postMessage({ enabled: true, record: rotation });
+      } else if (message.type === 'formless-push-rotation-ack' && message.endpoint === current?.endpoint) {
+        Object.assign(rotation, {
+          state: 'acknowledged', relayEndpoint: message.endpoint,
+          sourceEndpoint: message.endpoint, currentEndpoint: message.endpoint,
+        });
+      } else if (message.type === 'formless-push-rotation-cancel') {
+        Object.assign(rotation, {
+          state: 'disabled',
+          relayEndpoint: rotation.relayEndpoint || message.endpoint || null,
+          sourceEndpoint: rotation.sourceEndpoint || message.endpoint || null,
+          currentEndpoint: rotation.currentEndpoint || message.endpoint || null,
+        });
+        ports[0].postMessage(rotation);
+      } else if (message.type === 'formless-push-rotation-cancel-complete') {
+        Object.assign(rotation, { relayEndpoint: null, sourceEndpoint: null, currentEndpoint: null });
+        ports[0].postMessage(rotation);
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const ws = {
+    readyState: 1, addEventListener() {}, removeEventListener() {},
+    send: frame => {
+      const request = JSON.parse(frame);
+      frames.push(request);
+      if (request.relay === 'push_subscribe') {
+        if (request.previousEndpoint) relaySubscriptions.delete(request.previousEndpoint);
+        relaySubscriptions.set(request.sub.endpoint, request.sub);
+        c.S.pushRegistration.finish(ws, 'accepted');
+      } else if (request.relay === 'push_unsubscribe') {
+        relaySubscriptions.delete(request.endpoint);
+        c.S.pushRemovalAck?.(ws, request.id, true);
+      }
+    },
+  };
+  c = setup([
+    'pushOn', 'pushOff', 'registerRelayPush', 'enablePushRotation', 'requestPushRotation', 'acknowledgePushRotation',
+    'cancelPendingPushTest', 'removePushSubscription', 'cancelPendingPushRotation', 'completePushRotationCancellation',
+    'browserPushSubscription', 'boundedPushCleanup', 'removeRelayPush',
+  ], {
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_CANCEL_MS: 5000,
+    PUSH_CLEANUP_MS: 1500,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    crypto: webcrypto,
+    renderView() {}, note() {}, toast() {},
+  });
+  Object.assign(c.S, { ws, room: 'room', relayReady: true, view: 'settings' });
+
+  await c.pushOn(subscription);
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(rotation.relayEndpoint, currentEndpoint, 'the accepted Retry acknowledges the browser current subscription');
+  await c.pushOff(subscription);
+
+  assert.equal(relaySubscriptions.has(relayEndpoint), false, 'Turn off removes the original relay endpoint');
+  assert.equal(relaySubscriptions.has(currentEndpoint), false, 'Turn off removes the current relay endpoint');
+  assert.equal(relaySubscriptions.size, unrelatedEndpoints.length, 'only unrelated subscriptions remain');
+  for (const endpoint of unrelatedEndpoints) assert.equal(relaySubscriptions.has(endpoint), true, 'unrelated subscriptions stay registered');
+  assert.equal(frames[0].previousEndpoint, relayEndpoint, 'Retry replaces only this device’s last acknowledged endpoint');
+});
+
+test('a stale Retry uses the current PushManager subscription after another tab rotates at capacity', async () => {
+  const capturedEndpoint = 'https://push.invalid/fixture/retry-captured-a';
+  const currentEndpoint = 'https://push.invalid/fixture/retry-current-b';
+  const capturedSubscription = { endpoint: capturedEndpoint, toJSON: () => ({ endpoint: capturedEndpoint }) };
+  const currentSubscription = { endpoint: currentEndpoint, toJSON: () => ({ endpoint: currentEndpoint }) };
+  const unrelatedEndpoints = Array.from({ length: 9 }, (_, index) => `https://push.invalid/fixture/retry-unrelated-${index}`);
+  const relaySubscriptions = new Map([[capturedEndpoint, capturedSubscription]]);
+  for (const endpoint of unrelatedEndpoints) relaySubscriptions.set(endpoint, { endpoint });
+  let current = capturedSubscription, c, enablePort, enableCount = 0;
+  let rotation = {
+    state: 'acknowledged', relayEndpoint: capturedEndpoint,
+    sourceEndpoint: capturedEndpoint, currentEndpoint: capturedEndpoint,
+  };
+  const enableRequested = deferred();
+  const rendered = deferred();
+  const h = (tag, attrs, ...children) => {
+    const node = { tag, attrs, children };
+    if (attrs === undefined && children.length === 0) {
+      node.replaceChildren = (...next) => { node.children = next; rendered.resolve(); };
+    }
+    return node;
+  };
+  class MessageChannelFixture {
+    constructor() {
+      this.port1 = { onmessage: null, close() {} };
+      this.port2 = { postMessage: data => this.port1.onmessage?.({ data }), close() {} };
+    }
+  }
+  const registration = {
+    active: { postMessage: (message, ports = []) => {
+      if (message.type === 'formless-push-rotation-enable') {
+        enableCount++;
+        if (enableCount === 1) {
+          enablePort = ports[0];
+          enableRequested.resolve();
+        } else ports[0].postMessage({ enabled: true, record: { ...rotation } });
+      } else if (message.type === 'formless-push-rotation-ack' && message.endpoint === current?.endpoint) {
+        rotation = {
+          state: 'acknowledged', relayEndpoint: message.endpoint,
+          sourceEndpoint: message.endpoint, currentEndpoint: message.endpoint,
+        };
+      }
+    } },
+    pushManager: { getSubscription: async () => current },
+  };
+  const frames = [];
+  const ws = {
+    readyState: 1, addEventListener() {}, removeEventListener() {},
+    send: frame => {
+      const request = JSON.parse(frame);
+      frames.push(request);
+      if (request.relay !== 'push_subscribe') return;
+      const existing = relaySubscriptions.has(request.sub.endpoint);
+      const replacesStored = request.previousEndpoint && request.previousEndpoint !== request.sub.endpoint && relaySubscriptions.has(request.previousEndpoint);
+      if (relaySubscriptions.size >= 10 && !existing && !replacesStored) {
+        c.S.pushRegistration.finish(ws, 'capacity');
+        return;
+      }
+      if (replacesStored) relaySubscriptions.delete(request.previousEndpoint);
+      relaySubscriptions.set(request.sub.endpoint, request.sub);
+      c.S.pushRegistration.finish(ws, 'accepted');
+    },
+  };
+  c = setup([
+    'pushControl', 'pushOn', 'pushReplacementEndpoint', 'enablePushRotation', 'requestPushRotation',
+    'registerRelayPush', 'acknowledgePushRotation',
+  ], {
+    h,
+    navigator: { serviceWorker: { getRegistration: async () => registration } },
+    window: { PushManager: function PushManager() {}, Notification: function Notification() {} },
+    MessageChannel: MessageChannelFixture,
+    PUSH_ROTATION_CANCEL_MS: 5000,
+    setTimeout: () => 1,
+    clearTimeout() {},
+    renderView() {}, note() {}, toast() {},
+  });
+  Object.assign(c.S, {
+    ws, room: 'room', view: 'settings',
+    pushRefusal: { room: 'room', endpoint: capturedEndpoint, message: 'Retry fixture' },
+  });
+
+  const box = c.pushControl();
+  await rendered.promise;
+  const retry = box.children[0].children.find(child => child?.children?.[0] === 'Retry');
+  assert.ok(retry);
+  const retrying = retry.attrs.onclick();
+  await enableRequested.promise;
+
+  current = currentSubscription;
+  rotation = {
+    state: 'acknowledged', relayEndpoint: currentEndpoint,
+    sourceEndpoint: currentEndpoint, currentEndpoint,
+  };
+  relaySubscriptions.delete(capturedEndpoint);
+  relaySubscriptions.set(currentEndpoint, currentSubscription);
+  enablePort.postMessage({ enabled: true, record: { ...rotation } });
+  await retrying;
+  await Promise.resolve();
+
+  assert.equal(frames.length, 1);
+  assert.equal(frames[0].sub.endpoint === currentEndpoint, true, 'Retry registers the current browser subscription');
+  assert.equal(frames[0].previousEndpoint === undefined, true, 'Retry does not replace the current endpoint with a stale one');
+  assert.equal(relaySubscriptions.has(currentEndpoint), true, 'the current endpoint remains stored at the device cap');
+  assert.equal(relaySubscriptions.has(capturedEndpoint), false, 'the captured stale endpoint is not restored');
+  assert.equal(relaySubscriptions.size, 10);
+  for (const endpoint of unrelatedEndpoints) assert.equal(relaySubscriptions.has(endpoint), true, 'unrelated devices remain subscribed');
+
+  current = null;
+  await retry.attrs.onclick();
+  assert.equal(frames.length, 1, 'Retry does nothing when PushManager no longer has a subscription');
+  assert.equal(relaySubscriptions.has(currentEndpoint), true);
+  for (const endpoint of unrelatedEndpoints) assert.equal(relaySubscriptions.has(endpoint), true);
+});
+
 test('new subscription refusal clears a stale test disconnect result', () => {
   const endpoint = 'https://fcm.googleapis.com/new-device';
   const oldEndpoint = 'https://fcm.googleapis.com/old-device';
@@ -3552,7 +3962,10 @@ test('new subscription refusal clears a stale test disconnect result', () => {
   assert.equal(c.S.pushTestResult, null);
   c.pushRefused(ws, { operation: 'subscribe', reason: 'capacity' });
   assert.equal(c.S.pushTestResult, null);
-  assert.match(c.S.pushRefusal.message, /device limit/);
+  assert.match(c.S.pushRefusal.message, /10-device notification limit/);
+  assert.match(c.S.pushRefusal.message, /no other device was removed/);
+  assert.match(c.S.pushRefusal.message, /previous subscription could not be identified for safe replacement/);
+  assert.doesNotMatch(c.S.pushRefusal.message, /https?:\/\//);
   assert.deepEqual(frames.map(frame => frame.sub.endpoint), [endpoint]);
 });
 

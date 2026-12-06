@@ -72,6 +72,47 @@ fn doctor_reports_aliases_shadowing_listed_custom_model_ids() {
     );
 }
 
+#[test]
+fn doctor_suggests_a_cheaper_imported_model_for_background_tasks() {
+    let f = Fixture::new();
+    let mut cfg = Config::load_file_only(&f.paths).unwrap();
+    cfg.provider.model = "main".into();
+    cfg.provider.base_url.clear();
+    let retrieved_at = chrono::Utc::now().to_rfc3339();
+    cfg.provider.prices.insert(
+        "main".into(),
+        formless_core::config::ModelPrice {
+            input: 10.0,
+            output: 20.0,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: Some(retrieved_at.clone()),
+        },
+    );
+    cfg.provider.prices.insert(
+        "cheap".into(),
+        formless_core::config::ModelPrice {
+            input: 2.0,
+            output: 4.0,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: Some(retrieved_at),
+        },
+    );
+    cfg.save(&f.paths).unwrap();
+
+    let output = f.run("p", &["doctor"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("set provider.utility_model to use it"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("cheap is at least 50% cheaper"), "{stdout}");
+    assert!(stdout.contains("approval summaries"), "{stdout}");
+    assert!(!stdout.contains("Making provider request"), "{stdout}");
+    f.assert_no_provider_calls();
+}
+
 struct OwnedChild(Child);
 impl Drop for OwnedChild {
     fn drop(&mut self) {
