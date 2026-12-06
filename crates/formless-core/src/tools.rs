@@ -1008,8 +1008,8 @@ fn word_match(a: &str, b: &str) -> bool {
 
 /// What a Tool's code depends on: the Tools it calls (`tools.call("x")`,
 /// or a saved script's `uses` list) and the modules it loads
-/// (`requireModule("y")` or `modules.load("y")`), each sorted and deduplicated. Only literal
-/// names count; a name built at run time can't be known.
+/// (`requireModule("y")` or `modules.load("y")`), each sorted and deduplicated.
+/// Only literal names count; a name built at run time can't be known.
 pub fn code_dependencies(code: &str) -> (Vec<String>, Vec<String>) {
     fn literal_args(code: &str, call: &str) -> Vec<String> {
         let mut out = Vec::new();
@@ -1024,7 +1024,11 @@ pub fn code_dependencies(code: &str) -> (Vec<String>, Vec<String>) {
             };
             if let Some(end) = rest[1..].find(q) {
                 let name = &rest[1..1 + end];
-                if !name.is_empty() && !name.contains("${") {
+                let suffix = rest[2 + end..].trim_start();
+                if !name.is_empty()
+                    && !name.contains("${")
+                    && (suffix.starts_with(')') || suffix.starts_with(','))
+                {
                     out.push(name.to_string());
                 }
             }

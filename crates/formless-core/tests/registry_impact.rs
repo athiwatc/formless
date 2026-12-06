@@ -265,6 +265,11 @@ async fn module_preview_finds_historical_tool_versions_and_is_read_only() {
         "wrapper_caller",
         "function run() { return tools.call('wrapper_user', {}); }",
     );
+    tool(
+        &store,
+        "computed_module_user",
+        "function run() { return modules.load('text_utils' + '_csv'); }",
+    );
     let user = tool(
         &store,
         "module_user",
