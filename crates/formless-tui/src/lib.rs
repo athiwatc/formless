@@ -70,7 +70,7 @@ use formless_protocol::*;
 use ratatui::prelude::*;
 use ratatui::widgets::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::io::{stdout, Write};
+use std::io::{stdout, Read, Write};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
@@ -493,7 +493,9 @@ enum Pending {
     TemplateSession,
     ListTemplates,
     SaveTemplate,
-    MentionAttach,
+    MentionAttach {
+        attachment_index: Option<usize>,
+    },
     ApprovalCode,
     /// Providers and Roles for the Settings view.
     SettingsProviders,
@@ -718,7 +720,7 @@ struct PendingSend {
     waiting: usize,
     /// Keep bytes until SendMessage is actually issued, so an interrupted
     /// attachment stage can restore the user's original draft.
-    attachments: Vec<(String, Vec<u8>)>,
+    attachments: Vec<Option<(String, Vec<u8>)>>,
 }
 
 /// An open `ask_user` call (SPEC §5.5); `answers` fills as the user
@@ -2029,6 +2031,7 @@ struct App {
     pending_since: HashMap<u64, Instant>,
     /// `Status.secure` of the daemon this TUI is attached to.
     daemon_secure: Option<bool>,
+    attachment_limits: Option<AttachmentLimits>,
     shares_approval_help: bool,
     /// What the last `/revoke` named, for its reply.
     revoking: String,
@@ -2459,6 +2462,7 @@ impl App {
             pending: HashMap::new(),
             pending_since: HashMap::new(),
             daemon_secure: None,
+            attachment_limits: None,
             shares_approval_help: false,
             revoking: String::new(),
             tools: Vec::new(),
@@ -3302,7 +3306,7 @@ impl App {
             if matches!(kind, Pending::ReconnectSession) {
                 self.reconnect_read_failed(id);
             }
-            if matches!(kind, Pending::MentionAttach) {
+            if matches!(kind, Pending::MentionAttach { .. }) {
                 self.interrupt_attachment_send("Attachment upload timed out before sending; its text/files are kept for review, never sent automatically.");
             }
             if matches!(kind, Pending::SaveSetting) {
@@ -3359,7 +3363,7 @@ impl App {
         // Forget all its request identities so a late reply cannot decrement
         // the waiting count of a later message's attachment stage.
         self.pending
-            .retain(|_, kind| *kind != Pending::MentionAttach);
+            .retain(|_, kind| !matches!(kind, Pending::MentionAttach { .. }));
         let pending = &self.pending;
         self.pending_since
             .retain(|request, _| pending.contains_key(request));
@@ -3385,15 +3389,16 @@ impl App {
                 continue;
             }
             let send = self.interrupted_attachment_sends.remove(index).unwrap();
+            let attachments: Vec<_> = send.attachments.into_iter().flatten().collect();
             if current {
                 self.input.set(&send.content);
                 self.input.set_literal(true);
-                self.attachments.splice(0..0, send.attachments);
+                self.attachments.splice(0..0, attachments);
             } else {
                 let draft = self.drafts.entry(send.session_id).or_default();
                 draft.input.set(&send.content);
                 draft.input.set_literal(true);
-                draft.attachments.splice(0..0, send.attachments);
+                draft.attachments.splice(0..0, attachments);
             }
         }
     }
@@ -3644,9 +3649,15 @@ impl App {
                                 self.reconnect_read_failed(id);
                             }
                         }
-                        self.notes
-                            .push(format!("daemon: {}", error.clone().unwrap_or_default()));
-                        if matches!(kind, Pending::MentionAttach) {
+                        let error_text = error.clone().unwrap_or_default();
+                        if matches!(kind, Pending::MentionAttach { .. })
+                            && error_text.starts_with("attachment budget exceeded:")
+                        {
+                            self.notes.push(error_text);
+                        } else {
+                            self.notes.push(format!("daemon: {error_text}"));
+                        }
+                        if matches!(kind, Pending::MentionAttach { .. }) {
                             self.interrupt_attachment_send(
                                 "Attachment failed; the message was not sent.",
                             );
@@ -3741,6 +3752,8 @@ impl App {
                         }
                         Pending::DaemonMode => {
                             self.daemon_secure = result["secure"].as_bool();
+                            self.attachment_limits =
+                                serde_json::from_value(result["attachment_limits"].clone()).ok();
                             if let Some(seen) = result["approval_help_seen"].as_bool() {
                                 self.shares_approval_help = true;
                                 self.seen.approval_help |= seen;
@@ -4286,7 +4299,7 @@ impl App {
                                 m.sel = 0;
                             }
                         }
-                        Pending::MentionAttach => {
+                        Pending::MentionAttach { attachment_index } => {
                             let name = result["name"].as_str().unwrap_or_default();
                             self.notes.push(if result["reference"] == true {
                                 format!("referenced {name} (the agent reads it with its Tools)")
@@ -4296,7 +4309,10 @@ impl App {
                                     result["bytes"].as_u64().unwrap_or(0) / 1024
                                 )
                             });
-                            self.mention_attached();
+                            if let Some(warning) = result["inline_warning"].as_str() {
+                                self.notes.push(format!("{name}: {warning}"));
+                            }
+                            self.mention_attached(attachment_index);
                         }
                         Pending::SettingsProviders => self.providers_info = result,
                         Pending::SetTags => {
@@ -7804,10 +7820,12 @@ impl App {
             })
             .collect();
         let held = std::mem::take(&mut self.attachments);
-        for (name, bytes) in &held {
+        for (attachment_index, (name, bytes)) in held.iter().enumerate() {
             use base64::Engine;
             self.request(
-                Pending::MentionAttach,
+                Pending::MentionAttach {
+                    attachment_index: Some(attachment_index),
+                },
                 Request::AttachFile {
                     session_id: session_id.clone(),
                     name: name.clone(),
@@ -7823,7 +7841,9 @@ impl App {
         let root = root.map(|r| r.to_string_lossy().into_owned());
         for path in &found {
             self.request(
-                Pending::MentionAttach,
+                Pending::MentionAttach {
+                    attachment_index: None,
+                },
                 Request::AttachPath {
                     session_id: session_id.clone(),
                     path: path.clone(),
@@ -7836,14 +7856,79 @@ impl App {
             content: text,
             mode,
             waiting: found.len() + held.len(),
-            attachments: held,
+            attachments: held.into_iter().map(Some).collect(),
         });
     }
 
     /// Hold a file for the next message (a chip in the input).
     fn add_attachment(&mut self, name: String, bytes: Vec<u8>) {
-        if bytes.len() > 20 * 1024 * 1024 {
-            self.notes.push(format!("{name} is larger than 20 MB"));
+        let (limits, _) = match self.attachment_preflight(bytes.len() as u64) {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                self.notes.push(error);
+                return;
+            }
+        };
+        self.keep_attachment(name, bytes, limits);
+    }
+
+    fn attachment_preflight(&self, added_bytes: u64) -> Result<(AttachmentLimits, u64), String> {
+        let limits = self
+            .attachment_limits
+            .or_else(|| {
+                let status = client::request_once(&self.paths, Request::Status).ok()?;
+                serde_json::from_value(status["attachment_limits"].clone()).ok()
+            })
+            .ok_or_else(|| "daemon attachment limits are unavailable".to_string())?;
+        if added_bytes > limits.max_file_bytes {
+            return Err(format!(
+                "attachment is larger than {} MB",
+                limits.max_file_bytes / 1024 / 1024
+            ));
+        }
+        let mut current_count = self.attachments.len();
+        let mut current_bytes = self
+            .attachments
+            .iter()
+            .try_fold(0u64, |total, (_, bytes)| {
+                total.checked_add(bytes.len() as u64)
+            })
+            .ok_or_else(|| "held attachment sizes exceed the supported range".to_string())?;
+        if self.client.is_some() {
+            if let Some(session_id) = self.current.as_deref() {
+                let inventory = client::request_once(
+                    &self.paths,
+                    Request::ListPendingAttachments {
+                        session_id: session_id.to_string(),
+                    },
+                )
+                .map_err(|error| format!("could not check pending attachment budget: {error:#}"))?;
+                let attachments = inventory["attachments"]
+                    .as_array()
+                    .ok_or_else(|| "daemon did not return pending attachments".to_string())?;
+                current_count = current_count.saturating_add(attachments.len());
+                for attachment in attachments {
+                    let bytes = attachment["bytes"].as_u64().ok_or_else(|| {
+                        "could not determine a pending attachment size".to_string()
+                    })?;
+                    current_bytes = current_bytes.checked_add(bytes).ok_or_else(|| {
+                        "pending attachment sizes exceed the supported range".to_string()
+                    })?;
+                }
+            }
+        }
+        if limits.exceeds_budget(current_count, current_bytes, 1, added_bytes) {
+            return Err(limits.budget_error());
+        }
+        Ok((limits, limits.max_total_bytes.saturating_sub(current_bytes)))
+    }
+
+    fn keep_attachment(&mut self, name: String, bytes: Vec<u8>, limits: AttachmentLimits) {
+        if bytes.len() as u64 > limits.max_file_bytes {
+            self.notes.push(format!(
+                "{name} is larger than {} MB",
+                limits.max_file_bytes / 1024 / 1024
+            ));
             return;
         }
         let mime = formless_core::daemon::resolve_mime(None, &name, &bytes);
@@ -7853,6 +7938,11 @@ impl App {
             size_text(bytes.len())
         ));
         if let Some(warning) = formless_core::daemon::attachment_read_warning(&mime) {
+            self.notes.push(format!("{name}: {warning}"));
+        }
+        if let Some(warning) =
+            formless_core::daemon::attachment_inline_warning(&mime, bytes.len() as u64, &limits)
+        {
             self.notes.push(format!("{name}: {warning}"));
         }
         if image && !self.vision_model() {
@@ -7865,23 +7955,83 @@ impl App {
     }
 
     fn attach_path_file(&mut self, path: &std::path::Path) {
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "attachment".into());
-                self.add_attachment(name, bytes);
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => {
+                self.notes
+                    .push(format!("cannot attach {}: not a file", path.display()));
+                return;
             }
-            Err(e) => self
-                .notes
-                .push(format!("cannot attach {}: {e}", path.display())),
+            Err(error) => {
+                self.notes
+                    .push(format!("cannot attach {}: {error}", path.display()));
+                return;
+            }
+        };
+        let (limits, remaining_bytes) = match self.attachment_preflight(metadata.len()) {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                self.notes.push(error);
+                return;
+            }
+        };
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) => {
+                self.notes
+                    .push(format!("cannot attach {}: {error}", path.display()));
+                return;
+            }
+        };
+        let mut bytes = Vec::new();
+        let allowed = limits.max_file_bytes.min(remaining_bytes);
+        if let Err(error) = file.take(allowed.saturating_add(1)).read_to_end(&mut bytes) {
+            self.notes
+                .push(format!("cannot attach {}: {error}", path.display()));
+            return;
         }
+        if bytes.len() as u64 > allowed {
+            self.notes.push(if allowed < limits.max_file_bytes {
+                limits.budget_error()
+            } else {
+                format!(
+                    "{} is larger than {} MB",
+                    path.display(),
+                    limits.max_file_bytes / 1024 / 1024
+                )
+            });
+            return;
+        }
+        let (limits, _) = match self.attachment_preflight(bytes.len() as u64) {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                self.notes.push(error);
+                return;
+            }
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "attachment".into());
+        self.keep_attachment(name, bytes, limits);
     }
 
     /// `/paste` and Ctrl+V: an image from the system clipboard.
     fn paste_image(&mut self) {
-        match clipimg::read_png() {
+        let (limits, remaining_bytes) = match self.attachment_preflight(0) {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                self.notes.push(error);
+                return;
+            }
+        };
+        if remaining_bytes == 0 {
+            self.notes.push(limits.budget_error());
+            return;
+        }
+        let allowed =
+            usize::try_from(limits.max_file_bytes.min(remaining_bytes)).unwrap_or(usize::MAX - 1);
+        match clipimg::read_png(allowed) {
             Ok(png) => {
                 let n = self
                     .attachments
@@ -7890,6 +8040,17 @@ impl App {
                     .count()
                     + 1;
                 self.add_attachment(format!("pasted-image-{n}.png"), png);
+            }
+            Err(error) if error == clipimg::SIZE_LIMIT_ERROR => {
+                self.notes
+                    .push(if (allowed as u64) < limits.max_file_bytes {
+                        limits.budget_error()
+                    } else {
+                        format!(
+                            "attachment is larger than {} MB",
+                            limits.max_file_bytes / 1024 / 1024
+                        )
+                    });
             }
             Err(e) => self.notes.push(e),
         }
@@ -7925,10 +8086,15 @@ impl App {
     }
 
     /// One `@` attachment answered; send the message once all have.
-    fn mention_attached(&mut self) {
+    fn mention_attached(&mut self, attachment_index: Option<usize>) {
         let Some(p) = &mut self.pending_send else {
             return;
         };
+        if let Some(index) = attachment_index {
+            if let Some(attachment) = p.attachments.get_mut(index) {
+                *attachment = None;
+            }
+        }
         p.waiting = p.waiting.saturating_sub(1);
         if p.waiting == 0 {
             let p = self.pending_send.take().unwrap();
@@ -23695,6 +23861,30 @@ mod tests {
         KeyEvent::new(code, KeyModifiers::NONE)
     }
 
+    #[test]
+    fn attachment_preflight_uses_advertised_count_and_total_limits() {
+        let mut app = test_app();
+        let limits = AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 6,
+            max_file_bytes: 6,
+            inline_image_bytes: 4,
+        };
+        app.attachment_limits = Some(limits);
+        app.attachments = vec![("one.txt".into(), vec![0; 4])];
+        assert_eq!(
+            app.attachment_preflight(3).unwrap_err(),
+            limits.budget_error()
+        );
+        app.attachments = vec![("one.txt".into(), vec![0; 2])];
+        assert_eq!(app.attachment_preflight(1).unwrap().1, 4);
+        app.attachments = vec![("one.txt".into(), vec![0]), ("two.txt".into(), vec![0])];
+        assert_eq!(
+            app.attachment_preflight(0).unwrap_err(),
+            limits.budget_error()
+        );
+    }
+
     pub(super) fn test_app() -> App {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let short = std::time::SystemTime::now()
@@ -23757,6 +23947,7 @@ mod tests {
             pending: HashMap::new(),
             pending_since: HashMap::new(),
             daemon_secure: None,
+            attachment_limits: Some(formless_core::daemon::attachment_limits()),
             shares_approval_help: false,
             revoking: String::new(),
             tools: Vec::new(),
@@ -25170,6 +25361,7 @@ mod tests {
                 ("one.bin".into(), vec![1, 2]),
                 ("two.bin".into(), vec![3, 4]),
             ];
+            let unaccepted_files = original_files[1..].to_vec();
             app.attachments = original_files.clone();
             app.input.set("send these files");
             app.submit_chat(false);
@@ -25208,14 +25400,14 @@ mod tests {
                 assert_eq!(app.input.expanded(), "a newer draft");
                 assert_eq!(app.attachments, vec![("new.bin".into(), vec![9])]);
                 assert_eq!(app.drafts["s1"].input.expanded(), "send these files");
-                assert_eq!(app.drafts["s1"].attachments, original_files);
+                assert_eq!(app.drafts["s1"].attachments, unaccepted_files);
             } else if newer_input {
                 assert_eq!(app.input.expanded(), "a newer draft");
                 assert_eq!(app.interrupted_attachment_sends.len(), 1);
                 app.input.clear();
                 app.drain_daemon(); // Restore for review, not as a send action.
                 assert_eq!(app.input.expanded(), "send these files");
-                assert!(app.attachments.starts_with(&original_files));
+                assert!(app.attachments.starts_with(&unaccepted_files));
                 assert_eq!(
                     app.attachments.last().unwrap(),
                     &("new.bin".into(), vec![9])
@@ -25223,13 +25415,56 @@ mod tests {
                 assert!(app.interrupted_attachment_sends.is_empty());
             } else {
                 assert_eq!(app.input.expanded(), "send these files");
-                assert_eq!(app.attachments, original_files);
+                assert_eq!(app.attachments, unaccepted_files);
             }
             assert!(sent
                 .try_iter()
                 .map(|line| serde_json::from_str::<RequestEnvelope>(&line).unwrap())
                 .all(|request| !matches!(request.request, Request::SendMessage { .. })));
         }
+    }
+
+    #[test]
+    fn accepted_held_attachment_is_not_restored_when_later_mention_fails() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        app.attachments = vec![("accepted.bin".into(), vec![1, 2])];
+        app.input.set("please review @Cargo.toml");
+        app.submit_chat(false);
+        let requests: Vec<RequestEnvelope> = sent
+            .try_iter()
+            .map(|line| serde_json::from_str(&line).unwrap())
+            .collect();
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(requests[0].request, Request::AttachFile { .. }));
+        assert!(matches!(requests[1].request, Request::AttachPath { .. }));
+
+        tx.send(ServerMessage::Response {
+            id: requests[0].id,
+            ok: true,
+            result: Some(serde_json::json!({"name":"accepted.bin","bytes":2})),
+            error: None,
+        })
+        .unwrap();
+        tx.send(ServerMessage::Response {
+            id: requests[1].id,
+            ok: false,
+            result: None,
+            error: Some("attachment budget exceeded: synthetic test budget".into()),
+        })
+        .unwrap();
+        app.drain_daemon();
+
+        assert!(app.pending_send.is_none());
+        assert_eq!(app.input.expanded(), "please review @Cargo.toml");
+        assert!(app.attachments.is_empty());
+        assert!(sent
+            .try_iter()
+            .map(|line| serde_json::from_str::<RequestEnvelope>(&line).unwrap())
+            .all(|request| !matches!(request.request, Request::SendMessage { .. })));
     }
 
     #[test]
@@ -36487,9 +36722,9 @@ mod tests {
             waiting: 2,
             attachments: Vec::new(),
         });
-        app.mention_attached();
+        app.mention_attached(None);
         assert_eq!(app.pending_send.as_ref().unwrap().waiting, 1);
-        app.mention_attached();
+        app.mention_attached(None);
         assert!(app.pending_send.is_none());
     }
 
@@ -39060,7 +39295,7 @@ mod tests {
                 sent.try_recv().is_err(),
                 "send waits for attachment acknowledgement"
             );
-            app.mention_attached();
+            app.mention_attached(None);
             let send: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
             assert!(
                 matches!(send.request,Request::SendMessage{ref content,mode:actual,..} if content == "Review <alpha  beta> first=<alpha> @report.txt" && actual == mode),

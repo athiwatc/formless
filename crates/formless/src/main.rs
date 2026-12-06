@@ -2613,27 +2613,33 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             None
         };
         use std::io::{IsTerminal, Read};
-        if task.as_str() == "-" && pipeline.schema.as_deref() == Some(std::path::Path::new("-")) {
+        let stdin = std::io::stdin();
+        let schema_stdin = pipeline.schema.as_deref() == Some(std::path::Path::new("-"));
+        let task_stdin = task.as_str() == "-";
+        if task_stdin && schema_stdin {
             return Err(usage("--schema - and task '-' cannot both consume stdin"));
         }
-        let piped = if std::io::stdin().is_terminal()
-            && pipeline.schema.as_deref() != Some(std::path::Path::new("-"))
-        {
+        let ((limits, current_count, current_bytes), piped_attachment) = read_run_attachment_input(
+            attach,
+            attachment_stdin(&stdin, task_stdin || schema_stdin)?,
+            || attachment_budget_state(&paths, session.as_deref()),
+        )?;
+        let piped = if stdin.is_terminal() && !schema_stdin {
             None
-        } else {
+        } else if schema_stdin || task_stdin {
             let mut bytes = Vec::new();
-            let limit = if pipeline.schema.as_deref() == Some(std::path::Path::new("-")) {
+            let limit = if schema_stdin {
                 formless_core::pipeline::MAX_SCHEMA_BYTES
             } else {
-                formless_core::daemon::MAX_ATTACHMENT_BYTES
+                usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX - 1)
             };
-            std::io::stdin()
-                .take((limit + 1) as u64)
-                .read_to_end(&mut bytes)?;
+            stdin.take((limit + 1) as u64).read_to_end(&mut bytes)?;
             if bytes.len() > limit {
                 return Err(usage("piped Run input exceeds its byte limit"));
             }
             Some(bytes)
+        } else {
+            piped_attachment
         };
         let mut prepared = pipeline
             .prepare(task.clone(), piped)
@@ -2648,7 +2654,17 @@ fn run_cli(mut cli: Cli) -> Result<()> {
         }
         let task = prepared.task;
         let stdin = prepared.attachment;
-        let mut files = read_attachments(attach).map_err(usage)?;
+        let extra_count = usize::from(stdin.is_some());
+        let extra_bytes = stdin.as_ref().map_or(0, |bytes| bytes.len() as u64);
+        let mut files = read_attachments(
+            attach,
+            limits,
+            current_count,
+            current_bytes,
+            extra_count,
+            extra_bytes,
+        )
+        .map_err(usage)?;
         if let Some(bytes) = stdin {
             files.push(("stdin.txt".into(), bytes));
         }
@@ -3088,51 +3104,6 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             pipeline,
         }) => {
             let output = if json { RunOutput::JsonlEvents } else { output };
-            // Piped input: the task itself (`-`) or an attachment.
-            use std::io::{IsTerminal, Read};
-            if task.as_str() == "-" && pipeline.schema.as_deref() == Some(std::path::Path::new("-"))
-            {
-                return Err(usage("--schema - and task '-' cannot both consume stdin"));
-            }
-            let piped = if std::io::stdin().is_terminal()
-                && pipeline.schema.as_deref() != Some(std::path::Path::new("-"))
-            {
-                None
-            } else {
-                let mut buf = Vec::new();
-                let limit = if pipeline.schema.as_deref() == Some(std::path::Path::new("-")) {
-                    formless_core::pipeline::MAX_SCHEMA_BYTES
-                } else {
-                    formless_core::daemon::MAX_ATTACHMENT_BYTES
-                };
-                std::io::stdin()
-                    .take((limit + 1) as u64)
-                    .read_to_end(&mut buf)?;
-                if buf.len() > limit {
-                    return Err(usage("piped Run input exceeds its byte limit"));
-                }
-                Some(buf)
-            };
-            let mut prepared = match pipeline.prepare(task, piped) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("{e}");
-                    exit_cli(2);
-                }
-            };
-            let task = prepared.task;
-            let attachment = prepared.attachment;
-            // `--attach` files, read and checked before anything starts.
-            let mut files = match read_attachments(&attach) {
-                Ok(f) => f,
-                Err(e) => {
-                    eprintln!("{e}");
-                    exit_cli(2);
-                }
-            };
-            if let Some(bytes) = attachment {
-                files.push(("stdin.txt".into(), bytes));
-            }
             let session = if continue_last || session.as_deref() == Some("last") {
                 match last_run_session(&paths) {
                     Ok(id) => Some(id),
@@ -3144,6 +3115,73 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             } else {
                 session
             };
+            use std::io::{IsTerminal, Read};
+            let stdin = std::io::stdin();
+            let schema_stdin = pipeline.schema.as_deref() == Some(std::path::Path::new("-"));
+            let task_stdin = task.as_str() == "-";
+            if task_stdin && schema_stdin {
+                return Err(usage("--schema - and task '-' cannot both consume stdin"));
+            }
+            let ((limits, current_count, current_bytes), piped_attachment) =
+                match read_run_attachment_input(
+                    &attach,
+                    attachment_stdin(&stdin, task_stdin || schema_stdin)?,
+                    || attachment_budget_state(&paths, session.as_deref()),
+                ) {
+                    Ok(input) => input,
+                    Err(error) if error.is::<Usage>() => {
+                        eprintln!("{error:#}");
+                        exit_cli(2);
+                    }
+                    Err(error) => return Err(error),
+                };
+            // Piped input: the task itself (`-`) or an attachment.
+            let piped = if stdin.is_terminal() && !schema_stdin {
+                None
+            } else if schema_stdin || task_stdin {
+                let mut buf = Vec::new();
+                let limit = if schema_stdin {
+                    formless_core::pipeline::MAX_SCHEMA_BYTES
+                } else {
+                    usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX - 1)
+                };
+                stdin.take((limit + 1) as u64).read_to_end(&mut buf)?;
+                if buf.len() > limit {
+                    return Err(usage("piped Run input exceeds its byte limit"));
+                }
+                Some(buf)
+            } else {
+                piped_attachment
+            };
+            let mut prepared = match pipeline.prepare(task, piped) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{e}");
+                    exit_cli(2);
+                }
+            };
+            let task = prepared.task;
+            let attachment = prepared.attachment;
+            // `--attach` files, read and checked before anything starts.
+            let extra_count = usize::from(attachment.is_some());
+            let extra_bytes = attachment.as_ref().map_or(0, |bytes| bytes.len() as u64);
+            let mut files = match read_attachments(
+                &attach,
+                limits.clone(),
+                current_count,
+                current_bytes,
+                extra_count,
+                extra_bytes,
+            ) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("{e}");
+                    exit_cli(2);
+                }
+            };
+            if let Some(bytes) = attachment {
+                files.push(("stdin.txt".into(), bytes));
+            }
             let pick = match run_model(&paths, model, effort, role) {
                 Ok(p) => p,
                 Err(e) => {
@@ -3183,6 +3221,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
                 paths.clone(),
                 task,
                 files,
+                limits,
                 session,
                 pick,
                 dir,
@@ -5283,29 +5322,282 @@ fn headless_progress_enabled(output: RunOutput, quiet: bool, stderr_is_terminal:
         }
 }
 
-/// The `--attach` files as (name, bytes); a missing, unreadable or too
-/// large file is an error before anything runs.
-fn read_attachments(paths: &[std::path::PathBuf]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let max = formless_core::daemon::MAX_ATTACHMENT_BYTES;
-    paths
+type AttachmentBudgetState = (formless_protocol::AttachmentLimits, usize, u64);
+
+fn attachment_budget_state(
+    paths: &Paths,
+    session_id: Option<&str>,
+) -> Result<AttachmentBudgetState> {
+    let live = formless_core::daemon::daemon_reachable(paths);
+    let limits = if live {
+        let status = formless_tui::client::request_once(paths, Request::Status)?;
+        serde_json::from_value(status["attachment_limits"].clone())
+            .map_err(|_| anyhow::anyhow!("daemon did not advertise attachment limits"))?
+    } else {
+        formless_core::daemon::attachment_limits()
+    };
+    let pending = if let Some(selector) = session_id {
+        if live {
+            let sessions: Vec<SessionInfo> = serde_json::from_value(
+                formless_tui::client::request_once(paths, Request::ListSessions)?,
+            )?;
+            let session_id = find_session_in(&sessions, selector)?.id;
+            let inventory = formless_tui::client::request_once(
+                paths,
+                Request::ListPendingAttachments { session_id },
+            )?;
+            inventory["attachments"]
+                .as_array()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("daemon did not return pending attachments"))?
+        } else if let Some(store) = formless_core::Store::open_forecast_snapshot(paths)? {
+            let sessions = store.list_sessions()?;
+            let session_id = find_session_in(&sessions, selector)?.id;
+            store.pending_attachment_inventory(&session_id)?
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let pending_bytes = pending
         .iter()
-        .map(|p| {
-            let bytes =
-                std::fs::read(p).map_err(|e| format!("cannot attach {}: {e}", p.display()))?;
-            if bytes.len() > max {
-                return Err(format!(
-                    "cannot attach {}: larger than {} MB",
-                    p.display(),
-                    max / 1024 / 1024
-                ));
-            }
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "attachment".into());
-            Ok((name, bytes))
+        .try_fold(0u64, |total, attachment| {
+            total.checked_add(attachment["bytes"].as_u64()?)
         })
-        .collect()
+        .ok_or_else(|| anyhow::anyhow!("could not determine pending attachment sizes"))?;
+    Ok((limits, pending.len(), pending_bytes))
+}
+
+fn attachment_stdin(
+    stdin: &std::io::Stdin,
+    reserved: bool,
+) -> std::io::Result<Option<std::fs::File>> {
+    use std::io::IsTerminal;
+
+    if reserved || stdin.is_terminal() {
+        return Ok(None);
+    }
+    // Stdin's internal buffer can read ahead even with Read::take.
+    #[cfg(unix)]
+    let handle = std::os::fd::AsFd::as_fd(stdin).try_clone_to_owned()?;
+    #[cfg(windows)]
+    let handle = {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+
+        let handle = stdin.as_handle();
+        if handle.as_raw_handle().is_null() {
+            return Ok(None);
+        }
+        handle.try_clone_to_owned()?
+    };
+    Ok(Some(std::fs::File::from(handle)))
+}
+
+fn read_run_attachment_input(
+    paths: &[std::path::PathBuf],
+    mut stdin: Option<impl std::io::Read>,
+    get_budget: impl FnOnce() -> Result<AttachmentBudgetState>,
+) -> Result<(AttachmentBudgetState, Option<Vec<u8>>)> {
+    let default_budget = || (formless_core::daemon::attachment_limits(), 0, 0);
+    if paths.is_empty() && stdin.is_none() {
+        return Ok((default_budget(), None));
+    }
+    let (limits, count, bytes) = match get_budget() {
+        Ok(budget) => budget,
+        Err(error) => {
+            // Empty redirected stdin isn't an attachment, even on an older daemon.
+            if paths.is_empty() {
+                if let Some(reader) = &mut stdin {
+                    match reader.read_exact(&mut [0]) {
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                            return Ok((default_budget(), None));
+                        }
+                        Err(e) => return Err(e.into()),
+                        Ok(()) => {}
+                    }
+                }
+            }
+            return Err(usage(format!("{error:#}")));
+        }
+    };
+    let path_bytes = if paths.is_empty() {
+        0
+    } else {
+        preflight_attachment_metadata(paths, limits, count, bytes, 0).map_err(usage)?
+    };
+    let piped = stdin
+        .map(|reader| read_piped_attachment(reader, limits, count, bytes, paths.len(), path_bytes))
+        .transpose()
+        .map_err(usage)?;
+    Ok(((limits, count, bytes), piped))
+}
+
+/// Check all file metadata before reading any of their bytes.
+fn preflight_attachment_metadata(
+    paths: &[std::path::PathBuf],
+    limits: formless_protocol::AttachmentLimits,
+    current_count: usize,
+    current_bytes: u64,
+    extra_count: usize,
+) -> Result<u64, String> {
+    let additional_count = paths
+        .len()
+        .checked_add(extra_count)
+        .ok_or_else(|| limits.budget_error())?;
+    if limits.exceeds_budget(current_count, current_bytes, additional_count, 0) {
+        return Err(limits.budget_error());
+    }
+    let mut metadata_bytes = 0u64;
+    for path in paths {
+        let file = std::fs::metadata(path)
+            .map_err(|error| format!("cannot attach {}: {error}", path.display()))?;
+        if !file.is_file() {
+            return Err(format!("cannot attach {}: not a file", path.display()));
+        }
+        if file.len() > limits.max_file_bytes {
+            return Err(format!(
+                "cannot attach {}: larger than {} MB",
+                path.display(),
+                limits.max_file_bytes / 1024 / 1024
+            ));
+        }
+        metadata_bytes = metadata_bytes
+            .checked_add(file.len())
+            .ok_or_else(|| limits.budget_error())?;
+    }
+    if limits.exceeds_budget(
+        current_count,
+        current_bytes,
+        additional_count,
+        metadata_bytes,
+    ) {
+        return Err(limits.budget_error());
+    }
+    Ok(metadata_bytes)
+}
+
+fn read_piped_attachment<R: std::io::Read>(
+    mut reader: R,
+    limits: formless_protocol::AttachmentLimits,
+    current_count: usize,
+    current_bytes: u64,
+    path_count: usize,
+    path_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    let existing_count = current_count
+        .checked_add(path_count)
+        .ok_or_else(|| limits.budget_error())?;
+    let count_room = existing_count < limits.max_count;
+    let remaining_bytes = limits
+        .max_total_bytes
+        .saturating_sub(current_bytes)
+        .saturating_sub(path_bytes);
+    let allowed = if count_room {
+        remaining_bytes.min(limits.max_file_bytes)
+    } else {
+        0
+    };
+    let mut bytes = Vec::new();
+    (&mut reader)
+        .take(allowed.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read piped Run input: {error}"))?;
+    if bytes.len() as u64 > allowed {
+        // A blank stream isn't an attachment. If the part we retained is
+        // blank, check the rest using fixed space and the normal input cap.
+        if allowed < limits.max_file_bytes && bytes.iter().all(u8::is_ascii_whitespace) {
+            let mut scratch = [0; 4096];
+            let mut rest = reader.take(limits.max_file_bytes - allowed);
+            while rest.limit() > 0 {
+                let len = rest
+                    .read(&mut scratch)
+                    .map_err(|error| format!("could not read piped Run input: {error}"))?;
+                if len == 0 {
+                    return Ok(Vec::new());
+                }
+                if !scratch[..len].iter().all(u8::is_ascii_whitespace) {
+                    break;
+                }
+            }
+        }
+        return Err(if !count_room || allowed < limits.max_file_bytes {
+            limits.budget_error()
+        } else {
+            "piped Run input exceeds its byte limit".into()
+        });
+    }
+    Ok(bytes)
+}
+
+fn read_attachments(
+    paths: &[std::path::PathBuf],
+    limits: formless_protocol::AttachmentLimits,
+    current_count: usize,
+    current_bytes: u64,
+    extra_count: usize,
+    extra_bytes: u64,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if paths.is_empty() && extra_count == 0 {
+        return Ok(Vec::new());
+    }
+    let additional_count = paths
+        .len()
+        .checked_add(extra_count)
+        .ok_or_else(|| limits.budget_error())?;
+    let metadata_bytes =
+        preflight_attachment_metadata(paths, limits, current_count, current_bytes, extra_count)?;
+    let additional_bytes = metadata_bytes
+        .checked_add(extra_bytes)
+        .ok_or_else(|| limits.budget_error())?;
+    if limits.exceeds_budget(
+        current_count,
+        current_bytes,
+        additional_count,
+        additional_bytes,
+    ) {
+        return Err(limits.budget_error());
+    }
+
+    use std::io::Read;
+    let mut files = Vec::with_capacity(paths.len());
+    let mut read_bytes = 0u64;
+    for path in paths {
+        let allowed = limits
+            .max_total_bytes
+            .saturating_sub(current_bytes)
+            .saturating_sub(extra_bytes)
+            .saturating_sub(read_bytes)
+            .min(limits.max_file_bytes);
+        let file = std::fs::File::open(path)
+            .map_err(|error| format!("cannot attach {}: {error}", path.display()))?;
+        let mut bytes = Vec::new();
+        file.take(allowed.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("cannot attach {}: {error}", path.display()))?;
+        if bytes.len() as u64 > allowed {
+            return Err(if allowed < limits.max_file_bytes {
+                limits.budget_error()
+            } else {
+                format!(
+                    "cannot attach {}: larger than {} MB",
+                    path.display(),
+                    limits.max_file_bytes / 1024 / 1024
+                )
+            });
+        }
+        read_bytes = read_bytes
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| limits.budget_error())?;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "attachment".into());
+        files.push((name, bytes));
+    }
+    Ok(files)
 }
 
 /// A model and effort to set on a Run's Session.
@@ -5404,6 +5696,7 @@ fn run_headless(
     paths: Paths,
     task: String,
     files: Vec<(String, Vec<u8>)>,
+    limits: formless_protocol::AttachmentLimits,
     session: Option<String>,
     mut pick: Option<ModelPick>,
     dir: Option<std::path::PathBuf>,
@@ -5521,6 +5814,11 @@ fn run_headless(
         use base64::Engine;
         let mime = formless_core::daemon::resolve_mime(None, &name, &bytes);
         if let Some(warning) = formless_core::daemon::attachment_read_warning(&mime) {
+            eprintln!("warning: {name}: {warning}");
+        }
+        if let Some(warning) =
+            formless_core::daemon::attachment_inline_warning(&mime, bytes.len() as u64, &limits)
+        {
             eprintln!("warning: {name}: {warning}");
         }
         // The daemon guesses the type from the name (images go to vision
@@ -12239,21 +12537,51 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
     fn attachments_are_read_and_checked_up_front() {
         let dir = std::env::temp_dir().join(format!("fl-attach-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let limits = formless_protocol::AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 6,
+            max_file_bytes: 6,
+            inline_image_bytes: 4,
+        };
         let note = dir.join("notes.md");
         std::fs::write(&note, "# hi").unwrap();
-        let files = read_attachments(&[note.clone()]).unwrap();
+        assert_eq!(
+            preflight_attachment_metadata(&[note.clone()], limits, 0, 0, 0).unwrap(),
+            4
+        );
+        let files = read_attachments(&[note.clone()], limits, 0, 0, 0, 0).unwrap();
         assert_eq!(files, vec![("notes.md".to_string(), b"# hi".to_vec())]);
-        let missing = read_attachments(&[dir.join("nope.png")]).unwrap_err();
+        let missing = read_attachments(&[dir.join("nope.png")], limits, 0, 0, 0, 0).unwrap_err();
         assert!(missing.starts_with("cannot attach"), "{missing}");
+        let second = dir.join("second.txt");
+        std::fs::write(&second, b"123").unwrap();
+        assert_eq!(
+            read_attachments(&[note.clone(), second.clone()], limits, 0, 0, 0, 0).unwrap_err(),
+            limits.budget_error()
+        );
+        let third = dir.join("third.txt");
+        std::fs::write(&third, b"x").unwrap();
+        assert_eq!(
+            read_attachments(&[note, second, third], limits, 0, 0, 0, 0).unwrap_err(),
+            limits.budget_error()
+        );
         let big = dir.join("big.bin");
-        std::fs::write(
-            &big,
-            vec![0u8; formless_core::daemon::MAX_ATTACHMENT_BYTES + 1],
-        )
-        .unwrap();
-        assert!(read_attachments(&[big])
+        std::fs::write(&big, b"1234567").unwrap();
+        assert!(read_attachments(&[big], limits, 0, 0, 0, 0)
             .unwrap_err()
-            .contains("larger than 20 MB"));
+            .contains("larger than"));
+        assert_eq!(
+            read_piped_attachment(std::io::Cursor::new(b"12"), limits, 0, 4, 0, 0).unwrap(),
+            b"12"
+        );
+        assert_eq!(
+            read_piped_attachment(std::io::Cursor::new(b"12"), limits, 0, 5, 0, 0).unwrap_err(),
+            limits.budget_error()
+        );
+        assert_eq!(
+            read_piped_attachment(std::io::Cursor::new(b"x"), limits, 2, 0, 0, 0).unwrap_err(),
+            limits.budget_error()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -12285,6 +12613,41 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
     }
 
     #[test]
+    fn whitespace_piped_input_at_full_attachment_count_is_discarded() {
+        let limits = formless_protocol::AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 6,
+            max_file_bytes: 4,
+            inline_image_bytes: 1,
+        };
+        let whitespace = read_piped_attachment(
+            std::io::Cursor::new(b"\n"),
+            limits,
+            limits.max_count,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            run_input("keep this task".into(), Some(whitespace)).unwrap(),
+            ("keep this task".to_string(), None)
+        );
+        assert_eq!(
+            read_piped_attachment(
+                std::io::Cursor::new(b"\nnonempty"),
+                limits,
+                limits.max_count,
+                0,
+                0,
+                0,
+            )
+            .unwrap_err(),
+            limits.budget_error()
+        );
+    }
+
+    #[test]
     fn run_takes_its_task_or_an_attachment_from_stdin() {
         let piped = |s: &str| Some(s.as_bytes().to_vec());
         // `-`: the task is stdin.
@@ -12308,6 +12671,82 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
             run_input("hi".into(), piped("\n")).unwrap(),
             ("hi".to_string(), None)
         );
+    }
+
+    #[test]
+    fn run_checks_attachment_count_before_reading_piped_stdin() {
+        use std::cell::Cell;
+
+        struct Probe<'a>(&'a Cell<bool>);
+        impl std::io::Read for Probe<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(self.0.get(), "stdin was read before checking the daemon");
+                assert_eq!(buf.len(), 1, "no room for another attachment");
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+
+        let checked = Cell::new(false);
+        let limits = formless_protocol::AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 6,
+            max_file_bytes: 4,
+            inline_image_bytes: 1,
+        };
+        let error = read_run_attachment_input(&[], Some(Probe(&checked)), || {
+            checked.set(true);
+            Ok((limits, limits.max_count, 2))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), limits.budget_error());
+    }
+
+    #[test]
+    fn run_survives_empty_attachment_stdin_without_advertised_limits() {
+        let no_budget = || anyhow::bail!("daemon did not advertise attachment limits");
+        let (_, piped) = read_run_attachment_input(&[], Some(std::io::empty()), no_budget).unwrap();
+        assert!(piped.is_none());
+
+        let error = read_run_attachment_input(&[], Some(std::io::Cursor::new(b"x")), no_budget)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "daemon did not advertise attachment limits"
+        );
+
+        let (_, piped) = read_run_attachment_input(&[], None::<std::io::Empty>, || {
+            panic!("no attachments or redirected attachment input")
+        })
+        .unwrap();
+        assert!(piped.is_none());
+    }
+
+    #[test]
+    fn empty_attachment_stdin_does_not_reject_an_over_budget_legacy_draft() {
+        let limits = formless_protocol::AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 6,
+            max_file_bytes: 4,
+            inline_image_bytes: 1,
+        };
+        for (count, bytes) in [(3, 3), (2, 7)] {
+            let (_, piped) = read_run_attachment_input(&[], Some(std::io::empty()), || {
+                Ok((limits, count, bytes))
+            })
+            .unwrap();
+            let (_, attachment) = run_input("task".into(), piped).unwrap();
+            assert!(attachment.is_none());
+            assert!(read_attachments(&[], limits, count, bytes, 0, 0)
+                .unwrap()
+                .is_empty());
+
+            let error = read_run_attachment_input(&[], Some(std::io::Cursor::new(b"x")), || {
+                Ok((limits, count, bytes))
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), limits.budget_error());
+        }
     }
 
     use super::*;

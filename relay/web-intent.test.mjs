@@ -643,7 +643,10 @@ test('staged share attachments restore as chips after the inbox record is comple
     prefs, File, Blob,
     chooseAttachmentOptions: async () => ({ preserveOriginal: true }),
     uploadFile: async (sessionId, file) => ({ ...attachment, name: file.name, session_id: sessionId }),
-    request: async request => request.type === 'list_pending_attachments' ? { attachments: [attachment] } : {},
+    request: async request => request.type === 'list_pending_attachments' ? {
+      attachments: [attachment],
+      attachment_limits: { max_count: 10, max_total_bytes: 50 * 1048576, max_file_bytes: 20 * 1048576 },
+    } : {},
     storeIncomingShare: async () => {},
   });
   c.S.current = 'A';
@@ -914,13 +917,122 @@ test('passwordless PostgreSQL argv authenticates through the actual pg construct
 });
 test('file upload remains in original Session after switching', async () => {
   const wait = deferred(), calls = [];
-  const c = setup(['attachFiles'], { uploadFile: async (sid, file) => { calls.push(sid); await wait.promise; return { name: file.name }; }, refreshAttachmentInventory: async () => [] });
+  const c = setup(['attachFiles'], {
+    request: async req => req.type === 'list_pending_attachments' ? {
+      attachments: [], attachment_limits: { max_count: 10, max_total_bytes: 50 * 1048576, max_file_bytes: 20 * 1048576 },
+    } : {},
+    uploadFile: async (sid, file) => { calls.push(sid); await wait.promise; return { name: file.name }; },
+    refreshAttachmentInventory: async () => [],
+  });
   c.S.chips.B = [{ name: 'B-file' }];
-  const pending = c.attachFiles([{ name: 'one' }, { name: 'two' }]);
+  const pending = c.attachFiles([{ name: 'one', size: 1 }, { name: 'two', size: 1 }]);
   c.S.current = 'B'; wait.resolve(); await pending;
   assert.deepEqual(calls, ['A', 'A']);
   assert.equal(c.S.chips.A.length, 2);
   assert.equal(c.S.chips.B[0].name, 'B-file');
+});
+test('attachment batches use daemon limits before starting file reads', async () => {
+  const limits = { max_count: 2, max_total_bytes: 6, max_file_bytes: 6 };
+  for (const { attachments, files } of [
+    { attachments: [{ bytes: 1 }, { bytes: 1 }], files: [{ name: 'third.txt', size: 1 }] },
+    { attachments: [{ bytes: 4 }], files: [{ name: 'second.txt', size: 3 }] },
+  ]) {
+    const notes = [], uploads = [];
+    const c = setup(['attachFiles'], {
+      request: async request => request.type === 'list_pending_attachments'
+        ? { attachments, attachment_limits: limits } : {},
+      uploadFile: async (_session, file) => { uploads.push(file.name); return {}; },
+      refreshAttachmentInventory: async () => [],
+      note: message => notes.push(message),
+    });
+    const failed = await c.attachFiles(files);
+    assert.deepEqual(Array.from(failed, file => file.name), files.map(file => file.name));
+    assert.deepEqual(uploads, []);
+    assert.deepEqual(notes, ['attachment budget exceeded: a message may contain at most 2 attachments and 6 bytes total']);
+  }
+});
+test('one oversized shared file does not block eligible files', async () => {
+  const uploads = [];
+  const c = setup(['attachFiles'], {
+    request: async () => ({
+      attachments: [],
+      attachment_limits: { max_count: 1, max_total_bytes: 6, max_file_bytes: 4 },
+    }),
+    uploadFile: async (_session, file) => { uploads.push(file.name); return { name: file.name }; },
+    refreshAttachmentInventory: async () => [],
+  });
+  const failed = await c.attachFiles([{ name: 'large.txt', size: 5 }, { name: 'small.txt', size: 4 }]);
+  assert.deepEqual(uploads, ['small.txt']);
+  assert.deepEqual(Array.from(failed, file => file.name), ['large.txt']);
+});
+test('web image budgets account for optimized bytes and check originals separately', async () => {
+  for (const preserveOriginal of [false, true]) {
+    const uploads = [], decodes = [];
+    const c = setup(['attachFiles'], {
+      request: async () => ({
+        attachments: [{ bytes: 2 }],
+        attachment_limits: { max_count: 3, max_total_bytes: 6, max_file_bytes: 4 },
+      }),
+      chooseAttachmentOptions: async () => ({ preserveOriginal }),
+      prepareImageAttachment: async file => {
+        decodes.push(file.name);
+        return new File(['ok'], 'optimized.jpg', { type: 'image/jpeg' });
+      },
+      uploadFile: async (_session, file) => { uploads.push(file.name); return {}; },
+      refreshAttachmentInventory: async () => [],
+    });
+    const failed = await c.attachFiles([
+      new File(['12345'], 'camera.png', { type: 'image/png' }),
+      new File(['ok'], 'small.txt', { type: 'text/plain' }),
+    ]);
+    assert.deepEqual(decodes, preserveOriginal ? [] : ['camera.png']);
+    assert.deepEqual(uploads, preserveOriginal ? ['small.txt'] : ['optimized.jpg', 'small.txt']);
+    assert.deepEqual(Array.from(failed, file => file.name), preserveOriginal ? ['camera.png'] : []);
+  }
+});
+test('web preflight rejects an over-budget optimized batch before uploading any file', async () => {
+  const notes = [], uploads = [];
+  const c = setup(['attachFiles'], {
+    request: async () => ({
+      attachments: [{ bytes: 2 }],
+      attachment_limits: { max_count: 3, max_total_bytes: 6, max_file_bytes: 4 },
+    }),
+    prepareImageAttachment: async file => file,
+    uploadFile: async (_session, file) => { uploads.push(file.name); return {}; },
+    note: message => notes.push(message),
+  });
+  const files = [
+    new File(['ok'], 'small.txt', { type: 'text/plain' }),
+    new File(['jpg'], 'photo.jpg', { type: 'image/jpeg' }),
+  ];
+  const failed = await c.attachFiles(files);
+  assert.deepEqual(Array.from(failed, file => file.name), ['small.txt', 'photo.jpg']);
+  assert.deepEqual(uploads, []);
+  assert.deepEqual(notes, ['attachment budget exceeded: a message may contain at most 3 attachments and 6 bytes total']);
+});
+test('large inline image references show the daemon warning when attached by path', async () => {
+  const warning = 'This image exceeds the 4-byte inline limit and will be sent as a reference, not inline.';
+  const notes = [];
+  const c = setup(['attachMention'], {
+    request: async () => ({ reference: true, path: '/image.png', name: 'image.png', bytes: 5, inline_warning: warning }),
+    sessionCacheKey: (scope, session) => `${scope}:${session}`,
+    refreshAttachmentInventory: async () => [],
+    note: message => notes.push(message),
+  });
+  vm.runInContext('const mentionAttached = {};', c);
+  await c.attachMention('/image.png');
+  assert.deepEqual(notes, [`image.png: ${warning}`]);
+  assert.deepEqual(Array.from(c.S.chips.A, attachment => attachment.name), ['image.png']);
+});
+test('path attachment budget errors retain the shared message', async () => {
+  const message = 'attachment budget exceeded: a message may contain at most 2 attachments and 6 bytes total';
+  const notes = [];
+  const c = setup(['attachMention'], {
+    request: async () => { throw new Error(message); },
+    note: text => notes.push(text),
+  });
+  await c.attachMention('/image.png');
+  assert.deepEqual(notes, [message]);
 });
 test('slow mention attachment does not cross-post or overwrite new Session composer', async () => {
   const wait = deferred(), calls = [];
@@ -981,6 +1093,38 @@ test('an online attachment rejection preserves the draft and blocks sending', as
   assert.deepEqual(calls, ['attach_path']);
   assert.equal(c.$('input').value, draft);
   assert.match(notes[0], /Main Chat harnesses cannot accept attachments/);
+});
+
+test('typed path budget rejections preserve the shared attachment error', async () => {
+  const message = 'attachment budget exceeded: a message may contain at most 2 attachments and 6 bytes total';
+  const notes = [], calls = [];
+  const c = setup(['submit', 'saveDraft'], {
+    isRunning: () => false, askNotifyPermission() {}, closeMentions() {},
+    mentionsIn: () => ['image.png'],
+    note: text => notes.push(text),
+    request: async request => { calls.push(request); throw new Error(message); },
+  });
+  c.$('input').value = 'Review @image.png';
+  await c.submit(false);
+  assert.deepEqual(calls.map(request => request.type), ['attach_path']);
+  assert.deepEqual(notes, [message]);
+  assert.equal(c.$('input').value, 'Review @image.png');
+});
+
+test('typed @ path attachments display inline warnings', async () => {
+  const warning = 'This image exceeds the 4-byte inline limit and will be sent as a reference, not inline.';
+  const notes = [];
+  const c = setup(['submit', 'saveDraft'], {
+    isRunning: () => false, askNotifyPermission() {}, closeMentions() {},
+    mentionsIn: () => ['image.png'],
+    request: async () => ({ reference: true, name: 'image.png', inline_warning: warning }),
+    refreshAttachmentInventory: async () => [],
+    note: message => notes.push(message),
+  });
+  c.$('input').value = 'Review @image.png';
+  await c.submit(false);
+  assert.ok(notes.includes(`image.png: ${warning}`));
+  assert.equal(c.S.chips.A[0].name, 'image.png');
 });
 
 test('a later mention rejection still displays the files already staged for review', async () => {
