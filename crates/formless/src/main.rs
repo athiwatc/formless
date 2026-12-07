@@ -11378,6 +11378,30 @@ mod tests {
     }
 
     #[test]
+    fn profile_clone_cli_creates_missing_config_ancestors() {
+        isolated_maintenance_assertions("clone-cli-missing-config");
+    }
+
+    fn profile_clone_cli_missing_config_ancestors_assertions() {
+        let env = super::oauth_credential_env::EnvGuard::isolated();
+        install_profile_test_keyring();
+        let (_fixture, base) = MaintenanceFixture::new();
+        let missing_parent = base.config_dir.join("missing");
+        let config_dir = missing_parent.join("config");
+        env.set("FORMLESS_DATA_DIR", &base.data_dir);
+        env.set("FORMLESS_CONFIG_DIR", &config_dir);
+        drop(formless_core::Store::open(&base.db_file()).unwrap());
+        assert!(!missing_parent.exists());
+
+        assert_eq!(
+            super::cli_entry(["formless", "profiles", "clone", "default", "scratch"]),
+            0
+        );
+        assert!(config_dir.join("scratch/config.toml").is_file());
+        assert!(base.data_dir.join("scratch/formless.db").is_file());
+    }
+
+    #[test]
     fn profile_rename_cli_can_rename_selected_source() {
         isolated_maintenance_assertions("rename-cli");
     }
@@ -11859,6 +11883,7 @@ mod tests {
             mode,
             "clone"
                 | "clone-cli"
+                | "clone-cli-missing-config"
                 | "failure"
                 | "inventory"
                 | "release"
@@ -11919,6 +11944,9 @@ mod tests {
                 "scratch",
                 &["formless", "profiles", "clone", "default", "scratch"],
             ),
+            Ok("clone-cli-missing-config") => {
+                profile_clone_cli_missing_config_ancestors_assertions()
+            }
             Ok("failure") => uninstall_failure_assertions(),
             Ok("inventory") => uninstall_inventory_change_assertions(),
             Ok("release") => maintenance_release_assertions(),
