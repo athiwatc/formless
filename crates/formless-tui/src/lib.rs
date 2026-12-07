@@ -72,7 +72,7 @@ use ratatui::widgets::*;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::io::{stdout, Read, Write};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use client::DaemonClient;
 use i18n::{tr, tr_format};
@@ -1370,7 +1370,38 @@ struct Activity {
     since: Instant,
     answering: bool,
     /// A provider retry: when the next attempt is sent, and "(2/5)".
-    retry: Option<(Instant, String)>,
+    retry: Option<RetryActivity>,
+}
+
+struct RetryActivity {
+    run_id: String,
+    at: Instant,
+    clear_at: Instant,
+    count: String,
+    model: String,
+}
+
+const RETRY_ACTIVITY_GRACE: Duration = Duration::from_secs(30);
+
+fn retry_deadlines(retry_at_ms: u64, wait_secs: u64) -> (Instant, Instant) {
+    let now = Instant::now();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
+    let retry_at_ms = if retry_at_ms == 0 {
+        now_ms.saturating_add(wait_secs.saturating_mul(1000))
+    } else {
+        retry_at_ms
+    };
+    let retry_in = Duration::from_millis(retry_at_ms.saturating_sub(now_ms));
+    let clear_in = Duration::from_millis(
+        retry_at_ms
+            .saturating_add(RETRY_ACTIVITY_GRACE.as_millis() as u64)
+            .saturating_sub(now_ms),
+    );
+    (now + retry_in, now + clear_in)
 }
 
 struct EditorReview {
@@ -2267,6 +2298,8 @@ struct App {
     recap_run_id: Option<String>,
     run_state_revision: u64,
     run_state_reads: HashMap<u64, (String, u64)>,
+    retry_activity_revision: u64,
+    retry_activity_reads: HashMap<u64, (String, u64, HashSet<String>)>,
     /// The agent's checklist (`update_plan`), pinned under the chat.
     plan: Vec<formless_protocol::PlanItem>,
     plan_state: Option<formless_protocol::PlanState>,
@@ -2281,6 +2314,7 @@ struct App {
     offline: Option<(Instant, Instant)>,
     /// The authoritative Session read required before leaving reconnect mode.
     reconnect_request: Option<(u64, String)>,
+    reconnect_retry_revision: u64,
     reconnect_events: Vec<Event>,
     /// Step mode (`/step`) for the Session on screen, the call waiting
     /// for a decision, and whether the input holds its edited arguments.
@@ -2406,7 +2440,8 @@ impl App {
             cfg.provider.is_configured() && cfg.provider.oauth() && !has_credential;
         let mut app = Self {
             wizard: if needs_wizard {
-                Some(Wizard::start(&cfg, &paths))
+                // Setup choices can be saved; runtime overrides cannot seed them.
+                Some(Wizard::start(&Config::load_file_only(&paths)?, &paths))
             } else {
                 None
             },
@@ -2600,11 +2635,14 @@ impl App {
             recap_run_id: None,
             run_state_revision: 0,
             run_state_reads: HashMap::new(),
+            retry_activity_revision: 0,
+            retry_activity_reads: HashMap::new(),
             plan: Vec::new(),
             plan_state: None,
             mcp_import_pick: None,
             offline: None,
             reconnect_request: None,
+            reconnect_retry_revision: 0,
             reconnect_events: Vec::new(),
             seen: Seen::default(),
             tour: None,
@@ -2662,6 +2700,7 @@ impl App {
         self.description_editor_revision = self.description_editor_revision.wrapping_add(1);
         self.pending.clear();
         self.run_state_reads.clear();
+        self.retry_activity_reads.clear();
         self.pending_since.clear();
         self.reconnect_request = None;
         self.reconnect_events.clear();
@@ -2837,6 +2876,7 @@ impl App {
             return;
         };
         self.reconnect_events.clear();
+        self.reconnect_retry_revision = self.retry_activity_revision;
         let subscribe = client.send(Request::Subscribe {
             sessions: Some(vec![session_id.clone()]),
             deltas: true,
@@ -2915,6 +2955,27 @@ impl App {
         }
     }
 
+    fn restore_retry_snapshot(
+        &mut self,
+        result: &serde_json::Value,
+        session_id: &str,
+        completed_compaction_runs: &HashSet<String>,
+    ) {
+        if result["running"] != true {
+            return;
+        }
+        let Ok(event) = serde_json::from_value::<Event>(result["provider_retrying"].clone()) else {
+            return;
+        };
+        if matches!(
+            &event,
+            Event::ProviderRetrying { session_id: sid, run_id, .. }
+                if sid == session_id && !completed_compaction_runs.contains(run_id)
+        ) {
+            self.on_event(event);
+        }
+    }
+
     fn apply_reconnect_snapshot(&mut self, id: u64, result: serde_json::Value) {
         let Some((request, session_id)) = self.reconnect_request.clone() else {
             return;
@@ -2922,6 +2983,7 @@ impl App {
         if request != id {
             return;
         }
+        let restore_retry = self.retry_activity_revision == self.reconnect_retry_revision;
         if self.current.as_deref() != Some(session_id.as_str()) {
             self.reconnect_read_failed(id);
             self.begin_reconnect_snapshot();
@@ -2945,6 +3007,17 @@ impl App {
             return;
         };
         let events = std::mem::take(&mut self.reconnect_events);
+        let completed_compaction_runs: HashSet<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::CompactionNotice {
+                    session_id: sid,
+                    run_id: Some(run_id),
+                    ..
+                } if sid == &session_id => Some(run_id.clone()),
+                _ => None,
+            })
+            .collect();
         let mut plan_state: Option<formless_protocol::PlanState> =
             serde_json::from_value(result["plan_state"].clone()).ok();
         let mut latest_run = result["latest_run"]["run_id"].as_str().map(str::to_string);
@@ -3090,7 +3163,7 @@ impl App {
         self.live_run = latest_run.map(|id| (id, !running));
         self.step_mode = result["step_mode"] == true;
         if running {
-            self.running_sessions.insert(session_id);
+            self.running_sessions.insert(session_id.clone());
         } else {
             self.running_sessions.remove(&session_id);
             self.activity = None;
@@ -3098,6 +3171,9 @@ impl App {
         self.run_banner = if running { None } else { run_banner };
         self.clear_attention();
         self.finish_reconnect();
+        if running && restore_retry {
+            self.restore_retry_snapshot(&result, &session_id, &completed_compaction_runs);
+        }
         if running && self.activity.is_none() {
             self.set_activity("working");
         }
@@ -3204,6 +3280,12 @@ impl App {
                 }
                 _ => None,
             };
+            let retry_activity_read = match &req {
+                Request::GetSession { id } if matches!(kind, Pending::GetSession) => {
+                    Some((id.clone(), self.retry_activity_revision, HashSet::new()))
+                }
+                _ => None,
+            };
             let id = c.send(req);
             if let Some(target) = self.search_jump.as_mut().filter(|target| {
                 target.request.is_none()
@@ -3215,6 +3297,9 @@ impl App {
             }
             if let Some(read) = state_read {
                 self.run_state_reads.insert(id, read);
+            }
+            if let Some(read) = retry_activity_read {
+                self.retry_activity_reads.insert(id, read);
             }
             self.pending.insert(id, kind);
             self.pending_since.insert(id, Instant::now());
@@ -3238,6 +3323,7 @@ impl App {
             self.failed_search_jump(id);
             self.pending_since.remove(&id);
             self.run_state_reads.remove(&id);
+            self.retry_activity_reads.remove(&id);
             let Some(kind) = self.pending.remove(&id) else {
                 continue;
             };
@@ -3504,6 +3590,7 @@ impl App {
                     }
                     self.pending_since.remove(&id);
                     let state_read = self.run_state_reads.remove(&id);
+                    let retry_activity_read = self.retry_activity_reads.remove(&id);
                     if !ok {
                         self.failed_search_jump(id);
                     }
@@ -5598,8 +5685,25 @@ impl App {
                             let restore_state = state_read
                                 .as_ref()
                                 .is_none_or(|(_, revision)| *revision == self.run_state_revision);
+                            let restore_retry =
+                                retry_activity_read.as_ref().is_none_or(|(_, revision, _)| {
+                                    *revision == self.retry_activity_revision
+                                });
                             if restore_state {
                                 self.restore_run_state(&result);
+                            }
+                            if restore_retry {
+                                let session_id = self.current.clone().unwrap_or_default();
+                                let completed_compaction_runs = retry_activity_read
+                                    .as_ref()
+                                    .map_or_else(HashSet::new, |(_, _, completed)| {
+                                        completed.clone()
+                                    });
+                                self.restore_retry_snapshot(
+                                    &result,
+                                    &session_id,
+                                    &completed_compaction_runs,
+                                );
                             }
                             if let Some(msgs) = result.get("messages").cloned() {
                                 if let Ok(v) = serde_json::from_value::<Vec<MessageInfo>>(msgs) {
@@ -6119,6 +6223,17 @@ impl App {
         }
     }
 
+    fn expire_retry_activity_at(&mut self, now: Instant) {
+        if self.activity.as_ref().is_some_and(|activity| {
+            activity
+                .retry
+                .as_ref()
+                .is_some_and(|retry| now >= retry.clear_at)
+        }) {
+            self.activity = None;
+        }
+    }
+
     fn spinner(&self) -> &'static str {
         if !self.animations {
             return "●";
@@ -6130,28 +6245,30 @@ impl App {
     /// `⠙ rate limited · retrying in 8s (2/5) · Esc to stop`.
     fn activity_text(&self) -> Option<String> {
         self.activity.as_ref().map(|a| {
-            if let Some((at, count)) = &a.retry {
-                let left = at
+            if let Some(retry) = &a.retry {
+                let left = retry
+                    .at
                     .saturating_duration_since(Instant::now())
                     .as_secs_f64()
                     .ceil();
                 let label = i18n::activity_label(&a.label, a.answering);
                 let stop = i18n::tr("Esc to stop");
+                let label = format!("{} {label}", self.spinner());
+                let count = if retry.model.is_empty() {
+                    std::borrow::Cow::Borrowed(retry.count.as_str())
+                } else {
+                    std::borrow::Cow::Owned(i18n::tr_format(
+                        "{} · failed model {}",
+                        &[&retry.count, &retry.model],
+                    ))
+                };
                 return if left > 0.0 {
                     i18n::tr_format(
                         "{} · retrying in {}s {} · {}",
-                        &[
-                            &format!("{} {}", self.spinner(), label),
-                            &left.to_string(),
-                            count,
-                            stop,
-                        ],
+                        &[&label, &left.to_string(), &count, stop],
                     )
                 } else {
-                    i18n::tr_format(
-                        "{} · retrying {} · {}",
-                        &[&format!("{} {}", self.spinner(), label), count, stop],
-                    )
+                    i18n::tr_format("{} · retrying… {} · {}", &[&label, &count, stop])
                 };
             }
             i18n::tr_format(
@@ -6291,6 +6408,51 @@ impl App {
     }
 
     fn on_event(&mut self, ev: Event) {
+        if let Event::CompactionNotice {
+            session_id,
+            run_id: Some(run_id),
+            ..
+        } = &ev
+        {
+            for (read_session, _, completed_runs) in self.retry_activity_reads.values_mut() {
+                if read_session == session_id {
+                    completed_runs.insert(run_id.clone());
+                }
+            }
+        }
+        let retry_activity_session = match &ev {
+            Event::ProviderRetrying { session_id, .. }
+            | Event::RunStarted { session_id, .. }
+            | Event::RunFinished { session_id, .. }
+            | Event::RunPaused { session_id, .. }
+            | Event::MessageDelta { session_id, .. }
+            | Event::ReasoningDelta { session_id, .. }
+            | Event::MessageComplete { session_id, .. }
+            | Event::StreamRestarted { session_id, .. }
+            | Event::ToolCallStarted { session_id, .. }
+            | Event::ToolCallFinished { session_id, .. } => Some(session_id),
+            Event::CompactionNotice {
+                session_id,
+                run_id: Some(run_id),
+                ..
+            } if self.activity.as_ref().is_some_and(|activity| {
+                activity
+                    .retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.run_id.as_str() == run_id.as_str())
+            }) =>
+            {
+                Some(session_id)
+            }
+            Event::MessageAppended {
+                session_id,
+                message,
+            } if message.role == "assistant" => Some(session_id),
+            _ => None,
+        };
+        if retry_activity_session.is_some_and(|session_id| self.is_current(session_id)) {
+            self.retry_activity_revision = self.retry_activity_revision.wrapping_add(1);
+        }
         self.observe_tour_event(&ev);
         if let Event::RunFinished {
             session_id,
@@ -6429,7 +6591,13 @@ impl App {
                 ..
             } => {
                 if self.is_current(&session_id) {
-                    self.set_activity("provider stalled");
+                    if self
+                        .activity
+                        .as_ref()
+                        .is_none_or(|activity| activity.retry.is_none())
+                    {
+                        self.set_activity("provider stalled");
+                    }
                     self.notes.push(format!(
                         "no data from the provider for {idle_secs}s; /resend re-sends the request"
                     ));
@@ -6587,26 +6755,40 @@ impl App {
             }
             Event::ProviderRetrying {
                 session_id,
+                run_id,
                 reason,
+                model,
+                retry_at_ms,
                 wait_secs,
                 attempt,
                 max_attempts,
                 ..
             } => {
                 if self.is_current(&session_id) {
+                    let (at, clear_at) = retry_deadlines(retry_at_ms, wait_secs);
                     self.activity = Some(Activity {
                         label: reason,
                         since: Instant::now(),
                         answering: false,
-                        retry: Some((
-                            Instant::now() + Duration::from_secs(wait_secs),
-                            format!("({attempt}/{max_attempts})"),
-                        )),
+                        retry: Some(RetryActivity {
+                            run_id,
+                            at,
+                            clear_at,
+                            count: format!("({attempt}/{max_attempts})"),
+                            model,
+                        }),
                     });
                 }
             }
             Event::StreamRestarted { session_id, .. } => {
                 if self.is_current(&session_id) {
+                    if self
+                        .activity
+                        .as_ref()
+                        .is_some_and(|activity| activity.retry.is_some())
+                    {
+                        self.activity = None;
+                    }
                     self.streaming.clear();
                     self.thinking.clear();
                     self.notes.push("provider stream dropped; retrying".into());
@@ -6690,6 +6872,13 @@ impl App {
                 }
                 self.streaming.clear();
                 self.thinking.clear();
+                if self
+                    .activity
+                    .as_ref()
+                    .is_some_and(|activity| activity.retry.is_some())
+                {
+                    self.activity = None;
+                }
                 if !self.messages.iter().any(|m| m.id == message.id) {
                     self.messages.push(message);
                 }
@@ -6770,8 +6959,22 @@ impl App {
                 }
             }
             Event::CompactionNotice {
-                summary_preview, ..
+                session_id,
+                run_id,
+                summary_preview,
             } => {
+                if let Some(run_id) = run_id.as_deref() {
+                    if self.is_current(&session_id)
+                        && self.activity.as_ref().is_some_and(|activity| {
+                            activity
+                                .retry
+                                .as_ref()
+                                .is_some_and(|retry| retry.run_id.as_str() == run_id)
+                        })
+                    {
+                        self.activity = None;
+                    }
+                }
                 self.notes.push(format!("compacted: {summary_preview}"));
             }
             Event::Note { text, .. } => self.notes.push(text),
@@ -9294,10 +9497,10 @@ impl App {
             "setup" => {
                 // The wizard again, at the key step of the saved provider:
                 // re-enter a key, or Esc back to change provider (§10.1).
-                match Config::load(&self.paths) {
+                match Config::load_file_only(&self.paths) {
                     Ok(cfg) => {
                         let mut w = Wizard::new_for_profile(&cfg, &self.paths);
-                        w.can_cancel = cfg.provider.is_configured();
+                        w.can_cancel = true;
                         if w.step == WizardStep::PickPreset {
                             w.offer_local();
                         }
@@ -9833,7 +10036,7 @@ impl App {
         let mut cfg = Config::load_file_only(&self.paths)?;
         let key_update = w.key_update(
             &cfg.provider.base_url,
-            formless_core::config::load_api_key(&self.paths).is_some(),
+            formless_core::config::stored_api_key(&self.paths).is_some(),
         );
         if key_update == WizardKeyUpdate::ConfirmClear {
             w.confirm_key_change = true;
@@ -10039,7 +10242,7 @@ impl App {
                             if !saved.provider.base_url.trim().is_empty()
                                 && saved.provider.base_url.trim() == w.base_url.trim()
                             {
-                                w.api_key = formless_core::config::load_api_key(&self.paths)
+                                w.api_key = formless_core::config::stored_api_key(&self.paths)
                                     .unwrap_or_default();
                             }
                         }
@@ -23112,6 +23315,7 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
         while !app.should_quit {
             painted_links.recover_terminal(&mut stdout())?;
             app.tick = app.tick.wrapping_add(1);
+            app.expire_retry_activity_at(Instant::now());
             app.drain_daemon();
             app.user_commands_tick();
             app.forecast_tick();
@@ -24085,11 +24289,14 @@ mod tests {
             recap_run_id: None,
             run_state_revision: 0,
             run_state_reads: HashMap::new(),
+            retry_activity_revision: 0,
+            retry_activity_reads: HashMap::new(),
             plan: Vec::new(),
             plan_state: None,
             mcp_import_pick: None,
             offline: None,
             reconnect_request: None,
+            reconnect_retry_revision: 0,
             reconnect_events: Vec::new(),
             seen: Seen::default(),
             tour: None,
@@ -24426,34 +24633,57 @@ mod tests {
             session_id: "s1".into(),
             run_id: "r1".into(),
             reason: "rate limited".into(),
-            wait_secs: 8,
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
             attempt: 2,
             max_attempts: 5,
         });
+        app.on_event(Event::ProviderStalled {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            idle_secs: 30,
+        });
         let text = app.activity_text().unwrap();
+        assert!(text.contains("rate limited · retrying in "), "{text}");
+        let retry_in = app
+            .activity
+            .as_ref()
+            .unwrap()
+            .retry
+            .as_ref()
+            .unwrap()
+            .at
+            .saturating_duration_since(Instant::now());
+        assert!(retry_in < Duration::from_secs(6), "{retry_in:?}");
         assert!(
-            text.contains("rate limited · retrying in 8s (2/5) · Esc to stop"),
+            text.contains("(2/5) · failed model alternate-model · Esc to stop"),
             "{text}"
         );
         i18n::with_lang(i18n::Lang::Th, || {
             let text = app.activity_text().unwrap();
             assert!(text.contains("ถูกจำกัดอัตราการเรียกใช้ · ลองใหม่ใน "));
-            assert!(text.contains(" วินาที (2/5) · Esc เพื่อหยุด"));
+            assert!(text.contains(" วินาที (2/5) · โมเดลที่ล้มเหลว alternate-model · Esc เพื่อหยุด"));
         });
-        if let Some((at, _)) = app
+        if let Some(retry) = app
             .activity
             .as_mut()
             .and_then(|activity| activity.retry.as_mut())
         {
-            *at = Instant::now() - Duration::from_secs(1);
+            retry.at = Instant::now() - Duration::from_secs(1);
         }
-        assert!(app
-            .activity_text()
-            .unwrap()
-            .contains("rate limited · retrying (2/5) · Esc to stop"));
+        assert!(app.activity_text().unwrap().contains(
+            "rate limited · retrying… (2/5) · failed model alternate-model · Esc to stop"
+        ));
         i18n::with_lang(i18n::Lang::Th, || {
             let text = app.activity_text().unwrap();
-            assert!(text.contains("ถูกจำกัดอัตราการเรียกใช้ · ลองใหม่ (2/5) · Esc เพื่อหยุด"));
+            assert!(text.contains(
+                "ถูกจำกัดอัตราการเรียกใช้ · ลองใหม่… (2/5) · โมเดลที่ล้มเหลว alternate-model · Esc เพื่อหยุด"
+            ));
         });
         // The next delta replaces the countdown.
         app.on_event(Event::MessageDelta {
@@ -24462,6 +24692,132 @@ mod tests {
             delta: "hi".into(),
         });
         assert!(app.activity_text().unwrap().contains("responding"));
+
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 5,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
+            attempt: 1,
+            max_attempts: 5,
+        });
+        app.on_event(Event::MessageComplete {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            message: msg("assistant", "complete without a delta"),
+        });
+        assert!(app.activity_text().is_none());
+    }
+
+    #[test]
+    fn compaction_notice_clears_only_its_run_retry_activity() {
+        let mut app = test_app();
+        app.on_event(Event::RunStarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        });
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: None,
+            summary_preview: "summary".into(),
+        });
+        assert!(app.activity_text().unwrap().contains("retrying in "));
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("other-run".into()),
+            summary_preview: "summary".into(),
+        });
+        assert!(app.activity_text().unwrap().contains("retrying in "));
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
+            summary_preview: "summary".into(),
+        });
+        assert!(app.activity_text().is_none());
+    }
+
+    #[test]
+    fn stream_restart_clears_provider_retry_activity() {
+        let mut app = test_app();
+        app.on_event(Event::RunStarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        });
+        app.on_event(Event::StreamRestarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        assert!(app.activity_text().is_none());
+    }
+
+    #[test]
+    fn expired_provider_retry_activity_clears_without_a_following_delta() {
+        let mut app = test_app();
+        app.on_event(Event::RunStarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 0,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                - 1_000,
+            model: "alternate-model".into(),
+            attempt: 1,
+            max_attempts: 5,
+        });
+        assert!(app.activity_text().unwrap().contains("retrying… (1/5)"));
+        let retry_clear_at = app
+            .activity
+            .as_ref()
+            .unwrap()
+            .retry
+            .as_ref()
+            .unwrap()
+            .clear_at;
+
+        app.expire_retry_activity_at(retry_clear_at);
+
+        assert!(app.activity_text().is_none());
     }
 
     #[test]
@@ -24883,6 +25239,171 @@ mod tests {
             "messages": [], "running": running, "pending_events": attention,
             "queued_items": [], "plan": [], "step_mode": false, "unfinished_run": null,
         })
+    }
+
+    #[test]
+    fn reconnect_restores_active_provider_retry_from_the_session_snapshot() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.reconnect_request = Some((77, "s1".into()));
+        app.reconnect_retry_revision = app.retry_activity_revision;
+        let mut snapshot = reconnect_snapshot(true, vec![]);
+        snapshot["provider_retrying"] = serde_json::to_value(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        })
+        .unwrap();
+        app.apply_reconnect_snapshot(77, snapshot);
+        let text = app.activity_text().unwrap();
+        assert!(text.contains("retrying in "), "{text}");
+        assert!(text.contains("model alternate-model"), "{text}");
+
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.reconnect_request = Some((78, "s1".into()));
+        app.reconnect_retry_revision = app.retry_activity_revision;
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "latest-model".into(),
+            attempt: 3,
+            max_attempts: 5,
+        });
+        let mut stale_snapshot = reconnect_snapshot(true, vec![]);
+        stale_snapshot["provider_retrying"] = serde_json::to_value(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: 2_000_000_005_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        })
+        .unwrap();
+        app.apply_reconnect_snapshot(78, stale_snapshot);
+        let text = app.activity_text().unwrap();
+        assert!(text.contains("model latest-model"), "{text}");
+        assert!(!text.contains("model alternate-model"), "{text}");
+    }
+
+    #[test]
+    fn reconnect_snapshot_filters_compaction_completed_retry_and_keeps_newer_retry() {
+        let begin_reconnect = |app: &mut App| {
+            let (client, _) = DaemonClient::recording();
+            app.current = Some("s1".into());
+            app.client = Some(client);
+            app.offline = Some((Instant::now(), Instant::now()));
+            app.begin_reconnect_snapshot();
+            app.reconnect_request.as_ref().unwrap().0
+        };
+
+        let mut app = test_app();
+        let request = begin_reconnect(&mut app);
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
+            summary_preview: "done".into(),
+        });
+        let mut snapshot = reconnect_snapshot(true, vec![]);
+        snapshot["provider_retrying"] = serde_json::to_value(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: 2_000_000_005_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        })
+        .unwrap();
+        app.apply_reconnect_snapshot(request, snapshot);
+        assert!(app
+            .activity
+            .as_ref()
+            .is_none_or(|activity| activity.retry.is_none()));
+
+        let mut app = test_app();
+        let request = begin_reconnect(&mut app);
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
+            summary_preview: "done".into(),
+        });
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r2".into(),
+            reason: "temporary error".into(),
+            wait_secs: 20,
+            retry_at_ms: 2_000_000_005_000,
+            model: "latest-model".into(),
+            attempt: 1,
+            max_attempts: 5,
+        });
+        let mut snapshot = reconnect_snapshot(true, vec![]);
+        snapshot["provider_retrying"] = serde_json::to_value(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: 2_000_000_005_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        })
+        .unwrap();
+        app.apply_reconnect_snapshot(request, snapshot);
+        let text = app.activity_text().unwrap();
+        assert!(text.contains("model latest-model"), "{text}");
+        assert!(!text.contains("model alternate-model"), "{text}");
+    }
+
+    #[test]
+    fn compaction_completion_is_retained_for_pending_session_snapshot_reads() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        let (client, _) = DaemonClient::recording();
+        app.client = Some(client);
+        app.request(Pending::GetSession, Request::GetSession { id: "s1".into() });
+        let request_id = *app.retry_activity_reads.keys().next().unwrap();
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
+            summary_preview: "done".into(),
+        });
+        let completed_runs = app.retry_activity_reads[&request_id].2.clone();
+        let snapshot = serde_json::json!({
+            "running": true,
+            "provider_retrying": Event::ProviderRetrying {
+                session_id: "s1".into(),
+                run_id: "r1".into(),
+                reason: "rate limited".into(),
+                wait_secs: 20,
+                retry_at_ms: 2_000_000_005_000,
+                model: "alternate-model".into(),
+                attempt: 2,
+                max_attempts: 5,
+            },
+        });
+        app.restore_retry_snapshot(&snapshot, "s1", &completed_runs);
+        assert!(app.activity.is_none());
     }
 
     #[test]
@@ -26720,7 +27241,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn empty_key_enter_reuses_a_saved_key_only_for_its_endpoint() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _env = credential_env::EnvGuard::isolated();
+        let env = credential_env::EnvGuard::isolated();
+        env.set("FORMLESS_API_KEY", "synthetic-runtime-key");
         for changed_endpoint in [false, true] {
             let mut app = test_app();
             let saved_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -26771,6 +27293,7 @@ mod tests {
             app.wizard_key(key(KeyCode::Enter));
             let headers = server.await.unwrap();
             assert!(headers.starts_with("get /v1/models "));
+            assert!(!headers.contains("synthetic-runtime-key"));
             assert_eq!(
                 headers.contains("authorization: bearer synthetic-saved-key"),
                 !changed_endpoint,
@@ -26976,6 +27499,116 @@ mod tests {
             app.wizard.as_ref().unwrap().setup_hint.as_deref(),
             Some(hint.as_str())
         );
+    }
+
+    #[test]
+    fn wizard_setup_does_not_persist_runtime_defaults() {
+        const FILE_URL: &str = "https://file-provider.example.invalid/v1";
+        const RUNTIME_URL: &str = "https://runtime-provider.example.invalid/v1";
+        const RUNTIME_MODEL: &str = "runtime-model";
+        const FILE_MODEL: &str = "file-model";
+        const CHOSEN_MODEL: &str = "chosen-model";
+        // Exercise the real environment loader without changing other tests' environment.
+        if std::env::var("FORMLESS_BASE_URL").as_deref() != Ok(RUNTIME_URL)
+            || std::env::var("FORMLESS_MODEL").as_deref() != Ok(RUNTIME_MODEL)
+            || std::env::var("FORMLESS_SECURE").as_deref() != Ok("1")
+        {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_clear();
+            for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"] {
+                if let Some(value) = std::env::var_os(name) {
+                    child.env(name, value);
+                }
+            }
+            let output = child
+                .args([
+                    "--exact",
+                    "tests::wizard_setup_does_not_persist_runtime_defaults",
+                ])
+                .env("FORMLESS_BASE_URL", RUNTIME_URL)
+                .env("FORMLESS_MODEL", RUNTIME_MODEL)
+                .env("FORMLESS_SECURE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        for (reopen, expected_model) in [(false, FILE_MODEL), (true, CHOSEN_MODEL)] {
+            let mut app = test_app();
+            app.paths.profile = format!("test-{}", uuid::Uuid::new_v4().simple());
+            let mut file = Config::default();
+            file.provider.base_url = FILE_URL.into();
+            file.provider.model = FILE_MODEL.into();
+            file.security.secure = false;
+            file.daemon.start_timeout_secs = 1;
+            file.save(&app.paths).unwrap();
+            // The real completion path may reconnect, but must not launch services.
+            let owner = formless_core::profile_lock::ProfileLock::owner(&app.paths).unwrap();
+            if reopen {
+                app.slash("setup");
+            } else {
+                app = App::new(app.paths.clone()).unwrap();
+                assert_eq!(app.model_label, RUNTIME_MODEL);
+            }
+            let wizard = app.wizard.as_mut().unwrap();
+            wizard.step = WizardStep::FetchModels;
+            wizard
+                .job_tx
+                .send(WizardJob::Models(
+                    wizard.generation,
+                    Ok(vec![
+                        RUNTIME_MODEL.into(),
+                        CHOSEN_MODEL.into(),
+                        FILE_MODEL.into(),
+                    ]),
+                ))
+                .unwrap();
+            app.wizard_poll();
+            if reopen {
+                assert_eq!(app.wizard.as_ref().unwrap().model(), FILE_MODEL);
+                for ch in CHOSEN_MODEL.chars() {
+                    app.wizard_key(key(KeyCode::Char(ch)));
+                }
+            }
+            app.wizard_key(key(KeyCode::Enter));
+            let wizard = app.wizard.as_mut().unwrap();
+            assert_eq!(wizard.step, WizardStep::PickEffort);
+            wizard.step = WizardStep::Probing;
+            wizard
+                .job_tx
+                .send(WizardJob::Probe(
+                    wizard.generation,
+                    Ok(ProbeResult {
+                        models: vec![],
+                        streaming: true,
+                        tool_calling: true,
+                        prompt_fallback: false,
+                    }),
+                ))
+                .unwrap();
+            app.wizard_poll();
+            assert!(
+                app.wizard.is_none(),
+                "the synthetic probe must complete setup"
+            );
+            let persisted = Config::load_file_only(&app.paths).unwrap();
+            assert_eq!(persisted.provider.base_url, FILE_URL);
+            assert_eq!(persisted.provider.model, expected_model);
+            assert!(!persisted.security.secure);
+            let effective = Config::load(&app.paths).unwrap();
+            assert_eq!(effective.provider.base_url, RUNTIME_URL);
+            assert_eq!(effective.provider.model, RUNTIME_MODEL);
+            assert!(effective.security.secure);
+            drop(owner);
+            std::fs::remove_dir_all(app.paths.data_dir.parent().unwrap()).unwrap();
+        }
     }
 
     #[test]
