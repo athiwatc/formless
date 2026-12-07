@@ -12277,9 +12277,10 @@
       failed.add(file);
       removeAttachmentTransfer(sid, transfer.id);
     };
+    const budgetError = "attachment budget exceeded: a message may contain at most " + limits.max_count
+      + " attachments and " + limits.max_total_bytes + " bytes total";
     const rejectBudget = () => {
-      note("attachment budget exceeded: a message may contain at most " + limits.max_count
-        + " attachments and " + limits.max_total_bytes + " bytes total", true);
+      note(budgetError, true);
       return rejectBatch();
     };
     // Optimization can shrink a source image, but bound each decode before opening it.
@@ -12314,6 +12315,7 @@
       return incoming;
     }
     let totalBytes = pendingBytes + fixedBytes;
+    let skippedForBudget = false;
     const preparedFiles = [];
     for (let index = 0; index < eligible.length; index++) {
       const file = eligible[index];
@@ -12321,6 +12323,12 @@
       let prepared = file;
       const image = isImageAttachment(file);
       if (image && !options.preserveOriginal) {
+        if (totalBytes >= limits.max_total_bytes) {
+          skippedForBudget = true;
+          failed.add(file);
+          removeAttachmentTransfer(sid, transfer.id);
+          continue;
+        }
         transfer.preparing = true;
         if (S.current === sid) renderChips();
         try { prepared = await prepareImageAttachment(file); }
@@ -12342,6 +12350,7 @@
       if (totalBytes > limits.max_total_bytes) return rejectBudget();
       preparedFiles.push({ file, prepared, transfer });
     }
+    if (skippedForBudget) note(budgetError, true);
     if (S.current === sid) renderChips();
     for (const { file, prepared, transfer } of preparedFiles) {
       transfer.waiting = false;
