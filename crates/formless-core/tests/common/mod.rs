@@ -12,7 +12,9 @@ use std::{path::PathBuf, sync::Arc, time::Duration};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 use credential_env::EnvGuard;
-use scripted_provider::{ProviderCall, ScriptedProvider};
+use scripted_provider::{ProviderCall, ScriptedProvider, SCRIPTED_MODEL};
+
+pub const SCRIPTED_KEY: &str = "offline-scenario-key";
 
 #[cfg(unix)]
 type EventTransport = tokio::net::UnixStream;
@@ -91,6 +93,13 @@ impl EventWatcher {
         }
     }
 
+    pub async fn next_event(&mut self) -> Event {
+        match self.message().await {
+            ServerMessage::Event(event) => event,
+            other => panic!("unexpected daemon message: {other:?}"),
+        }
+    }
+
     pub async fn wait_for_message_delta(&mut self, session: &str, run: &str, expected: &str) {
         let delta = tokio::time::timeout(Duration::from_secs(15), async {
             let mut observed = String::new();
@@ -151,8 +160,12 @@ pub struct Scenario {
 
 impl Scenario {
     pub async fn new(max_retries: usize) -> Self {
+        Self::with_wire_mode(max_retries, "chat", "native").await
+    }
+
+    pub async fn with_wire_mode(max_retries: usize, api_style: &str, tool_mode: &str) -> Self {
         let env = EnvGuard::isolated();
-        env.set("FORMLESS_API_KEY", "offline-scenario-key");
+        env.set("FORMLESS_API_KEY", SCRIPTED_KEY);
         env.set("NO_PROXY", "127.0.0.1,localhost");
         env.remove("FORMLESS_BASE_URL");
         env.remove("FORMLESS_MODEL");
@@ -162,8 +175,9 @@ impl Scenario {
         let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
         let mut config = Config::default();
         config.provider.base_url = provider.base_url().to_owned();
-        config.provider.model = "offline-scripted".into();
-        config.provider.api_style = "chat".into();
+        config.provider.model = SCRIPTED_MODEL.into();
+        config.provider.api_style = api_style.into();
+        config.provider.tool_mode = tool_mode.into();
         config.provider.max_retries = max_retries;
         config.provider.fallback_models.clear();
         config.naming.enabled = false;
@@ -182,6 +196,10 @@ impl Scenario {
             daemon,
             provider,
         }
+    }
+
+    pub fn paths(&self) -> &Paths {
+        &self.paths
     }
 
     pub fn new_session(&self) -> String {

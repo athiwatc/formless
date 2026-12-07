@@ -17,7 +17,7 @@ function setup(){
   const c=vm.createContext({S:{current:'s',view:'chat',sessions:[],messages:[],liveTools:[],running:new Set(),approvals:[],questions:[]},h,$,tr:x=>x,uiLocale:()=>"en-US",forecastRevision:0,scheduleForecast(){},branchSummaryEvent(){},notifyFor(){},note(){},invalidateBranchSummary(){},closeSidebar(){},renderHistory(){renders++;},renderRunTools(){},renderStatus(){},renderComposer(){},renderQueue(){},renderChips(){},renderStep(){},renderRunBanner(){},renderWakeLock(){},renderAll(){},renderLive(){},renderApproval(){},showQuestion(){},cancelAsk(){},setActivity(){},clearQuestions(){},addApproval(){},queueQuestion(){},rendered:new Map(),prefs:{set(){}},loadDraft:()=>'',refreshAttachmentInventory:async()=>[],sessionCacheKey:(scope,id)=>(scope||'')+'\u0000'+id,sessionStorageKey:scope=>scope?'session:'+scope:'session',flushOutbox(){},request:async()=>({}),act:async()=>snapshot('r1'),isRunning:()=>c.S.running.has(c.S.current)});
   installEventRenderFixture(c, fn);
   c.renderWakeLock = () => {};
-  vm.runInContext(['uiFormat','relTime','planStateLabel','renderPlan','runFilesCaveat','recordedDuration','recapBlock','completedRunAnswer','restoreSessionRunState','applySessionLiveState','openSession','onEvent','clearLiveState'].map(fn).join('\n')+'\nlet sessionSeq=0;const CLIENT_LABEL="fixture";const attachmentDrafts={};',c);
+  vm.runInContext(['uiFormat','trFormat','relTime','planStateLabel','renderPlan','runFilesCaveat','recordedDuration','recapBlock','completedRunAnswer','restoreSessionRunState','applySessionLiveState','openSession','snapshotRetryActivity','onEvent','clearLiveState'].map(fn).join('\n')+'\nlet sessionSeq=0;const CLIENT_LABEL="fixture";const attachmentDrafts={};',c);
   return{c,elements,renders:()=>renders};
 }
 test('actual openSession restores exact terminal recap and lifecycle; clear and legacy remain honest',async()=>{
@@ -38,6 +38,38 @@ test('opening an active run seeds final-answer announcement tracking',async()=>{
   const finished={type:'run_finished',session_id:'s',run_id:'r-live',status:'completed'};
   c.onEvent(finished);c.onEvent(finished);
   assert.deepEqual(heard,['Answer finished. The final answer']);
+});
+test('switching to a running session without retry state clears the previous countdown',async()=>{
+  const{c}=setup();c.S.current='old-session';
+  c.S.activity={label:'rate limited',retryAt:2000000005000,retryUntil:2000000035000,count:'(2/5)',model:'old-model'};
+  c.act=async()=>({...snapshot('r-live'),session:{id:'new-session'},running:true,latest_run:{run_id:'r-live',status:'running'},provider_retrying:undefined});
+  await c.openSession('new-session');
+  assert.ok(c.S.running.has('new-session'));
+  assert.equal(c.S.activity,null);
+});
+test('compaction during session reload suppresses only its completed retry and preserves a newer live retry',async()=>{
+  const retry=(run,model)=>({type:'provider_retrying',session_id:'s',run_id:run,reason:'rate limited',retry_at_ms:2000000005000,wait_secs:8,attempt:2,max_attempts:5,model});
+  const first=setup(),wait=deferred();first.c.act=()=>wait.promise;
+  first.c.truncate=value=>value;
+  first.c.expireRetryActivity=()=>{};
+  const loading=first.c.openSession('s');
+  first.c.onEvent({type:'compaction_notice',session_id:'s',run_id:'r1',summary_preview:'done'});
+  wait.resolve({...snapshot('r1'),running:true,latest_run:{run_id:'r1',status:'running'},provider_retrying:retry('r1','alternate-model')});
+  await loading;
+  assert.notEqual(first.c.S.activity?.runId,'r1');
+  assert.notEqual(first.c.S.activity?.model,'alternate-model');
+
+  const second=setup(),next=deferred();second.c.act=()=>next.promise;
+  second.c.truncate=value=>value;
+  second.c.RETRY_OUTCOME_GRACE_MS=30000;
+  second.c.expireRetryActivity=()=>{};
+  const nextLoading=second.c.openSession('s');
+  second.c.onEvent({type:'compaction_notice',session_id:'s',run_id:'r1',summary_preview:'done'});
+  second.c.onEvent(retry('r2','latest-model'));
+  next.resolve({...snapshot('r1'),running:true,latest_run:{run_id:'r1',status:'running'},provider_retrying:retry('r1','alternate-model')});
+  await nextLoading;
+  assert.equal(second.c.S.activity?.runId,'r2');
+  assert.equal(second.c.S.activity?.model,'latest-model');
 });
 test('snapshot races preserve newest plan and recap without replaying or duplicate rendering',async()=>{
   const{c,renders}=setup(),wait=deferred();c.act=()=>wait.promise;
