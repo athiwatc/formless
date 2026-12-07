@@ -110,29 +110,22 @@ fn create_private_profile_directory(path: &Path) -> Result<()> {
 }
 
 fn ensure_profile_parent(path: &Path) -> Result<()> {
-    match std::fs::symlink_metadata(path) {
-        Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => Ok(()),
-        Ok(_) => anyhow::bail!("profile parent is not a real directory: {path:?}"),
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            match create_private_profile_directory(path) {
-                Ok(()) => Ok(()),
-                Err(error)
-                    if error
-                        .downcast_ref::<std::io::Error>()
-                        .is_some_and(|error| error.kind() == std::io::ErrorKind::AlreadyExists) =>
-                {
-                    let metadata = std::fs::symlink_metadata(path)?;
-                    anyhow::ensure!(
-                        metadata.is_dir() && !metadata.file_type().is_symlink(),
-                        "profile parent is not a real directory: {path:?}"
-                    );
-                    Ok(())
-                }
-                Err(error) => Err(error),
-            }
+            crate::paths::create_private_directory(path)
+                .with_context(|| format!("create profile parent {path:?}"))?;
+            std::fs::symlink_metadata(path)?
         }
-        Err(error) => Err(error).with_context(|| format!("inspect profile parent {path:?}")),
-    }
+        Err(error) => {
+            return Err(error).with_context(|| format!("inspect profile parent {path:?}"))
+        }
+    };
+    anyhow::ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "profile parent is not a real directory: {path:?}"
+    );
+    Ok(())
 }
 
 fn copy_profile_directory(
