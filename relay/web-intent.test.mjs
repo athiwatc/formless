@@ -72,7 +72,7 @@ function setup(names, extras = {}) {
     vm.runInContext(['currentRunTarget', 'ensureRunTarget'].map(fn).join('\n'), context);
   }
   const storageFunctions = ['outboxStorageKey','draftStorageKey','attachmentStorageKey','sessionCacheKey','outboxLockName','sessionStorageKey','loadDraft','normalizeTextareaValue','sharedSlashDraftKey','sharedSlashDraftValue','rememberSharedSlashDraft','clearSharedSlashDraft','clearEditedSharedSlashDraft','isSharedSlashDraft','shareSendBlocked','clearShareAttachmentFailure','resolveFailedSharedFiles','clearSubmittedDraft','loadOutbox','saveDraft','restoreDraft','persistOutbox','hasOutboxLock','withOutboxLock','refreshOutbox','activateStorageScope','loadAttachmentInventory','saveAttachmentInventory','refreshAttachmentInventory','fetchFreshAttachmentInventory','enqueueOutbox','canFlushOutbox','discardOutbox','flushOutbox','onStorage'];
-  const dependencies = [...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview'] : []), ...(names.some(name => ['pushOn', 'restorePushSubscription'].includes(name)) ? ['pushReplacementEndpoint'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
+  const dependencies = [...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState', 'snapshotRetryActivity'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview'] : []), ...(names.some(name => ['pushOn', 'restorePushSubscription'].includes(name)) ? ['pushReplacementEndpoint'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
   if (names.includes('showNextAsk')) vm.runInContext(source.slice(source.indexOf('  let askResolve'), source.indexOf('  /** Promise-based prompt')), context);
   if (names.includes('renderApproval') || names.includes('branchSummaryReviewText')) {
     const start = source.indexOf('  const BIDI =');
@@ -970,14 +970,47 @@ test('web image budgets account for optimized bytes and check originals separate
     assert.deepEqual(Array.from(failed, file => file.name), preserveOriginal ? ['camera.png'] : []);
   }
 });
+test('web skips photos with no room without blocking exact-fit files in the batch', async () => {
+  const photo = new File(['image'], 'photo.png', { type: 'image/png' });
+  const nextPhoto = new File(['other'], 'other.png', { type: 'image/png' });
+  const fixed = new File(['four'], 'fixed.txt');
+  const smaller = new File(['ok'], 'smaller.txt');
+  const budgetError = 'attachment budget exceeded: a message may contain at most 4 attachments and 6 bytes total';
+  for (const { files, expectedDecodes, expectedUploads, expectedFailures } of [
+    { files: [photo, fixed, nextPhoto], expectedDecodes: [], expectedUploads: [fixed.name], expectedFailures: [photo, nextPhoto] },
+    { files: [photo, nextPhoto, smaller], expectedDecodes: [photo.name], expectedUploads: ['optimized.jpg', smaller.name], expectedFailures: [nextPhoto] },
+    { files: [fixed], expectedDecodes: [], expectedUploads: [fixed.name], expectedFailures: [] },
+    { files: [photo, smaller], expectedDecodes: [photo.name], expectedUploads: ['optimized.jpg', smaller.name], expectedFailures: [] },
+  ]) {
+    const notes = [], uploads = [], decodes = [];
+    const c = setup(['attachFiles'], {
+      request: async () => ({
+        attachments: [{ bytes: 2 }],
+        attachment_limits: { max_count: 4, max_total_bytes: 6, max_file_bytes: 6 },
+      }),
+      prepareImageAttachment: async file => {
+        decodes.push(file.name);
+        return new File(['ok'], 'optimized.jpg', { type: 'image/jpeg' });
+      },
+      uploadFile: async (_session, file) => { uploads.push(file.name); return { name: file.name }; },
+      refreshAttachmentInventory: async () => [],
+      note: message => notes.push(message),
+    });
+    const failed = await c.attachFiles(files);
+    assert.deepEqual(decodes, expectedDecodes);
+    assert.deepEqual(uploads, expectedUploads);
+    assert.deepEqual(Array.from(failed), expectedFailures);
+    assert.deepEqual(notes, expectedFailures.length ? [budgetError] : []);
+  }
+});
 test('web preflight rejects an over-budget optimized batch before uploading any file', async () => {
-  const notes = [], uploads = [];
+  const notes = [], uploads = [], decodes = [];
   const c = setup(['attachFiles'], {
     request: async () => ({
       attachments: [{ bytes: 2 }],
       attachment_limits: { max_count: 3, max_total_bytes: 6, max_file_bytes: 4 },
     }),
-    prepareImageAttachment: async file => file,
+    prepareImageAttachment: async file => { decodes.push(file.name); return file; },
     uploadFile: async (_session, file) => { uploads.push(file.name); return {}; },
     note: message => notes.push(message),
   });
@@ -987,6 +1020,7 @@ test('web preflight rejects an over-budget optimized batch before uploading any 
   ];
   const failed = await c.attachFiles(files);
   assert.deepEqual(Array.from(failed, file => file.name), ['small.txt', 'photo.jpg']);
+  assert.deepEqual(decodes, ['photo.jpg']);
   assert.deepEqual(uploads, []);
   assert.deepEqual(notes, ['attachment budget exceeded: a message may contain at most 3 attachments and 6 bytes total']);
 });
