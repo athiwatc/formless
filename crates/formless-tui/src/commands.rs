@@ -82,6 +82,12 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd("templates", "", "list Session templates", Session),
     cmd(
+        "canvas",
+        "[NAME]",
+        "read a Session Canvas, then press a to draft an annotation",
+        App,
+    ),
+    cmd(
         "relay",
         "",
         "pair a phone or browser: the relay link as a QR code",

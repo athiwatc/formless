@@ -33,6 +33,8 @@ pub const TEST_TOOL: &str = "test_tool";
 pub const UNLOAD_TOOLS: &str = "unload_tools";
 pub const READ_MODULE: &str = "read_module";
 pub const READ_ARTIFACT: &str = "read_artifact";
+pub const OPEN_CANVAS: &str = "open_canvas";
+pub const UPDATE_CANVAS: &str = "update_canvas";
 pub const ADD_MCP_SERVER: &str = "add_mcp_server";
 pub const REMOVE_MCP_SERVER: &str = "remove_mcp_server";
 pub const LIST_MCP_RESOURCES: &str = "list_mcp_resources";
@@ -51,7 +53,7 @@ pub const UPDATE_PLAN: &str = "update_plan";
 /// Most steps a plan may have, and longest step text.
 pub const MAX_PLAN_ITEMS: usize = 20;
 pub const MAX_PLAN_TEXT: usize = 200;
-pub const RESERVED: [&str; 37] = [
+pub const RESERVED: [&str; 39] = [
     TOPIC_REQUEST_HARNESS_SUBSTITUTE,
     TOPIC_WAIT,
     TOPIC_LIST_CONVERSATIONS,
@@ -70,6 +72,8 @@ pub const RESERVED: [&str; 37] = [
     UNLOAD_TOOLS,
     READ_MODULE,
     READ_ARTIFACT,
+    OPEN_CANVAS,
+    UPDATE_CANVAS,
     ADD_MCP_SERVER,
     REMOVE_MCP_SERVER,
     LIST_MCP_RESOURCES,
@@ -560,6 +564,46 @@ fn read_artifact_definition() -> Value {
                     "grep": {"type": "string", "description": "Return only lines containing this text (case-insensitive), up to 200"}
                 },
                 "required": ["id"]
+            }
+        }
+    })
+}
+
+fn open_canvas_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": OPEN_CANVAS,
+            "description": "Create or reopen a named, versioned document beside this Session. Kinds: markdown, code, html, mermaid, csv. Returns the exact current version_id; read that version with read_artifact before continuing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 100},
+                    "kind": {"type": "string", "enum": ["markdown", "code", "html", "mermaid", "csv"]},
+                    "language": {"type": "string", "maxLength": 40, "description": "Optional syntax-highlighting label for code."}
+                },
+                "required": ["name", "kind"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+fn update_canvas_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": UPDATE_CANVAS,
+            "description": "Append a new agent-authored version to a Canvas. Never overwrites an earlier version. Pass the version_id returned by open_canvas as base_version_id when available; a stale base returns the current head for review. The result's version_id is pinned in this transcript event and can be read with read_artifact.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "canvas_id": {"type": "string"},
+                    "content": {"type": "string", "maxLength": 1000000},
+                    "base_version_id": {"type": "string"}
+                },
+                "required": ["canvas_id", "content"],
+                "additionalProperties": false
             }
         }
     })
@@ -1483,6 +1527,8 @@ pub fn builtin_definitions() -> Vec<Value> {
         unload_tools_definition(),
         read_module_definition(),
         read_artifact_definition(),
+        open_canvas_definition(),
+        update_canvas_definition(),
         add_mcp_server_definition(),
         remove_mcp_server_definition(),
         load_skill_definition(),

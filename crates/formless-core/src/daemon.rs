@@ -4849,6 +4849,101 @@ impl Daemon {
                 Ok(json!({"id": id, "session_id": session, "bytes": bytes,
                           "total_chars": total, "offset": offset, "end": end, "text": slice}))
             }
+            Request::ListCanvases { session_id } => {
+                self.with_reader(|store| crate::canvas::list(store, &session_id))
+            }
+            Request::CanvasHistory {
+                session_id,
+                canvas_id,
+            } => self.with_reader(|store| crate::canvas::history(store, &session_id, &canvas_id)),
+            Request::ReadCanvasVersion {
+                session_id,
+                canvas_id,
+                version_id,
+            } => self.with_reader(|store| {
+                crate::canvas::read_version(
+                    &self.paths,
+                    store,
+                    &session_id,
+                    &canvas_id,
+                    &version_id,
+                )
+            }),
+            Request::SaveCanvasVersion {
+                session_id,
+                canvas_id,
+                expected_head_version_id,
+                content,
+                restore_from_version_id,
+            } => {
+                let _admission = self.forecast_admission.locked();
+                let control = self.runs.locked().get(&session_id).cloned();
+                let active_harness = control.as_ref().is_some_and(|control| {
+                    self.run_admissions
+                        .locked()
+                        .get(&control.run_id)
+                        .is_some_and(|run| run.harness.is_some())
+                });
+                let steer_run_id = control
+                    .as_ref()
+                    .filter(|control| {
+                        control.steering.accepts()
+                            && !control.cancel.is_cancelled()
+                            && !control.cancel_flag.load(Ordering::SeqCst)
+                            && !active_harness
+                    })
+                    .map(|control| control.run_id.as_str());
+                let queue_followup = active_harness
+                    || control.as_ref().is_some_and(|control| {
+                        !control.steering.accepts()
+                            || control.cancel.is_cancelled()
+                            || control.cancel_flag.load(Ordering::SeqCst)
+                    })
+                    || (control.is_none() && self.session_is_publishing(&session_id));
+                let (outcome, message) = self.with_store(|store| {
+                    crate::canvas::save_user(
+                        &self.paths,
+                        store,
+                        &session_id,
+                        &canvas_id,
+                        &content,
+                        &expected_head_version_id,
+                        restore_from_version_id.as_deref(),
+                        steer_run_id,
+                        queue_followup,
+                    )
+                })?;
+                match outcome {
+                    crate::canvas::SaveOutcome::Conflict(head) => {
+                        Ok(json!({"conflict": true, "current_head": head}))
+                    }
+                    crate::canvas::SaveOutcome::Saved(version) => {
+                        if let Some(message) = &message {
+                            if let Some(control) = control
+                                .as_ref()
+                                .filter(|control| Some(control.run_id.as_str()) == steer_run_id)
+                            {
+                                control.steering.accepted(message.seq);
+                                let _ = control.steer_tx.send(message.seq);
+                            }
+                            self.broadcast(Event::MessageAppended {
+                                session_id: session_id.clone(),
+                                message: message.clone(),
+                            });
+                        }
+                        if queue_followup {
+                            self.queue_changed(&session_id);
+                        }
+                        Ok(json!({
+                            "conflict": false,
+                            "version": version,
+                            "message": message,
+                            "steered": steer_run_id.is_some(),
+                            "queued": queue_followup,
+                        }))
+                    }
+                }
+            }
             Request::ListProviders => {
                 let cfg = self.config()?;
                 cfg.validate_model_aliases()?;
@@ -10850,6 +10945,32 @@ impl Daemon {
             toolreg::READ_ARTIFACT => match self.read_artifact_impl(session_id, &args) {
                 Ok(text) => text,
                 Err(e) => call_failed(format!("error: read_artifact failed: {e}")),
+            },
+            toolreg::OPEN_CANVAS => match self.with_store(|store| {
+                crate::canvas::open(
+                    &self.paths,
+                    store,
+                    session_id,
+                    args["name"].as_str().context("name required")?,
+                    args["kind"].as_str().context("kind required")?,
+                    args["language"].as_str(),
+                )
+            }) {
+                Ok(value) => value.to_string(),
+                Err(error) => call_failed(format!("error: open_canvas failed: {error:#}")),
+            },
+            toolreg::UPDATE_CANVAS => match self.with_store(|store| {
+                crate::canvas::update(
+                    &self.paths,
+                    store,
+                    session_id,
+                    args["canvas_id"].as_str().context("canvas_id required")?,
+                    args["content"].as_str().context("content required")?,
+                    args["base_version_id"].as_str(),
+                )
+            }) {
+                Ok(value) => value.to_string(),
+                Err(error) => call_failed(format!("error: update_canvas failed: {error:#}")),
             },
             toolreg::READ_MODULE => match self.read_module_impl(&args) {
                 Ok(text) => text,
@@ -25328,6 +25449,149 @@ mod read_metrics_limit_tests {
         );
         drop(daemon);
         std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod canvas_request_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn canvas_requests_run_through_the_request_handler() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let base = std::env::temp_dir().join(format!("fl-canvas-request-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("d"), base.join("c")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let session_id = daemon
+            .with_store(|store| Ok(store.create_session(None)?.id))
+            .unwrap();
+        let opened = daemon
+            .with_store(|store| {
+                crate::canvas::open(&paths, store, &session_id, "Plan", "markdown", None)
+            })
+            .unwrap();
+        let canvas_id = opened["canvas"]["canvas_id"].as_str().unwrap().to_string();
+        let version_id = opened["canvas"]["version_id"].as_str().unwrap().to_string();
+
+        let listed = daemon
+            .handle(Request::ListCanvases {
+                session_id: session_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed["canvases"][0]["version_id"], version_id);
+
+        let history = daemon
+            .handle(Request::CanvasHistory {
+                session_id: session_id.clone(),
+                canvas_id: canvas_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(history["head_version_id"], version_id);
+
+        let page = daemon
+            .handle(Request::ReadCanvasVersion {
+                session_id: session_id.clone(),
+                canvas_id: canvas_id.clone(),
+                version_id: version_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(page["content"], "");
+
+        let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel();
+        daemon.runs.locked().insert(
+            session_id.clone(),
+            RunCtl {
+                run_id: "canvas-active-run".into(),
+                cancel: CancellationToken::new(),
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                steer_tx,
+                steering: Arc::new(Default::default()),
+                retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
+            },
+        );
+        let saved = daemon
+            .handle(Request::SaveCanvasVersion {
+                session_id: session_id.clone(),
+                canvas_id: canvas_id.clone(),
+                expected_head_version_id: version_id,
+                content: "harmless user edit".into(),
+                restore_from_version_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved["conflict"], false);
+        assert_eq!(saved["steered"], true);
+        assert_eq!(saved["queued"], false);
+        assert_eq!(saved["version"]["author"], "user");
+        let saved_version_id = saved["version"]["version_id"].as_str().unwrap();
+        let message_seq = saved["message"]["seq"].as_i64().unwrap();
+        assert_eq!(steer_rx.try_recv().unwrap(), message_seq);
+        let message_id = saved["message"]["id"].as_str().unwrap().to_string();
+        let message_meta: Value =
+            serde_json::from_str(saved["message"]["meta"].as_str().unwrap()).unwrap();
+        assert_eq!(message_meta["canvas_id"], canvas_id);
+        assert_eq!(message_meta["canvas_version_id"], saved_version_id);
+        assert_eq!(message_meta["steer"]["run_id"], "canvas-active-run");
+
+        let mut cache = crate::storage::ContextCache::default();
+        let built = daemon
+            .with_store(|store| cache.build(store, &session_id, "Canvas test", 8192, 0.9))
+            .unwrap();
+        assert!(built.0.iter().any(|entry| {
+            entry["role"] == "user"
+                && entry["content"].as_str().is_some_and(|content| {
+                    content.contains(saved_version_id)
+                        && content.contains("read this exact version with read_artifact")
+                })
+        }));
+        let included = crate::storage::steer_message_ids_for_run(
+            cache.included_steer_candidates(),
+            "canvas-active-run",
+            None,
+        );
+        assert_eq!(included, vec![message_id]);
+
+        let page = daemon
+            .handle(Request::ReadCanvasVersion {
+                session_id: session_id.clone(),
+                canvas_id,
+                version_id: saved_version_id.to_string(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(page["content"], "harmless user edit");
+
+        let generic_artifact = daemon
+            .handle(Request::GetArtifact {
+                id: saved_version_id.to_string(),
+                offset: None,
+                length: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(generic_artifact["text"], "harmless user edit");
+        let export = daemon
+            .handle(Request::ExportSession {
+                id: session_id.clone(),
+                format: None,
+            })
+            .await
+            .unwrap();
+        let exported_message = export["messages"].as_array().unwrap().last().unwrap();
+        let exported_meta: Value =
+            serde_json::from_str(exported_message["meta"].as_str().unwrap()).unwrap();
+        assert_eq!(exported_meta["canvas_version_id"], saved_version_id);
+        assert!(export.get("artifacts").is_none());
+
+        daemon
+            .finish_run(session_id.clone(), "canvas-active-run".into(), "completed")
+            .await;
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
     }
 }
 
