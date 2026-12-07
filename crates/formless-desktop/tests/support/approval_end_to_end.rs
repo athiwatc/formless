@@ -142,7 +142,9 @@ impl Fixture {
                 "{label}; provider calls={}; subscribers={}; desktop={}; session={}; pending={}",
                 self.calls.load(Ordering::SeqCst),
                 self.daemon.subscriber_count(),
-                step(cx, h, |_, cx| s.read(cx).client_status_notice().to_owned()),
+                step(cx, h, |_, cx| desktop_status_category(
+                    s.read(cx).client_status_notice()
+                )),
                 self.snapshot(),
                 self.pending()
             );
@@ -181,6 +183,34 @@ fn pump(cx: &mut TestAppContext, handle: WindowHandle<Root>, shell: &Entity<Shel
         window.render_frame(cx);
     });
 }
+fn desktop_status_category(notice: &str) -> &'static str {
+    match notice {
+        "Connecting to the local Daemon Core…" => "connecting",
+        "Daemon connection lost; Run state unknown. Reconnecting without retrying actions."
+        | "Daemon disconnected. Run state is unknown; reconnecting."
+        | "Disconnected; reconnecting." => "disconnected",
+        "Desktop update queue unavailable; reconnecting to reload canonical state." => {
+            "update-queue-unavailable"
+        }
+        "Connected · provisional live text · canonical history on refresh"
+        | "Connected · canonical messages · live token streaming unavailable"
+        | "Connected · canonical history refreshed" => "connected",
+        _ if notice.starts_with("Cannot connect: ") => "connect-error",
+        _ => "unknown",
+    }
+}
+#[test]
+fn desktop_status_category_is_allowlisted_and_does_not_echo_notice_text() {
+    let notice = "Cannot connect: /private/fixture.sock request_id=fixture-123";
+    let diagnostic = format!("desktop={}", desktop_status_category(notice));
+    assert_eq!(diagnostic, "desktop=connect-error");
+    assert!(!diagnostic.contains("/private/fixture.sock"));
+    assert!(!diagnostic.contains("fixture-123"));
+    assert_eq!(
+        desktop_status_category("unexpected raw notice with an identifier"),
+        "unknown"
+    );
+}
 fn until(
     cx: &mut TestAppContext,
     handle: WindowHandle<Root>,
@@ -199,9 +229,10 @@ fn until_with_approval_diagnostic(
     test: impl FnMut(&Shell) -> bool,
 ) {
     until_with_failure_category(cx, handle, shell, label, test, |s| {
-        Some(approval_status_category(
-            &s.approval_review_status(),
-            selected_approval_id,
+        Some(format!(
+            "{}; desktop={}",
+            approval_status_category(&s.approval_review_status(), selected_approval_id),
+            desktop_status_category(s.client_status_notice())
         ))
     });
 }
