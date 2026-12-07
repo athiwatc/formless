@@ -2405,18 +2405,28 @@ fn exit_cli(code: i32) -> ! {
 
 fn main() {
     let _console = formless_tui::console_encoding::ConsoleEncoding::enable();
-    let cli = match Cli::try_parse() {
+    let code = cli_entry(std::env::args_os());
+    if code != 0 {
+        exit_cli(code);
+    }
+}
+
+fn cli_entry(args: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>) -> i32 {
+    let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) => {
             let _ = error.print();
-            exit_cli(error.exit_code());
+            return error.exit_code();
         }
     };
-    if let Err(e) = run_cli(cli) {
-        if !e.is::<DoctorProblems>() {
-            eprintln!("error: {e:#}");
+    match run_cli(cli) {
+        Ok(()) => 0,
+        Err(e) => {
+            if !e.is::<DoctorProblems>() {
+                eprintln!("error: {e:#}");
+            }
+            exit_code(&e)
         }
-        exit_cli(exit_code(&e));
     }
 }
 
@@ -2774,7 +2784,9 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             Cmd::Reset { .. }
                 | Cmd::Uninstall { .. }
                 | Cmd::Profiles {
-                    action: ProfilesAction::Rm { .. }
+                    action: ProfilesAction::Clone { .. }
+                        | ProfilesAction::Rename { .. }
+                        | ProfilesAction::Rm { .. }
                 }
         )
     );
@@ -11361,6 +11373,54 @@ mod tests {
     }
 
     #[test]
+    fn profile_clone_cli_can_clone_default() {
+        isolated_maintenance_assertions("clone-cli");
+    }
+
+    #[test]
+    fn profile_rename_cli_can_rename_selected_source() {
+        isolated_maintenance_assertions("rename-cli");
+    }
+
+    fn profile_transfer_cli_assertions(source_name: &str, destination_name: &str, args: &[&str]) {
+        let env = super::oauth_credential_env::EnvGuard::isolated();
+        install_profile_test_keyring();
+        let (_fixture, base) = MaintenanceFixture::new();
+        env.set("FORMLESS_DATA_DIR", &base.data_dir);
+        env.set("FORMLESS_CONFIG_DIR", &base.config_dir);
+        let source = base.named(source_name).unwrap();
+        std::fs::create_dir_all(&source.data_dir).unwrap();
+        std::fs::create_dir_all(&source.config_dir).unwrap();
+        let config = "# Synthetic profile configuration\n";
+        std::fs::write(source.config_file(), config).unwrap();
+        let store = formless_core::Store::open(&source.db_file()).unwrap();
+        store
+            .create_session(Some("synthetic session".into()))
+            .unwrap();
+        drop(store);
+        let key = "synthetic-transfer-cli-key";
+        formless_core::config::save_api_key(&source, key).unwrap();
+        std::fs::remove_file(source.key_fallback_file()).unwrap();
+
+        assert_eq!(super::cli_entry(args.iter().copied()), 0);
+
+        assert_eq!(source.config_file().is_file(), source_name == "default");
+        assert_eq!(source.db_file().is_file(), source_name == "default");
+        let destination = base.named(destination_name).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(destination.config_file()).unwrap(),
+            config
+        );
+        let store = formless_core::Store::open(&destination.db_file()).unwrap();
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+        std::fs::remove_file(destination.key_fallback_file()).unwrap();
+        assert_eq!(
+            formless_core::config::stored_api_key(&destination).as_deref(),
+            Some(key)
+        );
+    }
+
+    #[test]
     fn profile_size_counts_data_and_config_once_each() {
         let (_fixture, base) = MaintenanceFixture::new();
         let profile = base.named("size-fixture").unwrap();
@@ -11797,7 +11857,14 @@ mod tests {
     fn isolated_maintenance_assertions(mode: &str) {
         assert!(matches!(
             mode,
-            "clone" | "failure" | "inventory" | "release" | "refusal" | "rename"
+            "clone"
+                | "clone-cli"
+                | "failure"
+                | "inventory"
+                | "release"
+                | "refusal"
+                | "rename"
+                | "rename-cli"
         ));
         let mut child = IsolatedMaintenanceProcess(
             std::process::Command::new(std::env::current_exe().unwrap())
@@ -11847,11 +11914,29 @@ mod tests {
     fn maintenance_isolation_child_fixture() {
         match std::env::var("FORMLESS_TEST_MAINTENANCE_ISOLATION").as_deref() {
             Ok("clone") => profile_clone_assertions(),
+            Ok("clone-cli") => profile_transfer_cli_assertions(
+                "default",
+                "scratch",
+                &["formless", "profiles", "clone", "default", "scratch"],
+            ),
             Ok("failure") => uninstall_failure_assertions(),
             Ok("inventory") => uninstall_inventory_change_assertions(),
             Ok("release") => maintenance_release_assertions(),
             Ok("refusal") => maintenance_refusal_assertions(),
             Ok("rename") => profile_rename_assertions(),
+            Ok("rename-cli") => profile_transfer_cli_assertions(
+                "scratch",
+                "renamed",
+                &[
+                    "formless",
+                    "--profile",
+                    "scratch",
+                    "profiles",
+                    "rename",
+                    "scratch",
+                    "renamed",
+                ],
+            ),
             _ => panic!("invoke only through the isolated maintenance parent tests"),
         }
     }
