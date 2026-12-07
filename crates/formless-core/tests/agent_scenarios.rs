@@ -8,6 +8,8 @@
 //! rounded up; machine paths, timestamps and IDs are normalized first. These
 //! estimates are not tokenizer measurements.
 mod common;
+#[path = "support/provider_wire.rs"]
+mod provider_wire;
 
 use common::Scenario;
 use formless_protocol::{Request, SendMode};
@@ -382,7 +384,7 @@ async fn compacts_a_session_and_continues_with_the_checkpoint() {
         json!({
             "steps":2,
             "tool_calls":0,
-            "tokens":{"prompt":6884,"completion":28}
+            "tokens":{"prompt":6915,"completion":28}
         }),
     );
 }

@@ -6226,12 +6226,24 @@ impl Shell {
             .composer
             .secondary
             .map(|_| button("composer-secondary", Command::SendSecondary, cx).outline());
+        let attach_tooltip = self
+            .attachments
+            .pending
+            .as_ref()
+            .and_then(|report| report.attachment_limits())
+            .map(|limits| {
+                let max_file_bytes = usize::try_from(limits.max_file_bytes)
+                    .map(format_bytes)
+                    .unwrap_or_else(|_| format!("{} bytes", limits.max_file_bytes));
+                format!("Attach files (up to {max_file_bytes} each)")
+            })
+            .unwrap_or_else(|| "Attach files".into());
         let attach = Button::new("composer-attach")
             .small()
             .outline()
             .icon(attachments::icon(gpui_kit::assets::IconName::Paperclip))
             .accessibility_label("Attach files")
-            .tooltip("Attach files (up to 20 MiB each)")
+            .tooltip(attach_tooltip)
             .disabled(
                 inert
                     || !self.client_connected
