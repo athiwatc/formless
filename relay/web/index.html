@@ -83,6 +83,7 @@
           <h2 id="session-title" class="session-title">No session</h2>
           <div class="chat-head-actions">
             <button class="btn small" id="propose-topic" type="button" hidden>Move to topic…</button>
+            <button class="btn ghost small" id="canvas-list" type="button">Canvas</button>
             <label class="toggle"><input type="checkbox" id="show-thinking" checked> thinking</label>
             <button class="btn ghost small" id="keep-awake" type="button" aria-pressed="false" title="Keep the screen awake while watching this Run" hidden>Keep awake</button>
             <button class="btn ghost small" id="fork-btn" type="button" title="Fork this session (/fork)">Fork</button>
@@ -91,6 +92,7 @@
         </div>
         <div id="topic-context" class="topic-context hidden" aria-label="Topic workflow"></div>
         <div id="transcript" class="transcript" tabindex="0"></div>
+        <aside id="canvas-pane" class="canvas-pane hidden" aria-label="Canvas editor"></aside>
         <div id="chat-announcer" class="sr-only" role="status" aria-atomic="true"></div>
         <button id="jump" class="jump hidden" type="button">↓ New output</button>
         <form id="composer" class="composer">
