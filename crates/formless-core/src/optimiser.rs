@@ -216,6 +216,7 @@ struct CandidatePromptInput<'a> {
     code: &'a str,
     failures: &'a [&'a ReplayItem],
     successes: &'a [&'a ReplayItem],
+    excluded_count: usize,
     strategy: Option<&'a str>,
     resource: bool,
     completion_options: &'a CompletionOptions,
@@ -234,12 +235,13 @@ fn build_candidate_prompt(input: CandidatePromptInput<'_>) -> Result<String> {
         code,
         failures,
         successes,
+        excluded_count,
         strategy,
         resource,
         completion_options,
     } = input;
     let mut prompt = format!(
-        "Tool `{}` v{} - {}\nCurrent metrics: {}\nCapabilities: {} memory_mb={}\nInput schema: {}\nOutput schema: {}\nCurrent code:\n{}\n\nRecorded failures (redacted) and successes (must keep working):\n",
+        "Tool `{}` v{} - {}\nCurrent metrics: {}\nCapabilities: {} memory_mb={}\nInput schema: {}\nOutput schema: {}\nCurrent code:\n{}\n\n",
         truncate_candidate_text(name, MAX_CANDIDATE_TOOL_NAME_BYTES),
         version,
         truncate_candidate_text(description, MAX_CANDIDATE_DESCRIPTION_BYTES),
@@ -250,6 +252,12 @@ fn build_candidate_prompt(input: CandidatePromptInput<'_>) -> Result<String> {
         truncate_candidate_text(output_schema, MAX_CANDIDATE_SCHEMA_BYTES),
         truncate_candidate_text(code, MAX_CANDIDATE_CODE_BYTES),
     );
+    if excluded_count > 0 {
+        prompt.push_str(&format!(
+            "Recorded invocations excluded from replay (not tested): {excluded_count}.\n"
+        ));
+    }
+    prompt.push_str("Recorded failures (redacted) and successes (must keep working):\n");
     if candidate_prompt_token_estimate(&prompt, completion_options) > MAX_CANDIDATE_PROMPT_TOKENS {
         return Err(anyhow!(
             "optimizer candidate prompt exceeds its token budget"
@@ -952,6 +960,7 @@ impl Daemon {
             code: &ver.code,
             failures: &failures,
             successes: &successes,
+            excluded_count: snapshot.excluded_count,
             strategy: strategy.as_deref(),
             resource,
             completion_options: &output,
@@ -2708,6 +2717,7 @@ mod candidate_prompt_tests {
             code: &wide,
             failures: &failures,
             successes: &successes,
+            excluded_count: 8192,
             strategy: Some(&guidance),
             resource: false,
             completion_options: &options,
@@ -2761,7 +2771,7 @@ mod candidate_prompt_tests {
             .split_once("Current code:\n")
             .unwrap()
             .1
-            .split_once("\n\nRecorded failures")
+            .split_once("\n\nRecorded invocations excluded from replay (not tested): 8192.\n")
             .unwrap()
             .0;
         assert_capped(code, &wide, MAX_CANDIDATE_CODE_BYTES);
@@ -2823,6 +2833,7 @@ mod candidate_prompt_tests {
             code: "inert short code text",
             failures: &[&failure],
             successes: &[&success],
+            excluded_count: 0,
             strategy: Some("short guidance"),
             resource: false,
             completion_options: &options,
