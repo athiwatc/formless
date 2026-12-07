@@ -4221,12 +4221,22 @@ pub enum Event {
         queued: Vec<QueuedMessage>,
     },
     /// A provider request failed with a retryable error (429, 5xx, a
-    /// dropped connection) and is re-sent after `wait_secs`; `attempt` of
-    /// `max_attempts` retries. Esc (Interrupt) gives up.
+    /// dropped connection) and waits until `retry_at_ms`; `wait_secs` is
+    /// retained for older clients. `model` names the failed model, not
+    /// necessarily the next target because the next request may re-enter
+    /// failover. HTTP retries are counted per candidate model; streaming
+    /// retries use a separate counter. These values are not a call-wide total.
+    /// Esc (Interrupt) gives up.
     ProviderRetrying {
         session_id: String,
         run_id: String,
         reason: String,
+        /// Model whose failed attempt triggered this wait.
+        #[serde(default)]
+        model: String,
+        /// Absolute retry deadline as Unix epoch milliseconds.
+        #[serde(default)]
+        retry_at_ms: u64,
         wait_secs: u64,
         attempt: u32,
         max_attempts: u32,
@@ -4253,6 +4263,10 @@ pub enum Event {
     },
     CompactionNotice {
         session_id: String,
+        /// Run whose retry-enabled daemon-side summarizer just succeeded.
+        /// Absent for detached/manual or server-side compaction.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         summary_preview: String,
     },
     Note {
@@ -5858,6 +5872,48 @@ mod future_attempt_wire_tests {
                 value
             );
             assert_eq!(value["type"], "transcript_attempt");
+        }
+    }
+}
+
+#[cfg(test)]
+mod provider_retry_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn provider_retry_metadata_round_trips_and_defaults_for_legacy_events() {
+        let value = json!({
+            "type": "provider_retrying",
+            "session_id": "s",
+            "run_id": "r",
+            "reason": "rate limited",
+            "wait_secs": 3,
+            "attempt": 2,
+            "max_attempts": 5,
+            "model": "alternate-model",
+            "retry_at_ms": 12345
+        });
+        let event = serde_json::from_value::<Event>(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), value);
+
+        let legacy = json!({
+            "type": "provider_retrying",
+            "session_id": "s",
+            "run_id": "r",
+            "reason": "rate limited",
+            "wait_secs": 3,
+            "attempt": 2,
+            "max_attempts": 5
+        });
+        match serde_json::from_value::<Event>(legacy).unwrap() {
+            Event::ProviderRetrying {
+                model, retry_at_ms, ..
+            } => {
+                assert!(model.is_empty());
+                assert_eq!(retry_at_ms, 0);
+            }
+            other => panic!("expected provider_retrying, got {other:?}"),
         }
     }
 }

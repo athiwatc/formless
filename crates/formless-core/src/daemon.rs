@@ -34,6 +34,55 @@ mod transcript_attempts;
 // A std mutex (never held across .await) so broadcast() sends synchronously
 // and every subscriber sees events in emission order.
 type Subs = Arc<StdMutex<Vec<Subscriber>>>;
+type ActiveProviderRetries = Arc<StdMutex<HashMap<String, Event>>>;
+
+fn track_provider_retry(activity: &ActiveProviderRetries, event: &Event) {
+    match event {
+        Event::ProviderRetrying { session_id, .. } => {
+            activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session_id.clone(), event.clone());
+        }
+        Event::RunStarted { session_id, .. }
+        | Event::RunFinished { session_id, .. }
+        | Event::RunPaused { session_id, .. }
+        | Event::MessageDelta { session_id, .. }
+        | Event::ReasoningDelta { session_id, .. }
+        | Event::MessageComplete { session_id, .. }
+        | Event::StreamRestarted { session_id, .. }
+        | Event::ToolCallStarted { session_id, .. }
+        | Event::ToolCallFinished { session_id, .. } => {
+            activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(session_id);
+        }
+        Event::CompactionNotice {
+            session_id,
+            run_id: Some(run_id),
+            ..
+        } => {
+            let mut active = activity.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                active.get(session_id),
+                Some(Event::ProviderRetrying { run_id: active_run, .. }) if active_run == run_id
+            ) {
+                active.remove(session_id);
+            }
+        }
+        Event::MessageAppended {
+            session_id,
+            message,
+        } if message.role == "assistant" => {
+            activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(session_id);
+        }
+        _ => {}
+    }
+}
 
 /// A connected client and the events it asked for (`Request::Subscribe`).
 struct Subscriber {
@@ -1699,6 +1748,7 @@ pub struct Daemon {
     pub(crate) promotions: Arc<StdMutex<HashMap<String, crate::optimiser::PromotionTicket>>>,
     pub(crate) pending: Arc<StdMutex<HashMap<String, Arc<PendingEntry>>>>,
     subs: Subs,
+    active_provider_retries: ActiveProviderRetries,
     transcript_attempts: Arc<transcript_attempts::Clock>,
     /// One HTTP client (connection pool + TLS sessions) for every provider
     /// call the daemon makes.
@@ -1955,6 +2005,7 @@ impl Daemon {
             promotions: Arc::new(StdMutex::new(HashMap::new())),
             pending: Arc::new(StdMutex::new(HashMap::new())),
             subs: Arc::new(StdMutex::new(Vec::new())),
+            active_provider_retries: Arc::new(StdMutex::new(HashMap::new())),
             transcript_attempts: Arc::new(transcript_attempts::Clock::default()),
             contexts: StdMutex::new(HashMap::new()),
             config: StdMutex::new(None),
@@ -2566,6 +2617,7 @@ impl Daemon {
     }
 
     pub(crate) fn broadcast(&self, ev: Event) {
+        track_provider_retry(&self.active_provider_retries, &ev);
         if let Event::UserQuestion {
             user_only: true,
             topic_id,
@@ -8668,21 +8720,23 @@ impl Daemon {
                 run_id.to_string(),
                 self.subs.clone(),
             );
+            let active_retries = self.active_provider_retries.clone();
             target
                 .provider
                 .with_cache_key(&format!("formless-{session_id}"))
                 .with_retry_hook(Arc::new(move |n: crate::provider::RetryNotice| {
-                    send_all(
-                        &subs,
-                        Event::ProviderRetrying {
-                            session_id: sid.clone(),
-                            run_id: rid.clone(),
-                            reason: n.reason,
-                            wait_secs: n.wait.as_secs_f64().ceil() as u64,
-                            attempt: n.attempt as u32,
-                            max_attempts: n.max_attempts as u32,
-                        },
-                    );
+                    let event = Event::ProviderRetrying {
+                        session_id: sid.clone(),
+                        run_id: rid.clone(),
+                        reason: n.reason,
+                        model: n.model,
+                        retry_at_ms: n.retry_at_ms,
+                        wait_secs: n.wait.as_secs_f64().ceil() as u64,
+                        attempt: n.attempt as u32,
+                        max_attempts: n.max_attempts as u32,
+                    };
+                    track_provider_retry(&active_retries, &event);
+                    send_all(&subs, event);
                 }))
                 .with_note_hook({
                     let (sid, subs) = (session_id.to_string(), self.subs.clone());
@@ -8866,6 +8920,7 @@ impl Daemon {
             let outcome=crate::routing_observation::scope(routing_call.clone(),async { 'request: loop {
                 let (sid, rid) = (session_id.to_string(), run_id.to_string());
                 let subs = self.subs.clone();
+                let active_retries = self.active_provider_retries.clone();
                 let (last_byte2, got_bytes2) = (last_byte.clone(), got_bytes.clone());
                 last_byte.store(epoch_ms(), Ordering::SeqCst);
                 got_bytes.store(false, Ordering::SeqCst);
@@ -8938,6 +8993,7 @@ impl Daemon {
                                     run_id: rid.clone(),
                                 },
                             };
+                            track_provider_retry(&active_retries, &ev);
                             send_all(&subs, ev);
                         },
                     ),
@@ -17826,7 +17882,7 @@ impl Daemon {
                 ratio: model_ratio,
             });
         }
-        let summary = if cfg.compaction.server_side {
+        let (summary, retry_run_id) = if cfg.compaction.server_side {
             match counted(
                 "compaction",
                 session_id,
@@ -17841,13 +17897,13 @@ impl Daemon {
             )
             .await
             {
-                Ok(s) => s,
+                Ok(summary) => (summary, None),
                 Err(e) => {
                     self.broadcast(Event::Note {
                         session_id: Some(session_id.to_string()),
                         text: format!("Server-side compaction unavailable ({e}); using daemon-side compaction."),
                     });
-                    summarize_in_chunks(
+                    let summary = summarize_in_chunks(
                         &task_provider,
                         &input,
                         daemon_model,
@@ -17857,11 +17913,12 @@ impl Daemon {
                         session_id,
                         usage_run,
                     )
-                    .await?
+                    .await?;
+                    (summary, (!run_id.is_empty()).then(|| run_id.to_string()))
                 }
             }
         } else {
-            summarize_in_chunks(
+            let summary = summarize_in_chunks(
                 &task_provider,
                 &input,
                 daemon_model,
@@ -17871,7 +17928,8 @@ impl Daemon {
                 session_id,
                 usage_run,
             )
-            .await?
+            .await?;
+            (summary, (!run_id.is_empty()).then(|| run_id.to_string()))
         };
         let summary = if previous.is_empty() || condense {
             summary
@@ -17900,6 +17958,7 @@ impl Daemon {
         let preview: String = summary.chars().take(200).collect();
         self.broadcast(Event::CompactionNotice {
             session_id: session_id.to_string(),
+            run_id: retry_run_id,
             summary_preview: preview,
         });
         Ok(())
@@ -25655,6 +25714,21 @@ mod live_snapshot_tests {
                 retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
             },
         );
+        daemon.broadcast(Event::ProviderRetrying {
+            session_id: sid.clone(),
+            run_id: "in-flight".into(),
+            reason: "rate limited".into(),
+            model: "alternate-model".into(),
+            retry_at_ms: 2_000_000_005_000,
+            wait_secs: 8,
+            attempt: 2,
+            max_attempts: 5,
+        });
+        daemon.broadcast(Event::ProviderStalled {
+            session_id: sid.clone(),
+            run_id: "in-flight".into(),
+            idle_secs: 30,
+        });
         let (tx, rx) = oneshot::channel();
         daemon.approvals.locked().insert("pending".into(), tx);
         for session in [&sid, &"other-session".to_string()] {
@@ -25679,8 +25753,59 @@ mod live_snapshot_tests {
             .await
             .unwrap();
         assert_eq!(snapshot["running"], true);
+        assert_eq!(snapshot["provider_retrying"]["model"], "alternate-model");
+        assert_eq!(
+            snapshot["provider_retrying"]["retry_at_ms"],
+            2_000_000_005_000u64
+        );
         assert_eq!(snapshot["pending_events"].as_array().unwrap().len(), 2);
         assert_eq!(snapshot["pending_events"][0]["approval_id"], "pending");
+        daemon.broadcast(Event::CompactionNotice {
+            session_id: sid.clone(),
+            run_id: None,
+            summary_preview: "completed summary".into(),
+        });
+        let after_compaction = daemon
+            .handle(Request::GetSession { id: sid.clone() })
+            .await
+            .unwrap();
+        assert_eq!(
+            after_compaction["provider_retrying"]["model"],
+            "alternate-model"
+        );
+        daemon.broadcast(Event::CompactionNotice {
+            session_id: sid.clone(),
+            run_id: Some("another-run".into()),
+            summary_preview: "completed summary".into(),
+        });
+        let after_unrelated_compaction = daemon
+            .handle(Request::GetSession { id: sid.clone() })
+            .await
+            .unwrap();
+        assert_eq!(
+            after_unrelated_compaction["provider_retrying"]["model"],
+            "alternate-model"
+        );
+        daemon.broadcast(Event::CompactionNotice {
+            session_id: sid.clone(),
+            run_id: Some("in-flight".into()),
+            summary_preview: "completed summary".into(),
+        });
+        let after_run_compaction = daemon
+            .handle(Request::GetSession { id: sid.clone() })
+            .await
+            .unwrap();
+        assert!(after_run_compaction["provider_retrying"].is_null());
+        daemon.broadcast(Event::MessageDelta {
+            session_id: sid.clone(),
+            run_id: "in-flight".into(),
+            delta: "answer".into(),
+        });
+        let after_provider_outcome = daemon
+            .handle(Request::GetSession { id: sid.clone() })
+            .await
+            .unwrap();
+        assert!(after_provider_outcome["provider_retrying"].is_null());
         // A second client answers while the browser is disconnected.
         let decision = daemon
             .handle(Request::ApprovalDecision {
