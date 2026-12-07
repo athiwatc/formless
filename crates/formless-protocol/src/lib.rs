@@ -616,6 +616,7 @@ pub const FEATURES: &[&str] = &[
     "dropped_event_kinds",
     "future_transcript_attempts_v1",
     "pending_attachment_inventory_v1",
+    "attachment_budget_v1",
     DURABLE_OUTBOX_FEATURE,
     "reviewed_attachment_send_v1",
     REVIEWED_SEND_MODE_FEATURE,
@@ -648,6 +649,46 @@ pub const SESSION_EFFORT_MAX_BYTES: usize = 64;
 /// Complete pending-attachment metadata inventory limits. No file bodies are read.
 pub const PENDING_ATTACHMENT_MAX_ENTRIES: usize = 64;
 pub const PENDING_ATTACHMENT_METADATA_BYTES: usize = 64 * 1024;
+
+/// Daemon-advertised attachment intake limits (SPEC §5.6).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachmentLimits {
+    pub max_count: usize,
+    pub max_total_bytes: u64,
+    pub max_file_bytes: u64,
+    pub inline_image_bytes: u64,
+}
+
+impl AttachmentLimits {
+    pub fn exceeds_budget(
+        &self,
+        current_count: usize,
+        current_bytes: u64,
+        additional_count: usize,
+        additional_bytes: u64,
+    ) -> bool {
+        current_count
+            .checked_add(additional_count)
+            .is_none_or(|count| count > self.max_count)
+            || current_bytes
+                .checked_add(additional_bytes)
+                .is_none_or(|bytes| bytes > self.max_total_bytes)
+    }
+
+    pub fn budget_error(&self) -> String {
+        format!(
+            "attachment budget exceeded: a message may contain at most {} attachments and {} bytes total",
+            self.max_count, self.max_total_bytes
+        )
+    }
+
+    pub fn image_reference_warning(&self) -> String {
+        format!(
+            "This image exceeds the {}-byte inline limit and will be sent as a reference, not inline.",
+            self.inline_image_bytes
+        )
+    }
+}
 
 /// A daemon-lifetime producer boundary, sampled AFTER a canonical snapshot.
 /// This admits future attempt starts only; it cannot replay an active prefix
@@ -3254,12 +3295,18 @@ pub enum Request {
         #[serde(default)]
         lines: Option<usize>,
     },
-    /// A server's tools with whether each is enabled and its approximate
-    /// token cost in the tool list (starts the server).
+    /// A server's tools with whether each is enabled, listed in a fresh
+    /// Session prefix, or reachable through `find_tools`, and its estimated
+    /// definition cost (starts the server). Costs use the stored registry
+    /// definition when available, otherwise the live definition. Membership
+    /// reflects the registry, not unsynced live metadata. `enabled_tokens`
+    /// counts only listed definitions; `find_tools_tokens` counts reachable
+    /// tools omitted from that prefix.
     ListMcpTools {
         name: String,
     },
-    /// Turn one of a server's tools on or off (`disabled_tools`).
+    /// Turn one of a server's tools on or off (`disabled_tools`). Disabling
+    /// also reports pending sync and affected Sessions' pinned costs.
     SetMcpToolEnabled {
         name: String,
         tool: String,
@@ -4164,12 +4211,22 @@ pub enum Event {
         queued: Vec<QueuedMessage>,
     },
     /// A provider request failed with a retryable error (429, 5xx, a
-    /// dropped connection) and is re-sent after `wait_secs`; `attempt` of
-    /// `max_attempts` retries. Esc (Interrupt) gives up.
+    /// dropped connection) and waits until `retry_at_ms`; `wait_secs` is
+    /// retained for older clients. `model` names the failed model, not
+    /// necessarily the next target because the next request may re-enter
+    /// failover. HTTP retries are counted per candidate model; streaming
+    /// retries use a separate counter. These values are not a call-wide total.
+    /// Esc (Interrupt) gives up.
     ProviderRetrying {
         session_id: String,
         run_id: String,
         reason: String,
+        /// Model whose failed attempt triggered this wait.
+        #[serde(default)]
+        model: String,
+        /// Absolute retry deadline as Unix epoch milliseconds.
+        #[serde(default)]
+        retry_at_ms: u64,
         wait_secs: u64,
         attempt: u32,
         max_attempts: u32,
@@ -4196,6 +4253,10 @@ pub enum Event {
     },
     CompactionNotice {
         session_id: String,
+        /// Run whose retry-enabled daemon-side summarizer just succeeded.
+        /// Absent for detached/manual or server-side compaction.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         summary_preview: String,
     },
     Note {
@@ -5806,6 +5867,48 @@ mod future_attempt_wire_tests {
 }
 
 #[cfg(test)]
+mod provider_retry_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn provider_retry_metadata_round_trips_and_defaults_for_legacy_events() {
+        let value = json!({
+            "type": "provider_retrying",
+            "session_id": "s",
+            "run_id": "r",
+            "reason": "rate limited",
+            "wait_secs": 3,
+            "attempt": 2,
+            "max_attempts": 5,
+            "model": "alternate-model",
+            "retry_at_ms": 12345
+        });
+        let event = serde_json::from_value::<Event>(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), value);
+
+        let legacy = json!({
+            "type": "provider_retrying",
+            "session_id": "s",
+            "run_id": "r",
+            "reason": "rate limited",
+            "wait_secs": 3,
+            "attempt": 2,
+            "max_attempts": 5
+        });
+        match serde_json::from_value::<Event>(legacy).unwrap() {
+            Event::ProviderRetrying {
+                model, retry_at_ms, ..
+            } => {
+                assert!(model.is_empty());
+                assert_eq!(retry_at_ms, 0);
+            }
+            other => panic!("expected provider_retrying, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
 mod idle_step_off_wire_tests {
     use super::*;
 
@@ -5841,6 +5944,32 @@ mod pending_attachment_inventory_wire_tests {
         );
         assert!(FEATURES.contains(&"pending_attachment_inventory_v1"));
         assert_eq!(PROTOCOL_VERSION, 1);
+    }
+}
+
+#[cfg(test)]
+mod attachment_budget_tests {
+    use super::AttachmentLimits;
+
+    #[test]
+    fn limits_report_count_and_total_overages_with_one_message() {
+        let limits = AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 10,
+            max_file_bytes: 8,
+            inline_image_bytes: 4,
+        };
+        assert!(!limits.exceeds_budget(1, 5, 1, 5));
+        assert!(limits.exceeds_budget(2, 1, 1, 1));
+        assert!(limits.exceeds_budget(1, 6, 1, 5));
+        assert_eq!(
+            limits.budget_error(),
+            "attachment budget exceeded: a message may contain at most 2 attachments and 10 bytes total"
+        );
+        assert_eq!(
+            limits.image_reference_warning(),
+            "This image exceeds the 4-byte inline limit and will be sent as a reference, not inline."
+        );
     }
 }
 

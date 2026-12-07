@@ -17,6 +17,206 @@ fn temp_paths(tag: &str) -> Paths {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn import_collision_preserves_tool_with_missing_current_version() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("missing-current-import");
+    let root = paths.data_dir.parent().unwrap().to_path_buf();
+    let mut cfg = Config::default();
+    cfg.naming.enabled = false;
+    cfg.save(&paths).unwrap();
+
+    let store = Store::open(&paths.db_file()).unwrap();
+    let (existing, _) = store
+        .create_tool_version(
+            "missing_current_import_fixture",
+            "original Tool",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){}",
+            &Capabilities::default(),
+            64,
+            "test",
+        )
+        .unwrap();
+    drop(store);
+
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    let bundle = daemon
+        .handle(Request::ExportTool {
+            id: existing.id.clone(),
+        })
+        .await
+        .unwrap();
+    let connection = rusqlite::Connection::open(paths.db_file()).unwrap();
+    connection
+        .execute(
+            "UPDATE tools SET current_version=0 WHERE id=?1",
+            rusqlite::params![&existing.id],
+        )
+        .unwrap();
+    drop(connection);
+
+    let imported = daemon.handle(Request::ImportTool { bundle }).await.unwrap();
+    assert_eq!(imported["name"], "missing_current_import_fixture_imported");
+    assert_ne!(imported["id"], existing.id);
+    let connection = rusqlite::Connection::open(paths.db_file()).unwrap();
+    let current_version: i64 = connection
+        .query_row(
+            "SELECT current_version FROM tools WHERE id=?1",
+            rusqlite::params![&existing.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let original_versions: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM tool_versions WHERE tool_id=?1",
+            rusqlite::params![&existing.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(current_version, 0);
+    assert_eq!(original_versions, 1);
+    drop(connection);
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn import_all_skips_tool_with_missing_current_version() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("missing-current-import-all");
+    let root = paths.data_dir.parent().unwrap().to_path_buf();
+    let mut cfg = Config::default();
+    cfg.naming.enabled = false;
+    cfg.save(&paths).unwrap();
+
+    let store = Store::open(&paths.db_file()).unwrap();
+    let (tool, _) = store
+        .create_tool_version(
+            "missing_current_import_all_fixture",
+            "existing Tool",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){}",
+            &Capabilities::default(),
+            64,
+            "test",
+        )
+        .unwrap();
+    drop(store);
+
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    let bundle = daemon
+        .handle(Request::ExportAll { sessions: false })
+        .await
+        .unwrap();
+    assert!(bundle["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|candidate| candidate["name"] == tool.name));
+    let connection = rusqlite::Connection::open(paths.db_file()).unwrap();
+    connection
+        .execute(
+            "UPDATE tools SET current_version=0 WHERE id=?1",
+            rusqlite::params![&tool.id],
+        )
+        .unwrap();
+    drop(connection);
+
+    let imported = daemon.handle(Request::ImportAll { bundle }).await.unwrap();
+    assert_eq!(imported["added"]["tools"], 0, "{imported}");
+    assert_eq!(imported["skipped_existing"]["tools"], 1, "{imported}");
+    assert!(
+        imported["failed"].as_array().unwrap().is_empty(),
+        "{imported}"
+    );
+    let connection = rusqlite::Connection::open(paths.db_file()).unwrap();
+    let current_version: i64 = connection
+        .query_row(
+            "SELECT current_version FROM tools WHERE id=?1",
+            rusqlite::params![&tool.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    let imported_name_count: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM tools WHERE name_lower=?1",
+            rusqlite::params!["missing_current_import_all_fixture_imported"],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(current_version, 0);
+    assert_eq!(imported_name_count, 0);
+    drop(connection);
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn bulk_exports_error_for_tool_with_missing_current_version() {
+    let _env = credential_env::EnvGuard::isolated();
+    let paths = temp_paths("missing-current-export");
+    let root = paths.data_dir.parent().unwrap().to_path_buf();
+    let mut cfg = Config::default();
+    cfg.naming.enabled = false;
+    cfg.save(&paths).unwrap();
+
+    let store = Store::open(&paths.db_file()).unwrap();
+    let (tool, _) = store
+        .create_tool_version(
+            "missing_current_export_fixture",
+            "first historical version",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){ return {version: 1}; }",
+            &Capabilities::default(),
+            64,
+            "test",
+        )
+        .unwrap();
+    store
+        .create_tool_version(
+            "missing_current_export_fixture",
+            "second historical version",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){ return {version: 2}; }",
+            &Capabilities::default(),
+            64,
+            "test",
+        )
+        .unwrap();
+    drop(store);
+
+    let connection = rusqlite::Connection::open(paths.db_file()).unwrap();
+    connection
+        .execute(
+            "UPDATE tools SET current_version=3 WHERE id=?1",
+            rusqlite::params![&tool.id],
+        )
+        .unwrap();
+    let historical_versions: i64 = connection
+        .query_row(
+            "SELECT COUNT(*) FROM tool_versions WHERE tool_id=?1",
+            rusqlite::params![&tool.id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(historical_versions, 2);
+    drop(connection);
+
+    let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    for request in [Request::ExportAll { sessions: false }, Request::ExportTools] {
+        let error = daemon.handle(request).await.unwrap_err().to_string();
+        assert!(error.contains(&tool.name), "{error}");
+        assert!(error.contains("no current version 3"), "{error}");
+    }
+    drop(daemon);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn everything_moves_to_a_new_machine_without_secrets() {
     let _env = credential_env::EnvGuard::isolated();
     let from = temp_paths("expall");
