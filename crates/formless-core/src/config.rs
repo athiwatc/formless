@@ -1044,7 +1044,7 @@ fn normalize_choice(key: &str, display_key: &str, value: &mut String) -> Result<
     } else {
         format!("one of: {}", choices.join(", "))
     };
-    anyhow::bail!("{display_key} has invalid value {raw:?}; expected {accepted}");
+    anyhow::bail!("{display_key} must be {accepted}; found {raw:?}");
 }
 
 fn validate_fraction(key: &str, value: f64) -> Result<()> {
