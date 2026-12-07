@@ -6174,19 +6174,27 @@ previous headless Run's Session.
   - **Login:** the default mode requests an automatic browser open without
     printing the link. If the browser does not appear, rerun
     `formless web --no-open` to print it. The manual link carries a one-time
-    random token in its URL fragment, which the page exchanges for an
-    `HttpOnly`,
-    `SameSite=Strict` session cookie. The link works once.
+    random token in its URL fragment. The page removes the fragment before
+    exchanging the token for a session credential; the link works once.
+    The response is not cacheable. The tab keeps the credential in
+    origin-scoped `sessionStorage` for reload and reconnect. The server
+    does not issue or accept a local session cookie.
   - **Request checks:** every request must name `127.0.0.1:<port>` or
     `localhost:<port>` in `Host` (DNS-rebinding protection). The login
-    and the WebSocket must also come from that `Origin`, and the
-    WebSocket needs the cookie.
+    and WebSocket upgrade must come from the exact matching `Origin`.
+    The app explicitly offers the credential in the same-origin WebSocket
+    subprotocol list, never in the URL. The server selects only the public
+    protocol name and keeps separate sessions per listener and origin.
+  - **Session bounds:** each listener keeps the newest 64 unspent links and
+    128 sessions. Eviction invalidates the session and closes its live
+    sockets. Stopping the listener invalidates all its sessions. Disconnect
+    and forget clears the tab's credential.
   - Responses carry the same CSP as the hosted relay.
   - **Reconnecting:** when a connected page loses the daemon, it keeps
     retrying with backoff. The connection pill counts down ("daemon
     offline · retry in Ns"). Select **Retry now** to retry at once. After 3 failed
     tries it notes that a restarted daemon needs a new `formless web`
-    link, because session cookies don't survive a restart. Pasting a new
+    link, because the listener's sessions don't survive a restart. Pasting a new
     link into an open tab signs in with it. Relay mode uses the same
     visible countdown.
 - `formless tools list|show|run|export|import …` — registry inspection,
@@ -6767,7 +6775,7 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
 - **Trust boundary:** the daemon serves only the owning local user (socket/
   pipe ACL). Any local process running as that user is trusted; nothing
   listens on the network (the opt-in web UI listens on 127.0.0.1 only,
-  behind a one-time token, a session cookie and Host/Origin checks, §12). The v2 Relay is outbound-only and carries
+  behind a one-time token, an origin-bound session and Host/Origin checks, §12). The v2 Relay is outbound-only and carries
   ciphertext keyed by the pairing secret (§12).
 - **Sandbox:** QuickJS has zero ambient authority. Every privileged effect
   goes through a daemon host call checked against the Tool version's declared
