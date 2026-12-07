@@ -3334,7 +3334,8 @@ safety bounds are stated explicitly.
   capabilities and strategy at 2 KiB each; schemas at 4 KiB each; code at
   16 KiB; and each recorded input or error at 2 KiB. Truncation preserves
   UTF-8 boundaries and adds a marker; failure and success examples are added
-  alternately until the total budget is reached.
+  alternately until the total budget is reached. For excluded records the
+  generation prompt includes only the aggregate exclusion count, not examples.
 
 ### 8.4 Sandboxed replay (the promotion gate)
 
@@ -3359,9 +3360,10 @@ safety bounds are stated explicitly.
   regression checks retain the any-known-success guard. Rank groups deterministically by
   a digest of Tool identity, base version and canonical input, independently of
   recorded outcomes. `optimiser.replay_holdout_percent` defaults to 50 (10–90).
-  Only the generation partition may appear in the candidate prompt; held-out
-  inputs, their errors and source contents are never included. Generation and
-  promotion do not resample the snapshot.
+  Only the generation partition can supply examples to the candidate prompt;
+  held-out inputs, their errors and source contents are never included.
+  If there is no genuine holdout, there is no candidate request. Generation
+  and promotion do not resample the snapshot.
 - Schema v65 stores the immutable manifest and an immutable one-to-one attempt
   binding separately from candidate JSON and attempt presentation. A binding
   verifies the exact Tool and base version; arbitrary detail/provenance fields
@@ -6870,9 +6872,11 @@ the only exceptions are file-only blocks it lists (`provider.auth`,
   `:`/`=` and quoted assignments keep conservative masking. This heuristic
   cannot distinguish an unquoted plain-word secret from ordinary prose;
   masking known submitted credential values and configured patterns remains
-  unconditional. A Tool result holding
-  one is still sent to the model, with a one-time note per Tool and kind
-  in the Run.
+  unconditional. The generic `sk-` rule leaves lowercase names made of
+  short, hyphen-separated words intact in text and URL path segments.
+  Provider namespaces, opaque values and credential contexts still use
+  conservative masking. A Tool result holding a secret is still sent to
+  the model, with a one-time note per Tool and kind in the Run.
   Recorded payloads never leave the data dir except redacted, to the user's
   own endpoint, for optimisation.
 - **Uninstalling.** `formless uninstall [--keep-data] [--keep-binary]
