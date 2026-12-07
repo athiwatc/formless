@@ -1149,10 +1149,70 @@ pub struct MessageInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CanvasVersionInfo {
+    pub version_id: String,
+    pub canvas_id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub version: u64,
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_from_version_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServedModelInfo {
     pub name: String,
     pub via: String,
     pub requested: String,
+}
+
+#[cfg(test)]
+mod canvas_wire_tests {
+    use super::Request;
+    use serde_json::json;
+
+    #[test]
+    fn canvas_requests_round_trip_with_snake_case_tags() {
+        let requests = [
+            Request::ListCanvases {
+                session_id: "s".into(),
+            },
+            Request::CanvasHistory {
+                session_id: "s".into(),
+                canvas_id: "c".into(),
+            },
+            Request::ReadCanvasVersion {
+                session_id: "s".into(),
+                canvas_id: "c".into(),
+                version_id: "v".into(),
+            },
+            Request::SaveCanvasVersion {
+                session_id: "s".into(),
+                canvas_id: "c".into(),
+                expected_head_version_id: "v".into(),
+                content: "harmless".into(),
+                restore_from_version_id: Some("old".into()),
+            },
+        ];
+        let names = [
+            "list_canvases",
+            "canvas_history",
+            "read_canvas_version",
+            "save_canvas_version",
+        ];
+        for (request, name) in requests.into_iter().zip(names) {
+            let wire = serde_json::to_value(request).unwrap();
+            assert_eq!(wire["type"], json!(name));
+            let decoded: Request = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -3628,6 +3688,26 @@ pub enum Request {
         offset: Option<usize>,
         #[serde(default)]
         length: Option<usize>,
+    },
+    ListCanvases {
+        session_id: String,
+    },
+    CanvasHistory {
+        session_id: String,
+        canvas_id: String,
+    },
+    ReadCanvasVersion {
+        session_id: String,
+        canvas_id: String,
+        version_id: String,
+    },
+    SaveCanvasVersion {
+        session_id: String,
+        canvas_id: String,
+        expected_head_version_id: String,
+        content: String,
+        #[serde(default)]
+        restore_from_version_id: Option<String>,
     },
     /// Providers and Roles (SPEC §4.5): `{"providers": [...], "roles": {...}}`
     /// (never API keys; `has_key` says whether one is stored).
