@@ -33,10 +33,10 @@ HOOK = """
     commands.push(command);
     const response = {get_settings: settings, list_description_reviews: [review],
       status: {pid: 42}, list_providers: {providers: [], roles: {}}, list_audit: [],
-      list_goals: {goals: [{id: 'fixture-goal',
+      list_goals: [{id: 'fixture-goal',
         title: command.session_id ? 'Session-only goal' : 'Global-only goal',
         status: 'open', acceptance_criteria: '', session_ids: [], job_ids: [],
-        subtasks: [{title: 'completed synthetic subtask', status: 'done', due_at: '2000-01-01'}]}]}};
+        subtasks: [{title: 'completed synthetic subtask', status: 'done', due_at: '2000-01-01'}]}]};
     const result = type === holdType
       ? new Promise((resolve, reject) => { holdType = null; held.push({resolve, reject}); })
       : Promise.resolve(response[type] ?? []);

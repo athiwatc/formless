@@ -7889,7 +7889,7 @@
       } else {
         const sessionId = S.goalSessionScope;
         const result = await request({ type: "list_goals", session_id: sessionId }).catch(() => null);
-        if (S.goalSessionScope === sessionId) S.sessionGoals = result?.goals || [];
+        if (S.goalSessionScope === sessionId) S.sessionGoals = Array.isArray(result) ? result : [];
       }
       renderSettings();
     });
@@ -8854,7 +8854,7 @@
     if (sessionId) {
       request({ type: "list_goals", session_id: sessionId }).then((result) => {
         if (S.goalSessionScope === sessionId) {
-          S.sessionGoals = result.goals || [];
+          S.sessionGoals = Array.isArray(result) ? result : [];
           if (S.view === "settings") renderSettings();
         }
       }).catch(() => {});
@@ -8925,7 +8925,7 @@
       case "goals": {
         const list = await request({ type: settingsLists[domain] }).catch(() => null);
         if (!isSettingsConnection(connection)) return;
-        S.goals = list?.goals || [];
+        S.goals = Array.isArray(list) ? list : [];
         break;
       }
       default: {
