@@ -52,6 +52,8 @@ jobs:
         run: 'cargo test --locked -p formless-core --lib url_opener::tests:: -- --test-threads=1'
       - name: Windows update guidance
         run: cargo test --locked -p formless-bin --bin formless upgrade
+      - name: Windows profile rename refusal (mock credentials)
+        run: cargo test --locked -p formless-bin --bin formless tests::profile_rename_cli_refuses_running_daemon_and_case_collision -- --exact
       - name: Release check
         run: .\target\debug\formless.exe update check --json
 
