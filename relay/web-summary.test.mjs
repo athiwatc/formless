@@ -23,6 +23,7 @@ function fixture(fallback = false) {
   vm.runInContext(source.slice(start, source.indexOf('  function rateCell', start)), c);
   vm.runInContext(fn('recordedDuration'), c);
   vm.runInContext(fn('toolCallChip'), c);
+  vm.runInContext(fn('canvasRef'), c);
   vm.runInContext(fn('toolResultChip'), c);
   return c;
 }
