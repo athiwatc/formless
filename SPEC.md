@@ -7286,9 +7286,11 @@ configuration interface): `FORMLESS_CLIPBOARD_CHILD_FIXTURE`,
 `FORMLESS_TEST_OWNERSHIP_CONFIG`, `FORMLESS_TEST_OWNERSHIP_DATA`,
 `FORMLESS_TEST_PANIC_MARKER`, `FORMLESS_TEST_CONFIG_EDIT_ARGS` (JSON CLI
 arguments for the test-only config-edit subprocess, which uses a fake editor to
-verify unknown-key warnings), and `FORMLESS_TEST_DOCTOR_ARGS` (JSON CLI arguments
-for the test-only doctor subprocess, which installs an in-memory credential
-backend before read-only dispatch; the shipped binary does not read this variable).
+verify unknown-key warnings), `FORMLESS_TEST_DOCTOR_ARGS` (JSON CLI arguments for
+the test-only doctor subprocess, which uses an in-memory credential backend),
+and `FORMLESS_TEST_PROFILE_CLI_ARGS` (JSON CLI arguments for the test-only profile
+rename and daemon subprocesses, which also use an in-memory credential backend).
+The shipped binary does not read these test inputs.
 
 `FORMLESS_LIVE_ACP_BIN_DIR` gates the ignored ACP initialize and availability tests.
 It names a directory of installed ACP CLI executables (or symlinks). These tests
