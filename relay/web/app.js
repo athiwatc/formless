@@ -880,7 +880,8 @@
       "just now": "เมื่อกี้",
       "{}m ago": "{} นาทีที่แล้ว", "{}h ago": "{} ชม.ที่แล้ว", "{}d ago": "{} วันที่แล้ว",
       "{} · retrying in {}s {} · {}": "{} · ลองใหม่ใน {} วินาที {} · {}",
-      "{} · retrying {} · {}": "{} · ลองใหม่ {} · {}",
+      "{} · retrying… {} · {}": "{} · ลองใหม่… {} · {}",
+      "{} · failed model {}": "{} · โมเดลที่ล้มเหลว {}",
       "{}… {}": "{}… {}",
       "running {}": "กำลังทำงาน {}",
       "pulling {}: {}": "กำลังดึง {}: {}",
@@ -1443,6 +1444,14 @@
 
   // ------------------------------------------------------------ activity
   // "thinking… 12s", or "rate limited · retrying in 8s (2/5) · Esc to stop".
+  const RETRY_OUTCOME_GRACE_MS = 30000;
+  function expireRetryActivity(now = Date.now()) {
+    if (S.activity && S.activity.retryUntil && now >= S.activity.retryUntil) {
+      S.activity = null;
+      return true;
+    }
+    return false;
+  }
   function subagentStepText(step) {
     if (typeof step === "string") return step;
     if (!step || typeof step !== "object") return "";
@@ -1479,9 +1488,10 @@
     if (a.retryAt) {
       const left = Math.ceil((a.retryAt - Date.now()) / 1000);
       const label = activityLabel(a.label, a.isAnswering), stop = tr("Esc to stop");
+      const count = a.model ? trFormat("{} · failed model {}", [a.count, a.model]) : a.count;
       return left > 0
-        ? trFormat("{} · retrying in {}s {} · {}", [label, uiFormat(left), a.count, stop])
-        : trFormat("{} · retrying {} · {}", [label, a.count, stop]);
+        ? trFormat("{} · retrying in {}s {} · {}", [label, uiFormat(left), count, stop])
+        : trFormat("{} · retrying… {} · {}", [label, count, stop]);
     }
     return trFormat("{}… {}", [activityLabel(a.label, a.isAnswering), elapsed(a.since)]);
   }
@@ -5601,6 +5611,7 @@
     }, { newContent });
   }
   function updateElapsedTimers() {
+    if (expireRetryActivity()) scheduleEventRender({ status: true, live: true });
     withTranscriptLayout(() => {
       if (statusRender.text) updateText(statusRender.text, isRunning() ? S.activity ? activityText(S.activity) : "running" : "● ready");
       if (liveRender.session !== S.current || liveRender.root !== $("live")) return;
@@ -9496,11 +9507,12 @@
     closeSidebar();
     S.current = id;
     S.sessionLoad = { id, status: "pending" };
-    const snapshot = S.sessionSnapshot = { events: [] };
+    const snapshot = S.sessionSnapshot = { id, events: [], retrying: undefined, completedCompactionRuns: new Set() };
     if (!sameSession) {
       S.messages = [];
       clearLiveText();
       S.liveTools = []; S.liveRun = null;
+      if (S.activity?.retryAt) S.activity = null;
     }
     if (!stay && S.view !== "chat") setView("chat");
     renderSessions();
@@ -9548,6 +9560,8 @@
     S.sessionLoad = { id, status: r ? "loaded" : "failed" };
     if (r) {
       applySessionLiveState(id, r, snapshot.events);
+      const retrying = snapshotRetryActivity(snapshot, r);
+      if (retrying?.type === "provider_retrying" && retrying.session_id === id) onEvent(retrying);
       const live = S.messages;
       const ids = new Set((r.messages || []).map((m) => m.id));
       S.messages = (r.messages || []).concat(live.filter((message) =>
@@ -9590,6 +9604,11 @@
     if (!isRunning()) S.activity = null;
     renderAll();
     void flushOutbox();
+  }
+  function snapshotRetryActivity(snapshot, result) {
+    if (snapshot.retrying !== undefined) return snapshot.retrying;
+    const retrying = result.provider_retrying;
+    return retrying?.run_id && snapshot.completedCompactionRuns?.has(retrying.run_id) ? null : retrying;
   }
   async function newSession() {
     const s = await act({ type: "create_session", name: null });
@@ -10895,6 +10914,17 @@
       forecastRevision++;
       scheduleForecast();
     }
+    if (S.sessionSnapshot && ev.session_id === S.sessionSnapshot.id) {
+      if (ev.type === "provider_retrying") S.sessionSnapshot.retrying = ev;
+      else if (ev.type === "compaction_notice") {
+        if (ev.run_id) {
+          if (!S.sessionSnapshot.completedCompactionRuns) S.sessionSnapshot.completedCompactionRuns = new Set();
+          S.sessionSnapshot.completedCompactionRuns.add(ev.run_id);
+          if (S.sessionSnapshot.retrying?.run_id === ev.run_id) S.sessionSnapshot.retrying = null;
+        }
+      } else if (["run_started", "run_finished", "run_paused", "message_appended", "message_complete", "message_delta", "reasoning_delta", "stream_restarted", "tool_call_started", "tool_call_finished"].includes(ev.type)
+        && !(ev.type === "message_appended" && ev.message?.role !== "assistant")) S.sessionSnapshot.retrying = null;
+    }
     if (S.sessionSnapshot && ["run_started", "run_finished", "run_paused", "run_recap", "plan_updated", "step_pending", "step_resolved", "approval_requested", "approval_answered", "approval_closed", "approval_summary", "promotion_approval_requested", "promotion_approval_resolved", "user_question", "user_question_closed", "harness_permission_requested", "harness_permission_closed"].includes(ev.type)) {
       S.sessionSnapshot.events.push(ev);
     }
@@ -10936,6 +10966,7 @@
         // the live stream, so the next step starts fresh.
         if (ev.message.role === "assistant") commitReadingStream(ev.session_id, ev.message);
         if (here && (ev.type === "message_complete" || ev.message.role === "assistant")) { clearLiveText(); }
+        if (here && ev.type === "message_complete" && S.activity?.retryAt) S.activity = null;
         if (here) {
           const index = S.messages.findIndex((m) => m.id === ev.message.id);
           if (index < 0) S.messages.push(ev.message);
@@ -10947,7 +10978,7 @@
         if (here) { appendLiveText("streaming", ev.delta); if (!S.activity || S.activity.label !== "responding") setActivity("responding"); else scheduleEventRender({ live: true }); }
         break;
       case "provider_stalled":
-        if (here) { setActivity("provider stalled"); note("no data from the provider for " + ev.idle_secs + "s; /resend re-sends the request", true); }
+        if (here) { if (!S.activity?.retryAt) setActivity("provider stalled"); note("no data from the provider for " + ev.idle_secs + "s; /resend re-sends the request", true); }
         break;
       case "model_pull_progress":
         if (ev.done) note(ev.error ? "could not pull " + ev.model + ": " + ev.error : "pulled " + ev.model + "; pick it with /model", !!ev.error);
@@ -10984,12 +11015,16 @@
         break;
       case "provider_retrying":
         if (here) {
-          S.activity = { label: ev.reason, since: Date.now(), retryAt: Date.now() + ev.wait_secs * 1000, count: "(" + ev.attempt + "/" + ev.max_attempts + ")" };
+          const now = Date.now();
+          const retryAt = Number.isFinite(ev.retry_at_ms) && ev.retry_at_ms > 0
+            ? ev.retry_at_ms : now + ev.wait_secs * 1000;
+          S.activity = { label: ev.reason, since: now, retryAt, retryUntil: retryAt + RETRY_OUTCOME_GRACE_MS, count: "(" + ev.attempt + "/" + ev.max_attempts + ")", model: ev.model || "", runId: ev.run_id };
+          expireRetryActivity(now);
           scheduleEventRender({ live: true });
         }
         break;
       case "stream_restarted":
-        if (here) { clearLiveText(); note("provider stream dropped; retrying"); scheduleEventRender({ live: true }); }
+        if (here) { if (S.activity?.retryAt) S.activity = null; clearLiveText(); note("provider stream dropped; retrying"); scheduleEventRender({ live: true }); }
         break;
       case "reasoning_delta":
         if (here) { appendLiveText("thinking", ev.delta); if (!S.activity || S.activity.label !== "thinking") setActivity("thinking"); else scheduleEventRender({ live: true }); }
@@ -11209,7 +11244,7 @@
         note(ev.text, /fail|error|denied|paused/i.test(ev.text));
         break;
       case "compaction_notice":
-        if (here) note("compacted earlier context: " + truncate(ev.summary_preview, 80));
+        if (here) { if (ev.run_id && S.activity?.retryAt && S.activity.runId === ev.run_id) S.activity = null; note("compacted earlier context: " + truncate(ev.summary_preview, 80)); }
         break;
       case "invocation_pending": {
         refreshRunning();
@@ -12266,9 +12301,10 @@
       failed.add(file);
       removeAttachmentTransfer(sid, transfer.id);
     };
+    const budgetError = "attachment budget exceeded: a message may contain at most " + limits.max_count
+      + " attachments and " + limits.max_total_bytes + " bytes total";
     const rejectBudget = () => {
-      note("attachment budget exceeded: a message may contain at most " + limits.max_count
-        + " attachments and " + limits.max_total_bytes + " bytes total", true);
+      note(budgetError, true);
       return rejectBatch();
     };
     // Optimization can shrink a source image, but bound each decode before opening it.
@@ -12303,6 +12339,7 @@
       return incoming;
     }
     let totalBytes = pendingBytes + fixedBytes;
+    let skippedForBudget = false;
     const preparedFiles = [];
     for (let index = 0; index < eligible.length; index++) {
       const file = eligible[index];
@@ -12310,6 +12347,12 @@
       let prepared = file;
       const image = isImageAttachment(file);
       if (image && !options.preserveOriginal) {
+        if (totalBytes >= limits.max_total_bytes) {
+          skippedForBudget = true;
+          failed.add(file);
+          removeAttachmentTransfer(sid, transfer.id);
+          continue;
+        }
         transfer.preparing = true;
         if (S.current === sid) renderChips();
         try { prepared = await prepareImageAttachment(file); }
@@ -12331,6 +12374,7 @@
       if (totalBytes > limits.max_total_bytes) return rejectBudget();
       preparedFiles.push({ file, prepared, transfer });
     }
+    if (skippedForBudget) note(budgetError, true);
     if (S.current === sid) renderChips();
     for (const { file, prepared, transfer } of preparedFiles) {
       transfer.waiting = false;
@@ -12562,7 +12606,7 @@
   });
   // Tick elapsed timers (activity + running Tools) once a second.
   setInterval(() => {
-    if (isRunning() || S.liveTools.some((t) => t.status === "running")) updateElapsedTimers();
+    if (isRunning() || S.activity?.retryUntil || S.liveTools.some((t) => t.status === "running")) updateElapsedTimers();
   }, 1000);
   // Update relative times without replacing the Session controls.
   setInterval(updateSessionTimes, 60000);
