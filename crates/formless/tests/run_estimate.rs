@@ -420,10 +420,12 @@ fn live_estimate_formats_synthetic_history_without_altering_machine_output() {
             socket.set_nonblocking(true).unwrap();
             let deadline = Instant::now() + Duration::from_secs(10);
             let mut pending = Vec::new();
-            if let Some(line) =
+            // Negotiation and the estimate request share this connection.
+            while let Some(line) =
                 fixture_read_frame(&mut socket, &mut pending, &stopped, deadline).unwrap()
             {
                 let envelope: RequestEnvelope = serde_json::from_slice(&line).unwrap();
+                let is_ping = matches!(&envelope.request, Request::Ping);
                 let result = match envelope.request {
                     Request::Ping => json!({
                         "protocol": formless_protocol::PROTOCOL_VERSION,
@@ -452,7 +454,13 @@ fn live_estimate_formats_synthetic_history_without_altering_machine_output() {
                     result: Some(result),
                     error: None,
                 };
-                fixture_write_frame(&mut socket, &reply, &stopped, deadline).unwrap();
+                // The next one-shot operation can open another socket before
+                // this peer closes, so return to accept after a non-Ping reply.
+                if !fixture_write_frame(&mut socket, &reply, &stopped, deadline).unwrap()
+                    || !is_ping
+                {
+                    break;
+                }
             }
         }
     });
