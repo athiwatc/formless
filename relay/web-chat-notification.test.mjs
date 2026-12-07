@@ -61,6 +61,7 @@ test("explicit Web Push opt-in requests browser permission before fetching the r
       subscribe: async () => { calls.push("subscribe"); return subscription; },
     } }) } },
     b64uToBytes: () => new Uint8Array(),
+    enablePushRotation: async () => ({ enabled: true }),
     registerRelayPush: (_ws, _sub, interactive) => calls.push(["register", interactive]),
     renderView: () => calls.push("render"), toast: message => calls.push(["toast", message]),
   };

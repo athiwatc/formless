@@ -85,6 +85,10 @@ _Avoid_: Persona, agent type
 A named model endpoint and its connection settings and credential reference. Roles select models from Providers.
 _Avoid_: Model, vendor
 
+**Utility Model**:
+An optional Provider model for background tasks when no task-specific model is set; ordinary request failures may retry once with the main model.
+_Avoid_: Background model
+
 **Profile**:
 An isolated set of Formless configuration, data, and daemon state selected with `--profile`.
 _Avoid_: Account, workspace

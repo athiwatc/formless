@@ -18,6 +18,7 @@ try{
  await f.room.webSocketMessage(d2,JSON.stringify({relay:'disconnect',cid:b3.att.cid,code:4002}));await f.room.webSocketMessage(d2,JSON.stringify({relay:'disconnect',cid:b4.att.cid,code:4001}));
  assert.equal(b3.closed.code,4002);assert.equal(b4.closed.code,4001);
  assert.match(SECURITY_HEADERS['content-security-policy'],/connect-src 'self';/);
+ assert.match(SECURITY_HEADERS['content-security-policy'],/img-src 'self' data: blob:;/);
  console.log('room ok');
 }finally{f.close();}
 
