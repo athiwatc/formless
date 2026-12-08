@@ -11415,6 +11415,146 @@ mod tests {
         isolated_maintenance_assertions("rename-cli");
     }
 
+    #[test]
+    fn profile_rename_cli_refuses_running_daemon_and_case_collision() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let (fixture, base) = MaintenanceFixture::new();
+        let source = base.named("scratch").unwrap();
+        let occupied = base.named("work").unwrap();
+        let source_config = "[relay]\nenabled = false\n[naming]\nenabled = false\n";
+        let occupied_config = "# Existing profile\n";
+        for (profile, config, data) in [
+            (&source, source_config, "source data"),
+            (&occupied, occupied_config, "existing data"),
+        ] {
+            std::fs::create_dir_all(&profile.config_dir).unwrap();
+            std::fs::create_dir_all(&profile.data_dir).unwrap();
+            std::fs::write(profile.config_file(), config).unwrap();
+            std::fs::write(profile.data_dir.join("sentinel"), data).unwrap();
+        }
+
+        let command = |args: &[&str]| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            for (key, _) in std::env::vars_os() {
+                if key
+                    .to_string_lossy()
+                    .to_ascii_uppercase()
+                    .starts_with("FORMLESS_")
+                {
+                    cmd.env_remove(key);
+                }
+            }
+            cmd.args([
+                "--exact",
+                "tests::profile_rename_cli_process_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .current_dir(&fixture.0)
+            .env("FORMLESS_DATA_DIR", &base.data_dir)
+            .env("FORMLESS_CONFIG_DIR", &base.config_dir)
+            .env(
+                "FORMLESS_TEST_PROFILE_CLI_ARGS",
+                serde_json::to_string(args).unwrap(),
+            )
+            .stdin(Stdio::null());
+            cmd
+        };
+        let mut daemon = IsolatedMaintenanceProcess(
+            command(&["--profile", "scratch", "daemon", "serve", "--stay"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(
+                daemon.0.try_wait().unwrap().is_none(),
+                "daemon exited at startup"
+            );
+            if let Ok(status) = formless_tui::client::request_once_within(
+                &source,
+                super::Request::Status,
+                Duration::from_millis(200),
+            ) {
+                assert_eq!(status["pid"].as_u64(), Some(u64::from(daemon.0.id())));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture daemon never became ready"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let snapshot = || {
+            let files = [&source, &occupied].map(|profile| {
+                (
+                    std::fs::read(profile.config_file()).unwrap(),
+                    std::fs::read(profile.data_dir.join("sentinel")).unwrap(),
+                )
+            });
+            let roots = [&base.data_dir, &base.config_dir].map(|dir| {
+                let mut names: Vec<_> = std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            });
+            (files, roots)
+        };
+        let assert_refusal = |name: &str, reason: &str| {
+            let before = snapshot();
+            let output = command(&[
+                "--profile",
+                "scratch",
+                "profiles",
+                "rename",
+                "scratch",
+                name,
+            ])
+            .output()
+            .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains(reason), "{stderr}");
+            assert_eq!(snapshot(), before, "rename changed profile files or names");
+        };
+
+        assert_refusal("renamed", "cannot rename a running profile");
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "rename stopped the daemon"
+        );
+        super::stop_daemon(&source).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = daemon.0.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "fixture daemon did not exit");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        assert_refusal("WORK", "collides case-insensitively");
+    }
+
+    #[test]
+    #[ignore = "private CLI subprocess with an in-memory credential store"]
+    fn profile_rename_cli_process_fixture() {
+        install_profile_test_keyring();
+        let args: Vec<String> =
+            serde_json::from_str(&std::env::var("FORMLESS_TEST_PROFILE_CLI_ARGS").unwrap())
+                .unwrap();
+        super::exit_cli(super::cli_entry(
+            std::iter::once("formless".to_owned()).chain(args),
+        ));
+    }
+
     fn profile_transfer_cli_assertions(source_name: &str, destination_name: &str, args: &[&str]) {
         let env = super::oauth_credential_env::EnvGuard::isolated();
         install_profile_test_keyring();
