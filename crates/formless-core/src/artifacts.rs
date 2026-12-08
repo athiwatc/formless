@@ -91,13 +91,27 @@ fn inventory(
 /// Apply retention only after the entire inventory is verified. Unknown I/O
 /// is not proof of absence and never commits row/attachment expiry changes.
 pub fn gc(store: &Store, cfg: &ArtifactsCfg) -> Result<Collected> {
-    gc_with_open(store, cfg, crate::artifact_delete::Root::open)
+    gc_with_expired_sessions(store, cfg).map(|(collected, _)| collected)
 }
+pub(crate) fn gc_with_expired_sessions(
+    store: &Store,
+    cfg: &ArtifactsCfg,
+) -> Result<(Collected, Vec<String>)> {
+    gc_with_open_and_expired_sessions(store, cfg, crate::artifact_delete::Root::open)
+}
+#[cfg(test)]
 fn gc_with_open(
     store: &Store,
     cfg: &ArtifactsCfg,
     open: impl FnOnce(&std::path::Path) -> std::io::Result<crate::artifact_delete::Root>,
 ) -> Result<Collected> {
+    gc_with_open_and_expired_sessions(store, cfg, open).map(|(collected, _)| collected)
+}
+fn gc_with_open_and_expired_sessions(
+    store: &Store,
+    cfg: &ArtifactsCfg,
+    open: impl FnOnce(&std::path::Path) -> std::io::Result<crate::artifact_delete::Root>,
+) -> Result<(Collected, Vec<String>)> {
     let Inventory {
         root,
         owned,
@@ -121,11 +135,12 @@ fn gc_with_open(
         }
         doomed.push(id);
     }
-    store.transaction(|st| {
+    let expired_sessions = store.transaction(|st| {
         st.delete_artifact_rows(&doomed)?;
-        st.mark_attachments_expired(&doomed)
+        let (_, sessions) = st.mark_attachments_expired_with_sessions(&doomed)?;
+        Ok(sessions)
     })?;
-    Ok(out)
+    Ok((out, expired_sessions))
 }
 /// An uncertain inventory returns an error, never a zero-byte estimate.
 pub fn gc_preview(store: &Store, cfg: &ArtifactsCfg) -> Result<(usize, u64)> {
@@ -417,6 +432,13 @@ pub fn reconcile(
 
 /// Delete a Session's artifact files and rows (call before the Session).
 pub fn remove_for_session(store: &Store, session_id: &str) -> Result<()> {
+    remove_for_session_with_expired_sessions(store, session_id).map(|_| ())
+}
+
+pub(crate) fn remove_for_session_with_expired_sessions(
+    store: &Store,
+    session_id: &str,
+) -> Result<Vec<String>> {
     let family = store.topic_session_family(session_id)?;
     let survivors = store
         .list_topics()?
@@ -464,7 +486,12 @@ pub fn remove_for_session(store: &Store, session_id: &str) -> Result<()> {
             remove_verified(&root, path)?;
         }
     }
-    store.delete_artifact_rows(&doomed.into_iter().map(|(id, _)| id).collect::<Vec<_>>())
+    let doomed_ids = doomed.into_iter().map(|(id, _)| id).collect::<Vec<_>>();
+    store.transaction(|st| {
+        let (_, expired_sessions) = st.mark_attachments_expired_with_sessions(&doomed_ids)?;
+        st.delete_artifact_rows(&doomed_ids)?;
+        Ok(expired_sessions)
+    })
 }
 
 pub(crate) fn remove_retained_for_topic_purge(store: &Store, family: &[String]) -> Result<()> {
