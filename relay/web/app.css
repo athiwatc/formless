@@ -997,6 +997,7 @@ mark.find { background: var(--accent-soft); color: inherit; border-radius: 0.187
     min-inline-size: 2.75rem;
     min-block-size: 2.75rem;
   }
+  .composer textarea { min-inline-size: max(44px, 2.75rem); min-block-size: max(44px, 2.75rem); }
   :where(a[href]) { display: inline-flex; align-items: center; }
   input[type="checkbox"], input[type="radio"] { inline-size: 2.75rem; block-size: 2.75rem; }
   :where(.hit, .compose-popup li, .modal .picker-list li) { min-inline-size: 2.75rem; min-block-size: 2.75rem; }
