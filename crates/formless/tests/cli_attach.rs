@@ -226,7 +226,7 @@ fn setup(f: &Fixture, url: &str) -> String {
     cfg.security.secure = true;
     cfg.provider.base_url = url.into();
     cfg.provider.model = "private633".into();
-    cfg.provider.api_style = "openai".into();
+    cfg.provider.api_style = "chat".into();
     cfg.provider.tool_mode = "native".into();
     cfg.provider.max_retries = 0;
     cfg.provider.fallback_models.clear();

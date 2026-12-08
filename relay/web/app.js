@@ -9100,12 +9100,15 @@
     let value;
     if (kind === "bool") value = !(current === "on" || current === true);
     else if (kind === "choice") {
+      const options = settingChoiceValues(key, current, choices);
+      const currentIndex = current == null ? -1 : options.findIndex(choice => String(choice) === String(current));
       const select = h("select", { id: "setting-choice" },
-        h("option", { value: "" }, "default"), settingChoiceValues(key, current, choices).map(choice => h("option", { value: choice }, choice)));
-      select.value = current == null ? "" : String(current);
+        h("option", { value: "" }, "default"), options.map((choice, index) =>
+          h("option", { value: String(index + 1) }, choice === "" ? "heuristic only" : choice)));
+      select.value = currentIndex < 0 ? "" : String(currentIndex + 1);
       const body = h("label", null, "Value ", select);
       if (!await ask({ title: "Set " + key, body, ok: "Save" })) return;
-      value = select.value || null;
+      value = select.value === "" ? null : options[Number(select.value) - 1] ?? null;
     } else {
       const initial = current == null ? "" : kind === "json" || kind === "list" ? JSON.stringify(current) : String(current);
       let draft = initial, error = "";

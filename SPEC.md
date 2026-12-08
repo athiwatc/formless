@@ -6694,6 +6694,22 @@ platform APIs leave the feature inactive and do not retry automatically.
   hooks are never settable this way, locally or over the relay. The TUI
   (`/panes`) and the web Settings view (Edit) use `SetSetting`.
 
+- **Configuration value validation:** every file load, `config edit` save gate,
+  and `SetSetting` validates the complete resulting configuration with the same
+  rules. Errors identify the setting, its bad value and the accepted range or
+  choices. Fractions and rates are finite and in `[0, 1]`, except
+  `compaction.trigger_fraction`, which is in `(0, 1]`. Spend limits and each
+  model-price component are finite and nonnegative; `context_tokens` and each
+  `model_context_tokens` value are at least 1; `optimiser.promotion_margin_points`
+  is at most 100; and `tools.default_memory_mb` cannot exceed
+  `tools.max_memory_mb`. Replay bounds are `replay_pool_limit` and
+  `replay_min_holdout` in `2..=512`, `replay_holdout_percent` in `10..=90`,
+  and `replay_significance` in `(0, 0.05]`. String choices are shared by file
+  and setting edits, matched case-insensitively and stored in canonical
+  lowercase; supported regional `tui.language` values keep their original
+  spelling. This includes API style, auth mode, tool search, hook events,
+  and the known naming models (or an empty naming model for heuristic titles).
+
 This table is also the help text clients show. The daemon parses it at
 build time (`config::setting_docs`) and serves `{key: {description,
 default}}` as `GetSettings.docs`, taking defaults from the config types
