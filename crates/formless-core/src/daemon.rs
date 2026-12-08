@@ -3317,15 +3317,12 @@ impl Daemon {
                 Ok(serde_json::to_value(s)?)
             }
             Request::DeleteSession { id } => {
+                let undo = self.config()?.daemon.delete_undo_secs;
                 self.stop_session_work(&id).await?;
                 // Hidden now, gone after the undo window (SPEC §5.1).
                 let existed = self.with_store(|st| st.soft_delete_session(&id))?;
                 if existed {
                     self.broadcast(Event::SessionDeleted { id: id.clone() });
-                    let undo = self
-                        .config()
-                        .map(|c| c.daemon.delete_undo_secs)
-                        .unwrap_or(30);
                     let this = self.clone();
                     let sid = id.clone();
                     tokio::spawn(async move {
@@ -19354,6 +19351,25 @@ impl Daemon {
         self.shutdown.cancel();
     }
 
+    async fn purge_expired_deleted_sessions(&self) -> Result<()> {
+        let undo = self.config()?.daemon.delete_undo_secs;
+        let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(undo as i64)).to_rfc3339();
+        for id in self
+            .with_store(|st| st.sessions_deleted_before(&cutoff))
+            .unwrap_or_default()
+        {
+            if let Err(error) = self.purge_session(&id).await {
+                self.broadcast(Event::Note {
+                    session_id: Some(id.clone()),
+                    text: format!(
+                        "Session cleanup incomplete; artifact records retained: {error:#}"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub async fn serve(self: Arc<Self>) -> Result<()> {
         // Claim the transport before PID publication or any startup loop.
         let listener = self.claim_listener()?;
@@ -19369,23 +19385,8 @@ impl Daemon {
             }
         }
         // Deletes whose undo window passed while the daemon was down.
-        let undo = self
-            .config()
-            .map(|c| c.daemon.delete_undo_secs)
-            .unwrap_or(30);
-        let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(undo as i64)).to_rfc3339();
-        for id in self
-            .with_store(|st| st.sessions_deleted_before(&cutoff))
-            .unwrap_or_default()
-        {
-            if let Err(error) = self.purge_session(&id).await {
-                self.broadcast(Event::Note {
-                    session_id: Some(id.clone()),
-                    text: format!(
-                        "Session cleanup incomplete; artifact records retained: {error:#}"
-                    ),
-                });
-            }
+        if let Err(error) = self.purge_expired_deleted_sessions().await {
+            tracing::warn!("Skipping deleted-session startup cleanup: {error:#}");
         }
         let watcher = {
             let this = self.clone();
@@ -25560,3 +25561,81 @@ mod pending_attachment_inventory_tests;
 #[cfg(test)]
 #[path = "session_selection_daemon_tests.rs"]
 mod session_selection_daemon_tests;
+
+#[cfg(test)]
+mod invalid_config_session_retention_tests {
+    use super::*;
+
+    fn invalidate_context_tokens(paths: &Paths) {
+        let text = std::fs::read_to_string(paths.config_file()).unwrap();
+        let mut config: toml::Value = toml::from_str(&text).unwrap();
+        config["provider"]["context_tokens"] = toml::Value::Integer(0);
+        std::fs::write(paths.config_file(), toml::to_string(&config).unwrap()).unwrap();
+    }
+
+    fn temp_paths(tag: &str) -> (std::path::PathBuf, Paths) {
+        let base = std::env::temp_dir().join(format!("fl-{tag}-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        (base, paths)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_config_skips_startup_purge_of_sessions_with_a_longer_undo_window() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let (base, paths) = temp_paths("invalid-session-retention");
+        let mut config = Config::default();
+        config.daemon.delete_undo_secs = 3600;
+        config.save(&paths).unwrap();
+        let store = Store::open(&paths.db_file()).unwrap();
+        let id = store.create_session(Some("Undoable".into())).unwrap().id;
+        assert!(store.soft_delete_session(&id).unwrap());
+        drop(store);
+
+        let deleted_at = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
+        let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+        db.execute(
+            "UPDATE sessions SET deleted_at=?1 WHERE id=?2",
+            rusqlite::params![deleted_at, id],
+        )
+        .unwrap();
+        drop(db);
+        invalidate_context_tokens(&paths);
+
+        let daemon = Daemon::new(paths.clone()).unwrap();
+        let store = Store::open(&paths.db_file()).unwrap();
+        assert!(daemon.purge_expired_deleted_sessions().await.is_err());
+        assert!(store.session_deleted(&id).unwrap());
+
+        drop(daemon);
+        drop(store);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_config_refuses_delete_without_soft_deleting_the_session() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let (base, paths) = temp_paths("invalid-session-delete");
+        Config::default().save(&paths).unwrap();
+        let store = Store::open(&paths.db_file()).unwrap();
+        let id = store
+            .create_session(Some("Still active".into()))
+            .unwrap()
+            .id;
+        invalidate_context_tokens(&paths);
+
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let error = daemon
+            .handle(Request::DeleteSession { id: id.clone() })
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("provider.context_tokens"),
+            "{error:#}"
+        );
+        assert!(!store.session_deleted(&id).unwrap());
+
+        drop(daemon);
+        drop(store);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
