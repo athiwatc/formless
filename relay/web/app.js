@@ -5267,12 +5267,25 @@
   // later messages arrive. Only an edited message's own body is rebuilt.
   const rendered = new Map();
   const historyRender = { session: undefined, turns: new Map(), live: null, welcome: null, banner: null };
+  function releaseAttachmentObjectUrls(root) {
+    const players = [];
+    if (root.matches && root.matches("[data-attachment-object-url]")) players.push(root);
+    if (root.querySelectorAll) players.push(...root.querySelectorAll("[data-attachment-object-url]"));
+    for (const player of players) {
+      const url = player.getAttribute("data-attachment-object-url");
+      if (url) URL.revokeObjectURL(url);
+      player.removeAttribute("data-attachment-object-url");
+    }
+  }
   function reconcileChildren(parent, wanted) {
     const wantedSet = new Set(wanted);
     let child = parent.firstChild;
     while (child) {
       const next = child.nextSibling;
-      if (!wantedSet.has(child)) child.remove();
+      if (!wantedSet.has(child)) {
+        releaseAttachmentObjectUrls(child);
+        child.remove();
+      }
       child = next;
     }
     let cursor = parent.firstChild;
@@ -5280,7 +5293,12 @@
       if (node === cursor) cursor = cursor.nextSibling;
       else parent.insertBefore(node, cursor);
     }
-    while (cursor) { const next = cursor.nextSibling; cursor.remove(); cursor = next; }
+    while (cursor) {
+      const next = cursor.nextSibling;
+      releaseAttachmentObjectUrls(cursor);
+      cursor.remove();
+      cursor = next;
+    }
   }
   function updateText(node, value) {
     const text = typeof value === "number" ? uiFormat(value) : String(value == null ? "" : value);
@@ -5297,6 +5315,7 @@
     node.currentMessage = m;
     if (changed) {
       const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, index) => detail.open ? [index] : []);
+      releaseAttachmentObjectUrls(node);
       node.replaceChildren();
       build(node);
       const details = node.querySelectorAll("details");
@@ -5527,7 +5546,12 @@
         }
       }
       for (const [key, entry] of historyRender.turns) {
-        if (!active.has(key)) { entry.el.remove(); historyRender.turns.delete(key); continue; }
+        if (!active.has(key)) {
+          releaseAttachmentObjectUrls(entry.el);
+          entry.el.remove();
+          historyRender.turns.delete(key);
+          continue;
+        }
         const answerHere = lastAnswer && entry.items.includes(rendered.get(lastAnswer.id)) && !isRunning()
           && !(S.topicsAvailable && currentTopicAttempt());
         if (answerHere) {
@@ -12859,15 +12883,77 @@
     await refreshAttachmentInventory(sid, storageScope);
     return incoming.filter(file => failed.has(file));
   }
-  /** A sent message's attachments by name; one retention removed says
-   * so instead of vanishing (#858). */
+  const ATTACHMENT_CHUNK_BYTES = 256 * 1024;
+  const MAX_HISTORY_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+  async function attachmentBlob(sessionId, attachment) {
+    if (!sessionId || !attachment.id) throw new Error("attachment is not available in this Session");
+    const pieces = [];
+    let offset = 0, total = null;
+    for (;;) {
+      const page = await request({ type: "get_attachment", session_id: sessionId,
+        id: attachment.id, offset, length: ATTACHMENT_CHUNK_BYTES });
+      if (page.id !== attachment.id || page.offset !== offset || !Number.isSafeInteger(page.total_bytes) || page.total_bytes < 0 || page.total_bytes > MAX_HISTORY_ATTACHMENT_BYTES) {
+        throw new Error("the daemon returned an invalid attachment range");
+      }
+      if (total !== null && total !== page.total_bytes) throw new Error("the attachment changed while downloading");
+      total = page.total_bytes;
+      const binary = atob(page.data_b64 || "");
+      if (binary.length > ATTACHMENT_CHUNK_BYTES || offset + binary.length > total || (offset < total && !binary.length)) {
+        throw new Error("the daemon returned an incomplete attachment range");
+      }
+      const piece = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) piece[i] = binary.charCodeAt(i);
+      pieces.push(piece);
+      offset += piece.length;
+      if (offset === total) break;
+    }
+    return new Blob(pieces, { type: attachment.mime || "application/octet-stream" });
+  }
+  /** A sent message's attachments by name, size, and available actions. */
   function attachmentTags(m) {
     let atts = [];
     try { atts = JSON.parse(m.meta || "{}").attachments || []; } catch (_) {}
-    if (!atts.length) return [];
-    return [h("div", { class: "muted sent-from" }, ...atts.map((a) => h("span", { class: "tag attach-chip" },
-      h("span", { class: "attach-icon" }, a.reference ? "↗" : (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
-      h("span", { class: "attach-name" }, a.name || "attachment", a.expired ? " · expired" : "", attachmentReadWarning(a) ? " · ⚠ name and size only" : ""))))];
+    if (!Array.isArray(atts) || !atts.length) return [];
+    const sessionId = m.session_id || S.current;
+    return [h("div", { class: "attachment-history" }, ...atts.map((value) => {
+      const a = value && typeof value === "object" ? value : {};
+      const mime = typeof a.mime === "string" && a.mime ? a.mime : "unknown type";
+      const size = Number.isSafeInteger(a.bytes) && a.bytes >= 0 ? humanBytes(a.bytes) : "size unknown";
+      const warning = attachmentReadWarning(a);
+      const row = h("div", { class: "attachment-history-row" },
+        h("span", { class: "attach-icon", "aria-hidden": "true" }, a.reference ? "↗" : mime.startsWith("image/") ? "🖼" : "📎"),
+        h("span", { class: "attach-name" }, a.name || "attachment"),
+        h("span", { class: "muted attachment-meta" }, mime + " · " + size),
+        a.expired ? h("span", { class: "muted" }, "expired") : null,
+        warning ? h("span", { class: "muted", title: warning }, "⚠ Agent sees name and size only") : null,
+        a.reference ? h("span", { class: "muted" }, "referenced file · not stored") : null,
+        a.imported ? h("span", { class: "muted" }, "imported · not stored") : null);
+      if (a.expired || a.reference || a.imported || !a.id) return row;
+      const save = async (button) => {
+        button.disabled = true;
+        try { downloadBlob(a.name || "attachment", await attachmentBlob(sessionId, a)); }
+        catch (error) { note("Could not download attachment: " + error.message, true); }
+        finally { button.disabled = false; }
+      };
+      const download = h("button", { class: "btn ghost small", type: "button", onclick: (event) => { event.stopPropagation(); return save(event.currentTarget); } }, "Download");
+      row.append(download);
+      if (mime.startsWith("audio/") || mime.startsWith("video/")) {
+        const media = mime.startsWith("audio/") ? "audio" : "video";
+        row.append(h("button", { class: "btn ghost small", type: "button", onclick: async (event) => {
+          const button = event.currentTarget;
+          button.disabled = true;
+          try {
+            const blob = await attachmentBlob(sessionId, a);
+            if (row.isConnected === false) return;
+            const url = URL.createObjectURL(blob);
+            row.append(h(media, { class: "attachment-player", controls: true, preload: "metadata", src: url,
+              "data-attachment-object-url": url, "aria-label": a.name || "attachment" }));
+            button.remove();
+          } catch (error) { note("Could not load attachment: " + error.message, true); button.disabled = false; }
+        } }, media === "audio" ? "Play audio" : "Play video"));
+      }
+      return row;
+    }))];
   }
   /** The current Session's pending attachments, each removable (×). */
   function renderChips() {

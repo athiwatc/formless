@@ -1401,9 +1401,12 @@ pasting paths.
   including after restart or pricing changes. Provider-reported USD wins;
   reported and estimated rows remain separate cost bases before aggregation.
 - **Retention.** Attachments are artifacts, so `artifacts.*` retention
-  removes them too. A removed one is marked expired where it was sent:
-  clients show "name · expired" and the model's history says it is no
-  longer available instead of pointing at `read_artifact`.
+  removes them too. A removed one is marked expired in every surviving
+  message that references it, including fork copies: clients show
+  "name · expired" and the model's history says it is no longer available
+  instead of pointing at `read_artifact`. A client already viewing an
+  affected surviving Session is notified to refresh its history, so it shows
+  the expired state without reopening the Session.
 
 - **Clients:** in the TUI, files wait in the input as chips
   (`[image 1 · 240 KB]`) until the message is sent, then upload before
@@ -1634,6 +1637,30 @@ pasting paths.
   `provider.vision`, or a guess from the model name when unset. This works on
   Chat Completions with native tool calling; elsewhere the reference line
   alone is sent.
+
+- **History, opening, and export.** Every sent attachment remains named in
+  the user message's metadata. Web and TUI history list each attachment's
+  name, type, size, and availability, regardless of file type or terminal
+  image support. Markdown and HTML exports include a line for each attachment
+  and mark expired files. Web audio/video rows use native players; other files
+  download for the browser's normal opener. In the TUI, `o` opens the focused
+  attachment and `/open NAME` selects a message attachment by its exact name
+  (including spaces); `/open ID-prefix` also selects one. Multiple matching
+  attachments are reported as ambiguous. Opening writes to a private temporary
+  file and invokes the OS handler; the TUI removes those copies on normal exit.
+  `/open` without a selector and unmatched selectors retain stored Tool
+  artifact behavior.
+- **Attachment reads.** The wire request
+  `{"type":"get_attachment","session_id":"…","id":"…","offset":0,"length":262144}`
+  (`offset` and `length` may be omitted for the first page) returns
+  `{id, offset, total_bytes, data_b64}`: a bounded base64 byte range, never a
+  filesystem path. The daemon
+  requires the requested Session to reference the live attachment (including
+  verified fork ancestry) and reads only a regular file beneath the profile's
+  artifact directory through rooted no-follow access. Missing, expired,
+  unreferenced, changed-size, outside-root, and symbolic-link paths are denied.
+  Transfers are capped at 20 MiB and delivered in ranges no larger than
+  256 KiB; the clients assemble these ranges locally.
 
 ### 5.7 What a Run changed
 
@@ -4101,6 +4128,11 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
   - Web: the result gets an "Open full output" button that opens a viewer
     with "Load more" and Download, which fetches the rest and saves it as
     a file.
+- **Opening an attachment:** unlike `GetArtifact`'s text slices,
+  `GetAttachment {session_id, id, offset?, length?}` serves binary ranges only
+  to a Session authorized by its message reference and artifact lineage.
+  Responses contain base64 bytes, never a host path; each read is rooted under
+  the artifact directory and rejects symbolic links and non-regular files.
 
 ### 9.7 Scheduled jobs
 
@@ -4439,6 +4471,12 @@ run_tool = "network_policy"     # a registry Tool, or…
   When thumbnails move, the screen is redrawn first so none linger. Other
   terminals, tmux, and `tui.inline_images = "off"` keep just the
   reference line.
+- **Attachment history (TUI).** Every sent attachment has a history row with
+  its name, type, byte size, and expired/reference/imported state, even when
+  the terminal cannot display images. A short ID prefix is shown so files
+  with the same name remain selectable. Focus a user message and press `o`
+  to open its single attachment; use `/open NAME` or `/open ID-prefix` to
+  select one when the message has multiple attachments.
 - **Mermaid diagrams (TUI).** Flowcharts, state, sequence and pie
   diagrams are drawn in the chat; anything the renderer can't draw
   faithfully shows its source instead of a wrong picture: other diagram
