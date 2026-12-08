@@ -7570,13 +7570,15 @@ file identity, operation and expiry is flushed before creating a retained link o
 moving a created file into the store. An incomplete intent never authorizes
 recreating a file with guessed security metadata. Existing file objects keep
 their exact security descriptors; no security-descriptor setter or privilege
-change is used. Original authorized readers keep their original rights to the
-retained payload: neither its locator nor the payload is claimed secret or
+change is used. New manifests bind the available kernel security descriptor read
+through the exact file handle, independent of the link's reported ACL inheritance.
+Original authorized readers keep their original rights to the retained payload:
+neither its locator nor the payload is claimed secret or
 owner-only. New manifest JSON and its directory have explicit owner-only ACLs.
 Retained hard links share later content writes, so the separate immutable bytes,
 not the retained object's current contents, define the before-image.
 
-Store namespace creation/open/link/rename is relative to pinned directory
+Store namespace creation/open/link/unlink is relative to pinned directory
 handles. Cross-volume, unknown identity/security, untracked aliases, unsupported
 filesystems or uncertain I/O refuse mutations. Every native hard link waived by
 review is accounted for by a verified store manifest and exact object identity;
@@ -7594,11 +7596,17 @@ charges the actual observed size without reading an oversized body; admission
 refuses excess use. Cleanup can reclaim an inactive verified retained alias as
 soon as it becomes oversized, without waiting seven days or touching its public
 name. Active Run/review leases still protect their owned objects.
-Receipts publish after a private staging file has been flushed. Recovery can
-remove verified private staging files and legacy truncated receipts with
-absent objects. Other corrupt token entries remain charged to the store for
-manual recovery. Affected tokens cannot authorize review or deletion, and
-verified tokens can still expire. Unknown filenames fail closed.
+Receipts publish by linking a flushed private staging file without replacement,
+then unlinking just the staging name. A created-file move first acquires a
+no-replace retained link and publishes a separate proof bound to the versioned
+intent before unlinking the exact public name. If acquisition is uncertain or
+its proof is missing, an object at the retained name does not authorize adoption,
+deletion, or retry, even if its identity matches. Legacy move objects without
+such proof remain for manual recovery. Recovery can remove verified private
+staging files and legacy truncated receipts with absent objects. Other corrupt
+token entries remain charged to the store for manual recovery. Affected tokens
+cannot authorize review or deletion, and verified tokens can still expire.
+Unknown filenames fail closed.
 Already-deleted legacy files without a captured original object remain read-only.
 
 
