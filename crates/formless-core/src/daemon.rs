@@ -5843,6 +5843,8 @@ impl Daemon {
             Request::ImportMcpCandidate {
                 candidate_id,
                 skip_secrets,
+                allow_unresolved,
+                replace,
             } => {
                 let candidate = self
                     .mcp_import_candidates
@@ -5851,20 +5853,25 @@ impl Daemon {
                     .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(600))
                     .map(|(_, c)| c.clone())
                     .context("candidate expired; list and review imports again")?;
-                let current = crate::mcp_catalog::candidates(&[(
-                    candidate.source.clone(),
-                    candidate.file.clone(),
-                )])
+                let mut current = crate::mcp_catalog::candidates(
+                    &[(candidate.source.clone(), candidate.file.clone())],
+                    candidate.workspace_folder.as_deref(),
+                )
+                .candidates
                 .into_iter()
                 .find(|c| c.original_name == candidate.original_name)
                 .context("candidate no longer exists; review imports again")?;
+                current.name = candidate.name.clone();
                 if current != candidate {
                     bail!("candidate changed; list and review imports again");
                 }
-                let name = current.name.clone();
-                if self.config()?.mcp.servers.contains_key(&name) {
-                    bail!("server already configured");
+                if !current.unresolved.is_empty() && !allow_unresolved {
+                    bail!(
+                        "unresolved placeholders require explicit confirmation: {}",
+                        current.unresolved.join(", ")
+                    );
                 }
+                let name = current.name.clone();
                 let mut server = current.server;
                 let value_keys = json!({"env":server.env.keys().collect::<Vec<_>>(), "headers":server.headers.keys().collect::<Vec<_>>()});
                 if skip_secrets {
@@ -5876,7 +5883,9 @@ impl Daemon {
                 }
                 server.disabled = true;
                 server.trusted = false;
-                let mut out = self.add_mcp_server(&name, server, "user").await?;
+                let mut out = self
+                    .add_mcp_server_with_replace(&name, server, "user", replace)
+                    .await?;
                 out["disabled"] = json!(true);
                 out["trusted"] = json!(false);
                 out["secret_keys"] = value_keys;
@@ -5934,7 +5943,10 @@ impl Daemon {
                 out["needs_login"] = json!(!entry.url.is_empty());
                 Ok(out)
             }
-            Request::McpImportCandidates { cwd } => {
+            Request::McpImportCandidates {
+                cwd,
+                include_errors,
+            } => {
                 let cfg = self.config()?;
                 let home = directories::BaseDirs::new()
                     .map(|b| b.home_dir().to_path_buf())
@@ -5946,7 +5958,9 @@ impl Daemon {
                 if references.len() > 1024 {
                     references.clear();
                 }
-                let list: Vec<Value> = crate::mcp_catalog::candidates(&files)
+                let scan = crate::mcp_catalog::candidates(&files, project.as_deref());
+                let list: Vec<Value> = scan
+                    .candidates
                     .iter()
                     .map(|c| {
                         let mut v = c.to_json();
@@ -5957,7 +5971,20 @@ impl Daemon {
                         v
                     })
                     .collect();
-                Ok(json!(list))
+                let errors = scan
+                    .errors
+                    .iter()
+                    .map(|error| json!({"source": error.source, "message": error.message}))
+                    .collect::<Vec<_>>();
+                if include_errors {
+                    Ok(json!({
+                        "safe_import": true,
+                        "candidates": list,
+                        "errors": errors
+                    }))
+                } else {
+                    Ok(json!(list))
+                }
             }
             Request::ListSubagents { session_id } => Ok(serde_json::to_value(
                 self.with_reader(|st| st.list_subagents(&session_id))?,
@@ -18608,6 +18635,17 @@ impl Daemon {
         server: crate::config::McpServerCfg,
         actor: &str,
     ) -> Result<Value> {
+        self.add_mcp_server_with_replace(name, server, actor, true)
+            .await
+    }
+
+    async fn add_mcp_server_with_replace(
+        &self,
+        name: &str,
+        server: crate::config::McpServerCfg,
+        actor: &str,
+        replace: bool,
+    ) -> Result<Value> {
         if name.is_empty()
             || name.contains("__")
             || !name
@@ -18619,6 +18657,10 @@ impl Daemon {
             ));
         }
         let cfg = self.with_config_edit(|cfg| {
+            if !replace && cfg.mcp.servers.contains_key(name) {
+                bail!("server already configured");
+            }
+            self.with_store(|st| st.revoke_mcp_server(name))?;
             cfg.mcp.servers.insert(name.to_string(), server);
             Ok(true)
         })?;
@@ -18634,11 +18676,13 @@ impl Daemon {
     /// Remove an MCP server; its tools are retired (metrics kept).
     pub(crate) async fn remove_mcp_server(&self, name: &str, actor: &str) -> Result<Value> {
         self.with_config_edit(|cfg| {
-            if cfg.mcp.servers.remove(name).is_none() {
+            if !cfg.mcp.servers.contains_key(name) {
                 return Err(anyhow::Error::new(RequestFailure::not_found(format!(
                     "no MCP server '{name}'"
                 ))));
             }
+            self.with_store(|st| st.revoke_mcp_server(name))?;
+            cfg.mcp.servers.remove(name);
             Ok(true)
         })?;
         self.mcp.stop(name).await;
@@ -18843,6 +18887,9 @@ impl Daemon {
     /// (without the tools the user turned off).
     pub(crate) async fn sync_mcp_server(&self, cfg: &Config, name: &str) -> Result<usize> {
         if cfg.mcp.servers.get(name).is_none_or(|s| s.disabled) {
+            self.mcp.stop(name).await;
+            self.mcp.set_error(name, None);
+            self.with_store(|st| crate::mcp::retire_registry_tools_for_server(st, name))?;
             return Ok(0);
         }
         let result: Result<usize> = async {
