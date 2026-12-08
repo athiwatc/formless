@@ -36,6 +36,10 @@ async fn local_web_ui_serves_its_shell_only_for_allowed_hosts() {
         .to_str()
         .unwrap()
         .contains("default-src 'none'"));
+    assert!(page.headers()["content-security-policy"]
+        .to_str()
+        .unwrap()
+        .contains("media-src blob:"));
     assert!(page.text().await.unwrap().contains("formless-local"));
     // The installable shell: manifest, service worker and icons.
     for (path, kind) in [
