@@ -2508,6 +2508,13 @@ pub struct DescriptionReview {
     pub created_at: String,
 }
 
+/// Why a bundled Skill file was flagged during executable-content review.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillScriptFlag {
+    pub path: String,
+    pub reasons: Vec<String>,
+}
+
 /// An installed skill (SPEC §7.10).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SkillInfo {
@@ -2523,8 +2530,14 @@ pub struct SkillInfo {
     pub source: String,
     /// "user", "import" or "auto".
     pub author: String,
-    /// Bundles scripts (which never run on the host).
+    /// Contains files flagged as executable or script-like (never run on the host).
     pub has_scripts: bool,
+    /// Bundled files flagged as executable or script-like, with the reason.
+    #[serde(default)]
+    pub script_flags: Vec<SkillScriptFlag>,
+    /// Why executable-content classification could not be completed.
+    #[serde(default)]
+    pub script_classification_error: Option<String>,
     pub retired: bool,
     /// Times a Session loaded it.
     pub loads: i64,
