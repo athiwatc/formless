@@ -6138,8 +6138,8 @@ impl Store {
         // Look-up and insert under one write lock: two connections (the
         // daemon and a CLI import) creating one name must serialise into
         // versions of one Tool, not race on the unique name (SPEC §16).
-        if !self.conn.is_autocommit() {
-            return self.create_tool_version_locked(
+        let create = |store: &Self| {
+            store.create_tool_version_locked(
                 name,
                 description,
                 input_schema,
@@ -6149,27 +6149,14 @@ impl Store {
                 memory_mb,
                 author,
                 policy,
-            );
+            )
+        };
+        if self.conn.is_autocommit() {
+            // The guard rolls back even if SQLite rejects COMMIT.
+            self.transaction(create)
+        } else {
+            create(self)
         }
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let out = self.create_tool_version_locked(
-            name,
-            description,
-            input_schema,
-            output_schema,
-            code,
-            caps,
-            memory_mb,
-            author,
-            policy,
-        );
-        match &out {
-            Ok(_) => self.conn.execute_batch("COMMIT")?,
-            Err(_) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-            }
-        }
-        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -8418,6 +8405,14 @@ impl Store {
         self.ex(
             "INSERT OR REPLACE INTO mcp_server_grants(server, approved_at) VALUES(?1, ?2)",
             params![server, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_mcp_server(&self, server: &str) -> Result<()> {
+        self.ex(
+            "DELETE FROM mcp_server_grants WHERE server=?1",
+            params![server],
         )?;
         Ok(())
     }

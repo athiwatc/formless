@@ -1903,7 +1903,10 @@ test('import dialog discloses plaintext storage and sends only a reference plus 
       h: (tag, attrs, ...kids) => Object.assign(node(tag, attrs, ...kids), tag === 'input' ? { checked: !!attrs.checked } : {}),
       modal: (_, body) => { table = body; }, refreshSettings() {},
       act: async req => {
-        if (req.type === 'mcp_import_candidates') return [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'db-command', env: ['K'], headers: ['Authorization'], missing_env: [] }];
+        if (req.type === 'mcp_import_candidates') {
+          assert.equal(req.include_errors, true);
+          return { safe_import: true, candidates: [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'db-command', env: ['K'], headers: ['Authorization'], unresolved: [], exists: false }], errors: [] };
+        }
         imported = req; return { added: 'db', disabled: true };
       },
       ask: async opts => {
@@ -1915,7 +1918,55 @@ test('import dialog discloses plaintext storage and sends only a reference plus 
     await all(table).find(n => n.tag === 'button').attrs.onclick({ target: { replaceWith() {} } });
     assert.equal(imported.type, 'import_mcp_candidate'); assert.equal(imported.candidate_id, 'opaque');
     assert.equal(imported.skip_secrets, skipSecrets); assert.equal(imported.server, undefined);
+    assert.equal(imported.allow_unresolved, false); assert.equal(imported.replace, false);
   }
+});
+
+test('import dialog lists legacy candidate arrays but blocks unsafe imports', async () => {
+  let table, imported;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; }, refreshSettings() {},
+    act: async req => {
+      if (req.type === 'mcp_import_candidates') {
+        assert.equal(req.include_errors, true);
+        return [{ candidate_id: 'legacy', name: 'db', source: 'Cursor', target: 'db-command', env: [], headers: [], missing_env: ['env.KEY'] }];
+      }
+      imported = req; return { added: 'db', disabled: true };
+    },
+    ask: async () => assert.fail('legacy daemon must not be asked to import unsafely'),
+  });
+  await c.showMcpImport();
+  assert.match(plainText(table), /Unresolved placeholders .*env[.]KEY/);
+  assert.match(plainText(table), /Safe MCP import support is unavailable/);
+  assert.equal(all(table).some(n => n.tag === 'button'), false);
+  assert.equal(imported, undefined);
+});
+
+test('import dialog reports source errors and requires explicit confirmation for unresolved placeholders', async () => {
+  let table, imported;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; }, refreshSettings() {},
+    act: async req => {
+      if (req.type === 'mcp_import_candidates') return {
+        safe_import: true,
+        candidates: [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'db-command', env: [], headers: [], unresolved: ['args[0]'], exists: false }],
+        errors: [{ source: 'VS Code', message: 'could not parse fixture.json' }],
+      };
+      imported = req; return { added: 'db', disabled: true };
+    },
+    ask: async opts => {
+      assert.match(opts.text, /Unresolved placeholders: args\[0\]/);
+      assert.match(plainText(table), /VS Code: could not parse fixture.json/);
+      assert.match(plainText(table), /Unresolved placeholders/);
+      return true;
+    },
+  });
+  await c.showMcpImport();
+  await all(table).find(n => n.tag === 'button').attrs.onclick({ target: { replaceWith() {} } });
+  assert.equal(imported.allow_unresolved, true);
+  assert.equal(imported.replace, false);
 });
 
 test('persisted assistant stop reasons render explanatory notes when Session is reopened', () => {
