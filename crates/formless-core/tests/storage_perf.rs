@@ -693,6 +693,56 @@ fn current_tools_skip_tools_with_a_missing_current_version() {
 }
 
 #[test]
+fn failed_tool_commit_rolls_back_and_releases_the_writer() {
+    let db = temp_db("tool-commit-rollback");
+    let store = Store::open(&db).unwrap();
+    let second_writer = Connection::open(&db).unwrap();
+    second_writer
+        .execute_batch(
+            "PRAGMA busy_timeout=0;
+             CREATE TABLE tool_commit_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE tool_commit_child(
+                 parent_id INTEGER REFERENCES tool_commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER fail_tool_commit AFTER INSERT ON tool_versions
+             BEGIN INSERT INTO tool_commit_child VALUES(1); END;",
+        )
+        .unwrap();
+
+    let name = "tool_commit_rollback_fixture";
+    let error = store
+        .create_tool_version(
+            name,
+            "commit error fixture",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){}",
+            &formless_runtime::Capabilities::default(),
+            64,
+            "test",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("FOREIGN KEY constraint failed"));
+
+    // Check both properties while the original writer connection is still open.
+    let leftover = store
+        .list_tools(false)
+        .unwrap()
+        .iter()
+        .any(|tool| tool.name == name);
+    let second_write = second_writer.execute_batch("BEGIN IMMEDIATE; COMMIT;");
+
+    drop(second_writer);
+    drop(store);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+
+    assert!(
+        !leftover && second_write.is_ok(),
+        "failed COMMIT left a partial Tool: {leftover}; second writer: {second_write:?}"
+    );
+}
+
+#[test]
 fn windowed_successes_ignores_retired_and_attention_tools() {
     let db = temp_db("windowed-eligible-tools");
     let store = Store::open(&db).unwrap();
