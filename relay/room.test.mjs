@@ -18,6 +18,7 @@ try{
  await f.room.webSocketMessage(d2,JSON.stringify({relay:'disconnect',cid:b3.att.cid,code:4002}));await f.room.webSocketMessage(d2,JSON.stringify({relay:'disconnect',cid:b4.att.cid,code:4001}));
  assert.equal(b3.closed.code,4002);assert.equal(b4.closed.code,4001);
  assert.match(SECURITY_HEADERS['content-security-policy'],/connect-src 'self';/);
+ assert.match(SECURITY_HEADERS['content-security-policy'],/media-src blob:;/);
  assert.match(SECURITY_HEADERS['content-security-policy'],/img-src 'self' data: blob:;/);
  console.log('room ok');
 }finally{f.close();}
@@ -28,6 +29,7 @@ function assertFrontendHeaders(response, https = true) {
   assert.equal(response.headers.get('cross-origin-opener-policy'), 'same-origin');
   assert.equal(response.headers.get('x-content-type-options'), 'nosniff');
   assert.match(response.headers.get('content-security-policy'), /connect-src 'self';/);
+  assert.match(response.headers.get('content-security-policy'), /media-src blob:;/);
 }
 
 const healthResponse = await worker.fetch(new Request('https://relay.test/health'), {VAPID_PUBLIC_KEY: 'x', VAPID_PRIVATE_JWK: '{bad'});

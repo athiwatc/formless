@@ -401,6 +401,7 @@ enum Pending {
     UpdateModule,
     ListSessions,
     GetSession,
+    GetSessionMetadataOnly,
     TopicCapability {
         epoch: u64,
     },
@@ -509,6 +510,14 @@ enum Pending {
     GapInvocations,
     ListInvocations,
     GetArtifact,
+    GetAttachment {
+        session_id: String,
+        id: String,
+        name: String,
+        offset: usize,
+        total_bytes: Option<usize>,
+        data: Vec<u8>,
+    },
     GenerateProposal,
     ListProviders,
     ListModels,
@@ -2155,6 +2164,7 @@ struct App {
     /// Files and pasted images for the next message, shown as chips in
     /// the input and uploaded when it is sent (SPEC §5.6).
     attachments: Vec<(String, Vec<u8>)>,
+    attachment_temp_dir: Option<std::path::PathBuf>,
     /// Local prompt-template cache, bound to this Session's working directory.
     user_commands: std::cell::RefCell<user_commands_ui::State>,
     /// The `/` palette's selected row.
@@ -2383,6 +2393,14 @@ struct App {
     stream_cache: std::cell::RefCell<Option<(StreamKey, markdown::Rendered)>>,
 }
 
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(dir) = self.attachment_temp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 impl App {
     /// Markdown for a settled message, rendered once per message and width
     /// (assistant messages never change; reloads clear the cache).
@@ -2576,6 +2594,7 @@ impl App {
             import_description_preview: None,
             import_description_requested: None,
             attachments: Vec::new(),
+            attachment_temp_dir: None,
             user_commands: Default::default(),
             palette_sel: 0,
             palette_hidden: None,
@@ -3322,7 +3341,9 @@ impl App {
     fn send_request(&mut self, kind: Pending, req: Request) {
         if let Some(c) = &self.client {
             let state_read = match &req {
-                Request::GetSession { id } if matches!(kind, Pending::GetSession) => {
+                Request::GetSession { id }
+                    if matches!(&kind, Pending::GetSession | Pending::GetSessionMetadataOnly) =>
+                {
                     Some((id.clone(), self.run_state_revision))
                 }
                 _ => None,
@@ -4812,6 +4833,103 @@ impl App {
                                 styled: Vec::new(),
                             });
                         }
+                        Pending::GetAttachment {
+                            session_id,
+                            id,
+                            name,
+                            offset,
+                            total_bytes,
+                            mut data,
+                        } => {
+                            use base64::Engine;
+                            let returned_offset = result["offset"]
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok());
+                            let total = result["total_bytes"]
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok());
+                            let chunk = result["data_b64"].as_str().and_then(|encoded| {
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(encoded)
+                                    .ok()
+                            });
+                            let Some(chunk) = chunk.filter(|_| {
+                                returned_offset == Some(offset)
+                                    && result["id"] == id
+                                    && total.is_some_and(|size| {
+                                        size <= formless_core::daemon::MAX_ATTACHMENT_BYTES
+                                    })
+                            }) else {
+                                self.notes.push(
+                                    "could not read attachment: invalid daemon response".into(),
+                                );
+                                continue;
+                            };
+                            let total = total.unwrap();
+                            if total_bytes.is_some_and(|previous| previous != total)
+                                || data
+                                    .len()
+                                    .checked_add(chunk.len())
+                                    .is_none_or(|end| end > total)
+                                || chunk.len() > 256 * 1024
+                                || (offset < total && chunk.is_empty())
+                            {
+                                self.notes.push(
+                                    "could not read attachment: invalid attachment range".into(),
+                                );
+                                continue;
+                            }
+                            data.extend_from_slice(&chunk);
+                            if data.len() < total {
+                                let next = data.len();
+                                self.request(
+                                    Pending::GetAttachment {
+                                        session_id: session_id.clone(),
+                                        id: id.clone(),
+                                        name: name.clone(),
+                                        offset: next,
+                                        total_bytes: Some(total),
+                                        data,
+                                    },
+                                    Request::GetAttachment {
+                                        session_id,
+                                        id,
+                                        offset: Some(next),
+                                        length: Some(256 * 1024),
+                                    },
+                                );
+                            } else {
+                                let saved = if let Some(dir) = self.attachment_temp_dir.as_deref() {
+                                    write_attachment_file(dir, &name, &data)
+                                } else {
+                                    create_attachment_temp_dir().and_then(|dir| {
+                                        self.attachment_temp_dir = Some(dir);
+                                        write_attachment_file(
+                                            self.attachment_temp_dir.as_deref().unwrap(),
+                                            &name,
+                                            &data,
+                                        )
+                                    })
+                                };
+                                match saved {
+                                    Ok(path) => match links::open_external(&path.to_string_lossy())
+                                    {
+                                        Ok(()) => {
+                                            self.notes.push(format!("opened attachment: {name}"))
+                                        }
+                                        Err(error) => {
+                                            let _ = std::fs::remove_file(path);
+                                            self.notes.push(format!(
+                                                "could not open attachment: {error}"
+                                            ));
+                                        }
+                                    },
+                                    Err(error) => self
+                                        .notes
+                                        .push(format!("could not save attachment: {error}")),
+                                }
+                            }
+                        }
                         Pending::GapUsage { session_id } => {
                             if let Ok(usage) = serde_json::from_value::<formless_protocol::UsageInfo>(
                                 result["last_run"].clone(),
@@ -5876,7 +5994,9 @@ impl App {
                                 Err(e) => self.notes.push(format!("export failed: {e}")),
                             }
                         }
-                        Pending::GetSession => {
+                        kind @ (Pending::GetSession | Pending::GetSessionMetadataOnly) => {
+                            let preserve_chat_position =
+                                matches!(&kind, Pending::GetSessionMetadataOnly);
                             if state_read.as_ref().is_some_and(|(session, _)| {
                                 self.current.as_deref() != Some(session.as_str())
                             }) {
@@ -5919,7 +6039,9 @@ impl App {
                                         });
                                     }
                                     let search_jump = self.search_jump.take();
-                                    self.follow_chat_bottom();
+                                    if !preserve_chat_position {
+                                        self.follow_chat_bottom();
+                                    }
                                     self.search_jump = search_jump;
                                     self.loaded_search_jump(id);
                                 }
@@ -7791,9 +7913,17 @@ impl App {
                 }
                 self.restore_session_selection(selected.as_deref());
             }
-            Event::MessagesEdited { session_id, .. } => {
+            Event::MessagesEdited {
+                session_id,
+                metadata_only,
+            } => {
                 if self.current.as_deref() == Some(&session_id) {
-                    self.request(Pending::GetSession, Request::GetSession { id: session_id });
+                    let pending = if metadata_only == Some(true) {
+                        Pending::GetSessionMetadataOnly
+                    } else {
+                        Pending::GetSession
+                    };
+                    self.request(pending, Request::GetSession { id: session_id });
                 }
             }
             Event::SessionDeleted { id } => {
@@ -13043,6 +13173,21 @@ impl App {
                     );
                 }
             }
+            KeyCode::Char('o') => {
+                let Some(m) = self.focused_user_message().cloned() else {
+                    self.notes
+                        .push("o opens an attachment on your own messages".into());
+                    return true;
+                };
+                let attachments = message_attachment_metadata(&m);
+                if attachments.len() != 1 {
+                    self.notes.push(
+                        "use /open <attachment name or ID prefix> when a message has multiple attachments".into(),
+                    );
+                } else {
+                    self.open_attachment(&m.session_id, &attachments[0]);
+                }
+            }
             KeyCode::Char(c @ ('c' | 'C')) => {
                 if let Some((text, what)) = self.focused_text(c == 'C') {
                     let what = if c == 'C' {
@@ -16394,52 +16539,66 @@ struct AttachmentFileState {
 }
 
 struct MessageAttachment {
-    name: Option<String>,
-    mime: Option<String>,
+    name: String,
+    mime: String,
+    id: Option<String>,
+    bytes: Option<u64>,
     path: Option<String>,
     reference: bool,
+    imported: bool,
     expired: bool,
-    exists: bool,
-    is_file: bool,
+    file: Option<AttachmentFileState>,
+}
+
+fn message_attachment_metadata(m: &MessageInfo) -> Vec<serde_json::Value> {
+    m.meta
+        .as_deref()
+        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
+        .and_then(|meta| meta["attachments"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+fn attachment_file_state(
+    attachment: &serde_json::Value,
+    image_proto: Option<images::Protocol>,
+) -> Option<AttachmentFileState> {
+    if attachment["imported"] == true
+        || attachment["expired"] == true
+        || (attachment["reference"] == true
+            && (image_proto.is_none()
+                || !attachment["mime"]
+                    .as_str()
+                    .is_some_and(formless_core::daemon::is_raster_image)))
+    {
+        return None;
+    }
+    let path = attachment["path"].as_str()?;
+    let file = std::fs::metadata(path).ok();
+    Some(AttachmentFileState {
+        exists: file.is_some(),
+        is_file: file.as_ref().is_some_and(|metadata| metadata.is_file()),
+    })
 }
 
 fn message_attachments(
     m: &MessageInfo,
     image_proto: Option<images::Protocol>,
 ) -> Vec<MessageAttachment> {
-    let Some(meta) = m
-        .meta
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-    else {
-        return Vec::new();
-    };
-    meta["attachments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .map(|attachment| {
-            let reference = attachment["reference"] == true;
-            let mime = attachment["mime"].as_str().map(str::to_string);
-            let path = attachment["path"].as_str().map(str::to_string);
-            let check_path = !reference
-                || (image_proto.is_some()
-                    && mime
-                        .as_deref()
-                        .is_some_and(formless_core::daemon::is_raster_image));
-            let file = check_path
-                .then_some(path.as_deref())
-                .flatten()
-                .and_then(|path| std::fs::metadata(path).ok());
-            MessageAttachment {
-                name: attachment["name"].as_str().map(str::to_string),
-                mime,
-                path,
-                reference,
-                expired: attachment["expired"] == true,
-                exists: file.is_some(),
-                is_file: file.as_ref().is_some_and(|metadata| metadata.is_file()),
-            }
+    message_attachment_metadata(m)
+        .iter()
+        .map(|attachment| MessageAttachment {
+            name: attachment["name"].as_str().unwrap_or("attachment").into(),
+            mime: attachment["mime"].as_str().unwrap_or("unknown type").into(),
+            id: attachment["id"]
+                .as_str()
+                .filter(|id| !id.is_empty())
+                .map(str::to_string),
+            bytes: attachment["bytes"].as_u64(),
+            path: attachment["path"].as_str().map(str::to_string),
+            reference: attachment["reference"] == true,
+            imported: attachment["imported"] == true,
+            expired: attachment["expired"] == true,
+            file: attachment_file_state(attachment, image_proto),
         })
         .collect()
 }
@@ -16448,92 +16607,65 @@ fn attachment_file_states(
     m: &MessageInfo,
     image_proto: Option<images::Protocol>,
 ) -> Vec<AttachmentFileState> {
-    let Some(meta) = m
-        .meta
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-    else {
-        return Vec::new();
-    };
-    meta["attachments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter_map(|attachment| {
-            let reference = attachment["reference"] == true;
-            let raster = attachment["mime"]
-                .as_str()
-                .is_some_and(formless_core::daemon::is_raster_image);
-            if reference && (image_proto.is_none() || !raster) {
-                return None;
-            }
-            let path = attachment["path"].as_str()?;
-            let file = std::fs::metadata(path).ok();
-            Some(AttachmentFileState {
-                exists: file.is_some(),
-                is_file: file.as_ref().is_some_and(|metadata| metadata.is_file()),
-            })
-        })
+    message_attachment_metadata(m)
+        .iter()
+        .filter_map(|attachment| attachment_file_state(attachment, image_proto))
         .collect()
 }
 
-/// Fenced code blocks in Markdown text, in order (fence lines dropped).
-/// Image attachments of a message that this machine can read: (name,
-/// path).
-#[cfg(test)]
-fn image_attachments(m: &MessageInfo) -> Vec<(String, String)> {
-    let Some(meta) = m
-        .meta
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-    else {
-        return Vec::new();
-    };
-    meta["attachments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|a| {
-            a["mime"]
-                .as_str()
-                .is_some_and(formless_core::daemon::is_raster_image)
-        })
-        .filter_map(|a| {
-            let path = a["path"].as_str()?;
-            std::path::Path::new(path).is_file().then(|| {
-                (
-                    a["name"].as_str().unwrap_or("image").to_string(),
-                    path.to_string(),
-                )
-            })
-        })
-        .collect()
-}
-
-/// Attachments of a message whose stored copy retention has removed:
-/// shown by name as expired rather than silently missing (#858).
-#[cfg(test)]
-fn expired_attachments(m: &MessageInfo) -> Vec<String> {
-    let Some(meta) = m
-        .meta
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-    else {
-        return Vec::new();
-    };
-    meta["attachments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|a| a["reference"] != true)
-        .filter(|a| {
-            a["expired"] == true
-                || a["path"]
-                    .as_str()
-                    .is_some_and(|p| !std::path::Path::new(p).exists())
-        })
-        .map(|a| a["name"].as_str().unwrap_or("attachment").to_string())
-        .collect()
+fn render_attachments(
+    lines: &mut Vec<Line<'static>>,
+    image_lines: &mut Vec<(usize, String)>,
+    attachments: &[MessageAttachment],
+    image_proto: Option<images::Protocol>,
+    color: bool,
+) {
+    for attachment in attachments {
+        let expired = attachment.expired
+            || (!attachment.reference && attachment.file.as_ref().is_some_and(|file| !file.exists));
+        let image = !expired
+            && attachment.file.as_ref().is_some_and(|file| file.is_file)
+            && formless_core::daemon::is_raster_image(&attachment.mime);
+        let path = attachment
+            .path
+            .as_deref()
+            .filter(|path| image && image_proto.is_some_and(|proto| images::drawable(proto, path)));
+        let icon = if path.is_some() { "🖼" } else { "📎" };
+        let status = if expired {
+            " · expired (removed by artifact retention)"
+        } else if attachment.reference {
+            " · referenced file (not stored)"
+        } else if attachment.imported {
+            " · imported file (not stored)"
+        } else {
+            ""
+        };
+        let size = attachment
+            .bytes
+            .map(|bytes| format!("{bytes} bytes"))
+            .unwrap_or_else(|| "size unknown".into());
+        let id = attachment
+            .id
+            .as_ref()
+            .map(|id| format!(" · id {}", id.chars().take(8).collect::<String>()))
+            .unwrap_or_default();
+        let unsupported = if image && image_proto.is_some() && path.is_none() {
+            " · can't be shown in this terminal"
+        } else {
+            ""
+        };
+        lines.push(Line::styled(
+            format!(
+                "  {icon} {}{status} · {} · {size}{id}{unsupported}",
+                attachment.name, attachment.mime
+            ),
+            ui::dim(color),
+        ));
+        if let Some(path) = path {
+            image_lines.push((lines.len(), path.to_string()));
+            lines.extend((0..images::ROWS).map(|_| Line::raw("")));
+        }
+    }
 }
 
 /// `tui.pane_widths` as (left, right), each 0 (hidden) or 10–40%.
@@ -17942,6 +18074,9 @@ impl App {
     /// `/open [id-prefix]`: view a stored output in the pager. Without an
     /// id, the newest one referenced in this Session.
     fn open_artifact(&mut self, prefix: &str) {
+        if !prefix.is_empty() && self.open_attachment_selector(prefix) {
+            return;
+        }
         let refs: Vec<String> = self
             .messages
             .iter()
@@ -17966,9 +18101,126 @@ impl App {
             ),
             None => self
                 .notes
-                .push("no stored output to open in this session".into()),
+                .push("no stored output or matching attachment to open in this session".into()),
         }
     }
+
+    fn open_attachment_selector(&mut self, prefix: &str) -> bool {
+        let mut matches = Vec::new();
+        for message in self
+            .messages
+            .iter()
+            .rev()
+            .filter(|message| message.role == "user")
+        {
+            for attachment in message_attachment_metadata(message) {
+                let id = attachment["id"].as_str().unwrap_or_default();
+                let name = attachment["name"].as_str().unwrap_or_default();
+                if !id.is_empty()
+                    && attachment["expired"] != true
+                    && attachment["reference"] != true
+                    && attachment["imported"] != true
+                    && (id.starts_with(prefix) || name.eq_ignore_ascii_case(prefix))
+                {
+                    matches.push((message.session_id.clone(), attachment));
+                }
+            }
+        }
+        match matches.len() {
+            0 => false,
+            1 => {
+                let (session_id, attachment) = matches.pop().unwrap();
+                self.open_attachment(&session_id, &attachment);
+                true
+            }
+            _ => {
+                self.notes
+                    .push("attachment name or ID prefix is ambiguous".into());
+                true
+            }
+        }
+    }
+
+    fn open_attachment(&mut self, session_id: &str, attachment: &serde_json::Value) {
+        if attachment["expired"] == true
+            || attachment["reference"] == true
+            || attachment["imported"] == true
+        {
+            self.notes
+                .push("this attachment is not available to open".into());
+            return;
+        }
+        let (Some(id), name) = (
+            attachment["id"].as_str(),
+            attachment["name"].as_str().unwrap_or("attachment"),
+        ) else {
+            self.notes.push("this attachment has no stored file".into());
+            return;
+        };
+        self.request(
+            Pending::GetAttachment {
+                session_id: session_id.to_string(),
+                id: id.to_string(),
+                name: name.to_string(),
+                offset: 0,
+                total_bytes: None,
+                data: Vec::new(),
+            },
+            Request::GetAttachment {
+                session_id: session_id.to_string(),
+                id: id.to_string(),
+                offset: Some(0),
+                length: Some(256 * 1024),
+            },
+        );
+    }
+}
+
+fn create_attachment_temp_dir() -> std::io::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("formless-attachments-{}", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700).create(&dir)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+fn write_attachment_file(
+    dir: &std::path::Path,
+    name: &str,
+    data: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    let leaf = std::path::Path::new(name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("attachment");
+    let safe_name: String = leaf
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || "/\\:*?\"<>|".contains(ch) {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let path = dir.join(format!("formless-{}-{safe_name}", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    file.write_all(data)?;
+    Ok(path)
 }
 
 fn tool_result_failed(result: &MessageInfo) -> bool {
@@ -18064,14 +18316,24 @@ fn welcome_lines(color: bool, height: usize) -> Vec<Line<'static>> {
 }
 
 /// The keys for a focused message, under it.
-fn focus_hint(color: bool, user: bool, generated_instructions: bool) -> Line<'static> {
+fn focus_hint(
+    color: bool,
+    user: bool,
+    generated_instructions: bool,
+    has_attachments: bool,
+) -> Line<'static> {
+    let attachment = if has_attachments {
+        " · o open attachment"
+    } else {
+        ""
+    };
     Line::styled(
         if user {
-            "  ▲ e edit & re-run from here · f fork from here · c copy · C Markdown · [ ] move · Esc"
+            format!("  ▲ e edit & re-run from here · f fork from here · c copy · C Markdown{attachment} · [ ] move · Esc")
         } else if generated_instructions {
-            "  ▲ Enter view raw instructions · c copy · C copy as Markdown · [ ] move · Esc"
+            format!("  ▲ Enter view raw instructions · c copy · C copy as Markdown{attachment} · [ ] move · Esc")
         } else {
-            "  ▲ c copy · C copy as Markdown · [ ] move · Esc"
+            format!("  ▲ c copy · C copy as Markdown{attachment} · [ ] move · Esc")
         },
         bold_fg(color, Color::Yellow),
     )
@@ -18996,73 +19258,20 @@ fn render_message_range(
                     }
                 }
                 let attachments = message_attachments(message, app.image_proto);
-                attachment_files = attachments
-                    .iter()
-                    .filter(|attachment| {
-                        !attachment.reference
-                            || (app.image_proto.is_some()
-                                && attachment
-                                    .mime
-                                    .as_deref()
-                                    .is_some_and(formless_core::daemon::is_raster_image))
-                    })
-                    .filter_map(|attachment| {
-                        attachment.path.as_ref().map(|_| AttachmentFileState {
-                            exists: attachment.exists,
-                            is_file: attachment.is_file,
-                        })
-                    })
-                    .collect();
-                for attachment in &attachments {
-                    if !attachment.reference
-                        && (attachment.expired || (attachment.path.is_some() && !attachment.exists))
-                    {
-                        render.lines.push(Line::styled(
-                            format!(
-                                "  📎 {} · expired (removed by artifact retention)",
-                                attachment.name.as_deref().unwrap_or("attachment")
-                            ),
-                            ui::dim(app.color),
-                        ));
-                    }
-                }
-                if let Some(proto) = app.image_proto {
-                    for attachment in &attachments {
-                        if !attachment
-                            .mime
-                            .as_deref()
-                            .is_some_and(formless_core::daemon::is_raster_image)
-                            || !attachment.is_file
-                        {
-                            continue;
-                        }
-                        let Some(path) = attachment.path.as_deref() else {
-                            continue;
-                        };
-                        let name = attachment.name.as_deref().unwrap_or("image");
-                        if images::drawable(proto, path) {
-                            render
-                                .lines
-                                .push(Line::styled(format!("  🖼 {name}"), ui::dim(app.color)));
-                            render
-                                .image_lines
-                                .push((render.lines.len(), path.to_string()));
-                            render
-                                .lines
-                                .extend((0..images::ROWS).map(|_| Line::raw("")));
-                        } else {
-                            render.lines.push(Line::styled(
-                                format!("  🖼 {name} · can't be shown in this terminal"),
-                                ui::dim(app.color),
-                            ));
-                        }
-                    }
-                }
+                attachment_files = attachments.iter().filter_map(|a| a.file.clone()).collect();
+                render_attachments(
+                    &mut render.lines,
+                    &mut render.image_lines,
+                    &attachments,
+                    app.image_proto,
+                    app.color,
+                );
                 if focused {
                     render.lines.push(focus_hint(
                         app.color,
                         message.generated_by.is_none(),
                         generated_topic_instructions(message.generated_by.as_deref()).is_some(),
+                        message.generated_by.is_none() && !attachments.is_empty(),
                     ));
                 }
             }
@@ -19146,7 +19355,9 @@ fn render_message_range(
                         .push(Line::styled(format!("  {note}"), ui::dim(app.color)));
                 }
                 if focused {
-                    render.lines.push(focus_hint(app.color, false, false));
+                    render
+                        .lines
+                        .push(focus_hint(app.color, false, false, false));
                 }
                 if let Some(calls) = data.calls_by_message.get(mi) {
                     for call in calls {
@@ -19306,33 +19517,20 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
                         lines.push(mention_line(&truncate_chars(l, 2000), app.color));
                     }
                 }
-                for name in expired_attachments(m) {
-                    lines.push(Line::styled(
-                        format!("  📎 {name} · expired (removed by artifact retention)"),
-                        ui::dim(app.color),
-                    ));
-                }
-                if let Some(proto) = app.image_proto {
-                    for (name, path) in image_attachments(m) {
-                        // Rows only for an image that will be drawn; else
-                        // the reference line says why (#881).
-                        if images::drawable(proto, &path) {
-                            lines.push(Line::styled(format!("  🖼 {name}"), ui::dim(app.color)));
-                            image_lines.push((lines.len(), path));
-                            lines.extend((0..images::ROWS).map(|_| Line::raw("")));
-                        } else {
-                            lines.push(Line::styled(
-                                format!("  🖼 {name} · can't be shown in this terminal"),
-                                ui::dim(app.color),
-                            ));
-                        }
-                    }
-                }
+                let attachments = message_attachments(m, app.image_proto);
+                render_attachments(
+                    &mut lines,
+                    &mut image_lines,
+                    &attachments,
+                    app.image_proto,
+                    app.color,
+                );
                 if focused {
                     lines.push(focus_hint(
                         app.color,
                         m.generated_by.is_none(),
                         generated_topic_instructions(m.generated_by.as_deref()).is_some(),
+                        m.generated_by.is_none() && !attachments.is_empty(),
                     ));
                 }
             }
@@ -19371,7 +19569,7 @@ fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
                     lines.push(Line::styled(format!("  {note}"), ui::dim(app.color)));
                 }
                 if focused {
-                    lines.push(focus_hint(app.color, false, false));
+                    lines.push(focus_hint(app.color, false, false, false));
                 }
                 if let Some(meta) = &m.meta {
                     for call in persisted_calls(meta) {
@@ -24486,6 +24684,7 @@ mod tests {
             import_description_preview: None,
             import_description_requested: None,
             attachments: Vec::new(),
+            attachment_temp_dir: None,
             user_commands: Default::default(),
             palette_sel: 0,
             palette_hidden: None,
@@ -27036,6 +27235,37 @@ mod tests {
         app.scroll_chat_up(5);
         app.follow_chat_bottom();
         assert_eq!(app.chat_scroll_top, None);
+    }
+
+    #[test]
+    fn metadata_only_session_refresh_preserves_chat_position() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.attach_daemon(client, inbox);
+        let _: Vec<_> = sent.try_iter().collect();
+        app.chat_scroll_top = Some(37);
+
+        app.on_event(Event::MessagesEdited {
+            session_id: "s1".into(),
+            metadata_only: Some(true),
+        });
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(&request.request, Request::GetSession { id } if id == "s1"));
+        let mut snapshot = reconnect_snapshot(false, vec![]);
+        snapshot["messages"] = serde_json::json!([msg("user", "attachment expired")]);
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: true,
+            result: Some(snapshot),
+            error: None,
+        })
+        .unwrap();
+
+        app.drain_daemon();
+
+        assert_eq!(app.chat_scroll_top, Some(37));
     }
 
     #[test]
@@ -33755,19 +33985,32 @@ mod tests {
             created_at: String::new(),
             meta: Some(
                 serde_json::json!({"attachments": [
-                    {"name": "shot.png", "mime": "image/png", "path": png.to_string_lossy()},
-                    {"name": "notes.txt", "mime": "text/plain", "path": png.to_string_lossy()}
+                    {"name": "shot.png", "mime": "image/png", "bytes": 1500, "path": png.to_string_lossy()},
+                    {"name": "notes.txt", "mime": "text/plain", "bytes": 500, "path": png.to_string_lossy()},
+                    {"name": "old.bin", "mime": "application/octet-stream", "bytes": 7, "expired": true}
                 ]})
                 .to_string(),
             ),
         }];
         // Without a protocol nothing is reserved.
-        render(&mut app, 100, 40);
+        let plain = render(&mut app, 100, 40);
         assert!(app.image_placed.is_empty());
+        assert!(
+            plain.contains("shot.png · image/png · 1500 bytes"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("notes.txt · text/plain · 500 bytes"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("old.bin · expired (removed by artifact retention) · application/octet-stream · 7 bytes"),
+            "{plain}"
+        );
         for proto in [images::Protocol::ITerm, images::Protocol::Kitty] {
             app.image_proto = Some(proto);
             let screen = render(&mut app, 100, 40);
-            assert!(screen.contains("🖼 shot.png") && !screen.contains("notes.txt"));
+            assert!(screen.contains("🖼 shot.png") && screen.contains("notes.txt"));
             assert_eq!(app.image_placed.len(), 1);
             let p = &app.image_placed[0];
             assert_eq!((p.cols, p.path.as_str()), (40, png.to_str().unwrap()));
@@ -33775,6 +34018,130 @@ mod tests {
             render(&mut app, 100, 12);
             assert!(app.image_placed.is_empty());
         }
+    }
+
+    #[test]
+    fn focused_attachment_open_uses_the_daemon_checked_request() {
+        let mut app = test_app();
+        let (client, requests) = DaemonClient::recording();
+        app.client = Some(client);
+        app.current = Some("s".into());
+        let mut user = msg("user", "sent a file");
+        user.id = "u1".into();
+        user.session_id = "s".into();
+        user.meta = Some(
+            serde_json::json!({"attachments": [{
+                "id": "artifact-1", "name": "report.pdf", "mime": "application/pdf", "bytes": 42
+            }]})
+            .to_string(),
+        );
+        app.messages = vec![user];
+        app.call_focus = Some("msg:u1".into());
+        assert!(app.call_focus_key(&KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE)));
+        let envelope = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .find(|envelope| matches!(&envelope.request, Request::GetAttachment { .. }))
+            .expect("opening an attachment requests it from the daemon");
+        assert!(
+            matches!(envelope.request, Request::GetAttachment { session_id, id, offset: Some(0), .. }
+            if session_id == "s" && id == "artifact-1")
+        );
+    }
+
+    #[test]
+    fn attachment_open_file_is_private_and_keeps_a_safe_filename() {
+        let dir = create_attachment_temp_dir().unwrap();
+        let path = write_attachment_file(&dir, "../fixture/report.pdf", b"local fixture").unwrap();
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-report.pdf"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"local fixture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn attachment_temp_files_are_removed_when_the_app_drops() {
+        let mut app = test_app();
+        let dir = create_attachment_temp_dir().unwrap();
+        let path = write_attachment_file(&dir, "report.pdf", b"local fixture").unwrap();
+        app.attachment_temp_dir = Some(dir.clone());
+        drop(app);
+        assert!(!path.exists());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn open_selects_attachment_names_with_spaces_and_keeps_tool_artifact_opening() {
+        let mut app = test_app();
+        let (client, requests) = DaemonClient::recording();
+        app.client = Some(client);
+        app.current = Some("s".into());
+        let mut user = msg("user", "sent files");
+        user.id = "u1".into();
+        user.session_id = "s".into();
+        user.meta = Some(
+            serde_json::json!({"attachments": [
+                {"id":"11111111-aaaa-4111-8111-111111111111", "name":"monthly report.pdf", "mime":"application/pdf", "bytes":12},
+                {"id":"22222222-bbbb-4222-8222-222222222222", "name":"monthly report.pdf", "mime":"application/pdf", "bytes":14},
+                {"id":"33333333-cccc-4333-8333-333333333333", "name":"archive report.pdf", "mime":"application/pdf", "bytes":24}
+            ]})
+            .to_string(),
+        );
+        let artifact_id = "10000000-0000-4000-8000-000000000001";
+        let tool = msg(
+            "tool",
+            &format!("full output (3 bytes) stored as artifact {artifact_id}; read it with read_artifact"),
+        );
+        app.messages = vec![user, tool];
+        let screen = render(&mut app, 100, 40);
+        assert!(
+            screen.contains("id 11111111") && screen.contains("id 22222222"),
+            "{screen}"
+        );
+
+        app.slash("open archive report.pdf");
+        let attachment = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .next()
+            .expect("filename with spaces selects the matching attachment");
+        assert!(
+            matches!(attachment.request, Request::GetAttachment { id, session_id, .. }
+            if id == "33333333-cccc-4333-8333-333333333333" && session_id == "s")
+        );
+
+        app.slash("open monthly report.pdf");
+        assert!(app.notes.last().unwrap().contains("ambiguous"));
+        assert_eq!(requests.try_iter().count(), 0);
+
+        app.slash("open 22222222");
+        let selected = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .next()
+            .expect("visible ID prefix selects a same-name attachment");
+        assert!(matches!(selected.request, Request::GetAttachment { id, .. }
+            if id == "22222222-bbbb-4222-8222-222222222222"));
+
+        app.slash("open");
+        let artifact = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .next()
+            .expect("bare /open still selects the latest stored tool artifact");
+        assert!(matches!(artifact.request, Request::GetArtifact { id, .. } if id == artifact_id));
     }
 
     #[test]
