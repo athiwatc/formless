@@ -3772,25 +3772,28 @@ such as `read_file`, `read_text_file` and `file_read`.
 - **Compatibility.** `Ping` and `Status` report `min_protocol`,
   `max_protocol` and `features` (named optional capabilities); peers use
   the highest version both speak, and the daemon accepts any envelope
-  version in its range. Additive changes (an optional field, a new
+  version in its range. Rust clients fetch `Ping` metadata on connect and
+  send subsequent envelopes at the selected version; if the first probe is
+  rejected, they use the daemon's reported range to retry at the highest
+  common version. Additive changes (an optional field, a new
   request or event type) keep the version: peers ignore unknown fields,
   clients skip events they can't parse, and the daemon answers a request
   type it doesn't know with an `unsupported:` error carrying the request
   id and a `{"code": "unsupported", "type": …}` result. A request that
   fails to parse keeps its id when the id is readable. Removing or
   renaming anything is a new protocol version (rules in
-  `formless-protocol`).
-- A client whose protocol version is outside the daemon's range **refuses to
-  attach** with a clear message (no silent incompatibility) that points to
+  `formless-protocol`). Clients check advertised feature flags before using
+  optional behavior; without `ask_user`, the TUI leaves the question open,
+  explains the missing capability, and sends no answer request.
+- A client whose protocol range does not overlap the daemon's **refuses to
+  attach** with a clear message naming both ranges and pointing to
   `formless daemon restart`. Restart uses protocol shutdown. If an incompatible
   daemon cannot authenticate that request, it directs the user to its service
   manager or original binary and refuses to signal a PID marker that may be stale.
-- On connect, the TUI and `formless run` compare their version with the
-  daemon's (`Status.version`; a daemon that predates it counts as older).
-  If they differ but the protocol matches, for example an old daemon left
-  running after an upgrade, they warn and suggest `formless daemon
-  restart`; in the TUI, `/restart-daemon` restarts it and reconnects.
-  `daemon status` warns too.
+- When protocol ranges overlap, a different `Status.version` alone does not
+  demand a daemon restart. The TUI, `formless run` and `daemon status` still
+  warn about a stale or different daemon build; in the TUI,
+  `/restart-daemon` restarts it and reconnects.
 - **Rebuilds.** A rebuild keeps the version, so the daemon records its
   binary's identity at start (`build`: modification time, size and
   inode) and `Status` reports it with `stale` (the binary on disk has
