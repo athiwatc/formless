@@ -41,6 +41,7 @@ pub const REVIEWED_STEER_RUN_FEATURE: &str = "reviewed_steer_run_v1";
 pub const TOPIC_ORCHESTRATION_FEATURE: &str = "topic_orchestration_v2";
 pub const MAIN_CHAT_BACKEND_FEATURE: &str = "main_chat_backend_v1";
 pub const USAGE_BY_DAY_UTC_OFFSET_FEATURE: &str = "usage_by_day_utc_offset_v1";
+pub const ASK_USER_FEATURE: &str = "ask_user";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -608,7 +609,7 @@ pub const FEATURES: &[&str] = &[
     "setting_env_override",
     "setting_map_merge",
     "subscribe_filter",
-    "ask_user",
+    ASK_USER_FEATURE,
     "approval_batches",
     "approval_context",
     "explicit_net_subdomains",
@@ -739,8 +740,14 @@ pub enum TranscriptAttemptClose {
 
 /// The highest version both peers speak, if any.
 pub fn negotiate(their_min: u32, their_max: u32) -> Option<u32> {
-    let v = their_max.min(PROTOCOL_VERSION);
-    (v >= their_min.max(MIN_PROTOCOL_VERSION)).then_some(v)
+    negotiate_ranges(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, their_min, their_max)
+}
+
+/// The highest version shared by two inclusive protocol ranges.
+pub fn negotiate_ranges(our_min: u32, our_max: u32, their_min: u32, their_max: u32) -> Option<u32> {
+    let min = our_min.max(their_min);
+    let max = our_max.min(their_max);
+    (min <= max).then_some(max)
 }
 
 /// The envelope id of a request line that failed to parse, when it is
@@ -5563,6 +5570,51 @@ mod tests {
         assert_eq!(negotiate(1, 1), Some(1));
         assert_eq!(negotiate(1, PROTOCOL_VERSION + 3), Some(PROTOCOL_VERSION));
         assert_eq!(negotiate(PROTOCOL_VERSION + 1, PROTOCOL_VERSION + 2), None);
+    }
+
+    #[test]
+    fn one_version_skew_round_trips_in_both_directions() {
+        let old = PROTOCOL_VERSION;
+        let new = old.saturating_add(1);
+        for (id, client, daemon) in [(41, (old, old), (old, new)), (42, (old, new), (old, old))] {
+            let protocol = negotiate_ranges(client.0, client.1, daemon.0, daemon.1)
+                .expect("overlapping ranges");
+            let request = RequestEnvelope {
+                id,
+                protocol,
+                request: Request::Ping,
+            };
+            let wire = serde_json::to_string(&request).unwrap();
+            let daemon_request: RequestEnvelope = serde_json::from_str(&wire).unwrap();
+            assert_eq!(daemon_request.protocol, protocol);
+            assert!(matches!(daemon_request.request, Request::Ping));
+
+            let response = serde_json::json!({
+                "kind": "response",
+                "id": id,
+                "ok": true,
+                "result": {
+                    "protocol": daemon.1,
+                    "min_protocol": daemon.0,
+                    "max_protocol": daemon.1,
+                    "features": [ASK_USER_FEATURE],
+                    "newer_field": true
+                }
+            });
+            let client_response: ServerMessage = serde_json::from_value(response).unwrap();
+            let ServerMessage::Response {
+                id: response_id,
+                ok,
+                result: Some(result),
+                ..
+            } = client_response
+            else {
+                panic!("expected response")
+            };
+            assert_eq!(response_id, id);
+            assert!(ok);
+            assert_eq!(result["max_protocol"], daemon.1);
+        }
     }
 
     #[test]
