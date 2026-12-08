@@ -3390,6 +3390,10 @@ pub enum Request {
     ImportMcpCandidate {
         candidate_id: String,
         skip_secrets: bool,
+        #[serde(default)]
+        allow_unresolved: bool,
+        #[serde(default)]
+        replace: bool,
     },
     /// Add a catalog server: `params` fill its placeholders (e.g. `path`);
     /// `name` defaults to the catalog id.
@@ -3405,6 +3409,8 @@ pub enum Request {
     McpImportCandidates {
         #[serde(default)]
         cwd: Option<String>,
+        #[serde(default)]
+        include_errors: bool,
     },
     /// Screen a description without saving or running anything.
     PreviewDescription {
