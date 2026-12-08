@@ -37,6 +37,19 @@ def check(value, message):
     print("PASS", message, flush=True)
 
 
+def check_empty_composer_hit_area(page, orientation):
+    page.wait_for_function("orientation=>matchMedia(`(orientation: ${orientation})`).matches", arg=orientation)
+    hit_area = page.locator("#composer textarea").evaluate("""input=>{
+      const {x,y,width,height}=input.getBoundingClientRect();
+      const centerX=x+width/2,centerY=y+height/2;
+      const hits=[-21.5,21.5].every(dx=>[-21.5,21.5].every(dy=>
+        document.elementFromPoint(centerX+dx,centerY+dy)===input));
+      return {width,height,hits,empty:input.value===""};
+    }""")
+    check(hit_area["empty"] and hit_area["width"] >= 44 and hit_area["height"] >= 44 and hit_area["hits"],
+          f"empty composer has a hittable 44x44px square in {orientation}: {hit_area}")
+
+
 def install_fixture(page, mobile):
     page.add_init_script("""(() => {
       window.__touchCopies=[];
@@ -97,6 +110,7 @@ try:
         mobile.on("pageerror", lambda error: errors.append(str(error)))
         install_fixture(mobile, True)
         check(mobile.evaluate('matchMedia("(pointer: coarse)").matches && matchMedia("(hover: none)").matches'), "mobile fixture uses coarse pointer and no hover")
+        check_empty_composer_hit_area(mobile, "portrait")
 
         def touch(cdp, kind, x, y):
             points = [{"x": x, "y": y}] if kind not in ("touchEnd", "touchCancel") else []
@@ -378,6 +392,11 @@ try:
         mobile.keyboard.press("Escape")
         check(not errors, "mobile gestures and controls produce no page errors: " + repr(errors))
         mobile_context.close()
+
+        with browser.new_context(viewport={"width": 844, "height": 390}, is_mobile=True, has_touch=True) as landscape_context:
+            landscape = landscape_context.new_page()
+            install_fixture(landscape, True)
+            check_empty_composer_hit_area(landscape, "landscape")
 
         desktop_context = browser.new_context(viewport={"width": 1280, "height": 900}, has_touch=False)
         desktop = desktop_context.new_page()
