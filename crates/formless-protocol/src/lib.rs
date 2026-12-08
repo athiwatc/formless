@@ -2501,6 +2501,13 @@ pub struct DescriptionReview {
     pub created_at: String,
 }
 
+/// Why a bundled Skill file was flagged during executable-content review.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillScriptFlag {
+    pub path: String,
+    pub reasons: Vec<String>,
+}
+
 /// An installed skill (SPEC §7.10).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SkillInfo {
@@ -2516,8 +2523,14 @@ pub struct SkillInfo {
     pub source: String,
     /// "user", "import" or "auto".
     pub author: String,
-    /// Bundles scripts (which never run on the host).
+    /// Contains files flagged as executable or script-like (never run on the host).
     pub has_scripts: bool,
+    /// Bundled files flagged as executable or script-like, with the reason.
+    #[serde(default)]
+    pub script_flags: Vec<SkillScriptFlag>,
+    /// Why executable-content classification could not be completed.
+    #[serde(default)]
+    pub script_classification_error: Option<String>,
     pub retired: bool,
     /// Times a Session loaded it.
     pub loads: i64,
@@ -3682,6 +3695,16 @@ pub enum Request {
     /// Read a stored output (SPEC §9.6): a text slice from `offset`
     /// characters (default 200 000 long). Never returns the file path.
     GetArtifact {
+        id: String,
+        #[serde(default)]
+        offset: Option<usize>,
+        #[serde(default)]
+        length: Option<usize>,
+    },
+    /// Read a bounded binary slice of an attachment recorded by this Session.
+    /// The daemon verifies the message reference and never returns its path.
+    GetAttachment {
+        session_id: String,
         id: String,
         #[serde(default)]
         offset: Option<usize>,
@@ -5565,6 +5588,19 @@ mod tests {
         assert!(matches!(newer.request, Request::Ping));
         let round = serde_json::to_string(&newer).unwrap();
         assert!(serde_json::from_str::<RequestEnvelope>(&round).is_ok());
+    }
+
+    #[test]
+    fn get_attachment_ranges_default_to_the_first_page() {
+        let envelope: RequestEnvelope = serde_json::from_value(serde_json::json!({
+            "id": 6,
+            "protocol": 1,
+            "request": {"type": "get_attachment", "session_id": "s1", "id": "a1"}
+        }))
+        .unwrap();
+        assert!(matches!(envelope.request, Request::GetAttachment {
+            session_id, id, offset: None, length: None
+        } if session_id == "s1" && id == "a1"));
     }
 
     #[test]
