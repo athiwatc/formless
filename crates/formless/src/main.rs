@@ -7532,7 +7532,7 @@ enum ConfigAction {
         #[arg(long)]
         replace: bool,
     },
-    /// Edit config.toml in $EDITOR; it is replaced only if it still parses
+    /// Edit config.toml in $EDITOR; it is replaced only if it remains valid
     Edit,
 }
 
@@ -7643,7 +7643,7 @@ fn config_cmd(paths: Paths, action: ConfigAction) -> Result<()> {
     Ok(())
 }
 
-/// `config edit`: edit a copy, check it parses as a Config, then replace
+/// `config edit`: edit a copy, validate it as a Config, then replace
 /// config.toml (a broken edit never lands; you can edit again).
 fn config_edit(paths: &Paths) -> Result<()> {
     use std::io::{BufRead, IsTerminal, Write};
@@ -7722,7 +7722,7 @@ fn config_edit(paths: &Paths) -> Result<()> {
                 return Ok(());
             }
             Err(e) => {
-                eprintln!("config.toml would not parse:\n{e:#}");
+                eprintln!("config.toml is invalid:\n{e:#}");
                 if !std::io::stdin().is_terminal() {
                     let _ = std::fs::remove_file(&draft);
                     anyhow::bail!("config.toml unchanged");
