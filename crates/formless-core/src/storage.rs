@@ -8409,6 +8409,14 @@ impl Store {
         Ok(())
     }
 
+    pub fn revoke_mcp_server(&self, server: &str) -> Result<()> {
+        self.ex(
+            "DELETE FROM mcp_server_grants WHERE server=?1",
+            params![server],
+        )?;
+        Ok(())
+    }
+
     /// Always deny this Capability spec, for every Tool (SPEC §10.3).
     pub fn add_denial(&self, capability: &str, tool_name: &str, by: &str) -> Result<()> {
         self.ex(
