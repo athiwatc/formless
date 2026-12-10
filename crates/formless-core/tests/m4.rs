@@ -1032,6 +1032,7 @@ async fn interrupting_a_truncated_tool_batch_preserves_step_results() {
         .as_str()
         .unwrap()
         .to_string();
+    c.subscribe_steps(&id).await;
     c.rpc(Request::SetStepMode {
         session_id: id.clone(),
         on: true,
@@ -3457,27 +3458,22 @@ async fn step_mode_pauses_edits_and_skips_calls() {
     }
     assert_eq!(steps, 2);
     let msgs = c.rpc(Request::GetSession { id: id.clone() }).await["messages"].clone();
-    let tool: Vec<&str> = msgs
+    let tool: Vec<_> = msgs
         .as_array()
         .unwrap()
         .iter()
         .filter(|m| m["role"] == "tool")
-        .map(|m| m["content"].as_str().unwrap())
         .collect();
-    assert!(tool[0].contains('5'), "edited arguments ran: {tool:?}");
-    assert!(tool[1].contains("skipped"), "{tool:?}");
-    let skipped = msgs
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|message| {
-            message["role"] == "tool"
-                && message["content"]
-                    .as_str()
-                    .is_some_and(|content| content.starts_with("skipped:"))
-        })
-        .unwrap();
-    let skipped_meta: Value = serde_json::from_str(skipped["meta"].as_str().unwrap()).unwrap();
+    assert_eq!(tool.len(), 2);
+    assert!(
+        tool[0]["content"].as_str().unwrap().contains('5'),
+        "edited arguments ran: {tool:?}"
+    );
+    assert!(
+        tool[1]["content"].as_str().unwrap().contains("skipped"),
+        "{tool:?}"
+    );
+    let skipped_meta: Value = serde_json::from_str(tool[1]["meta"].as_str().unwrap()).unwrap();
     assert_eq!(skipped_meta["result_status"], "skipped");
     // The stored call carries the edited arguments too.
     let call = msgs
@@ -3551,6 +3547,7 @@ async fn interrupting_a_later_step_persists_earlier_decisions_without_dispatchin
         .as_str()
         .unwrap()
         .to_string();
+    c.subscribe_steps(&id).await;
     c.rpc(Request::SetStepMode {
         session_id: id.clone(),
         on: true,
@@ -3795,6 +3792,7 @@ async fn interrupting_approval_prepass_persists_step_results_without_dispatch() 
         .as_str()
         .unwrap()
         .to_string();
+    c.subscribe_steps(&id).await;
     c.rpc(Request::SetStepMode {
         session_id: id.clone(),
         on: true,
