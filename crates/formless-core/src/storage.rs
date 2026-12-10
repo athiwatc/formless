@@ -8358,6 +8358,32 @@ impl Store {
         })
     }
 
+    /// Older databases can contain spelling variants of the same project scope.
+    fn duplicate_memory(
+        &self,
+        scope: &str,
+        key: &str,
+        exclude: Option<&str>,
+    ) -> Result<Option<String>> {
+        let exact = self.conn.query_row(
+            "SELECT id FROM memories WHERE scope=?1 AND dedup_key=?2 AND (?3 IS NULL OR id<>?3)",
+            params![scope, key, exclude],
+            |row| row.get(0),
+        ).optional()?;
+        if exact.is_some() || scope == "global" {
+            return Ok(exact);
+        }
+        let mut stmt = self.ps("SELECT id,scope FROM memories WHERE dedup_key=?1 AND (?2 IS NULL OR id<>?2) ORDER BY rowid")?;
+        let mut rows = stmt.query(params![key, exclude])?;
+        while let Some(row) = rows.next()? {
+            let stored: String = row.get(1)?;
+            if crate::memory::normalize_scope(&stored).as_deref().ok() == Some(scope) {
+                return Ok(Some(row.get(0)?));
+            }
+        }
+        Ok(None)
+    }
+
     /// Save a memory note; a duplicate (same scope, same text ignoring
     /// case and spacing) refreshes the existing note instead. Returns the
     /// note and whether it is new.
@@ -8368,27 +8394,20 @@ impl Store {
         author: &str,
         session_id: Option<&str>,
     ) -> Result<(formless_protocol::MemoryInfo, bool)> {
-        if author == "optimiser" {
-            crate::memory::validate_len(text, crate::memory::MAX_OPTIMISER_CHARS)?;
-            crate::memory::validate_scope(scope)?;
+        let max = if author == "optimiser" {
+            crate::memory::MAX_OPTIMISER_CHARS
         } else {
-            crate::memory::validate(text, scope)?;
-        }
+            crate::memory::MAX_CHARS
+        };
+        crate::memory::validate_len(text, max)?;
+        let scope = crate::memory::normalize_scope(scope)?;
         let key = crate::memory::dedup_key(text);
         let t = now();
         self.transaction(|st| {
-            let existing: Option<String> = st
-                .conn
-                .query_row(
-                    "SELECT id FROM memories WHERE scope=?1 AND dedup_key=?2",
-                    params![scope, key],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(id) = existing {
+            if let Some(id) = st.duplicate_memory(&scope, &key, None)? {
                 st.ex(
-                    "UPDATE memories SET updated_at=?2 WHERE id=?1",
-                    params![id, t],
+                    "UPDATE memories SET scope=?3,updated_at=?2 WHERE id=?1",
+                    params![id, t, scope],
                 )?;
                 return Ok((st.get_memory(&id)?.context("memory vanished")?, false));
             }
@@ -8419,9 +8438,14 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare("SELECT * FROM memories ORDER BY scope, created_at, rowid")?;
-        let rows = stmt
+        let mut rows: Vec<formless_protocol::MemoryInfo> = stmt
             .query_map([], Self::row_memory)?
             .collect::<rusqlite::Result<_>>()?;
+        for memory in &mut rows {
+            if let Ok(scope) = crate::memory::normalize_scope(&memory.scope) {
+                memory.scope = scope;
+            }
+        }
         Ok(rows)
     }
 
@@ -8440,15 +8464,17 @@ impl Store {
         let text_was_provided = text.is_some();
         let text = text.unwrap_or(&cur.text);
         let scope = scope.unwrap_or(&cur.scope);
-        if revalidate_text_and_scope {
+        let scope = if revalidate_text_and_scope {
             let max_chars = if cur.author == "optimiser" {
                 crate::memory::MAX_OPTIMISER_CHARS
             } else {
                 crate::memory::MAX_CHARS
             };
             crate::memory::validate_len(text, max_chars)?;
-            crate::memory::validate_scope(scope)?;
-        }
+            crate::memory::normalize_scope(scope)?
+        } else {
+            scope.to_owned()
+        };
         let dedup_key = crate::memory::dedup_key(text);
         let stored_text = if text_was_provided {
             crate::memory::clean(text)
@@ -8459,15 +8485,7 @@ impl Store {
             || scope != cur.scope
             || enabled.unwrap_or(cur.enabled) != cur.enabled;
         self.transaction(|st| {
-            let duplicate: Option<String> = st
-                .conn
-                .query_row(
-                    "SELECT id FROM memories WHERE scope=?1 AND dedup_key=?2 AND id<>?3",
-                    params![scope, dedup_key, id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if duplicate.is_some() {
+            if revalidate_text_and_scope && st.duplicate_memory(&scope, &dedup_key, Some(id))?.is_some() {
                 anyhow::bail!(
                     "memory duplicate: another note already has this text in the selected scope; edit that note instead"
                 );
