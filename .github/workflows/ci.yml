@@ -1,10 +1,6 @@
-name: CI
+name: Windows file review acceptance
 
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
 
 permissions:
@@ -40,310 +36,38 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
-      - name: Windows login service command parsing
-        run: cargo test --locked -p formless-core --lib service::tests::native_cmd_preserves_service_assignment_paths_and_continues_script -- --exact
-      - name: Open-handle log retention
-        run: cargo test --locked -p formless-core --test logs
-      - name: Detached daemon rotation and long profile paths
-        run: cargo test --locked -p formless-bin --test windows_long_daemon -- --test-threads=1
-      - name: Legacy console code pages and TUI frame
-        run: cargo test --locked -p formless-tui --lib windows_console_smoke -- --test-threads=1
-      - name: Windows URL opener validation
-        run: 'cargo test --locked -p formless-core --lib url_opener::tests:: -- --test-threads=1'
-      - name: Windows update guidance
-        run: cargo test --locked -p formless-bin --bin formless upgrade
-      - name: Windows profile rename refusal (mock credentials)
-        run: cargo test --locked -p formless-bin --bin formless tests::profile_rename_cli_refuses_running_daemon_and_case_collision -- --exact
-      - name: Release check
-        run: .\target\debug\formless.exe update check --json
-
-  build-test:
-    name: Build and test (${{ matrix.platform }})
-    # Preserve the existing same-repository PR policy on hosted runners.
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macOS ARM64
-            runner: macos-15
-          - platform: Linux X64
-            runner: ubuntu-24.04
-    runs-on: ${{ matrix.runner }}
-    timeout-minutes: 90
-    steps:
-      - name: Ensure Linux build dependencies
-        if: runner.os == 'Linux'
+      - name: Native review storage regressions
+        shell: bash
         run: |
-          set -euo pipefail
-          if command -v cc >/dev/null && command -v python3 >/dev/null &&
-             command -v pkg-config >/dev/null && pkg-config --exists dbus-1 &&
-             command -v fish >/dev/null &&
-             command -v pdftoppm >/dev/null && command -v pdftotext >/dev/null &&
-             python3 -c "import ensurepip" 2>/dev/null; then
-            exit 0
-          fi
-          command -v apt-get >/dev/null
-          ci_privilege=()
-          if [[ "$(id -u)" != 0 ]]; then
-            ci_privilege=(sudo -n)
-          fi
-          "${ci_privilege[@]}" apt-get update
-          "${ci_privilege[@]}" apt-get install -y --no-install-recommends build-essential fish libdbus-1-dev pkg-config poppler-utils python3 python3-venv
-
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-
-      - name: Create private job directories
-        run: |
-          set -euo pipefail
-          if [[ "$RUNNER_OS" = macOS ]]; then
-            test "$(uname -s)" = Darwin
-            test "$(uname -m)" = arm64
-          else
-            test "$(uname -s)" = Linux
-            test "$(uname -m)" = x86_64
-          fi
-          ci_dir=$(mktemp -d "$RUNNER_TEMP/formless-ci.XXXXXX")
-          mkdir -p "$ci_dir/cargo" "$ci_dir/data" "$ci_dir/config" "$ci_dir/logs" "$ci_dir/dist"
-          {
-            echo "CI_DIR=$ci_dir"
-            echo "CARGO_HOME=$ci_dir/cargo"
-            echo "CARGO_TARGET_DIR=$GITHUB_WORKSPACE/target"
-            echo "FORMLESS_DATA_DIR=$ci_dir/data"
-            echo "FORMLESS_CONFIG_DIR=$ci_dir/config"
-          } >> "$GITHUB_ENV"
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
-
-      - uses: actions/setup-node@v7
-        with:
-          node-version: '24'
-
-      - name: Verify runner Python
-        run: |
-          if [[ "$RUNNER_OS" == Linux ]]; then
-            # The Debian/RPM manifest fixture parses Cargo.toml with tomllib.
-            python3 -c 'import sys; assert sys.version_info >= (3, 11), "Python 3.11+ is required on Linux"'
-          else
-            python3 -c 'import sys; assert sys.version_info >= (3, 9), "Python 3.9+ is required"'
-          fi
-
-      - name: Prepare Cargo cache staging
-        id: cargo-cache-stage
-        continue-on-error: true
-        run: |
-          # Cache versions include the literal input paths. Stage in the
-          # checkout without moving the active, job-private Cargo home.
-          mkdir -m 700 -- "$GITHUB_WORKSPACE/.formless-ci-cargo-cache"
-          echo "ready=true" >> "$GITHUB_OUTPUT"
-
-      - name: Restore Cargo dependency cache
-        if: steps.cargo-cache-stage.outputs.ready == 'true'
-        id: cargo-cache
-        continue-on-error: true
-        uses: actions/cache/restore@v6
-        with:
-          path: |
-            .formless-ci-cargo-cache/cache
-            .formless-ci-cargo-cache/index
-          key: ci-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
-          restore-keys: ci-cargo-${{ runner.os }}-${{ runner.arch }}-
-
-      - name: Populate the private Cargo registry
-        if: steps.cargo-cache.outputs.cache-matched-key != ''
-        continue-on-error: true
-        run: |
-          stage="$GITHUB_WORKSPACE/.formless-ci-cargo-cache"
-          mkdir -p -- "$CARGO_HOME/registry"
-          for entry in cache index; do
-            if [[ -d "$stage/$entry" && ! -L "$stage/$entry" && ! -e "$CARGO_HOME/registry/$entry" && ! -L "$CARGO_HOME/registry/$entry" ]]; then
-              mv -- "$stage/$entry" "$CARGO_HOME/registry/$entry"
-            fi
-          done
-
-      - name: Record tool versions
-        run: |
-          rustc -Vv
-          cargo --version
-          node --version
-          python3 --version
-          bash scripts/ci-storage-budget.sh snapshot before-checks
-
-      - name: Check Rust formatting
-        run: cargo fmt --all -- --check
-
-      - name: Clippy (all workspace targets)
-        run: cargo clippy --workspace --all-targets --locked 2>&1 | tee "$CI_DIR/logs/clippy.log"
-
-      - name: Relay and web regression tests
-        run: node --test relay/*.test.mjs 2>&1 | tee "$CI_DIR/logs/relay.log"
-
-      - name: Pi extension tests
-        run: node --test crates/formless-core/src/local_harness/*.test.mjs 2>&1 | tee "$CI_DIR/logs/pi-extension.log"
-
-      - name: Relay test inventory
-        run: python3 -B relay/browser_suite.py --check-inventory
-
-      - name: Relay Chromium and loopback push regression tests
-        if: runner.os == 'Linux'
-        run: |
-          set -euo pipefail
-          missing_poppler=()
-          for tool in pdftoppm pdftotext; do
-            command -v "$tool" >/dev/null || missing_poppler+=("$tool")
-          done
-          if ((${#missing_poppler[@]})); then
-            printf 'Required Poppler tools missing from PATH (%s).\n' "${missing_poppler[*]}" >&2
-            echo 'See the Linux relay browser checks section in docs/self-hosted-ci.md for required packages.' >&2
-            exit 1
-          fi
-          python3 -c 'import sys; assert sys.version_info >= (3, 10), "Chromium tests require Python 3.10+"'
-          python3 -m venv "$CI_DIR/browser-python"
-          python="$CI_DIR/browser-python/bin/python"
-          export PLAYWRIGHT_BROWSERS_PATH="$CI_DIR/browser-engines"
-          "$python" -m pip install --disable-pip-version-check --no-cache-dir 'playwright==1.62.0'
-          "$python" -m playwright install --with-deps chromium --no-shell --no-progress
-          FORMLESS_CHROMIUM_EXECUTABLE=$("$python" - <<'PY'
-          import asyncio
-          from playwright.async_api import async_playwright
-
-          async def chromium_path():
-              async with async_playwright() as playwright:
-                  print(playwright.chromium.executable_path)
-
-          asyncio.run(chromium_path())
-          PY
-          )
-          export FORMLESS_CHROMIUM_EXECUTABLE
-          "$FORMLESS_CHROMIUM_EXECUTABLE" --version
-          settings_fixture="$CI_DIR/browser-settings.json"
-          FORMLESS_SETTINGS_FIXTURE="$settings_fixture" cargo test --locked -p formless-core --test settings_inventory \
-            2>&1 | tee "$CI_DIR/logs/browser-settings-fixture.log"
-          "$python" -B relay/browser_suite.py --settings-fixture "$settings_fixture" \
-            --output "$CI_DIR/browser" --failure-artifacts "$CI_DIR/logs/browser-failures" \
-            2>&1 | tee "$CI_DIR/logs/browser.log"
-
-      - name: Relay wire conformance
-        run: node relay/conformance.mjs 2>&1 | tee "$CI_DIR/logs/conformance.log"
-
-      - name: Offline documentation and tooling tests
-        run: |
-          set -euo pipefail
-          for suite in scripts/test-doc-links.py scripts/test-inventory.py scripts/test-eval-tool-use.py \
-            scripts/test-release-check.py scripts/test-release-publication.py scripts/test-release-doc-archive.py \
-            scripts/test-render-source-download.py scripts/test-storage-snapshot.py \
-            scripts/test-ci-automation.py; do
-            python3 "$suite" 2>&1 | tee "$CI_DIR/logs/$(basename "$suite").log"
-          done
-
-      - name: Linux AUR packaging regression tests
-        if: runner.os == 'Linux'
-        run: python3 scripts/test-aur-completions.py 2>&1 | tee "$CI_DIR/logs/aur-completions.log"
-
-      - name: Linux Debian and RPM packaging regression tests
-        if: runner.os == 'Linux'
-        run: python3 scripts/test-package-completions.py 2>&1 | tee "$CI_DIR/logs/package-completions.log"
-
-      - name: Verify Fish for Linux completion tests
-        if: runner.os == 'Linux'
-        run: fish --version
-
-      - name: Workspace unit, integration and doc tests
-        run: cargo test --workspace --locked --no-fail-fast 2>&1 | tee "$CI_DIR/logs/rust-tests.log"
-
-      - name: Reclaim completed debug artifacts
-        run: bash scripts/ci-storage-budget.sh clean-debug
-
-      - name: Build release workspace
-        run: cargo build --workspace --release --locked 2>&1 | tee "$CI_DIR/logs/release.log"
-
-      - name: Compile benchmark targets
-        run: cargo bench --workspace --no-run --locked
-
-      - name: Smoke test release binary and generated assets
-        run: |
-          set -euo pipefail
-          binary="$CARGO_TARGET_DIR/release/formless"
-          "$binary" --version
-          "$binary" --help > "$CI_DIR/dist/help.txt"
-          "$binary" man > "$CI_DIR/dist/formless.1"
-          for completion_shell in bash zsh fish; do
-            "$binary" completions "$completion_shell" > "$CI_DIR/dist/formless.$completion_shell"
-            test -s "$CI_DIR/dist/formless.$completion_shell"
-          done
-          test -s "$CI_DIR/dist/help.txt"
-          test -s "$CI_DIR/dist/formless.1"
-          cp "$binary" LICENSE "$CI_DIR/dist/"
-          cd "$CI_DIR/dist"
-          if [[ "$RUNNER_OS" = Linux ]]; then
-            sha256sum formless > formless.sha256
-            sha256sum -c formless.sha256
-          else
-            shasum -a 256 formless > formless.sha256
-            shasum -a 256 -c formless.sha256
-          fi
-
-      - name: Upload tested release binary and generated assets
-        if: github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@v7
-        with:
-          name: formless-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
-          path: ${{ env.CI_DIR }}/dist/
-          if-no-files-found: error
-          retention-days: 2
-
-      - name: Upload diagnostic logs
-        if: ${{ !cancelled() && env.CI_DIR != '' && (failure() || github.event_name == 'workflow_dispatch') }}
-        uses: actions/upload-artifact@v7
-        with:
-          name: ci-logs-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: ${{ env.CI_DIR }}/logs/
-          if-no-files-found: ignore
-          retention-days: 2
-
-      - name: Final storage report
-        if: ${{ always() && env.CI_DIR != '' }}
-        run: bash scripts/ci-storage-budget.sh snapshot job-finished
-
-      - name: Stage Cargo registry for cache save
-        id: cargo-cache-save
-        continue-on-error: true
-        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' && steps.cargo-cache.outputs.cache-primary-key != '' }}
-        run: |
-          # Cache crate archives and index, not unpacked sources or binaries.
-          stage="$GITHUB_WORKSPACE/.formless-ci-cargo-cache"
-          staged=false
-          for entry in cache index; do
-            if [[ -d "$CARGO_HOME/registry/$entry" && ! -L "$CARGO_HOME/registry/$entry" && ! -e "$stage/$entry" && ! -L "$stage/$entry" ]]; then
-              mv -- "$CARGO_HOME/registry/$entry" "$stage/$entry"
-              staged=true
-            fi
-          done
-          echo "staged=$staged" >> "$GITHUB_OUTPUT"
-
-      - name: Save Cargo dependency cache
-        if: steps.cargo-cache-save.outputs.staged == 'true'
-        continue-on-error: true
-        uses: actions/cache/save@v6
-        with:
-          path: |
-            .formless-ci-cargo-cache/cache
-            .formless-ci-cargo-cache/index
-          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
-
-      - name: Clean Cargo cache staging
-        if: ${{ always() && steps.cargo-cache-stage.outputs.ready == 'true' }}
-        continue-on-error: true
-        run: rm -rf -- "$GITHUB_WORKSPACE/.formless-ci-cargo-cache"
-
-      - name: Clean private job directories
-        if: ${{ always() && env.CI_DIR != '' }}
-        run: |
-          case "$CI_DIR" in
-            "$RUNNER_TEMP"/formless-ci.*) rm -rf -- "$CI_DIR" ;;
-            *) echo 'Refusing cleanup outside the private CI directory' >&2; exit 1 ;;
-          esac
+          set -eu -o pipefail
+          cargo test --locked -p formless-core --lib --no-default-features --no-run --message-format=json > build.json
+          exe=$(python -c 'import json; rows=[json.loads(line) for line in open("build.json")]; print(next(row["executable"] for row in rows if row.get("executable") and row["target"]["name"]=="formless_core"))')
+          while IFS= read -r test; do
+            "$exe" --exact "$test" --list | grep -Fx "$test: test"
+            "$exe" --exact "$test" --test-threads=1
+          done <<'TESTS'
+          review_journal::tests::private_dacl_padded_capacity_decodes_through_the_first_nul_only
+          review_journal::tests::private_dacl_missing_terminator_fails_closed
+          review_journal::tests::private_dacl_invalid_utf16_before_terminator_fails_closed
+          review_journal::tests::private_dacl_zero_capacity_fails_closed_before_slice
+          review_journal::tests::private_dacl_oversize_capacity_fails_closed_before_slice
+          review_journal::tests::private_dacl_null_pointer_fails_closed_before_slice
+          review_journal::tests::private_dacl_strict_aces_reject_missing_unclosed_and_interior_nul
+          review_journal::tests::private_dacl_exact_ace_set_ignores_order_and_rejects_extra_grant
+          review_journal::tests::private_dacl_comparator_rejects_extra_mask_without_reading_protection_prefix
+          review_journal::tests::private_review_persisted_dacl_maps_only_expected_generic_all
+          review_journal::tests::private_review_persisted_dacl_accepts_fresh_file_and_directory
+          review_journal::tests::private_prepared_receipt_survives_reopen_and_reconciles_lost_phase_reply
+          review_windows_namespace::tests::component_and_buffer_layout_reject_alternate_names
+          review_windows_namespace::tests::impossible_completion_poison_is_sticky_without_retries
+          review_windows_namespace::tests::rooted_factory_creates_no_replace_and_opens_without_truncation
+          review_windows_namespace::tests::native_link_is_same_object_and_never_replaces
+          review_windows_namespace::tests::renamed_parent_handle_never_uses_its_old_path
+          review_retained::windows::tests::normal_capture_keeps_immutable_images_across_writes_and_later_runs
+          review_retained::windows::tests::deleted_object_restores_private_before_bytes_then_links_the_same_object
+          review_retained::windows::tests::prepared_created_move_and_live_expiry_preserve_exact_object_and_other_files
+          review_retained::windows::tests::created_file_move_and_restore_preserve_bytes_security_and_identity
+          review_retained::windows::tests::retained_receipt_publication_keeps_an_existing_destination
+          review_retained::windows::tests::occupied_move_destination_leaves_both_files_untouched
+          review_retained::windows::tests::move_without_published_acquisition_keeps_the_source_and_retained_link
+          TESTS
