@@ -1700,6 +1700,7 @@
       cancelEventRender();
     }
     S.view = view;
+    S.navigation?.changed();
     renderWakeLock();
     prefs.set("view", view);
     if (view === "tools") { refreshTools(); refreshModules(); }
@@ -2018,6 +2019,196 @@
     return secret ? base + "#k=" + encodeURIComponent(secret) + "&s=" + encodeURIComponent(s.id)
       : base + "#s=" + encodeURIComponent(s.id);
   }
+  function messageDestination(fragment) {
+    if (!fragment.s || !/^\d+$/.test(fragment.m || "")) return null;
+    const seq = Number(fragment.m);
+    return Number.isSafeInteger(seq) ? { session: fragment.s, seq } : null;
+  }
+
+  function clearMessageHighlight() {
+    for (const mark of document.querySelectorAll("mark.message-find-match")) {
+      const parent = mark.parentNode;
+      mark.replaceWith(mark.textContent);
+      parent.normalize();
+    }
+  }
+
+  function markMessageMatch(node, query, occurrence, terms) {
+    const walker = document.createTreeWalker(node, NodeFilter.SHOW_TEXT);
+    const chunks = [];
+    let text = "";
+    while (walker.nextNode()) {
+      const chunk = walker.currentNode;
+      if (chunk.parentElement.closest("button, summary .targs, .sr-only, .diagram-view, [aria-hidden=true]"))
+        continue;
+      chunks.push({ chunk, start: text.length });
+      text += chunk.data;
+    }
+    const ranges = [];
+    const haystack = foldMap(text),
+      needle = foldMap(query).folded;
+    if (!needle) return;
+    for (let offset = 0, at; (at = haystack.folded.indexOf(needle, offset)) >= 0; offset = at + needle.length)
+      ranges.push([haystack.from[at], haystack.from[at + needle.length]]);
+    const matches = ranges.length
+      ? [ranges[Math.min(occurrence, ranges.length - 1)]]
+      : searchHighlightRanges(text, query, terms);
+    let first;
+    for (const [start, end] of matches.reverse())
+      for (const { chunk, start: base } of chunks) {
+        const lo = Math.max(0, start - base),
+          hi = Math.min(chunk.length, end - base);
+        if (hi <= lo) continue;
+        const selected = chunk.splitText(lo);
+        selected.splitText(hi - lo);
+        const mark = h("mark", { class: "message-find-match" }, selected.data);
+        selected.replaceWith(mark);
+        first ||= mark;
+      }
+    return first;
+  }
+
+  async function focusMessage(target, query = "", occurrence = 0, terms = null) {
+    const ticket = Symbol();
+    S.messageFocusTicket = ticket;
+    if (S.current !== target.session || S.sessionLoad?.status === "pending") await openSession(target.session);
+    if (S.messageFocusTicket !== ticket || S.current !== target.session) return;
+    if (S.view !== "chat") setView("chat");
+    const index = S.messages.findIndex(m => m.seq === target.seq);
+    if (index < 0) {
+      note("This message is unavailable in the Session.", true);
+      return;
+    }
+    S.follow = false;
+    reading.anchor = null;
+    const view = historyRender.window;
+    if (view?.session === target.session) {
+      view.jump = ticket;
+      view.start = Math.max(0, index - 8);
+    }
+    renderHistory();
+    const message = S.messages[index],
+      node = rendered.get(message.id);
+    if (!node) {
+      if (view?.jump === ticket) view.jump = null;
+      return;
+    }
+    node.showBody?.();
+    const box = $("transcript");
+    writeReadingTop(
+      box.scrollTop + node.getBoundingClientRect().top - box.getBoundingClientRect().top - box.clientHeight / 3
+    );
+    reading.anchor = captureReadingAnchor();
+    const pending = [];
+    for (const chip of node.querySelectorAll("details.chip")) {
+      if (!chip.open) {
+        pending.push(new Promise(resolve => chip.addEventListener("toggle", resolve, { once: true })));
+        chip.open = true;
+      }
+    }
+    await Promise.all(pending);
+    if (ticket !== S.messageFocusTicket || !node.isConnected) {
+      if (view?.jump === ticket) view.jump = null;
+      return;
+    }
+    clearMessageHighlight();
+    const match = query && markMessageMatch(node, query, occurrence, terms);
+    $("transcript").querySelector(".message-target")?.classList.remove("message-target");
+    node.classList.add("message-target");
+    const destination = match || node;
+    writeReadingTop(
+      box.scrollTop +
+        destination.getBoundingClientRect().top -
+        box.getBoundingClientRect().top -
+        box.clientHeight / 3
+    );
+    reading.anchor = captureReadingAnchor();
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() => {
+        if (view?.jump === ticket) view.jump = null;
+      })
+    );
+    setTimeout(() => node.classList.remove("message-target"), 1800);
+  }
+
+  function findInSession(step = 0) {
+    const box = $("message-find"),
+      query = $("message-query").value.trim(),
+      hits = [];
+    const needle = foldMap(query).folded;
+    if (needle)
+      for (const m of S.messages) {
+        let calls = [];
+        try {
+          calls = JSON.parse(m.meta || "{}")?.tool_calls || [];
+        } catch (_) {}
+        const fields = [m.content, ...calls.flatMap(call => [call.function?.name, call.function?.arguments])];
+        const text = foldMap(fields.filter(Boolean).join("\n")).folded;
+        for (let offset = 0, i = 0, at; (at = text.indexOf(needle, offset)) >= 0; offset = at + needle.length)
+          hits.push({ seq: m.seq, occurrence: i++ });
+      }
+    const current = box.findQuery === query && box.findSession === S.current ? box.findIndex : 0;
+    box.findIndex = hits.length ? (current + step + hits.length) % hits.length : 0;
+    box.findQuery = query;
+    box.findSession = S.current;
+    $("message-find-count").textContent = !query
+      ? ""
+      : hits.length
+        ? box.findIndex + 1 + " of " + hits.length
+        : "No matches";
+    $("message-prev").disabled = $("message-next").disabled = !hits.length;
+    if (hits.length) {
+      const hit = hits[box.findIndex];
+      void focusMessage({ session: S.current, seq: hit.seq }, query, hit.occurrence);
+    } else {
+      S.messageFocusTicket = null;
+      clearMessageHighlight();
+    }
+  }
+  function toggleMessageFind(open) {
+    const box = $("message-find");
+    box.hidden = !open;
+    $("find-session").setAttribute("aria-expanded", String(open));
+    if (open) {
+      $("message-query").focus();
+      $("message-query").select();
+      findInSession();
+    } else {
+      S.messageFocusTicket = null;
+      clearMessageHighlight();
+      $("find-session").focus();
+    }
+  }
+  $("find-session").onclick = () => toggleMessageFind($("message-find").hidden);
+  $("message-query").oninput = () => findInSession();
+  $("message-prev").onclick = () => findInSession(-1);
+  $("message-next").onclick = () => findInSession(1);
+  $("message-find-close").onclick = () => toggleMessageFind(false);
+  $("message-query").addEventListener("keydown", e => {
+    if (e.key === "Enter") {
+      e.preventDefault();
+      findInSession(e.shiftKey ? -1 : 1);
+    }
+    if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      toggleMessageFind(false);
+    }
+  });
+  window.addEventListener("keydown", e => {
+    if (
+      (e.ctrlKey || e.metaKey) &&
+      !e.altKey &&
+      e.key.toLowerCase() === "f" &&
+      S.view === "chat" &&
+      S.current &&
+      !activeDialog()
+    ) {
+      e.preventDefault();
+      toggleMessageFind(true);
+    }
+  });
+
   function copySessionLink(s) {
     const withKey = !S.local && !!rememberedSecret();
     navigator.clipboard.writeText(sessionLink(s)).then(
@@ -3098,8 +3289,11 @@
       if (cursor < text.length) snippet.append(text.slice(cursor));
       box.append(h("div", {
         class: "hit", tabindex: 0,
-        onclick: () => openSession(hit.session_id),
-        onkeydown: (e) => { if (e.key === "Enter") openSession(hit.session_id); },
+        role: "button",
+        onclick: () => focusMessage({session:hit.session_id, seq:hit.seq}, literal, 0, terms),
+        onkeydown: e => { if (e.key === "Enter" || e.key === " ") {
+          e.preventDefault(); void focusMessage({session:hit.session_id, seq:hit.seq}, literal, 0, terms);
+        } },
       }, h("div", { class: "meta" }, hit.session_name + " · #" + hit.seq + " " + hit.role), snippet));
     }
   }
@@ -5416,6 +5610,7 @@
     }
     const signature = [m.role, m.generated_by, m.content, m.meta, m.seq, m.role === "user" && m.generated_by == null ? sentElsewhere(m) : null];
     node.currentMessage = m;
+    if (Number.isSafeInteger(m.seq)) node.setAttribute("data-seq", String(m.seq));
     node.showBody = () => {
       if (node.messageSignature && signature.every((part, i) => part === node.messageSignature[i])) return;
       const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, i) => detail.open ? [i] : []);
@@ -5473,6 +5668,8 @@
     try { calls = JSON.parse(m.meta || "{}").tool_calls || []; } catch (_) {}
     const item = (label, run, cls) => h("button", { type: "button", class: cls || null, onclick: () => { closePopover(); run(); } }, label);
     const items = [];
+    if (Number.isSafeInteger(m.seq)) items.push(item("Copy link", () =>
+      copy(location.origin + location.pathname + "#s=" + encodeURIComponent(S.current) + "&m=" + m.seq, "message link")));
     if (m.role === "tool") items.push(item("Copy output", () => copy(m.content || "", "the output")));
     else if (m.content) {
       const text = m.role === "user" && m.generated_by != null ? m.content : messageCopyText(node);
@@ -5568,7 +5765,8 @@
         if (view !== historyRender.window || view.frame) return;
         view.frame = requestAnimationFrame(() => {
           view.frame = 0;
-          if (view !== historyRender.window || S.follow) return;
+          if (view !== historyRender.window || S.follow || view.jump) return;
+          if (reading.writeTop != null && Math.abs(box.scrollTop - reading.writeTop) <= 1 && performance.now() < reading.writeUntil) return;
           const viewport = box.getBoundingClientRect();
           const before = view.before.getBoundingClientRect(), after = view.after.getBoundingClientRect();
           if (view.before.isConnected && before.bottom > viewport.top - 40) {
@@ -7569,6 +7767,7 @@
     // nested prompt/viewer instead becomes the active layer.
     if (options.background && dialogStack.length) dialogStack.unshift(entry);
     else dialogStack.push(entry);
+    S.navigation?.changed();
     let pointerStartedOutside = false, pointerEndedOutside = false;
     entry.pointerdown = (e) => {
       pointerStartedOutside = e.target === node;
@@ -7613,6 +7812,7 @@
     if (entry) {
       if (popover && node.contains(popover)) closePopover({ restore: false });
       dialogStack.splice(index, 1);
+      S.navigation?.changed();
       releaseDialog(entry);
     }
     if (remove) node.remove();
@@ -10236,6 +10436,7 @@
     const seq = ++sessionSeq;
     closeSidebar();
     S.current = id;
+    S.navigation?.changed();
     S.sessionLoad = { id, status: "pending" };
     const snapshot = S.sessionSnapshot = { id, events: [], retrying: undefined, completedCompactionRuns: new Set() };
     if (!sameSession) {
@@ -11278,6 +11479,7 @@
   }
   function setSidebar(open, { focus = false } = {}) {
     $("sidebar").classList.toggle("open", open);
+    S.navigation?.changed();
     syncSidebar();
     if (open && focus && getComputedStyle($("sidebar")).position === "absolute" && focusVisible($("new-session"))) {
       $("new-session").focus({ preventScroll: true });
@@ -12302,7 +12504,14 @@
     if (S.linkedSession && !linked) note("That Session link points to a Session that no longer exists.", true);
     S.linkedSession = null;
     const target = linked || S.sessions.find((s) => s.id === S.current) || S.sessions.find((s) => s.id === saved) || S.mainChat || S.sessions[0];
-    if (target) await openSession(target.id, true);
+    if (target) {
+      await openSession(target.id, true);
+      if (linked && S.linkedMessage?.session === linked.id && S.current === linked.id) {
+        const destination = S.linkedMessage;
+        S.linkedMessage = null;
+        await focusMessage(destination);
+      }
+    }
     else renderAll();
     if (S.view !== "chat") setView(S.view);
     refreshTools();
@@ -13441,7 +13650,10 @@
           roomFor(bytes).then((room) => {
             bytes.fill(0);
             if (room !== S.room) return note("That link is for another daemon: open it in a new tab.", true);
-            if (S.sessions.some((x) => x.id === frag.s)) openSession(frag.s);
+            if (S.sessions.some((x) => x.id === frag.s)) {
+              const destination = frag.m ? messageDestination(frag) : null;
+              if (destination) void focusMessage(destination); else openSession(frag.s);
+            }
             else note("That Session link points to a Session that no longer exists.", true);
           });
         }
@@ -13450,14 +13662,17 @@
     }
     const local = document.querySelector('meta[name="formless-local"]');
     if (frag.s && !frag.local && (S.channel || local)) {
-      history.replaceState(null, "", location.pathname);
-      if (!S.channel) S.linkedSession = frag.s;
-      else if (S.sessions.some((s) => s.id === frag.s)) openSession(frag.s);
+      history.replaceState(S.navigation?.currentState() || null, "", location.pathname);
+      const destination = frag.m ? messageDestination(frag) : null;
+      if (!S.channel) { S.linkedSession = frag.s; S.linkedMessage = destination; }
+      else if (S.sessions.some(s => s.id === frag.s)) {
+        if (destination) void focusMessage(destination); else openSession(frag.s);
+      }
       else note("That Session link points to a Session that no longer exists.", true);
       return;
     }
     if (!local || !frag.local) return;
-    if (frag.s) S.linkedSession = frag.s;
+    if (frag.s) { S.linkedSession = frag.s; S.linkedMessage = frag.m ? messageDestination(frag) : null; }
     const token = frag.local;
     const old = S.ws;
     S.ws = null;
@@ -13465,6 +13680,99 @@
     if (old) old.close();
     connectLocal(token);
   });
+
+  function installAppHistory() {
+    let trail = [],
+      position = -1,
+      scope = null,
+      tag,
+      scheduled = false,
+      restoring = false;
+    let returningTo = null;
+    const snapshot = () => ({
+      session: S.current,
+      view: S.view,
+      drawer: $("sidebar").classList.contains("open") && getComputedStyle($("sidebar")).position === "absolute",
+      dialogs: dialogStack.filter(entry => entry.node.isConnected).length
+    });
+    const equal = (a, b) =>
+      a && a.session === b.session && a.view === b.view && a.drawer === b.drawer && a.dialogs === b.dialogs;
+    const state = i => ({ formlessNavigation: tag, position: i });
+    const record = () => {
+      scheduled = false;
+      if (!S.storageScope || !S.current || restoring || returningTo !== null) return;
+      const next = snapshot();
+      if (scope !== S.storageScope || position < 0) {
+        scope = S.storageScope;
+        tag = crypto.getRandomValues(new Uint32Array(2)).join("-");
+        position = 0;
+        trail = [next];
+        history.replaceState(state(0), "", location.pathname + location.search);
+        return;
+      }
+      const previous = trail[position];
+      if (equal(previous, next)) return;
+      // Closing an overlay with its Close button consumes the same entry
+      // as Back, so a second Back immediately reaches the previous route.
+      if (
+        previous.session === next.session &&
+        previous.view === next.view &&
+        (previous.dialogs > next.dialogs || (previous.drawer && !next.drawer))
+      ) {
+        let index = position - 1;
+        while (
+          index >= 0 &&
+          !equal(trail[index], next) &&
+          trail[index].session === next.session &&
+          trail[index].view === next.view &&
+          (trail[index].dialogs || trail[index].drawer)
+        )
+          index--;
+        if (index >= 0 && equal(trail[index], next)) {
+          returningTo = index;
+          history.go(index - position);
+          return;
+        }
+      }
+      trail.splice(++position, Infinity, next);
+      history.pushState(state(position), "", location.pathname + location.search);
+    };
+    const changed = () => {
+      if (!scheduled && !restoring) {
+        scheduled = true;
+        queueMicrotask(record);
+      }
+    };
+    window.addEventListener("popstate", async event => {
+      if (event.state?.formlessNavigation !== tag || scope !== S.storageScope) return;
+      const next = trail[event.state.position];
+      if (!next) return;
+      position = event.state.position;
+      if (returningTo === position) {
+        returningTo = null;
+        changed();
+        return;
+      }
+      returningTo = null;
+      restoring = true;
+      try {
+        while (dialogStack.length > next.dialogs) {
+          const before = activeDialog();
+          dismissDialog(before);
+          if (activeDialog() === before) return; // A required decision still owns focus.
+        }
+        if (S.current !== next.session && S.sessions.some(s => s.id === next.session))
+          await openSession(next.session, true);
+        if (next.view !== S.view) setView(next.view);
+        setSidebar(next.drawer);
+      } finally {
+        restoring = false;
+        changed();
+      }
+    });
+    return { changed, currentState: () => position >= 0 ? state(position) : null };
+  }
+  S.navigation = installAppHistory();
 
   (function init() {
     if (history.state?.forgetWarning) {
@@ -13480,6 +13788,7 @@
     }
     // A Session link (#s=…) opens that Session once connected.
     S.linkedSession = frag.s || null;
+    if (frag.s && frag.m) S.linkedMessage = messageDestination(frag);
     if (document.querySelector('meta[name="formless-local"]')) {
       if (!frag.local && location.hash) history.replaceState(null, "", location.pathname);
       connectLocal(frag.local || null);

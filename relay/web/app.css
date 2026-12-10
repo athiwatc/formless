@@ -1153,3 +1153,9 @@ body:has(.notice-stack > :not(.hidden)) .pair { padding-top: 1rem; }
 .tool-recent-bars .success { height: 100%; }
 .tool-recent-bars .failure { height: 30%; }
 .tool-recent-counts { display: block; font-size: 0.6875rem; white-space: nowrap; }
+
+#message-find:not([hidden]) { flex-basis: 100%; display: flex; align-items: center; flex-wrap: wrap; gap: .4rem; padding: .4rem .6rem; }
+#message-query { min-width: 6rem; flex: 1; }
+#message-find-count { font-variant-numeric: tabular-nums; }
+.message-target { outline: 2px solid var(--accent); outline-offset: -2px; }
+mark.message-find-match { background: Highlight; color: HighlightText; }
