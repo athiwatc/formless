@@ -2957,7 +2957,7 @@ mod tests {
             text.contains("net:example.com (can reach example.com over the network)"),
             "{text}"
         );
-        assert!(text.ends_with("or n to deny."));
+        assert!(text.ends_with("n to deny, or always deny to remember the denial."));
         let mut sensitive = approval.clone();
         if let Event::ApprovalRequested {
             capabilities,
