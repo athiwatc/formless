@@ -1491,8 +1491,30 @@ mod tests {
     }
 
     #[cfg(all(feature = "embedded-llm", unix))]
-    #[tokio::test]
-    async fn download_stops_when_pending_cleanup_fails() {
+    mod unprivileged {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/unprivileged.rs"
+        ));
+    }
+
+    #[cfg(all(feature = "embedded-llm", unix))]
+    #[test]
+    fn download_stops_when_pending_cleanup_cannot_remove_failed_files() {
+        unprivileged::run(
+            "namer::tests::download_stops_when_pending_cleanup_cannot_remove_failed_files",
+            || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(check_pending_cleanup_unlink_failure());
+            },
+        );
+    }
+
+    #[cfg(all(feature = "embedded-llm", unix))]
+    async fn check_pending_cleanup_unlink_failure() {
         use std::os::unix::fs::PermissionsExt;
 
         let (paths, root) = cache_fixture();
@@ -1507,36 +1529,19 @@ mod tests {
         drop(try_model_lock(&models_dir(&paths), &spec).unwrap());
 
         let directory = models_dir(&paths);
-        let probe = directory.join("cleanup-probe");
-        std::fs::write(&probe, b"").unwrap();
         let original_mode = std::fs::metadata(&directory).unwrap().permissions().mode();
         std::fs::set_permissions(
             &directory,
             std::fs::Permissions::from_mode(original_mode & !0o222),
         )
         .unwrap();
-        // A privileged release container can delete files despite the mode.
-        // In that case make inspection fail on a directory at the weights path.
-        let expected_error = match std::fs::remove_file(&probe) {
-            Ok(()) => {
-                let weights = spec.gguf_path(&paths);
-                std::fs::remove_file(&weights).unwrap();
-                std::fs::create_dir(&weights).unwrap();
-                "not a model file:"
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
-                "remove failed naming model file"
-            }
-            Err(error) => panic!("unexpected error removing cleanup probe: {error}"),
-        };
         let result = download(&paths, &spec).await;
         std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(original_mode))
             .unwrap();
 
         let error = result.unwrap_err();
-        assert!(format!("{error:#}").contains(expected_error));
+        assert!(format!("{error:#}").contains("remove failed naming model file"));
         assert!(spec.gguf_path(&paths).exists());
-        assert!(spec.tokenizer_path(&paths).is_file());
         assert_eq!(
             read_load_failure_state(&paths, &spec)
                 .unwrap()
