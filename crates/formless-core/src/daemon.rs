@@ -18745,12 +18745,13 @@ impl Daemon {
                         } else {
                             let before = {
                                 let mut f = filter.locked();
+                                let can_decide = f.can_decide_steps_for(session_id);
                                 let before = f.sessions.take().unwrap_or_default();
                                 f.sessions =
                                     Some(std::collections::HashSet::from([session_id.clone()]));
                                 f.deltas = false;
                                 f.transcript_attempts = true;
-                                f.can_decide_steps = false;
+                                f.can_decide_steps = can_decide;
                                 before
                             };
                             let now = filter.locked().sessions.clone().unwrap_or_default();
