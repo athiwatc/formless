@@ -41,6 +41,7 @@ pub const REVIEWED_STEER_RUN_FEATURE: &str = "reviewed_steer_run_v1";
 pub const TOPIC_ORCHESTRATION_FEATURE: &str = "topic_orchestration_v2";
 pub const MAIN_CHAT_BACKEND_FEATURE: &str = "main_chat_backend_v1";
 pub const USAGE_BY_DAY_UTC_OFFSET_FEATURE: &str = "usage_by_day_utc_offset_v1";
+pub const ASK_USER_FEATURE: &str = "ask_user";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -608,7 +609,7 @@ pub const FEATURES: &[&str] = &[
     "setting_env_override",
     "setting_map_merge",
     "subscribe_filter",
-    "ask_user",
+    ASK_USER_FEATURE,
     "approval_batches",
     "approval_context",
     "explicit_net_subdomains",
@@ -739,8 +740,14 @@ pub enum TranscriptAttemptClose {
 
 /// The highest version both peers speak, if any.
 pub fn negotiate(their_min: u32, their_max: u32) -> Option<u32> {
-    let v = their_max.min(PROTOCOL_VERSION);
-    (v >= their_min.max(MIN_PROTOCOL_VERSION)).then_some(v)
+    negotiate_ranges(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, their_min, their_max)
+}
+
+/// The highest version shared by two inclusive protocol ranges.
+pub fn negotiate_ranges(our_min: u32, our_max: u32, their_min: u32, their_max: u32) -> Option<u32> {
+    let min = our_min.max(their_min);
+    let max = our_max.min(their_max);
+    (min <= max).then_some(max)
 }
 
 /// The envelope id of a request line that failed to parse, when it is
@@ -1142,10 +1149,70 @@ pub struct MessageInfo {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CanvasVersionInfo {
+    pub version_id: String,
+    pub canvas_id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub version: u64,
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_from_version_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ServedModelInfo {
     pub name: String,
     pub via: String,
     pub requested: String,
+}
+
+#[cfg(test)]
+mod canvas_wire_tests {
+    use super::Request;
+    use serde_json::json;
+
+    #[test]
+    fn canvas_requests_round_trip_with_snake_case_tags() {
+        let requests = [
+            Request::ListCanvases {
+                session_id: "s".into(),
+            },
+            Request::CanvasHistory {
+                session_id: "s".into(),
+                canvas_id: "c".into(),
+            },
+            Request::ReadCanvasVersion {
+                session_id: "s".into(),
+                canvas_id: "c".into(),
+                version_id: "v".into(),
+            },
+            Request::SaveCanvasVersion {
+                session_id: "s".into(),
+                canvas_id: "c".into(),
+                expected_head_version_id: "v".into(),
+                content: "harmless".into(),
+                restore_from_version_id: Some("old".into()),
+            },
+        ];
+        let names = [
+            "list_canvases",
+            "canvas_history",
+            "read_canvas_version",
+            "save_canvas_version",
+        ];
+        for (request, name) in requests.into_iter().zip(names) {
+            let wire = serde_json::to_value(request).unwrap();
+            assert_eq!(wire["type"], json!(name));
+            let decoded: Request = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+    }
 }
 
 #[cfg(test)]
@@ -2490,6 +2557,13 @@ pub struct DescriptionReview {
     pub created_at: String,
 }
 
+/// Why a bundled Skill file was flagged during executable-content review.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillScriptFlag {
+    pub path: String,
+    pub reasons: Vec<String>,
+}
+
 /// An installed skill (SPEC §7.10).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SkillInfo {
@@ -2505,8 +2579,14 @@ pub struct SkillInfo {
     pub source: String,
     /// "user", "import" or "auto".
     pub author: String,
-    /// Bundles scripts (which never run on the host).
+    /// Contains files flagged as executable or script-like (never run on the host).
     pub has_scripts: bool,
+    /// Bundled files flagged as executable or script-like, with the reason.
+    #[serde(default)]
+    pub script_flags: Vec<SkillScriptFlag>,
+    /// Why executable-content classification could not be completed.
+    #[serde(default)]
+    pub script_classification_error: Option<String>,
     pub retired: bool,
     /// Times a Session loaded it.
     pub loads: i64,
@@ -3372,6 +3452,10 @@ pub enum Request {
     ImportMcpCandidate {
         candidate_id: String,
         skip_secrets: bool,
+        #[serde(default)]
+        allow_unresolved: bool,
+        #[serde(default)]
+        replace: bool,
     },
     /// Add a catalog server: `params` fill its placeholders (e.g. `path`);
     /// `name` defaults to the catalog id.
@@ -3387,6 +3471,8 @@ pub enum Request {
     McpImportCandidates {
         #[serde(default)]
         cwd: Option<String>,
+        #[serde(default)]
+        include_errors: bool,
     },
     /// Screen a description without saving or running anything.
     PreviewDescription {
@@ -3670,6 +3756,36 @@ pub enum Request {
         offset: Option<usize>,
         #[serde(default)]
         length: Option<usize>,
+    },
+    /// Read a bounded binary slice of an attachment recorded by this Session.
+    /// The daemon verifies the message reference and never returns its path.
+    GetAttachment {
+        session_id: String,
+        id: String,
+        #[serde(default)]
+        offset: Option<usize>,
+        #[serde(default)]
+        length: Option<usize>,
+    },
+    ListCanvases {
+        session_id: String,
+    },
+    CanvasHistory {
+        session_id: String,
+        canvas_id: String,
+    },
+    ReadCanvasVersion {
+        session_id: String,
+        canvas_id: String,
+        version_id: String,
+    },
+    SaveCanvasVersion {
+        session_id: String,
+        canvas_id: String,
+        expected_head_version_id: String,
+        content: String,
+        #[serde(default)]
+        restore_from_version_id: Option<String>,
     },
     /// Providers and Roles (SPEC §4.5): `{"providers": [...], "roles": {...}}`
     /// (never API keys; `has_key` says whether one is stored).
@@ -5511,6 +5627,51 @@ mod tests {
     }
 
     #[test]
+    fn one_version_skew_round_trips_in_both_directions() {
+        let old = PROTOCOL_VERSION;
+        let new = old.saturating_add(1);
+        for (id, client, daemon) in [(41, (old, old), (old, new)), (42, (old, new), (old, old))] {
+            let protocol = negotiate_ranges(client.0, client.1, daemon.0, daemon.1)
+                .expect("overlapping ranges");
+            let request = RequestEnvelope {
+                id,
+                protocol,
+                request: Request::Ping,
+            };
+            let wire = serde_json::to_string(&request).unwrap();
+            let daemon_request: RequestEnvelope = serde_json::from_str(&wire).unwrap();
+            assert_eq!(daemon_request.protocol, protocol);
+            assert!(matches!(daemon_request.request, Request::Ping));
+
+            let response = serde_json::json!({
+                "kind": "response",
+                "id": id,
+                "ok": true,
+                "result": {
+                    "protocol": daemon.1,
+                    "min_protocol": daemon.0,
+                    "max_protocol": daemon.1,
+                    "features": [ASK_USER_FEATURE],
+                    "newer_field": true
+                }
+            });
+            let client_response: ServerMessage = serde_json::from_value(response).unwrap();
+            let ServerMessage::Response {
+                id: response_id,
+                ok,
+                result: Some(result),
+                ..
+            } = client_response
+            else {
+                panic!("expected response")
+            };
+            assert_eq!(response_id, id);
+            assert!(ok);
+            assert_eq!(result["max_protocol"], daemon.1);
+        }
+    }
+
+    #[test]
     fn older_and_newer_envelopes_still_parse() {
         // One version behind: a Subscribe from before `client` existed.
         let old: RequestEnvelope = serde_json::from_str(
@@ -5533,6 +5694,19 @@ mod tests {
         assert!(matches!(newer.request, Request::Ping));
         let round = serde_json::to_string(&newer).unwrap();
         assert!(serde_json::from_str::<RequestEnvelope>(&round).is_ok());
+    }
+
+    #[test]
+    fn get_attachment_ranges_default_to_the_first_page() {
+        let envelope: RequestEnvelope = serde_json::from_value(serde_json::json!({
+            "id": 6,
+            "protocol": 1,
+            "request": {"type": "get_attachment", "session_id": "s1", "id": "a1"}
+        }))
+        .unwrap();
+        assert!(matches!(envelope.request, Request::GetAttachment {
+            session_id, id, offset: None, length: None
+        } if session_id == "s1" && id == "a1"));
     }
 
     #[test]

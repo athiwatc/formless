@@ -210,8 +210,10 @@ pub fn first_run(
     now: DateTime<Local>,
 ) -> Result<DateTime<Local>> {
     match (cron, at) {
-        (Some(c), _) => Cron::parse(c)?
-            .next_after(now)
+        (Some(_), Some(_)) => bail!("cron and at are mutually exclusive"),
+        (Some(c), None) => next_runs(c, now, 1)?
+            .into_iter()
+            .next()
             .context("cron never matches"),
         (None, Some(a)) => parse_at(a, now),
         (None, None) => bail!("give cron (recurring) or at (one-shot)"),
@@ -267,6 +269,7 @@ pub fn next_runs(cron: &str, now: DateTime<Local>, n: usize) -> Result<Vec<DateT
                 out.push(next);
                 t = next;
             }
+            None if out.is_empty() => bail!("cron never matches"),
             None => break,
         }
     }
@@ -825,6 +828,58 @@ mod schedule_tests {
         }
         let runs = next_runs("0 9 */2 * 1", now, 2).unwrap();
         assert_eq!(runs.iter().map(|at| at.day()).collect::<Vec<_>>(), [5, 19]);
+    }
+
+    #[test]
+    fn schedule_preview_first_run_matches_for_generated_times_around_boundaries() {
+        for (year, month, day) in [(2026, 1, 5), (2026, 3, 1), (2026, 11, 1), (2028, 2, 29)] {
+            for hour in [6, 10, 14, 18] {
+                for minute in [0, 17, 41] {
+                    let Some(target) = Local
+                        .with_ymd_and_hms(year, month, day, hour, minute, 0)
+                        .single()
+                    else {
+                        continue;
+                    };
+                    let weekday = target.weekday().num_days_from_sunday();
+                    let crons = [
+                        "* * * * *".to_string(),
+                        format!("{minute} {hour} * * *"),
+                        format!("{minute} {hour} * * {weekday}"),
+                        format!("{minute} {hour} {day} {month} *"),
+                        "@daily".to_string(),
+                    ];
+                    for cron in crons {
+                        for delta in [-1, 0, 1] {
+                            let now = target + Duration::seconds(delta);
+                            let preview = next_runs(&cron, now, 3).unwrap();
+                            let stored_next_run = first_run(Some(&cron), None, now).unwrap();
+                            assert_eq!(preview.first(), Some(&stored_next_run), "{cron} at {now}");
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn never_matching_schedules_and_conflicting_inputs_are_errors() {
+        let now = Local.with_ymd_and_hms(2026, 1, 4, 8, 0, 0).unwrap();
+        let never = "0 0 31 2 *";
+        assert_eq!(
+            first_run(Some(never), None, now).unwrap_err().to_string(),
+            "cron never matches"
+        );
+        assert_eq!(
+            next_runs(never, now, 3).unwrap_err().to_string(),
+            "cron never matches"
+        );
+        assert_eq!(
+            first_run(Some("* * * * *"), Some("in 30m"), now)
+                .unwrap_err()
+                .to_string(),
+            "cron and at are mutually exclusive"
+        );
     }
 
     #[test]

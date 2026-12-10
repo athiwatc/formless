@@ -1385,6 +1385,12 @@ enum McpAction {
         /// Copy env/header values to plaintext config.toml; default skips secrets.
         #[arg(long)]
         copy_secrets: bool,
+        /// Explicitly allow importing servers with unresolved placeholders.
+        #[arg(long)]
+        allow_unresolved: bool,
+        /// Explicitly replace servers whose sanitized name is already configured.
+        #[arg(long)]
+        replace: bool,
     },
     /// The end of a stdio server's stderr log
     Log {
@@ -2428,18 +2434,28 @@ fn exit_cli(code: i32) -> ! {
 
 fn main() {
     let _console = formless_tui::console_encoding::ConsoleEncoding::enable();
-    let cli = match Cli::try_parse() {
+    let code = cli_entry(std::env::args_os());
+    if code != 0 {
+        exit_cli(code);
+    }
+}
+
+fn cli_entry(args: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>) -> i32 {
+    let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) => {
             let _ = error.print();
-            exit_cli(error.exit_code());
+            return error.exit_code();
         }
     };
-    if let Err(e) = run_cli(cli) {
-        if !e.is::<DoctorProblems>() {
-            eprintln!("error: {e:#}");
+    match run_cli(cli) {
+        Ok(()) => 0,
+        Err(e) => {
+            if !e.is::<DoctorProblems>() {
+                eprintln!("error: {e:#}");
+            }
+            exit_code(&e)
         }
-        exit_cli(exit_code(&e));
     }
 }
 
@@ -2797,7 +2813,9 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             Cmd::Reset { .. }
                 | Cmd::Uninstall { .. }
                 | Cmd::Profiles {
-                    action: ProfilesAction::Rm { .. }
+                    action: ProfilesAction::Clone { .. }
+                        | ProfilesAction::Rename { .. }
+                        | ProfilesAction::Rm { .. }
                 }
         )
     );
@@ -6548,6 +6566,24 @@ fn print_bundle_description_preview(paths: &Paths, bundle: &Value) -> Result<()>
     Ok(())
 }
 
+fn print_skill_script_flags(flags: &Value) {
+    let Some(flags) = flags.as_array().filter(|flags| !flags.is_empty()) else {
+        return;
+    };
+    println!("flagged executable/script-like files (never run on the host):");
+    for flag in flags {
+        let path = flag["path"].as_str().unwrap_or_default();
+        let reasons = flag["reasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("; ");
+        println!("  {path:?}: {reasons}");
+    }
+}
+
 fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
     let daemon = |req: Request| -> Result<serde_json::Value> {
         formless_core::daemon::ensure_daemon(&paths)?;
@@ -6587,9 +6623,7 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
                 info["description"].as_str().unwrap_or_default()
             );
             print_description_evidence(&info);
-            if info["has_scripts"] == true {
-                println!("note: it bundles scripts; Formless never runs them on the host (port them to a Tool).");
-            }
+            print_skill_script_flags(&info["script_flags"]);
             if enable {
                 set(name, true)?;
             } else {
@@ -6633,8 +6667,10 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
                             .join("; ")
                     ));
                 }
-                if s["has_scripts"] == true {
-                    desc.push_str(" [scripts]");
+                if s["script_classification_error"].is_string() {
+                    desc.push_str(" [executable-content classification unavailable]");
+                } else if s["has_scripts"] == true {
+                    desc.push_str(" [executable content]");
                 }
                 if s["author"] == "auto" {
                     desc.push_str(" [auto]");
@@ -6661,14 +6697,7 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
             let r = daemon(Request::GetSkill { name })?;
             print_description_evidence(&r["skill"]);
             println!("{}", r["body"].as_str().unwrap_or_default());
-            if let Some(scripts) = r["scripts"].as_array().filter(|s| !s.is_empty()) {
-                println!(
-                    "\nscripts (never run on the host; the agent ports them to sandboxed Tools):"
-                );
-                for s in scripts {
-                    println!("  {}", s.as_str().unwrap_or_default());
-                }
-            }
+            print_skill_script_flags(&r["script_flags"]);
             println!("\nfiles:");
             for f in r["files"].as_array().into_iter().flatten() {
                 println!("  {}", f.as_str().unwrap_or_default());
@@ -6710,9 +6739,7 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
                 for f in r["files"].as_array().into_iter().flatten() {
                     println!("  {}", f.as_str().unwrap_or_default());
                 }
-                if info["has_scripts"] == true {
-                    println!("note: it bundles scripts; Formless never runs them on the host.");
-                }
+                print_skill_script_flags(&r["script_flags"]);
                 println!("enable it with `formless skills enable {name}`\n");
             }
         }
@@ -7528,7 +7555,7 @@ enum ConfigAction {
         #[arg(long)]
         replace: bool,
     },
-    /// Edit config.toml in $EDITOR; it is replaced only if it still parses
+    /// Edit config.toml in $EDITOR; it is replaced only if it remains valid
     Edit,
 }
 
@@ -7639,7 +7666,7 @@ fn config_cmd(paths: Paths, action: ConfigAction) -> Result<()> {
     Ok(())
 }
 
-/// `config edit`: edit a copy, check it parses as a Config, then replace
+/// `config edit`: edit a copy, validate it as a Config, then replace
 /// config.toml (a broken edit never lands; you can edit again).
 fn config_edit(paths: &Paths) -> Result<()> {
     use std::io::{BufRead, IsTerminal, Write};
@@ -7718,7 +7745,7 @@ fn config_edit(paths: &Paths) -> Result<()> {
                 return Ok(());
             }
             Err(e) => {
-                eprintln!("config.toml would not parse:\n{e:#}");
+                eprintln!("config.toml is invalid:\n{e:#}");
                 if !std::io::stdin().is_terminal() {
                     let _ = std::fs::remove_file(&draft);
                     anyhow::bail!("config.toml unchanged");
@@ -8511,7 +8538,6 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
             webhook,
             yes,
         } => {
-            let one_shot = at.is_some();
             if let Some(schedule) = cron.as_deref() {
                 let preview = daemon(Request::PreviewSchedule {
                     schedule: schedule.to_string(),
@@ -8546,7 +8572,7 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                 overlap,
                 deliver: (!deliver.is_empty()).then(|| deliver.into()),
             })?;
-            println!("{}", job_add_receipt(&j, one_shot)?);
+            println!("{}", job_add_receipt(&j)?);
             if let Some(w) = j["warning"].as_str() {
                 eprintln!("warning: {w}");
             }
@@ -8681,13 +8707,13 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
     Ok(())
 }
 
-fn job_add_receipt(job: &Value, one_shot: bool) -> Result<String> {
+fn job_add_receipt(job: &Value) -> Result<String> {
     let mut receipt = format!(
         "scheduled {} ({})",
         job["id"].as_str().unwrap_or_default(),
         job["cron"].as_str().unwrap_or("once")
     );
-    if one_shot {
+    {
         let next_run = job["next_run"]
             .as_str()
             .context("job creation did not return a resolved next_run")?;
@@ -8859,6 +8885,48 @@ fn memory_cmd(paths: Paths, action: MemoryAction) -> Result<()> {
         })?),
     }
     Ok(())
+}
+
+fn ensure_safe_mcp_import(
+    response: &Value,
+    candidates: &[Value],
+    output: &mut impl std::io::Write,
+) -> Result<()> {
+    if response["safe_import"] == true || candidates.is_empty() {
+        return Ok(());
+    }
+    for candidate in candidates {
+        writeln!(
+            output,
+            "{}  (from {})\n  {}",
+            candidate["name"].as_str().unwrap_or_default(),
+            candidate["source"].as_str().unwrap_or_default(),
+            candidate["target"].as_str().unwrap_or_default()
+        )?;
+    }
+    bail!("safe MCP import support is unavailable; update the daemon before importing")
+}
+
+#[cfg(test)]
+mod mcp_import_compat_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_candidate_array_is_listed_and_refused() {
+        let response = serde_json::json!([{
+            "name": "fixture-server",
+            "source": "Cursor project",
+            "target": "fixture-command"
+        }]);
+        let candidates = response.as_array().unwrap();
+        let mut output = Vec::new();
+        let error = ensure_safe_mcp_import(&response, candidates, &mut output).unwrap_err();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("fixture-server"));
+        assert!(output.contains("Cursor project"));
+        assert!(output.contains("fixture-command"));
+        assert!(error.to_string().contains("update the daemon"));
+    }
 }
 
 fn mcp_tool_access_label(tool: &Value) -> &'static str {
@@ -9270,14 +9338,41 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             }
             println!("add one with: formless mcp add ID [--param key=value]");
         }
-        McpAction::Import { yes, copy_secrets } => {
+        McpAction::Import {
+            yes,
+            copy_secrets,
+            allow_unresolved,
+            replace,
+        } => {
             let cwd = std::env::current_dir()
                 .ok()
                 .map(|d| d.to_string_lossy().into_owned());
-            let list = daemon(Request::McpImportCandidates { cwd })?;
-            let found = list.as_array().cloned().unwrap_or_default();
+            let list = daemon(Request::McpImportCandidates {
+                cwd,
+                include_errors: true,
+            })?;
+            for error in list["errors"].as_array().into_iter().flatten() {
+                println!(
+                    "{}: {}",
+                    error["source"].as_str().unwrap_or_default(),
+                    error["message"].as_str().unwrap_or_default()
+                );
+            }
+            let mut found = list["candidates"]
+                .as_array()
+                .cloned()
+                .or_else(|| list.as_array().cloned())
+                .unwrap_or_default();
+            for candidate in &mut found {
+                if candidate.get("unresolved").is_none() {
+                    candidate["unresolved"] = candidate["missing_env"].clone();
+                }
+            }
+            ensure_safe_mcp_import(&list, &found, &mut std::io::stdout().lock())?;
             if found.is_empty() {
-                println!("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
+                if list["errors"].as_array().is_none_or(Vec::is_empty) {
+                    println!("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
+                }
                 return Ok(());
             }
             use std::io::{BufRead, IsTerminal, Write};
@@ -9310,14 +9405,40 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                         "Skipping secret values; set env/header values yourself. Use --copy-secrets only to accept plaintext config.toml storage."
                     }
                 );
-                for m in cand["missing_env"].as_array().into_iter().flatten() {
+                let unresolved: Vec<&str> = cand["unresolved"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| value.as_str())
+                    .collect();
+                let allow_this = if unresolved.is_empty() {
+                    allow_unresolved
+                } else {
                     println!(
-                        "  not imported: {} (a placeholder; set it yourself)",
-                        m.as_str().unwrap_or_default()
+                        "  unresolved placeholders: {} (this server may not work until they are resolved)",
+                        unresolved.join(", ")
                     );
+                    if allow_unresolved {
+                        true
+                    } else if interactive && !yes {
+                        print!("  add despite unresolved placeholders? [y/N] ");
+                        std::io::stdout().flush()?;
+                        let mut line = String::new();
+                        std::io::stdin().lock().read_line(&mut line)?;
+                        matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+                    } else {
+                        println!("  skipped: pass --allow-unresolved to explicitly import it");
+                        false
+                    }
+                };
+                if !allow_this && !unresolved.is_empty() {
+                    if interactive && !yes {
+                        println!("  skipped: unresolved placeholders were not confirmed");
+                    }
+                    continue;
                 }
-                if cand["exists"] == true {
-                    println!("  skipped: a server named {name} is already configured");
+                if cand["exists"] == true && !replace {
+                    println!("  skipped: a server named {name} is already configured (pass --replace to replace it)");
                     continue;
                 }
                 let add = if yes {
@@ -9339,6 +9460,8 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                             .context("missing candidate reference")?
                             .into(),
                         skip_secrets: !copy_secrets,
+                        allow_unresolved: allow_this,
+                        replace,
                     })?;
                     println!("  added:   {name}");
                     println!(
@@ -11350,6 +11473,10 @@ mod tests {
 
     #[test]
     fn profile_clone_copies_tools_and_sessions_and_rekeys_only_stored_credentials() {
+        isolated_maintenance_assertions("clone");
+    }
+
+    fn profile_clone_assertions() {
         install_profile_test_keyring();
         let (_fixture, base) = MaintenanceFixture::new();
         let suffix = std::process::id().to_string();
@@ -11425,6 +11552,10 @@ mod tests {
 
     #[test]
     fn profile_rename_refuses_owned_profiles_and_rekeys_stored_secrets() {
+        isolated_maintenance_assertions("rename");
+    }
+
+    fn profile_rename_assertions() {
         install_profile_test_keyring();
         let (_fixture, base) = MaintenanceFixture::new();
         let suffix = std::process::id().to_string();
@@ -11462,6 +11593,218 @@ mod tests {
         );
         assert_eq!(formless_core::config::stored_api_key(&source), None);
         assert_eq!(formless_core::config::stored_relay_secret(&source), None);
+    }
+
+    #[test]
+    fn profile_clone_cli_can_clone_default() {
+        isolated_maintenance_assertions("clone-cli");
+    }
+
+    #[test]
+    fn profile_clone_cli_creates_missing_config_ancestors() {
+        isolated_maintenance_assertions("clone-cli-missing-config");
+    }
+
+    fn profile_clone_cli_missing_config_ancestors_assertions() {
+        let env = super::oauth_credential_env::EnvGuard::isolated();
+        install_profile_test_keyring();
+        let (_fixture, base) = MaintenanceFixture::new();
+        let missing_parent = base.config_dir.join("missing");
+        let config_dir = missing_parent.join("config");
+        env.set("FORMLESS_DATA_DIR", &base.data_dir);
+        env.set("FORMLESS_CONFIG_DIR", &config_dir);
+        drop(formless_core::Store::open(&base.db_file()).unwrap());
+        assert!(!missing_parent.exists());
+
+        assert_eq!(
+            super::cli_entry(["formless", "profiles", "clone", "default", "scratch"]),
+            0
+        );
+        assert!(config_dir.join("scratch/config.toml").is_file());
+        assert!(base.data_dir.join("scratch/formless.db").is_file());
+    }
+
+    #[test]
+    fn profile_rename_cli_can_rename_selected_source() {
+        isolated_maintenance_assertions("rename-cli");
+    }
+
+    #[test]
+    fn profile_rename_cli_refuses_running_daemon_and_case_collision() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let (fixture, base) = MaintenanceFixture::new();
+        let source = base.named("scratch").unwrap();
+        let occupied = base.named("work").unwrap();
+        let source_config = "[relay]\nenabled = false\n[naming]\nenabled = false\n";
+        let occupied_config = "# Existing profile\n";
+        for (profile, config, data) in [
+            (&source, source_config, "source data"),
+            (&occupied, occupied_config, "existing data"),
+        ] {
+            std::fs::create_dir_all(&profile.config_dir).unwrap();
+            std::fs::create_dir_all(&profile.data_dir).unwrap();
+            std::fs::write(profile.config_file(), config).unwrap();
+            std::fs::write(profile.data_dir.join("sentinel"), data).unwrap();
+        }
+
+        let command = |args: &[&str]| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            for (key, _) in std::env::vars_os() {
+                if key
+                    .to_string_lossy()
+                    .to_ascii_uppercase()
+                    .starts_with("FORMLESS_")
+                {
+                    cmd.env_remove(key);
+                }
+            }
+            cmd.args([
+                "--exact",
+                "tests::profile_rename_cli_process_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .current_dir(&fixture.0)
+            .env("FORMLESS_DATA_DIR", &base.data_dir)
+            .env("FORMLESS_CONFIG_DIR", &base.config_dir)
+            .env(
+                "FORMLESS_TEST_PROFILE_CLI_ARGS",
+                serde_json::to_string(args).unwrap(),
+            )
+            .stdin(Stdio::null());
+            cmd
+        };
+        let mut daemon = IsolatedMaintenanceProcess(
+            command(&["--profile", "scratch", "daemon", "serve", "--stay"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(
+                daemon.0.try_wait().unwrap().is_none(),
+                "daemon exited at startup"
+            );
+            if let Ok(status) = formless_tui::client::request_once_within(
+                &source,
+                super::Request::Status,
+                Duration::from_millis(200),
+            ) {
+                assert_eq!(status["pid"].as_u64(), Some(u64::from(daemon.0.id())));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture daemon never became ready"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let snapshot = || {
+            let files = [&source, &occupied].map(|profile| {
+                (
+                    std::fs::read(profile.config_file()).unwrap(),
+                    std::fs::read(profile.data_dir.join("sentinel")).unwrap(),
+                )
+            });
+            let roots = [&base.data_dir, &base.config_dir].map(|dir| {
+                let mut names: Vec<_> = std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            });
+            (files, roots)
+        };
+        let assert_refusal = |name: &str, reason: &str| {
+            let before = snapshot();
+            let output = command(&[
+                "--profile",
+                "scratch",
+                "profiles",
+                "rename",
+                "scratch",
+                name,
+            ])
+            .output()
+            .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains(reason), "{stderr}");
+            assert_eq!(snapshot(), before, "rename changed profile files or names");
+        };
+
+        assert_refusal("renamed", "cannot rename a running profile");
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "rename stopped the daemon"
+        );
+        super::stop_daemon(&source).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = daemon.0.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "fixture daemon did not exit");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        assert_refusal("WORK", "collides case-insensitively");
+    }
+
+    #[test]
+    #[ignore = "private CLI subprocess with an in-memory credential store"]
+    fn profile_rename_cli_process_fixture() {
+        install_profile_test_keyring();
+        let args: Vec<String> =
+            serde_json::from_str(&std::env::var("FORMLESS_TEST_PROFILE_CLI_ARGS").unwrap())
+                .unwrap();
+        super::exit_cli(super::cli_entry(
+            std::iter::once("formless".to_owned()).chain(args),
+        ));
+    }
+
+    fn profile_transfer_cli_assertions(source_name: &str, destination_name: &str, args: &[&str]) {
+        let env = super::oauth_credential_env::EnvGuard::isolated();
+        install_profile_test_keyring();
+        let (_fixture, base) = MaintenanceFixture::new();
+        env.set("FORMLESS_DATA_DIR", &base.data_dir);
+        env.set("FORMLESS_CONFIG_DIR", &base.config_dir);
+        let source = base.named(source_name).unwrap();
+        std::fs::create_dir_all(&source.data_dir).unwrap();
+        std::fs::create_dir_all(&source.config_dir).unwrap();
+        let config = "# Synthetic profile configuration\n";
+        std::fs::write(source.config_file(), config).unwrap();
+        let store = formless_core::Store::open(&source.db_file()).unwrap();
+        store
+            .create_session(Some("synthetic session".into()))
+            .unwrap();
+        drop(store);
+        let key = "synthetic-transfer-cli-key";
+        formless_core::config::save_api_key(&source, key).unwrap();
+        std::fs::remove_file(source.key_fallback_file()).unwrap();
+
+        assert_eq!(super::cli_entry(args.iter().copied()), 0);
+
+        assert_eq!(source.config_file().is_file(), source_name == "default");
+        assert_eq!(source.db_file().is_file(), source_name == "default");
+        let destination = base.named(destination_name).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(destination.config_file()).unwrap(),
+            config
+        );
+        let store = formless_core::Store::open(&destination.db_file()).unwrap();
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+        std::fs::remove_file(destination.key_fallback_file()).unwrap();
+        assert_eq!(
+            formless_core::config::stored_api_key(&destination).as_deref(),
+            Some(key)
+        );
     }
 
     #[test]
@@ -11901,7 +12244,15 @@ mod tests {
     fn isolated_maintenance_assertions(mode: &str) {
         assert!(matches!(
             mode,
-            "failure" | "inventory" | "release" | "refusal"
+            "clone"
+                | "clone-cli"
+                | "clone-cli-missing-config"
+                | "failure"
+                | "inventory"
+                | "release"
+                | "refusal"
+                | "rename"
+                | "rename-cli"
         ));
         let mut child = IsolatedMaintenanceProcess(
             std::process::Command::new(std::env::current_exe().unwrap())
@@ -11950,10 +12301,33 @@ mod tests {
     #[ignore = "private subprocess fixture for immediate maintenance lock assertions"]
     fn maintenance_isolation_child_fixture() {
         match std::env::var("FORMLESS_TEST_MAINTENANCE_ISOLATION").as_deref() {
+            Ok("clone") => profile_clone_assertions(),
+            Ok("clone-cli") => profile_transfer_cli_assertions(
+                "default",
+                "scratch",
+                &["formless", "profiles", "clone", "default", "scratch"],
+            ),
+            Ok("clone-cli-missing-config") => {
+                profile_clone_cli_missing_config_ancestors_assertions()
+            }
             Ok("failure") => uninstall_failure_assertions(),
             Ok("inventory") => uninstall_inventory_change_assertions(),
             Ok("release") => maintenance_release_assertions(),
             Ok("refusal") => maintenance_refusal_assertions(),
+            Ok("rename") => profile_rename_assertions(),
+            Ok("rename-cli") => profile_transfer_cli_assertions(
+                "scratch",
+                "renamed",
+                &[
+                    "formless",
+                    "--profile",
+                    "scratch",
+                    "profiles",
+                    "rename",
+                    "scratch",
+                    "renamed",
+                ],
+            ),
             _ => panic!("invoke only through the isolated maintenance parent tests"),
         }
     }

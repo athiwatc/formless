@@ -29,9 +29,11 @@ formless jobs preview "0 9 * * 1-5" --json
 ```
 
 The daemon interprets the schedule and projects up to three times from its
-current local time. The preview leaves Jobs unchanged. It can return fewer
-times or none, and does not guarantee that `jobs add` will accept the schedule
-or that a Job will fire. Use `jobs add --at` for one-shot times.
+current local time. Projected timestamps use RFC3339 with the daemon's local
+offset. The preview leaves Jobs unchanged. A recurring schedule
+with no next occurrence returns `cron never matches`, the same error as
+`jobs add`; other checks, such as the prompt and target, can still make adding
+the Job fail. Use `jobs add --at` for one-shot times.
 
 To create a recurring Job:
 
@@ -42,7 +44,7 @@ formless jobs add "Summarize this project's open work" --cron "0 9 * * 1-5"
 
 These are alternatives: create the one you want. Recurring schedules use
 the daemon host's local time. Check the next firings printed before the
-schedule is stored.
+schedule is stored. After saving, check the next run returned with the Job.
 
 Plain-English defaults are explicit: `weekly` means Monday at 00:00,
 `monthly` means day 1 at 00:00, `yearly`/`annually` means January 1 at

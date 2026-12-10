@@ -10,6 +10,26 @@ const source = readFileSync(new URL('./web/app.js', import.meta.url), 'utf8');
 test('web actions avoid native synchronous prompt and confirm calls', () => {
   assert.doesNotMatch(source.replace(/^\s*\/\/.*$/gm, ''), /\b(?:prompt|confirm)\s*\(/);
 });
+test('Skill review displays executable-content flag reasons', async () => {
+  let review;
+  const c = setup(['reviewSkill'], {
+    act: async request => {
+      assert.equal(request.type, 'get_skill');
+      assert.equal(request.name, 'reference');
+      return {
+        skill: { name: 'reference', version: 1 },
+        body: 'Read the reference.',
+        files: ['bin/fake-elf'],
+        script_flags: [{ path: 'bin/fake-elf', reasons: ['ELF magic'] }],
+      };
+    },
+    ask: async options => { review = options; },
+    descriptionReviewCard: () => null,
+  });
+  await c.reviewSkill('reference');
+  assert.match(review.text, /bin\/fake-elf: ELF magic/);
+  assert.match(review.text, /never run on the host/);
+});
 const fn = (name) => {
   const start = source.search(new RegExp('  (?:async )?function ' + name + '\\('));
   assert.ok(start >= 0, name);
@@ -72,7 +92,7 @@ function setup(names, extras = {}) {
     vm.runInContext(['currentRunTarget', 'ensureRunTarget'].map(fn).join('\n'), context);
   }
   const storageFunctions = ['outboxStorageKey','draftStorageKey','attachmentStorageKey','sessionCacheKey','outboxLockName','sessionStorageKey','loadDraft','normalizeTextareaValue','sharedSlashDraftKey','sharedSlashDraftValue','rememberSharedSlashDraft','clearSharedSlashDraft','clearEditedSharedSlashDraft','isSharedSlashDraft','shareSendBlocked','clearShareAttachmentFailure','resolveFailedSharedFiles','clearSubmittedDraft','loadOutbox','saveDraft','restoreDraft','persistOutbox','hasOutboxLock','withOutboxLock','refreshOutbox','activateStorageScope','loadAttachmentInventory','saveAttachmentInventory','refreshAttachmentInventory','fetchFreshAttachmentInventory','enqueueOutbox','canFlushOutbox','discardOutbox','flushOutbox','onStorage'];
-  const dependencies = [...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState', 'snapshotRetryActivity'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview'] : []), ...(names.some(name => ['pushOn', 'restorePushSubscription'].includes(name)) ? ['pushReplacementEndpoint'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
+  const dependencies = [...(names.includes('attachmentTags') ? ['attachmentReadWarning'] : []), ...(names.some(name => ['messageBody', 'renderHistory'].includes(name)) ? ['releaseAttachmentObjectUrls'] : []), ...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState', 'snapshotRetryActivity'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview'] : []), ...(names.some(name => ['pushOn', 'restorePushSubscription'].includes(name)) ? ['pushReplacementEndpoint'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
   if (names.includes('showNextAsk')) vm.runInContext(source.slice(source.indexOf('  let askResolve'), source.indexOf('  /** Promise-based prompt')), context);
   if (names.includes('renderApproval') || names.includes('branchSummaryReviewText')) {
     const start = source.indexOf('  const BIDI =');
@@ -970,14 +990,47 @@ test('web image budgets account for optimized bytes and check originals separate
     assert.deepEqual(Array.from(failed, file => file.name), preserveOriginal ? ['camera.png'] : []);
   }
 });
+test('web skips photos with no room without blocking exact-fit files in the batch', async () => {
+  const photo = new File(['image'], 'photo.png', { type: 'image/png' });
+  const nextPhoto = new File(['other'], 'other.png', { type: 'image/png' });
+  const fixed = new File(['four'], 'fixed.txt');
+  const smaller = new File(['ok'], 'smaller.txt');
+  const budgetError = 'attachment budget exceeded: a message may contain at most 4 attachments and 6 bytes total';
+  for (const { files, expectedDecodes, expectedUploads, expectedFailures } of [
+    { files: [photo, fixed, nextPhoto], expectedDecodes: [], expectedUploads: [fixed.name], expectedFailures: [photo, nextPhoto] },
+    { files: [photo, nextPhoto, smaller], expectedDecodes: [photo.name], expectedUploads: ['optimized.jpg', smaller.name], expectedFailures: [nextPhoto] },
+    { files: [fixed], expectedDecodes: [], expectedUploads: [fixed.name], expectedFailures: [] },
+    { files: [photo, smaller], expectedDecodes: [photo.name], expectedUploads: ['optimized.jpg', smaller.name], expectedFailures: [] },
+  ]) {
+    const notes = [], uploads = [], decodes = [];
+    const c = setup(['attachFiles'], {
+      request: async () => ({
+        attachments: [{ bytes: 2 }],
+        attachment_limits: { max_count: 4, max_total_bytes: 6, max_file_bytes: 6 },
+      }),
+      prepareImageAttachment: async file => {
+        decodes.push(file.name);
+        return new File(['ok'], 'optimized.jpg', { type: 'image/jpeg' });
+      },
+      uploadFile: async (_session, file) => { uploads.push(file.name); return { name: file.name }; },
+      refreshAttachmentInventory: async () => [],
+      note: message => notes.push(message),
+    });
+    const failed = await c.attachFiles(files);
+    assert.deepEqual(decodes, expectedDecodes);
+    assert.deepEqual(uploads, expectedUploads);
+    assert.deepEqual(Array.from(failed), expectedFailures);
+    assert.deepEqual(notes, expectedFailures.length ? [budgetError] : []);
+  }
+});
 test('web preflight rejects an over-budget optimized batch before uploading any file', async () => {
-  const notes = [], uploads = [];
+  const notes = [], uploads = [], decodes = [];
   const c = setup(['attachFiles'], {
     request: async () => ({
       attachments: [{ bytes: 2 }],
       attachment_limits: { max_count: 3, max_total_bytes: 6, max_file_bytes: 4 },
     }),
-    prepareImageAttachment: async file => file,
+    prepareImageAttachment: async file => { decodes.push(file.name); return file; },
     uploadFile: async (_session, file) => { uploads.push(file.name); return {}; },
     note: message => notes.push(message),
   });
@@ -987,6 +1040,7 @@ test('web preflight rejects an over-budget optimized batch before uploading any 
   ];
   const failed = await c.attachFiles(files);
   assert.deepEqual(Array.from(failed, file => file.name), ['small.txt', 'photo.jpg']);
+  assert.deepEqual(decodes, ['photo.jpg']);
   assert.deepEqual(uploads, []);
   assert.deepEqual(notes, ['attachment budget exceeded: a message may contain at most 3 attachments and 6 bytes total']);
 });
@@ -1229,6 +1283,34 @@ test('metadata-only message updates preserve Settings and Tools state', async ()
     assert.equal(c.S.messages.length, 3);
     assert.equal(historyRenders, 0);
   }
+});
+test('metadata-only attachment expiry refreshes the open fork history', async () => {
+  let historyRenders = 0;
+  const c = setup(['onEvent', 'refreshEditedMessages'], {
+    act: async request => {
+      assert.deepEqual({ ...request }, { type: 'get_session', id: 'fork' });
+      return { messages: [
+        { id: 'attached', role: 'user', seq: 1, content: 'Sent file', meta: JSON.stringify({ attachments: [
+          { id: 'artifact', name: 'forked.bin', expired: true },
+        ] }) },
+      ] };
+    },
+    renderHistory: () => { historyRenders++; },
+    notifyFor() {},
+  });
+  vm.runInContext('let sessionSeq = 2; let metadataRefreshSeq = 0;', c);
+  c.S.current = 'fork';
+  c.S.view = 'chat';
+  const message = {
+    id: 'attached', role: 'user', seq: 1, content: 'Sent file',
+    meta: JSON.stringify({ attachments: [{ id: 'artifact', name: 'forked.bin' }] }),
+  };
+  c.S.messages = [message];
+
+  await c.onEvent({ type: 'messages_edited', session_id: 'fork', metadata_only: true });
+
+  assert.equal(JSON.parse(message.meta).attachments[0].expired, true);
+  assert.equal(historyRenders, 1);
 });
 test('ordinary MessagesEdited events keep their full-reload behavior', () => {
   const opened = [];
@@ -1869,7 +1951,10 @@ test('import dialog discloses plaintext storage and sends only a reference plus 
       h: (tag, attrs, ...kids) => Object.assign(node(tag, attrs, ...kids), tag === 'input' ? { checked: !!attrs.checked } : {}),
       modal: (_, body) => { table = body; }, refreshSettings() {},
       act: async req => {
-        if (req.type === 'mcp_import_candidates') return [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'db-command', env: ['K'], headers: ['Authorization'], missing_env: [] }];
+        if (req.type === 'mcp_import_candidates') {
+          assert.equal(req.include_errors, true);
+          return { safe_import: true, candidates: [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'db-command', env: ['K'], headers: ['Authorization'], unresolved: [], exists: false }], errors: [] };
+        }
         imported = req; return { added: 'db', disabled: true };
       },
       ask: async opts => {
@@ -1881,7 +1966,55 @@ test('import dialog discloses plaintext storage and sends only a reference plus 
     await all(table).find(n => n.tag === 'button').attrs.onclick({ target: { replaceWith() {} } });
     assert.equal(imported.type, 'import_mcp_candidate'); assert.equal(imported.candidate_id, 'opaque');
     assert.equal(imported.skip_secrets, skipSecrets); assert.equal(imported.server, undefined);
+    assert.equal(imported.allow_unresolved, false); assert.equal(imported.replace, false);
   }
+});
+
+test('import dialog lists legacy candidate arrays but blocks unsafe imports', async () => {
+  let table, imported;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; }, refreshSettings() {},
+    act: async req => {
+      if (req.type === 'mcp_import_candidates') {
+        assert.equal(req.include_errors, true);
+        return [{ candidate_id: 'legacy', name: 'db', source: 'Cursor', target: 'db-command', env: [], headers: [], missing_env: ['env.KEY'] }];
+      }
+      imported = req; return { added: 'db', disabled: true };
+    },
+    ask: async () => assert.fail('legacy daemon must not be asked to import unsafely'),
+  });
+  await c.showMcpImport();
+  assert.match(plainText(table), /Unresolved placeholders .*env[.]KEY/);
+  assert.match(plainText(table), /Safe MCP import support is unavailable/);
+  assert.equal(all(table).some(n => n.tag === 'button'), false);
+  assert.equal(imported, undefined);
+});
+
+test('import dialog reports source errors and requires explicit confirmation for unresolved placeholders', async () => {
+  let table, imported;
+  const c = setup(['showMcpImport'], {
+    h: node,
+    modal: (_, body) => { table = body; }, refreshSettings() {},
+    act: async req => {
+      if (req.type === 'mcp_import_candidates') return {
+        safe_import: true,
+        candidates: [{ candidate_id: 'opaque', name: 'db', source: 'Cursor', target: 'db-command', env: [], headers: [], unresolved: ['args[0]'], exists: false }],
+        errors: [{ source: 'VS Code', message: 'could not parse fixture.json' }],
+      };
+      imported = req; return { added: 'db', disabled: true };
+    },
+    ask: async opts => {
+      assert.match(opts.text, /Unresolved placeholders: args\[0\]/);
+      assert.match(plainText(table), /VS Code: could not parse fixture.json/);
+      assert.match(plainText(table), /Unresolved placeholders/);
+      return true;
+    },
+  });
+  await c.showMcpImport();
+  await all(table).find(n => n.tag === 'button').attrs.onclick({ target: { replaceWith() {} } });
+  assert.equal(imported.allow_unresolved, true);
+  assert.equal(imported.replace, false);
 });
 
 test('persisted assistant stop reasons render explanatory notes when Session is reopened', () => {
@@ -3098,11 +3231,26 @@ test('Session comparison is strict local read-only data, with honest costs and s
 });
 
 test('paid model comparison has an explicit distinct command route', async () => {
-  const calls=[];const c=setup(['compareModelsCommand'],{act:async req=>{calls.push(req);return null;},note(){},refreshSessions(){}});
+  const calls=[],notes=[],prompts=[];const c=setup(['compareModelsCommand'],{ask:async options=>{prompts.push(options);assert.equal(calls.length,0);return true;},act:async req=>{calls.push(req);return {started:true};},note:text=>notes.push(text),refreshSessions(){}});
   await c.compareModelsCommand('cheap costly explicit prompt');
+  assert.equal(prompts.length,1);
+  assert.ok(prompts[0].text.includes('same working directory')&&prompts[0].text.includes('once per model'));
   assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{type:'compare_models',session_id:'A',models:['cheap','costly'],prompt:'explicit prompt'}]);
+  assert.ok(notes.some(text=>text.includes('shared working directory')&&text.includes('once per model')));
+  assert.ok(source.includes('no prompt: your last standalone user turn again'));
   assert.match(source,/name: "compare",[^\n]*run: compareSessionsCommand/);
-  assert.match(source,/name: "compare-models",[^\n]*run: compareModelsCommand/);
+  assert.match(source,/name: "compare-models",[^\n]*shared working directory[^\n]*run: compareModelsCommand/);
+});
+
+test('model comparison can be cancelled before launch', async () => {
+  const calls=[],prompts=[];
+  const c=setup(['compareModelsCommand'],{
+    ask:async options=>{prompts.push(options);return false;},
+    act:async request=>{calls.push(request);return {started:true};},
+  });
+  await c.compareModelsCommand('cheap costly');
+  assert.equal(prompts.length,1);
+  assert.equal(calls.length,0);
 });
 
 
@@ -4174,4 +4322,125 @@ test('Pulumi credentials get an approval warning only under the Pulumi directory
   for (const path of ['/work/credentials.json', '/work/.pulumi/stacks/dev.json']) {
     assert.deepEqual(Array.from(c.pathNote('fs:read:' + path, '/work')), [false, 'inside the working folder']);
   }
+});
+
+test('sent history shows typed, sized attachment rows, players and expiration', () => {
+  const h = (tag, attrs, ...children) => ({
+    tag, attrs, children: children.filter(child => child != null && child !== false),
+    append(...nodes) { this.children.push(...nodes); },
+  });
+  const c = setup(['attachmentTags', 'humanBytes'], { h });
+  const tree = c.attachmentTags({ session_id: 'A', meta: JSON.stringify({ attachments: [
+    { id: 'a1', name: 'voice.mp3', mime: 'audio/mpeg', bytes: 1500 },
+    { id: 'v1', name: 'clip.mp4', mime: 'video/mp4', bytes: 2048 },
+    { id: 'd1', name: 'report.pdf', mime: 'application/pdf', bytes: 4096 },
+    { id: 'old', name: 'old.png', mime: 'image/png', bytes: 5, expired: true },
+  ] }) });
+  const nodes = [];
+  const visit = value => {
+    if (!value || typeof value !== 'object') return;
+    nodes.push(value);
+    for (const child of value.children || []) visit(child);
+  };
+  visit(tree[0]);
+  const text = nodes.flatMap(node => node.children || []).filter(child => typeof child === 'string').join(' ');
+  assert.match(text, /voice\.mp3/);
+  assert.match(text, /audio\/mpeg/);
+  assert.match(text, new RegExp(c.humanBytes(1500)));
+  assert.match(text, /video\/mp4/);
+  assert.match(text, /name and size only/);
+  assert.match(text, /application\/pdf/);
+  assert.match(text, /expired/);
+  const buttons = nodes.filter(node => node.tag === 'button').map(node => node.children.join(''));
+  assert.deepEqual(buttons, ['Download', 'Play audio', 'Download', 'Play video', 'Download']);
+});
+
+test('attachment history downloads bytes in daemon-checked ranges', async () => {
+  const calls = [];
+  const c = setup(['attachmentBlob'], {
+    atob: globalThis.atob,
+    Blob: globalThis.Blob,
+    request: async request => {
+      calls.push(request);
+      return { id: 'a1', offset: request.offset, total_bytes: 6,
+        data_b64: request.offset === 0 ? 'YWJj' : 'ZGVm' };
+    },
+  });
+  const constantsStart = source.indexOf('  const ATTACHMENT_CHUNK_BYTES');
+  const functionStart = source.indexOf('\n  async function attachmentBlob', constantsStart);
+  assert.ok(constantsStart >= 0 && functionStart > constantsStart, 'attachment transfer constants');
+  vm.runInContext(source.slice(constantsStart, functionStart), c);
+  const blob = await c.attachmentBlob('A', { id: 'a1', mime: 'application/octet-stream' });
+  assert.equal(blob.type, 'application/octet-stream');
+  assert.equal(Buffer.from(await blob.arrayBuffer()).toString(), 'abcdef');
+  assert.deepEqual(calls.map(call => call.offset), [0, 3]);
+  assert.ok(calls.every(call => call.type === 'get_attachment' && call.session_id === 'A'));
+});
+
+test('history keeps playback URLs while retained and revokes them on rebuild or removal', () => {
+  const revoked = [];
+  const h = (tag, attrs, ...children) => ({
+    tag, attrs, children,
+    querySelectorAll() { return []; },
+    replaceChildren(...nodes) { this.children = nodes; },
+    append(...nodes) { this.children.push(...nodes); },
+  });
+  const c = setup(['messageBody', 'releaseAttachmentObjectUrls', 'reconcileChildren'], {
+    h,
+    refreshDiagrams() {},
+    URL: { revokeObjectURL: url => revoked.push(url) },
+  });
+  vm.runInContext('const rendered = new Map();', c);
+  const media = {
+    url: 'blob:playing',
+    getAttribute(name) { return name === 'data-attachment-object-url' ? this.url : null; },
+    removeAttribute() { this.url = null; },
+  };
+  const row = {
+    matches: () => false,
+    querySelectorAll: () => [media],
+    remove() { parent.firstChild = null; },
+    get nextSibling() { return null; },
+  };
+  const parent = {
+    firstChild: row,
+    insertBefore() { throw new Error('retained history row should not move'); },
+  };
+  c.reconcileChildren(parent, [row]);
+  assert.deepEqual(revoked, [], 'retained playback remains active');
+  c.reconcileChildren(parent, []);
+  assert.deepEqual(revoked, ['blob:playing'], 'removed playback is revoked');
+
+  media.url = 'blob:rebuilt';
+  const body = c.messageBody({ id: 'message', role: 'system-note', content: 'before' }, () => {});
+  const querySelectorAll = body.querySelectorAll.bind(body);
+  body.querySelectorAll = selector => selector === '[data-attachment-object-url]' ? [media] : querySelectorAll(selector);
+  c.messageBody({ id: 'message', role: 'system-note', content: 'after' }, () => {});
+  assert.deepEqual(revoked, ['blob:playing', 'blob:rebuilt'], 'rebuilt message media is revoked');
+});
+
+test('removed attachment rows do not allocate late playback object URLs', async () => {
+  const loading = deferred();
+  const created = [];
+  const h = (tag, attrs, ...children) => ({
+    tag, attrs: attrs || {}, children: children.filter(child => child != null && child !== false),
+    append(...nodes) { this.children.push(...nodes); },
+  });
+  const c = setup(['attachmentTags', 'humanBytes'], {
+    h,
+    attachmentBlob: () => loading.promise,
+    URL: { createObjectURL: blob => { created.push(blob); return 'blob:late'; } },
+  });
+  const [list] = c.attachmentTags({ session_id: 'A', meta: JSON.stringify({ attachments: [
+    { id: 'a1', name: 'voice.mp3', mime: 'audio/mpeg', bytes: 3 },
+  ] }) });
+  const row = list.children[0];
+  row.isConnected = true;
+  const play = row.children.find(child => child.tag === 'button' && child.children[0] === 'Play audio');
+  const playback = play.attrs.onclick({ currentTarget: play });
+  row.isConnected = false;
+  loading.resolve({});
+  await playback;
+  assert.deepEqual(created, []);
+  assert.equal(row.children.some(child => child.tag === 'audio'), false);
 });

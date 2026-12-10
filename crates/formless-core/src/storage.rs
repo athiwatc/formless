@@ -5,7 +5,7 @@ use formless_protocol::{
     TopicFeatureInfo, TopicInfo,
 };
 use formless_runtime::Capabilities;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{functions::FunctionFlags, params, types::ValueRef, Connection, OptionalExtension};
 use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
@@ -113,6 +113,15 @@ pub(crate) struct DatabaseMaintenanceStats {
     pub maintenance_busy: bool,
     pub truncate_attempted: bool,
     pub truncate_busy: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CanvasArtifactRecord {
+    pub id: String,
+    pub path: String,
+    pub preview: String,
+    pub bytes: i64,
+    pub created_at: String,
 }
 
 #[derive(Debug, Clone)]
@@ -1054,6 +1063,38 @@ CREATE TABLE IF NOT EXISTS tool_kv (
   updated_at TEXT NOT NULL, PRIMARY KEY (namespace, key));
 ";
 
+// Count existing data once and keep the profile admission check independent
+// of the number of keys. A rollback reverts both the payload and its charge.
+const SCHEMA_V85_TOOL_STORE_USAGE: &str = "
+CREATE TABLE IF NOT EXISTS tool_store_profile_usage (
+  singleton INTEGER PRIMARY KEY CHECK(singleton=1),
+  bytes INTEGER NOT NULL CHECK(bytes>=0));
+INSERT OR IGNORE INTO tool_store_profile_usage
+  SELECT 1, COALESCE(SUM(formless_utf8_bytes(namespace)+formless_utf8_bytes(key)+formless_utf8_bytes(value)),0)
+  FROM tool_kv WHERE namespace NOT GLOB 'harness:*';
+CREATE TRIGGER IF NOT EXISTS tool_store_usage_insert AFTER INSERT ON tool_kv
+WHEN new.namespace NOT GLOB 'harness:*'
+BEGIN
+  UPDATE tool_store_profile_usage
+    SET bytes=bytes+formless_utf8_bytes(new.namespace)+formless_utf8_bytes(new.key)+formless_utf8_bytes(new.value);
+END;
+CREATE TRIGGER IF NOT EXISTS tool_store_usage_delete AFTER DELETE ON tool_kv
+WHEN old.namespace NOT GLOB 'harness:*'
+BEGIN
+  UPDATE tool_store_profile_usage
+    SET bytes=bytes-formless_utf8_bytes(old.namespace)-formless_utf8_bytes(old.key)-formless_utf8_bytes(old.value);
+END;
+CREATE TRIGGER IF NOT EXISTS tool_store_usage_update AFTER UPDATE OF namespace, key, value ON tool_kv
+WHEN old.namespace NOT GLOB 'harness:*' OR new.namespace NOT GLOB 'harness:*'
+BEGIN
+  UPDATE tool_store_profile_usage SET bytes=bytes
+    - CASE WHEN old.namespace NOT GLOB 'harness:*'
+           THEN formless_utf8_bytes(old.namespace)+formless_utf8_bytes(old.key)+formless_utf8_bytes(old.value) ELSE 0 END
+    + CASE WHEN new.namespace NOT GLOB 'harness:*'
+           THEN formless_utf8_bytes(new.namespace)+formless_utf8_bytes(new.key)+formless_utf8_bytes(new.value) ELSE 0 END;
+END;
+";
+
 /// Full-text index over message content (SPEC §5.1 search), kept in step
 /// with `messages` by triggers and backfilled once.
 /// Orchestration scripts (SPEC §7.12). Nested Invocations link to theirs
@@ -1087,6 +1128,7 @@ INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
 /// Largest stored value (JSON bytes) and namespace total.
 pub const KV_MAX_VALUE: usize = 64 * 1024;
 pub const KV_MAX_NAMESPACE: i64 = 5 * 1024 * 1024;
+const KV_MAX_PROFILE: i64 = 50 * 1024 * 1024;
 
 /// Token use of one model: (model, prompt, completion, cached,
 /// provider-reported USD when every request reported one).
@@ -1308,7 +1350,7 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
 }
 
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 85;
+pub const SCHEMA_VERSION: i64 = 86;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1616,7 +1658,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 83] = [
+const MIGRATIONS: [(i64, MigrationStep); 84] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -1989,7 +2031,8 @@ const MIGRATIONS: [(i64, MigrationStep); 83] = [
         add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
     }),
     (84, |c| add_column(c, "subagents", "served_model TEXT")),
-    (85, |c| {
+    (85, |c| Ok(c.execute_batch(SCHEMA_V85_TOOL_STORE_USAGE)?)),
+    (86, |c| {
         add_column(c, "jobs", "schedule_text TEXT")?;
         c.execute(
             "UPDATE jobs SET schedule_text=cron WHERE schedule_text IS NULL AND cron IS NOT NULL",
@@ -2006,6 +2049,7 @@ pub(crate) fn schema_at(version: i64) -> Result<Connection> {
         return Err(anyhow!("unsupported backup schema v{version}"));
     }
     let conn = Connection::open_in_memory()?;
+    register_utf8_bytes(&conn)?;
     for (target, step) in MIGRATIONS {
         if target <= version {
             step(&conn)?;
@@ -2014,11 +2058,34 @@ pub(crate) fn schema_at(version: i64) -> Result<Connection> {
     Ok(conn)
 }
 
+fn register_utf8_bytes(conn: &Connection) -> Result<()> {
+    // SQLite's octet_length counts bytes in the database encoding. Rusqlite
+    // exposes TEXT as UTF-8, so this uses the same units as Rust's str::len
+    // even for restored UTF-16 profiles, including embedded NULs.
+    conn.create_scalar_function(
+        "formless_utf8_bytes",
+        1,
+        FunctionFlags::SQLITE_UTF8
+            | FunctionFlags::SQLITE_DETERMINISTIC
+            | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| match ctx.get_raw(0) {
+            ValueRef::Null => Ok(None),
+            ValueRef::Text(bytes) | ValueRef::Blob(bytes) => Ok(Some(bytes.len() as i64)),
+            value => Err(rusqlite::Error::InvalidFunctionParameterType(
+                0,
+                value.data_type(),
+            )),
+        },
+    )?;
+    Ok(())
+}
+
 /// Bring the schema to [`SCHEMA_VERSION`] (SPEC §9.4). An existing
 /// database is backed up first; each step runs in its own transaction
 /// together with its version bump, so a failure leaves the database at
 /// the last completed version.
 fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
+    register_utf8_bytes(conn)?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if unsupported_preview_schema(version) {
         return Err(anyhow!("database schema v{version} is an unsupported preview schema (this build writes v{SCHEMA_VERSION})"));
@@ -2462,6 +2529,7 @@ impl Store {
     pub fn open_reader(file: &Path) -> Result<Self> {
         let conn = Connection::open(file).with_context(|| format!("open db {}", file.display()))?;
         conn.execute_batch(READER_PRAGMAS)?;
+        register_utf8_bytes(&conn)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE);
         Ok(Self {
             conn,
@@ -3332,6 +3400,139 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?)
+    }
+
+    pub(crate) fn model_comparison_context(
+        &self,
+        session_id: &str,
+    ) -> Result<(i64, Option<(i64, String)>)> {
+        let messages = self.list_messages(session_id)?;
+        let snapshot_up_to = Self::completed_turn_boundary(&messages)?;
+        let last_standalone_user = messages
+            .iter()
+            .rev()
+            .find(|message| Self::is_standalone_user_message(message))
+            .map(|message| (message.seq, message.content.clone()));
+        Ok((snapshot_up_to, last_standalone_user))
+    }
+
+    fn is_standalone_user_message(message: &MessageInfo) -> bool {
+        Self::is_comparison_turn_start(message) && message.generated_by.is_none()
+    }
+
+    fn is_comparison_turn_start(message: &MessageInfo) -> bool {
+        message.role == "user" && !Self::is_steer_message(message)
+    }
+
+    fn is_steer_message(message: &MessageInfo) -> bool {
+        message
+            .meta
+            .as_deref()
+            .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+            .is_some_and(|meta| meta.get("steer").is_some_and(|steer| !steer.is_null()))
+    }
+
+    fn comparison_tool_call_ids(message: &MessageInfo) -> Result<Option<Vec<String>>> {
+        if message.role != "assistant"
+            || !message
+                .meta
+                .as_deref()
+                .is_some_and(|meta| meta.contains("\"tool_calls\""))
+        {
+            return Ok(None);
+        }
+        let meta: Value = serde_json::from_str(message.meta.as_deref().unwrap_or("{}"))?;
+        let Some(calls) = meta["tool_calls"]
+            .as_array()
+            .filter(|calls| !calls.is_empty())
+        else {
+            return Ok(None);
+        };
+        let ids = calls
+            .iter()
+            .map(|call| call["id"].as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .context("comparison snapshot found a tool call without an id")?;
+        Ok(Some(ids))
+    }
+
+    fn assistant_response_was_truncated(message: &MessageInfo) -> bool {
+        message.role == "assistant"
+            && message
+                .meta
+                .as_deref()
+                .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                .is_some_and(|meta| {
+                    meta["truncated"] == true
+                        || meta["stop_reason"] == "model_context_window_exceeded"
+                        || meta["stop_reason"] == "max_tokens"
+                })
+    }
+
+    fn completed_turn_boundary(messages: &[MessageInfo]) -> Result<i64> {
+        let mut safe_up_to = 0;
+        let mut turn_open = false;
+        let mut pending_tool_calls = BTreeSet::new();
+
+        for message in messages {
+            if Self::assistant_response_was_truncated(message) {
+                return Ok(safe_up_to);
+            }
+
+            if Self::is_comparison_turn_start(message) {
+                if turn_open {
+                    return Ok(safe_up_to);
+                }
+                turn_open = true;
+            }
+
+            if let Some(call_ids) = Self::comparison_tool_call_ids(message)? {
+                if !pending_tool_calls.is_empty() {
+                    return Ok(safe_up_to);
+                }
+                turn_open = true;
+                pending_tool_calls.extend(call_ids);
+                continue;
+            }
+
+            if message.role == "tool" {
+                if let Some(call_id) = message
+                    .meta
+                    .as_deref()
+                    .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                    .and_then(|meta| meta["tool_call_id"].as_str().map(str::to_owned))
+                {
+                    pending_tool_calls.remove(&call_id);
+                }
+                continue;
+            }
+
+            if message.role == "system-note" {
+                if !turn_open && pending_tool_calls.is_empty() {
+                    safe_up_to = message.seq;
+                }
+                continue;
+            }
+
+            if message.role == "assistant" {
+                let paused = message
+                    .meta
+                    .as_deref()
+                    .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                    .is_some_and(|meta| meta["stop_reason"].as_str() == Some("pause_turn"));
+                if paused {
+                    turn_open = true;
+                    continue;
+                }
+                if !pending_tool_calls.is_empty() {
+                    return Ok(safe_up_to);
+                }
+                safe_up_to = message.seq;
+                turn_open = false;
+            }
+        }
+
+        Ok(safe_up_to)
     }
 
     /// Suggest-name prompt: the latest four nonblank user rows, in transcript
@@ -4970,9 +5171,9 @@ impl Store {
                 .unwrap_or(0))
         };
         Ok(serde_json::json!({
-            "messages": sum("SELECT SUM(length(content) + COALESCE(length(meta),0)) FROM messages")?,
-            "invocations": sum("SELECT SUM(length(input) + length(output) + length(error) + length(served_models)) FROM invocations")?,
-            "tool_versions": sum("SELECT SUM(length(code) + length(input_schema) + length(output_schema)) FROM tool_versions")?,
+            "messages": sum("SELECT SUM(formless_utf8_bytes(content) + COALESCE(formless_utf8_bytes(meta),0)) FROM messages")?,
+            "invocations": sum("SELECT SUM(formless_utf8_bytes(input) + formless_utf8_bytes(output) + formless_utf8_bytes(error) + formless_utf8_bytes(served_models)) FROM invocations")?,
+            "tool_versions": sum("SELECT SUM(formless_utf8_bytes(code) + formless_utf8_bytes(input_schema) + formless_utf8_bytes(output_schema)) FROM tool_versions")?,
             "run_files": sum("SELECT SUM(COALESCE(length(before),0)) FROM run_files")?,
             "routing": self.routing_receipt_usage()?,
         }))
@@ -5887,6 +6088,10 @@ impl Store {
     /// result (the Run stopped mid-batch), as (call id, tool name).
     pub fn dangling_tool_calls(&self, session_id: &str) -> Result<Vec<(String, String)>> {
         let msgs = self.list_messages(session_id)?;
+        Self::dangling_tool_calls_in_messages(&msgs)
+    }
+
+    fn dangling_tool_calls_in_messages(msgs: &[MessageInfo]) -> Result<Vec<(String, String)>> {
         let Some(pos) = msgs.iter().rposition(|m| {
             m.role == "assistant"
                 && m.meta
@@ -6181,8 +6386,8 @@ impl Store {
         // Look-up and insert under one write lock: two connections (the
         // daemon and a CLI import) creating one name must serialise into
         // versions of one Tool, not race on the unique name (SPEC §16).
-        if !self.conn.is_autocommit() {
-            return self.create_tool_version_locked(
+        let create = |store: &Self| {
+            store.create_tool_version_locked(
                 name,
                 description,
                 input_schema,
@@ -6192,27 +6397,14 @@ impl Store {
                 memory_mb,
                 author,
                 policy,
-            );
+            )
+        };
+        if self.conn.is_autocommit() {
+            // The guard rolls back even if SQLite rejects COMMIT.
+            self.transaction(create)
+        } else {
+            create(self)
         }
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let out = self.create_tool_version_locked(
-            name,
-            description,
-            input_schema,
-            output_schema,
-            code,
-            caps,
-            memory_mb,
-            author,
-            policy,
-        );
-        match &out {
-            Ok(_) => self.conn.execute_batch("COMMIT")?,
-            Err(_) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-            }
-        }
-        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -7501,29 +7693,87 @@ impl Store {
     /// Store a JSON value, within the size caps.
     pub fn kv_set(&self, namespace: &str, key: &str, value: &Value) -> Result<()> {
         if key.is_empty() || key.len() > 256 {
-            anyhow::bail!("store keys must be 1-256 characters");
+            anyhow::bail!("store keys must be 1-256 UTF-8 bytes");
         }
         let text = value.to_string();
         if text.len() > KV_MAX_VALUE {
-            anyhow::bail!("store value is larger than {} KB", KV_MAX_VALUE / 1024);
+            anyhow::bail!("store value is larger than {} KiB", KV_MAX_VALUE / 1024);
         }
-        let used: i64 = self.conn.query_row(
-            "SELECT COALESCE(SUM(length(value)+length(key)),0) FROM tool_kv WHERE namespace=?1 AND key!=?2",
-            params![namespace, key],
-            |r| r.get(0),
-        )?;
-        if used + (text.len() + key.len()) as i64 > KV_MAX_NAMESPACE {
-            anyhow::bail!(
-                "store namespace is full ({} MB); delete keys first",
-                KV_MAX_NAMESPACE / 1024 / 1024
-            );
-        }
-        self.ex(
-            "INSERT INTO tool_kv(namespace,key,value,updated_at) VALUES(?1,?2,?3,?4)
-             ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-            params![namespace, key, text, now()],
-        )?;
-        Ok(())
+        let new_bytes = (text.len() + key.len()) as i64;
+        // Keep admission and the write under the same SQLite writer lock.
+        self.transaction(|st| {
+            let used: i64 = st.ps(
+                "SELECT COALESCE(SUM(formless_utf8_bytes(value)+formless_utf8_bytes(key)),0)
+                 FROM tool_kv WHERE namespace=?1 AND key!=?2",
+            )?.query_row(params![namespace, key], |r| r.get(0))?;
+            if used + new_bytes > KV_MAX_NAMESPACE {
+                anyhow::bail!(
+                    "store namespace is full ({} MiB); delete keys first",
+                    KV_MAX_NAMESPACE / 1024 / 1024
+                );
+            }
+            // Tool data has its own budget so filling it cannot block harness
+            // bookkeeping such as saving a registry Undo receipt.
+            if !namespace.starts_with("harness:") {
+                let used: i64 = st.ps(
+                    "SELECT bytes - COALESCE((
+                       SELECT formless_utf8_bytes(namespace)+formless_utf8_bytes(key)+formless_utf8_bytes(value)
+                       FROM tool_kv WHERE namespace=?1 AND key=?2
+                     ),0) FROM tool_store_profile_usage WHERE singleton=1",
+                )?.query_row(params![namespace, key], |r| r.get(0))?;
+                if used + new_bytes + namespace.len() as i64 > KV_MAX_PROFILE {
+                    anyhow::bail!(
+                        "profile Tool store is full ({} MiB); delete keys first",
+                        KV_MAX_PROFILE / 1024 / 1024
+                    );
+                }
+            }
+            st.ex(
+                "INSERT INTO tool_kv(namespace,key,value,updated_at) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(namespace,key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
+                params![namespace, key, text, now()],
+            )?;
+            Ok(())
+        })
+    }
+
+    /// Logical Tool payload bytes, orphaned shared namespace count and bytes.
+    pub(crate) fn tool_store_usage(&self) -> Result<(i64, usize, i64)> {
+        self.read_transaction(|st| {
+            let mut specs = st.ps(
+                "SELECT DISTINCT cap.value FROM tool_versions v,
+                 json_each(CASE WHEN json_valid(v.capabilities) THEN v.capabilities ELSE '[]' END) cap
+                 WHERE cap.type='text'",
+            )?;
+            let declared: std::collections::HashSet<String> = specs
+                .query_map([], |row| row.get::<_, String>(0))?
+                .filter_map(|row| match row {
+                    Ok(spec) => spec.trim().strip_prefix("store:").map(|ns| Ok(ns.to_owned())),
+                    Err(error) => Some(Err(error)),
+                })
+                .collect::<rusqlite::Result<_>>()?;
+
+            let mut usage = st.ps(
+                "SELECT namespace, SUM(formless_utf8_bytes(namespace)+formless_utf8_bytes(key)+formless_utf8_bytes(value))
+                 FROM tool_kv WHERE namespace NOT GLOB 'harness:*'
+                 GROUP BY namespace",
+            )?;
+            let mut rows = usage.query([])?;
+            let (mut total_bytes, mut orphaned_count, mut orphaned_bytes) = (0, 0, 0);
+            while let Some(row) = rows.next()? {
+                let namespace: String = row.get(0)?;
+                let bytes: i64 = row.get(1)?;
+                total_bytes += bytes;
+                if namespace
+                    .strip_prefix("shared:")
+                    .is_some_and(|shared| !declared.contains(shared))
+                {
+                    orphaned_count += 1;
+                    orphaned_bytes += bytes;
+                }
+            }
+            Ok((total_bytes, orphaned_count, orphaned_bytes))
+        })
     }
 
     pub fn kv_delete(&self, namespace: &str, key: &str) -> Result<bool> {
@@ -8042,6 +8292,8 @@ impl Store {
             source: r.get("source")?,
             author: r.get("author")?,
             has_scripts: r.get::<_, i64>("has_scripts")? != 0,
+            script_flags: Vec::new(),
+            script_classification_error: None,
             retired: r.get::<_, i64>("retired")? != 0,
             loads: r.get("loads")?,
             runs: r.get("runs")?,
@@ -8461,6 +8713,14 @@ impl Store {
         self.ex(
             "INSERT OR REPLACE INTO mcp_server_grants(server, approved_at) VALUES(?1, ?2)",
             params![server, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_mcp_server(&self, server: &str) -> Result<()> {
+        self.ex(
+            "DELETE FROM mcp_server_grants WHERE server=?1",
+            params![server],
         )?;
         Ok(())
     }
@@ -8996,6 +9256,45 @@ impl Store {
             params![id, session_id, path, preview, bytes, now()],
         )?;
         Ok(id)
+    }
+
+    pub(crate) fn canvas_artifacts(&self, session_id: &str) -> Result<Vec<CanvasArtifactRecord>> {
+        let mut stmt = self.ps("SELECT id,path,preview,bytes,created_at FROM artifacts
+             WHERE session_id=?1 AND preview LIKE 'canvas:v1:%'
+             ORDER BY created_at,rowid")?;
+        let mut rows = stmt
+            .query_map([session_id], |row| {
+                Ok(CanvasArtifactRecord {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    preview: row.get(2)?,
+                    bytes: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.retain(|artifact| {
+            let path = std::path::Path::new(&artifact.path);
+            if self
+                .artifact_root
+                .as_deref()
+                .is_some_and(|root| path.parent() != Some(root))
+            {
+                return false;
+            }
+            let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            let Some(stem) = filename.strip_prefix("canvas-") else {
+                return false;
+            };
+            let Some((id, extension)) = stem.rsplit_once('.') else {
+                return false;
+            };
+            uuid::Uuid::parse_str(id).is_ok()
+                && matches!(extension, "md" | "html" | "mmd" | "csv" | "txt")
+        });
+        Ok(rows)
     }
 
     // --- Optimiser state (SPEC §8) ---
@@ -12150,7 +12449,7 @@ mod job_schedule_migration_tests {
 
     #[test]
     fn schedule_text_migration_backfills_existing_cron() {
-        let conn = schema_at(84).unwrap();
+        let conn = schema_at(85).unwrap();
         conn.execute(
             "INSERT INTO jobs(id,prompt,cron,next_run,created_at) VALUES(?1,?2,?3,?4,?5)",
             params![
@@ -12164,7 +12463,7 @@ mod job_schedule_migration_tests {
         .unwrap();
         let (_, migration) = MIGRATIONS
             .iter()
-            .find(|(version, _)| *version == 85)
+            .find(|(version, _)| *version == 86)
             .unwrap();
         migration(&conn).unwrap();
         let schedule_text: String = conn
@@ -12212,7 +12511,7 @@ mod job_schedule_migration_tests {
             .conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(version, 85);
+        assert_eq!(version, SCHEMA_VERSION);
 
         let backup = newest_backup(&path).expect("pre-migration backup was retained");
         let backup_conn =

@@ -184,6 +184,7 @@ fn usage_report(
 ) -> Result<(Value, Option<PathBuf>)> {
     let (artifact_count, artifact_bytes) = crate::artifacts::usage(store)?;
     let inside = store.content_bytes()?;
+    let (tool_store_bytes, orphaned_namespaces, orphaned_bytes) = store.tool_store_usage()?;
     let snapshots = store.run_file_usage()?;
     let routing = &inside["routing"];
     let routing_calls = routing["calls"]["rows"].as_u64().unwrap_or(0);
@@ -210,6 +211,7 @@ fn usage_report(
         json!({"kind": "sessions", "bytes": inside["messages"], "detail": "messages, inside the database", "inside_db": true}),
         json!({"kind": "invocation logs", "bytes": inside["invocations"], "detail": "Tool inputs and outputs, inside the database", "inside_db": true}),
         json!({"kind": "tool versions", "bytes": inside["tool_versions"], "detail": "every version's code, inside the database", "inside_db": true}),
+        json!({"kind": "Tool store", "bytes": tool_store_bytes, "orphaned_namespaces": orphaned_namespaces, "orphaned_bytes": orphaned_bytes, "detail": format!("inside the database, {orphaned_namespaces} shared namespaces without a Tool version ({} retained)", human_bytes(orphaned_bytes as u64)), "inside_db": true}),
         json!({"kind": "file snapshots", "bytes": snapshots.retained_bytes.saturating_add(snapshots.after_state_bytes), "rows": snapshots.rows, "retained_files": snapshots.retained_files, "before_bytes": snapshots.before_bytes, "metadata_bytes": snapshots.metadata_bytes, "after_state_bytes": snapshots.after_state_bytes, "detail": format!("{} recorded paths, {} retained snapshots, inside the database", snapshots.rows, snapshots.retained_files), "inside_db": true}),
         json!({"kind": "routing receipts", "bytes": routing_payload_bytes.saturating_add(routing_link_id_bytes), "calls": routing_calls, "tasks": routing_tasks, "links": routing_links, "payload_bytes": routing_payload_bytes, "link_id_bytes": routing_link_id_bytes, "detail": format!("{routing_calls} calls, {routing_tasks} tasks, {routing_links} links; UTF-8 payload and link-ID bytes are logical only, excluding indexes and SQLite page overhead"), "inside_db": true}),
         json!({"kind": "artifacts", "bytes": artifact_bytes, "detail": format!("{artifact_count} stored outputs")}),
@@ -232,6 +234,7 @@ pub fn gc(paths: &Paths, store: &Store, cfg: &Config, dry_run: bool) -> Result<V
         dry_run,
         true,
         chrono::Utc::now().timestamp_millis(),
+        |_| {},
     )
     .map(|(report, _)| report)
 }
@@ -241,6 +244,7 @@ pub(crate) fn gc_deferred_vacuum(
     store: &Store,
     cfg: &Config,
     dry_run: bool,
+    notify_expired: impl FnMut(String),
 ) -> Result<(Value, bool)> {
     gc_inner(
         paths,
@@ -249,6 +253,7 @@ pub(crate) fn gc_deferred_vacuum(
         dry_run,
         false,
         chrono::Utc::now().timestamp_millis(),
+        notify_expired,
     )
 }
 
@@ -260,7 +265,7 @@ pub(crate) fn gc_at(
     dry_run: bool,
     now_ms: i64,
 ) -> Result<Value> {
-    gc_inner(paths, store, cfg, dry_run, true, now_ms).map(|(report, _)| report)
+    gc_inner(paths, store, cfg, dry_run, true, now_ms, |_| {}).map(|(report, _)| report)
 }
 
 fn gc_inner(
@@ -270,6 +275,7 @@ fn gc_inner(
     dry_run: bool,
     vacuum_here: bool,
     now_ms: i64,
+    mut notify_expired: impl FnMut(String),
 ) -> Result<(Value, bool)> {
     let free = store.free_bytes()?;
     let mut rows = Vec::new();
@@ -277,7 +283,10 @@ fn gc_inner(
     let (n, bytes) = if dry_run {
         crate::artifacts::gc_preview(store, &cfg.artifacts)?
     } else {
-        let c = crate::artifacts::gc(store, &cfg.artifacts)?;
+        let (c, sessions) = crate::artifacts::gc_with_expired_sessions(store, &cfg.artifacts)?;
+        for session_id in sessions {
+            notify_expired(session_id);
+        }
         (c.files, c.bytes)
     };
     // Files the database lost track of (#609).

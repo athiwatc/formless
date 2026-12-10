@@ -21,6 +21,21 @@ struct PrivateServer {
     task: Option<tokio::task::JoinHandle<()>>,
 }
 impl PrivateServer {
+    fn start(listener: tokio::net::TcpListener, app: axum::Router) -> Self {
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        Self {
+            stop: Some(stop),
+            task: Some(tokio::spawn(async move {
+                axum::serve(listener, app)
+                    .with_graceful_shutdown(async {
+                        let _ = stopped.await;
+                    })
+                    .await
+                    .unwrap();
+            })),
+        }
+    }
+
     async fn stop(mut self) {
         let _ = self.stop.take().unwrap().send(());
         let mut task = self.task.take().unwrap();
@@ -150,18 +165,7 @@ async fn actual_generation_request_excludes_committed_holdout_and_small_sample_n
             }
         }
     }));
-    let (stop, stopped) = tokio::sync::oneshot::channel();
-    let server = PrivateServer {
-        stop: Some(stop),
-        task: Some(tokio::spawn(async move {
-            axum::serve(listener, app)
-                .with_graceful_shutdown(async {
-                    let _ = stopped.await;
-                })
-                .await
-                .unwrap();
-        })),
-    };
+    let server = PrivateServer::start(listener, app);
     let generated = tokio::time::timeout(
         std::time::Duration::from_secs(30),
         daemon.optimise_tool(&tool.id, &cfg),
@@ -237,4 +241,149 @@ async fn actual_generation_request_excludes_committed_holdout_and_small_sample_n
             .version,
         1
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn candidate_request_with_oversized_recording_requires_an_independent_holdout() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    for name in ["FORMLESS_BASE_URL", "FORMLESS_MODEL", "FORMLESS_SECURE"] {
+        env.remove(name);
+    }
+    env.set("FORMLESS_API_KEY", "private-loopback-size-fixture");
+    env.set("NO_PROXY", "127.0.0.1,localhost");
+    let profile = PrivateProfile(
+        std::env::temp_dir().join(format!("fl-oversize-http-{}", uuid::Uuid::new_v4())),
+    );
+    let paths = crate::Paths::from_dirs(profile.0.join("data"), profile.0.join("config")).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let mut cfg = Config::default();
+    cfg.provider.base_url = endpoint.clone();
+    cfg.provider.model = "private-size-model".into();
+    cfg.provider.max_retries = 0;
+    cfg.provider.auto_test_models = false;
+    cfg.optimiser.replay_holdout_percent = 50;
+    cfg.save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+    let cfg = daemon.config().unwrap();
+    assert_eq!(cfg.provider.base_url, endpoint);
+    let (tool, _) = daemon
+        .with_store(|st| {
+            st.create_tool_version(
+                "oversized_private_target",
+                "private size fixture",
+                "{}",
+                "{}",
+                "function run() {}",
+                &Capabilities::default(),
+                64,
+                "agent",
+            )
+        })
+        .unwrap();
+    let record = |input: &str, error: &str| {
+        daemon
+            .with_store(|st| {
+                st.record_invocation(
+                    &tool.id, 1, None, None, None, "failure", "js", input, "", error, 1, 100,
+                )
+            })
+            .unwrap()
+    };
+    let secret = "fixtureOversizedTokenForRedaction";
+    let large = json!({"oversized_marker":format!("Bearer {secret} {}", "🚲".repeat(256 * 1024))})
+        .to_string();
+    assert!(large.len() >= 1024 * 1024);
+    let large_id = record(&large, "oversized_private_error");
+    let db = rusqlite::Connection::open_with_flags(
+        paths.db_file(),
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+    )
+    .unwrap();
+    let (stored_bytes, stored_prefix): (usize, String) = db
+        .query_row(
+            "SELECT length(CAST(input AS BLOB)), substr(input,1,64) FROM invocations WHERE id=?1",
+            [&large_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(
+        stored_bytes,
+        large.len() - secret.len() + "[REDACTED]".len()
+    );
+    assert!(stored_prefix.starts_with(r#"{"oversized_marker":"Bearer [REDACTED] 🚲"#));
+    drop(db);
+
+    let requests = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let observed = requests.clone();
+    let app = axum::Router::new().route(
+        "/chat/completions",
+        axum::routing::post(move |axum::Json(body): axum::Json<Value>| {
+            let observed = observed.clone();
+            async move {
+                observed.lock().unwrap().push(body);
+                // Never return a candidate, so the optimizer cannot execute one.
+                (axum::http::StatusCode::BAD_REQUEST, "fixture stop")
+            }
+        }),
+    );
+    let server = PrivateServer::start(listener, app);
+    let optimise = || {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(10),
+            daemon.optimise_tool(&tool.id, &cfg),
+        )
+    };
+    optimise().await.unwrap();
+    assert!(requests.lock().unwrap().is_empty());
+    assert!(daemon
+        .with_store(|st| st.list_attempts(&tool.id, 10))
+        .unwrap()
+        .is_empty());
+
+    for id in ["eligible_alpha", "eligible_bravo"] {
+        record(
+            &json!({"case":id,"payload":"🧪".repeat(32 * 1024)}).to_string(),
+            &format!("{id}_error Bearer fixtureTokenForRedaction"),
+        );
+    }
+    optimise().await.unwrap();
+    server.stop().await;
+
+    let requests = requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    let messages = requests[0]["messages"].as_array().unwrap();
+    assert!(prompt_message_bytes(messages) <= MAX_CANDIDATE_PROMPT_TOKENS * PROMPT_BYTES_PER_TOKEN);
+    let prompt = messages
+        .iter()
+        .find(|message| message["role"] == "user")
+        .unwrap()["content"]
+        .as_str()
+        .unwrap();
+    assert!(prompt.contains("Recorded invocations excluded from replay (not tested): 1."));
+    assert!(prompt.contains("🧪") && prompt.contains(CANDIDATE_TRUNCATION_MARKER));
+    assert!(prompt.contains("[REDACTED]") && !prompt.contains("fixtureTokenForRedaction"));
+    assert!(!prompt.contains("oversized_marker"));
+    assert!(!prompt.contains("🚲"));
+    assert!(!prompt.contains(secret));
+    assert!(!prompt.contains("oversized_private_error"));
+    let attempts = daemon
+        .with_store(|st| st.list_attempts(&tool.id, 10))
+        .unwrap();
+    assert_eq!(attempts.len(), 1);
+    let snapshot = daemon
+        .with_store(|st| st.attempt_replay_snapshot(&attempts[0].id))
+        .unwrap()
+        .unwrap();
+    assert_eq!((snapshot.source_count, snapshot.excluded_count), (3, 1));
+    assert_eq!((snapshot.generation.len(), snapshot.holdout.len()), (1, 1));
+    let case = |item: &ReplayItem| {
+        serde_json::from_str::<Value>(&item.input).unwrap()["case"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+    assert!(prompt.contains(&case(&snapshot.generation[0])));
+    assert!(!prompt.contains(&case(&snapshot.holdout[0])));
+    assert!(!snapshot.provenance.to_string().contains(&large_id));
 }
