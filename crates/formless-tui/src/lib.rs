@@ -24716,6 +24716,7 @@ mod tests {
         app.client = Some(client);
         app.running_sessions.insert("s1".into());
         app.step = Some(PendingStep {
+            editable: true,
             step_id: "step-1".into(),
             tool_name: "echo".into(),
             arguments: r#"{"value":1}"#.into(),
@@ -24754,6 +24755,7 @@ mod tests {
         app.client = Some(client);
         app.running_sessions.insert("s1".into());
         app.step = Some(PendingStep {
+            editable: true,
             step_id: "step-1".into(),
             tool_name: "echo".into(),
             arguments: r#"{"value":1}"#.into(),
@@ -24784,6 +24786,7 @@ mod tests {
         app.client = Some(client);
         app.running_sessions.insert("s1".into());
         app.step = Some(PendingStep {
+            editable: true,
             step_id: "step-1".into(),
             tool_name: "echo".into(),
             arguments: r#"{"value":1}"#.into(),
@@ -24817,6 +24820,7 @@ mod tests {
         app.client = Some(client);
         app.running_sessions.insert("s1".into());
         app.step = Some(PendingStep {
+            editable: true,
             step_id: "step-1".into(),
             tool_name: "echo".into(),
             arguments: r#"{"value":1}"#.into(),
