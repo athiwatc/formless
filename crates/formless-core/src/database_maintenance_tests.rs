@@ -538,7 +538,7 @@ async fn evicted_context_cache_is_rebuilt_from_session_history() {
             None,
         )
         .unwrap();
-    let rebuilt_json = serde_json::to_string(&rebuilt.0).unwrap();
+    let rebuilt_json = serde_json::to_string(rebuilt.0.as_slice()).unwrap();
     assert!(rebuilt_json.contains("first session history"));
     assert!(rebuilt_json.contains("new history after eviction"));
     let contexts = daemon.contexts.lock().unwrap();
@@ -548,4 +548,64 @@ async fn evicted_context_cache_is_rebuilt_from_session_history() {
     drop(contexts);
     drop(daemon);
     let _ = std::fs::remove_dir_all(root);
+}
+
+/// Measure unrelated append latency while a 20,000-message Run builds its next
+/// provider request. No provider traffic or OS credential access is required.
+#[tokio::test]
+#[ignore = "benchmark: run with --release --ignored --nocapture"]
+async fn append_latency_during_long_run_context_builds() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let (root, paths) = fixture_paths("fl-long-run-append-latency");
+    let config = Config::default();
+    config.save(&paths).unwrap();
+    let daemon = Daemon::new(paths.clone()).unwrap();
+    let (long, other) = daemon
+        .with_store(|st| Ok((st.create_session(None)?.id, st.create_session(None)?.id)))
+        .unwrap();
+    rusqlite::Connection::open(paths.db_file()).unwrap().execute(
+        "WITH RECURSIVE seqs(seq) AS (VALUES(1) UNION ALL SELECT seq+1 FROM seqs WHERE seq<20000)
+         INSERT INTO messages(id,session_id,seq,role,content,created_at)
+         SELECT printf('m%d',seq),?1,seq,'user','fixture message','fixture' FROM seqs",
+        [&long],
+    ).unwrap();
+    let provider =
+        crate::provider::Provider::with_key(config.provider, "fixture".into(), daemon.http.clone());
+    let build = || {
+        daemon
+            .session_context(&long, &provider, "fixture-model", 1_000_000, 0.9)
+            .unwrap()
+    };
+    drop(build());
+    let start = std::sync::Barrier::new(2);
+    let mut samples = Vec::new();
+    std::thread::scope(|scope| {
+        let steps = scope.spawn(|| {
+            for _ in 0..20 {
+                daemon
+                    .with_store(|st| st.append_message(&long, "user", "next step"))
+                    .unwrap();
+                start.wait();
+                drop(build());
+                start.wait();
+            }
+        });
+        for _ in 0..20 {
+            start.wait();
+            let now = Instant::now();
+            daemon
+                .with_store(|st| st.append_message(&other, "user", "concurrent append"))
+                .unwrap();
+            samples.push(now.elapsed());
+            start.wait();
+        }
+        steps.join().unwrap();
+    });
+    samples.sort_unstable();
+    println!(
+        "concurrent append_message during long Run: p50={:?} p95={:?} max={:?}",
+        samples[9], samples[18], samples[19]
+    );
+    drop(daemon);
+    std::fs::remove_dir_all(root).unwrap();
 }
