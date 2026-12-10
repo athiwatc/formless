@@ -1233,6 +1233,17 @@ async fn skill_load_prioritizes_body_and_repeat_version_over_bounded_file_lists(
     let file_list_bounded = file_count <= 32 && first_payload["files_truncated"] == true;
     let script_count = first_payload["scripts"].as_array().unwrap().len();
     let script_list_bounded = script_count <= 32 && first_payload["scripts_truncated"] == true;
+    let paths: Vec<_> = first_payload["script_flags"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|flag| flag["path"].clone())
+        .collect();
+    assert_eq!(serde_json::json!(paths), first_payload["scripts"]);
+    assert_eq!(
+        first_payload["scripts_note"],
+        formless_core::skills::SCRIPTS_NOTE
+    );
 
     let repeated = daemon
         .call_tool_direct(
