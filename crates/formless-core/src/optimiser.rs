@@ -1358,7 +1358,9 @@ impl Daemon {
                 );
                 return;
             }
-            if replay_limited(&cand_caps) && !approvals.replay_limited {
+            if (replay_limited(&cur_caps) || replay_limited(&cand_caps))
+                && !approvals.replay_limited
+            {
                 let _ = self.with_store(|st| {
                     st.update_attempt(
                         &attempt_id,

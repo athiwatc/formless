@@ -525,6 +525,25 @@ async fn shared_network_denials_leave_real_improvements_awaiting_replay_limited_
     );
 }
 
+#[tokio::test]
+async fn removing_a_live_capability_does_not_establish_an_offline_improvement() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let mut f = Fixture::with_capabilities(
+        &env,
+        2,
+        "function run(){return fetch('http://127.0.0.1:9/');}",
+        "function run(){return {ok:true};}",
+        vec!["net:127.0.0.1".into()],
+    );
+    f.candidate.capabilities.clear();
+    f.seed(20);
+    let (id, _) = f.attempt();
+    f.replay(&id).await;
+    assert_eq!(f.version(), 1);
+    assert_eq!(f.status(&id), "awaiting_approval");
+    assert!(matches!(f.ticket().gate, PromotionGate::ReplayLimited));
+}
+
 #[test]
 fn offline_or_emulated_capabilities_require_replay_limited_approval() {
     for raw in [
