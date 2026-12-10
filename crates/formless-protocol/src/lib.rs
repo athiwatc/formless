@@ -3890,7 +3890,13 @@ pub enum Request {
     ImportSkill {
         bundle: serde_json::Value,
     },
-    /// One MCP prompt rendered to text (for the composer).
+    /// Review a server-authored prompt in the composer before sending it.
+    PrepareMcpPrompt {
+        server: String,
+        name: String,
+        raw_arguments: String,
+    },
+    /// One MCP prompt rendered to text for legacy and programmatic callers.
     GetMcpPrompt {
         server: String,
         name: String,

@@ -1478,6 +1478,32 @@ mod tests {
     }
 
     #[test]
+    fn mcp_prompt_waits_in_composer_until_explicit_send() {
+        let mut running = topic("t1", TopicStatus::Running);
+        running
+            .attempts
+            .push(attempt("t1", "claude-1", HarnessKind::Claude));
+        let (mut app, wire) = connected(vec![running]);
+        app.current = Some("claude-1".into());
+        app.input.set(r#"/mcp:fixture:prompt "two words" """#);
+        app.submit_chat(false);
+        let prompt = wire.requests().into_iter().find(|request| {
+            matches!(&request.request, Request::PrepareMcpPrompt { raw_arguments, .. } if raw_arguments == r#""two words" """#)
+        }).unwrap();
+        wire.respond(&mut app, prompt.id, serde_json::json!({"text": "/help"}));
+        assert_eq!(app.input.expanded(), "/help");
+        assert!(!wire
+            .requests()
+            .iter()
+            .any(|r| matches!(r.request, Request::SendMessage { .. })));
+        app.submit_chat(false);
+        assert!(wire
+            .requests()
+            .iter()
+            .any(|r| matches!(r.request, Request::SendMessage { .. })));
+    }
+
+    #[test]
     fn mcp_prompt_text_cannot_confirm_a_pending_nested_forget() {
         let mut running = topic("t1", TopicStatus::Running);
         running
@@ -1491,7 +1517,7 @@ mod tests {
         let prompt = wire
             .requests()
             .into_iter()
-            .find(|request| matches!(request.request, Request::GetMcpPrompt { .. }))
+            .find(|request| matches!(request.request, Request::PrepareMcpPrompt { .. }))
             .expect("MCP prompt request should remain pending");
 
         let memories: Vec<_> = (0..6)
@@ -1554,7 +1580,7 @@ mod tests {
         let prompt = wire
             .requests()
             .into_iter()
-            .find(|request| matches!(request.request, Request::GetMcpPrompt { .. }))
+            .find(|request| matches!(request.request, Request::PrepareMcpPrompt { .. }))
             .expect("MCP prompt request should remain pending");
 
         let memories: Vec<_> = (0..6)
@@ -1622,7 +1648,7 @@ mod tests {
         let prompt = wire
             .requests()
             .into_iter()
-            .find(|request| matches!(request.request, Request::GetMcpPrompt { .. }))
+            .find(|request| matches!(request.request, Request::PrepareMcpPrompt { .. }))
             .expect("MCP prompt request should remain pending");
 
         let memories: Vec<_> = (0..6)

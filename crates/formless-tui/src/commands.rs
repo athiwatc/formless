@@ -482,7 +482,7 @@ pub const COMMANDS: &[Command] = &[
     cmd(
         "mcp:",
         "SERVER:PROMPT [ARGS]",
-        "send an MCP prompt as your message",
+        "review an MCP prompt in the composer",
         Integrations,
     ),
     cmd("prompts", "", "list MCP prompts", Integrations),
