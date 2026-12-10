@@ -17,7 +17,7 @@ function accessibleText(node) {
 }
 function fixture(fallback = false) {
   const c = vm.createContext({ Intl: fallback ? {} : Intl,
-    h: (tag, attrs, ...children) => ({tag, attrs, children}),
+    h: (tag, attrs, ...children) => ({tag, attrs, children, get childElementCount() { return this.children.length; }, append(child) { this.children.push(child); }}),
     payload: text => ({text}), artifactRefs: () => [], summarizeArgs: () => 'arguments', uiFormat: String });
   const start = source.indexOf('  const summarySegments =');
   vm.runInContext(source.slice(start, source.indexOf('  function rateCell', start)), c);
@@ -62,6 +62,9 @@ test('actual result chip omits one-line badges and preserves expanded text', () 
     const chip = c.toolResultChip(text);
     const stat = chip.children[0].children.find(child => child?.attrs?.class === 'tstat');
     assert.equal(stat?.children[0] ?? null, badge);
+    assert.equal(chip.children.length, 1);
+    chip.open = true;
+    chip.attrs.ontoggle({currentTarget: chip});
     assert.equal(chip.children[1].text, text);
     if (badge) assert.ok(accessibleText(chip.children[0]).includes(', ' + badge));
   }
@@ -86,6 +89,9 @@ test('stored outcome, not tool payload text, controls the historical result stat
     assert.equal(summary.children[0].attrs['aria-label'], undefined);
     assert.equal(accessibleText(summary.children[0]), label);
     assert.ok(accessibleText(summary).startsWith(label + ', output: ' + c.truncate(text, 160)));
+    assert.equal(chip.children.length, 1);
+    chip.open = true;
+    chip.attrs.ontoggle({currentTarget: chip});
     assert.equal(chip.children[1].text, text);
   }
 });

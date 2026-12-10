@@ -44,7 +44,10 @@ async function cachedLegacyAsset(path) {
 async function installShell() {
   const cache = await caches.open(CACHE);
   try {
-    const assets = await Promise.all(SHELL.map(async (path) => {
+    const network = self.navigator?.connection;
+    const limited = network?.saveData || ["slow-2g", "2g", "3g"].includes(network?.effectiveType);
+    const assetsToPrecache = limited ? SHELL.filter(path => !path.startsWith("/vendor/mermaid.min.js?")) : SHELL;
+    const assets = await Promise.all(assetsToPrecache.map(async (path) => {
       const response = await fetch(path, { cache: "reload" });
       if (!response.ok || response.headers.get("x-formless-build-id") !== BUILD_ID) {
         throw new Error("web asset build mismatch: " + path);

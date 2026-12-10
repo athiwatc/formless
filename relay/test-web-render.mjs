@@ -53,6 +53,10 @@ export function installEventRenderFixture(context, fn) {
 export function installHistoryFixture(context, fn) {
   // Intent fixtures omit diagram/layout DOM; real lifecycle runs in Chromium.
   context.refreshDiagrams ??= () => {};
+  context.messageObserver = null;
+  context.pendingBodies = new Set();
+  context.bodyFrame = 0;
+  vm.runInContext([fn('clearRenderedMessages'), fn('historyWindow')].join('\n'), context);
   context.tr ??= text => text;
   vm.runInContext('const historyRender = { session: undefined, turns: new Map(), live: null, welcome: null, banner: null };\n'
     + ['releaseAttachmentObjectUrls', 'reconcileChildren', 'updateText', 'sessionLoadNotice', 'turnTimestamp'].map(fn).join('\n'), context);

@@ -967,7 +967,7 @@
     const t = typeof ts === "number" ? ts : Date.parse(ts);
     return Number.isFinite(t) ? uiFormat(new Date(t), { hour: "2-digit", minute: "2-digit" }) : "";
   }
-  function turnTimestamp(ts, today) {
+  function turnTimestamp(ts, today, format = uiFormat) {
     if (typeof ts !== "number") {
       // Stored times use RFC 3339. Guard against Date treating incomplete
       // strings as dates or rolling an impossible day into the next month.
@@ -983,9 +983,9 @@
     const year = date.getUTCFullYear();
     if (!Number.isFinite(year) || year < 1 || year > 9999) return null;
     const clockOptions = { hour: "2-digit", minute: "2-digit" };
-    const visible = uiFormat(date, date.toDateString() === today
+    const visible = format(date, date.toDateString() === today
       ? clockOptions : { ...clockOptions, year: "numeric", month: "short", day: "numeric" });
-    const full = tr("Turn started") + " " + uiFormat(date, {
+    const full = tr("Turn started") + " " + format(date, {
       ...clockOptions, year: "numeric", month: "long", day: "numeric", second: "2-digit", timeZoneName: "shortOffset",
     });
     return h("time", { datetime: date.toISOString() },
@@ -4067,10 +4067,17 @@
     const view = h("div", { class: "diagram-view" }, h("span", { class: "muted" }, closed ? "Rendering diagram…" : "Waiting for the diagram to finish…"));
     const box = h("div", { class: "codeblock diagram" });
     const errorMessage = h("div", { class: "diagram-error error", role: "status", hidden: true });
-    let wantedSource = !closed;
+    const connection = globalThis.navigator?.connection;
+    let deferred = closed && (connection?.saveData || ["slow-2g", "2g", "3g"].includes(connection?.effectiveType));
+    let wantedSource = !closed || deferred;
     let generation = 0, theme = null, pending = false;
-    const setSource = (on) => { box.classList.toggle("show-src", on); toggle.textContent = on ? "Diagram" : "Source"; };
-    const toggle = h("button", { class: "btn ghost small", type: "button", onclick: () => { wantedSource = !box.classList.contains("show-src"); setSource(wantedSource); } }, "Source");
+    const setSource = (on) => { box.classList.toggle("show-src", on); toggle.textContent = on ? (deferred ? "Render diagram" : "Diagram") : "Source"; };
+    const toggle = h("button", { class: "btn ghost small", type: "button", onclick: () => { wantedSource = !box.classList.contains("show-src");
+      if (deferred) {
+        deferred = false;
+        render();
+      }
+      setSource(wantedSource); } }, "Source");
     const save = h("button", { class: "btn ghost small", type: "button", hidden: true }, "SVG");
     const retry = h("button", { class: "btn ghost small", type: "button", hidden: true, onclick: () => { if (!pending) render(true); } }, "Retry");
     const update = (change) => {
@@ -4085,7 +4092,7 @@
     };
     const render = (force = false) => {
       const nextTheme = mermaidTheme();
-      if (!closed || (!force && theme === nextTheme)) return;
+      if (!closed || deferred || (!force && theme === nextTheme)) return;
       theme = nextTheme;
       const attempt = ++generation;
       const current = () => attempt === generation && theme === nextTheme && mermaidTheme() === nextTheme;
@@ -4130,7 +4137,7 @@
     };
     box.append(h("div", { class: "lang" }, h("span", null, "mermaid"), h("span", { class: "spacer" }), toggle, save, retry, copyButton(src)), errorMessage, view, code);
     diagramStates.set(box, { refresh: () => render() });
-    if (!closed) setSource(true);
+    if (!closed || deferred) setSource(true);
     else render();
     return box;
   }
@@ -4350,9 +4357,11 @@
   function toolCallChip(call) {
     const f = call.function || {};
     const name = f.name || "tool";
-    return h("details", { class: "chip tool-call" },
-      h("summary", null, h("span", { class: "tname" }, h("span", { "aria-hidden": "true" }, "⚙ "), name), h("span", { class: "targs" }, summarizeArgs(f.arguments || ""))),
-      payload(f.arguments || ""));
+    return h("details", { class: "chip tool-call", ontoggle: event => {
+      const chip = event.currentTarget;
+      if (chip.open && chip.childElementCount === 1) chip.append(payload(f.arguments || ""));
+    } },
+      h("summary", null, h("span", { class: "tname" }, h("span", { "aria-hidden": "true" }, "⚙ "), name), h("span", { class: "targs" }, summarizeArgs(f.arguments || ""))));
   }
   function toolResultChip(content, meta) {
     // The daemon stores the error outcome separately from arbitrary output.
@@ -4372,15 +4381,17 @@
     const lines = logicalLineCount(content);
     const refs = artifactRefs(content);
     const canvas = canvasRef(content);
-    const chip = h("details", { class: "chip result" + (failed ? " failed" : "") },
+    const chip = h("details", { class: "chip result" + (failed ? " failed" : ""), ontoggle: event => {
+      const details = event.currentTarget;
+      if (details.open && details.childElementCount === 1) details.append(payload(content));
+    } },
       h("summary", null,
         h("span", { class: "tname" },
           h("span", { "aria-hidden": "true" }, "↳ "), label),
         content ? h("span", { class: "sr-only" }, ", output: ") : null,
         h("span", { class: "targs" }, truncate(content, 160)),
         lines > 1 ? h("span", { class: "sr-only" }, ", ") : null,
-        lines > 1 ? h("span", { class: "tstat" }, lines + " lines") : null),
-      payload(content));
+        lines > 1 ? h("span", { class: "tstat" }, lines + " lines") : null));
     if (!refs.length && !canvas) return chip;
     return h("div", null, chip,
       ...refs.map((id) => h("button", { class: "btn ghost small", type: "button", onclick: () => openArtifact(id) }, "Open full output")),
@@ -5361,6 +5372,42 @@
     const text = typeof value === "number" ? uiFormat(value) : String(value == null ? "" : value);
     if (node.data !== text) node.data = text;
   }
+  let messageObserver = null;
+  const pendingBodies = new Set();
+  let bodyFrame = 0;
+  function drawNearMessages() {
+    bodyFrame = 0;
+    const until = performance.now() + 8;
+    for (const node of pendingBodies) {
+      pendingBodies.delete(node);
+      if (node.isConnected && node.nearViewport) node.showBody();
+      if (performance.now() >= until) break;
+    }
+    if (pendingBodies.size) bodyFrame = requestAnimationFrame(drawNearMessages);
+  }
+  function clearRenderedMessages() {
+    if (historyRender.window) {
+      $("transcript").removeEventListener("scroll", historyRender.window.onScroll);
+      historyRender.window = null;
+    }
+    messageObserver?.disconnect();
+    pendingBodies.clear();
+    if (bodyFrame) cancelAnimationFrame(bodyFrame);
+    bodyFrame = 0;
+    rendered.clear();
+  }
+  function observeMessage(node) {
+    if (!messageObserver) messageObserver = new IntersectionObserver((entries) => {
+      for (const {target, isIntersecting} of entries) {
+        if (!target.isConnected || rendered.get(target.currentMessage.id) !== target) continue;
+        target.nearViewport = isIntersecting;
+        if (isIntersecting) pendingBodies.add(target);
+        else pendingBodies.delete(target);
+      }
+      if (pendingBodies.size && !bodyFrame) bodyFrame = requestAnimationFrame(drawNearMessages);
+    }, { root: $("transcript"), rootMargin: "400px 0px" });
+    messageObserver.observe(node);
+  }
   function messageBody(m, build) {
     let node = rendered.get(m.id);
     if (!node) {
@@ -5368,12 +5415,13 @@
       rendered.set(m.id, node);
     }
     const signature = [m.role, m.generated_by, m.content, m.meta, m.seq, m.role === "user" && m.generated_by == null ? sentElsewhere(m) : null];
-    const changed = !node.messageSignature || signature.some((part, i) => part !== node.messageSignature[i]);
     node.currentMessage = m;
-    if (changed) {
-      const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, index) => detail.open ? [index] : []);
+    node.showBody = () => {
+      if (node.messageSignature && signature.every((part, i) => part === node.messageSignature[i])) return;
+      const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, i) => detail.open ? [i] : []);
       releaseAttachmentObjectUrls(node);
       node.replaceChildren();
+      if (node.observedMessage) node.style.minHeight = "";
       build(node);
       const details = node.querySelectorAll("details");
       for (const index of expandedDetails) if (details[index]) details[index].open = true;
@@ -5383,8 +5431,18 @@
           onclick: (e) => { e.stopPropagation(); messageMenu(e.currentTarget, node.currentMessage, node); } }, "⋯"));
       }
       node.messageSignature = signature;
+      refreshDiagrams(node);
+    };
+    const lazy = S.messages.length >= 64 && typeof IntersectionObserver === "function";
+    if (lazy && !node.observedMessage) {
+      node.observedMessage = true;
+      if (!node.messageSignature) {
+        node.style.minHeight = "48px";
+        node.append(h("button", { type: "button", class: "btn ghost small", onclick: () => node.showBody() }, "Show message"));
+      }
+      observeMessage(node);
     }
-    refreshDiagrams(node);
+    if (!lazy || node.nearViewport || node.messageSignature) node.showBody();
     return node;
   }
   function copy(text, what) {
@@ -5478,6 +5536,57 @@
     }
     return historyRender.loadNotice.node;
   }
+  // Spacer heights let a scrollbar drag land inside either omitted range.
+  // Retain an overlapping portion so the reading anchor survives a shift.
+  function historyWindow(box) {
+    const count = S.messages.length, size = 16;
+    if (count < 64 || typeof IntersectionObserver !== "function") return { rows: S.messages };
+    let view = historyRender.window;
+    if (!view || view.session !== S.current) {
+      const saved = reading.anchor?.candidates.find(candidate => candidate.id)?.id;
+      const anchor = saved ? S.messages.findIndex(message => message.id === saved) : -1;
+      view = { session: S.current, start: anchor < 0 ? count - size : Math.max(0, anchor - size / 2) };
+      historyRender.window = view;
+      const changeWindow = (start) => {
+        start = Math.max(0, Math.min(S.messages.length - size, start));
+        if (view !== historyRender.window || start === view.start) return;
+        view.start = start;
+        renderHistory();
+      };
+      const spacer = (earlier) => {
+        const button = h("button", { type: "button", class: "btn ghost small", onclick: () => {
+          S.follow = false;
+          changeWindow(view.start + (earlier ? -1 : 1) * size / 2);
+        } }, earlier ? "Show earlier messages" : "Show later messages");
+        const el = h("div", { class: earlier ? "history-spacer earlier" : "history-spacer later" }, button);
+        if (earlier) el.style.alignContent = "end";
+        return el;
+      };
+      view.before = spacer(true);
+      view.after = spacer(false);
+      view.onScroll = () => {
+        if (view !== historyRender.window || view.frame) return;
+        view.frame = requestAnimationFrame(() => {
+          view.frame = 0;
+          if (view !== historyRender.window || S.follow) return;
+          const viewport = box.getBoundingClientRect();
+          const before = view.before.getBoundingClientRect(), after = view.after.getBoundingClientRect();
+          if (view.before.isConnected && before.bottom > viewport.top - 40) {
+            changeWindow(view.start - Math.max(size / 2, Math.ceil((before.bottom - viewport.top) / 96)));
+          } else if (view.after.isConnected && after.top < viewport.bottom + 40) {
+            changeWindow(view.start + Math.max(size / 2, Math.ceil((viewport.bottom - after.top) / 96)));
+          }
+        });
+      };
+      box.addEventListener("scroll", view.onScroll, { passive: true });
+    }
+    if (S.follow) view.start = count - size;
+    view.start = Math.min(view.start, count - size);
+    view.before.style.height = (view.start * 96) + "px";
+    view.after.style.height = ((count - view.start - size) * 96) + "px";
+    return { rows: S.messages.slice(view.start, view.start + size), before: view.start ? view.before : null,
+      after: view.start + size < count ? view.after : null };
+  }
   function renderHistory({ newContent = false } = {}) {
     if (S.canvas && S.canvas.sessionId !== S.current) closeCanvas();
     const box = $("transcript");
@@ -5488,14 +5597,14 @@
         historyRender.live = null;
         historyRender.welcome = null;
         historyRender.banner = null;
-        rendered.clear();
+        clearRenderedMessages();
       }
       const wanted = [];
       const loadNotice = sessionLoadNotice();
       if (loadNotice) wanted.push(loadNotice);
       if (!S.current || (!S.messages.length && !isRunning() && !loadNotice)) {
         historyRender.turns.clear();
-        rendered.clear();
+        clearRenderedMessages();
         if (!historyRender.welcome) historyRender.welcome = welcome();
         if (S.current && !S.daemonOnline) {
           if (!historyRender.banner) historyRender.banner = h("div", { class: "banner" }, "The daemon is offline. Start formless on your machine; this page reconnects automatically.");
@@ -5520,6 +5629,16 @@
       // midnight and timezone changes, without touching stable turn nodes.
       const today = new Date().toDateString();
       const timeContext = [uiLocale(), today, Intl.DateTimeFormat().resolvedOptions().timeZone].join("|");
+      // Intl.DateTimeFormat setup dominates a mobile frame when repeated per row.
+      if (historyRender.formatContext !== timeContext) {
+        const formatters = new Map();
+        historyRender.formatContext = timeContext;
+        historyRender.formatStamp = (value, options) => {
+          const key = JSON.stringify(options);
+          if (!formatters.has(key)) formatters.set(key, new Intl.DateTimeFormat(uiLocale(), options));
+          return formatters.get(key).format(value);
+        };
+      }
       let turn = null, group = null;
       const open = (role, when, msg) => {
         const g = speaker(role);
@@ -5539,7 +5658,7 @@
         turn.items = [];
         turn.message = currentMessage;
         if (turn.when !== when || turn.timeContext !== timeContext) {
-          const stamp = turnTimestamp(when, today);
+          const stamp = turnTimestamp(when, today, historyRender.formatStamp);
           turn.time.replaceChildren(...(stamp ? [stamp] : []));
           turn.time.hidden = !stamp;
           turn.when = when;
@@ -5556,7 +5675,9 @@
         return turn.items;
       };
       let currentMessage;
-      for (const m of S.messages) {
+      const window = historyWindow(box);
+      if (window.before) wanted.push(window.before);
+      for (const m of window.rows) {
         currentMessage = m;
         messageIds.add(m.id);
         if (m.role === "user" && m.generated_by == null) {
@@ -5602,6 +5723,7 @@
           }));
         }
       }
+      if (window.after) wanted.push(window.after);
       for (const [key, entry] of historyRender.turns) {
         if (!active.has(key)) {
           releaseAttachmentObjectUrls(entry.el);
@@ -5622,7 +5744,11 @@
         }
         reconcileChildren(entry.body, entry.items);
       }
-      for (const id of rendered.keys()) if (!messageIds.has(id)) rendered.delete(id);
+      for (const [id, node] of rendered) if (!messageIds.has(id)) {
+        messageObserver?.unobserve(node);
+        pendingBodies.delete(node);
+        rendered.delete(id);
+      }
       if (!historyRender.live) historyRender.live = h("div", { id: "live", class: "turn", "data-live-root": S.current });
       wanted.push(historyRender.live);
       reconcileChildren(box, wanted);
@@ -6551,6 +6677,7 @@
   watchReadingDetails($("transcript"));
   function resumeReadingFollow() {
     S.follow = true;
+    if ($("transcript").querySelector(".history-spacer.later")) renderHistory();
     reading.unseen.clear(); reading.unseenIds.clear(); reading.deferred.clear();
     reading.pendingContent = false; reading.pendingLive = false;
     setReadingAdjustment(0);
@@ -10131,7 +10258,6 @@
       if (r.last_run && r.last_run.steps) (S.usage = S.usage || {})[id] = r.last_run;
       renderStatus();
     }).catch(() => {});
-    if (!sameSession) rendered.clear(); // a reload may carry edited messages
     renderChips();
     const draftKey = sessionCacheKey(S.storageScope, id);
     const draft = Object.prototype.hasOwnProperty.call(attachmentDrafts, draftKey) ? attachmentDrafts[draftKey] : loadDraft(S.storageScope, id);
