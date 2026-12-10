@@ -1203,6 +1203,9 @@ mod tests {
                     }
                 },
                 |path| {
+                    if path == root.0 {
+                        return path.symlink_metadata();
+                    }
                     assert_eq!(path, expected);
                     if created_during_probe {
                         root.0.symlink_metadata()

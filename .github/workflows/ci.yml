@@ -64,6 +64,7 @@ jobs:
           cargo test --locked -p formless-protocol --lib
           cargo test --locked -p formless-runtime --lib -- \
             caps::tests::lexical_windows_paths_keep_roots_and_native_separators_without_erasing_traversal \
+            caps::tests::missing_verbatim_tail_never_replaces_its_canonical_ancestor_drive \
             caps::tests::canonical_path_preserves_missing_tail_and_refuses_parent_traversal \
             valid_random_counts_have_exact_decoded_lengths_and_short_sleeps_still_return_null
           cargo test --locked -p formless-core --lib provider::tests::model_
