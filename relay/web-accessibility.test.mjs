@@ -157,7 +157,7 @@ function liveRendererFixture(tools) {
   c.announcedRun = null;
   c.lastAnnouncedFinishedRun = null;
   c.completedRunAnswer = () => '';
-  vm.runInContext(fn('reconcileChildren') + fn('liveToolRow') + fn('updateLiveTool') + fn('focusedLiveTools') + fn('liveTree') + fn('renderLive') + fn('onEvent'), c);
+  vm.runInContext(fn('releaseAttachmentObjectUrls') + fn('reconcileChildren') + fn('liveToolRow') + fn('updateLiveTool') + fn('focusedLiveTools') + fn('liveTree') + fn('renderLive') + fn('onEvent'), c);
   const createLiveToolRow = c.liveToolRow;
   c.liveToolRow = tool => {
     const row = createLiveToolRow(tool);

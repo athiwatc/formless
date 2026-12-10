@@ -898,7 +898,7 @@
       "continue an interrupted or paused Run": "ทำงานต่อจากที่ถูกขัดจังหวะหรือหยุดไว้",
       "the files the last Run changed, with diffs": "ไฟล์ที่งานล่าสุดแก้ไข พร้อมส่วนที่เปลี่ยน",
       "step mode: pause before each Tool call": "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือแต่ละครั้ง",
-      "the same prompt on two models, side by side with time and cost": "ถามคำถามเดียวกันกับสองโมเดล เทียบคำตอบ เวลา และค่าใช้จ่าย",
+      "the same prompt on two models; each can run tools in the shared working directory": "ส่งคำถามเดียวกันให้สองโมเดล แต่ละโมเดลสามารถเรียกใช้เครื่องมือในไดเรกทอรีทำงานที่ใช้ร่วมกันได้",
       "clean up: shows what it frees first": "ล้างข้อมูล: แสดงก่อนว่าจะคืนพื้นที่เท่าไร",
     },
   };
@@ -2183,11 +2183,18 @@
     return lines.join("\n");
   }
   async function compareModelsCommand(arg) {
-    S.sessionCompareGeneration = (S.sessionCompareGeneration || 0) + 1;
+    const generation = S.sessionCompareGeneration = (S.sessionCompareGeneration || 0) + 1;
+    const session_id = S.current, channel = S.channel, conn = S.conn;
     const [a, b, ...rest] = (arg || "").trim().split(/\s+/);
-    if (!a || !b) return note("usage: /compare-models MODEL_A MODEL_B [prompt] (no prompt: your last message again)", true);
-    const r = await act({ type: "compare_models", session_id: S.current, models: [a, b], prompt: rest.join(" ") || null });
-    if (r) { note("comparing " + a + " vs " + b + " in forked Sessions; the answers show here when both finish"); refreshSessions(); }
+    if (!a || !b) return note("usage: /compare-models MODEL_A MODEL_B [prompt] (no prompt: your last standalone user turn again)", true);
+    if (!(await ask({
+      title: "Compare models with tool access?",
+      text: "Each model can run tools in the same working directory. File changes, network sends, and other side effects can happen once per model.",
+      ok: "Run comparison",
+    }))) return;
+    if (generation !== S.sessionCompareGeneration || session_id !== S.current || channel !== S.channel || conn !== S.conn || !S.daemonOnline) return;
+    const r = await act({ type: "compare_models", session_id, models: [a, b], prompt: rest.join(" ") || null });
+    if (r) { note("comparing " + a + " vs " + b + " in forked Sessions; each model runs tools in the shared working directory, so side effects can happen once per model; answers show here when both finish"); refreshSessions(); }
   }
   async function compareSessionsCommand(arg) {
     const trigger = document.activeElement;
@@ -5267,12 +5274,25 @@
   // later messages arrive. Only an edited message's own body is rebuilt.
   const rendered = new Map();
   const historyRender = { session: undefined, turns: new Map(), live: null, welcome: null, banner: null };
+  function releaseAttachmentObjectUrls(root) {
+    const players = [];
+    if (root.matches && root.matches("[data-attachment-object-url]")) players.push(root);
+    if (root.querySelectorAll) players.push(...root.querySelectorAll("[data-attachment-object-url]"));
+    for (const player of players) {
+      const url = player.getAttribute("data-attachment-object-url");
+      if (url) URL.revokeObjectURL(url);
+      player.removeAttribute("data-attachment-object-url");
+    }
+  }
   function reconcileChildren(parent, wanted) {
     const wantedSet = new Set(wanted);
     let child = parent.firstChild;
     while (child) {
       const next = child.nextSibling;
-      if (!wantedSet.has(child)) child.remove();
+      if (!wantedSet.has(child)) {
+        releaseAttachmentObjectUrls(child);
+        child.remove();
+      }
       child = next;
     }
     let cursor = parent.firstChild;
@@ -5280,7 +5300,12 @@
       if (node === cursor) cursor = cursor.nextSibling;
       else parent.insertBefore(node, cursor);
     }
-    while (cursor) { const next = cursor.nextSibling; cursor.remove(); cursor = next; }
+    while (cursor) {
+      const next = cursor.nextSibling;
+      releaseAttachmentObjectUrls(cursor);
+      cursor.remove();
+      cursor = next;
+    }
   }
   function updateText(node, value) {
     const text = typeof value === "number" ? uiFormat(value) : String(value == null ? "" : value);
@@ -5297,6 +5322,7 @@
     node.currentMessage = m;
     if (changed) {
       const expandedDetails = [...node.querySelectorAll("details")].flatMap((detail, index) => detail.open ? [index] : []);
+      releaseAttachmentObjectUrls(node);
       node.replaceChildren();
       build(node);
       const details = node.querySelectorAll("details");
@@ -5527,7 +5553,12 @@
         }
       }
       for (const [key, entry] of historyRender.turns) {
-        if (!active.has(key)) { entry.el.remove(); historyRender.turns.delete(key); continue; }
+        if (!active.has(key)) {
+          releaseAttachmentObjectUrls(entry.el);
+          entry.el.remove();
+          historyRender.turns.delete(key);
+          continue;
+        }
         const answerHere = lastAnswer && entry.items.includes(rendered.get(lastAnswer.id)) && !isRunning()
           && !(S.topicsAvailable && currentTopicAttempt());
         if (answerHere) {
@@ -8426,7 +8457,11 @@
       skills.length ? h("table", { class: "table" },
         h("tbody", null, skills.map((sk) => h("tr", null,
           h("td", null, h("strong", null, sk.name + " v" + sk.version), h("div", { class: "muted" }, sk.description), descriptionReviewCard(sk.description_review, []),
-            sk.has_scripts ? h("div", { class: "muted" }, "bundles scripts (never run on the host)") : null,
+            sk.script_classification_error
+              ? h("div", { class: "muted" }, sk.script_classification_error)
+              : sk.script_flags && sk.script_flags.length
+              ? h("div", { class: "muted" }, "Flagged files: " + sk.script_flags.map((flag) => flag.path + " (" + flag.reasons.join("; ") + ")").join(", "))
+              : sk.has_scripts ? h("div", { class: "muted" }, "bundles executable content (never run on the host)") : null,
             sk.author === "auto" ? h("div", { class: "muted" }, sk.retired ? "auto-created · retired (enable to restore)" : "auto-created from a successful Run") : null,
             sk.retired && sk.retire_reason ? h("div", { class: "muted" }, "Retired: " + sk.retire_reason) : null),
           h("td", { class: "num" }, sk.loads + " loads" + (sk.runs ? " · " + uiFormat(sk.runs_completed / sk.runs, { style: "percent", maximumFractionDigits: 0 }) + " of " + sk.runs + " Runs completed" : "")),
@@ -9042,7 +9077,11 @@
   async function reviewSkill(name) {
     const r = await act({ type: "get_skill", name });
     if (!r) return;
-    await ask({ title: r.skill.name + " v" + r.skill.version, text: r.body + "\n\nFiles: " + r.files.join(", "), body: descriptionReviewCard(r.skill.description_review, r.skill.description_reviews), ok: "Close" });
+    const flags = (r.script_flags || []).map((flag) => flag.path + ": " + flag.reasons.join("; "));
+    const flagged = flags.length
+      ? "\n\nFlagged executable/script-like files (never run on the host):\n- " + flags.join("\n- ")
+      : "";
+    await ask({ title: r.skill.name + " v" + r.skill.version, text: r.body + "\n\nFiles: " + r.files.join(", ") + flagged, body: descriptionReviewCard(r.skill.description_review, r.skill.description_reviews), ok: "Close" });
   }
   function namingDownloadInfo(naming) {
     const model = typeof naming?.model === "string" ? naming.model.trim() : "";
@@ -9070,12 +9109,15 @@
     let value;
     if (kind === "bool") value = !(current === "on" || current === true);
     else if (kind === "choice") {
+      const options = settingChoiceValues(key, current, choices);
+      const currentIndex = current == null ? -1 : options.findIndex(choice => String(choice) === String(current));
       const select = h("select", { id: "setting-choice" },
-        h("option", { value: "" }, "default"), settingChoiceValues(key, current, choices).map(choice => h("option", { value: choice }, choice)));
-      select.value = current == null ? "" : String(current);
+        h("option", { value: "" }, "default"), options.map((choice, index) =>
+          h("option", { value: String(index + 1) }, choice === "" ? "heuristic only" : choice)));
+      select.value = currentIndex < 0 ? "" : String(currentIndex + 1);
       const body = h("label", null, "Value ", select);
       if (!await ask({ title: "Set " + key, body, ok: "Save" })) return;
-      value = select.value || null;
+      value = select.value === "" ? null : options[Number(select.value) - 1] ?? null;
     } else {
       const initial = current == null ? "" : kind === "json" || kind === "list" ? JSON.stringify(current) : String(current);
       let draft = initial, error = "";
@@ -9456,24 +9498,40 @@
   // Servers configured in Claude Desktop, Cursor or VS Code (SPEC §7.9).
   async function showMcpImport() {
     const trigger = document.activeElement;
-    const list = await act({ type: "mcp_import_candidates", cwd: null });
-    if (!list) return;
-    if (!list.length) return note("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
-    const rows = list.map((c) => h("tr", null,
+    const response = await act({ type: "mcp_import_candidates", cwd: null, include_errors: true });
+    if (!response) return;
+    const list = Array.isArray(response) ? { candidates: response, errors: [] } : response;
+    const safeImport = list.safe_import === true;
+    const candidates = (list.candidates || []).map(candidate => ({
+      ...candidate,
+      unresolved: candidate.unresolved || candidate.missing_env || [],
+    }));
+    const errors = list.errors || [];
+    if (!candidates.length && !errors.length) return note("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
+    const rows = candidates.map((c) => h("tr", null,
       h("td", null, h("strong", null, c.name), h("div", { class: "muted" }, "from " + c.source), h("div", null, h("code", null, c.target)),
-        c.missing_env.length ? h("div", { class: "error" }, "not imported (placeholders): " + c.missing_env.join(", ")) : null),
-      h("td", null, c.exists ? h("span", { class: "muted" }, "added") : h("button", { class: "btn small", type: "button", onclick: async (ev) => {
+        c.unresolved.length ? h("div", { class: "error" }, "Unresolved placeholders (may prevent this server from working): " + c.unresolved.join(", ")) : null),
+      h("td", null, c.exists ? h("span", { class: "muted" }, "added") : !safeImport
+        ? h("span", { class: "error" }, "update the daemon for safe imports")
+        : h("button", { class: "btn small", type: "button", onclick: async (ev) => {
         const skip = h("input", { type: "checkbox", checked: true });
         const body = h("div", null,
           h("p", null, "Keys with values: env " + (c.env || []).join(", ") + "; headers " + (c.headers || []).join(", ") + ". Copying values stores them in plaintext config.toml."),
           h("label", null, skip, " Skip secrets; I'll set env/header values myself"));
-        if (!(await ask({ title: "Import " + c.name, text: c.target + "\nStarts disabled and untrusted; review before enabling.", body, ok: "Import disabled" }))) return;
-        const r = await act({ type: "import_mcp_candidate", candidate_id: c.candidate_id, skip_secrets: skip.checked }, null, 120000);
+        const warning = c.unresolved.length
+          ? "\nUnresolved placeholders: " + c.unresolved.join(", ") + ". Confirm explicitly; this server may not work until they're resolved."
+          : "";
+        if (!(await ask({ title: "Import " + c.name, text: c.target + "\nStarts disabled and untrusted; review before enabling." + warning, body, ok: "Import disabled" }))) return;
+        const r = await act({ type: "import_mcp_candidate", candidate_id: c.candidate_id, skip_secrets: skip.checked, allow_unresolved: c.unresolved.length > 0, replace: false }, null, 120000);
         if (!r) return;
         ev.target.replaceWith(h("span", { class: "muted" }, "imported disabled and untrusted"));
         refreshSettings();
       } }, "Add"))));
-    modal("Import MCP servers", h("div", null, h("p", { class: "muted" }, "Check each command before adding it: it runs on the daemon's machine."), h("table", { class: "table" }, h("tbody", null, rows))), { trigger });
+    modal("Import MCP servers", h("div", null,
+      h("p", { class: "muted" }, "Check each command before adding it: it runs on the daemon's machine."),
+      ...errors.map(error => h("p", { class: "error" }, error.source + ": " + error.message)),
+      !safeImport && candidates.length ? h("p", { class: "error" }, "Safe MCP import support is unavailable in this daemon; update it before importing.") : null,
+      rows.length ? h("table", { class: "table" }, h("tbody", null, rows)) : null), { trigger });
   }
 
   /** Settings → Add MCP server: a stdio command or an HTTP URL. Adding
@@ -9597,7 +9655,9 @@
     const cron = h("input", { type: "text", placeholder: "every weekday at 9am, or 0 9 * * 1-5", spellcheck: "false" });
     const session = h("select", null, h("option", { value: "" }, "A new Session each time"),
       S.sessions.filter((s) => !s.archived).map((s) => h("option", { value: s.id }, s.name)));
-    const preview = h("div", { class: "muted" });
+    const preview = h("div", { class: "muted", role: "status", "aria-live": "polite" });
+    let previewTimer = null;
+    let previewSeq = 0;
     const fields = { time: field("Time", time), day: field("Day", day), at: field("When", at), cron: field("Schedule: plain English or cron (minute hour day month weekday)", cron) };
     const schedule = () => {
       const [hh, mm] = (time.value || "09:00").split(":").map(Number);
@@ -9617,7 +9677,38 @@
       fields.at.classList.toggle("hidden", v !== "once");
       fields.cron.classList.toggle("hidden", v !== "cron");
       const s = schedule();
+      const seq = ++previewSeq;
+      if (previewTimer !== null) clearTimeout(previewTimer);
+      if (v === "cron") {
+        if (!s.cron) {
+          preview.textContent = "";
+          preview.className = "muted";
+          preview.setAttribute("role", "status");
+          return;
+        }
+        preview.textContent = "Previewing schedule…";
+        preview.className = "muted";
+        preview.setAttribute("role", "status");
+        previewTimer = setTimeout(async () => {
+          try {
+            const result = await request({ type: "preview_schedule", schedule: s.cron });
+            if (seq !== previewSeq) return;
+            const next = Array.isArray(result.next) ? result.next : [];
+            preview.textContent = "Runs " + describeCron(result.cron) + " (" + result.cron + ")" + (next.length ? " · Next: " + next.join(", ") : "");
+            preview.className = "muted";
+            preview.setAttribute("role", "status");
+          } catch (e) {
+            if (seq !== previewSeq) return;
+            preview.textContent = "Schedule preview failed: " + (e.message || String(e));
+            preview.className = "error";
+            preview.setAttribute("role", "alert");
+          }
+        }, 250);
+        return;
+      }
       preview.textContent = s.cron ? "Runs " + describeCron(s.cron) + " (" + s.cron + ")" : s.at ? "Runs once at " + s.at : "";
+      preview.className = "muted";
+      preview.setAttribute("role", "status");
     };
     for (const el of [when, time, day, at, cron]) el.addEventListener("input", sync);
     when.addEventListener("change", sync);
@@ -10526,7 +10617,7 @@
     { name: "gc", group: "Settings", desc: "clean up: shows what it frees first", run: () => showGc() },
     { name: "summarise-branch", args: "SOURCE_SESSION", group: "Session", desc: "generate a branch summary for review, then insert one note here", run: summariseBranchCommand },
     { name: "compare", args: "SESSION_A SESSION_B", group: "Session", desc: "compare stored branch messages and recorded usage (no model call)", run: compareSessionsCommand },
-    { name: "compare-models", args: "MODEL_A MODEL_B [PROMPT]", group: "Run control", desc: "the same prompt on two models, side by side with time and cost", run: compareModelsCommand },
+    { name: "compare-models", args: "MODEL_A MODEL_B [PROMPT]", group: "Run control", desc: "the same prompt on two models; each can run tools in the shared working directory", run: compareModelsCommand },
     { name: "step", group: "Run control", desc: "step mode: pause before each Tool call", run: async () => {
       S.stepMode = !S.stepMode;
       if (await act({ type: "set_step_mode", session_id: S.current, on: S.stepMode })) note(S.stepMode ? "step mode on: the agent stops before each Tool call" : "step mode off");
@@ -12901,15 +12992,77 @@
     await refreshAttachmentInventory(sid, storageScope);
     return incoming.filter(file => failed.has(file));
   }
-  /** A sent message's attachments by name; one retention removed says
-   * so instead of vanishing (#858). */
+  const ATTACHMENT_CHUNK_BYTES = 256 * 1024;
+  const MAX_HISTORY_ATTACHMENT_BYTES = 20 * 1024 * 1024;
+  async function attachmentBlob(sessionId, attachment) {
+    if (!sessionId || !attachment.id) throw new Error("attachment is not available in this Session");
+    const pieces = [];
+    let offset = 0, total = null;
+    for (;;) {
+      const page = await request({ type: "get_attachment", session_id: sessionId,
+        id: attachment.id, offset, length: ATTACHMENT_CHUNK_BYTES });
+      if (page.id !== attachment.id || page.offset !== offset || !Number.isSafeInteger(page.total_bytes) || page.total_bytes < 0 || page.total_bytes > MAX_HISTORY_ATTACHMENT_BYTES) {
+        throw new Error("the daemon returned an invalid attachment range");
+      }
+      if (total !== null && total !== page.total_bytes) throw new Error("the attachment changed while downloading");
+      total = page.total_bytes;
+      const binary = atob(page.data_b64 || "");
+      if (binary.length > ATTACHMENT_CHUNK_BYTES || offset + binary.length > total || (offset < total && !binary.length)) {
+        throw new Error("the daemon returned an incomplete attachment range");
+      }
+      const piece = new Uint8Array(binary.length);
+      for (let i = 0; i < binary.length; i++) piece[i] = binary.charCodeAt(i);
+      pieces.push(piece);
+      offset += piece.length;
+      if (offset === total) break;
+    }
+    return new Blob(pieces, { type: attachment.mime || "application/octet-stream" });
+  }
+  /** A sent message's attachments by name, size, and available actions. */
   function attachmentTags(m) {
     let atts = [];
     try { atts = JSON.parse(m.meta || "{}").attachments || []; } catch (_) {}
-    if (!atts.length) return [];
-    return [h("div", { class: "muted sent-from" }, ...atts.map((a) => h("span", { class: "tag attach-chip" },
-      h("span", { class: "attach-icon" }, a.reference ? "↗" : (a.mime || "").startsWith("image/") ? "🖼" : "📄"),
-      h("span", { class: "attach-name" }, a.name || "attachment", a.expired ? " · expired" : "", attachmentReadWarning(a) ? " · ⚠ name and size only" : ""))))];
+    if (!Array.isArray(atts) || !atts.length) return [];
+    const sessionId = m.session_id || S.current;
+    return [h("div", { class: "attachment-history" }, ...atts.map((value) => {
+      const a = value && typeof value === "object" ? value : {};
+      const mime = typeof a.mime === "string" && a.mime ? a.mime : "unknown type";
+      const size = Number.isSafeInteger(a.bytes) && a.bytes >= 0 ? humanBytes(a.bytes) : "size unknown";
+      const warning = attachmentReadWarning(a);
+      const row = h("div", { class: "attachment-history-row" },
+        h("span", { class: "attach-icon", "aria-hidden": "true" }, a.reference ? "↗" : mime.startsWith("image/") ? "🖼" : "📎"),
+        h("span", { class: "attach-name" }, a.name || "attachment"),
+        h("span", { class: "muted attachment-meta" }, mime + " · " + size),
+        a.expired ? h("span", { class: "muted" }, "expired") : null,
+        warning ? h("span", { class: "muted", title: warning }, "⚠ Agent sees name and size only") : null,
+        a.reference ? h("span", { class: "muted" }, "referenced file · not stored") : null,
+        a.imported ? h("span", { class: "muted" }, "imported · not stored") : null);
+      if (a.expired || a.reference || a.imported || !a.id) return row;
+      const save = async (button) => {
+        button.disabled = true;
+        try { downloadBlob(a.name || "attachment", await attachmentBlob(sessionId, a)); }
+        catch (error) { note("Could not download attachment: " + error.message, true); }
+        finally { button.disabled = false; }
+      };
+      const download = h("button", { class: "btn ghost small", type: "button", onclick: (event) => { event.stopPropagation(); return save(event.currentTarget); } }, "Download");
+      row.append(download);
+      if (mime.startsWith("audio/") || mime.startsWith("video/")) {
+        const media = mime.startsWith("audio/") ? "audio" : "video";
+        row.append(h("button", { class: "btn ghost small", type: "button", onclick: async (event) => {
+          const button = event.currentTarget;
+          button.disabled = true;
+          try {
+            const blob = await attachmentBlob(sessionId, a);
+            if (row.isConnected === false) return;
+            const url = URL.createObjectURL(blob);
+            row.append(h(media, { class: "attachment-player", controls: true, preload: "metadata", src: url,
+              "data-attachment-object-url": url, "aria-label": a.name || "attachment" }));
+            button.remove();
+          } catch (error) { note("Could not load attachment: " + error.message, true); button.disabled = false; }
+        } }, media === "audio" ? "Play audio" : "Play video"));
+      }
+      return row;
+    }))];
   }
   /** The current Session's pending attachments, each removable (×). */
   function renderChips() {

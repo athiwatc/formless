@@ -2,8 +2,10 @@
 //! preferences and facts, visible to the user and injected into new
 //! Sessions' system prompts.
 
-use anyhow::{bail, Result};
+use anyhow::{anyhow, bail, Result};
 use formless_protocol::MemoryInfo;
+use std::collections::{BTreeMap, BTreeSet};
+use std::path::{Component, Path, PathBuf};
 
 /// Longest note, in characters.
 pub const MAX_CHARS: usize = 300;
@@ -72,7 +74,7 @@ pub fn looks_sensitive(text: &str) -> bool {
 /// Validate a note and its scope: `global` or `project:<absolute path>`.
 pub fn validate(text: &str, scope: &str) -> Result<()> {
     validate_len(text, MAX_CHARS)?;
-    validate_scope(scope)
+    normalize_scope(scope).map(|_| ())
 }
 
 pub(crate) fn validate_len(text: &str, max: usize) -> Result<()> {
@@ -89,12 +91,66 @@ pub(crate) fn validate_len(text: &str, max: usize) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn validate_scope(scope: &str) -> Result<()> {
-    match scope.strip_prefix("project:") {
-        _ if scope == "global" => Ok(()),
-        Some(path) if path.starts_with('/') || path.contains(":\\") => Ok(()),
-        _ => bail!("scope must be \"global\" or \"project:<absolute path>\""),
+/// A scope is stored in a prompt heading and used as part of a deduplication key.
+const MAX_SCOPE_BYTES: usize = 4096;
+
+fn check_scope_text(scope: &str) -> Result<()> {
+    if scope.len() > MAX_SCOPE_BYTES {
+        bail!("memory scope exceeds {MAX_SCOPE_BYTES} UTF-8 bytes");
     }
+    if scope.chars().any(|c| c.is_control() || c.is_whitespace() || matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')) {
+        bail!("memory scope contains whitespace or control characters");
+    }
+    Ok(())
+}
+
+pub(crate) fn normalize_scope(scope: &str) -> Result<String> {
+    if scope == "global" {
+        return Ok(scope.to_owned());
+    }
+    check_scope_text(scope)?;
+    let path = scope
+        .strip_prefix("project:")
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| anyhow!("scope must be \"global\" or \"project:<absolute path>\""))?;
+    // A scope is a label. In particular, do not open Windows network shares
+    // or device namespaces on behalf of a memory writer or while rendering.
+    #[cfg(windows)]
+    let local = match path.components().next() {
+        Some(Component::Prefix(prefix)) => match prefix.kind() {
+            std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_) => true,
+            std::path::Prefix::UNC(server, share)
+            | std::path::Prefix::VerbatimUNC(server, share)
+                if !server.is_empty() && !share.is_empty() =>
+            {
+                false
+            }
+            _ => bail!("device paths are not project memory scopes"),
+        },
+        _ => bail!("project memory scope requires an absolute drive or share path"),
+    };
+    #[cfg(not(windows))]
+    let local = true;
+    let resolved = local.then(|| std::fs::canonicalize(path).ok()).flatten();
+    let mut normalized = PathBuf::new();
+    for part in resolved.as_deref().unwrap_or(path).components() {
+        match part {
+            Component::CurDir => (),
+            Component::ParentDir => {
+                normalized.pop();
+            }
+            _ => normalized.push(part),
+        }
+    }
+    let value = format!(
+        "project:{}",
+        normalized
+            .to_str()
+            .ok_or_else(|| anyhow!("project memory path is not UTF-8"))?
+    );
+    check_scope_text(&value)?;
+    Ok(value)
 }
 
 /// What kind of secret `text` seems to contain, if any: known key and
@@ -108,29 +164,34 @@ pub fn find_secret(text: &str) -> Option<&'static str> {
 /// The "User memory" block for the system prompt (empty without notes):
 /// global notes first, then project notes grouped by path.
 pub fn prompt_block(memories: &[MemoryInfo]) -> String {
-    let enabled: Vec<&MemoryInfo> = memories.iter().filter(|m| m.enabled).collect();
-    if enabled.is_empty() {
+    let mut global = Vec::new();
+    let mut projects = BTreeMap::<String, Vec<&MemoryInfo>>::new();
+    for note in memories.iter().filter(|note| note.enabled) {
+        if note.scope == "global" {
+            global.push(note);
+        } else if let Ok(scope) = normalize_scope(&note.scope) {
+            projects.entry(scope).or_default().push(note);
+        }
+    }
+    if global.is_empty() && projects.is_empty() {
         return String::new();
     }
     let mut out = String::from(
         "\n\nUser memory (notes the user can see and edit; follow them, and remember/forget as the user asks):",
     );
-    for m in enabled.iter().filter(|m| m.scope == "global") {
-        out.push_str(&format!("\n- {} [{}]", m.text, m.id));
+    for note in global {
+        out.push_str(&format!("\n- {} [{}]", note.text, note.id));
     }
-    let mut projects: Vec<&str> = enabled
-        .iter()
-        .filter_map(|m| m.scope.strip_prefix("project:"))
-        .collect();
-    projects.sort_unstable();
-    projects.dedup();
-    for p in projects {
-        out.push_str(&format!("\nWhen working in {p}:"));
-        for m in enabled
-            .iter()
-            .filter(|m| m.scope.strip_prefix("project:") == Some(p))
-        {
-            out.push_str(&format!("\n- {} [{}]", m.text, m.id));
+    for (scope, notes) in projects {
+        out.push_str(&format!(
+            "\nWhen working in {}:",
+            &scope["project:".len()..]
+        ));
+        let mut seen = BTreeSet::new();
+        for note in notes {
+            if seen.insert(dedup_key(&note.text)) {
+                out.push_str(&format!("\n- {} [{}]", note.text, note.id));
+            }
         }
     }
     out

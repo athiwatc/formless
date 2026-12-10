@@ -175,8 +175,7 @@ impl Daemon {
         }
         let live = &live;
         let mut receipt = Receipt::new_whole_file(session, run, path, live, desired)?;
-        let mut prepared = None;
-        let mut source = None;
+        let mut prepared_move = None;
         if live.bytes.is_some() && desired.bytes.is_none() {
             retained
                 .lookup_missing(&owner, desired)?
@@ -184,8 +183,7 @@ impl Daemon {
             let file = access.namespace_source_whole(live, policy, &retained)?;
             let intent = retained.prepare_move(&owner, &file, live)?;
             receipt.retained = Some(intent.token().clone());
-            prepared = Some(intent);
-            source = Some(file);
+            prepared_move = Some((intent, file));
         } else if live.bytes.is_none() && desired.bytes.is_some() {
             let token = retained
                 .lookup(&owner, desired)?
@@ -203,13 +201,8 @@ impl Daemon {
             Journal::open(&self.paths, true)?.context("Private whole-file journal unavailable")?;
         journal.prepare(&mut receipt)?;
         store.audit("user", "rewind.file", &json!({"change_id":receipt.id,"session_id":session,"run_id":run,"path":path,"before_hash":live.hash(),"after_hash":desired.hash(),"status":"prepared"}).to_string()).context("Audit unavailable; prepared recovery receipt retained; no rewind applied")?;
-        let outcome = if let Some(intent) = prepared {
-            retained
-                .commit_move(
-                    intent,
-                    source.as_ref().context("Prepared source unavailable")?,
-                )
-                .map(|_| ())
+        let outcome = if let Some((intent, source)) = prepared_move {
+            retained.commit_move(intent, source).map(|_| ())
         } else {
             let object = retained.open_verified(
                 receipt
@@ -222,12 +215,8 @@ impl Daemon {
                 .restore_retained_whole(&object, desired, policy, &retained)
                 .map(|_| ())
         };
-        drop(source);
         match access.read_whole_file_tracked(policy, &retained) {
-            Ok(current) if current == *desired => {
-                if let Err(error) = outcome {
-                    tracing::warn!("rewind applied with reported native error: {error:#}");
-                }
+            Ok(current) if current == *desired && outcome.is_ok() => {
                 let _ = journal.set_phase(&receipt, Phase::Applied);
                 Ok(())
             }

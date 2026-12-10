@@ -353,10 +353,7 @@ async fn candidate_request_with_oversized_recording_requires_an_independent_hold
     let requests = requests.lock().unwrap();
     assert_eq!(requests.len(), 1);
     let messages = requests[0]["messages"].as_array().unwrap();
-    assert!(
-        candidate_prompt_message_bytes(messages)
-            <= MAX_CANDIDATE_PROMPT_TOKENS * CANDIDATE_PROMPT_BYTES_PER_TOKEN
-    );
+    assert!(prompt_message_bytes(messages) <= MAX_CANDIDATE_PROMPT_TOKENS * PROMPT_BYTES_PER_TOKEN);
     let prompt = messages
         .iter()
         .find(|message| message["role"] == "user")
