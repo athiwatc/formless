@@ -31,14 +31,19 @@ fn temp_paths(tag: &str) -> (Fixture, Paths) {
     (Fixture(base), paths)
 }
 
-fn write_skill(dir: &std::path::Path, name: &str, body: &str) {
-    std::fs::create_dir_all(dir.join("scripts")).unwrap();
-    std::fs::create_dir_all(dir.join("bin")).unwrap();
+fn write_skill_document(dir: &std::path::Path, name: &str, body: &str) {
+    std::fs::create_dir_all(dir).unwrap();
     std::fs::write(
         dir.join("SKILL.md"),
         format!("---\nname: {name}\ndescription: >\n  Turn spreadsheets into\n  tidy reports.\n---\n\n{body}\n"),
     )
     .unwrap();
+}
+
+fn write_skill(dir: &std::path::Path, name: &str, body: &str) {
+    write_skill_document(dir, name, body);
+    std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
     std::fs::write(dir.join("reference.md"), "extra notes").unwrap();
     std::fs::write(dir.join("scripts/run"), b"#!\n").unwrap();
     std::fs::write(dir.join("bin/fake-elf"), b"\x7fELF").unwrap();
@@ -882,9 +887,7 @@ async fn oversized_skill_body_is_warned_capped_pageable_and_deduplicated_per_run
         "FILE-START\n{}\nFILE-END",
         "synthetic reference ".repeat(40)
     );
-    write_skill(&source, "large-skill", &body);
-    std::fs::remove_file(source.join("scripts/fix.py")).unwrap();
-    std::fs::remove_dir(source.join("scripts")).unwrap();
+    write_skill_document(&source, "large-skill", &body);
     std::fs::write(source.join("reference.md"), &file).unwrap();
     let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
     let installed = daemon
@@ -1163,9 +1166,7 @@ async fn skill_load_prioritizes_body_and_repeat_version_over_bounded_file_lists(
     cfg.tools.artifact_preview_chars = 256;
     cfg.save(&paths).unwrap();
     let source = paths.data_dir.join("src/many-files");
-    write_skill(&source, "many-files", "BODY-PRIORITY\n");
-    std::fs::remove_file(source.join("scripts/fix.py")).unwrap();
-    std::fs::remove_dir(source.join("scripts")).unwrap();
+    write_skill_document(&source, "many-files", "BODY-PRIORITY\n");
     let supporting = source.join("supporting");
     std::fs::create_dir_all(&supporting).unwrap();
     for index in 0..100 {
