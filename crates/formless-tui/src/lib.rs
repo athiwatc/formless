@@ -13331,7 +13331,7 @@ impl App {
     fn interrupt_step_edit(&mut self) {
         self.editing_step = false;
         self.input.clear();
-        if self.running() {
+        if self.step.is_some() || self.running() {
             if let Some(id) = self.current.clone() {
                 self.fire(Request::InterruptRun { session_id: id });
             }
@@ -24666,6 +24666,8 @@ mod tests {
     #[test]
     fn get_session_restores_step_inventory_as_a_noneditable_preview() {
         let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
         app.current = Some("selected".into());
         app.restore_run_state(&serde_json::json!({
             "pending_steps": {"prompts": [
@@ -24707,6 +24709,13 @@ mod tests {
             .last()
             .unwrap()
             .contains("bounded argument preview"));
+
+        app.key(key(KeyCode::Esc));
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::InterruptRun { ref session_id } if session_id == "selected"
+        ));
     }
 
     #[test]
