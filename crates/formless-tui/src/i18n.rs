@@ -19,7 +19,16 @@ static CURRENT: AtomicU8 = AtomicU8::new(0);
 
 /// The language a `tui.language` value means here.
 pub fn resolve(setting: &str) -> Lang {
-    match setting.trim().to_ascii_lowercase().as_str() {
+    let locale = setting
+        .trim()
+        .split(|c| c == '.' || c == '@')
+        .next()
+        .unwrap_or_default()
+        .split(|c| c == '-' || c == '_')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    match locale.as_str() {
         "th" => Lang::Th,
         "en" => Lang::En,
         _ => {
@@ -94,6 +103,33 @@ pub fn tr_str(s: &str) -> String {
 /// Fill catalog placeholders with values in their original order.
 pub fn tr_format(template: &'static str, values: &[&str]) -> String {
     formless_protocol::fill_display_template(tr(template), values)
+}
+
+pub fn activity_label(label: &str, answering: bool) -> String {
+    if let Some(tool) = label.strip_prefix("running ") {
+        tr_format("running {}", &[tool])
+    } else if let Some(tool) = label.strip_prefix("step mode: waiting before ") {
+        tr_format("step mode: waiting before {}", &[tool])
+    } else if let Some(rest) = label.strip_prefix("pulling ") {
+        if let Some((model, status)) = rest.split_once(": ") {
+            tr_format("pulling {}: {}", &[model, status])
+        } else {
+            tr_str(label)
+        }
+    } else if let Some(rest) = label.strip_prefix("sub-agent step ") {
+        if let Some((step, detail)) = rest.split_once(": ") {
+            let detail = if answering && detail == "answering" {
+                tr_str("answering")
+            } else {
+                detail.to_string()
+            };
+            tr_format("sub-agent step {}: {}", &[step, &detail])
+        } else {
+            tr_format("sub-agent step {}", &[rest])
+        }
+    } else {
+        tr_str(label)
+    }
 }
 
 /// Thai. Keep the English side exactly as the code writes it.
@@ -199,8 +235,29 @@ const TH: &[(&str, &str)] = &[
     ("provider stalled", "ผู้ให้บริการไม่ตอบสนอง"),
     ("awaiting your approval", "รอการอนุมัติจากคุณ"),
     ("awaiting your answer", "รอคำตอบจากคุณ"),
+    ("answering", "กำลังตอบ"),
+    ("rate limited", "ถูกจำกัดอัตราการเรียกใช้"),
+    (
+        "download progress unavailable for {}; /models checks installed models",
+        "ไม่มีข้อมูลความคืบหน้าการดาวน์โหลด {}; ใช้ /models เพื่อตรวจสอบโมเดลที่ติดตั้ง",
+    ),
     ("Esc to stop", "Esc เพื่อหยุด"),
-    ("retrying in", "ลองใหม่ใน"),
+    (
+        "{} · retrying in {}s {} · {}",
+        "{} · ลองใหม่ใน {} วินาที {} · {}",
+    ),
+    ("{} · retrying… {} · {}", "{} · ลองใหม่… {} · {}"),
+    ("{} · failed model {}", "{} · โมเดลที่ล้มเหลว {}"),
+    ("{} {}… ({})", "{} {}… ({})"),
+    ("{}m ago", "{} นาทีที่แล้ว"),
+    ("{}h ago", "{} ชม.ที่แล้ว"),
+    ("{}d ago", "{} วันที่แล้ว"),
+    ("just now", "เมื่อกี้"),
+    ("running {}", "กำลังทำงาน {}"),
+    ("pulling {}: {}", "กำลังดึง {}: {}"),
+    ("step mode: waiting before {}", "โหมดทีละขั้น: รอก่อนเรียก {}"),
+    ("sub-agent step {}", "ตัวแทนย่อย ขั้นที่ {}"),
+    ("sub-agent step {}: {}", "ตัวแทนย่อย ขั้นที่ {}: {}"),
     ("reconnecting to the daemon…", "กำลังเชื่อมต่อเดมอนใหม่…"),
     // Command groups (the palette and /help).
     ("Session", "เซสชัน"),
@@ -213,9 +270,12 @@ const TH: &[(&str, &str)] = &[
     // Common command descriptions.
     (
         "start a new Session, optionally from a template",
-        "เริ่มเซสชันใหม่ (จากเทมเพลต NAME)",
+        "เริ่มเซสชันใหม่ (เลือกจากเทมเพลตได้)",
     ),
-    ("list and switch Sessions", "ดูและสลับเซสชัน"),
+    (
+        "list and switch Sessions (T toggles lineage tree)",
+        "ดูและสลับเซสชัน (กด T เพื่อสลับมุมมองต้นไม้)",
+    ),
     ("fork the current Session", "แยกเซสชันปัจจุบัน"),
     ("search all Sessions", "ค้นหาทุกเซสชัน"),
     (
@@ -307,6 +367,7 @@ const TH: &[(&str, &str)] = &[
         "Enter ทำ · e แก้อาร์กิวเมนต์ · s ข้าม · a ทำที่เหลือทั้งหมด · Esc หยุดงาน",
     ),
     ("The last Run was", "งานล่าสุด"),
+    ("profile", "โปรไฟล์"),
     (
         "Enter (empty input) or /resume retries it · /abandon closes it",
         "Enter (ช่องว่าง) หรือ /resume เพื่อลองใหม่ · /abandon เพื่อปิด",
@@ -409,6 +470,11 @@ mod tests {
         });
         assert_eq!(resolve("th"), Lang::Th);
         assert_eq!(resolve("en"), Lang::En);
+        assert_eq!(resolve("th-TH"), Lang::Th);
+        assert_eq!(resolve(" th-TH "), Lang::Th);
+        assert_eq!(resolve("th_TH.UTF-8"), Lang::Th);
+        assert_eq!(resolve("en-US"), Lang::En);
+        assert_eq!(resolve("en_US.UTF-8"), Lang::En);
         assert_eq!(number(1234567), "1,234,567");
         assert_eq!(number(-12), "-12");
         // Every Thai row translates a distinct English string.
@@ -416,6 +482,52 @@ mod tests {
         keys.sort_unstable();
         keys.dedup();
         assert_eq!(keys.len(), TH.len());
+    }
+
+    #[test]
+    fn positional_templates_translate_relative_times_and_activity_labels() {
+        with_lang(Lang::Th, || {
+            assert_eq!(tr_format("{}m ago", &["45"]), "45 นาทีที่แล้ว");
+            assert_eq!(activity_label("running build", false), "กำลังทำงาน build");
+            assert_eq!(
+                activity_label("pulling ollama: downloading 42%", false),
+                "กำลังดึง ollama: downloading 42%"
+            );
+            assert_eq!(
+                tr_format(
+                    "download progress unavailable for {}; /models checks installed models",
+                    &["ollama"]
+                ),
+                "ไม่มีข้อมูลความคืบหน้าการดาวน์โหลด ollama; ใช้ /models เพื่อตรวจสอบโมเดลที่ติดตั้ง"
+            );
+            assert_eq!(
+                activity_label("sub-agent step 2: answering", true),
+                "ตัวแทนย่อย ขั้นที่ 2: กำลังตอบ"
+            );
+            assert_eq!(
+                activity_label("sub-agent step 2: run_tool", false),
+                "ตัวแทนย่อย ขั้นที่ 2: run_tool"
+            );
+            assert_eq!(
+                activity_label("sub-agent step 2: answering", false),
+                "ตัวแทนย่อย ขั้นที่ 2: answering"
+            );
+            assert_eq!(
+                activity_label("step mode: waiting before shell", false),
+                "โหมดทีละขั้น: รอก่อนเรียก shell"
+            );
+            assert_eq!(
+                tr_format(
+                    "{} · retrying in {}s {} · {}",
+                    &["ถูกจำกัดอัตราการเรียกใช้", "8", "(2/5)", "Esc เพื่อหยุด"]
+                ),
+                "ถูกจำกัดอัตราการเรียกใช้ · ลองใหม่ใน 8 วินาที (2/5) · Esc เพื่อหยุด"
+            );
+            assert_eq!(
+                tr_format("{} {}… ({})", &["●", "กำลังคิด", "12s"]),
+                "● กำลังคิด… (12s)"
+            );
+        });
     }
 }
 
