@@ -26102,12 +26102,14 @@ mod tests {
         app.on_event(Event::StepResolved {
             session_id: "s1".into(),
             step_id: "step-1".into(),
+            outcome: "continue".into(),
         });
         assert!(app.reconnect_events.iter().any(|event| matches!(
             event,
             Event::StepResolved {
                 session_id,
-                step_id
+                step_id,
+                ..
             } if session_id == "s1" && step_id == "step-1"
         )));
         app.apply_reconnect_snapshot(request, snapshot);

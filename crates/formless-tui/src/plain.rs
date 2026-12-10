@@ -3173,6 +3173,7 @@ mod tests {
         let resolved = Event::StepResolved {
             session_id: "selected".into(),
             step_id: "step-1".into(),
+            outcome: "continue".into(),
         };
         advance_step_snapshot_revision(&mut revision, &resolved);
         remove_resolved_prompt(&mut prompts, &resolved);
