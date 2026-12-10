@@ -179,7 +179,7 @@ async fn creates_a_tool_and_reuses_it_in_a_fresh_session() {
         json!({
             "steps":5,
             "tool_calls":3,
-            "tokens":{"prompt":34663,"completion":178}
+            "tokens":{"prompt":34662,"completion":178}
         }),
     );
 }
