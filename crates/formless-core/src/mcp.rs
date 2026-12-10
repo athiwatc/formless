@@ -1242,6 +1242,7 @@ mod http_cleanup_tests {
             Default::default(),
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(false)),
+            Duration::from_secs(McpCfg::default().request_timeout_secs),
         )
     }
 
@@ -1384,6 +1385,7 @@ mod request_activity_tests {
             Default::default(),
             Arc::new(AtomicBool::new(true)),
             Arc::new(AtomicBool::new(false)),
+            Duration::from_secs(McpCfg::default().request_timeout_secs),
         );
         let activity = connection.begin_request().unwrap();
         assert!(activity.is_none());
