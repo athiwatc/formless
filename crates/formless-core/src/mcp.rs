@@ -1021,6 +1021,7 @@ impl Connection {
         self.alive.store(false, Ordering::SeqCst);
         match &self.io {
             Io::Stdio { stdin, child } => {
+                let child = child.locked().take()?;
                 let stdin_closed = match tokio::time::timeout(MCP_STOP_GRACE, stdin.lock()).await {
                     Ok(mut stdin) => {
                         drop(stdin.take());
@@ -1028,13 +1029,10 @@ impl Connection {
                     }
                     Err(_) => false,
                 };
-                let child = child.locked().take();
-                match child {
-                    Some(child) if stdin_closed => {
-                        child.terminate_gracefully(MCP_STOP_GRACE).await.ok()
-                    }
-                    Some(child) => child.finish().await.ok(),
-                    None => None,
+                if stdin_closed {
+                    child.terminate_gracefully(MCP_STOP_GRACE).await.ok()
+                } else {
+                    child.finish().await.ok()
                 }
             }
             Io::LegacySse { reader, .. } => {
@@ -1043,7 +1041,6 @@ impl Connection {
             }
             Io::Http { .. } => {
                 self.stop_http_session();
-                self.await_http_session_cleanup().await;
                 None
             }
         }
@@ -1395,11 +1392,11 @@ impl Manager {
 
     pub async fn stop_all(&self) -> Vec<Option<ExitStatus>> {
         let connections: Vec<_> = self.conns.lock().await.drain().map(|(_, c)| c).collect();
-        futures_util::future::join_all(
-            connections
-                .into_iter()
-                .map(|connection| async move { connection.stop().await }),
-        )
+        futures_util::future::join_all(connections.into_iter().map(|connection| async move {
+            let status = connection.stop().await;
+            connection.await_http_session_cleanup().await;
+            status
+        }))
         .await
     }
 }

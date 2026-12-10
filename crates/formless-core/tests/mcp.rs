@@ -747,6 +747,17 @@ async fn stop_all_closes_mcp_wrapper_stdin_and_kills_its_tree() {
 #[cfg(any(unix, windows))]
 #[tokio::test]
 async fn stop_all_does_not_wait_for_a_blocked_stdin_writer() {
+    check_blocked_writer_shutdown(false).await;
+}
+
+#[cfg(any(unix, windows))]
+#[tokio::test]
+async fn cancelling_stop_all_still_terminates_a_blocked_stdin_writer() {
+    check_blocked_writer_shutdown(true).await;
+}
+
+#[cfg(any(unix, windows))]
+async fn check_blocked_writer_shutdown(cancel_stop: bool) {
     let paths = temp_paths("mcp-blocked-stdin");
     let (mut cfg, _) = fake_server(&paths);
     cfg.servers
@@ -756,6 +767,7 @@ async fn stop_all_does_not_wait_for_a_blocked_stdin_writer() {
         .insert("FL_FAKE_BLOCK_STDIN".into(), "1".into());
     let mcp = Manager::default();
     let conn = mcp.connection(&paths, &cfg, "fake").await.unwrap();
+    conn.list_tools().await.unwrap();
     let mut writer = {
         let conn = conn.clone();
         tokio::spawn(async move {
@@ -773,9 +785,16 @@ async fn stop_all_does_not_wait_for_a_blocked_stdin_writer() {
             .is_err(),
         "fixture did not block the MCP stdin writer"
     );
-    tokio::time::timeout(std::time::Duration::from_secs(3), mcp.stop_all())
-        .await
-        .expect("stop_all waited for the blocked stdin writer");
+    if cancel_stop {
+        let mut stopping = Box::pin(mcp.stop_all());
+        assert!(futures_util::poll!(&mut stopping).is_pending());
+        assert!(!conn.is_alive());
+        drop(stopping);
+    } else {
+        tokio::time::timeout(std::time::Duration::from_secs(3), mcp.stop_all())
+            .await
+            .expect("stop_all waited for the blocked stdin writer");
+    }
     let result = tokio::time::timeout(std::time::Duration::from_secs(3), writer)
         .await
         .expect("blocked MCP request did not unblock after process termination")
