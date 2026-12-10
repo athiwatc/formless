@@ -162,7 +162,7 @@ test('a replacement relay reauthenticates after daemon_online', async () => {
     }
     dispose() { this.closed = true; }
   }
-  Object.assign(S, { relayModule: { wireBytes: value => value.length, LIMITS: { plaintext: 1024 }, WireEndpoint: FakeWireEndpoint } });
+  Object.assign(S, { relayModule: { wireBytes: value => value.length, LIMITS: { plaintext: 1024, version: 1 }, WireEndpoint: FakeWireEndpoint } });
   const context = vm.createContext({
     S, location: { protocol: 'https:', host: 'relay.test' }, WebSocket: FakeWebSocket,
     FRAME_VERSION: 2, HANDSHAKE_MS: 8000, HANDSHAKE_TRIES: 3,
@@ -175,7 +175,7 @@ test('a replacement relay reauthenticates after daemon_online', async () => {
   vm.runInContext(fn('sendHello'), context);
   vm.runInContext(fn('startHandshake'), context);
   vm.runInContext(fn('resetRelayConnection'), context);
-  vm.runInContext(fn('openRelay'), context);
+  vm.runInContext(fn('reportVersionMismatchFrame') + '\n' + fn('openRelay'), context);
   context.openRelay();
   assert.equal(endpointDisposed, true);
   assert.deepEqual(badgeUpdates, [0]);

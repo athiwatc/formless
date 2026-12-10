@@ -122,7 +122,7 @@ def main():
                 )
                 page = browser.new_page(viewport={'width': 1050, 'height': 900})
                 page.set_default_timeout(5000)
-                page.route('**/app.js', expose)
+                page.route('**/app.js*', expose)
                 page.goto(f'http://127.0.0.1:{server.server_port}/')
                 page.wait_for_function('!!window.__fixture')
                 check(page)

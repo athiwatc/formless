@@ -280,7 +280,7 @@ def run():
         with sync_playwright() as p:
             browser = p.chromium.launch(executable_path=chromium_executable(p), headless=True, args=['--no-sandbox'])
             context = browser.new_context(viewport={'width':1280,'height':900}, reduced_motion='reduce')
-            context.route('**/app.js', expose_script)
+            context.route('**/app.js*', expose_script)
             page = context.new_page()
             page.set_default_timeout(5000)
             errors=[]
