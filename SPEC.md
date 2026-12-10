@@ -2800,7 +2800,9 @@ None ship by default (principle 1).
   protected-resource metadata (from the 401's `WWW-Authenticate`, else the
   well-known URL) → authorization-server metadata → dynamic client
   registration when offered (else `oauth_client_id`) → authorization code
-  with PKCE on a loopback callback and the `resource` indicator. Tokens are
+  with PKCE on a loopback callback and the `resource` indicator. Discovery requires the advertised
+  resource URL to match the configured server. An endpoint change leaves the
+  previous login stale and requires a new login. Tokens are
   stored per server like the provider's (keychain + `0600` file), sent as
   `Bearer`, refreshed when expired or on a 401 (rotation kept, serialized
   across processes like the provider's), and never shown to the model or

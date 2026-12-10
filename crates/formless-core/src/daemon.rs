@@ -18927,6 +18927,9 @@ impl Daemon {
         for (name, s) in &cfg.mcp.servers {
             let prefix = crate::mcp::registry_name(name, "").to_lowercase();
             let http = s.transport == "http";
+            let login = http
+                .then(|| crate::mcp_auth::login_binding(&self.paths, name, &s.url))
+                .flatten();
             out.push(McpServerInfo {
                 name: name.clone(),
                 transport: if http { "http" } else { "stdio" }.into(),
@@ -18941,12 +18944,23 @@ impl Daemon {
                     .mcp
                     .last_error(name)
                     .map(|e| crate::mcp_catalog::redact_server_text(s, &e)),
-                logged_in: http && crate::mcp_auth::has_login(&self.paths, name),
+                logged_in: login == Some(true),
                 state: String::new(),
                 disabled_tools: s.disabled_tools.clone(),
             });
             let info = out.last_mut().unwrap();
             info.state = mcp_state(info).to_string();
+            if login == Some(false) {
+                info.last_error = Some(format!("Stored OAuth login belongs to a different endpoint or resource; run `formless mcp login {name}`."));
+                if !info.disabled
+                    && !s
+                        .headers
+                        .keys()
+                        .any(|key| key.eq_ignore_ascii_case("authorization"))
+                {
+                    info.state = "auth needed".into();
+                }
+            }
         }
         Ok(out)
     }

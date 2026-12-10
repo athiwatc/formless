@@ -768,10 +768,19 @@ async fn mcp_login_is_bound_to_its_server_address() {
         .await
         .unwrap();
     assert_eq!(ok.as_deref(), Some("mcp-access"));
-    let err = formless_core::mcp_auth::bearer(&paths, "srv", "http://two.example/mcp")
+    let stale = formless_core::mcp_auth::bearer(&paths, "srv", "http://two.example/mcp")
         .await
-        .unwrap_err();
-    assert!(format!("{err:#}").contains("was made for"), "{err:#}");
+        .unwrap();
+    assert!(stale.is_none());
+    let mut wrong_audience = record.clone();
+    wrong_audience["resource"] = json!("http://one.example/other");
+    formless_core::auth::save_named_secret(&paths, "mcp-oauth-srv", &wrong_audience).unwrap();
+    assert!(
+        formless_core::mcp_auth::bearer(&paths, "srv", "http://one.example/mcp")
+            .await
+            .unwrap()
+            .is_none()
+    );
     let lines = formless_core::mcp_auth::logout_async(&paths, "srv")
         .await
         .unwrap()
