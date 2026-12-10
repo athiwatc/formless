@@ -17,6 +17,7 @@ function localConnectionHarness(fetch) {
   const context = vm.createContext({
     S: { relayLink: null, pending: new Map(), channel: null, localConnected: false, userClosed: false },
     AbortController, URL,
+    LOCAL_PROTOCOL: "formless-local-v1",
     LOCAL_SIGN_IN_REQUIRED: "Not signed in to the local daemon: run formless web for a new link.",
     validLocalSession: session => typeof session === "string" && session.length === 64,
     localSession: () => "a".repeat(64),
