@@ -2811,9 +2811,11 @@ async fn check_moved_oauth_endpoint(paths: &Paths, cfg: &McpCfg) {
             "/mcp",
             post({
                 let posts = posts.clone();
-                move |headers: HeaderMap| {
+                move |headers: HeaderMap, Json(message): Json<Value>| {
                     assert!(!headers.contains_key("authorization"));
-                    posts.fetch_add(1, Ordering::SeqCst);
+                    if message["method"] == "initialize" {
+                        posts.fetch_add(1, Ordering::SeqCst);
+                    }
                     async { StatusCode::UNAUTHORIZED }
                 }
             }),
