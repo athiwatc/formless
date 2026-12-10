@@ -758,7 +758,10 @@ impl Connection {
             if status == 401 && !fixed_auth {
                 if bearer.is_some() && !refreshed {
                     refreshed = true;
-                    bearer = Some(crate::mcp_auth::refresh(paths, server).await?);
+                    bearer = Some(
+                        crate::mcp_auth::refresh_observed(paths, server, bearer.take(), Some(url))
+                            .await?,
+                    );
                     *cached_bearer.locked() = bearer.clone();
                     continue;
                 }

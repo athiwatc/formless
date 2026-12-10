@@ -207,7 +207,9 @@ pub async fn bearer(paths: &Paths, server: &str, server_url: &str) -> Result<Opt
     if !tokens.is_expired(now_epoch()) {
         return Ok(Some(tokens.access_token));
     }
-    refresh(paths, server).await.map(Some)
+    refresh_observed(paths, server, Some(tokens.access_token), Some(server_url))
+        .await
+        .map(Some)
 }
 
 /// Refresh the stored tokens now (e.g. after a 401). Serialised per server
@@ -215,22 +217,44 @@ pub async fn bearer(paths: &Paths, server: &str, server_url: &str) -> Result<Opt
 /// (#865). The detached worker is bounded by the lock wait and token HTTP
 /// timeouts so request cancellation cannot strand it indefinitely.
 pub async fn refresh(paths: &Paths, server: &str) -> Result<String> {
+    let observed = load_named_secret(paths, &secret_name(server))
+        .and_then(|record| record["tokens"]["access_token"].as_str().map(str::to_owned));
+    refresh_observed(paths, server, observed, None).await
+}
+
+pub(crate) async fn refresh_observed(
+    paths: &Paths,
+    server: &str,
+    observed: Option<String>,
+    server_url: Option<&str>,
+) -> Result<String> {
     let paths = paths.clone();
-    let server = server.to_string();
-    tokio::spawn(async move { refresh_inner(&paths, &server).await })
+    let server = server.to_owned();
+    let server_url = server_url.map(str::to_owned);
+    tokio::spawn(async move { refresh_inner(&paths, &server, observed, server_url).await })
         .await
         .context("MCP OAuth refresh task failed")?
 }
 
-async fn refresh_inner(paths: &Paths, server: &str) -> Result<String> {
-    let before = load_named_secret(paths, &secret_name(server))
-        .and_then(|r| r["tokens"]["access_token"].as_str().map(str::to_string));
+async fn refresh_inner(
+    paths: &Paths,
+    server: &str,
+    observed: Option<String>,
+    server_url: Option<String>,
+) -> Result<String> {
     let _file = acquire_server_lock(paths, server, MCP_REFRESH_LOCK_WAIT).await?;
     let rec = load_named_secret(paths, &secret_name(server)).with_context(|| {
         format!("MCP server '{server}' needs authorization: run `formless mcp login {server}`")
     })?;
     let tokens: OAuthTokens = serde_json::from_value(rec["tokens"].clone())?;
-    if before.as_deref() != Some(tokens.access_token.as_str()) && !tokens.is_expired(now_epoch()) {
+    let bound_url = about_from_record(&rec).server_url;
+    if !bound_url.is_empty() && server_url.as_ref().is_some_and(|url| url != &bound_url) {
+        bail!(
+            "MCP server '{server}' changed during token refresh: run `formless mcp login {server}`"
+        );
+    }
+    if observed.as_deref() != Some(tokens.access_token.as_str()) && !tokens.is_expired(now_epoch())
+    {
         return Ok(tokens.access_token);
     }
     let auth = auth_from_record(&rec);
