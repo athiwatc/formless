@@ -843,7 +843,7 @@ async fn concurrent_pending_completion_and_abandonment_cannot_strand_the_last_ow
 async fn agent_skill_install_waits_for_user_review_and_explicit_enable() {
     let _env = crate::credential_env::EnvGuard::isolated();
     let (fixture, daemon) = Fixture::daemon(&_env, "http://127.0.0.1:1");
-    let source = fixture.0.join("source");
+    let source = fixture.0.join("review-fixture");
     std::fs::create_dir(&source).unwrap();
     std::fs::write(source.join("SKILL.md"),
         "---\nname: review-fixture\ndescription: Private review fixture\n---\nRead the example note.\n").unwrap();
