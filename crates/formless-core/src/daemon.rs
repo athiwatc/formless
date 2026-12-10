@@ -18069,14 +18069,10 @@ impl Daemon {
         let pipeline = self.pipeline_policy(run_id)?;
         let usage_run = pipeline.as_ref().map_or("", |_| run_id);
         self.with_reader(|st| Self::ensure_session_description_trust(st, session_id))?;
-        let text = self.with_store(|st| {
-            let (_s, prev_up_to) = st.latest_checkpoint(session_id)?.unwrap_or_default();
-            let msgs = st.list_messages(session_id)?;
-            Ok(compaction_text(
-                msgs.iter()
-                    .filter(|m| m.seq > prev_up_to && m.seq <= compact_up_to),
-            ))
-        })?;
+        let (previous, messages) =
+            self.with_reader(|st| st.compaction_slice(session_id, compact_up_to))?;
+        let text = compaction_text(messages.iter());
+        drop(messages);
         let provider_cfg = cfg.provider_cfg_ref(Some(provider.name()))?;
         let configured_utility_model = provider_cfg
             .utility_model
@@ -18107,12 +18103,6 @@ impl Daemon {
         );
         let compact_provider = task_provider.resolved_dispatch(&cmodel);
         let main_provider = task_provider.resolved_dispatch(&main_model);
-        let previous = self.with_store(|st| {
-            Ok(st
-                .latest_checkpoint(session_id)?
-                .map(|(s, _)| s)
-                .unwrap_or_default())
-        })?;
         // Append, don't rewrite (§11): the earlier summary stays
         // byte-identical at the front of the system message, so the cached
         // prefix survives the compaction. Only when the accumulated summary

@@ -3554,6 +3554,25 @@ impl Store {
         Ok(rows)
     }
 
+    /// Read the last checkpoint and the messages covered by the next one from
+    /// one snapshot. Callers format the transcript after releasing the reader.
+    pub(crate) fn compaction_slice(
+        &self,
+        session_id: &str,
+        through: i64,
+    ) -> Result<(String, Vec<MessageInfo>)> {
+        self.read_transaction(|st| {
+            let (summary, after) = st.latest_checkpoint(session_id)?.unwrap_or_default();
+            let mut stmt = st.conn.prepare(
+                "SELECT * FROM messages WHERE session_id=?1 AND seq>?2 AND seq<=?3 ORDER BY seq",
+            )?;
+            let messages = stmt
+                .query_map(params![session_id, after, through], Self::row_msg)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((summary, messages))
+        })
+    }
+
     /// Messages with `seq > after`, in order (incremental context builds).
     pub fn list_messages_after(&self, session_id: &str, after: i64) -> Result<Vec<MessageInfo>> {
         let mut stmt = self
@@ -9980,8 +9999,9 @@ pub struct ContextCache {
     /// The generation invalidates local caching but never enters the wire.
     key: Option<(u64, String, i64, String)>,
     ctx: Vec<Value>,
-    /// Token estimate per `ctx` element.
-    tokens: Vec<usize>,
+    total_tokens: usize,
+    system_tokens: usize,
+    last_tokens: usize,
     /// Seqs of the post-checkpoint messages, in order.
     live_seqs: Vec<i64>,
     /// User-message IDs represented as individual messages in the cached context.
@@ -10143,7 +10163,8 @@ impl ContextCache {
                     {
                         last["content"] = json!(format!("{prev}\n\n{note}"));
                         let n = crate::tokens::value(last);
-                        *self.tokens.last_mut().expect("tokens track ctx") = n;
+                        self.total_tokens = self.total_tokens - self.last_tokens + n;
+                        self.last_tokens = n;
                         continue;
                     }
                 }
@@ -10172,11 +10193,11 @@ impl ContextCache {
         // Plan state is read on every projection, outside the cached base and
         // persisted prompt. Forecasts, compaction and dispatch share this path.
         let mut context = self.ctx.clone();
-        let mut tokens: usize = self.tokens.iter().sum();
+        let mut tokens = self.total_tokens;
         if plan_context::append(store, session_id, &mut context)? {
             let projected = crate::provenance::project(&context[..1]);
             tokens = tokens
-                .saturating_sub(self.tokens.first().copied().unwrap_or(0))
+                .saturating_sub(self.system_tokens)
                 .saturating_add(crate::tokens::value(&projected[0]));
         }
         let over = (tokens as f64) > (context_tokens as f64 * trigger_fraction);
@@ -10207,9 +10228,13 @@ impl ContextCache {
     }
 
     fn push(&mut self, msg: Value) {
-        self.tokens.push(crate::tokens::value(
-            &crate::provenance::project(&[msg.clone()]).last().unwrap(),
-        ));
+        let projected = crate::provenance::project(std::slice::from_ref(&msg));
+        let tokens = crate::tokens::value(&projected[0]);
+        if self.ctx.is_empty() {
+            self.system_tokens = tokens;
+        }
+        self.last_tokens = tokens;
+        self.total_tokens += tokens;
         self.ctx.push(msg);
     }
 }
@@ -11514,6 +11539,34 @@ mod context_watermark_tests {
             ),
             vec![old_steer.id]
         );
+    }
+
+    #[test]
+    fn compaction_slice_reads_only_the_uncheckpointed_range() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        store.conn.execute(
+            "WITH RECURSIVE seqs(seq) AS (VALUES(1) UNION ALL SELECT seq+1 FROM seqs WHERE seq<20000)
+             INSERT INTO messages(id,session_id,seq,role,content,created_at)
+             SELECT printf('m%d',seq),?1,seq,'user',printf('message %d',seq),'fixture' FROM seqs",
+            [&session],
+        ).unwrap();
+        for end in [5000, 10000, 19994] {
+            store
+                .save_checkpoint(&session, &format!("through {end}"), end)
+                .unwrap();
+        }
+        let (summary, rows) = store.compaction_slice(&session, 19997).unwrap();
+        assert_eq!(summary, "through 19994");
+        assert_eq!(
+            rows.iter().map(|m| m.seq).collect::<Vec<_>>(),
+            [19995, 19996, 19997]
+        );
+        assert!(store
+            .compaction_slice(&session, 19990)
+            .unwrap()
+            .1
+            .is_empty());
     }
 
     #[test]
