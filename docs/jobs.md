@@ -20,7 +20,22 @@ One-shot times accept relative minutes, hours or days, a local
 `YYYY-MM-DD HH:MM` time, or RFC 3339. The time must be in the future.
 Relative offsets are limited to 366 days.
 
-For a recurring task, choose plain English or five-field cron:
+Preview a recurring schedule before adding a Job. Use supported plain English
+or five-field cron:
+
+```sh
+formless jobs preview "every weekday at 9am"
+formless jobs preview "0 9 * * 1-5" --json
+```
+
+The daemon interprets the schedule and projects up to three times from its
+current local time. Projected timestamps use RFC3339 with the daemon's local
+offset. The preview leaves Jobs unchanged. A recurring schedule
+with no next occurrence returns `cron never matches`, the same error as
+`jobs add`; other checks, such as the prompt and target, can still make adding
+the Job fail. Use `jobs add --at` for one-shot times.
+
+To create a recurring Job:
 
 ```sh
 formless jobs add "Summarize this project's open work" --every "every weekday at 9am"
@@ -28,7 +43,7 @@ formless jobs add "Summarize this project's open work" --cron "0 9 * * 1-5"
 ```
 
 These are alternatives: create the one you want. Recurring schedules use
-the daemon host's local time. Check the next firings printed at creation
+the daemon host's local time. Creation prints the stored next run; check it
 before relying on the schedule.
 
 CLI-created Jobs are approved by your explicit command. When the agent

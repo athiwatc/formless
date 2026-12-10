@@ -10,21 +10,35 @@ use regex::Regex;
 use std::sync::{OnceLock, RwLock};
 
 const PREFIXES: &[(&str, &str)] = &[
-    ("sk-", "API key"),
     ("sk_live_", "API key"),
     ("sk_test_", "API key"),
+    ("rk_test_", "API key"),
     ("rk_live_", "API key"),
+    ("whsec_", "API key"),
     ("ghp_", "GitHub token"),
     ("gho_", "GitHub token"),
     ("ghu_", "GitHub token"),
     ("ghs_", "GitHub token"),
+    ("ghr_", "GitHub token"),
     ("github_pat_", "GitHub token"),
+    ("npm_", "npm token"),
     ("glpat-", "GitLab token"),
+    ("gldt-", "GitLab token"),
+    ("glrt-", "GitLab token"),
     ("xoxb-", "Slack token"),
+    ("xoxe.xapp-", "Slack token"),
+    ("xoxe.xoxb-", "Slack token"),
+    ("xoxe.xoxp-", "Slack token"),
+    ("xoxe-", "Slack token"),
+    ("xapp-", "Slack token"),
     ("xoxp-", "Slack token"),
+    ("shpat_", "API key"),
+    ("shpss_", "API key"),
     ("AIza", "Google API key"),
+    ("SG.", "SendGrid API key"),
     ("AKIA", "AWS access key"),
     ("ASIA", "AWS access key"),
+    ("dop_v1_", "DigitalOcean token"),
 ];
 
 const MARK: &str = "[REDACTED]";
@@ -42,6 +56,11 @@ fn bearer() -> &'static Regex {
     R.get_or_init(|| Regex::new(r"(?i)\b(bearer\s+)[A-Za-z0-9\-._~+/=]{16,}").expect("valid"))
 }
 
+fn urls() -> &'static Regex {
+    static R: OnceLock<Regex> = OnceLock::new();
+    R.get_or_init(|| Regex::new(r#"(?i)\b[a-z][a-z0-9+.-]*://[^\s\"'`<>{}()]*"#).expect("valid"))
+}
+
 /// `password = hunter2`, `api_key: …`, `token=…` in a URL, `"secret": "…"`,
 /// `my password is hunter2`.
 fn assignment() -> &'static Regex {
@@ -56,10 +75,11 @@ fn assignment() -> &'static Regex {
 
 /// Unquoted `is` also introduces ordinary English prose. Require a secret
 /// shape there; explicit delimiters and quotes retain conservative masking.
-/// A leading capital alone is ordinary sentence case.
+/// Keep the full generic `sk-` rule in this credential context.
 fn prose_secret(value: &str) -> bool {
     value.chars().any(char::is_numeric)
         || (value.chars().any(char::is_lowercase) && value.chars().skip(1).any(char::is_uppercase))
+        || generic_sk_payload(value).is_some()
         || word_kind(value).is_some()
 }
 
@@ -155,10 +175,28 @@ pub fn looks_random(w: &str) -> bool {
         && w.chars().any(|c| c.is_ascii_digit())
         && w.chars().any(|c| c.is_ascii_lowercase())
         && w.chars().any(|c| c.is_ascii_uppercase())
+        && !(w.len() == 36 && uuid::Uuid::parse_str(w).is_ok())
 }
 
-/// What kind of secret a single word is, if it is one.
-fn word_kind(w: &str) -> Option<&'static str> {
+fn generic_sk_payload(w: &str) -> Option<&str> {
+    w.strip_prefix("sk-").filter(|payload| payload.len() >= 16)
+}
+
+fn looks_like_sk_name(payload: &str) -> bool {
+    let Some((first, rest)) = payload.split_once('-') else {
+        return false;
+    };
+    // Keep provider namespaces and opaque runs on the conservative path.
+    !matches!(first, "proj" | "svcacct" | "admin" | "ant")
+        && std::iter::once(first).chain(rest.split('-')).all(|part| {
+            (3..=12).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_lowercase())
+        })
+}
+
+fn known_word_kind(w: &str) -> Option<&'static str> {
+    if generic_sk_payload(w).is_some_and(|payload| !looks_like_sk_name(payload)) {
+        return Some("API key");
+    }
     for (prefix, what) in PREFIXES {
         if w.starts_with(prefix) && w.len() >= prefix.len() + 16 {
             return Some(what);
@@ -167,7 +205,61 @@ fn word_kind(w: &str) -> Option<&'static str> {
     if w.starts_with("eyJ") && w.matches('.').count() == 2 && w.len() > 40 {
         return Some("JWT");
     }
-    looks_random(w.trim_end_matches(['.', ':'])).then_some("random-looking token")
+    None
+}
+
+/// What kind of secret a single word is, if it is one.
+fn word_kind(w: &str) -> Option<&'static str> {
+    if w.strip_suffix(['.', ':', '!'])
+        .and_then(generic_sk_payload)
+        .is_some_and(looks_like_sk_name)
+    {
+        return None;
+    }
+    known_word_kind(w)
+        .or_else(|| looks_random(w.trim_end_matches(['.', ':'])).then_some("random-looking token"))
+}
+
+fn redact_url(url: &str, found: &mut impl FnMut(&'static str)) -> String {
+    let scheme_end = url.find("://").expect("matched URL scheme") + 3;
+    let rest = &url[scheme_end..];
+    let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (authority, rest) = rest.split_at(authority_end);
+    let mut clean = String::with_capacity(url.len());
+    clean.push_str(&url[..scheme_end]);
+    if let Some((userinfo, host)) = authority.rsplit_once('@') {
+        if !userinfo.is_empty() && userinfo != MARK {
+            found(
+                userinfo
+                    .split(':')
+                    .find_map(known_word_kind)
+                    .unwrap_or("URL credentials"),
+            );
+            clean.push_str(MARK);
+            clean.push('@');
+            clean.push_str(host);
+        } else {
+            clean.push_str(authority);
+        }
+    } else {
+        clean.push_str(authority);
+    }
+    let path_end = rest.find(['?', '#']).unwrap_or(rest.len());
+    let (path, suffix) = rest.split_at(path_end);
+    for part in path.split_inclusive('/') {
+        let segment = part.strip_suffix('/').unwrap_or(part);
+        if let Some(kind) = known_word_kind(segment) {
+            found(kind);
+            clean.push_str(MARK);
+            if part.ends_with('/') {
+                clean.push('/');
+            }
+        } else {
+            clean.push_str(part);
+        }
+    }
+    clean.push_str(suffix);
+    clean
 }
 
 /// `text` with every secret replaced by `[REDACTED]`, and the kind of the
@@ -199,6 +291,13 @@ pub fn redact(text: &str) -> (String, Option<&'static str>) {
         out = bearer()
             .replace_all(&out, format!("${{1}}{MARK}"))
             .into_owned();
+    }
+    if let std::borrow::Cow::Owned(clean) = urls()
+        .replace_all(&out, |captures: &regex::Captures| {
+            redact_url(&captures[0], &mut found)
+        })
+    {
+        out = clean;
     }
     if assignment().is_match(&out) {
         let mut any = false;
@@ -250,6 +349,19 @@ pub fn scan(text: &str) -> Option<&'static str> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn slack_app_and_rotating_tokens_are_redacted_as_whole_values() {
+        let suffix = "0123456789-abcdefghijklmnop";
+        for prefix in ["xapp-", "xoxe.xapp-", "xoxe.xoxb-", "xoxe.xoxp-", "xoxe-"] {
+            assert_eq!(
+                redact(&format!("({prefix}{suffix})")),
+                ("([REDACTED])".into(), Some("Slack token"))
+            );
+        }
+        let note = "documentation mentions tools-xapp and xapp-short";
+        assert_eq!(redact(note), (note.into(), None));
+    }
+
+    #[test]
     fn exact_credential_masking_decodes_json_escapes_without_changing_usage() {
         let body = r#"{"error":{"message":"echo \u006fpaque-access"},"usage":{"prompt_tokens":12,"completion_tokens":3}}"#;
         let clean = super::redact_known(body, &["opaque-access"]);
@@ -262,16 +374,151 @@ mod tests {
     use super::*;
 
     #[test]
+    fn ordinary_sk_names_survive_scanning_in_text_and_url_paths() {
+        for text in [
+            "sk-learn",
+            "Use sk-projection-matrix.",
+            "For sk-vertex-shader-code: see the docs.",
+            "Compile `sk-projection-matrix` with (sk-vertex-shader-code).",
+            "https://example.test/assets/sk-projection-matrix/sk-vertex-shader-code",
+        ] {
+            assert_eq!(redact(text), (text.into(), None));
+            assert_eq!(scan(text), None);
+        }
+    }
+
+    #[test]
+    fn ambiguous_sk_values_still_match_the_api_key_rule() {
+        for value in [
+            "sk-abcdefghijklmnopqrstuvwxyz",
+            "sk-0123456789abcdef",
+            "sk-ABCDEFGHijklmnop",
+            "sk-proj-abcdefghijklmnopqrstuvwxyz0123",
+            "sk-proj-synthetic-fixture",
+            "sk_live_abcdefghijklmnop",
+            "sk_test_abcdefghijklmnop",
+        ] {
+            assert_eq!(redact(value), (MARK.into(), Some("API key")), "{value}");
+        }
+    }
+
+    #[test]
+    fn sk_names_are_still_masked_when_used_as_credentials() {
+        let name = "sk-projection-matrix";
+        for (text, expected, kind) in [
+            (
+                format!("api_key={name}"),
+                "api_key=[REDACTED]",
+                "credential",
+            ),
+            (
+                format!("token is {name}"),
+                "token is [REDACTED]",
+                "credential",
+            ),
+            (
+                format!("Bearer {name}"),
+                "Bearer [REDACTED]",
+                "bearer token",
+            ),
+            (
+                format!("https://{name}@example.test/"),
+                "https://[REDACTED]@example.test/",
+                "URL credentials",
+            ),
+        ] {
+            assert_eq!(redact(&text), (expected.into(), Some(kind)));
+        }
+        assert_eq!(redact_known(name, &[name]), MARK);
+    }
+
+    #[test]
+    fn sendgrid_keys_are_redacted_as_one_dotted_value() {
+        let key = [
+            "SG",
+            "0123456789abcdefghijkl",
+            "0123456789abcdefghijklmnopqrstuvwxyzABCDEFG",
+        ]
+        .join(".");
+        assert_eq!(
+            redact(&format!("({key})")),
+            ("([REDACTED])".into(), Some("SendGrid API key"))
+        );
+        assert_eq!(redact("SG.tooshort"), ("SG.tooshort".into(), None));
+    }
+
+    #[test]
+    fn urls_redact_userinfo_and_known_path_tokens_without_rewriting_other_parts() {
+        let example_key = "ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        for (text, expected, kind) in [
+            (
+                format!("https://{example_key}@git.example/org/repo.git"),
+                "https://[REDACTED]@git.example/org/repo.git",
+                "GitHub token",
+            ),
+            (
+                format!("Open <https://example.test/hook/{example_key}/callback?q=ok>."),
+                "Open <https://example.test/hook/[REDACTED]/callback?q=ok>.",
+                "GitHub token",
+            ),
+            (
+                "https://user:fixture@example.test/v1".into(),
+                "https://[REDACTED]@example.test/v1",
+                "URL credentials",
+            ),
+            (
+                format!("https://example.test/?token={example_key}&page=2"),
+                "https://example.test/?token=[REDACTED]&page=2",
+                "credential",
+            ),
+        ] {
+            assert_eq!(redact(&text), (expected.to_string(), Some(kind)));
+            assert_eq!(redact(expected), (expected.to_string(), None));
+        }
+        for ordinary in [
+            "https://git.example",
+            "https://example.test/u/alice@example.test",
+            "https://example.test/sessions/550E8400-E29b-41D4-A716-446655440000",
+        ] {
+            assert_eq!(redact(ordinary), (ordinary.to_string(), None));
+        }
+    }
+
+    #[test]
+    fn digitalocean_personal_tokens_are_redacted_without_matching_short_mentions() {
+        let suffix = "0123456789abcdef".repeat(4);
+        let input = format!("credential rejected: (dop_v1_{suffix})");
+        let (redacted, kind) = redact(&input);
+        assert_eq!(redacted, "credential rejected: ([REDACTED])");
+        assert_eq!(kind, Some("DigitalOcean token"));
+
+        let notes = format!("examples: dop_v1_short dop_{suffix}");
+        assert_eq!(redact(&notes), (notes, None));
+    }
+
+    #[test]
     fn finds_and_blanks_secret_shapes_not_key_names() {
+        for prefix in ["gldt-", "glrt-"] {
+            let token = format!("{prefix}0123456789abcdefghij");
+            assert_eq!(redact(&token), (MARK.into(), Some("GitLab token")));
+        }
+        let note = "GitLab documentation includes gldt-short and glpat-";
+        assert_eq!(redact(note), (note.into(), None));
+
         let cases = [
             ("key sk-proj-abcdefghijklmnopqrstuvwxyz0123 here", "API key"),
             ("Authorization: Bearer abcdefghijklmnop1234", "bearer token"),
             ("my passwd: hunter22", "credential"),
             ("https://x.dev/cb?token=abc123def456&x=1", "credential"),
             ("cookie=sessionid1234", "credential"),
+            ("token=550E8400-E29b-41D4-A716-446655440000", "credential"),
             ("{\"client_secret\": \"s3cr3tvalue\"}", "credential"),
             ("ghp_abcdefghijklmnopqrstuvwxyz0123456789", "GitHub token"),
             ("aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dF3h", "random-looking token"),
+            (
+                "550G8400-E29b-41D4-A716-446655440000",
+                "random-looking token",
+            ),
         ];
         for (text, kind) in cases {
             let (out, k) = redact(text);
@@ -286,11 +533,23 @@ mod tests {
             "src/main.rs:42",
             "password reset flow",
             "sha 3f2a9c1",
+            "550E8400-E29b-41D4-A716-446655440000",
+            "550e8400-e29b-41d4-a716-446655440000",
+            "550E8400-E29B-41D4-A716-446655440000",
+            "{550E8400-E29b-41D4-A716-446655440000}",
         ] {
             assert_eq!(redact(text), (text.to_string(), None), "{text}");
         }
         // Already redacted stays as it is.
         assert_eq!(redact("token=[REDACTED]").1, None);
+    }
+
+    #[test]
+    fn github_app_refresh_tokens_are_scanned_and_redacted() {
+        let token = format!("ghr_{}", "0123456789abcdefghijklmnop");
+        assert_eq!(scan(&token), Some("GitHub token"));
+        assert_eq!(redact(&token), (MARK.into(), Some("GitHub token")));
+        assert_eq!(redact("ghr_short"), ("ghr_short".into(), None));
     }
 
     #[test]
@@ -310,6 +569,19 @@ mod tests {
             assert_eq!(redact(text), (text.to_string(), None), "{text}");
             assert_eq!(scan(text), None, "{text}");
         }
+    }
+
+    #[test]
+    fn shopify_admin_tokens_and_shared_secrets_are_redacted_by_exact_prefix() {
+        let suffix = "0123456789abcdef0123456789abcdef";
+        for prefix in ["shpat_", "shpss_"] {
+            assert_eq!(
+                redact(&format!("({prefix}{suffix})")),
+                ("([REDACTED])".into(), Some("API key"))
+            );
+        }
+        let note = format!("examples: shpat_abc shpss_short shp_{suffix}");
+        assert_eq!(redact(&note), (note, None));
     }
 
     #[test]
@@ -348,6 +620,21 @@ mod tests {
     }
 
     #[test]
+    fn stripe_webhook_signing_secrets_use_the_shared_token_floor() {
+        for suffix in [
+            "0123456789abcdef0123456789abcdef",
+            "abcdefghijklmnop0123456789",
+        ] {
+            assert_eq!(
+                redact(&format!("signature setting (whsec_{suffix})")),
+                ("signature setting ([REDACTED])".into(), Some("API key"))
+            );
+        }
+        let note = "docs mention whsec_abc in a webhook example";
+        assert_eq!(redact(note), (note.into(), None));
+    }
+
+    #[test]
     fn known_values_still_mask_plain_words_in_is_prose() {
         assert_eq!(
             redact_known("password is sunshine", &["sunshine"]),
@@ -360,6 +647,15 @@ mod tests {
     }
 
     #[test]
+    fn npm_access_tokens_are_redacted_without_matching_short_prefix_mentions() {
+        let token = format!("npm_{}", "abcdefghijklmnopqrstuvwxyz012345");
+        assert_eq!(scan(&token), Some("npm token"));
+        assert_eq!(redact(&token), (MARK.into(), Some("npm token")));
+        let note = "npm documentation mentions npm_short";
+        assert_eq!(redact(note), (note.into(), None));
+    }
+
+    #[test]
     fn configured_patterns_apply() {
         let bad = set_patterns(&["ACME-[0-9]{6}".into(), "(".into()]);
         assert_eq!(bad, vec!["(".to_string()]);
@@ -369,5 +665,12 @@ mod tests {
             ("ticket [REDACTED] done", Some("configured pattern"))
         );
         set_patterns(&[]);
+    }
+
+    #[test]
+    fn stripe_restricted_test_keys_are_redacted() {
+        let key = format!("rk_test_{}", "512345678901234567890123");
+        assert_eq!(redact(&key), (MARK.into(), Some("API key")));
+        assert_eq!(redact("rk_test_short"), ("rk_test_short".into(), None));
     }
 }

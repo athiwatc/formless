@@ -6,6 +6,7 @@ use ratatui::prelude::*;
 use ratatui::widgets::{Block, BorderType, Borders};
 
 use super::{bold_fg, fg};
+use crate::i18n::{tr, tr_format};
 
 /// Rounded, titled panel used by every view.
 pub(crate) fn panel<'a>(title: impl Into<Line<'a>>, color: bool, border: Color) -> Block<'a> {
@@ -126,16 +127,85 @@ pub(crate) fn pad(s: &str, width: usize) -> String {
     format!("{out}{}", " ".repeat(width.saturating_sub(w)))
 }
 
+/// Format an RFC 3339 instant in the client's local time, to the minute.
+/// Legacy values keep their byte-boundary-safe date prefix when possible.
+pub fn local_timestamp(ts: &str) -> String {
+    local_timestamp_in(ts, &Local, "%Y-%m-%d %H:%M %:z")
+        .unwrap_or_else(|| ts.get(..16).unwrap_or(ts).to_string())
+}
+
+/// As in the minute view, with seconds for the Run list. A malformed Run
+/// timestamp keeps the list's historical prefix-or-empty fallback.
+pub fn local_timestamp_seconds(ts: &str) -> String {
+    local_timestamp_in(ts, &Local, "%Y-%m-%d %H:%M:%S %:z")
+        .unwrap_or_else(|| ts.get(..19).unwrap_or_default().to_string())
+}
+
+fn local_timestamp_in(ts: &str, zone: &impl chrono::TimeZone, format: &str) -> Option<String> {
+    let instant = DateTime::parse_from_rfc3339(ts).ok()?;
+    Some(
+        instant
+            .with_timezone(zone)
+            .fixed_offset()
+            .format(format)
+            .to_string(),
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn local_timestamps_convert_from_the_wire_offset_and_preserve_legacy_fallbacks() {
+    let bangkok = chrono::FixedOffset::east_opt(7 * 3600).unwrap();
+    for stamp in [
+        "2026-07-01T02:00:33Z",
+        "2026-07-01T09:00:33+07:00",
+        "2026-06-30T22:30:33-03:30",
+    ] {
+        assert_eq!(
+            local_timestamp_in(stamp, &bangkok, "%Y-%m-%d %H:%M %:z").as_deref(),
+            Some("2026-07-01 09:00 +07:00")
+        );
+    }
+    let west = chrono::FixedOffset::west_opt(3 * 3600 + 1800).unwrap();
+    assert_eq!(
+        local_timestamp_in("2026-07-01T02:00:33+00:00", &west, "%Y-%m-%d %H:%M:%S %:z").as_deref(),
+        Some("2026-06-30 22:30:33 -03:30")
+    );
+    assert_eq!(
+        local_timestamp("2026-07-01T02:00 legacy"),
+        "2026-07-01T02:00"
+    );
+    assert_eq!(
+        local_timestamp("123456789012345界tail"),
+        "123456789012345界tail"
+    );
+    assert_eq!(
+        local_timestamp_seconds("2026-07-01T02:00:33 legacy"),
+        "2026-07-01T02:00:33"
+    );
+    assert_eq!(local_timestamp_seconds(""), "");
+    assert_eq!(local_timestamp_seconds("bad time"), "");
+}
+
 pub(crate) fn relative_time(ts: &str, now: DateTime<Utc>) -> String {
     let Ok(t) = DateTime::parse_from_rfc3339(ts) else {
         return ts.to_string();
     };
     let secs = (now - t.with_timezone(&Utc)).num_seconds().max(0);
     match secs {
-        0..=59 => "just now".into(),
-        60..=3599 => format!("{}m ago", secs / 60),
-        3600..=86_399 => format!("{}h ago", secs / 3600),
-        86_400..=604_799 => format!("{}d ago", secs / 86_400),
+        0..=59 => tr("just now").into(),
+        60..=3599 => {
+            let minutes = (secs / 60).to_string();
+            tr_format("{}m ago", &[&minutes])
+        }
+        3600..=86_399 => {
+            let hours = (secs / 3600).to_string();
+            tr_format("{}h ago", &[&hours])
+        }
+        86_400..=604_799 => {
+            let days = (secs / 86_400).to_string();
+            tr_format("{}d ago", &[&days])
+        }
         _ => t.with_timezone(&Local).format("%Y-%m-%d").to_string(),
     }
 }
@@ -256,6 +326,9 @@ mod tests {
             .unwrap()
             .with_timezone(&Utc);
         assert_eq!(relative_time("2026-10-21T11:59:30Z", now), "just now");
+        crate::i18n::with_lang(crate::i18n::Lang::Th, || {
+            assert_eq!(relative_time("2026-10-21T11:59:30Z", now), "เมื่อกี้");
+        });
         assert_eq!(relative_time("2026-10-21T11:15:00Z", now), "45m ago");
         assert_eq!(relative_time("2026-10-21T09:00:00Z", now), "3h ago");
         assert_eq!(relative_time("2026-10-19T12:00:00Z", now), "2d ago");
@@ -265,6 +338,18 @@ mod tests {
             r#"name="page_title"  code="x"  tags=[2]"#
         );
         assert_eq!(summarize_args("not json", 200), "not json");
+    }
+
+    #[test]
+    fn relative_time_templates_translate_the_complete_message() {
+        let now = DateTime::parse_from_rfc3339("2026-10-21T12:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        crate::i18n::with_lang(crate::i18n::Lang::Th, || {
+            assert_eq!(relative_time("2026-10-21T11:15:00Z", now), "45 นาทีที่แล้ว");
+            assert_eq!(relative_time("2026-10-21T09:00:00Z", now), "3 ชม.ที่แล้ว");
+            assert_eq!(relative_time("2026-10-19T12:00:00Z", now), "2 วันที่แล้ว");
+        });
     }
 }
 

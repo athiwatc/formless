@@ -14,9 +14,10 @@ function setup(){
   const elements=new Map();const h=(tag,props,...children)=>({tag,props,children:children.flat(Infinity).filter(x=>x!=null),replaceChildren(...kids){this.children=kids.flat(Infinity);},classList:{toggle(){}}});
   const $=id=>{if(!elements.has(id))elements.set(id,h('div',{}));return elements.get(id);};
   let renders=0;
-  const c=vm.createContext({S:{current:'s',view:'chat',sessions:[],messages:[],liveTools:[],running:new Set(),approvals:[],questions:[]},h,$,tr:x=>x,forecastRevision:0,scheduleForecast(){},branchSummaryEvent(){},notifyFor(){},note(){},invalidateBranchSummary(){},closeSidebar(){},renderHistory(){renders++;},renderRunTools(){},renderStatus(){},renderComposer(){},renderQueue(){},renderChips(){},renderStep(){},renderRunBanner(){},renderAll(){},renderLive(){},renderApproval(){},showQuestion(){},cancelAsk(){},setActivity(){},clearQuestions(){},addApproval(){},queueQuestion(){},rendered:new Map(),prefs:{set(){}},request:async()=>({}),act:async()=>snapshot('r1'),isRunning:()=>c.S.running.has(c.S.current)});
+  const c=vm.createContext({S:{current:'s',view:'chat',sessions:[],messages:[],liveTools:[],running:new Set(),approvals:[],questions:[]},h,$,tr:x=>x,uiLocale:()=>"en-US",forecastRevision:0,scheduleForecast(){},branchSummaryEvent(){},notifyFor(){},note(){},invalidateBranchSummary(){},closeSidebar(){},renderHistory(){renders++;},renderRunTools(){},renderStatus(){},renderComposer(){},renderQueue(){},renderChips(){},renderStep(){},renderRunBanner(){},renderWakeLock(){},renderAll(){},renderLive(){},renderApproval(){},showQuestion(){},cancelAsk(){},setActivity(){},clearQuestions(){},addApproval(){},queueQuestion(){},rendered:new Map(),prefs:{set(){}},loadDraft:()=>'',refreshAttachmentInventory:async()=>[],sessionCacheKey:(scope,id)=>(scope||'')+'\u0000'+id,sessionStorageKey:scope=>scope?'session:'+scope:'session',flushOutbox(){},request:async()=>({}),act:async()=>snapshot('r1'),isRunning:()=>c.S.running.has(c.S.current)});
   installEventRenderFixture(c, fn);
-  vm.runInContext(['planStateLabel','renderPlan','runFilesCaveat','recapBlock','restoreSessionRunState','applySessionLiveState','openSession','onEvent','clearLiveState'].map(fn).join('\n')+'\nlet sessionSeq=0;const CLIENT_LABEL="fixture";const attachmentDrafts={};',c);
+  c.renderWakeLock = () => {};
+  vm.runInContext(['uiFormat','trFormat','relTime','planStateLabel','renderPlan','runFilesCaveat','recordedDuration','recapBlock','completedRunAnswer','restoreSessionRunState','applySessionLiveState','openSession','snapshotRetryActivity','onEvent','clearLiveState'].map(fn).join('\n')+'\nlet sessionSeq=0;const CLIENT_LABEL="fixture";const attachmentDrafts={};',c);
   return{c,elements,renders:()=>renders};
 }
 test('actual openSession restores exact terminal recap and lifecycle; clear and legacy remain honest',async()=>{
@@ -25,6 +26,50 @@ test('actual openSession restores exact terminal recap and lifecycle; clear and 
   assert.match(text(elements.get('plan')),/paused/);assert.match(text(elements.get('plan')),/original step/);
   const block=c.recapBlock(c.S.recap);assert.match(text(block.children[0]),/paused.*7 calls.*2 unfinished calls/);assert.match(text(block),/programs.*MCP tools/);
   c.act=async()=>({...snapshot('r2'),last_recap:null,plan_state:null});await c.openSession('s');assert.equal(c.S.recap,null);assert.equal(c.S.planState,null);
+});
+test('opening an active run seeds final-answer announcement tracking',async()=>{
+  const{c}=setup();const heard=[];
+  c.announceChat=text=>heard.push(text);
+  c.commitReadingStream=()=>{};
+  c.act=async()=>({...snapshot('r-live'),running:true,latest_run:{run_id:'r-live',status:'running'},plan_state:metadata('r-live','running'),messages:[{id:'prior',role:'assistant',seq:4,content:'Earlier answer'}]});
+  await c.openSession('s');
+  assert.equal(vm.runInContext('announcedRun.afterSeq',c),4);
+  c.onEvent({type:'message_complete',session_id:'s',message:{id:'final',role:'assistant',seq:5,content:'The final answer',meta:'{}'}});
+  const finished={type:'run_finished',session_id:'s',run_id:'r-live',status:'completed'};
+  c.onEvent(finished);c.onEvent(finished);
+  assert.deepEqual(heard,['Answer finished. The final answer']);
+});
+test('switching to a running session without retry state clears the previous countdown',async()=>{
+  const{c}=setup();c.S.current='old-session';
+  c.S.activity={label:'rate limited',retryAt:2000000005000,retryUntil:2000000035000,count:'(2/5)',model:'old-model'};
+  c.act=async()=>({...snapshot('r-live'),session:{id:'new-session'},running:true,latest_run:{run_id:'r-live',status:'running'},provider_retrying:undefined});
+  await c.openSession('new-session');
+  assert.ok(c.S.running.has('new-session'));
+  assert.equal(c.S.activity,null);
+});
+test('compaction during session reload suppresses only its completed retry and preserves a newer live retry',async()=>{
+  const retry=(run,model)=>({type:'provider_retrying',session_id:'s',run_id:run,reason:'rate limited',retry_at_ms:2000000005000,wait_secs:8,attempt:2,max_attempts:5,model});
+  const first=setup(),wait=deferred();first.c.act=()=>wait.promise;
+  first.c.truncate=value=>value;
+  first.c.expireRetryActivity=()=>{};
+  const loading=first.c.openSession('s');
+  first.c.onEvent({type:'compaction_notice',session_id:'s',run_id:'r1',summary_preview:'done'});
+  wait.resolve({...snapshot('r1'),running:true,latest_run:{run_id:'r1',status:'running'},provider_retrying:retry('r1','alternate-model')});
+  await loading;
+  assert.notEqual(first.c.S.activity?.runId,'r1');
+  assert.notEqual(first.c.S.activity?.model,'alternate-model');
+
+  const second=setup(),next=deferred();second.c.act=()=>next.promise;
+  second.c.truncate=value=>value;
+  second.c.RETRY_OUTCOME_GRACE_MS=30000;
+  second.c.expireRetryActivity=()=>{};
+  const nextLoading=second.c.openSession('s');
+  second.c.onEvent({type:'compaction_notice',session_id:'s',run_id:'r1',summary_preview:'done'});
+  second.c.onEvent(retry('r2','latest-model'));
+  next.resolve({...snapshot('r1'),running:true,latest_run:{run_id:'r1',status:'running'},provider_retrying:retry('r1','alternate-model')});
+  await nextLoading;
+  assert.equal(second.c.S.activity?.runId,'r2');
+  assert.equal(second.c.S.activity?.model,'latest-model');
 });
 test('snapshot races preserve newest plan and recap without replaying or duplicate rendering',async()=>{
   const{c,renders}=setup(),wait=deferred();c.act=()=>wait.promise;
@@ -48,10 +93,93 @@ test('older owned plan event cannot overwrite current state; copied interrupted 
 test('connection replacement discards delayed stored recap and plan',async()=>{
   const{c}=setup(),wait=deferred();c.act=()=>wait.promise;const loading=c.openSession('s');c.clearLiveState();wait.resolve(snapshot('r1'));await loading;assert.equal(c.S.recap,null);assert.equal(c.S.planState,null);
 });
+test('terminal RunFinished clears an earlier pause instead of offering stale recovery',()=>{
+  for(const status of ['abandoned','cancelled','completed','failed','error']) {
+    const{c,elements}=setup();
+    vm.runInContext(fn('renderRunBanner'),c);
+    c.S.liveRun={id:'r',ended:false};c.S.running.add('s');
+    c.onEvent({type:'run_paused',session_id:'s',run_id:'r',error:'raw provider error',explained:{message:'The provider request failed.'}});
+    assert.match(text(elements.get('run-banner')),/Resume.*Abandon/);
+    c.onEvent({type:'run_finished',session_id:'s',run_id:'r',status});
+    assert.equal(c.S.unfinished,null,status);
+    assert.equal(text(elements.get('run-banner')),'',status);
+    assert.ok(!c.S.running.has('s'));
+  }
+});
+test('resumable completion preserves the matching pause explanation and not another run error',()=>{
+  const{c,elements}=setup();vm.runInContext(fn('renderRunBanner'),c);
+  c.S.liveRun={id:'r',ended:false};
+  c.onEvent({type:'run_paused',session_id:'s',run_id:'r',error:'raw error',explained:{message:'A readable reason'}});
+  c.onEvent({type:'run_finished',session_id:'s',run_id:'r',status:'paused'});
+  assert.match(text(elements.get('run-banner')),/A readable reason.*raw error.*Resume/);
+  c.S.liveRun={id:'new',ended:false};
+  c.onEvent({type:'run_finished',session_id:'s',run_id:'new',status:'interrupted'});
+  assert.equal(c.S.unfinished.status,'interrupted');
+  assert.doesNotMatch(text(elements.get('run-banner')),/raw error|A readable reason/);
+  assert.match(text(elements.get('run-banner')),/Resume/);
+  c.S.unfinished={status:'abandoned'};c.renderRunBanner();
+  assert.equal(text(elements.get('run-banner')),'','a terminal snapshot cannot render recovery controls');
+});
+test('explicit native Abandon clears recovery and replaces the paused footer only after acknowledgement',async()=>{
+  const{c,elements}=setup(),notes=[];
+  vm.runInContext(['abandonRun','renderRunBanner'].map(fn).join('\n'),c);
+  c.note=(message,error)=>notes.push({message,error:!!error});
+  c.S.unfinished={run_id:'r',status:'paused'};
+  c.renderRunBanner();
+  const abandon=elements.get('run-banner').children.find(n=>text(n)==='Abandon');
+  c.act=async()=>null;await abandon.props.onclick();
+  assert.equal(c.S.unfinished.run_id,'r');assert.equal(notes.length,0);
+  c.act=async()=>({abandoned:true});await abandon.props.onclick();
+  assert.equal(c.S.unfinished,null);assert.equal(text(elements.get('run-banner')),'');
+  assert.equal(notes[0].error,false);assert.match(notes[0].message,/has ended.*cannot be resumed/);
+  const waiting=deferred();c.act=()=>waiting.promise;c.S.unfinished={run_id:'old',status:'paused'};
+  const abandoning=c.abandonRun();c.S.unfinished={run_id:'new',status:'paused'};
+  waiting.resolve({abandoned:true});await abandoning;
+  assert.equal(c.S.unfinished.run_id,'new','a delayed old acknowledgement cannot erase new recovery state');
+});
 test('all unfinished calls are a subset of total and never labeled finished outcomes',()=>{
   const{c}=setup();
   const block=c.recapBlock({...recap('paused',5),unfinished_calls:5,used:[],built:[]});
   assert.match(text(block.children[0]),/5 calls.*5 unfinished calls/);
   assert.doesNotMatch(text(block),/5 finished calls|success/);
   assert.ok(!block.children.some(node=>text(node)==='Used'));
+});
+
+const completedItems = [{content:'finished item',status:'completed'}];
+test('current live and resumed successful plans collapse despite lifecycle timestamps',()=>{
+  for(const origin of ['live','resumed']) {
+    const {c,elements}=setup();c.S.plan=completedItems;c.S.planState={...metadata('r','completed'),origin};c.renderPlan();
+    const plan=elements.get('plan');assert.equal(plan.children.length,1);assert.equal(text(plan),'✓ Plan done (1/1)');
+    const title=plan.children[0].props.title;
+    const localDate = new Intl.DateTimeFormat("en-US", {year:"numeric", month:"long", day:"numeric"}).format(new Date(c.S.planState.updated_at));
+    assert.ok(title.includes(localDate));assert.match(title,/\d{2}:\d{2}:\d{2}/);assert.doesNotMatch(title,/2026-11-02T/);
+  }
+});
+test('metadata-free completed plans retain compact behavior but active and incomplete plans do not',()=>{
+  for(const state of [null,{}, {origin:"live", previous_task:false, run_status:null, updated_at:null}]) {
+    const {c,elements}=setup();c.S.plan=completedItems;c.S.planState=state;c.renderPlan();
+    assert.equal(text(elements.get('plan')),'✓ Plan done (1/1)');
+    c.S.running.add('s');c.renderPlan();assert.match(text(elements.get('plan')),/finished item/);
+    c.S.running.clear();c.S.plan=[{content:'pending item',status:'pending'}];c.renderPlan();assert.match(text(elements.get('plan')),/pending item/);
+  }
+});
+test('non-success and historical provenance retain lifecycle and item details',()=>{
+  const cases=[...['paused','failed','interrupted'].map(status=>metadata('r',status)),
+    ...['copied','imported','legacy'].map(origin=>({...metadata('r','completed'),origin})),
+    {...metadata('r','completed'),previous_task:true}];
+  for(const state of cases) {
+    const {c,elements}=setup();c.S.plan=completedItems;c.S.planState=state;c.renderPlan();
+    const plan=elements.get('plan');assert.equal(plan.children.length,2);assert.match(text(plan),/finished item/);
+    assert.ok(text(plan).includes(state.run_status));assert.ok(!text(plan).includes(state.updated_at));
+    if(state.previous_task)assert.match(text(plan),/previous task/);
+    if(state.origin!=='live')assert.ok(text(plan).includes(state.origin));
+  }
+});
+test('plan timestamps use relative display and localized full dates, never malformed raw values',()=>{
+  const {c,elements}=setup();c.S.plan=completedItems;c.S.planState=metadata('r','paused',new Date(Date.now()-120000).toISOString());
+  c.renderPlan();assert.match(text(elements.get('plan')),/updated 2m ago/);
+  c.uiLocale=()=> 'th-TH-u-ca-gregory-nu-latn';c.renderPlan();
+  assert.match(elements.get('plan').children[0].props.title,/[\u0E00-\u0E7F]/);
+  c.S.planState.updated_at='not-a-date';c.renderPlan();assert.doesNotMatch(text(elements.get('plan')),/not-a-date|updated/);
+  assert.equal(elements.get('plan').children[0].props.title,null);
 });

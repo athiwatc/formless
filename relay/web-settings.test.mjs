@@ -16,7 +16,7 @@ function fixture() {
     act: async req => { calls.push(JSON.parse(JSON.stringify(req))); return { applies: req.key === 'tui.on_start' ? 'on_tui_start' : 'now' }; },
     note: text => notes.push(text), toast: text => errors.push(text), refreshSettings: () => {},
   });
-  vm.runInContext(['settingsRows', 'settingDisplay', 'parseSettingInput', 'editSetting'].map(fn).join('\n'), c);
+  vm.runInContext(['settingsRows', 'settingDisplay', 'parseSettingInput', 'namingDownloadInfo', 'settingChoiceValues', 'editSetting', 'editMemory'].map(fn).join('\n'), c);
   return c;
 }
 const plain = value => JSON.parse(JSON.stringify(value));
@@ -77,11 +77,49 @@ test('Edit submits existing SetSetting requests with typed values and correct st
   c.ask = async () => '[22,26]'; await c.editSetting('tui.pane_widths', [20,20], 'list');
   c.ask = async () => '{"fixture":{"input":1,"output":2}}'; await c.editSetting('provider.prices', {}, 'json');
   c.h = (tag, attrs) => { const node = { value: '', tag }; if (tag === 'select') c.select = node; return node; };
-  c.ask = async () => { c.select.value = 'picker'; return true; };
+  c.ask = async () => { c.select.value = '3'; return true; };
   await c.editSetting('tui.on_start', 'last', 'choice', ['last','new','picker']);
   assert.deepEqual(c.calls.map(req => req.value), [false, 7, null, [22,26], { fixture: { input: 1, output: 2 } }, 'picker']);
   assert.ok(c.calls.every(req => req.type === 'set_setting'));
   assert.match(c.notes.at(-1), /when the TUI next starts/);
+});
+
+test('choice edits distinguish an explicit empty value from resetting to default', async () => {
+  const c = fixture();
+  c.h = (tag, attrs, ...kids) => {
+    const node = { tag, attrs, kids };
+    if (tag === 'select') c.select = node;
+    return node;
+  };
+  c.ask = async () => { c.select.value = '1'; return true; };
+  await c.editSetting('naming.model', 'qwen2.5-0.5b', 'choice', ['', 'qwen2.5-0.5b']);
+  assert.equal(c.calls[0].value, '');
+  assert.equal(plain(c.select).kids[1][0].kids[0], 'heuristic only');
+  c.ask = async () => { c.select.value = ''; return true; };
+  await c.editSetting('naming.model', '', 'choice', ['', 'qwen2.5-0.5b']);
+  assert.deepEqual(c.calls.map(req => req.value), ['', null]);
+});
+
+test('editing a regional language without changing it preserves the saved locale', async () => {
+  const c = fixture();
+  c.h = (tag, attrs, ...children) => {
+    if (tag === 'option') return { tag, value: attrs.value, children };
+    if (tag === 'select') {
+      const options = children.flat(Infinity).filter(child => child?.tag === 'option');
+      let value = '';
+      c.select = {
+        options,
+        get value() { return value; },
+        set value(next) { value = options.some(option => option.value === String(next)) ? String(next) : ''; },
+      };
+      return c.select;
+    }
+    return { tag, attrs, children };
+  };
+  c.ask = async () => true;
+  await c.editSetting('tui.language', 'th-TH', 'choice', ['auto', 'en', 'th']);
+  assert.ok(c.select.options.some(option => option.children[0] === 'th-TH'));
+  assert.equal(c.calls[0].value, 'th-TH');
 });
 
 test('cancelled or malformed edits never submit requests', async () => {
@@ -98,6 +136,54 @@ test('cancelled or malformed edits never submit requests', async () => {
   assert.deepEqual(c.calls, []); assert.equal(c.errors.length, 0);
 });
 
+test('adding an existing disabled memory reports that it remains off', async () => {
+  const c = fixture();
+  c.ask = async () => ({ enabled: false });
+  await c.editMemory(null);
+  assert.equal(c.errors.at(-1), 'Already remembered (disabled); it remains off until you explicitly enable it.');
+});
+
+test('enabling naming auto-download asks consent before saving', async () => {
+  const c = fixture();
+  let prompt;
+  c.ask = async options => { prompt = options; return false; };
+  const settings = { naming: { model: 'qwen2.5-0.5b', model_size: '409 MiB' } };
+  await c.editSetting('naming.auto_download', false, 'bool', [], settings);
+  assert.match(prompt.title, /download/i);
+  assert.match(prompt.text, /qwen2\.5-0\.5b/);
+  assert.match(prompt.text, /409 MiB/);
+  assert.match(prompt.text, /heuristic/);
+  const info = c.namingDownloadInfo(settings.naming);
+  assert.match(info.help, /qwen2\.5-0\.5b/);
+  assert.match(info.help, /409 MiB/);
+  assert.deepEqual(c.calls, []);
+  c.ask = async () => true;
+  await c.editSetting('naming.auto_download', false, 'bool', [], settings);
+  assert.deepEqual(c.calls, [{ type: 'set_setting', key: 'naming.auto_download', value: true }]);
+});
+
+test('unsupported naming models show information without granting download permission', async () => {
+  for (const naming of [
+    { model: '', model_size: '—', status: 'heuristic only' },
+    { model: 'not-in-catalog', model_size: '—', status: 'unknown model not-in-catalog; titles use a heuristic' },
+  ]) {
+    const c = fixture();
+    let prompt;
+    c.ask = async options => { prompt = options; return true; };
+    await c.editSetting('naming.auto_download', false, 'bool', [], { naming });
+    assert.equal(prompt.title, 'No supported session-naming model');
+    assert.equal(prompt.ok, 'Close');
+    assert.match(prompt.text, /heuristic/);
+    assert.doesNotMatch(prompt.text, /will download|about |409 MiB/i);
+    const info = c.namingDownloadInfo(naming);
+    assert.equal(info.supported, false);
+    assert.match(info.help, /heuristic/);
+    assert.doesNotMatch(info.help, /will download|about |409 MiB/i);
+    if (naming.model) assert.match(info.help, /not supported/);
+    else assert.match(info.help, /No supported naming model/);
+    assert.deepEqual(c.calls, []);
+  }
+});
 
 test('invalid Settings text can be corrected before the only update request', async () => {
   const c=fixture();const replies=['  {bad  ','{"fixed":[1,2]}'];const prompts=[];

@@ -101,6 +101,7 @@ mod tests {
     fn messages() -> Vec<MessageInfo> {
         (0..100)
             .map(|index| MessageInfo {
+                generated_by: None,
                 id: format!("m{index}"),
                 session_id: "search-session".into(),
                 seq: index,
@@ -149,7 +150,9 @@ mod tests {
     fn render(app: &mut App) -> String {
         let mut terminal = Terminal::new(TestBackend::new(80, 20)).unwrap();
         terminal
-            .draw(|frame| draw_chat(frame, frame.area(), app))
+            .draw(|frame| {
+                draw_chat(frame, frame.area(), app);
+            })
             .unwrap();
         terminal
             .backend()
@@ -173,7 +176,7 @@ mod tests {
         let request = open(&mut app, &sent, hit("m10", 10));
         assert!(!app.search_jump.as_ref().unwrap().ready);
         reply(&mut app, &tx, request, messages());
-        let expected = chat_lines(&app, 78, 18).search_line.unwrap();
+        let expected = chat_lines(&mut app, 78, 18).search_line.unwrap();
         let screen = render(&mut app);
         assert!(screen.contains("message-010"), "{screen}");
         assert!(!screen.contains("message-099"));

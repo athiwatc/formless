@@ -33,9 +33,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - os: [self-hosted, macOS, ARM64]
+          - os: macos-15
             target: aarch64-apple-darwin
-          - os: [self-hosted, macOS, X64]
+          - os: macos-15-intel
             target: x86_64-apple-darwin
           - os: windows-latest
             target: x86_64-pc-windows-msvc
@@ -46,7 +46,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Require a fresh job-local Cargo home and target
@@ -99,7 +99,13 @@ jobs:
             name="formless-baseline-$TARGET"
             mkdir "$name" dist
             cp "target/$TARGET/release/formless" "$name/"
-            cp README.md SPEC.md LICENSE "$name/"
+            cp README.md SPEC.md LICENSE SECURITY.md "$name/"
+            mkdir -p "$name/packaging" "$name/relay" "$name/crates/formless-desktop"
+            cp GLOSSARY.md "$name/"
+            cp -R docs "$name/"
+            cp packaging/*.md "$name/packaging/"
+            cp relay/*.md "$name/relay/"
+            cp crates/formless-desktop/README.md "$name/crates/formless-desktop/"
             "target/$TARGET/release/formless" man > "$name/formless.1" \
               || cargo run -q --release --locked --bin formless -- man > "$name/formless.1"
             tar -czf "dist/$name.tar.gz" "$name"
@@ -121,7 +127,13 @@ jobs:
             $name = "formless-baseline-$env:TARGET"
             New-Item -ItemType Directory $name,dist | Out-Null
             Copy-Item "target/$env:TARGET/release/formless.exe" $name
-            Copy-Item README.md,SPEC.md,LICENSE $name
+            Copy-Item README.md,SPEC.md,LICENSE,SECURITY.md $name
+            New-Item -ItemType Directory -Path "$name/packaging","$name/relay","$name/crates/formless-desktop" -Force | Out-Null
+            Copy-Item GLOSSARY.md "$name"
+            Copy-Item -Path docs -Destination "$name" -Recurse
+            Copy-Item -Path packaging/*.md -Destination "$name/packaging"
+            Copy-Item -Path relay/*.md -Destination "$name/relay"
+            Copy-Item crates/formless-desktop/README.md "$name/crates/formless-desktop"
             Compress-Archive -Path $name -DestinationPath "dist/$name.zip"
             $hash = (Get-FileHash "dist/$name.zip" -Algorithm SHA256).Hash.ToLower()
             "$hash  $name.zip" | Out-File "dist/$name.zip.sha256" -Encoding ascii
@@ -143,7 +155,7 @@ jobs:
   linux:
     if: ${{ github.ref == 'refs/heads/main' && (inputs.job_family == 'all' || inputs.job_family == 'linux') }}
     timeout-minutes: 60
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
     container: rust:1-bullseye
     env:
       CARGO_PROFILE_DEV_DEBUG: "0"
@@ -155,7 +167,7 @@ jobs:
         run: |
           test ! -L "$GITHUB_WORKSPACE"
           echo "CI_WORKSPACE_OWNER=$(stat -c '%u:%g' "$GITHUB_WORKSPACE")" >> "$GITHUB_ENV"
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Record source, image and cold state
@@ -219,7 +231,13 @@ jobs:
           time -p {
             name="formless-baseline-x86_64-unknown-linux-gnu"
             mkdir -p dist "$name"
-            cp target/release/formless target/formless.1 README.md SPEC.md LICENSE "$name/"
+            cp target/release/formless target/formless.1 README.md SPEC.md LICENSE SECURITY.md "$name/"
+            mkdir -p "$name/packaging" "$name/relay" "$name/crates/formless-desktop"
+            cp GLOSSARY.md "$name/"
+            cp -R docs "$name/"
+            cp packaging/*.md "$name/packaging/"
+            cp relay/*.md "$name/relay/"
+            cp crates/formless-desktop/README.md "$name/crates/formless-desktop/"
             tar -czf "dist/$name.tar.gz" "$name"
           }
       - name: Install package-building tools into private Cargo home
@@ -240,7 +258,7 @@ jobs:
             dpkg -I dist/*.deb | sed -n '/Depends/p'
           }
       - name: Transfer fixtures only to this run's install jobs
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: baseline-linux
           retention-days: 1
@@ -282,7 +300,7 @@ jobs:
       fail-fast: false
       matrix:
         image: ["debian:bookworm", "ubuntu:22.04", "rockylinux:9"]
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
     container: ${{ matrix.image }}
     env:
       BASELINE_IMAGE: ${{ matrix.image }}
@@ -297,7 +315,7 @@ jobs:
         run: |
           fixtures=$(mktemp -d "$RUNNER_TEMP/formless-install.XXXXXX")
           echo "INSTALL_FIXTURES=$fixtures" >> "$GITHUB_ENV"
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           name: baseline-linux
           path: ${{ env.INSTALL_FIXTURES }}
@@ -331,7 +349,8 @@ jobs:
                 rpm -qp "--$script_query" ./*.rpm > "$INSTALL_FIXTURES/rpm-$script_query"
                 test ! -s "$INSTALL_FIXTURES/rpm-$script_query"
               done
-              dnf install -y ./*.rpm
+              # Rocky's container skips docs by default, including this RPM's LICENSE.
+              dnf --setopt=tsflags= install -y ./*.rpm
             fi
             formless --version
             test -f /usr/share/doc/formless/copyright || test -f /usr/share/licenses/formless/LICENSE
@@ -371,14 +390,14 @@ jobs:
   docker:
     if: ${{ github.ref == 'refs/heads/main' && (inputs.job_family == 'all' || inputs.job_family == 'docker') }}
     timeout-minutes: 30
-    runs-on: [self-hosted, Linux, X64]
+    runs-on: ubuntu-24.04
     env:
       BASELINE_IMAGE_TAG: formless:baseline-${{ github.run_id }}-${{ github.run_attempt }}
       BASELINE_CONTAINER: formless-baseline-${{ github.run_id }}-${{ github.run_attempt }}
       DOCKER_BUILD_RECORD_UPLOAD: "false"
       DOCKER_BUILD_SUMMARY: "false"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Isolate Docker client configuration
@@ -405,15 +424,20 @@ jobs:
           provenance: false
           sbom: false
           tags: ${{ env.BASELINE_IMAGE_TAG }}
+          labels: |
+            org.opencontainers.image.version=${{ github.ref_name }}
+            org.opencontainers.image.revision=${{ github.sha }}
       - name: Record exact build toolchain
         shell: bash
         run: |
-          build_image=$(awk '$1 == "FROM" && $3 == "AS" && $4 == "build" { print $2; exit }' Dockerfile)
+          build_image=$(awk '$1 == "FROM" && $3 == "AS" && $4 == "build-base" { print $2; exit }' Dockerfile)
           test -n "$build_image"
           docker run --rm --network none "$build_image" rustc -Vv
       - name: Smoke private container with positive RPC proof
         shell: bash
         run: |
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.version" }}' "$BASELINE_IMAGE_TAG")" = "$GITHUB_REF_NAME"
+          test "$(docker image inspect --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}' "$BASELINE_IMAGE_TAG")" = "$GITHUB_SHA"
           docker run --rm --network none "$BASELINE_IMAGE_TAG" --version
           docker run -d --network none --name "$BASELINE_CONTAINER" "$BASELINE_IMAGE_TAG"
           python3 - <<'PY'
@@ -460,7 +484,7 @@ jobs:
       CARGO_PROFILE_TEST_DEBUG: "0"
       CARGO_INCREMENTAL: "0"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
       - name: Require and record cold source state

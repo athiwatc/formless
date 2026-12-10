@@ -15,28 +15,739 @@
 pub mod net_scope;
 use serde::{Deserialize, Serialize};
 
+/// Substitute positional display placeholders while preserving inserted text.
+pub fn fill_display_template(template: &str, values: &[&str]) -> String {
+    let mut values = values.iter();
+    let mut segments = template.split("{}");
+    let mut text = segments.next().unwrap_or_default().to_string();
+    for segment in segments {
+        text.push_str(values.next().copied().unwrap_or("{}"));
+        text.push_str(segment);
+    }
+    text
+}
+
 /// The newest protocol this build speaks.
 pub const PROTOCOL_VERSION: u32 = 1;
 /// The oldest protocol this build still accepts.
 pub const MIN_PROTOCOL_VERSION: u32 = 1;
+
+/// A reviewed Send requires idle state and a reviewed Steer requires an active Run.
+pub const REVIEWED_SEND_MODE_FEATURE: &str = "reviewed_send_mode_v1";
+/// Durable session-scoped receipts for the browser's persisted outbox.
+pub const DURABLE_OUTBOX_FEATURE: &str = "durable_outbox_v1";
+/// A Steer review identifies one active Run and dispatch checks that identity.
+pub const REVIEWED_STEER_RUN_FEATURE: &str = "reviewed_steer_run_v1";
+pub const TOPIC_ORCHESTRATION_FEATURE: &str = "topic_orchestration_v2";
+pub const MAIN_CHAT_BACKEND_FEATURE: &str = "main_chat_backend_v1";
+pub const USAGE_BY_DAY_UTC_OFFSET_FEATURE: &str = "usage_by_day_utc_offset_v1";
+pub const ASK_USER_FEATURE: &str = "ask_user";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessKind {
+    Claude,
+    Codex,
+    Pi,
+    #[serde(rename = "opencode")]
+    OpenCode,
+    Antigravity,
+    Acp,
+    Muse,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub enum MainChatBackend {
+    #[default]
+    Inherit,
+    Provider {
+        name: String,
+        model: Option<String>,
+        effort: Option<String>,
+    },
+    Harness {
+        harness: HarnessKind,
+        acp_agent: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainChatProvider {
+    pub name: String,
+    pub model: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MainChatBackends {
+    pub selected: MainChatBackend,
+    pub providers: Vec<MainChatProvider>,
+    pub harnesses: Vec<HarnessAvailability>,
+}
+
+#[cfg(test)]
+mod main_chat_backend_wire_tests {
+    use super::*;
+
+    #[test]
+    fn main_chat_backend_requests_round_trip() {
+        for wire in [
+            serde_json::json!({"type":"get_main_chat_backend"}),
+            serde_json::json!({"type":"list_main_chat_backends"}),
+            serde_json::json!({"type":"subscribe_main_chat_backend"}),
+            serde_json::json!({"type":"set_main_chat_backend","backend":{"kind":"inherit"}}),
+            serde_json::json!({"type":"set_main_chat_backend","backend":{"kind":"provider","name":"local","model":"model","effort":"high"}}),
+            serde_json::json!({"type":"set_main_chat_backend","backend":{"kind":"harness","harness":"acp","acp_agent":"gemini"}}),
+        ] {
+            let request: Request = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(request).unwrap(), wire);
+        }
+    }
+}
+
+impl MainChatBackend {
+    pub fn label(&self) -> String {
+        match self {
+            Self::Inherit => "Inherit session model".into(),
+            Self::Provider {
+                name,
+                model,
+                effort,
+            } => {
+                let mut label = format!("Provider: {name}");
+                if let Some(model) = model {
+                    label.push_str(&format!(" · {model}"));
+                }
+                if let Some(effort) = effort {
+                    label.push_str(&format!(" · {effort}"));
+                }
+                label
+            }
+            Self::Harness { harness, acp_agent } => match acp_agent {
+                Some(agent) => format!("Harness: ACP ({agent})"),
+                None => format!("Harness: {harness:?}"),
+            },
+        }
+    }
+
+    pub fn same_choice(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Provider { name: a, .. }, Self::Provider { name: b, .. }) => a == b,
+            _ => self == other,
+        }
+    }
+}
+
+impl MainChatBackends {
+    pub fn choices(&self) -> Vec<(MainChatBackend, String)> {
+        let mut choices = vec![(
+            MainChatBackend::Inherit,
+            "Existing model and Role settings".into(),
+        )];
+        choices.extend(self.providers.iter().map(|p| {
+            (
+                MainChatBackend::Provider {
+                    name: p.name.clone(),
+                    model: None,
+                    effort: None,
+                },
+                format!(
+                    "Configured model: {}",
+                    if p.model.is_empty() {
+                        "(enter a model)"
+                    } else {
+                        &p.model
+                    }
+                ),
+            )
+        }));
+        choices.extend(self.harnesses.iter().map(|h| {
+            let state = if !h.installed {
+                "Not installed"
+            } else if h.signed_in == Some(false) {
+                "Sign in required"
+            } else if (h.kind == HarnessKind::Acp && h.signed_in.is_none())
+                || (h.kind != HarnessKind::Acp && h.version.is_none())
+            {
+                "Readiness not verified"
+            } else if h.signed_in.is_none() {
+                "Installed; sign-in unknown"
+            } else {
+                "Ready"
+            };
+            (
+                MainChatBackend::Harness {
+                    harness: h.kind,
+                    acp_agent: h.acp_agent.clone(),
+                },
+                h.detail
+                    .as_ref()
+                    .map_or_else(|| state.into(), |detail| format!("{state} · {detail}")),
+            )
+        }));
+        choices
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepAccess {
+    ReadOnly,
+    Write,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicStepOutline {
+    pub title: String,
+    pub instructions: String,
+    pub harness: Option<HarnessKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent: Option<String>,
+    pub model: Option<String>,
+    pub access: StepAccess,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceKind {
+    Git,
+    Directory,
+    Scratch,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum TopicArtifact {
+    Directory {
+        path: String,
+    },
+    GitRevision {
+        revision: String,
+    },
+    File {
+        path: std::path::PathBuf,
+        sha256: String,
+    },
+    Text {
+        title: String,
+        content: String,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicProposalRequest {
+    #[serde(default)]
+    pub parent_topic_id: Option<String>,
+    pub source_session_id: String,
+    pub message_ids: Vec<String>,
+    #[serde(default)]
+    pub features: Vec<TopicFeatureProposal>,
+    pub name: String,
+    pub workspace: Option<std::path::PathBuf>,
+    #[serde(default)]
+    pub outline: Vec<TopicStepOutline>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicFeatureProposal {
+    pub source_message_id: String,
+    pub request: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicApprovalRequest {
+    pub topic_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicRejectionRequest {
+    pub topic_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicAttemptRequest {
+    pub topic_id: String,
+    pub feature_id: String,
+    pub capability_token: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicAttemptFailureRequest {
+    pub attempt_id: String,
+    pub capability_token: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicRecoveryRequest {
+    pub topic_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicFeatureRetryRequest {
+    pub topic_id: String,
+    pub feature_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TopicMcpRequest {
+    pub attempt_id: String,
+    pub capability_token: String,
+    pub operation: TopicMcpOperation,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicStatus {
+    PendingApproval,
+    Approved,
+    Rejected,
+    Running,
+    NeedsUser,
+    Complete,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicFeatureStatus {
+    Pending,
+    Running,
+    Ready,
+    NeedsUser,
+    Failed,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicFeatureInfo {
+    pub id: String,
+    pub source_message_id: String,
+    pub source_seq: i64,
+    pub request: String,
+    pub status: TopicFeatureStatus,
+    pub active_attempt_id: Option<String>,
+    pub outputs: Vec<TopicArtifact>,
+    pub attempt_count: u32,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicInfo {
+    pub id: String,
+    #[serde(default)]
+    pub allow_external_context: bool,
+    #[serde(default)]
+    pub permission_rules: Vec<TopicPermissionRule>,
+    #[serde(default)]
+    pub limits: TopicLimits,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_topic_id: Option<String>,
+    pub name: String,
+    pub workspace: Option<std::path::PathBuf>,
+    pub workspace_kind: WorkspaceKind,
+    pub base_revision: Option<String>,
+    pub outline: Vec<TopicStepOutline>,
+    pub source_session_id: String,
+    pub topic_session_id: Option<String>,
+    pub status: TopicStatus,
+    pub features: Vec<TopicFeatureInfo>,
+    pub attempts: Vec<TopicAttemptInfo>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[cfg(test)]
+mod topic_context_wire_tests {
+    use super::*;
+    #[test]
+    fn topic_context_access_defaults_and_client_only_operations() {
+        let request = Request::SetTopicContextAccess {
+            topic_id: "topic".into(),
+            allow: true,
+        };
+        assert!(matches!(
+            serde_json::from_value::<Request>(serde_json::to_value(request).unwrap()).unwrap(),
+            Request::SetTopicContextAccess { allow: true, .. }
+        ));
+        let topic:TopicInfo=serde_json::from_value(serde_json::json!({"id":"t","name":"T","workspace":null,"workspace_kind":"scratch","base_revision":null,"outline":[],"source_session_id":"s","topic_session_id":null,"status":"pending_approval","features":[],"attempts":[],"created_at":"2026","updated_at":"2026"})).unwrap();
+        assert!(!topic.allow_external_context);
+        let op = TopicMcpOperation::SearchConversations {
+            query: "needle".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(op).unwrap(),
+            serde_json::json!({"operation":"search_conversations","query":"needle"})
+        );
+        assert!(serde_json::from_value::<TopicMcpOperation>(
+            serde_json::json!({"operation":"set_topic_context_access","topic_id":"t","allow":true})
+        )
+        .is_err());
+    }
+    #[test]
+    fn topic_round_additive_types_and_defaults() {
+        let limits: TopicLimits = serde_json::from_value(serde_json::json!({})).unwrap();
+        assert_eq!(limits, TopicLimits::default());
+        assert_eq!(
+            (limits.max_retries_per_step, limits.max_attempts_per_topic),
+            (3, 20)
+        );
+        assert!(serde_json::from_value::<TopicLimits>(
+            serde_json::json!({"max_retries_per_step":-1})
+        )
+        .is_err());
+        assert!(serde_json::from_value::<TopicLimits>(
+            serde_json::json!({"max_attempts_per_topic":4294967296_u64})
+        )
+        .is_err());
+        assert_eq!(
+            serde_json::to_value(TopicArtifact::Directory {
+                path: "copy".into()
+            })
+            .unwrap(),
+            serde_json::json!({"kind":"directory","path":"copy"})
+        );
+        assert_eq!(
+            serde_json::to_value(Request::ListHarnesses).unwrap(),
+            serde_json::json!({"type":"list_harnesses"})
+        );
+        let event: Event = serde_json::from_value(
+            serde_json::json!({"type":"user_question_closed","question_id":"q"}),
+        )
+        .unwrap();
+        assert!(matches!(
+            event,
+            Event::UserQuestionClosed {
+                answered_by: None,
+                ..
+            }
+        ));
+        for op in [
+            "add_topic_permission_rule",
+            "remove_topic_permission_rule",
+            "set_topic_limits",
+            "list_harnesses",
+        ] {
+            assert!(serde_json::from_value::<TopicMcpOperation>(
+                serde_json::json!({"operation":op})
+            )
+            .is_err());
+        }
+        let availability = HarnessAvailability {
+            kind: HarnessKind::Claude,
+            acp_agent: None,
+            installed: true,
+            signed_in: None,
+            version: None,
+            detail: None,
+        };
+        assert_eq!(
+            serde_json::from_value::<HarnessAvailability>(
+                serde_json::to_value(&availability).unwrap()
+            )
+            .unwrap(),
+            availability
+        );
+        let rule = TopicPermissionRule {
+            rule_id: "r".into(),
+            harness: None,
+            acp_agent: None,
+            kind: None,
+            pattern: "cargo *".into(),
+            decision: TopicRuleDecision::AllowOnce,
+        };
+        assert_eq!(
+            serde_json::from_value::<TopicPermissionRule>(serde_json::to_value(&rule).unwrap())
+                .unwrap(),
+            rule
+        );
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicAttemptStatus {
+    Running,
+    Succeeded,
+    NeedsUser,
+    Failed,
+    Abandoned,
+    Cancelled,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicPermissionRule {
+    pub rule_id: String,
+    pub harness: Option<HarnessKind>,
+    pub acp_agent: Option<String>,
+    pub kind: Option<String>,
+    /// Case-sensitive full-string glob: '*' spans any characters, '?' one.
+    /// Match the title OR raw_input.command when that field is a string.
+    pub pattern: String,
+    pub decision: TopicRuleDecision,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TopicRuleDecision {
+    AllowOnce,
+    Reject,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TopicLimits {
+    /// Inclusive u32 range; zero allows a first attempt but no retry.
+    pub max_retries_per_step: u32,
+    /// Inclusive u32 range; zero prevents launching any attempt.
+    pub max_attempts_per_topic: u32,
+}
+impl Default for TopicLimits {
+    fn default() -> Self {
+        Self {
+            max_retries_per_step: 3,
+            max_attempts_per_topic: 20,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessAvailability {
+    pub kind: HarnessKind,
+    pub acp_agent: Option<String>,
+    pub installed: bool,
+    pub signed_in: Option<bool>,
+    pub version: Option<String>,
+    pub detail: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TopicAttemptInfo {
+    pub id: String,
+    pub topic_id: String,
+    pub feature_id: String,
+    pub step_title: String,
+    pub access: StepAccess,
+    pub model: Option<String>,
+    pub inputs: Vec<TopicArtifact>,
+    pub outputs: Vec<TopicArtifact>,
+    pub summary: Option<String>,
+    pub harness: HarnessKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub acp_agent: Option<String>,
+    pub status: TopicAttemptStatus,
+    pub conversation_session_id: String,
+    pub harness_session_id: Option<String>,
+    pub detail: Option<String>,
+    pub created_at: String,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "operation", rename_all = "snake_case")]
+pub enum TopicMcpOperation {
+    RequestPermission {
+        title: String,
+        kind: String,
+        raw_input: Option<serde_json::Value>,
+        options: Vec<HarnessPermissionOption>,
+    },
+    AskUser {
+        questions: Vec<Question>,
+    },
+    ListConversations,
+    SearchConversations {
+        query: String,
+    },
+    ReadConversation {
+        session_id: String,
+    },
+    AppendConversation {
+        content: String,
+    },
+    ReadArtifact {
+        index: usize,
+    },
+    ReportResult {
+        status: TopicAttemptStatus,
+        summary: String,
+        outputs: Vec<TopicArtifact>,
+    },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HarnessPermissionOptionKind {
+    AllowOnce,
+    AllowAlways,
+    RejectOnce,
+    RejectAlways,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessPermissionOption {
+    pub option_id: String,
+    pub name: String,
+    pub kind: HarnessPermissionOptionKind,
+}
+
+/// Disable Step mode only if the Session is still idle at the daemon.
+pub const IDLE_STEP_OFF_FEATURE: &str = "idle_step_off_v1";
+
+/// Run IDs displayed and sent by the exact Steer review use a bounded ASCII form.
+pub fn valid_reviewed_run_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 256
+        && id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+}
 
 /// Named optional capabilities, advertised by `Ping` and `Status`.
 pub const FEATURES: &[&str] = &[
     "setting_env_override",
     "setting_map_merge",
     "subscribe_filter",
-    "ask_user",
+    ASK_USER_FEATURE,
     "approval_batches",
     "approval_context",
     "explicit_net_subdomains",
     "unsupported_error",
     "dropped_event_kinds",
+    "future_transcript_attempts_v1",
+    "pending_attachment_inventory_v1",
+    "attachment_budget_v1",
+    DURABLE_OUTBOX_FEATURE,
+    "reviewed_attachment_send_v1",
+    REVIEWED_SEND_MODE_FEATURE,
+    REVIEWED_STEER_RUN_FEATURE,
+    TOPIC_ORCHESTRATION_FEATURE,
+    MAIN_CHAT_BACKEND_FEATURE,
+    IDLE_STEP_OFF_FEATURE,
+    USAGE_BY_DAY_UTC_OFFSET_FEATURE,
+    "reviewed_reference_detach_v1",
+    "session_model_compare_set_v1",
 ];
+
+/// Explicit nullable pair; both keys must be present even when inheriting.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct SessionModelSelection {
+    #[serde(deserialize_with = "required_selection_value")]
+    pub model: Option<String>,
+    #[serde(deserialize_with = "required_selection_value")]
+    pub reasoning_effort: Option<String>,
+}
+fn required_selection_value<'de, D: serde::Deserializer<'de>>(
+    d: D,
+) -> Result<Option<String>, D::Error> {
+    Option::<String>::deserialize(d)
+}
+pub const SESSION_MODEL_MAX_BYTES: usize = 512;
+pub const SESSION_EFFORT_MAX_BYTES: usize = 64;
+
+/// Complete pending-attachment metadata inventory limits. No file bodies are read.
+pub const PENDING_ATTACHMENT_MAX_ENTRIES: usize = 64;
+pub const PENDING_ATTACHMENT_METADATA_BYTES: usize = 64 * 1024;
+
+/// Daemon-advertised attachment intake limits (SPEC §5.6).
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct AttachmentLimits {
+    pub max_count: usize,
+    pub max_total_bytes: u64,
+    pub max_file_bytes: u64,
+    pub inline_image_bytes: u64,
+}
+
+impl AttachmentLimits {
+    pub fn exceeds_budget(
+        &self,
+        current_count: usize,
+        current_bytes: u64,
+        additional_count: usize,
+        additional_bytes: u64,
+    ) -> bool {
+        current_count
+            .checked_add(additional_count)
+            .is_none_or(|count| count > self.max_count)
+            || current_bytes
+                .checked_add(additional_bytes)
+                .is_none_or(|bytes| bytes > self.max_total_bytes)
+    }
+
+    pub fn budget_error(&self) -> String {
+        format!(
+            "attachment budget exceeded: a message may contain at most {} attachments and {} bytes total",
+            self.max_count, self.max_total_bytes
+        )
+    }
+
+    pub fn image_reference_warning(&self) -> String {
+        format!(
+            "This image exceeds the {}-byte inline limit and will be sent as a reference, not inline.",
+            self.inline_image_bytes
+        )
+    }
+}
+
+/// A daemon-lifetime producer boundary, sampled AFTER a canonical snapshot.
+/// This admits future attempt starts only; it cannot replay an active prefix
+/// or classify canonical commits that race with delayed event publication.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TranscriptBarrier {
+    pub epoch: String,
+    pub cursor: u64,
+}
+
+/// Explicit correlation for ephemeral answer text. Canonical messages remain
+/// authoritative and must be obtained through a new owned snapshot.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct TranscriptAttemptEvent {
+    pub epoch: String,
+    pub cursor: u64,
+    pub session_id: String,
+    pub run_id: String,
+    pub turn_id: String,
+    pub attempt_id: String,
+    #[serde(flatten)]
+    pub change: TranscriptAttemptChange,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(tag = "phase", rename_all = "snake_case")]
+pub enum TranscriptAttemptChange {
+    Started {
+        base_seq: i64,
+    },
+    Delta {
+        offset: u64,
+        text: String,
+    },
+    /// Always invalidates the provisional view. Returned means only that the
+    /// provider future ended, not that its candidate was accepted/persisted.
+    Closed {
+        bytes: u64,
+        reason: TranscriptAttemptClose,
+    },
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum TranscriptAttemptClose {
+    Returned,
+    Restarted,
+    Dropped,
+}
 
 /// The highest version both peers speak, if any.
 pub fn negotiate(their_min: u32, their_max: u32) -> Option<u32> {
-    let v = their_max.min(PROTOCOL_VERSION);
-    (v >= their_min.max(MIN_PROTOCOL_VERSION)).then_some(v)
+    negotiate_ranges(MIN_PROTOCOL_VERSION, PROTOCOL_VERSION, their_min, their_max)
+}
+
+/// The highest version shared by two inclusive protocol ranges.
+pub fn negotiate_ranges(our_min: u32, our_max: u32, their_min: u32, their_max: u32) -> Option<u32> {
+    let min = our_min.max(their_min);
+    let max = our_max.min(their_max);
+    (min <= max).then_some(max)
 }
 
 /// The envelope id of a request line that failed to parse, when it is
@@ -288,6 +999,13 @@ pub struct SearchHit {
     pub created_at: String,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct SearchResults {
+    pub hits: Vec<SearchHit>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub searched_latest: Option<usize>,
+}
+
 /// [`Request::SecurityStatus`]'s answer as text, for the CLI and TUI.
 pub fn security_report(v: &serde_json::Value) -> String {
     let mut out = Vec::new();
@@ -421,11 +1139,120 @@ pub struct MessageInfo {
     pub session_id: String,
     pub seq: i64,
     pub role: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub generated_by: Option<String>,
     pub content: String,
     pub created_at: String,
     /// Provider-format extras (tool_calls / tool_call_id) as JSON, if any.
     #[serde(default)]
     pub meta: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct CanvasVersionInfo {
+    pub version_id: String,
+    pub canvas_id: String,
+    pub name: String,
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    pub version: u64,
+    pub author: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub parent_version_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub restored_from_version_id: Option<String>,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ServedModelInfo {
+    pub name: String,
+    pub via: String,
+    pub requested: String,
+}
+
+#[cfg(test)]
+mod canvas_wire_tests {
+    use super::Request;
+    use serde_json::json;
+
+    #[test]
+    fn canvas_requests_round_trip_with_snake_case_tags() {
+        let requests = [
+            Request::ListCanvases {
+                session_id: "s".into(),
+            },
+            Request::CanvasHistory {
+                session_id: "s".into(),
+                canvas_id: "c".into(),
+            },
+            Request::ReadCanvasVersion {
+                session_id: "s".into(),
+                canvas_id: "c".into(),
+                version_id: "v".into(),
+            },
+            Request::SaveCanvasVersion {
+                session_id: "s".into(),
+                canvas_id: "c".into(),
+                expected_head_version_id: "v".into(),
+                content: "harmless".into(),
+                restore_from_version_id: Some("old".into()),
+            },
+        ];
+        let names = [
+            "list_canvases",
+            "canvas_history",
+            "read_canvas_version",
+            "save_canvas_version",
+        ];
+        for (request, name) in requests.into_iter().zip(names) {
+            let wire = serde_json::to_value(request).unwrap();
+            assert_eq!(wire["type"], json!(name));
+            let decoded: Request = serde_json::from_value(wire.clone()).unwrap();
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+    }
+}
+
+#[cfg(test)]
+mod generated_message_wire_tests {
+    use super::*;
+    #[test]
+    fn generated_message_marker_is_additive_and_exposed() {
+        let old = serde_json::json!({"id":"m","session_id":"s","seq":1,"role":"user","content":"hello","created_at":""});
+        let mut message: MessageInfo = serde_json::from_value(old).unwrap();
+        assert!(message.generated_by.is_none());
+        message.generated_by = Some("topic_kickoff".into());
+        assert_eq!(
+            serde_json::to_value(message).unwrap()["generated_by"],
+            "topic_kickoff"
+        );
+    }
+}
+
+#[cfg(test)]
+mod comparison_model_wire_tests {
+    use super::*;
+
+    #[test]
+    fn comparison_result_adds_served_model_without_breaking_old_events() {
+        let old = serde_json::json!({
+            "model": "requested", "session_id": "s", "status": "completed",
+            "answer": "answer", "duration_ms": 1, "tokens": 2, "cost": null, "steps": 1
+        });
+        let mut result: ComparisonResult = serde_json::from_value(old).unwrap();
+        assert!(result.served_model.is_none());
+        result.served_model = Some(ServedModelInfo {
+            name: "served".into(),
+            via: "fallback".into(),
+            requested: "requested".into(),
+        });
+        let value = serde_json::to_value(result).unwrap();
+        assert_eq!(value["served_model"]["name"], "served");
+        assert_eq!(value["served_model"]["via"], "fallback");
+        assert_eq!(value["served_model"]["requested"], "requested");
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -457,6 +1284,10 @@ pub struct ToolInfo {
     pub needs_attention: bool,
     pub created_at: String,
     pub updated_at: String,
+    /// Start time of the latest retained Invocation, regardless of outcome.
+    /// Missing when the daemon has no retained history for this Tool.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
     /// Outcomes of the last 40 finished Invocations, oldest first: `s`
     /// success, `f` failure (SPEC §10.4 sparkline and trend).
     #[serde(default)]
@@ -464,6 +1295,85 @@ pub struct ToolInfo {
     /// Who wrote the current version: agent, user, optimiser, import.
     #[serde(default)]
     pub author: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct ToolSummary {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub title: String,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub pinned: bool,
+    #[serde(default)]
+    pub disabled: bool,
+    pub description: String,
+    pub retired: bool,
+    pub current_version: i64,
+    pub capabilities: Vec<String>,
+    pub memory_mb: u32,
+    pub invocations: i64,
+    pub success_rate: Option<f64>,
+    pub needs_attention: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_used_at: Option<String>,
+    #[serde(default)]
+    pub author: String,
+}
+
+impl From<ToolSummary> for ToolInfo {
+    fn from(summary: ToolSummary) -> Self {
+        Self {
+            id: summary.id,
+            name: summary.name,
+            title: summary.title,
+            tags: summary.tags,
+            pinned: summary.pinned,
+            disabled: summary.disabled,
+            description: summary.description,
+            retired: summary.retired,
+            current_version: summary.current_version,
+            capabilities: summary.capabilities,
+            memory_mb: summary.memory_mb,
+            invocations: summary.invocations,
+            success_rate: summary.success_rate,
+            needs_attention: summary.needs_attention,
+            created_at: summary.created_at,
+            updated_at: summary.updated_at,
+            last_used_at: summary.last_used_at,
+            recent: String::new(),
+            author: summary.author,
+        }
+    }
+}
+
+impl From<ToolInfo> for ToolSummary {
+    fn from(tool: ToolInfo) -> Self {
+        Self {
+            id: tool.id,
+            name: tool.name,
+            title: tool.title,
+            tags: tool.tags,
+            pinned: tool.pinned,
+            disabled: tool.disabled,
+            description: tool.description,
+            retired: tool.retired,
+            current_version: tool.current_version,
+            capabilities: tool.capabilities,
+            memory_mb: tool.memory_mb,
+            invocations: tool.invocations,
+            success_rate: tool.success_rate,
+            needs_attention: tool.needs_attention,
+            created_at: tool.created_at,
+            updated_at: tool.updated_at,
+            last_used_at: tool.last_used_at,
+            author: tool.author,
+        }
+    }
 }
 
 /// A registry change the agent made during a Run (SPEC §10.6).
@@ -559,6 +1469,35 @@ pub struct ModuleInfo {
     pub updated_at: String,
 }
 
+/// Split a process grant into its executable and optional first-argument scope.
+pub fn split_process_grant(grant: &str) -> (&str, Option<&str>) {
+    match grant.rsplit_once(':') {
+        // `C:\…` is a Windows path, not a command with sub-commands.
+        Some((cmd, scope))
+            if cmd.len() > 1 && !scope.is_empty() && !scope.contains(['/', '\\']) =>
+        {
+            (cmd, Some(scope))
+        }
+        _ => (grant, None),
+    }
+}
+
+fn windows_drive_path(path: &str) -> bool {
+    matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
+fn approval_path(path: &str) -> (std::borrow::Cow<'_, str>, bool) {
+    let plain = path
+        .strip_prefix(r"\\?\")
+        .filter(|plain| windows_drive_path(plain))
+        .unwrap_or(path);
+    if windows_drive_path(plain) || path.starts_with(r"\\") {
+        (plain.replace('\\', "/").to_ascii_lowercase().into(), true)
+    } else {
+        (path.into(), false)
+    }
+}
+
 /// Why a Capability is unusually broad, if it is (SPEC §10.3): bare `net`
 /// or `process`, `fs:write` on the whole disk or a home folder, or `env`
 /// for a key that looks like a secret. Approval prompts flag these loudly
@@ -570,13 +1509,16 @@ pub fn broad_capability(spec: &str) -> Option<&'static str> {
         _ => {}
     }
     if let Some(path) = spec.strip_prefix("fs:write:") {
+        let (path, _) = approval_path(path);
         let p = path.trim_end_matches('/');
         let parts: Vec<&str> = p.split('/').filter(|s| !s.is_empty()).collect();
         let home = matches!(
             parts.as_slice(),
             [] | ["Users" | "home"] | ["Users" | "home", _] | ["root"]
         );
-        if p.is_empty() || p == "~" || home {
+        let windows_home = windows_drive_path(&path)
+            && matches!(parts.as_slice(), [_] | [_, "users"] | [_, "users", _]);
+        if p.is_empty() || p == "~" || home || windows_home {
             return Some("writing anywhere in your files");
         }
     }
@@ -585,51 +1527,107 @@ pub fn broad_capability(spec: &str) -> Option<&'static str> {
     // and write files. Argument scoping (`process:git:status`) narrows the
     // others, not these.
     if let Some(cmd) = spec.strip_prefix("process:") {
-        let name = cmd.split(':').next().unwrap_or(cmd);
+        let (name, _) = split_process_grant(cmd);
         let base = name
             .rsplit(['/', '\\'])
             .next()
             .unwrap_or(name)
-            .trim_end_matches(".exe")
             .to_ascii_lowercase();
+        let base = base.trim_end_matches(".exe");
         // Versioned names (`python3.11`, `ruby3.2`, `node20`) count too.
         let stem = base.trim_end_matches(|c: char| c.is_ascii_digit() || c == '.');
         if matches!(
-            base.as_str(),
+            base,
             "sh" | "bash"
                 | "zsh"
+                | "nu"
                 | "fish"
+                | "elvish"
                 | "dash"
+                | "ksh"
+                | "csh"
+                | "tcsh"
+                | "mksh"
+                | "ash"
+                | "busybox"
                 | "cmd"
                 | "powershell"
                 | "pwsh"
                 | "osascript"
+                | "awk"
+                | "gawk"
+                | "mawk"
+                | "nawk"
+                | "r"
+                | "rscript"
                 | "env"
                 | "xargs"
                 | "sudo"
                 | "doas"
-        ) || matches!(
-            stem,
-            "python" | "node" | "deno" | "bun" | "perl" | "ruby" | "php" | "lua" | "tclsh"
-        ) {
+                | "pkexec"
+                | "su"
+                | "runuser"
+        ) || base == "nodejs"
+            || matches!(
+                stem,
+                "python"
+                    | "pythonw"
+                    | "py"
+                    | "pyw"
+                    | "node"
+                    | "deno"
+                    | "dart"
+                    | "bun"
+                    | "perl"
+                    | "ruby"
+                    | "php"
+                    | "lua"
+                    | "julia"
+                    | "elixir"
+                    | "iex"
+                    | "luajit"
+                    | "pypy"
+                    | "tclsh"
+                    | "wish"
+                    | "expect"
+            )
+        {
             return Some("an interpreter or shell: it can run any program, like bare process");
         }
         if matches!(
-            base.as_str(),
-            "curl" | "wget" | "ssh" | "scp" | "rsync" | "nc" | "ncat"
+            base,
+            "curl" | "wget" | "ssh" | "scp" | "rsync" | "nc" | "ncat" | "sftp" | "socat" | "netcat"
         ) {
             return Some("it can reach any host and write files, like net plus fs:write");
         }
         // Run other programs through options or files they read (#1099).
-        match base.as_str() {
+        match base {
+            _ if stem == "dotnet" => {
+                return Some("dotnet can build and execute repository code")
+            }
             "git" => {
                 return Some(
                     "git runs hooks and settings from the repository it works in, even for read-only sub-commands",
                 )
             }
+            _ if stem == "go" => {
+                return Some("the Go tool can build and execute repository code")
+            }
             "find" => return Some("find can run any program (-exec)"),
+            _ if stem == "pip" => {
+                return Some("pip can execute code from package build backends")
+            }
             "tar" => return Some("tar can run any program (--to-command) and write anywhere"),
-            "make" | "cmake" | "ninja" => {
+            "bundle" | "bundler" => return Some("Bundler can execute code in the Gemfile"),
+            _ if stem == "gem" => return Some("RubyGems can execute package build code"),
+            "gradle" | "gradlew" | "mvn" | "mvnw" => {
+                return Some("Gradle and Maven can execute repository build code")
+            }
+            "docker" | "podman" | "nerdctl" => {
+                return Some("a container tool can run programs with host resources")
+            }
+            "make" | "cmake" | "ninja" | "npm" | "yarn" | "pnpm" | "cargo" | "composer"
+            | "composer.phar" => {
                 return Some("a build tool runs whatever the build files say")
             }
             _ => {}
@@ -647,7 +1645,8 @@ pub fn broad_capability(spec: &str) -> Option<&'static str> {
                 | "PARTITION_KEY"
         );
         // Preserve warnings for compact credential spellings as well.
-        let credential_key = !schema_role && k.split('_').any(|part| part == "KEY")
+        let credential_key = k.ends_with("_PWD")
+            || !schema_role && k.split('_').any(|part| part == "KEY")
             || [
                 "APIKEY",
                 "ACCESSKEY",
@@ -662,18 +1661,27 @@ pub fn broad_capability(spec: &str) -> Option<&'static str> {
             ]
             .iter()
             .any(|ending| k.ends_with(ending));
-        let secret = [
-            "TOKEN",
-            "SECRET",
-            "PASSWORD",
-            "PASSWD",
-            "CREDENTIAL",
-            "PRIVATE",
-            "AUTH",
-        ]
-        .iter()
-        .any(|w| k.contains(w))
+        let credential_part = k != "SSH_AUTH_SOCK"
+            && k.split(|ch: char| !ch.is_ascii_alphanumeric()).any(|part| {
+                matches!(
+                    part,
+                    "TOKEN"
+                        | "TOKENS"
+                        | "SECRET"
+                        | "SECRETS"
+                        | "PASSWORD"
+                        | "PASSWORDS"
+                        | "PASSWD"
+                        | "CREDENTIAL"
+                        | "CREDENTIALS"
+                        | "PRIVATE"
+                        | "AUTH"
+                        | "AUTHORIZATION"
+                )
+            });
+        let secret = credential_part
             || credential_key
+            || matches!(k.as_str(), "DATABASE_URL" | "REDIS_URL" | "MONGODB_URI")
             || k.ends_with("_PAT");
         if secret {
             return Some("a secret from your environment");
@@ -690,6 +1698,24 @@ pub fn sensitive_read_warning(spec: &str) -> Option<&'static str> {
     })
 }
 
+/// The credential file in a conventional Composer configuration directory.
+pub fn is_composer_auth_path(path: &std::path::Path) -> bool {
+    let mut parts = path.iter().rev();
+    let matches = |part: Option<&std::ffi::OsStr>, expected: &str| {
+        part.is_some_and(|part| {
+            let name = part.to_string_lossy();
+            #[cfg(windows)]
+            let name = name.split(':').next().unwrap_or_default();
+            name.eq_ignore_ascii_case(expected)
+        })
+    };
+    if !matches(parts.next(), "auth.json") {
+        return false;
+    }
+    let parent = parts.next();
+    matches(parent, ".composer") || matches(parent, "composer") && matches(parts.next(), ".config")
+}
+
 /// Where an `fs:` Capability's path lies (SPEC §10.3), for approval
 /// prompts: `(warn, note)`. Credential reads always warn, including inside
 /// the working folder. Other secret folders and paths outside it warn too.
@@ -700,6 +1726,10 @@ pub fn path_note(spec: &str, cwd: Option<&str>) -> Option<(bool, String)> {
     let path = spec
         .strip_prefix("fs:read:")
         .or_else(|| spec.strip_prefix("fs:write:"))?;
+    if is_composer_auth_path(std::path::Path::new(path)) {
+        return Some((true, "holds Composer credentials".into()));
+    }
+    let (path, windows) = approval_path(path);
     let segments: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     const SECRET_DIRS: [(&str, &str); 7] = [
         (".ssh", "SSH keys"),
@@ -711,9 +1741,17 @@ pub fn path_note(spec: &str, cwd: Option<&str>) -> Option<(bool, String)> {
         (".password-store", "saved passwords"),
     ];
     for (dir, what) in SECRET_DIRS {
-        if segments.contains(&dir) {
+        if segments.contains(&dir)
+            || (windows && segments.iter().any(|part| part.eq_ignore_ascii_case(dir)))
+        {
             return Some((true, format!("holds {what}")));
         }
+    }
+    if segments
+        .iter()
+        .any(|part| part.eq_ignore_ascii_case(".azure"))
+    {
+        return Some((true, "holds cloud credentials".into()));
     }
     if segments
         .windows(2)
@@ -721,16 +1759,39 @@ pub fn path_note(spec: &str, cwd: Option<&str>) -> Option<(bool, String)> {
     {
         return Some((true, "holds account credentials".into()));
     }
+    if is_pulumi_credentials_path(std::path::Path::new(&*path)) {
+        return Some((true, "holds Pulumi credentials".into()));
+    }
     if segments.first() == Some(&"etc") {
         return Some((true, "system configuration".into()));
     }
-    let cwd = cwd.filter(|c| !c.is_empty())?.trim_end_matches('/');
-    let inside = path == cwd || path.starts_with(&format!("{cwd}/"));
+    let cwd = cwd.filter(|c| !c.is_empty())?;
+    let (normalized_cwd, _) = approval_path(cwd);
+    let compared_cwd = normalized_cwd.trim_end_matches('/');
+    let inside = path == compared_cwd || path.starts_with(&format!("{compared_cwd}/"));
     Some(if inside {
         (false, "inside the working folder".into())
     } else {
-        (true, format!("outside the working folder {cwd}"))
+        (
+            true,
+            format!("outside the working folder {}", cwd.trim_end_matches('/')),
+        )
     })
+}
+
+/// Pulumi stores access tokens in this file under its conventional home.
+pub fn is_pulumi_credentials_path(path: &std::path::Path) -> bool {
+    let mut parts = path.iter().rev();
+    let name_matches = |part: &std::ffi::OsStr, expected: &str| {
+        let name = part.to_string_lossy();
+        #[cfg(windows)]
+        let name = name.split(':').next().unwrap_or_default();
+        name.eq_ignore_ascii_case(expected)
+    };
+    parts
+        .next()
+        .is_some_and(|name| name_matches(name, "credentials.json"))
+        && parts.any(|part| name_matches(part, ".pulumi"))
 }
 
 /// One granted Capability, for the central approvals list (SPEC §10.3).
@@ -862,6 +1923,8 @@ pub struct JobInfo {
     pub prompt: String,
     /// Run in this Session; None starts a new Session each time.
     pub session_id: Option<String>,
+    #[serde(skip)]
+    pub source_session_id: Option<String>,
     /// Recurring schedule (5-field cron, local time); None is one-shot.
     pub cron: Option<String>,
     pub next_run: Option<String>,
@@ -1062,6 +2125,9 @@ pub struct ForecastComparable {
 pub struct RunForecast {
     pub fingerprint: String,
     pub basis: ForecastBasis,
+    /// The model selected by automatic routing, if this request was routed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub routing_pick: Option<String>,
     pub comparable_runs: usize,
     #[serde(default)]
     pub comparables: Vec<ForecastComparable>,
@@ -1130,6 +2196,8 @@ pub struct RunSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct ComparisonResult {
     pub model: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<ServedModelInfo>,
     /// The fork the Run happened in (open it to continue there).
     pub session_id: String,
     /// completed, paused or interrupted.
@@ -1315,6 +2383,8 @@ pub struct ReviewCommentResult {
 pub struct QueuedMessage {
     pub id: i64,
     pub content: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub revision: Option<i64>,
 }
 
 /// A user-memory note (SPEC §7.11).
@@ -1438,6 +2508,13 @@ pub struct DescriptionReview {
     pub created_at: String,
 }
 
+/// Why a bundled Skill file was flagged during executable-content review.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SkillScriptFlag {
+    pub path: String,
+    pub reasons: Vec<String>,
+}
+
 /// An installed skill (SPEC §7.10).
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SkillInfo {
@@ -1453,8 +2530,14 @@ pub struct SkillInfo {
     pub source: String,
     /// "user", "import" or "auto".
     pub author: String,
-    /// Bundles scripts (which never run on the host).
+    /// Contains files flagged as executable or script-like (never run on the host).
     pub has_scripts: bool,
+    /// Bundled files flagged as executable or script-like, with the reason.
+    #[serde(default)]
+    pub script_flags: Vec<SkillScriptFlag>,
+    /// Why executable-content classification could not be completed.
+    #[serde(default)]
+    pub script_classification_error: Option<String>,
     pub retired: bool,
     /// Times a Session loaded it.
     pub loads: i64,
@@ -1508,6 +2591,9 @@ pub struct SubagentInfo {
     /// The role and model it ran on ("explorer · qwen3", or just a model).
     #[serde(default)]
     pub model: String,
+    /// Attribution for its last response when the provider used another model.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<ServedModelInfo>,
     pub status: String,
     pub steps: i64,
     pub result: Option<String>,
@@ -1618,6 +2704,8 @@ pub struct ToolCallInfo {
     pub error: String,
     pub duration_ms: i64,
     pub created_at: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub served_models: Vec<ServedModelInfo>,
 }
 
 /// What the user has allowed a Tool, accumulated across approvals.
@@ -1739,11 +2827,39 @@ impl QuestionAnswer {
     }
 }
 
+/// Read-only Step inventory sampled by GetSession. A preview is not decision authority.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingStep {
+    pub session_id: String,
+    pub run_id: String,
+    pub step_id: String,
+    pub tool_name: String,
+    pub arguments_preview: String,
+    pub arguments_bytes: usize,
+    pub index: usize,
+    pub count: usize,
+}
+
+/// Bounded inventory; omitted by older daemons. Decisions may change after sampling.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingSteps {
+    pub prompts: Vec<PendingStep>,
+    pub more: bool,
+}
+
+pub const STEP_PREVIEW_BYTES: usize = 4096;
+pub const MAX_PENDING_STEPS: usize = 64;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Request {
     Ping,
     Status,
+    /// Hide one known model-listing warning for this profile.
+    DismissMissingModel {
+        provider: String,
+        model: String,
+    },
     /// Read-only configuration summary for remote clients (no secrets).
     GetSettings,
     Shutdown,
@@ -1751,6 +2867,15 @@ pub enum Request {
     CreateSession {
         name: Option<String>,
     },
+    /// Open a labelled onboarding Session and report whether its sample exists.
+    CreateTourSession,
+    /// Read the status and sample evidence for an exact onboarding Run.
+    GetTourRun {
+        session_id: String,
+        run_id: String,
+    },
+    /// Archive the tour Sessions and retire the unmodified sample Tool.
+    CleanupTour,
     RenameSession {
         id: String,
         name: String,
@@ -1794,6 +2919,72 @@ pub enum Request {
     GetSession {
         id: String,
     },
+    /// Persistent singleton identity for the user's primary chat conversation.
+    GetMainChat,
+    GetMainChatBackend,
+    ListMainChatBackends,
+    SubscribeMainChatBackend,
+    SetMainChatBackend {
+        backend: MainChatBackend,
+    },
+    /// Persist a pending topic proposal; this never relocates messages or starts a harness.
+    ProposeTopic {
+        proposal: TopicProposalRequest,
+    },
+    /// Human-client consent gate. No harness MCP operation can approve a topic.
+    ApproveTopic {
+        approval: TopicApprovalRequest,
+    },
+    RejectTopic {
+        rejection: TopicRejectionRequest,
+    },
+    ListTopics,
+    AddTopicPermissionRule {
+        topic_id: String,
+        harness: Option<HarnessKind>,
+        acp_agent: Option<String>,
+        kind: Option<String>,
+        pattern: String,
+        decision: TopicRuleDecision,
+    },
+    RemoveTopicPermissionRule {
+        topic_id: String,
+        rule_id: String,
+    },
+    SetTopicLimits {
+        topic_id: String,
+        limits: TopicLimits,
+    },
+    ListHarnesses,
+    SetTopicContextAccess {
+        topic_id: String,
+        allow: bool,
+    },
+    GetTopic {
+        topic_id: String,
+    },
+    /// Start an approved topic workflow. An already-running topic returns an error.
+    StartTopicWorkflow {
+        topic_id: String,
+    },
+    CancelTopic {
+        topic_id: String,
+    },
+    ListTopicAttempts {
+        topic_id: String,
+    },
+    GetTopicAttempt {
+        attempt_id: String,
+    },
+    RecoverTopic {
+        recovery: TopicRecoveryRequest,
+    },
+    RetryTopicFeature {
+        retry: TopicFeatureRetryRequest,
+    },
+    TopicMcp {
+        request: TopicMcpRequest,
+    },
     ForkSession {
         id: String,
         name: Option<String>,
@@ -1826,6 +3017,11 @@ pub enum Request {
         candidate_hash: String,
     },
     SearchSessions {
+        query: String,
+        #[serde(default)]
+        limit: Option<usize>,
+    },
+    SearchSessionsWithScope {
         query: String,
         #[serde(default)]
         limit: Option<usize>,
@@ -1864,6 +3060,15 @@ pub enum Request {
         model: Option<String>,
         reasoning_effort: Option<String>,
     },
+    /// Atomic metadata-only update of the complete reviewed pair in schema67.
+    /// Both stored values must still match expected, including NULL. Returns
+    /// SessionInfo. Does not rewrite auto, start a Run or invoke model tests.
+    /// Mismatch is an error; clients must not fall back to SetSessionModel.
+    CompareSetSessionModel {
+        id: String,
+        expected: SessionModelSelection,
+        desired: SessionModelSelection,
+    },
     /// Local-only preview; does not freeze Tools, upload files or start a Run.
     ForecastRun {
         input: ForecastInput,
@@ -1883,6 +3088,42 @@ pub enum Request {
         /// reply) returns the first outcome instead of sending twice (#891).
         #[serde(default, skip_serializing_if = "Option::is_none")]
         client_msg_id: Option<String>,
+    },
+    /// Send one durable browser-outbox action. The action is deduplicated for
+    /// the Session for as long as its durable receipt exists. Attachments are
+    /// compared and consumed atomically; a Steer is bound to its original Run.
+    SendOutboxMessage {
+        session_id: String,
+        content: String,
+        mode: SendMode,
+        expected_attachments: Vec<serde_json::Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_run_id: Option<String>,
+        client_msg_id: String,
+    },
+    /// Append only if the complete, ordered pending metadata still matches
+    /// the reviewed inventory. Comparison and consumption share a transaction.
+    /// Queue/deferred sends are unsupported. When `reviewed_send_mode_v1` is
+    /// advertised, a change between idle and active rejects the reviewed mode.
+    /// Never fall back to SendMessage.
+    /// This binds metadata, not mutable referenced file contents or permission.
+    SendReviewedMessage {
+        session_id: String,
+        content: String,
+        mode: SendMode,
+        expected_attachments: Vec<serde_json::Value>,
+        /// Required per-action key; reviewed sends remain connection-local.
+        client_msg_id: String,
+    },
+    /// Steer one exact Run using the complete ordered inventory from its review.
+    /// Replies with `{steered:true,run_id}`. Replacements, closed Runs and
+    /// changed inventory reject. Callers must not substitute another send RPC.
+    SendReviewedSteer {
+        session_id: String,
+        run_id: String,
+        content: String,
+        expected_attachments: Vec<serde_json::Value>,
+        client_msg_id: String,
     },
     /// Start an idle Session with immutable Run-only pipeline options. Older
     /// daemons must reject this request; clients never silently drop policy.
@@ -1964,6 +3205,13 @@ pub enum Request {
         #[serde(default)]
         content: Option<String>,
     },
+    /// Save only the queued text and position version the client opened.
+    EditQueuedIfCurrent {
+        session_id: String,
+        id: i64,
+        revision: i64,
+        content: String,
+    },
     /// Move a queued message one place earlier (`up`) or later.
     MoveQueued {
         session_id: String,
@@ -1976,6 +3224,9 @@ pub enum Request {
     /// named "… · original answer" before it is replaced.
     RetryRun {
         session_id: String,
+        /// Reject when the latest Run has changed since the user selected it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        expected_run_id: Option<String>,
         #[serde(default)]
         model: Option<String>,
         #[serde(default = "default_true")]
@@ -2015,6 +3266,18 @@ pub enum Request {
         deltas: bool,
         #[serde(default)]
         client: Option<String>,
+    },
+    /// Opt in on this connection to correlated answer attempts for one Session.
+    /// Suppresses legacy answer/reasoning chunks. Subscribe resets this mode.
+    /// Requires future_transcript_attempts_v1; use GetTranscriptBarrier next.
+    SubscribeTranscriptAttempts {
+        session_id: String,
+    },
+    /// Canonical GetSession data plus a later producer barrier. Only attempts
+    /// started strictly after that barrier may be admitted. This is NOT a
+    /// canonical event cutoff: never discard canonical invalidations by cursor.
+    GetTranscriptBarrier {
+        id: String,
     },
     ListSubagents {
         session_id: String,
@@ -2067,6 +3330,11 @@ pub enum Request {
         session_id: String,
         on: bool,
     },
+    /// Turn Step mode off only for a live, idle Session without recovery or
+    /// waiting Steps. Returns `{session_id,on:false}`. Starts no work.
+    DisableStepModeIfIdle {
+        session_id: String,
+    },
     /// Answer a `StepPending`: `action` is "continue", "skip", "edit"
     /// (run it with `arguments`, a JSON object as text) or "all" (run this
     /// and the rest of the Run without pausing).
@@ -2107,12 +3375,18 @@ pub enum Request {
         #[serde(default)]
         lines: Option<usize>,
     },
-    /// A server's tools with whether each is enabled and its approximate
-    /// token cost in the tool list (starts the server).
+    /// A server's tools with whether each is enabled, listed in a fresh
+    /// Session prefix, or reachable through `find_tools`, and its estimated
+    /// definition cost (starts the server). Costs use the stored registry
+    /// definition when available, otherwise the live definition. Membership
+    /// reflects the registry, not unsynced live metadata. `enabled_tokens`
+    /// counts only listed definitions; `find_tools_tokens` counts reachable
+    /// tools omitted from that prefix.
     ListMcpTools {
         name: String,
     },
-    /// Turn one of a server's tools on or off (`disabled_tools`).
+    /// Turn one of a server's tools on or off (`disabled_tools`). Disabling
+    /// also reports pending sync and affected Sessions' pinned costs.
     SetMcpToolEnabled {
         name: String,
         tool: String,
@@ -2129,6 +3403,10 @@ pub enum Request {
     ImportMcpCandidate {
         candidate_id: String,
         skip_secrets: bool,
+        #[serde(default)]
+        allow_unresolved: bool,
+        #[serde(default)]
+        replace: bool,
     },
     /// Add a catalog server: `params` fill its placeholders (e.g. `path`);
     /// `name` defaults to the catalog id.
@@ -2144,6 +3422,8 @@ pub enum Request {
     McpImportCandidates {
         #[serde(default)]
         cwd: Option<String>,
+        #[serde(default)]
+        include_errors: bool,
     },
     /// Screen a description without saving or running anything.
     PreviewDescription {
@@ -2225,14 +3505,19 @@ pub enum Request {
         since: Option<String>,
     },
     /// Provider token use (and cost, when priced) since `since`, per day
-    /// or, with `by` = "model", "role" or "session", per that key over the
-    /// range (SPEC §10.4): `[{key, prompt_tokens, completion_tokens,
+    /// (shifted by `utc_offset_minutes` when supplied) or, with `by` = "model",
+    /// "role" or "session", per that key over the range (SPEC §10.4):
+    /// `[{key, prompt_tokens, completion_tokens,
     /// cached_tokens, cost}]`, days oldest first or keys biggest first.
     UsageByDay {
         #[serde(default)]
         since: Option<String>,
         #[serde(default)]
         by: Option<String>,
+        /// Shift daily buckets by this caller's UTC offset in minutes
+        /// (-1439..=1439). Omitted offsets keep the historical UTC grouping.
+        #[serde(default)]
+        utc_offset_minutes: Option<i32>,
     },
     /// Per-Tool calls and success rate in a range:
     /// `[{tool_id, invocations, success_rate}]`.
@@ -2248,6 +3533,28 @@ pub enum Request {
     /// pairing link; rotating the secret is what revokes access.
     DisconnectRelayClient {
         cid: String,
+    },
+    /// Read the complete pending metadata for this Session's next user message.
+    /// Returns `{session_id, attachments}`; bounded by the inventory constants.
+    /// Overflow/corrupt metadata is an error, never a partial or empty success.
+    /// Reads no attachment bytes and mutates/consumes nothing.
+    ListPendingAttachments {
+        session_id: String,
+    },
+    /// Read the current steerable Run and complete pending attachment metadata.
+    /// Returns `{session_id,run_id,attachments}` without consuming anything.
+    ReadSteerReview {
+        session_id: String,
+    },
+    /// Remove exactly one reviewed pending reference by its position in the
+    /// complete inventory. Never reads/deletes reference targets or artifacts.
+    /// Returns `{removed:true,session_id,index,operation_id}`. No legacy fallback.
+    DetachReviewedReference {
+        session_id: String,
+        expected_attachments: Vec<serde_json::Value>,
+        index: u32,
+        /// One identity per user action; receipts are connection-local/10 min.
+        operation_id: String,
     },
     /// Take back a pending attachment before the message is sent: `id` is
     /// the attachment's id (or, for a referenced path, the path). Returns
@@ -2401,6 +3708,36 @@ pub enum Request {
         #[serde(default)]
         length: Option<usize>,
     },
+    /// Read a bounded binary slice of an attachment recorded by this Session.
+    /// The daemon verifies the message reference and never returns its path.
+    GetAttachment {
+        session_id: String,
+        id: String,
+        #[serde(default)]
+        offset: Option<usize>,
+        #[serde(default)]
+        length: Option<usize>,
+    },
+    ListCanvases {
+        session_id: String,
+    },
+    CanvasHistory {
+        session_id: String,
+        canvas_id: String,
+    },
+    ReadCanvasVersion {
+        session_id: String,
+        canvas_id: String,
+        version_id: String,
+    },
+    SaveCanvasVersion {
+        session_id: String,
+        canvas_id: String,
+        expected_head_version_id: String,
+        content: String,
+        #[serde(default)]
+        restore_from_version_id: Option<String>,
+    },
     /// Providers and Roles (SPEC §4.5): `{"providers": [...], "roles": {...}}`
     /// (never API keys; `has_key` says whether one is stored).
     ListProviders,
@@ -2504,6 +3841,10 @@ pub enum Request {
     /// Answer an `ask_user` question (first answer wins). `answers` holds
     /// one entry per `UserQuestion.questions`, in order; clients that only
     /// know `answer` send free text and leave it empty.
+    HarnessPermissionDecision {
+        permission_id: String,
+        option_id: Option<String>,
+    },
     AnswerQuestion {
         question_id: String,
         #[serde(default)]
@@ -2714,6 +4055,8 @@ pub enum Request {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         remember_denial: bool,
     },
+    /// Persist the first approval-help acknowledgement for this profile.
+    AcknowledgeApprovalHelp,
     /// Capabilities the user always denies (`Vec<DenialInfo>`).
     ListDenials,
     /// What the daemon can reach, in one report (SPEC §10.3): grants by
@@ -2819,7 +4162,30 @@ pub enum ServerMessage {
         #[serde(skip_serializing_if = "Option::is_none")]
         error: Option<String>,
     },
-    Event(Event),
+    Event(#[serde(serialize_with = "serialize_server_event")] Event),
+}
+
+fn serialize_server_event<S>(event: &Event, serializer: S) -> Result<S::Ok, S::Error>
+where
+    S: serde::Serializer,
+{
+    match event {
+        Event::HarnessPermissionRequested { .. } => {
+            let mut value =
+                serde_json::to_value(event).map_err(<S::Error as serde::ser::Error>::custom)?;
+            let object = value.as_object_mut().ok_or_else(|| {
+                <S::Error as serde::ser::Error>::custom(
+                    "permission event must serialize as an object",
+                )
+            })?;
+            let kind = object.remove("kind").ok_or_else(|| {
+                <S::Error as serde::ser::Error>::custom("permission event must contain kind")
+            })?;
+            object.insert("permission_kind".into(), kind);
+            value.serialize(serializer)
+        }
+        _ => event.serialize(serializer),
+    }
 }
 
 /// Live update categories that a slow subscriber may miss. Repeated drops
@@ -2841,6 +4207,16 @@ pub enum DroppedEventKind {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum Event {
+    MainChatBackendChanged {
+        backend: MainChatBackend,
+    },
+    TopicChanged {
+        topic_id: String,
+    },
+    /// Opt-in, correlated ephemeral answer attempt. Not canonical history.
+    TranscriptAttempt {
+        update: TranscriptAttemptEvent,
+    },
     RunStarted {
         session_id: String,
         run_id: String,
@@ -2951,12 +4327,22 @@ pub enum Event {
         queued: Vec<QueuedMessage>,
     },
     /// A provider request failed with a retryable error (429, 5xx, a
-    /// dropped connection) and is re-sent after `wait_secs`; `attempt` of
-    /// `max_attempts` retries. Esc (Interrupt) gives up.
+    /// dropped connection) and waits until `retry_at_ms`; `wait_secs` is
+    /// retained for older clients. `model` names the failed model, not
+    /// necessarily the next target because the next request may re-enter
+    /// failover. HTTP retries are counted per candidate model; streaming
+    /// retries use a separate counter. These values are not a call-wide total.
+    /// Esc (Interrupt) gives up.
     ProviderRetrying {
         session_id: String,
         run_id: String,
         reason: String,
+        /// Model whose failed attempt triggered this wait.
+        #[serde(default)]
+        model: String,
+        /// Absolute retry deadline as Unix epoch milliseconds.
+        #[serde(default)]
+        retry_at_ms: u64,
         wait_secs: u64,
         attempt: u32,
         max_attempts: u32,
@@ -2983,6 +4369,10 @@ pub enum Event {
     },
     CompactionNotice {
         session_id: String,
+        /// Run whose retry-enabled daemon-side summarizer just succeeded.
+        /// Absent for detached/manual or server-side compaction.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<String>,
         summary_preview: String,
     },
     Note {
@@ -2995,9 +4385,12 @@ pub enum Event {
     SessionDeleted {
         id: String,
     },
-    /// Transcript was edited/truncated; clients should reload the session.
+    /// Transcript or message metadata changed.
     MessagesEdited {
         session_id: String,
+        /// Only message metadata changed; the transcript can be refreshed in place.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        metadata_only: Option<bool>,
     },
     ToolCallStarted {
         #[serde(default)]
@@ -3042,6 +4435,12 @@ pub enum Event {
     /// structured form (1–4); `question`/`options` summarise it for
     /// clients that predate it.
     UserQuestion {
+        #[serde(default)]
+        user_only: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        topic_id: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        attempt_id: Option<String>,
         question_id: String,
         session_id: String,
         question: String,
@@ -3050,8 +4449,29 @@ pub enum Event {
         #[serde(default)]
         questions: Vec<Question>,
     },
+    HarnessPermissionRequested {
+        permission_id: String,
+        session_id: String,
+        topic_id: String,
+        attempt_id: String,
+        harness: HarnessKind,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        acp_agent: Option<String>,
+        title: String,
+        #[serde(alias = "permission_kind")]
+        kind: String,
+        raw_input: Option<serde_json::Value>,
+        options: Vec<HarnessPermissionOption>,
+    },
+    HarnessPermissionClosed {
+        permission_id: String,
+        option_id: Option<String>,
+        by: Option<String>,
+    },
     /// A question was answered (or abandoned): clients close their prompt.
     UserQuestionClosed {
+        #[serde(default)]
+        answered_by: Option<String>,
         question_id: String,
     },
     /// The clients showing a Session (subscribed to it), sent to them
@@ -3065,6 +4485,8 @@ pub enum Event {
     ApprovalClosed {
         approval_id: String,
     },
+    /// The profile has seen the first approval explainer.
+    ApprovalHelpSeen,
     /// An approval was answered, by the client named `by`; the others
     /// close their prompt ("answered in web").
     ApprovalAnswered {
@@ -3230,6 +4652,7 @@ impl Event {
     /// The Session this event belongs to, or `None` for global events.
     pub fn session_id(&self) -> Option<&str> {
         match self {
+            Event::TranscriptAttempt { update } => Some(&update.session_id),
             Event::RunStarted { session_id, .. }
             | Event::MessageAppended { session_id, .. }
             | Event::MessageDelta { session_id, .. }
@@ -3254,6 +4677,7 @@ impl Event {
             | Event::ToolCallFinished { session_id, .. }
             | Event::ApprovalRequested { session_id, .. }
             | Event::UserQuestion { session_id, .. }
+            | Event::HarnessPermissionRequested { session_id, .. }
             | Event::RunUsage { session_id, .. }
             | Event::RunToolChanges { session_id, .. }
             | Event::InvocationPending { session_id, .. }
@@ -3271,12 +4695,15 @@ impl Event {
             Event::SessionUpdated { session } => Some(&session.id),
             Event::SessionDeleted { id } => Some(id),
             Event::SettingsChanged
+            | Event::MainChatBackendChanged { .. }
+            | Event::TopicChanged { .. }
             | Event::McpServersChanged
             | Event::ModelPullProgress { .. }
             | Event::SkillsChanged
             | Event::MemoryUpdated
             | Event::JobsChanged
             | Event::UserQuestionClosed { .. }
+            | Event::HarnessPermissionClosed { .. }
             | Event::ToolUpdated { .. }
             | Event::ModuleUpdated { .. }
             | Event::ModuleDeleted { .. }
@@ -3287,6 +4714,7 @@ impl Event {
             | Event::OptimiserActivity { .. }
             | Event::PromotionApprovalRequested { .. }
             | Event::PromotionApprovalResolved { .. }
+            | Event::ApprovalHelpSeen
             | Event::ApprovalAnswered { .. }
             | Event::ApprovalClosed { .. } => None,
         }
@@ -3407,6 +4835,36 @@ pub fn artifact_refs(text: &str) -> Vec<String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn tool_usage_timestamp_is_an_optional_additive_wire_field() {
+        let legacy = serde_json::json!({
+            "id": "tool", "name": "tool", "description": "", "retired": false,
+            "current_version": 1, "capabilities": [], "memory_mb": 64,
+            "invocations": 2, "success_rate": 0.5, "needs_attention": false,
+            "created_at": "2026-01-01T00:00:00+00:00",
+            "updated_at": "2026-02-01T00:00:00+00:00"
+        });
+        let mut decoded: super::ToolInfo = serde_json::from_value(legacy).unwrap();
+        assert_eq!(decoded.last_used_at, None);
+        let before = serde_json::to_value(&decoded).unwrap();
+        assert!(before.get("last_used_at").is_none());
+        decoded.last_used_at = Some("2026-01-10T00:00:00+00:00".into());
+        let mut after = serde_json::to_value(&decoded).unwrap();
+        assert_eq!(
+            serde_json::from_value::<super::ToolInfo>(after.clone()).unwrap(),
+            decoded
+        );
+        assert_eq!(
+            after
+                .as_object_mut()
+                .unwrap()
+                .remove("last_used_at")
+                .unwrap(),
+            "2026-01-10T00:00:00+00:00"
+        );
+        assert_eq!(after, before);
+    }
+
     #[test]
     fn unanswered_approval_close_is_global_and_has_no_decision_value() {
         let event: super::Event = serde_json::from_value(
@@ -3589,11 +5047,36 @@ mod tests {
     }
 
     #[test]
+    fn ash_and_busybox_use_the_shell_broad_grant_warning() {
+        let shell = broad_capability("process:dash").unwrap();
+        for spec in [
+            "process:ash",
+            "process:busybox",
+            "process:/bin/busybox",
+            "process:ash.exe",
+        ] {
+            assert_eq!(broad_capability(spec), Some(shell), "{spec}");
+        }
+        assert_eq!(broad_capability("process:ls"), None);
+        assert_eq!(broad_capability("process:busybox-helper"), None);
+    }
+
+    #[test]
     fn programs_that_run_others_are_flagged_broad() {
+        assert!(broad_capability("process:autoexpect").is_none());
+        assert!(broad_capability("process:unexpect").is_none());
         for spec in [
             "process:python3.11",
+            "process:wish",
+            "process:wish8.6",
+            "process:wish.exe",
+            "process:expect",
+            "process:expect5.45",
             "process:ruby3.2",
             "process:node20",
+            "process:nu",
+            "process:/usr/bin/nu",
+            "process:nu.exe",
             "process:git",
             "process:git:status|log",
             "process:find",
@@ -3603,6 +5086,461 @@ mod tests {
             assert!(broad_capability(spec).is_some(), "{spec}");
         }
         assert!(broad_capability("process:ls").is_none());
+        assert!(broad_capability("process:nuget").is_none());
+        assert!(broad_capability("process:null").is_none());
+    }
+
+    #[test]
+    fn broad_process_confirmation_for_container_clis() {
+        for spec in [
+            "process:docker",
+            "process:podman",
+            "process:nerdctl",
+            "process:/usr/bin/docker",
+            "process:podman.exe",
+            "process:docker:run",
+        ] {
+            assert!(broad_capability(spec).is_some(), "{spec}");
+        }
+        for spec in [
+            "process:dockerize",
+            "process:podman-helper",
+            "process:nerdctl-doc",
+            "process:ls",
+        ] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn broad_process_confirmation_for_network_clients() {
+        for spec in [
+            "process:sftp",
+            "process:/usr/bin/socat",
+            "process:netcat.exe",
+            "process:sftp:--version",
+        ] {
+            assert!(broad_capability(spec).is_some(), "{spec}");
+        }
+        for spec in [
+            "process:lftp",
+            "process:socat-helper",
+            "process:netcat6",
+            "process:ls",
+        ] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn broad_process_confirmation_for_elvish() {
+        for spec in [
+            "process:elvish",
+            "process:/usr/bin/elvish",
+            "process:elvish.exe",
+            "process:elvish:--version",
+        ] {
+            assert!(broad_capability(spec).is_some(), "{spec}");
+        }
+        for spec in ["process:elvish-doc", "process:elvish2", "process:ls"] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn broad_process_confirmation_for_csh_and_tcsh() {
+        for spec in [
+            "process:csh",
+            "process:tcsh",
+            "process:/bin/tcsh",
+            "process:csh.exe",
+            "process:tcsh:--version",
+        ] {
+            assert!(broad_capability(spec).is_some(), "{spec}");
+        }
+        for spec in ["process:csharp", "process:tcsh-helper", "process:ls"] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn broad_process_confirmation_for_awk_interpreters() {
+        for spec in [
+            "process:awk",
+            "process:gawk",
+            "process:mawk",
+            "process:nawk",
+            "process:/usr/bin/awk",
+            "process:gawk.exe",
+            "process:awk:--version",
+        ] {
+            assert!(broad_capability(spec).is_some(), "{spec}");
+        }
+        for spec in [
+            "process:awkward",
+            "process:awk2",
+            "process:gawk-helper",
+            "process:ls",
+        ] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn broad_process_confirmation_for_package_build_tools() {
+        for spec in [
+            "process:npm",
+            "process:/usr/bin/yarn",
+            "process:pnpm",
+            "process:cargo.exe",
+            "process:cargo:build",
+        ] {
+            assert!(broad_capability(spec).is_some(), "{spec}");
+        }
+        for spec in [
+            "process:npmlint",
+            "process:yarnpkg-info",
+            "process:cargo-watch",
+            "process:ls",
+        ] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn broad_process_confirmation_for_luajit_and_pypy() {
+        for spec in [
+            "process:luajit",
+            "process:luajit2.1",
+            "process:/usr/bin/luajit",
+            "process:pypy",
+            "process:pypy3",
+            "process:pypy3.exe",
+        ] {
+            assert!(broad_capability(spec).is_some(), "{spec}");
+        }
+        for spec in ["process:luajit-helper", "process:pypy-config", "process:ls"] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn r_interpreters_require_broad_process_confirmation() {
+        for spec in [
+            "process:R",
+            "process:Rscript",
+            "process:RSCRIPT",
+            "process:/usr/bin/Rscript",
+            "process:Rscript.exe",
+            "process:Rscript:--version",
+        ] {
+            assert!(broad_capability(spec).is_some(), "{spec}");
+        }
+        for spec in [
+            "process:RStudio",
+            "process:Rscript2",
+            "process:rclone",
+            "process:ls",
+        ] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn elixir_and_iex_require_broad_process_confirmation() {
+        for spec in [
+            "process:elixir",
+            "process:elixir1.16",
+            "process:/usr/bin/elixir",
+            "process:elixir.exe",
+            "process:iex",
+            "process:iex.exe",
+        ] {
+            assert!(broad_capability(spec).is_some(), "{spec}");
+        }
+        for spec in ["process:elixirc", "process:ls"] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn julia_require_broad_process_confirmation() {
+        for spec in [
+            "process:julia",
+            "process:julia1.10",
+            "process:/usr/bin/julia",
+            "process:julia.exe",
+            "process:julia:eval",
+        ] {
+            assert!(broad_capability(spec).is_some(), "{spec}");
+        }
+        for spec in ["process:juliaup", "process:julian", "process:ls"] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn dart_require_broad_process_confirmation() {
+        for spec in [
+            "process:dart",
+            "process:dart3.2",
+            "process:/usr/bin/dart",
+            "process:dart.exe",
+            "process:dart:run",
+        ] {
+            assert!(broad_capability(spec).is_some(), "{spec}");
+        }
+        for spec in ["process:dartdoc", "process:dart2js", "process:ls"] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn ruby_package_tools_require_broad_process_confirmation() {
+        for spec in [
+            "process:gem",
+            "process:gem3.2",
+            "process:/usr/bin/gem",
+            "process:gem.exe",
+            "process:gem:install",
+            "process:bundle",
+            "process:bundler",
+            "process:bundle.exe",
+        ] {
+            assert!(broad_capability(spec).is_some(), "{spec}");
+        }
+        for spec in [
+            "process:gemini",
+            "process:bundles",
+            "process:bundle2",
+            "process:rake",
+            "process:ls",
+        ] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn gradle_maven_requires_broad_process_confirmation() {
+        for spec in [
+            "process:gradle",
+            "process:gradlew",
+            "process:/usr/bin/gradle",
+            "process:gradle.exe",
+            "process:mvn",
+            "process:mvnw",
+            "process:gradle:tasks",
+            "process:mvnw:validate",
+        ] {
+            assert_eq!(
+                broad_capability(spec),
+                Some("Gradle and Maven can execute repository build code"),
+                "{spec}"
+            );
+        }
+        for spec in ["process:mvnDebug", "process:gradle-profiler"] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn dotnet_requires_broad_process_confirmation() {
+        for spec in [
+            "process:dotnet",
+            "process:/usr/bin/dotnet",
+            "process:dotnet.exe",
+            "process:DOTNET",
+            "process:dotnet8",
+            "process:dotnet:run",
+        ] {
+            assert_eq!(
+                broad_capability(spec),
+                Some("dotnet can build and execute repository code"),
+                "{spec}"
+            );
+        }
+        for spec in [
+            "process:dotnet-dump",
+            "process:dotnet-trace",
+            "process:dotnet-counters",
+        ] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn shell_launcher_and_interpreter_aliases_require_extra_confirmation() {
+        let reason = broad_capability("process:bash").unwrap();
+        for spec in [
+            "process:pkexec",
+            "process:/usr/bin/pkexec",
+            "process:su",
+            "process:su.exe",
+            "process:runuser",
+            "process:ksh",
+            "process:/usr/bin/ksh",
+            "process:csh",
+            "process:tcsh",
+            "process:mksh",
+            "process:ash",
+            "process:nodejs",
+            "process:pythonw",
+            "process:pythonw.exe",
+            "process:py",
+            "process:py.exe",
+            "process:pyw",
+            "process:pyw.exe",
+            "process:py3",
+            r"process:C:\Python311\pythonw.exe",
+        ] {
+            assert_eq!(broad_capability(spec), Some(reason), "{spec}");
+        }
+        for spec in ["process:ls", "process:pytest", "process:nodejs-helper"] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn windows_process_path_keeps_drive_prefix_and_optional_scope() {
+        for (spec, equivalent) in [
+            (r"process:C:\Windows\System32\CMD.EXE", "process:cmd"),
+            (
+                r"process:C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe",
+                "process:powershell",
+            ),
+            (r"process:C:\Python311\python.exe", "process:python"),
+            ("process:C:/Python311/python.exe", "process:python"),
+            (r"process:C:\Windows\System32\curl.exe", "process:curl"),
+            (r"process:C:\Program Files\Git\cmd\git.exe", "process:git"),
+            (
+                r"process:C:\Program Files\Git\cmd\git.exe:status|log",
+                "process:git:status|log",
+            ),
+        ] {
+            let reason = broad_capability(equivalent).unwrap();
+            assert_eq!(broad_capability(spec), Some(reason), "{spec}");
+        }
+        assert_eq!(broad_capability(r"process:C:\tools\pytest.exe"), None);
+        assert_eq!(broad_capability(r"process:C:\tools\ls.exe"), None);
+    }
+
+    #[test]
+    fn go_requires_broad_process_confirmation() {
+        for spec in [
+            "process:go",
+            "process:/usr/local/go/bin/go",
+            "process:go.exe",
+            "process:GO",
+            "process:go1.22.5",
+            "process:go:test",
+        ] {
+            assert_eq!(
+                broad_capability(spec),
+                Some("the Go tool can build and execute repository code"),
+                "{spec}"
+            );
+        }
+        for spec in [
+            "process:gofmt",
+            "process:godoc",
+            "process:goreleaser",
+            "process:golangci-lint",
+        ] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn pip_requires_broad_process_confirmation() {
+        for spec in [
+            "process:pip",
+            "process:pip3",
+            "process:pip3.11",
+            "process:/usr/bin/pip3",
+            "process:pip.exe",
+            "process:pip:install",
+        ] {
+            assert_eq!(
+                broad_capability(spec),
+                Some("pip can execute code from package build backends"),
+                "{spec}"
+            );
+        }
+        for spec in ["process:pipx", "process:pipenv", "process:piper"] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
+    }
+
+    #[test]
+    fn windows_drive_and_home_write_scopes_are_broad() {
+        for path in [
+            r"C:\",
+            "c:/",
+            r"D:\Users",
+            r"C:\Users\Ada\",
+            r"\\?\C:\USERS\Ada",
+        ] {
+            assert_eq!(
+                broad_capability(&format!("fs:write:{path}")),
+                Some("writing anywhere in your files"),
+                "{path}"
+            );
+        }
+        for path in [
+            r"C:",
+            r"C:Users\Ada",
+            r"C:\Users\Ada\project",
+            r"C:\repo\Users\Ada",
+            r"/project\Users\Ada",
+        ] {
+            assert_eq!(
+                broad_capability(&format!("fs:write:{path}")),
+                None,
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn windows_path_notes_handle_credential_folders_and_working_directory_boundaries() {
+        assert_eq!(
+            path_note(r"fs:read:C:\Users\Ada\.SSH\id_rsa", Some(r"C:\Users\Ada")),
+            Some((true, "holds SSH keys".into()))
+        );
+        assert_eq!(
+            path_note(
+                "fs:read:c:/Users/Ada/project/file",
+                Some(r"C:\USERS\Ada\project\")
+            ),
+            Some((false, "inside the working folder".into()))
+        );
+        assert_eq!(
+            path_note(
+                "fs:read:c:/Users/Ada/project-other/file",
+                Some(r"C:\Users\Ada\project")
+            ),
+            Some((
+                true,
+                r"outside the working folder C:\Users\Ada\project".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn composer_build_tools_require_broad_confirmation() {
+        let build_tool = broad_capability("process:make").unwrap();
+        for spec in [
+            "process:composer",
+            "process:composer.phar",
+            "process:/usr/bin/composer",
+            "process:composer.exe",
+            "process:composer:install",
+        ] {
+            assert_eq!(broad_capability(spec), Some(build_tool), "{spec}");
+        }
+        for spec in ["process:composer-helper", "process:composer2", "process:ls"] {
+            assert_eq!(broad_capability(spec), None, "{spec}");
+        }
     }
 
     #[test]
@@ -3635,6 +5573,51 @@ mod tests {
     }
 
     #[test]
+    fn one_version_skew_round_trips_in_both_directions() {
+        let old = PROTOCOL_VERSION;
+        let new = old.saturating_add(1);
+        for (id, client, daemon) in [(41, (old, old), (old, new)), (42, (old, new), (old, old))] {
+            let protocol = negotiate_ranges(client.0, client.1, daemon.0, daemon.1)
+                .expect("overlapping ranges");
+            let request = RequestEnvelope {
+                id,
+                protocol,
+                request: Request::Ping,
+            };
+            let wire = serde_json::to_string(&request).unwrap();
+            let daemon_request: RequestEnvelope = serde_json::from_str(&wire).unwrap();
+            assert_eq!(daemon_request.protocol, protocol);
+            assert!(matches!(daemon_request.request, Request::Ping));
+
+            let response = serde_json::json!({
+                "kind": "response",
+                "id": id,
+                "ok": true,
+                "result": {
+                    "protocol": daemon.1,
+                    "min_protocol": daemon.0,
+                    "max_protocol": daemon.1,
+                    "features": [ASK_USER_FEATURE],
+                    "newer_field": true
+                }
+            });
+            let client_response: ServerMessage = serde_json::from_value(response).unwrap();
+            let ServerMessage::Response {
+                id: response_id,
+                ok,
+                result: Some(result),
+                ..
+            } = client_response
+            else {
+                panic!("expected response")
+            };
+            assert_eq!(response_id, id);
+            assert!(ok);
+            assert_eq!(result["max_protocol"], daemon.1);
+        }
+    }
+
+    #[test]
     fn older_and_newer_envelopes_still_parse() {
         // One version behind: a Subscribe from before `client` existed.
         let old: RequestEnvelope = serde_json::from_str(
@@ -3657,6 +5640,49 @@ mod tests {
         assert!(matches!(newer.request, Request::Ping));
         let round = serde_json::to_string(&newer).unwrap();
         assert!(serde_json::from_str::<RequestEnvelope>(&round).is_ok());
+    }
+
+    #[test]
+    fn get_attachment_ranges_default_to_the_first_page() {
+        let envelope: RequestEnvelope = serde_json::from_value(serde_json::json!({
+            "id": 6,
+            "protocol": 1,
+            "request": {"type": "get_attachment", "session_id": "s1", "id": "a1"}
+        }))
+        .unwrap();
+        assert!(matches!(envelope.request, Request::GetAttachment {
+            session_id, id, offset: None, length: None
+        } if session_id == "s1" && id == "a1"));
+    }
+
+    #[test]
+    fn usage_offset_is_ignored_by_the_previous_request_shape() {
+        #[derive(Deserialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum PreviousRequest {
+            UsageByDay {
+                #[serde(default)]
+                since: Option<String>,
+                #[serde(default)]
+                by: Option<String>,
+            },
+        }
+
+        let request = serde_json::to_value(Request::UsageByDay {
+            since: None,
+            by: None,
+            utc_offset_minutes: Some(420),
+        })
+        .unwrap();
+        let previous: PreviousRequest = serde_json::from_value(request).unwrap();
+        assert!(matches!(
+            previous,
+            PreviousRequest::UsageByDay {
+                since: None,
+                by: None
+            }
+        ));
+        assert!(FEATURES.contains(&USAGE_BY_DAY_UTC_OFFSET_FEATURE));
     }
 
     #[test]
@@ -3748,8 +5774,13 @@ mod tests {
             "fs:write:/home/ada/",
             "fs:write:~",
             "env:GITHUB_TOKEN",
+            "env:MYSQL_PWD",
+            "env:db_pwd",
             "env:OPENAI_API_KEY",
             "env:DB_PASSWORD",
+            "env:DATABASE_URL",
+            "env:redis_url",
+            "env:MONGODB_URI",
         ] {
             assert!(broad_capability(broad).is_some(), "{broad}");
         }
@@ -3759,10 +5790,37 @@ mod tests {
             "fs:write:/Users/ada/project",
             "fs:write:/tmp/out",
             "fs:read:/",
+            "env:PWD",
+            "env:OLDPWD",
             "env:HOME",
             "env:LANG",
+            "env:PUBLIC_URL",
+            "env:DATABASE_URL_SAMPLE",
         ] {
             assert!(broad_capability(scoped).is_none(), "{scoped}");
+        }
+    }
+
+    #[test]
+    fn composer_auth_warnings_are_limited_to_config_locations() {
+        for path in [
+            "/work/.composer/auth.json",
+            "/work/.config/Composer/AUTH.JSON",
+        ] {
+            assert_eq!(
+                path_note(&format!("fs:read:{path}"), Some("/work")),
+                Some((true, "holds Composer credentials".into()))
+            );
+        }
+        for path in [
+            "/work/auth.json",
+            "/work/.composer/cache/auth.json",
+            "/work/.config/composer/config.json",
+        ] {
+            assert_eq!(
+                path_note(&format!("fs:read:{path}"), Some("/work")),
+                Some((false, "inside the working folder".into()))
+            );
         }
     }
 
@@ -3781,7 +5839,10 @@ mod tests {
             "SIGNINGKEY",
             "HMACKEY",
             "PRIMARY_KEY_TOKEN",
-            "SSH_AUTH_SOCK",
+            "GITHUB_TOKEN",
+            "DB_PASSWORD",
+            "AUTHORIZATION",
+            "CREDENTIALS_FILE",
         ] {
             assert_eq!(
                 broad_capability(&format!("env:{name}")),
@@ -3802,9 +5863,42 @@ mod tests {
             "CANDIDATE_KEY",
             "SORT_KEY",
             "PARTITION_KEY",
+            "SSH_AUTH_SOCK",
+            "ssh_auth_sock",
+            "GIT_AUTHOR_NAME",
+            "GIT_AUTHOR_EMAIL",
+            "GIT_AUTHOR_DATE",
+            "TOKENIZERS_PARALLELISM",
             "HOME",
         ] {
             assert_eq!(broad_capability(&format!("env:{name}")), None, "{name}");
+        }
+    }
+
+    #[test]
+    fn azure_approval_warning_checks_the_credential_directory() {
+        assert_eq!(
+            path_note("fs:read:/work/.Azure/accessTokens.json", Some("/work")),
+            Some((true, "holds cloud credentials".into()))
+        );
+        assert_eq!(
+            path_note("fs:read:/work/accessTokens.json", Some("/work")),
+            Some((false, "inside the working folder".into()))
+        );
+    }
+
+    #[test]
+    fn pulumi_approval_warning_matches_only_credentials_inside_the_namespace() {
+        let credential = "fs:read:/work/.Pulumi/nested/Credentials.json";
+        assert_eq!(
+            path_note(credential, Some("/work")),
+            Some((true, "holds Pulumi credentials".into()))
+        );
+        for path in ["/work/credentials.json", "/work/.pulumi/stacks/dev.json"] {
+            assert_eq!(
+                path_note(&format!("fs:read:{path}"), Some("/work")),
+                Some((false, "inside the working folder".into()))
+            );
         }
     }
 
@@ -3851,5 +5945,494 @@ mod tests {
         }
         assert_eq!(sensitive_read_warning("fs:read:/private/project"), None);
         assert_eq!(sensitive_read_warning("fs:write:/private/project"), None);
+    }
+}
+
+#[cfg(test)]
+mod future_attempt_wire_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn future_attempt_requests_are_additive_and_legacy_subscribe_is_unchanged() {
+        for value in [
+            json!({"type":"subscribe_transcript_attempts","session_id":"s"}),
+            json!({"type":"get_transcript_barrier","id":"s"}),
+        ] {
+            let request: Request = serde_json::from_value(value.clone()).unwrap();
+            assert_eq!(serde_json::to_value(request).unwrap(), value);
+        }
+        let old = json!({"type":"subscribe","sessions":["s"],"deltas":false,"client":"old client"});
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<Request>(old.clone()).unwrap()).unwrap(),
+            old
+        );
+        assert!(FEATURES.contains(&"future_transcript_attempts_v1"));
+        assert!(FEATURES.contains(&DURABLE_OUTBOX_FEATURE));
+    }
+    #[test]
+    fn scoped_search_round_trips_without_changing_the_legacy_request() {
+        for (wire, expected) in [
+            (
+                json!({"type":"search_sessions","query":"??","limit":10}),
+                Request::SearchSessions {
+                    query: "??".into(),
+                    limit: Some(10),
+                },
+            ),
+            (
+                json!({"type":"search_sessions_with_scope","query":"??","limit":10}),
+                Request::SearchSessionsWithScope {
+                    query: "??".into(),
+                    limit: Some(10),
+                },
+            ),
+        ] {
+            let decoded = serde_json::from_value::<Request>(wire.clone()).unwrap();
+            assert_eq!(
+                std::mem::discriminant(&decoded),
+                std::mem::discriminant(&expected)
+            );
+            assert_eq!(serde_json::to_value(decoded).unwrap(), wire);
+        }
+        let scoped = json!({"hits":[],"searched_latest":10000});
+        let results: SearchResults = serde_json::from_value(scoped.clone()).unwrap();
+        assert!(results.hits.is_empty());
+        assert_eq!(results.searched_latest, Some(10_000));
+        assert_eq!(serde_json::to_value(results).unwrap(), scoped);
+        assert!(serde_json::from_value::<Vec<SearchHit>>(json!([]))
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn attempts_have_explicit_scope_identity_offset_and_terminal_semantics() {
+        for change in [
+            TranscriptAttemptChange::Started { base_seq: 0 },
+            TranscriptAttemptChange::Delta {
+                offset: 13,
+                text: "ไทย😀".into(),
+            },
+            TranscriptAttemptChange::Closed {
+                bytes: 26,
+                reason: TranscriptAttemptClose::Returned,
+            },
+        ] {
+            let event = Event::TranscriptAttempt {
+                update: TranscriptAttemptEvent {
+                    epoch: "e".into(),
+                    cursor: u64::MAX,
+                    session_id: "s".into(),
+                    run_id: "r".into(),
+                    turn_id: "t".into(),
+                    attempt_id: "a".into(),
+                    change,
+                },
+            };
+            assert_eq!(event.session_id(), Some("s"));
+            let value = serde_json::to_value(&event).unwrap();
+            assert_eq!(
+                serde_json::to_value(serde_json::from_value::<Event>(value.clone()).unwrap())
+                    .unwrap(),
+                value
+            );
+            assert_eq!(value["type"], "transcript_attempt");
+        }
+    }
+}
+
+#[cfg(test)]
+mod provider_retry_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn provider_retry_metadata_round_trips_and_defaults_for_legacy_events() {
+        let value = json!({
+            "type": "provider_retrying",
+            "session_id": "s",
+            "run_id": "r",
+            "reason": "rate limited",
+            "wait_secs": 3,
+            "attempt": 2,
+            "max_attempts": 5,
+            "model": "alternate-model",
+            "retry_at_ms": 12345
+        });
+        let event = serde_json::from_value::<Event>(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(event).unwrap(), value);
+
+        let legacy = json!({
+            "type": "provider_retrying",
+            "session_id": "s",
+            "run_id": "r",
+            "reason": "rate limited",
+            "wait_secs": 3,
+            "attempt": 2,
+            "max_attempts": 5
+        });
+        match serde_json::from_value::<Event>(legacy).unwrap() {
+            Event::ProviderRetrying {
+                model, retry_at_ms, ..
+            } => {
+                assert!(model.is_empty());
+                assert_eq!(retry_at_ms, 0);
+            }
+            other => panic!("expected provider_retrying, got {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod idle_step_off_wire_tests {
+    use super::*;
+
+    #[test]
+    fn idle_step_off_requires_a_session_and_uses_its_own_capability() {
+        let value = serde_json::json!({"type":"disable_step_mode_if_idle","session_id":"s"});
+        let request = serde_json::from_value::<Request>(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), value);
+        assert!(serde_json::from_value::<Request>(
+            serde_json::json!({"type":"disable_step_mode_if_idle"})
+        )
+        .is_err());
+        assert!(FEATURES.contains(&IDLE_STEP_OFF_FEATURE));
+        assert_eq!(PROTOCOL_VERSION, 1);
+    }
+}
+
+#[cfg(test)]
+mod pending_attachment_inventory_wire_tests {
+    use super::*;
+    #[test]
+    fn pending_inventory_is_an_additive_advertised_request() {
+        let request = Request::ListPendingAttachments {
+            session_id: "s".into(),
+        };
+        let value = serde_json::to_value(&request).unwrap();
+        assert_eq!(
+            value,
+            serde_json::json!({"type":"list_pending_attachments","session_id":"s"})
+        );
+        assert!(
+            matches!(serde_json::from_value::<Request>(value).unwrap(),Request::ListPendingAttachments{session_id}if session_id=="s")
+        );
+        assert!(FEATURES.contains(&"pending_attachment_inventory_v1"));
+        assert_eq!(PROTOCOL_VERSION, 1);
+    }
+}
+
+#[cfg(test)]
+mod attachment_budget_tests {
+    use super::AttachmentLimits;
+
+    #[test]
+    fn limits_report_count_and_total_overages_with_one_message() {
+        let limits = AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 10,
+            max_file_bytes: 8,
+            inline_image_bytes: 4,
+        };
+        assert!(!limits.exceeds_budget(1, 5, 1, 5));
+        assert!(limits.exceeds_budget(2, 1, 1, 1));
+        assert!(limits.exceeds_budget(1, 6, 1, 5));
+        assert_eq!(
+            limits.budget_error(),
+            "attachment budget exceeded: a message may contain at most 2 attachments and 10 bytes total"
+        );
+        assert_eq!(
+            limits.image_reference_warning(),
+            "This image exceeds the 4-byte inline limit and will be sent as a reference, not inline."
+        );
+    }
+}
+
+#[cfg(test)]
+mod reviewed_attachment_send_tests {
+    use super::*;
+    #[test]
+    fn reviewed_send_is_an_explicit_additive_operation_with_required_expected_metadata_and_identity(
+    ) {
+        let value = serde_json::json!({"type":"send_reviewed_message","session_id":"s","content":"draft ไทย😀","mode":"send","expected_attachments":[],"client_msg_id":"one-action"});
+        let request: Request = serde_json::from_value(value.clone()).unwrap();
+        assert!(
+            matches!(&request, Request::SendReviewedMessage {expected_attachments, ..} if expected_attachments.is_empty())
+        );
+        assert_eq!(serde_json::to_value(&request).unwrap(), value);
+        for field in ["expected_attachments", "client_msg_id"] {
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Request>(missing).is_err());
+        }
+        assert!(FEATURES.contains(&"reviewed_attachment_send_v1"));
+        assert_eq!(PROTOCOL_VERSION, 1);
+    }
+    #[test]
+    fn exact_steer_requires_run_id_and_separate_optional_operations() {
+        let value = serde_json::json!({"type":"send_reviewed_steer","session_id":"s","run_id":"run-a","content":"exact","expected_attachments":[],"client_msg_id":"one"});
+        let request = serde_json::from_value::<Request>(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), value);
+        for field in ["run_id", "expected_attachments", "client_msg_id"] {
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Request>(missing).is_err());
+        }
+        let read = Request::ReadSteerReview {
+            session_id: "s".into(),
+        };
+        assert_eq!(
+            serde_json::to_value(read).unwrap(),
+            serde_json::json!({"type":"read_steer_review","session_id":"s"})
+        );
+        assert!(valid_reviewed_run_id("run-a"));
+        for invalid in ["", "a b", "a\n", "a\u{202e}", &"a".repeat(257)] {
+            assert!(!valid_reviewed_run_id(invalid));
+        }
+        assert!(FEATURES.contains(&REVIEWED_STEER_RUN_FEATURE));
+        assert_eq!(PROTOCOL_VERSION, 1);
+    }
+}
+
+#[cfg(test)]
+mod reviewed_reference_detach_tests {
+    use super::*;
+    #[test]
+    fn reviewed_reference_detach_is_additive_and_requires_position_inventory_and_identity() {
+        let value = serde_json::json!({"type":"detach_reviewed_reference","session_id":"s","expected_attachments":[],"index":0,"operation_id":"one"});
+        let request: Request = serde_json::from_value(value.clone()).unwrap();
+        assert_eq!(serde_json::to_value(request).unwrap(), value);
+        for field in ["expected_attachments", "index", "operation_id"] {
+            let mut missing = value.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Request>(missing).is_err());
+        }
+        assert!(FEATURES.contains(&"reviewed_reference_detach_v1"));
+        assert_eq!(PROTOCOL_VERSION, 1);
+    }
+}
+
+#[cfg(test)]
+mod session_selection_cas_tests {
+    use super::*;
+    #[test]
+    fn session_selection_cas_requires_explicit_complete_nullable_pairs() {
+        let value = serde_json::json!({"type":"compare_set_session_model","id":"s","expected":{"model":null,"reasoning_effort":null},"desired":{"model":"role:reviewer","reasoning_effort":"high"}});
+        assert_eq!(
+            serde_json::to_value(serde_json::from_value::<Request>(value.clone()).unwrap())
+                .unwrap(),
+            value
+        );
+        for side in ["expected", "desired"] {
+            for key in ["model", "reasoning_effort"] {
+                let mut bad = value.clone();
+                bad[side].as_object_mut().unwrap().remove(key);
+                assert!(serde_json::from_value::<Request>(bad).is_err());
+            }
+            let mut bad = value.clone();
+            bad[side]["extra"] = serde_json::json!(1);
+            assert!(serde_json::from_value::<Request>(bad).is_err());
+        }
+        for key in ["id", "expected", "desired"] {
+            let mut bad = value.clone();
+            bad.as_object_mut().unwrap().remove(key);
+            assert!(serde_json::from_value::<Request>(bad).is_err());
+        }
+        assert!(FEATURES.contains(&"session_model_compare_set_v1"));
+        assert_eq!(PROTOCOL_VERSION, 1);
+    }
+}
+
+#[cfg(test)]
+mod topic_v2_tests {
+    use super::*;
+    use serde_json::json;
+    #[test]
+    fn topic_v2_wire_contract() {
+        assert!(FEATURES.contains(&"topic_orchestration_v2"));
+        let proposal: TopicProposalRequest = serde_json::from_value(json!({
+            "source_session_id":"main","message_ids":["m"],"name":"Accounting","workspace":null
+        }))
+        .unwrap();
+        assert!(proposal.features.is_empty());
+        assert!(proposal.outline.is_empty());
+        assert!(proposal.workspace.is_none());
+        assert_eq!(
+            serde_json::to_value(HarnessKind::OpenCode).unwrap(),
+            "opencode"
+        );
+        assert_eq!(
+            serde_json::to_value(StepAccess::ReadOnly).unwrap(),
+            "read_only"
+        );
+        let cancel = Request::CancelTopic {
+            topic_id: "t".into(),
+        };
+        let wire = serde_json::to_value(cancel).unwrap();
+        assert_eq!(wire["type"], "cancel_topic");
+        let result = TopicMcpOperation::ReportResult {
+            status: TopicAttemptStatus::Succeeded,
+            summary: "Done".into(),
+            outputs: vec![TopicArtifact::Text {
+                title: "Report".into(),
+                content: "Balance".into(),
+            }],
+        };
+        let wire = serde_json::to_value(&result).unwrap();
+        assert_eq!(wire["operation"], "report_result");
+        assert_eq!(wire["status"], "succeeded");
+        assert_eq!(wire["outputs"][0]["kind"], "text");
+        assert_eq!(
+            serde_json::from_value::<TopicMcpOperation>(wire).unwrap(),
+            result
+        );
+        assert!(
+            serde_json::from_value::<TopicMcpOperation>(json!({"operation":"approve_topic"}))
+                .is_err()
+        );
+        assert!(serde_json::from_value::<TopicMcpOperation>(
+            json!({"operation":"ready_for_review","revision":"x","test_report":""})
+        )
+        .is_err());
+    }
+}
+
+#[cfg(test)]
+mod topic_interaction_wire_tests {
+    use super::*;
+    #[test]
+    fn topic_v2_acp_muse_and_user_permissions_wire() {
+        for (kind, name) in [(HarnessKind::Acp, "acp"), (HarnessKind::Muse, "muse")] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), name);
+            assert_eq!(
+                serde_json::from_value::<HarnessKind>(serde_json::json!(name)).unwrap(),
+                kind
+            );
+        }
+        for (kind, name) in [
+            (HarnessPermissionOptionKind::AllowOnce, "allow_once"),
+            (HarnessPermissionOptionKind::AllowAlways, "allow_always"),
+            (HarnessPermissionOptionKind::RejectOnce, "reject_once"),
+            (HarnessPermissionOptionKind::RejectAlways, "reject_always"),
+        ] {
+            assert_eq!(serde_json::to_value(kind).unwrap(), name);
+        }
+        let request = serde_json::from_value::<Request>(
+            serde_json::json!({"type":"harness_permission_decision","permission_id":"p","option_id":null}),
+        );
+        assert!(matches!(
+            request.unwrap(),
+            Request::HarnessPermissionDecision {
+                option_id: None,
+                ..
+            }
+        ));
+        assert!(serde_json::from_value::<TopicMcpOperation>(serde_json::json!({"operation":"harness_permission_decision","permission_id":"p","option_id":"allow"})).is_err());
+    }
+}
+
+#[cfg(test)]
+mod harness_permission_event_wire_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn permission_event() -> Event {
+        Event::HarnessPermissionRequested {
+            permission_id: "permission-1".into(),
+            session_id: "session-1".into(),
+            topic_id: "topic-1".into(),
+            attempt_id: "attempt-1".into(),
+            harness: HarnessKind::Claude,
+            acp_agent: None,
+            title: "Write file".into(),
+            kind: "write".into(),
+            raw_input: Some(json!({"path": "report.txt"})),
+            options: vec![HarnessPermissionOption {
+                option_id: "allow".into(),
+                name: "Allow once".into(),
+                kind: HarnessPermissionOptionKind::AllowOnce,
+            }],
+        }
+    }
+
+    fn assert_permission_event(event: Event, expected_kind: &str) {
+        let Event::HarnessPermissionRequested { kind, options, .. } = event else {
+            panic!("expected harness permission event")
+        };
+        assert_eq!(kind, expected_kind);
+        assert_eq!(options[0].kind, HarnessPermissionOptionKind::AllowOnce);
+    }
+
+    #[test]
+    fn server_message_permission_event_keeps_envelope_kind_unambiguous() {
+        let message = ServerMessage::Event(permission_event());
+        let wire = serde_json::to_string(&message).unwrap();
+        assert_eq!(wire.matches("\"kind\":\"event\"").count(), 1, "{wire}");
+        assert!(wire.contains("\"permission_kind\":\"write\""), "{wire}");
+        assert!(!wire.contains("\"kind\":\"write\""), "{wire}");
+
+        let value: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(value["kind"], "event");
+        assert_eq!(value["permission_kind"], "write");
+        assert_eq!(value["options"][0]["kind"], "allow_once");
+
+        let decoded: ServerMessage = serde_json::from_str(&wire).unwrap();
+        let ServerMessage::Event(event) = decoded else {
+            panic!("expected event message")
+        };
+        assert_permission_event(event, "write");
+    }
+
+    #[test]
+    fn pending_approval_event_replay_preserves_legacy_key_and_accepts_both_names() {
+        let events = vec![permission_event()];
+        let response = ServerMessage::Response {
+            id: 1,
+            ok: true,
+            result: Some(serde_json::to_value(&events).unwrap()),
+            error: None,
+        };
+        let wire = serde_json::to_string(&response).unwrap();
+        let value: serde_json::Value = serde_json::from_str(&wire).unwrap();
+        assert_eq!(value["kind"], "response");
+        assert_eq!(value["result"][0]["kind"], "write");
+        assert!(value["result"][0].get("permission_kind").is_none());
+        assert_eq!(value["result"][0]["options"][0]["kind"], "allow_once");
+        let decoded: ServerMessage = serde_json::from_str(&wire).unwrap();
+        let ServerMessage::Response {
+            result: Some(result),
+            ..
+        } = decoded
+        else {
+            panic!("expected response message")
+        };
+        let decoded: Vec<Event> = serde_json::from_value(result).unwrap();
+        assert_permission_event(decoded.into_iter().next().unwrap(), "write");
+
+        let legacy = json!([{
+            "type": "harness_permission_requested",
+            "permission_id": "permission-1",
+            "session_id": "session-1",
+            "topic_id": "topic-1",
+            "attempt_id": "attempt-1",
+            "harness": "claude",
+            "acp_agent": null,
+            "title": "Write file",
+            "kind": "write",
+            "raw_input": {"path": "report.txt"},
+            "options": [{
+                "option_id": "allow",
+                "name": "Allow once",
+                "kind": "allow_once"
+            }]
+        }]);
+        let decoded: Vec<Event> = serde_json::from_value(legacy).unwrap();
+        assert_permission_event(decoded.into_iter().next().unwrap(), "write");
+
+        let mut permission_kind_nested = serde_json::to_value(vec![permission_event()]).unwrap();
+        let object = permission_kind_nested[0].as_object_mut().unwrap();
+        let kind = object.remove("kind").unwrap();
+        object.insert("permission_kind".into(), kind);
+        let decoded: Vec<Event> = serde_json::from_value(permission_kind_nested).unwrap();
+        assert_permission_event(decoded.into_iter().next().unwrap(), "write");
     }
 }

@@ -7,7 +7,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ProviderCfg;
@@ -17,7 +17,7 @@ use crate::Paths;
 /// bootstrap prompt and the optimiser so they never drift apart.
 macro_rules! host_api_doc {
     () => {
-        "Tool code is plain JavaScript defining `function run(input) { ... }` (or `async function run`) returning the output value. On failure, throw an Error: a returned {error: ...} is counted as a failure unless output_schema declares an error property, and swallowing errors hides broken Tools from measurement. Host API (declare the required Capabilities for privileged effects; data options take encoding \"utf8\" (default) or \"base64\" for binary): fetch(url, {method, headers, body, bodyEncoding, encoding}) -> {status, ok, url, headers, body, text(), json()} (scope is checked on every redirect and configured connection and total deadlines apply); fetchChunks(url, opts, size, cb) streams the body in chunks and returns status; fs.read(path, {encoding}), fs.write(path, data, {encoding}), fs.append(path, data, {encoding}), fs.exists(path), fs.stat(path) -> {type, size, modified_ms, readonly?} or null, fs.list(dir, {details}) -> names or [{name, type, size}], fs.mkdir(path), fs.remove(path, {recursive}), fs.rename(from, to), fs.readChunks(path, size, cb, {encoding}), fs.readLines(path, cb); env.get(key); process.run(cmd, argsArray, {cwd, env, stdin, stdinEncoding, encoding, timeout_ms}) -> {code, signal, stdout, stderr, timed_out, killed, truncated} (no shell; optional timeout kills its group; timeoutMs is an alias); process.spawn(cmd, argsArray, opts) takes the same options and returns a handle: read(size) -> {stream, data, eof} with stdout/stderr distinguishable, wait()/kill() -> {code, signal, timed_out, killed, truncated}, close(). Read chunks and emit them while work runs; wait discards unread output (truncated: true). Always wait or close in finally; handles cannot outlive this Invocation; tools.call(name, input) -> Promise of the Tool's output (always await it; several in Promise.all run in parallel, and a Tool that returns with a call still pending fails); clipboard.read(), clipboard.write(text); notify(title, body) or notifications.send(title, body) with the notify Capability; harness.read() (providers, roles, MCP servers, skills, settings; never keys) and harness.call(op, args, reason) for mcp.add/remove, skills.add/remove/enable, models.set, providers.upsert/remove (no keys; upsert takes base_url or a preset: openai, anthropic, openrouter, gemini, groq, ollama, lmstudio), roles.upsert/delete, config.set: each change is shown to the user with your reason and needs their approval; store.get(key, {ns}), store.set(key, jsonValue, {ns}), store.delete(key, {ns}), store.list(prefix, {ns}) persist small state between Invocations (\"store\" = this Tool's own, \"store:<ns>\" = a shared namespace; 64 KB per value); llm.complete(prompt, {system, model, role, schema}) -> text without schema, or a parsed JSON value validated against schema; agents.run(task, {system, model, role}) -> text (in both calls a nonempty role takes precedence over model and selects a configured Role's provider and model); Unprivileged helpers include requireModule(name) / modules.load(name), modules.list(); emit(chunk) streams large output to an artifact; progress(fraction, label) shows how far long work has got (fraction 0..1 or null); console.log/info/warn/error, sleep(ms), setTimeout/clearTimeout/setInterval/clearInterval (real timers; run() may await them), cryptoRandom(), randomBytes(n) -> base64 of exactly n bytes. sleep(ms) and randomBytes(n) require finite non-negative safe-integer numbers; invalid inputs and requests above tools.max_sleep_secs/tools.max_random_bytes throw instead of coercing or clamping. QuickJS provides standard JavaScript built-ins such as JSON. Write other helpers such as URL parsing, hashing and format conversion in JavaScript modules."
+        "Tool code is plain JavaScript defining `function run(input) { ... }` (or `async function run`) returning the output value. On failure, throw an Error: a returned {error: ...} is counted as a failure unless output_schema declares an error property, and swallowing errors hides broken Tools from measurement. Host API (declare the required Capabilities for privileged effects; data options take encoding \"utf8\" (default) or \"base64\" for binary): fetch(url, {method, headers, body, bodyEncoding, encoding}) -> {status, ok, url, headers, body, text(), json()} (scope is checked on every redirect and configured connection and total deadlines apply); fetchChunks(url, opts, size, cb) streams the body in chunks and returns status; fs.read(path, {encoding}), fs.write(path, data, {encoding}), fs.append(path, data, {encoding}), fs.exists(path), fs.stat(path) -> {type, size, modified_ms, readonly?} or null, fs.list(dir, {details}) -> names or [{name, type, size}], fs.mkdir(path), fs.remove(path, {recursive}), fs.rename(from, to), fs.readChunks(path, size, cb, {encoding}), fs.readLines(path, cb); env.get(key); process.run(cmd, argsArray, {cwd, env, stdin, stdinEncoding, encoding, timeout_ms}) -> {code, signal, stdout, stderr, timed_out, killed, truncated, stdout_cap_truncated, stderr_cap_truncated} (no shell; optional timeout kills its group; timeoutMs is an alias; the cap flags report only per-stream capture loss); process.spawn(cmd, argsArray, opts) takes the same options and returns a handle: read(size) -> {stream, data, eof} with stdout/stderr distinguishable, wait()/kill() -> {code, signal, timed_out, killed, truncated}, close(). Read chunks and emit them while work runs; wait discards unread output (truncated: true). Always wait or close in finally; handles cannot outlive this Invocation; tools.call(name, input) -> Promise of the Tool's output (always await it; several in Promise.all run in parallel, and a Tool that returns with a call still pending fails); clipboard.read(), clipboard.write(text); notify(title, body) or notifications.send(title, body) with the notify Capability; harness.read() (providers, roles, MCP servers, skills, settings; never keys) and harness.call(op, args, reason) for mcp.add/remove, skills.add/remove/enable, models.set, providers.upsert/remove (no keys; upsert takes base_url or a preset: openai, anthropic, openrouter, gemini, groq, ollama, lmstudio), roles.upsert/delete, config.set: each change is shown to the user with your reason and needs their approval; store.get(key, {ns}), store.set(key, jsonValue, {ns}), store.delete(key, {ns}), store.list(prefix, {ns}) persist small state between Invocations (\"store\" = this Tool's own, \"store:<ns>\" = a shared namespace; 64 KB per value); llm.complete(prompt, {system, model, role, schema}) -> text without schema, or a parsed JSON value validated against schema; agents.run(task, {system, model, role}) -> text (in both calls a nonempty role takes precedence over model and selects a configured Role's provider and model); Unprivileged helpers include requireModule(name) / modules.load(name), modules.list(); emit(chunk) streams large output to an artifact; progress(fraction, label) shows how far long work has got (fraction 0..1 or null); console.log/info/warn/error, sleep(ms), setTimeout/clearTimeout/setInterval/clearInterval (real timers; run() may await them), cryptoRandom(), randomBytes(n) -> base64 of exactly n bytes. sleep(ms) and randomBytes(n) require finite non-negative safe-integer numbers; invalid inputs and requests above tools.max_sleep_secs/tools.max_random_bytes throw instead of coercing or clamping. QuickJS provides standard JavaScript built-ins such as JSON. Write other helpers such as URL parsing, hashing and format conversion in JavaScript modules."
     };
 }
 pub(crate) use host_api_doc;
@@ -106,6 +106,53 @@ excerpt. Use these sections, leaving out any that would be empty:\n\
 ## Open — what is unfinished, pending or was asked and not yet answered.\n\
 Keep it under about 600 words. Output only the summary.";
 
+pub(crate) fn summarize_prompt(max_output_tokens: Option<u64>) -> String {
+    match max_output_tokens {
+        Some(limit) => format!(
+            "{SUMMARIZE_PROMPT}\nKeep the summary under {limit} output tokens, preserving the important details without reaching the limit."
+        ),
+        None => SUMMARIZE_PROMPT.to_string(),
+    }
+}
+
+fn summary_output_limit_parameter(cfg: &ProviderCfg, model: &str) -> &'static str {
+    if cfg.anthropic() {
+        "max_tokens"
+    } else if cfg.responses() {
+        "max_output_tokens"
+    } else {
+        let resolved = cfg.resolve_alias(model).to_ascii_lowercase();
+        let family = resolved.rsplit('/').next().unwrap_or(&resolved);
+        if ["gpt-5", "o1", "o3", "o4"]
+            .iter()
+            .any(|prefix| model_family(family, prefix))
+        {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        }
+    }
+}
+
+fn cap_summary_extra_body(cfg: &mut ProviderCfg, model: &str, limit: u64) {
+    let parameter = summary_output_limit_parameter(cfg, model);
+    if parameter == "max_completion_tokens" {
+        cfg.extra_body.remove("max_tokens");
+    }
+    let fields: &[&str] = if cfg.responses() {
+        &["max_output_tokens"]
+    } else if cfg.anthropic() || parameter == "max_completion_tokens" {
+        &[parameter]
+    } else {
+        &["max_tokens", "max_completion_tokens"]
+    };
+    for field in fields {
+        if let Some(value) = cfg.extra_body.get_mut(*field) {
+            *value = json!(value.as_u64().unwrap_or(limit).min(limit));
+        }
+    }
+}
+
 fn url(base: &str, path: &str) -> String {
     format!("{}/{path}", base.trim_end_matches('/'))
 }
@@ -149,6 +196,9 @@ pub fn rate_limits() -> HashMap<String, Value> {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize, PartialEq)]
 pub struct ModelTest {
     pub model: String,
+    /// Model reported by the provider when it differs from the test target.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub served_model: Option<String>,
     pub ok: bool,
     /// A temporary transport/rate/server/deadline failure, eligible for a
     /// bounded background retry when the user already opted into auto tests.
@@ -289,6 +339,7 @@ pub struct Provider {
     native_sources: Option<Arc<FrozenAttachments>>,
     native_projection: Option<Arc<NativeProjection>>,
     request_policy: Option<RequestPolicy>,
+    request_dispatch_hook: Option<RequestDispatchHook>,
     probe_policy: Option<crate::probe_policy::ProbePolicy>,
     structured_output: Option<Arc<StructuredCall>>,
     http: reqwest::Client,
@@ -325,6 +376,7 @@ pub(crate) struct UsageAccountingFailure;
 /// Lifetime lease acquired before a model request and dropped after accounting.
 pub type RequestLease = Box<dyn std::any::Any + Send>;
 pub(crate) type RequestPolicy = Arc<dyn Fn(&Value) -> Result<()> + Send + Sync>;
+pub(crate) type RequestDispatchHook = Arc<dyn Fn() -> Result<()> + Send + Sync>;
 pub type RequestHook = Arc<
     dyn Fn() -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<RequestLease>> + Send>>
         + Send
@@ -337,6 +389,8 @@ pub struct CompletionResult {
     pub usage: Option<Usage>,
     pub output_limited: bool,
     pub model_used: String,
+    pub accounting_model: String,
+    pub used_fallback: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -899,14 +953,26 @@ impl ChatTerminal {
     }
 }
 
+fn response_served_model(value: &Value) -> Option<&str> {
+    value
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|model| !model.trim().is_empty())
+}
+
 async fn completed_json(
     resp: reqwest::Response,
-    permit: BreakerPermit,
+    mut permit: BreakerPermit,
     context: &'static str,
 ) -> Result<Value> {
     match resp.json::<Value>().await {
         Ok(value) => {
             permit.success();
+            if let (Some(model), Some(accounting)) =
+                (response_served_model(&value), permit.accounting.as_mut())
+            {
+                accounting.model = model.to_string();
+            }
             if value.get("error").is_none_or(Value::is_null) && value["status"] != "failed" {
                 if let Some(routing) = permit.accounting.as_ref().and_then(|a| a.routing.as_ref()) {
                     routing.returned();
@@ -927,13 +993,18 @@ async fn completed_json(
     }
 }
 
-/// A provider request is about to be retried after `wait`.
+/// A provider attempt failed and will be retried after `wait`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RetryNotice {
     /// Short reason: "rate limited", "server error 503", "connection
     /// failed", "stream dropped".
     pub reason: String,
+    /// Model whose failed attempt triggered the wait. Failover may select a
+    /// different model for the next logical request.
+    pub model: String,
     pub wait: Duration,
+    /// Absolute retry deadline in Unix milliseconds.
+    pub retry_at_ms: u64,
     /// 1-based number of the retry about to be made.
     pub attempt: usize,
     pub max_attempts: usize,
@@ -965,6 +1036,7 @@ pub struct ChatResult {
     pub dropped_reasoning_effort: bool,
     /// Model that actually served the request (failover routing).
     pub model_used: String,
+    pub used_fallback: bool,
     /// Output stopped at the token limit (`finish_reason: "length"`): the
     /// answer or the tool-call arguments are cut off.
     pub truncated: bool,
@@ -1278,8 +1350,14 @@ fn apply_extra_body(body: &mut Value, cfg: &ProviderCfg, model: &str) {
             }
         }
     }
-    let ollama = crate::presets::for_url(&cfg.base_url).is_some_and(|p| p.id == "ollama");
-    if ollama && !cfg.anthropic() && obj["options"].get("num_ctx").is_none() {
+    let ollama = crate::presets::for_provider(cfg).is_some_and(|p| p.id == "ollama");
+    if ollama
+        && !cfg.anthropic()
+        && obj
+            .get("options")
+            .and_then(|options| options.get("num_ctx"))
+            .is_none()
+    {
         let options = obj.entry("options").or_insert_with(|| json!({}));
         if let Some(o) = options.as_object_mut() {
             o.insert("num_ctx".into(), json!(cfg.context_for(model)));
@@ -1572,6 +1650,7 @@ impl Provider {
             native_sources: None,
             native_projection: None,
             request_policy: None,
+            request_dispatch_hook: None,
             probe_policy: None,
             structured_output: None,
             cache_key: None,
@@ -1599,6 +1678,8 @@ impl Provider {
                 client.proxy(reqwest::Proxy::all(self.cfg.proxy.trim()).context("provider.proxy")?);
         }
         scoped.http = client.build()?;
+        // Streaming and prompt probes share the ordinary dispatch path.
+        // All physical sends in this scope stay on the requested model.
         scoped.cfg.fallback_models.clear();
         let prior = scoped.on_usage.clone();
         let observed = policy.clone();
@@ -1629,6 +1710,7 @@ impl Provider {
             native_sources: None,
             native_projection: None,
             request_policy: None,
+            request_dispatch_hook: None,
             probe_policy: None,
             structured_output: None,
             cache_key: None,
@@ -1688,6 +1770,7 @@ impl Provider {
             native_sources: None,
             native_projection: None,
             request_policy: None,
+            request_dispatch_hook: None,
             probe_policy: None,
             structured_output: None,
             credential_paths: Some(paths),
@@ -1839,6 +1922,11 @@ impl Provider {
         self.request_policy = Some(policy);
         self
     }
+
+    pub(crate) fn with_request_dispatch_hook(mut self, hook: RequestDispatchHook) -> Self {
+        self.request_dispatch_hook = Some(hook);
+        self
+    }
     fn completion_dispatch(&self, options: &CompletionOptions) -> Self {
         let mut scoped = self.clone();
         scoped.structured_output = options.output_schema().map(|_| {
@@ -1849,7 +1937,10 @@ impl Provider {
         });
         scoped
     }
-    fn completion_messages(messages: &[Value], options: &CompletionOptions) -> Vec<Value> {
+    pub(crate) fn completion_messages(
+        messages: &[Value],
+        options: &CompletionOptions,
+    ) -> Vec<Value> {
         if let Some(schema) = options.output_schema() {
             let mut messages = messages.to_vec();
             // Fixed harness instruction has authority; arbitrary schema strings
@@ -1986,8 +2077,29 @@ impl Provider {
         scoped.cfg.routing_models = resolve(&self.cfg.routing_models);
         scoped.cfg.routing_fast_models = resolve(&self.cfg.routing_fast_models);
         scoped.cfg.routing_strong_models = resolve(&self.cfg.routing_strong_models);
+        canonicalize_alias_settings(&self.cfg, &mut scoped.cfg.model_context_tokens);
+        canonicalize_alias_settings(&self.cfg, &mut *scoped.cfg.model_meta);
+        canonicalize_alias_settings(&self.cfg, &mut scoped.cfg.model_audio_input);
+        canonicalize_alias_settings(&self.cfg, &mut scoped.cfg.model_pdf_input);
+        canonicalize_alias_settings(&self.cfg, &mut scoped.cfg.prices);
         scoped.cfg.model = model.to_string();
         scoped.cfg.aliases.clear();
+        scoped
+    }
+
+    pub(crate) fn without_fallback_models(&self) -> Self {
+        let mut scoped = self.clone();
+        scoped.cfg.fallback_models.clear();
+        scoped
+    }
+
+    pub(crate) fn without_fallback_model(&self, model: &str) -> Self {
+        let excluded = self.cfg.resolve_alias(model);
+        let mut scoped = self.clone();
+        scoped
+            .cfg
+            .fallback_models
+            .retain(|fallback| self.cfg.resolve_alias(fallback) != excluded);
         scoped
     }
 
@@ -2108,12 +2220,25 @@ impl Provider {
     }
 
     /// Tell the hook, then wait before retry `attempt` (0-based).
-    async fn retry_wait(&self, attempt: usize, server_wait: Option<Duration>, reason: String) {
+    async fn retry_wait(
+        &self,
+        attempt: usize,
+        model: &str,
+        server_wait: Option<Duration>,
+        reason: String,
+    ) {
         let wait = self.backoff(attempt, server_wait);
         if let Some(hook) = &self.on_retry {
+            let retry_at_ms = SystemTime::now()
+                .checked_add(wait)
+                .and_then(|deadline| deadline.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+                .unwrap_or(u64::MAX);
             hook(RetryNotice {
                 reason,
+                model: model.to_string(),
                 wait,
+                retry_at_ms,
                 attempt: attempt + 1,
                 max_attempts: self.cfg.max_retries,
             });
@@ -2144,9 +2269,14 @@ impl Provider {
         model: &str,
         policy: crate::probe_policy::ProbePolicy,
     ) -> ModelTest {
+        let model = self.cfg.resolve_alias(model);
+        policy.verify_model(&model, &self.cfg.base_url);
         let started = std::time::Instant::now();
         let outcome = match self.scoped_probe(policy.clone()) {
-            Ok(scoped) => policy.run(scoped.test_model_inner(model)).await,
+            Ok(scoped) => {
+                let dispatch = scoped.resolved_dispatch(&model);
+                policy.run(dispatch.test_model_inner(&model, &policy)).await
+            }
             Err(error) => Err(error),
         };
         let mut result = outcome.unwrap_or_else(|error| ModelTest {
@@ -2160,10 +2290,33 @@ impl Provider {
         result.transient =
             model_test_failure_is_transient(&result, usage["deadline_exceeded"] == true);
         result.probe_usage = Some(usage);
+        if let Some(served) = policy.model_mismatch() {
+            result.ok = false;
+            result.transient = false;
+            result.first_token_ms = None;
+            result.streaming = false;
+            result.reasoning = false;
+            result.tool_calling = false;
+            result.prompt_fallback = false;
+            result.error = Some(format!(
+                "provider served model '{served}' during the test for '{model}'"
+            ));
+            result.served_model = Some(served);
+        }
         result
     }
 
-    async fn test_model_inner(&self, model: &str) -> ModelTest {
+    fn observe_probe_model(&self, response: &Value) {
+        if let Some(policy) = &self.probe_policy {
+            policy.observe_model(response);
+        }
+    }
+
+    async fn test_model_inner(
+        &self,
+        model: &str,
+        policy: &crate::probe_policy::ProbePolicy,
+    ) -> ModelTest {
         let mut t = ModelTest {
             model: model.to_string(),
             tested_at: chrono::Utc::now().to_rfc3339(),
@@ -2195,6 +2348,9 @@ impl Provider {
             t.error = Some(format!("{e:#}"));
             return t;
         }
+        if policy.model_mismatch().is_some() {
+            return t;
+        }
         t.first_token_ms = first;
         t.total_ms = Some(started.elapsed().as_millis() as u64);
         t.streaming = deltas > 1;
@@ -2213,6 +2369,9 @@ impl Provider {
             }
             r => r,
         };
+        if policy.model_mismatch().is_some() {
+            return t;
+        }
         match native {
             Ok(true) => t.tool_calling = true,
             other => {
@@ -2252,10 +2411,26 @@ impl Provider {
     /// `GET /models`; on the Messages API every page of it
     /// (`has_more` / `after_id`), joined into one `data` list.
     async fn models_body(&self) -> Result<Value> {
+        Ok(self.models_body_with_completeness().await?.0)
+    }
+
+    /// The picker can display any result. The daily check requires an
+    /// authoritative listing before a missing entry is evidence.
+    pub(crate) async fn models_for_health_check(&self) -> Result<Option<Vec<String>>> {
+        let (body, complete) = self.models_body_with_completeness().await?;
+        let mut models = parse_models(&body);
+        models.retain(|model| !model.trim().is_empty());
+        let listed = body["data"].as_array().map_or(0, Vec::len);
+        Ok((complete && !models.is_empty() && models.len() == listed).then_some(models))
+    }
+
+    async fn models_body_with_completeness(&self) -> Result<(Value, bool)> {
         const MAX_PAGES: usize = 20;
         let mut auth = AuthRecovery::default();
         let mut all: Option<Value> = None;
         let mut after: Option<String> = None;
+        let mut complete = false;
+        let mut total = 0;
         for _ in 0..MAX_PAGES {
             let (resp, credential) = self
                 .send_authenticated(
@@ -2281,9 +2456,21 @@ impl Provider {
                     auth.detail()
                 ));
             }
+            let link_continues = resp
+                .headers()
+                .get_all(reqwest::header::LINK)
+                .iter()
+                .any(|header| header.to_str().is_ok_and(model_listing_link_continues));
             let page: Value = resp.json().await.context("parse /models")?;
             let more = self.cfg.anthropic() && page["has_more"] == true;
-            after = page["last_id"].as_str().map(str::to_string);
+            let next = page["last_id"].as_str().filter(|id| !id.is_empty());
+            let next_changed = next != after.as_deref();
+            let can_continue = more && next.is_some() && next_changed;
+            if can_continue {
+                after = next.map(str::to_owned);
+            }
+            total = total.max(model_listing_total(&page));
+            complete = !link_continues && !model_listing_continues(&page);
             match &mut all {
                 None => all = Some(page),
                 Some(a) => {
@@ -2293,7 +2480,7 @@ impl Provider {
                     }
                 }
             }
-            if !more || after.is_none() {
+            if !can_continue {
                 break;
             }
         }
@@ -2305,7 +2492,8 @@ impl Provider {
                 .flatten()
                 .filter_map(|m| Some((m["id"].as_str()?.to_string(), m["max_tokens"].as_u64()?))),
         );
-        Ok(body)
+        let complete = complete && (total == 0 || parse_models(&body).len() as u64 >= total);
+        Ok((body, complete))
     }
 
     /// Prices the endpoint's `/models` listing gives (OpenRouter's
@@ -2313,6 +2501,14 @@ impl Provider {
     pub async fn list_model_prices(&self) -> Result<HashMap<String, crate::config::ModelPrice>> {
         let body = self.models_body().await?;
         Ok(parse_model_prices(&body, &chrono::Utc::now().to_rfc3339()))
+    }
+
+    pub async fn list_models_with_prices(
+        &self,
+    ) -> Result<(Vec<String>, HashMap<String, crate::config::ModelPrice>)> {
+        let body = self.models_body().await?;
+        let prices = parse_model_prices(&body, &chrono::Utc::now().to_rfc3339());
+        Ok((parse_models(&body), prices))
     }
 
     pub async fn list_models_with_windows(&self) -> Result<(Vec<String>, HashMap<String, u32>)> {
@@ -2335,8 +2531,7 @@ impl Provider {
     /// a vision model on Chat Completions; otherwise only the reference
     /// line in the text remains. The marker never reaches the endpoint.
     pub fn sends_images(&self, model: &str) -> bool {
-        (!self.cfg.prompt_tools() || self.cfg.anthropic())
-            && self.cfg.vision.unwrap_or_else(|| is_vision_model(model))
+        model_sends_images(&self.cfg, model)
     }
 
     pub fn prepare_attachments(&self, messages: &[Value], model: &str) -> Vec<Value> {
@@ -2592,7 +2787,8 @@ impl Provider {
     ) {
         if matches!(
             error,
-            StructuredOutputError::InvalidJson { .. } | StructuredOutputError::SchemaViolation
+            StructuredOutputError::InvalidJson { .. }
+                | StructuredOutputError::SchemaViolation { .. }
         ) {
             if let Some(routing) = routing {
                 routing.claim_contract(crate::routing_observation::Identity::new(
@@ -2653,14 +2849,30 @@ impl Provider {
         model: &str,
         effort: Option<&str>,
     ) -> Result<(CompletionResult, Option<StructuredOutputError>)> {
+        self.complete_with_usage_inner_with_output_limit(messages, model, effort, None)
+            .await
+    }
+
+    async fn complete_with_usage_inner_with_output_limit(
+        &self,
+        messages: &[Value],
+        model: &str,
+        effort: Option<&str>,
+        max_output_tokens: Option<u64>,
+    ) -> Result<(CompletionResult, Option<StructuredOutputError>)> {
         let dispatch = self.native_dispatch(messages, model);
-        let (v, served, unknown_cost) = if self.cfg.anthropic() {
+        let (v, served, used_fallback, unknown_cost) = if self.cfg.anthropic() {
             let mut body = crate::anthropic::body(model, messages, &[], false, effort, false);
-            let (resp, _, served, permit) = dispatch.post_provider(&mut body, None, true).await?;
+            if let Some(limit) = max_output_tokens {
+                body["max_tokens"] = json!(limit);
+            }
+            let (resp, _, served, used_fallback, permit) =
+                dispatch.post_provider(&mut body, None, true).await?;
             let unknown = permit.accounting.as_ref().is_some_and(|a| a.unknown_cost);
             (
                 completed_json(resp, permit, "parse Messages response").await?,
                 served,
+                used_fallback,
                 unknown,
             )
         } else {
@@ -2669,8 +2881,13 @@ impl Provider {
             } else {
                 json!({"model": model, "messages": messages, "stream": false})
             };
+            if let Some(limit) = max_output_tokens {
+                body[summary_output_limit_parameter(&self.cfg, model)] = json!(limit);
+            }
             dispatch.post_chat_served(&mut body, effort).await?
         };
+        let accounting_model = response_served_model(&v).unwrap_or(&served).to_string();
+        self.observe_probe_model(&v);
         let mut usage = Usage::parse(&v["usage"]);
         if let Some(usage) = &mut usage {
             usage.cost_unknown = unknown_cost && usage.cost.is_none();
@@ -2730,6 +2947,8 @@ impl Provider {
                 usage,
                 output_limited,
                 model_used: served,
+                accounting_model,
+                used_fallback,
             },
             terminal,
         ))
@@ -2743,12 +2962,14 @@ impl Provider {
         &self,
         body: &mut Value,
         effort: Option<&str>,
-    ) -> Result<(Value, String, bool)> {
-        let (resp, _, served, permit) = self.post_provider(body, effort, true).await?;
+    ) -> Result<(Value, String, bool, bool)> {
+        let (resp, _, served, used_fallback, permit) =
+            self.post_provider(body, effort, true).await?;
         let unknown = permit.accounting.as_ref().is_some_and(|a| a.unknown_cost);
         Ok((
             completed_json(resp, permit, "parse chat completion").await?,
             served,
+            used_fallback,
             unknown,
         ))
     }
@@ -2758,7 +2979,7 @@ impl Provider {
         body: &mut Value,
         effort: Option<&str>,
         allow_failover: bool,
-    ) -> Result<(reqwest::Response, Recovered, String, BreakerPermit)> {
+    ) -> Result<(reqwest::Response, Recovered, String, bool, BreakerPermit)> {
         self.post_provider_with_auth(body, effort, allow_failover, &mut AuthRecovery::default())
             .await
     }
@@ -2769,7 +2990,7 @@ impl Provider {
         effort: Option<&str>,
         allow_failover: bool,
         auth: &mut AuthRecovery,
-    ) -> Result<(reqwest::Response, Recovered, String, BreakerPermit)> {
+    ) -> Result<(reqwest::Response, Recovered, String, bool, BreakerPermit)> {
         let endpoint = if self.cfg.anthropic() {
             "messages"
         } else if self.cfg.responses() {
@@ -2777,9 +2998,10 @@ impl Provider {
         } else {
             "chat/completions"
         };
+        let original_model = body["model"].clone();
         let requested = self
             .cfg
-            .resolve_alias(body["model"].as_str().unwrap_or_default());
+            .resolve_alias(original_model.as_str().unwrap_or_default());
         let mut models = vec![requested.clone()];
         if allow_failover {
             for m in &self.cfg.fallback_models {
@@ -2792,7 +3014,7 @@ impl Provider {
         let mut recovered = Recovered::default();
         let mut applied_fixes = Vec::new();
         let mut last_err = String::new();
-        for model in &models {
+        for (fallback_attempt, model) in models.iter().enumerate() {
             let credential = self
                 .credential()
                 .await
@@ -2881,6 +3103,9 @@ impl Provider {
                 if let Some(policy) = &self.probe_policy {
                     policy.before_send()?;
                 }
+                if let Some(hook) = &self.request_dispatch_hook {
+                    hook()?;
+                }
                 if let Some(projection) = &self.native_projection {
                     projection.sent_payloads.locked().observe(&b);
                 }
@@ -2911,7 +3136,13 @@ impl Provider {
                             if let Some(hook) = &self.on_input {
                                 hook(&b);
                             }
-                            return Ok((resp, recovered, model.clone(), permit));
+                            return Ok((
+                                resp,
+                                recovered,
+                                model.clone(),
+                                fallback_attempt > 0,
+                                permit,
+                            ));
                         }
                         server_wait = retry_after(resp.headers());
                         let raw_body = resp.text().await;
@@ -3016,6 +3247,7 @@ impl Provider {
                             };
                             if let Some(fix) = fix.filter(|f| !applied_fixes.contains(f)) {
                                 *body = repaired;
+                                body["model"] = original_model.clone();
                                 if let Some(projection) = &self.native_projection {
                                     projection.repairs.locked().remember(fix, body);
                                 }
@@ -3035,6 +3267,7 @@ impl Provider {
                                 let mut repairs = projection.repairs.locked();
                                 if let Some(note) = repairs.reject_native(&b, &lower) {
                                     *body = b;
+                                    body["model"] = original_model.clone();
                                     repairs.apply(body);
                                     recovered.notes.push(note.into());
                                     continue;
@@ -3098,7 +3331,7 @@ impl Provider {
                     break 'attempts;
                 }
                 if attempt < self.cfg.max_retries {
-                    self.retry_wait(attempt, server_wait, reason).await;
+                    self.retry_wait(attempt, model, server_wait, reason).await;
                 }
                 attempt += 1;
             }
@@ -3183,7 +3416,7 @@ impl Provider {
                 return Err(StructuredOutputError::RefusedResponse.into());
             }
             if !result.tool_calls.is_empty() {
-                let error = StructuredOutputError::SchemaViolation;
+                let error = StructuredOutputError::SchemaViolation { summary: None };
                 self.note_output_contract(routing.as_ref(), &result.model_used, &error);
                 return Err(error.into());
             }
@@ -3291,9 +3524,11 @@ impl Provider {
             }
             b
         };
+        let requested_model = body["model"].clone();
         let mut attempt = 0;
         let mut auth = AuthRecovery::default();
-        let (state, recovered, model_used) = 'request: loop {
+        let (state, recovered, model_used, used_fallback) = 'request: loop {
+            body["model"] = requested_model.clone();
             // All stream assembly belongs to this attempt. Every retry path
             // drops it, including flags/finish reasons from a discarded stream.
             let StreamAttempt {
@@ -3310,7 +3545,7 @@ impl Provider {
             let mut response_terminal = false;
             // Waiting for the response headers is cancellable too (a slow or
             // stuck endpoint must not outlive an interrupt).
-            let (resp, recovered, model_used, permit) = tokio::select! {
+            let (resp, recovered, model_used, used_fallback, permit) = tokio::select! {
                 _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
                 r = dispatch.post_provider_with_auth(&mut body, effort, true, &mut auth) => r?,
             };
@@ -3357,7 +3592,7 @@ impl Provider {
                                 }
                                 tokio::select! {
                                     _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                                    _ = self.retry_wait(attempt, None, "stream dropped".into()) => {}
+                                    _ = self.retry_wait(attempt, &model_used, None, "stream dropped".into()) => {}
                                 }
                                 attempt += 1;
                                 continue 'request;
@@ -3378,36 +3613,16 @@ impl Provider {
                         while let Some(pos) = buf.iter().position(|b| *b == b'\n') {
                             let raw: Vec<u8> = buf.drain(..=pos).collect();
                             let line = String::from_utf8_lossy(&raw);
-                            let line = line.trim();
-                            if line.is_empty() {
-                                // End of an event: a split field that never
-                                // became JSON is dropped, and said so.
-                                if !pending.is_empty() {
-                                    tracing::warn!("dropped an SSE event that is not JSON ({} bytes)", pending.len());
-                                    pending.clear();
-                                }
-                                continue;
-                            }
-                            if let Some(data) = line.strip_prefix("data:") {
-                                let data = data.trim();
-                                if data == "[DONE]" {if !self.cfg.responses(){chat_terminal.done=true;}continue;}
-                                // Several `data:` lines make one field (SSE): a
-                                // line that isn't JSON alone waits for the next.
-                                let joined = if pending.is_empty() {
-                                    data.to_string()
-                                } else {
-                                    format!("{pending}\n{data}")
-                                };
-                                let parsed = serde_json::from_str::<Value>(&joined);
-                                if parsed.is_err() {
-                                    if joined.len() > MAX_SSE_LINE {
-                                        return Err(anyhow!("provider stream event over {} MB", MAX_SSE_LINE / (1024 * 1024)));
+                            match parse_sse_data_line(&mut pending, &line)? {
+                                SseDataLine::Ignore => continue,
+                                SseDataLine::Done => {
+                                    if !self.cfg.responses() {
+                                        chat_terminal.done = true;
                                     }
-                                    pending = joined;
                                     continue;
                                 }
-                                pending.clear();
-                                if let Ok(v) = parsed {
+                                SseDataLine::Json(v) => {
+                                    self.observe_probe_model(&v);
                                     // Error/incomplete events can carry usage too. Observe
                                     // before branches that retry or return, not just success.
                                     usage = Usage::parse(&v["usage"])
@@ -3462,7 +3677,7 @@ impl Provider {
                                         if retryable && nothing_streamed && attempt < self.cfg.max_retries {
                                             tokio::select! {
                                                 _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                                                _ = self.retry_wait(attempt, None, "provider error".into()) => {}
+                                                _ = self.retry_wait(attempt, &model_used, None, "provider error".into()) => {}
                                             }
                                             attempt += 1;
                                             continue 'request;
@@ -3646,6 +3861,7 @@ impl Provider {
                 },
                 recovered,
                 model_used,
+                used_fallback,
             );
         };
         let StreamAttempt {
@@ -3689,6 +3905,7 @@ impl Provider {
             thinking_blocks: Vec::new(),
             dropped_reasoning_effort: recovered.dropped_effort,
             model_used,
+            used_fallback,
             truncated,
             usage,
             // Chat / Responses: a filter or refusal stop is said (#615);
@@ -3716,13 +3933,15 @@ impl Provider {
         let dispatch = self.native_dispatch(messages, model);
         let cache = self.cfg.cache_breakpoints(model);
         let mut body = crate::anthropic::body(model, messages, tools, cache, effort, true);
+        let requested_model = body["model"].clone();
         let mut notes = crate::anthropic::skipped_images(messages);
         let mut dropped_replayed_thinking = false;
         let mut attempt = 0;
         let mut auth = AuthRecovery::default();
         let mut shown = false;
         loop {
-            let (resp, recovered, model_used, permit) = tokio::select! {
+            body["model"] = requested_model.clone();
+            let (resp, recovered, model_used, used_fallback, permit) = tokio::select! {
                 _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
                 r = dispatch.post_provider_with_auth(&mut body, None, true, &mut auth) => r?,
             };
@@ -3748,6 +3967,7 @@ impl Provider {
                 let Ok(v) = serde_json::from_str::<Value>(data.trim()) else {
                     return;
                 };
+                self.observe_probe_model(&v);
                 match f.event(&v) {
                     crate::anthropic::Delta::Text(t) => on_delta(DeltaKind::Content, t),
                     crate::anthropic::Delta::Thinking(t) => on_delta(DeltaKind::Reasoning, t),
@@ -3836,7 +4056,7 @@ impl Provider {
                     }
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                        _ = self.retry_wait(attempt, None, reason.to_string()) => {}
+                        _ = self.retry_wait(attempt, &model_used, None, reason.to_string()) => {}
                     }
                     attempt += 1;
                     continue;
@@ -3878,6 +4098,7 @@ impl Provider {
                 thinking_blocks: f.thinking_blocks,
                 dropped_reasoning_effort: false,
                 model_used,
+                used_fallback,
                 truncated: f.truncated,
                 usage: Some(usage),
                 stop_reason: f.stop_reason.filter(|r| {
@@ -4023,6 +4244,49 @@ impl Provider {
         }
         Ok(summary)
     }
+
+    pub(crate) async fn summarize_with_output_limit(
+        &self,
+        text: &str,
+        model: &str,
+        max_output_tokens: u64,
+    ) -> Result<String> {
+        let messages = [
+            json!({"role": "system", "content": summarize_prompt(Some(max_output_tokens))}),
+            json!({"role": "user", "content": crate::provenance::frame("conversation_history", &[], text)}),
+        ];
+        let options = CompletionOptions::default();
+        let messages = Self::completion_messages(&messages, &options);
+        let mut dispatch = self.completion_dispatch(&options);
+        cap_summary_extra_body(&mut dispatch.cfg, model, max_output_tokens);
+        let (result, _) = dispatch
+            .complete_with_usage_inner_with_output_limit(
+                &messages,
+                model,
+                None,
+                Some(max_output_tokens),
+            )
+            .await?;
+        if result.output_limited {
+            bail!("the summary was cut off at the output limit; nothing was compacted");
+        }
+        if result.text.trim().is_empty() {
+            bail!("the model returned an empty summary; nothing was compacted");
+        }
+        Ok(result.text)
+    }
+}
+
+/// Whether the configured provider can send image content for `model`.
+pub fn model_sends_images(cfg: &ProviderCfg, model: &str) -> bool {
+    let model = cfg.resolve_alias(model);
+    let configured = cfg
+        .model_setting(&cfg.model_meta, &model)
+        .and_then(|meta| meta.vision);
+    (!cfg.prompt_tools() || cfg.anthropic())
+        && configured
+            .or(cfg.vision)
+            .unwrap_or_else(|| is_vision_model(&model))
 }
 
 /// `messages` with the prompt-based tool instruction appended to the
@@ -4524,28 +4788,8 @@ pub fn is_vision_model(model: &str) -> bool {
     let m = model.to_lowercase();
     let name = m.rsplit('/').next().unwrap_or(&m);
     // Known text-only variants take precedence over broad family matches.
-    // Users serving a customized model can still set provider.vision explicitly.
-    let small_gemma3 = (name.contains("gemma-3") || name.contains("gemma3"))
-        && name
-            .split(['-', ':', '_', '.'])
-            .any(|part| matches!(part, "1b" | "270m"));
-    let variant_suffix =
-        |tail: &str| tail.is_empty() || tail.starts_with(['-', ':', '.', '_', '@']);
-    let starts_variant = |prefix: &str| name.strip_prefix(prefix).is_some_and(variant_suffix);
-    if starts_variant("o3-mini")
-        || starts_variant("o1-mini")
-        || starts_variant("o1-preview")
-        || [
-            "claude-instant",
-            "claude-1",
-            "claude-v1",
-            "claude-2",
-            "claude-v2",
-        ]
-        .iter()
-        .any(|old| name.split(*old).skip(1).any(variant_suffix))
-        || small_gemma3
-    {
+    // Customized models can use provider.model_meta[model].vision or provider.vision.
+    if is_embedding_variant(name) || vision_variant_excluded(name) {
         return false;
     }
     if name == "o1" || name.starts_with("o1-") {
@@ -4557,8 +4801,6 @@ pub fn is_vision_model(model: &str) -> bool {
         "gpt-5",
         "o3",
         "o4",
-        "claude",
-        "gemini",
         "vision",
         "-vl",
         "vl-",
@@ -4572,7 +4814,9 @@ pub fn is_vision_model(model: &str) -> bool {
         "moondream",
     ]
     .iter()
-    .any(|k| m.contains(k))
+    .any(|k| name.contains(k))
+        || model_family(name, "claude")
+        || model_family(name, "gemini")
 }
 
 #[cfg(test)]
@@ -4595,8 +4839,20 @@ pub fn parse_model_meta(body: &Value) -> HashMap<String, Value> {
         .filter_map(|m| {
             let id = m["id"].as_str()?;
             let mut meta = known_model_meta(id);
+            let mut builtin_fields: Vec<String> = if meta["source"] == "builtin" {
+                meta.as_object()
+                    .into_iter()
+                    .flat_map(|fields| fields.keys())
+                    .filter(|field| !matches!(field.as_str(), "source" | "inferred"))
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let mut has_endpoint = false;
             if let Some(c) = windows.get(id) {
                 meta["context"] = json!(c);
+                has_endpoint = true;
             }
             let per_m = |v: &Value| {
                 let p = v
@@ -4611,57 +4867,196 @@ pub fn parse_model_meta(body: &Value) -> HashMap<String, Value> {
             };
             if let Some(p) = per_m(&m["pricing"]["prompt"]) {
                 meta["input_price"] = json!(p);
+                has_endpoint = true;
             }
             if let Some(p) = per_m(&m["pricing"]["completion"]) {
                 meta["output_price"] = json!(p);
+                has_endpoint = true;
             }
             // Anthropic's listing: the output cap per model.
             if let Some(cap) = m["max_tokens"].as_u64() {
                 meta["max_output"] = json!(cap);
+                builtin_fields.retain(|field| field != "max_output");
+                has_endpoint = true;
             }
             if let Some(mods) = m["architecture"]["input_modalities"].as_array() {
                 meta["vision"] = json!(mods.iter().any(|x| x == "image"));
+                remove_inferred(&mut meta, "vision");
+                builtin_fields.retain(|field| field != "vision");
+                has_endpoint = true;
             }
             if let Some(params) = m["supported_parameters"].as_array() {
                 let has = |p: &str| params.iter().any(|x| x == p);
-                meta["tools"] = json!(has("tools"));
+                if has("tools") {
+                    meta["tools"] = json!(true);
+                    remove_inferred(&mut meta, "tools");
+                    builtin_fields.retain(|field| field != "tools");
+                    has_endpoint = true;
+                }
                 if has("reasoning") || has("reasoning_effort") {
-                    if meta["efforts"].is_null() {
+                    has_endpoint = true;
+                    if meta["efforts"]
+                        .as_array()
+                        .is_none_or(|efforts| efforts.is_empty())
+                    {
                         meta["efforts"] = json!(["low", "medium", "high"]);
+                        mark_inferred(&mut meta, "efforts");
+                        builtin_fields.retain(|field| field != "efforts");
                     }
-                } else {
-                    meta["efforts"] = json!([]);
                 }
             }
+            meta["source"] = json!(if builtin_fields.is_empty() {
+                "endpoint"
+            } else if has_endpoint {
+                "mixed"
+            } else {
+                "builtin"
+            });
             Some((id.to_string(), meta))
         })
         .collect()
+}
+
+fn model_family(name: &str, prefix: &str) -> bool {
+    name.strip_prefix(prefix)
+        .is_some_and(|suffix| suffix.is_empty() || suffix.starts_with(['-', ':', '.', '_', '@']))
+}
+
+fn vision_variant_excluded(name: &str) -> bool {
+    let small_gemma3 = (model_family(name, "gemma-3") || model_family(name, "gemma3"))
+        && name
+            .split(['-', ':', '_', '.'])
+            .any(|part| matches!(part, "1b" | "270m"));
+    [
+        "o3-mini",
+        "o1-mini",
+        "o1-preview",
+        "claude-instant",
+        "claude-1",
+        "claude-v1",
+        "claude-2",
+        "claude-v2",
+    ]
+    .iter()
+    .any(|variant| model_family(name, variant))
+        || small_gemma3
+}
+
+fn is_embedding_variant(name: &str) -> bool {
+    name.contains("fine-tuned")
+        || name.contains("fine_tuned")
+        || name.split(['-', '_', '.', ':', '@']).any(|part| {
+            matches!(
+                part,
+                "embed" | "embedding" | "embeddings" | "finetune" | "finetuned" | "ft"
+            )
+        })
+}
+
+fn mark_inferred(meta: &mut Value, field: &str) {
+    if let Some(fields) = meta["inferred"].as_array_mut() {
+        if !fields.iter().any(|v| v == field) {
+            fields.push(json!(field));
+        }
+    } else {
+        meta["inferred"] = json!([field]);
+    }
+}
+
+fn remove_inferred(meta: &mut Value, field: &str) {
+    let empty = if let Some(fields) = meta["inferred"].as_array_mut() {
+        fields.retain(|v| v.as_str() != Some(field));
+        fields.is_empty()
+    } else {
+        false
+    };
+    if empty {
+        meta.as_object_mut().unwrap().remove("inferred");
+    }
+}
+
+/// Whether an ID is one of the built-in canonical model IDs.
+///
+/// `known_model_meta` also infers metadata for model-family guesses; those
+/// guesses are not evidence that an ID exists.
+pub fn is_known_builtin_model_id(id: &str) -> bool {
+    const IDS: &[&str] = &[
+        "gpt-4o",
+        "gpt-4.1",
+        "gpt-5",
+        "o1",
+        "o3",
+        "o4",
+        "claude-3-haiku",
+        "claude-3-opus",
+        "claude-3-sonnet",
+        "claude-3-5-haiku",
+        "claude-3-5-sonnet",
+        "claude-3-7-sonnet",
+        "claude-opus-4-0",
+        "claude-opus-4-1",
+        "claude-opus-4-2",
+        "claude-sonnet-5-5",
+        "claude-sonnet-5.5",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "gemini-3-pro",
+        "gemini-3.8-flash",
+        "deepseek-r1",
+        "qwq",
+        "llama-3.3-70b-versatile",
+    ];
+    let name = id.trim().rsplit('/').next().unwrap_or_default();
+    IDS.iter().any(|known| name.eq_ignore_ascii_case(known))
+}
+
+fn canonicalize_alias_settings<T: Clone>(cfg: &ProviderCfg, settings: &mut HashMap<String, T>) {
+    let mut keys: Vec<_> = settings.keys().cloned().collect();
+    keys.sort();
+    for key in keys {
+        let resolved = cfg.resolve_alias(&key);
+        if resolved != key {
+            if let Some(value) = settings.get(&key).cloned() {
+                settings.entry(resolved).or_insert(value);
+            }
+        }
+    }
 }
 
 /// The built-in table: what well-known model families support, by id.
 pub fn known_model_meta(id: &str) -> Value {
     let m = id.to_ascii_lowercase();
     let name = m.rsplit('/').next().unwrap_or(&m);
+    if is_embedding_variant(name) {
+        return json!({});
+    }
     let mut meta = json!({});
     let set = |meta: &mut Value, vision: bool, tools: bool, efforts: Option<&[&str]>| {
-        meta["vision"] = json!(vision);
+        meta["vision"] = json!(vision && !vision_variant_excluded(name));
         meta["tools"] = json!(tools);
+        let mut inferred = vec!["vision", "tools"];
         if let Some(e) = efforts {
             meta["efforts"] = json!(e);
+            inferred.push("efforts");
         }
+        meta["inferred"] = json!(inferred);
+        meta["source"] = json!("builtin");
     };
-    if name.starts_with("gpt-5") {
+    if model_family(name, "gpt-5") {
         set(
             &mut meta,
             true,
             true,
             Some(&["minimal", "low", "medium", "high"]),
         );
-    } else if name.starts_with("o1") || name.starts_with("o3") || name.starts_with("o4") {
+    } else if ["o1", "o3", "o4"]
+        .iter()
+        .any(|family| model_family(name, family))
+    {
         set(&mut meta, true, true, Some(&["low", "medium", "high"]));
-    } else if name.starts_with("gpt-4o") || name.starts_with("gpt-4.1") {
+    } else if model_family(name, "gpt-4o") || model_family(name, "gpt-4.1") {
         set(&mut meta, true, true, Some(&[]));
-    } else if name.contains("claude") {
+    } else if model_family(name, "claude") {
         // Claude before 3.7 rejects extended thinking.
         let efforts: Option<&[&str]> = if crate::anthropic::supports_thinking(name) {
             None
@@ -4672,17 +5067,118 @@ pub fn known_model_meta(id: &str) -> Value {
         if let Some(cap) = crate::anthropic::output_cap(name) {
             meta["max_output"] = json!(cap);
         }
-    } else if name.contains("gemini") {
+    } else if model_family(name, "gemini") {
         // The compatible endpoint maps these onto its thinking levels.
         set(&mut meta, true, true, Some(&["low", "medium", "high"]));
-    } else if name.contains("deepseek-r1") || name.contains("qwq") {
+    } else if model_family(name, "deepseek-r1") || model_family(name, "qwq") {
         set(&mut meta, false, false, Some(&[]));
     }
     meta
 }
 
+/// Apply config facts after endpoint and built-in metadata. `source` remains
+/// the endpoint/table provenance; `overridden` identifies configured fields.
+pub fn apply_model_meta_override(meta: &mut Value, override_cfg: &crate::config::ModelMetaCfg) {
+    let mut overridden = Vec::new();
+    for (field, value) in [
+        ("vision", override_cfg.vision.map(Value::Bool)),
+        ("tools", override_cfg.tools.map(Value::Bool)),
+        (
+            "efforts",
+            override_cfg.efforts.as_ref().map(|efforts| json!(efforts)),
+        ),
+    ] {
+        if let Some(value) = value {
+            meta[field] = value;
+            remove_inferred(meta, field);
+            overridden.push(field);
+        }
+    }
+    if !overridden.is_empty() {
+        meta["overridden"] = json!(overridden);
+    }
+}
+
 /// Longest stream line (or split event) accepted before failing (#614).
 const MAX_SSE_LINE: usize = 16 * 1024 * 1024;
+
+/// The result of parsing one data line in a provider's server-sent event stream.
+#[derive(Debug, PartialEq)]
+pub enum SseDataLine {
+    Ignore,
+    Done,
+    Json(Value),
+}
+
+/// Parse one server-sent event data line, retaining incomplete JSON in `pending`.
+pub fn parse_sse_data_line(pending: &mut String, line: &str) -> Result<SseDataLine> {
+    let line = line.trim();
+    if line.is_empty() {
+        if !pending.is_empty() {
+            tracing::warn!(
+                "dropped an SSE event that is not JSON ({} bytes)",
+                pending.len()
+            );
+            pending.clear();
+        }
+        return Ok(SseDataLine::Ignore);
+    }
+    let Some(data) = line.strip_prefix("data:") else {
+        return Ok(SseDataLine::Ignore);
+    };
+    let data = data.trim();
+    if data == "[DONE]" {
+        return Ok(SseDataLine::Done);
+    }
+    let joined = if pending.is_empty() {
+        data.to_string()
+    } else {
+        format!("{pending}\n{data}")
+    };
+    match serde_json::from_str::<Value>(&joined) {
+        Ok(value) => {
+            pending.clear();
+            Ok(SseDataLine::Json(value))
+        }
+        Err(_) if joined.len() > MAX_SSE_LINE => Err(anyhow!(
+            "provider stream event over {} MB",
+            MAX_SSE_LINE / (1024 * 1024)
+        )),
+        Err(_) => {
+            *pending = joined;
+            Ok(SseDataLine::Ignore)
+        }
+    }
+}
+
+#[cfg(test)]
+mod sse_parser_tests {
+    use super::{parse_sse_data_line, SseDataLine};
+
+    #[test]
+    fn parses_split_json_and_discards_incomplete_events() {
+        let mut pending = String::new();
+        assert_eq!(
+            parse_sse_data_line(&mut pending, "data: {\"choices\":").unwrap(),
+            SseDataLine::Ignore
+        );
+        assert!(matches!(
+            parse_sse_data_line(&mut pending, "data: [{\"delta\":{\"content\":\"ok\"}}]}").unwrap(),
+            SseDataLine::Json(_)
+        ));
+        assert_eq!(pending, "");
+        assert_eq!(
+            parse_sse_data_line(&mut pending, "data: [DONE]").unwrap(),
+            SseDataLine::Done
+        );
+        pending.push_str("partial");
+        assert_eq!(
+            parse_sse_data_line(&mut pending, "").unwrap(),
+            SseDataLine::Ignore
+        );
+        assert_eq!(pending, "");
+    }
+}
 
 /// Most resends of one request after fixing what the provider rejected
 /// (optional parameters, effort, Anthropic strips, an OAuth refresh).
@@ -4778,6 +5274,59 @@ fn merge_tool_fragment(
         grow(&mut slot.arguments, a, &mut mode.arguments_appending);
     }
     Ok(())
+}
+
+fn model_listing_link_continues(header: &str) -> bool {
+    header.split(',').any(|element| {
+        element.split(';').skip(1).any(|attribute| {
+            attribute.split_once('=').is_some_and(|(name, value)| {
+                name.trim().eq_ignore_ascii_case("rel")
+                    && value
+                        .trim()
+                        .trim_matches('"')
+                        .split_whitespace()
+                        .any(|relation| relation.eq_ignore_ascii_case("next"))
+            })
+        })
+    })
+}
+
+fn model_listing_continues(page: &Value) -> bool {
+    fn has_next(value: &Value) -> bool {
+        !value.is_null()
+            && value != false
+            && value.as_str() != Some("")
+            && value.as_u64() != Some(0)
+    }
+    [page, &page["pagination"], &page["links"]]
+        .into_iter()
+        .any(|object| {
+            ["has_more", "hasMore", "truncated", "incomplete"]
+                .iter()
+                .any(|key| object[*key] == true)
+                || [
+                    "next",
+                    "next_page",
+                    "nextPage",
+                    "next_cursor",
+                    "next_page_token",
+                    "nextPageToken",
+                ]
+                .iter()
+                .any(|key| has_next(&object[*key]))
+        })
+}
+
+fn model_listing_total(page: &Value) -> u64 {
+    [page, &page["pagination"]]
+        .into_iter()
+        .flat_map(|object| {
+            ["total", "total_count", "totalCount"]
+                .into_iter()
+                .filter_map(|key| object[key].as_u64())
+        })
+        .max()
+        .unwrap_or_default()
 }
 
 fn parse_models(body: &Value) -> Vec<String> {
@@ -5034,8 +5583,9 @@ async fn probe_tool_call(p: &Provider, model: &str, tool: &Value, forced: bool) 
         if forced {
             b["tool_choice"] = json!({"type": "any"});
         }
-        let (resp, _, _, permit) = p.post_provider(&mut b, None, false).await?;
+        let (resp, _, _, _, permit) = p.post_provider(&mut b, None, false).await?;
         let v = completed_json(resp, permit, "parse probe response").await?;
+        p.observe_probe_model(&v);
         return Ok(!crate::anthropic::response_parts(&v).1.is_empty());
     }
     let mut body = if p.cfg.responses() {
@@ -5061,8 +5611,9 @@ async fn probe_tool_call(p: &Provider, model: &str, tool: &Value, forced: bool) 
         }
         b
     };
-    let (resp, _, _, permit) = p.post_provider(&mut body, None, false).await?;
+    let (resp, _, _, _, permit) = p.post_provider(&mut body, None, false).await?;
     let v = completed_json(resp, permit, "parse probe response").await?;
+    p.observe_probe_model(&v);
     if p.cfg.responses() {
         return Ok(!responses_tool_calls(&v).is_empty());
     }
@@ -5199,6 +5750,14 @@ pub fn list_models_blocking(cfg: &ProviderCfg, api_key: &str) -> Result<Vec<Stri
     rt.block_on(Provider::new(cfg.clone(), api_key.to_string())?.list_models())
 }
 
+pub fn list_models_with_prices_blocking(
+    cfg: &ProviderCfg,
+    api_key: &str,
+) -> Result<(Vec<String>, HashMap<String, crate::config::ModelPrice>)> {
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(Provider::new(cfg.clone(), api_key.to_string())?.list_models_with_prices())
+}
+
 /// Whether the endpoint serves repeated prompt prefixes from a cache: the
 /// same long prompt is sent twice and the second answer's reported cached
 /// tokens are returned (None when it reports no usage at all).
@@ -5261,6 +5820,32 @@ mod breaker_tests;
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn model_metadata_overrides_resolve_aliases() {
+        let mut cfg = crate::config::ProviderCfg::default();
+        cfg.tool_mode = "native".into();
+        cfg.aliases
+            .insert("fast".into(), "custom-image-model".into());
+        cfg.model_meta.insert(
+            "fast".into(),
+            crate::config::ModelMetaCfg {
+                vision: Some(true),
+                ..Default::default()
+            },
+        );
+
+        assert!(super::model_sends_images(&cfg, "fast"));
+        assert!(super::model_sends_images(&cfg, "custom-image-model"));
+    }
+
+    #[test]
+    fn preset_default_model_ids_are_known_builtins() {
+        assert!(super::is_known_builtin_model_id(
+            "anthropic/claude-sonnet-5.5"
+        ));
+        assert!(super::is_known_builtin_model_id("llama-3.3-70b-versatile"));
+    }
+
     #[test]
     fn recovery_diagnostics_ignore_echoed_requests_but_keep_real_protocol_fields() {
         let raw=json!({"error":{"message":"Unknown parameter temperature","param":"temperature","code":"unknown_parameter","request":{"stream_options":{},"input_audio":"unsupported"}},"request":{"stream_options":{},"reasoning_effort":"unsupported","model":"not found"}}).to_string();
@@ -5503,6 +6088,38 @@ mod tests {
         assert!(b.get("options").is_none());
     }
 
+    #[test]
+    fn saved_ollama_preset_uses_model_context_at_a_custom_endpoint() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-ollama-preset-{}", uuid::Uuid::new_v4()));
+        let paths = crate::Paths::from_dirs(root.join("d"), root.join("c")).unwrap();
+        let mut config = crate::Config::default();
+        let endpoint = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        config.provider.base_url = format!("http://{}/prefix/v1", endpoint.local_addr().unwrap());
+        config.provider.preset = Some("ollama".into());
+        config
+            .provider
+            .model_context_tokens
+            .insert("llama".into(), 24_000);
+        config.save(&paths).unwrap();
+        let saved = crate::Config::load_file_only(&paths).unwrap();
+        let mut body = json!({"model": "llama"});
+        apply_extra_body(&mut body, &saved.provider, "llama");
+        assert_eq!(body["options"]["num_ctx"], 24_000);
+
+        config.provider.preset = None;
+        config.save(&paths).unwrap();
+        let saved = crate::Config::load_file_only(&paths).unwrap();
+        assert!(crate::presets::for_provider(&saved.provider).is_none());
+        assert_eq!(
+            crate::presets::for_url("http://0.0.0.0:11434/v1")
+                .unwrap()
+                .id,
+            "ollama"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     use super::*;
 
     // Finite per-token prices >= 0 whose
@@ -5684,7 +6301,9 @@ mod tests {
             fields.remove("input_price");
             fields.remove("output_price");
             assert_eq!(&stripped, plain, "{id}");
-            assert_eq!(plain.as_object().unwrap().len(), 5, "{id}");
+            assert_eq!(plain.as_object().unwrap().len(), 7, "{id}");
+            assert_eq!(plain["source"], "endpoint", "{id}");
+            assert_eq!(plain["inferred"], json!(["efforts"]), "{id}");
             assert_eq!(
                 (
                     plain["context"].as_u64(),
@@ -5848,6 +6467,7 @@ mod tests {
     fn history_keeps_the_preamble_on_tool_call_turns() {
         let _env = crate::credential_env::EnvGuard::isolated();
         let m = formless_protocol::MessageInfo {
+            generated_by: None,
             role: "assistant".into(),
             content: "Let me check the file first.".into(),
             meta: Some(
@@ -6252,6 +6872,129 @@ mod tests {
         )
         .unwrap();
         (provider, seen, server)
+    }
+
+    async fn summary_provider(
+        api_style: &'static str,
+        model: &str,
+        extra_body: std::collections::BTreeMap<String, Value>,
+    ) -> (
+        Provider,
+        Arc<std::sync::Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let (path, response) = match api_style {
+            "anthropic" => (
+                "/messages",
+                json!({"content":[{"type":"text","text":"summary"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":2}}),
+            ),
+            "responses" => (
+                "/responses",
+                json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"summary"}]}],"usage":{"input_tokens":4,"output_tokens":2}}),
+            ),
+            _ => (
+                "/chat/completions",
+                json!({"choices":[{"message":{"content":"summary"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}),
+            ),
+        };
+        let app = axum::Router::new().route(
+            path,
+            axum::routing::post({
+                let seen = seen.clone();
+                move |axum::Json(body): axum::Json<Value>| {
+                    let seen = seen.clone();
+                    let response = response.clone();
+                    async move {
+                        seen.lock().unwrap().push(body);
+                        axum::Json(response)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let provider = Provider::new(
+            ProviderCfg {
+                base_url: format!("http://{address}"),
+                model: model.to_string(),
+                api_style: api_style.into(),
+                extra_body,
+                max_retries: 0,
+                ..Default::default()
+            },
+            "test-key".into(),
+        )
+        .unwrap();
+        (provider, seen, server)
+    }
+
+    #[tokio::test]
+    async fn chat_summaries_use_max_completion_tokens_for_gpt5() {
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        let (provider, seen, server) =
+            summary_provider("chat", "gpt-5", std::collections::BTreeMap::new()).await;
+
+        provider
+            .summarize_with_output_limit("history", "gpt-5", 32)
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests[0]["max_completion_tokens"], 32);
+        assert!(requests[0].get("max_tokens").is_none());
+        drop(requests);
+        server.abort();
+
+        let cfg = ProviderCfg::default();
+        for model in ["o1", "o1-mini", "o3", "o4"] {
+            assert_eq!(
+                summary_output_limit_parameter(&cfg, model),
+                "max_completion_tokens"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn summary_output_limits_cap_extra_body_without_changing_normal_requests() {
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        for (api_style, model, field) in [
+            ("chat", "gpt-5", "max_completion_tokens"),
+            ("responses", "gpt-5", "max_output_tokens"),
+            ("anthropic", "claude-3-7-sonnet", "max_tokens"),
+        ] {
+            let mut extra_body = std::collections::BTreeMap::new();
+            extra_body.insert(field.into(), json!(4096));
+            if api_style == "chat" {
+                extra_body.insert("max_tokens".into(), json!(4096));
+            }
+            let (provider, seen, server) = summary_provider(api_style, model, extra_body).await;
+
+            provider
+                .summarize_with_output_limit("history", model, 32)
+                .await
+                .unwrap();
+            provider
+                .complete_full(&[json!({"role":"user","content":"ordinary"})], model, None)
+                .await
+                .unwrap();
+
+            let requests = seen.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0][field], 32, "{api_style} summary cap");
+            assert_eq!(requests[1][field], 4096, "{api_style} normal request");
+            if api_style == "chat" {
+                assert!(requests[0].get("max_tokens").is_none());
+                assert_eq!(requests[1]["max_tokens"], 4096);
+            }
+            drop(requests);
+            server.abort();
+        }
     }
 
     #[tokio::test]

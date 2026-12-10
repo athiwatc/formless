@@ -18,8 +18,9 @@ import pathlib
 import threading
 from playwright.sync_api import sync_playwright
 
+from browser_fixture import artifact_dir, chromium_executable
+
 ROOT=pathlib.Path(__file__).resolve().parent
-os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH','/workspace/.formless-browsers')
 PASSES=0
 
 
@@ -58,7 +59,7 @@ INIT=r'''(() => {
 def expose_script(route):
     source=(ROOT/'web/app.js').read_text();end=source.rfind('\n})();');assert end>0
     hooks=r'''
-    const fixture815={S,h,renderAll,renderHistory,renderLive,autosize,setReading,onEvent,scrollToBottom,resetReadingSession,
+    const fixture815={S,h,renderAll,renderHistory,renderLive,autosize,setReading,onEvent,scrollToBottom,resetReadingSession,activateStorageScope,
       updatePalette,updateMentions,closePalette,closeMentions,sessionMenu,messageMenu,closePopover,ask,closeAsk,
       openModelPicker,codeEditor,modal,activeDialog,closeDialog,setEnterSends,composerEnterSends,renderComposer,renderSettings,
       renameSession,suggestName,editInstructions,editSetting,bulkSessions,calls:[],submits:[]};
@@ -66,7 +67,9 @@ def expose_script(route):
     submit=(...args)=>{fixture815.submits.push(args[0]);return submit815(...args);};
     const reply815=async req=>{
       fixture815.calls.push({...req});
-      if(req.type==='send_message')return {accepted:true};
+      if(req.type==='ping')return {features:['durable_outbox_v1']};
+      if(req.type==='list_pending_attachments')return {attachments:[]};
+      if(req.type==='send_outbox_message')return {accepted:true};
       if(req.type==='suggest_session_name')return {name:'Suggested fixture name'};
       if(req.type==='list_tools'||req.type==='list_modules')return [];
       if(req.type==='list_files')return {files:[{path:'fixture.txt',dir:false},{path:'fixtures/example.txt',dir:false},{path:'files/notes.txt',dir:false}]};
@@ -85,7 +88,7 @@ def settle(page,ms=100):
 
 
 def fixture(page):
-    page.evaluate(r'''() => {const d=__mobile815;d.S.current='mobile-A';d.S.view='chat';d.S.channel={};d.S.daemonOnline=true;d.S.approvalLater=false;d.S.settings={provider:{model:'fixture'},tui:{notify:'off'},limits:{}};
+    page.evaluate(r'''() => {const d=__mobile815;d.S.local=true;d.activateStorageScope();d.S.current='mobile-A';d.S.view='chat';d.S.channel={};d.S.daemonOnline=true;d.S.approvalLater=false;d.S.settings={provider:{model:'fixture'},tui:{notify:'off'},limits:{}};
       d.S.sessions=[{id:'mobile-A',name:'Mobile fixture',updated_at:'2026-11-02T12:00:00Z'}];d.S.messages=[];
       for(let i=0;i<24;i++)d.S.messages.push({id:'mobile-message-'+i,seq:i,role:i%2?'assistant':'user',content:'Message '+i+' '+('Stable mobile reading content. '.repeat(18)),created_at:'2026-11-02T12:00:00Z',meta:'{}'});
       d.S.running.add('mobile-A');d.S.liveRun={id:'mobile-run',ended:false};d.S.streaming='Visible live transcript tail';d.S.activity={label:'responding',since:Date.now()};
@@ -150,40 +153,40 @@ def input_checks(page,coarse,label):
     check(page.evaluate('matchMedia("(pointer: coarse)").matches')==coarse,label+' primary pointer capability is real browser media')
     check(page.locator('#input').get_attribute('enterkeyhint')==('enter' if coarse else 'send'),label+' composer key hint matches effective default Enter action')
     page.locator('#input').fill('first line');page.keyboard.press('Enter');settle(page)
-    sent=page.evaluate('__mobile815.calls.filter(r=>r.type==="send_message")')
+    sent=page.evaluate('__mobile815.calls.filter(r=>r.type==="send_outbox_message")')
     if coarse:
         check(page.locator('#input').input_value()=='first line\n' and not sent,label+' coarse Enter inserts native newline without sending')
         page.locator('#send-btn').click();settle(page)
-        check(page.evaluate('__mobile815.calls.filter(r=>r.type==="send_message").length')==1,label+' Send button sends the multiline draft once')
+        check(page.evaluate('__mobile815.calls.filter(r=>r.type==="send_outbox_message").length')==1,label+' Send button sends the multiline draft once')
     else:
         check(len(sent)==1 and sent[0]['content']=='first line' and sent[0]['mode']=='send',label+' desktop Enter keeps existing send behavior')
     page.locator('#input').fill('shift line');page.locator('#input').focus();page.evaluate('__mobile815.calls=[]');page.keyboard.press('Shift+Enter');settle(page,30)
-    check(page.locator('#input').input_value()=='shift line\n' and page.evaluate('!__mobile815.calls.some(r=>r.type==="send_message")'),label+' Shift+Enter remains a native line break')
+    check(page.locator('#input').input_value()=='shift line\n' and page.evaluate('!__mobile815.calls.some(r=>r.type==="send_outbox_message")'),label+' Shift+Enter remains a native line break')
     for key in ['Control+Enter','Meta+Enter']:
         page.locator('#input').fill('queued local fixture');page.locator('#input').focus();page.evaluate('__mobile815.calls=[]');page.keyboard.press(key);settle(page)
-        calls=page.evaluate('__mobile815.calls.filter(r=>r.type==="send_message")')
+        calls=page.evaluate('__mobile815.calls.filter(r=>r.type==="send_outbox_message")')
         check(len(calls)==1 and calls[0]['mode']=='queue',label+' '+key+' keeps explicit queue behavior')
     native_alt=None
     if coarse:
         page.evaluate('''()=>{const e=document.createElement('textarea');e.id='native-alt-control';e.style.cssText='position:fixed;left:0;top:0;width:120px;height:32px;z-index:1000';document.body.append(e);}''')
         page.locator('#native-alt-control').fill('alternate fixture');page.keyboard.press('Alt+Enter');native_alt=page.locator('#native-alt-control').input_value();page.locator('#native-alt-control').evaluate('(e)=>e.remove()')
     page.locator('#input').fill('alternate fixture');page.locator('#input').focus();page.evaluate('__mobile815.calls=[]');page.keyboard.press('Alt+Enter');settle(page)
-    calls=page.evaluate('__mobile815.calls.filter(r=>r.type==="send_message")')
+    calls=page.evaluate('__mobile815.calls.filter(r=>r.type==="send_outbox_message")')
     check((page.locator('#input').input_value()==native_alt and not calls) if coarse else (len(calls)==1 and calls[0]['mode']=='send'),label+' Alt+Enter follows pointer policy')
     for kind in ['composition','229']:
         page.locator('#input').fill('IME fixture');page.locator('#input').focus();page.evaluate('__mobile815.calls=[]')
         result=page.locator('#input').evaluate('''(e,kind)=>{const k=new KeyboardEvent('keydown',{key:'Enter',code:'Enter',bubbles:true,cancelable:true,isComposing:kind==='composition',keyCode:kind==='229'?229:13});if(kind==='229'&&k.keyCode!==229)Object.defineProperty(k,'keyCode',{value:229});e.dispatchEvent(k);return {prevented:k.defaultPrevented,value:e.value};}''',kind)
-        check(not result['prevented'] and result['value']=='IME fixture' and page.evaluate('!__mobile815.calls.some(r=>r.type==="send_message")'),label+' IME '+kind+' confirmation performs no app action')
+        check(not result['prevented'] and result['value']=='IME fixture' and page.evaluate('!__mobile815.calls.some(r=>r.type==="send_outbox_message")'),label+' IME '+kind+' confirmation performs no app action')
     if coarse:
         for text in ['/he','@fi']:
             page.locator('#input').fill(text);page.locator('#input').focus();page.wait_for_selector('.compose-popup');page.evaluate('__mobile815.calls=[]');page.keyboard.press('Enter');settle(page)
             check(page.locator('#input').input_value()==text+'\n',label+' Enter with '+text+' palette is still native newline')
-            check(page.evaluate('!__mobile815.calls.some(r=>["send_message","attach_path"].includes(r.type)) && !__mobile815.activeDialog()'),label+' coarse palette Enter neither executes nor attaches')
+            check(page.evaluate('!__mobile815.calls.some(r=>["send_outbox_message","attach_path"].includes(r.type)) && !__mobile815.activeDialog()'),label+' coarse palette Enter neither executes nor attaches')
             page.evaluate('__mobile815.closePalette();__mobile815.closeMentions()')
     # Native multiline handlers must never fall through to the composer form.
     page.evaluate('''()=>{const d=__mobile815;const area=d.h('textarea',{id:'mobile-multiline-fixture',rows:3,'aria-label':'Multiline fixture'});d.ask({title:'Multiline fixture',body:area});}''')
     page.locator('#mobile-multiline-fixture').fill('native area');page.locator('#mobile-multiline-fixture').focus();page.evaluate('__mobile815.calls=[]');page.keyboard.press('Enter');settle(page,30)
-    check(page.locator('#mobile-multiline-fixture').input_value()=='native area\n' and page.evaluate('!__mobile815.calls.some(r=>r.type==="send_message")'),label+' dialog textarea Enter is a native newline only')
+    check(page.locator('#mobile-multiline-fixture').input_value()=='native area\n' and page.evaluate('!__mobile815.calls.some(r=>r.type==="send_outbox_message")'),label+' dialog textarea Enter is a native newline only')
     page.keyboard.press('Escape')
     # Factory-created code/secret/filter fields exercise production metadata and
     # the real highlighted editor, without any save or Tool execution action.
@@ -202,7 +205,7 @@ def input_checks(page,coarse,label):
     page.locator('#mobile-code-fixture').evaluate('(e)=>{e.scrollTop=80;e.scrollLeft=50;e.dispatchEvent(new Event("scroll"));}')
     check(page.locator('.code-editor').evaluate('e=>{const t=e.querySelector("textarea");return [...e.querySelectorAll(".ed-layer")].every(l=>l.scrollTop===t.scrollTop&&l.scrollLeft===t.scrollLeft);}'),label+' code highlight scroll offsets stay aligned')
     page.locator('#mobile-code-fixture').focus();page.keyboard.press('End');page.keyboard.press('Enter');settle(page,30)
-    check(page.evaluate('!__mobile815.calls.some(r=>r.type==="send_message")'),label+' code textarea native Enter never sends a message')
+    check(page.evaluate('!__mobile815.calls.some(r=>r.type==="send_outbox_message")'),label+' code textarea native Enter never sends a message')
     page.keyboard.press('Escape')
     page.evaluate('() => {void __mobile815.openModelPicker();}')
     page.wait_for_selector('.picker input');settle(page)
@@ -213,7 +216,7 @@ def input_checks(page,coarse,label):
     page.evaluate('__mobile815.setReading(1);__mobile815.calls=[]')
     for i in range(3):
         page.locator('#input').fill('Repeated local send '+str(i));page.locator('#send-btn').click();settle(page,30)
-    check(page.evaluate('__mobile815.calls.filter(r=>r.type==="send_message").length')==3,label+' repeated Send uses harmless local replies')
+    check(page.evaluate('__mobile815.calls.filter(r=>r.type==="send_outbox_message").length')==3,label+' repeated Send uses harmless local replies')
     check('user-scalable=no' not in (page.locator('meta[name=viewport]').get_attribute('content') or '').replace(' ',''),label+' zoom remains available')
 
 
@@ -235,19 +238,19 @@ def input_preference_checks(page,coarse,label):
     check('Settings' in page.locator('#compose-hint').inner_text() and 'Enter sends:' in page.locator('.compose-enter-pref').get_attribute('title'),label+' compose hint exposes preference and its Settings location')
     check(page.locator('#compose-hint').is_visible(),label+' compose hint remains visible on narrow layouts')
     page.locator('#input').fill('Preference fixture');page.locator('#input').focus();page.keyboard.press('Enter');settle(page)
-    sent=page.evaluate('__mobile815.calls.filter(r=>r.type==="send_message")')
+    sent=page.evaluate('__mobile815.calls.filter(r=>r.type==="send_outbox_message")')
     check((len(sent)==1 and sent[0]['mode']=='send') if coarse else (not sent and page.locator('#input').input_value()=='Preference fixture\n'),label+' hardware-style Enter follows explicit device preference')
     page.locator('#input').fill('/he');page.locator('#input').focus();page.wait_for_selector('.compose-popup');page.evaluate('__mobile815.calls=[]')
     page.keyboard.press('Shift+Enter');settle(page,30)
-    check(page.locator('#input').input_value()=='/he\n' and page.evaluate('!__mobile815.calls.some(r=>r.type==="send_message")'),label+' Shift+Enter stays native while a palette is open')
+    check(page.locator('#input').input_value()=='/he\n' and page.evaluate('!__mobile815.calls.some(r=>r.type==="send_outbox_message")'),label+' Shift+Enter stays native while a palette is open')
     page.locator('#input').fill('/he');page.wait_for_selector('.compose-popup');page.evaluate('__mobile815.submits=[]');page.keyboard.press('Control+Enter');settle(page)
     # The partial slash command is handled by submit(), not sent as ordinary
     # text. Observe the real submit boundary without changing its semantics.
     check(page.evaluate('__mobile815.submits.length===1 && __mobile815.submits[0]===true'),label+' explicit queue wins over palette selection')
-    before=page.evaluate('__mobile815.calls.filter(r=>r.type==="send_message").length')
+    before=page.evaluate('__mobile815.calls.filter(r=>r.type==="send_outbox_message").length')
     for mod in [False,True]:
         page.locator('#input').evaluate('(e,ctrl)=>e.dispatchEvent(new KeyboardEvent("keydown",{key:"Enter",bubbles:true,cancelable:true,repeat:true,ctrlKey:ctrl}))',mod)
-    check(page.evaluate('__mobile815.calls.filter(r=>r.type==="send_message").length')==before and page.evaluate('__mobile815.submits.length')==1,label+' held Enter never duplicates send/queue actions')
+    check(page.evaluate('__mobile815.calls.filter(r=>r.type==="send_outbox_message").length')==before and page.evaluate('__mobile815.submits.length')==1,label+' held Enter never duplicates send/queue actions')
     page.evaluate("__mobile815.closePalette();__mobile815.closeMentions();__mobile815.S.view='settings';__mobile815.renderAll()")
     reset=page.get_by_role('button',name='Use device default',exact=True);reset.focus();page.keyboard.press('Enter');settle(page,30)
     check(reset.evaluate('(e)=>e===document.activeElement'),label+' pointer-default reset retains keyboard focus')
@@ -304,16 +307,64 @@ POINTER_INIT=r'''(() => {
 })();'''
 
 
+def welcome_enter_checks(page, label):
+    page.evaluate("""() => {
+        const fixture = __mobile815;
+        fixture.S.messages = [];
+        fixture.S.running.clear();
+        fixture.S.streaming = '';
+        fixture.setEnterSends(null);
+        __pointerInput.set(true, true);
+        fixture.renderAll();
+    }""")
+    welcome = page.locator(".welcome")
+    compose_hint = page.locator(".compose-enter-pref")
+    check("Enter: newline" in welcome.inner_text() and "Send button" in welcome.inner_text(),
+          label + " an empty Session explains the coarse default and Send button")
+    check("Enter: newline" in compose_hint.inner_text(), label + " composer agrees with welcome")
+
+    field = page.locator("#input")
+    field.fill("Unsent draft")
+    example = welcome.locator(".examples button").first
+    example.focus()
+    page.evaluate("window.__savedWelcomeExample = document.activeElement")
+    page.evaluate("__mobile815.setEnterSends(true)")
+    check("Enter: sends" in welcome.inner_text() and "Enter: sends" in compose_hint.inner_text(),
+          label + " cached welcome updates for explicit send")
+    page.evaluate("() => { __pointerInput.set(false, true); __pointerInput.set(true, true); }")
+    check("Enter: sends" in welcome.inner_text(), label + " pointer changes respect explicit send")
+    page.evaluate("__mobile815.setEnterSends(false); __pointerInput.set(false, true)")
+    check("Enter: newline" in welcome.inner_text(), label + " fine pointer respects explicit newline")
+    page.evaluate("__mobile815.setEnterSends(null)")
+    check("Enter: sends" in welcome.inner_text(), label + " reset restores fine-pointer send")
+    page.evaluate("__pointerInput.set(true, true)")
+    check("Enter: newline" in welcome.inner_text(), label + " cached welcome follows unset pointer default")
+    check(example.evaluate("(el) => el === window.__savedWelcomeExample && el === document.activeElement"),
+          label + " welcome keeps the same focused example")
+    check(field.input_value() == "Unsent draft", label + " preference changes preserve the draft")
+    page.evaluate("__mobile815.S.current = null; __mobile815.renderHistory()")
+    check("Enter: newline" in welcome.inner_text() and "Send button" in welcome.inner_text(),
+          label + " welcome with no Session also explains newlines")
+
+
 def hybrid_checks(browser,name,url):
     context=browser.new_context(viewport={'width':1280,'height':900},has_touch=False,reduced_motion='reduce',service_workers='block')
     context.add_init_script(INIT);context.add_init_script(POINTER_INIT);context.route('**/app.js',expose_script)
     page=context.new_page();page.set_default_timeout(5000);errors=[];page.on('pageerror',lambda e:errors.append(str(e)))
     page.goto(url);page.wait_for_function('!!__mobile815');fixture(page);page.evaluate('__mobile815.S.running.clear();__mobile815.S.streaming="";__mobile815.setReading(.85);__mobile815.renderAll()')
+    page.set_viewport_size({'width':1280,'height':430})
+    page.evaluate('__mobile815.setReading(1)')
+    page.locator('#input').focus()
+    settle(page)
+    check(page.locator('.topbar').is_visible() and page.locator('.chat-head').is_visible(),
+          name+' short desktop window keeps navigation while composing without a keyboard')
+    page.set_viewport_size({'width':1280,'height':900})
+    page.evaluate('__mobile815.setReading(.85)')
     check(page.evaluate('matchMedia("(any-pointer: coarse)").matches && !matchMedia("(pointer: coarse)").matches'),name+' simulated hybrid has primary fine and secondary coarse')
     fine_size=page.locator('#settings-filter').evaluate('(e)=>parseFloat(getComputedStyle(e).fontSize)')
     check(fine_size<16 and not page.evaluate('document.documentElement.hasAttribute("data-input-touch")'),name+' hybrid preserves desktop field size at85%: '+str(fine_size))
     page.locator('#input').fill('Hybrid fixture');page.keyboard.press('Enter');settle(page)
-    check(page.evaluate('__mobile815.calls.filter(r=>r.type==="send_message").at(-1)?.mode')=='send',name+' hybrid retains desktop Enter sends')
+    check(page.evaluate('__mobile815.calls.filter(r=>r.type==="send_outbox_message").at(-1)?.mode')=='send',name+' hybrid retains desktop Enter sends')
     page.evaluate("__mobile815.S.view='settings';__mobile815.renderAll();document.querySelector('#enter-sends').focus();__pointerInput.set(true,true)")
     check(page.evaluate('document.activeElement.id')=='enter-sends',name+' primary-pointer change retains Settings checkbox focus')
     check(page.evaluate('document.documentElement.hasAttribute("data-input-touch")') and page.locator('#settings-filter').evaluate('(e)=>parseFloat(getComputedStyle(e).fontSize)')>=16,name+' coarse change applies the same16px/default signal')
@@ -330,6 +381,8 @@ def hybrid_checks(browser,name,url):
     check(page.locator('#settings-filter').evaluate('(e)=>parseFloat(getComputedStyle(e).fontSize)')>=16,name+' primary coarse floor does not depend on any-pointer')
     page.evaluate('__pointerInput.set(false,true)')
     check(page.locator('#settings-filter').evaluate('(e)=>parseFloat(getComputedStyle(e).fontSize)')==fine_size,name+' return to fine restores desktop font size exactly')
+    page.evaluate("__mobile815.S.view = 'chat'; __mobile815.renderAll()")
+    welcome_enter_checks(page, name)
     check(not errors,name+' hybrid/pointer/reload no page errors: '+repr(errors));context.close()
 
 
@@ -427,8 +480,7 @@ def geometry_checks(page,name,out,context):
 
 def run_engine(p,name,url,out):
     start=PASSES;reports=[]
-    chromium_path=os.environ.get('FORMLESS_CHROMIUM_EXECUTABLE') or ('/usr/bin/chromium' if pathlib.Path('/usr/bin/chromium').is_file() else None)
-    browser=p.chromium.launch(executable_path=chromium_path,headless=True,args=['--no-sandbox']) if name=='chromium' else p.webkit.launch(headless=True)
+    browser=p.chromium.launch(executable_path=chromium_executable(p),headless=True,args=['--no-sandbox']) if name=='chromium' else p.webkit.launch(headless=True)
     for coarse in [True,False]:
         context=browser.new_context(viewport={'width':390,'height':844} if coarse else {'width':1280,'height':900},is_mobile=coarse,has_touch=coarse,reduced_motion='reduce',service_workers='block')
         context.add_init_script(INIT);context.route('**/app.js',expose_script)
@@ -451,7 +503,7 @@ def run_engine(p,name,url,out):
 
 
 def run():
-    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('artifacts',nargs='?',default='/tmp/formless-815-browser');parser.add_argument('--browser',choices=['all','chromium','webkit'],default='all')
+    parser=argparse.ArgumentParser(description=__doc__);parser.add_argument('artifacts',nargs='?',default=artifact_dir('/tmp/formless-815-browser'));parser.add_argument('--browser',choices=['all','chromium','webkit'],default=os.environ.get('FORMLESS_BROWSER_TEST_ENGINE','all'))
     args=parser.parse_args();out=pathlib.Path(args.artifacts);out.mkdir(parents=True,exist_ok=True)
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),functools.partial(QuietHandler,directory=str(ROOT/'web')));threading.Thread(target=server.serve_forever,daemon=True).start();reports=[]
     try:

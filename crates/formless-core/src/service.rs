@@ -1,7 +1,7 @@
 //! Starting the daemon at login (SPEC §9.1): a launchd agent on macOS, a
 //! systemd user unit on Linux, a logon task on Windows. The service runs
-//! `formless daemon serve --stay`, which never stops for being idle, so
-//! scheduled jobs fire on time.
+//! `formless daemon serve --stay` to prevent idle exit while the user manager
+//! is running.
 
 use anyhow::{anyhow, Context, Result};
 use std::path::{Path, PathBuf};
@@ -235,7 +235,76 @@ pub fn dry_run(plan: &Plan) -> String {
     for command in &plan.enable {
         output.push_str(&format!("\n$ {}", command.join(" ")));
     }
+    if let Some(guidance) = systemd_lingering_guidance(plan) {
+        output.push_str("\n# ");
+        output.push_str(guidance);
+    }
     output
+}
+
+#[cfg(target_os = "linux")]
+#[derive(Debug, PartialEq, Eq)]
+enum Lingering {
+    Enabled,
+    Disabled,
+    Unknown,
+}
+
+#[cfg(target_os = "linux")]
+fn systemd_lingering(root: &Path, username: &std::ffi::OsStr) -> Lingering {
+    let name = Path::new(username);
+    let mut components = name.components();
+    if !matches!(components.next(), Some(std::path::Component::Normal(_)))
+        || components.next().is_some()
+    {
+        return Lingering::Unknown;
+    }
+    match std::fs::symlink_metadata(root.join(name)) {
+        Ok(metadata) if metadata.is_file() => Lingering::Enabled,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Lingering::Disabled,
+        _ => Lingering::Unknown,
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn login_name() -> Option<std::ffi::OsString> {
+    use std::os::unix::ffi::OsStringExt as _;
+
+    let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
+    let mut buffer = [0u8; 16 * 1024];
+    let mut found = std::ptr::null_mut();
+    // The reentrant call stores the username in this call's scratch buffer.
+    unsafe {
+        let status = libc::getpwuid_r(
+            libc::getuid(),
+            record.as_mut_ptr(),
+            buffer.as_mut_ptr().cast(),
+            buffer.len(),
+            &mut found,
+        );
+        if status != 0 || found.is_null() || (*found).pw_name.is_null() {
+            return None;
+        }
+        let name = std::ffi::CStr::from_ptr((*found).pw_name).to_bytes();
+        Some(std::ffi::OsString::from_vec(name.to_vec()))
+    }
+}
+
+/// Report the Linux user's linger marker using only local reads.
+pub fn systemd_lingering_guidance(plan: &Plan) -> Option<&'static str> {
+    #[cfg(target_os = "linux")]
+    if plan.manager == "systemd" {
+        let status = login_name().map_or(Lingering::Unknown, |name| {
+            systemd_lingering(Path::new("/var/lib/systemd/linger"), &name)
+        });
+        return Some(match status {
+            Lingering::Enabled => "Systemd user lingering is enabled, allowing startup before login and operation after logout.",
+            Lingering::Disabled => "Systemd user lingering is disabled. To keep scheduled jobs running after logout or before login, run `loginctl enable-linger \"$(id -u)\"` separately.",
+            Lingering::Unknown => "Could not confirm systemd user lingering. To keep scheduled jobs running after logout or before login, check `loginctl show-user \"$(id -u)\" -p Linger` and enable lingering if needed.",
+        });
+    }
+    let _ = plan;
+    None
 }
 
 fn run_command(c: &[String]) -> Result<(bool, String)> {
@@ -496,6 +565,29 @@ pub fn installed(paths: &Paths) -> Option<(&'static str, PathBuf)> {
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn systemd_linger_marker_distinguishes_missing_and_enabled_users() {
+        let root = std::env::temp_dir().join(format!("formless-linger-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&root).unwrap();
+        let user = std::ffi::OsStr::new("fixture-user");
+        assert_eq!(
+            super::systemd_lingering(&root, user),
+            super::Lingering::Disabled
+        );
+        std::fs::write(root.join(user), b"").unwrap();
+        assert_eq!(
+            super::systemd_lingering(&root, user),
+            super::Lingering::Enabled
+        );
+        assert_eq!(
+            super::systemd_lingering(&root, std::ffi::OsStr::new("../fixture-user")),
+            super::Lingering::Unknown
+        );
+        std::fs::remove_dir_all(&root).unwrap();
+    }
+
     use super::*;
 
     fn fixture(data: &str, config: &str, profile: &str) -> Paths {
@@ -833,55 +925,114 @@ mod tests {
         }
     }
 
+    #[test]
+    fn windows_batch_assignments_preserve_path_separators() {
+        for (data, config) in [
+            (r"C:\formless\", r"D:\formless"),
+            (r"C:\formless", r"D:\formless\"),
+            ("C:/formless/", "D:/formless"),
+            ("C:/formless", "D:/formless/"),
+        ] {
+            let paths = fixture(data, config, "default");
+            let p = plan_for(
+                &paths,
+                Path::new(r"C:\formless.exe"),
+                Path::new(r"C:\Users\A"),
+                ServiceOs::Windows,
+            )
+            .unwrap();
+            let lines = p.contents.lines().collect::<Vec<_>>();
+
+            assert_eq!(lines[2], format!("set \"FORMLESS_DATA_DIR={data}\""));
+            assert_eq!(lines[3], format!("set \"FORMLESS_CONFIG_DIR={config}\""));
+            assert!(lines.last().unwrap().contains("daemon serve --stay"));
+        }
+    }
+
     #[cfg(windows)]
     #[test]
-    fn native_cmd_preserves_literal_percent_and_exclamation_in_environment_values() {
+    fn native_cmd_preserves_service_assignment_paths_and_continues_script() {
         let base = std::env::temp_dir().join(format!("fl-svc-{}", uuid::Uuid::new_v4()));
+        let prefix_variable = concat!("FORMLESS_DATA_DIR", "_BACKUP");
         std::fs::create_dir_all(&base).unwrap();
-        let paths = fixture(
-            r"C:\a space & %TEMP%!\data",
-            r"C:\a space & %PATH%!\config",
-            "work",
-        );
-        let p = plan_for(
-            &paths,
-            Path::new(r"C:\formless.exe"),
-            &base,
-            ServiceOs::Windows,
-        )
-        .unwrap();
-        // Exercise the generated environment assignments using the native
-        // interpreter, without starting a daemon or registering any task.
-        let mut script = p
-            .contents
-            .lines()
-            .filter(|line| {
-                line.starts_with('@') || line.starts_with("setlocal ") || line.starts_with("set ")
-            })
-            .collect::<Vec<_>>()
-            .join("\r\n");
-        script.push_str("\r\nset FORMLESS_DATA_DIR\r\nset FORMLESS_CONFIG_DIR\r\n");
-        let file = base.join("fixture.cmd");
-        std::fs::write(&file, script).unwrap();
-        let out = std::process::Command::new("cmd.exe")
-            .args(["/D", "/V:ON", "/C"])
-            .arg(&file)
-            .output()
+        for (data, config) in [
+            (
+                r"C:\a space & %TEMP%!\data\",
+                r"D:\a space & %PATH%!\config",
+            ),
+            (
+                r"C:\a space & %TEMP%!\data",
+                r"D:\a space & %PATH%!\config\",
+            ),
+            ("C:/a space & %TEMP%!/data/", "D:/a space & %PATH%!/config"),
+            ("C:/a space & %TEMP%!/data", "D:/a space & %PATH%!/config/"),
+        ] {
+            let paths = fixture(data, config, "work");
+            let p = plan_for(
+                &paths,
+                Path::new(r"C:\formless.exe"),
+                &base,
+                ServiceOs::Windows,
+            )
             .unwrap();
-        assert!(
-            out.status.success(),
-            "{}",
-            String::from_utf8_lossy(&out.stderr)
-        );
-        let text = String::from_utf8_lossy(&out.stdout);
-        assert!(
-            text.contains(r"FORMLESS_DATA_DIR=C:\a space & %TEMP%!\data"),
-            "{text}"
-        );
-        assert!(
-            text.contains(r"FORMLESS_CONFIG_DIR=C:\a space & %PATH%!\config"),
-            "{text}"
-        );
+            let mut script = p
+                .contents
+                .lines()
+                .filter(|line| {
+                    line.starts_with('@')
+                        || line.starts_with("setlocal ")
+                        || line.starts_with("set ")
+                })
+                .collect::<Vec<_>>()
+                .join("\r\n");
+            script.push_str(
+                &format!("\r\nset {prefix_variable}=prefix-fixture\r\nset FORMLESS_DATA_DIR\r\nset FORMLESS_CONFIG_DIR\r\necho AFTER_ASSIGNMENTS\r\n"),
+            );
+            let file = base.join("fixture.cmd");
+            std::fs::write(&file, script).unwrap();
+            let out = std::process::Command::new("cmd.exe")
+                .args(["/D", "/V:ON", "/C"])
+                .arg(&file)
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            let text = String::from_utf8_lossy(&out.stdout);
+            let expected_data = format!("FORMLESS_DATA_DIR={data}");
+            let expected_config = format!("FORMLESS_CONFIG_DIR={config}");
+            let expected_prefix = format!("{prefix_variable}=prefix-fixture");
+            let output_lines = text.lines().collect::<Vec<_>>();
+            assert_eq!(
+                output_lines
+                    .iter()
+                    .filter(|line| line.starts_with("FORMLESS_DATA_DIR="))
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![expected_data.as_str()],
+                "{output_lines:?}"
+            );
+            assert_eq!(
+                output_lines
+                    .iter()
+                    .filter(|line| line.starts_with("FORMLESS_CONFIG_DIR="))
+                    .copied()
+                    .collect::<Vec<_>>(),
+                vec![expected_config.as_str()],
+                "{output_lines:?}"
+            );
+            assert!(
+                output_lines.contains(&expected_prefix.as_str()),
+                "{output_lines:?}"
+            );
+            assert_eq!(
+                output_lines.last().copied(),
+                Some("AFTER_ASSIGNMENTS"),
+                "{output_lines:?}"
+            );
+        }
         let _ = std::fs::remove_dir_all(base);
     }
 

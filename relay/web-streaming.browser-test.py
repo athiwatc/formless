@@ -24,8 +24,9 @@ import pathlib
 import threading
 from playwright.sync_api import sync_playwright
 
+from browser_fixture import artifact_dir, chromium_executable
+
 ROOT = pathlib.Path(__file__).resolve().parent
-os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', '/workspace/.formless-browsers')
 PASSES = 0
 
 
@@ -371,7 +372,7 @@ def live_reasoning_cases(page, name):
 
 def run_engine(p, name, url, out):
     start=PASSES
-    browser=p.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox']) if name=='chromium' else p.webkit.launch(executable_path=p.webkit.executable_path,headless=True)
+    browser=p.chromium.launch(executable_path=chromium_executable(p),headless=True,args=['--no-sandbox']) if name=='chromium' else p.webkit.launch(executable_path=p.webkit.executable_path,headless=True)
     context=browser.new_context(viewport={'width':1280,'height':900},reduced_motion='reduce')
     context.add_init_script(INIT)
     context.route('**/app.js',expose_script)
@@ -433,12 +434,16 @@ def run_engine(p, name, url, out):
     flush(page)
     check(page.evaluate('refs816.completed===document.querySelector(".streaming .md")?.firstChild'),name+' completed stream prefix retains old DOM blocks')
     drain(page)
-    page.evaluate(r'''() => {window.timer816=document.querySelector('[data-live-timer]')?.firstChild;if(!timer816)throw new Error('Missing live timer Text');window.timerData816=timer816.data;window.timerMutations816=[];
+    page.evaluate(r'''() => {window.timer816=document.querySelector('[data-live-timer]')?.firstChild;if(!timer816)throw new Error('Missing live timer Text');window.timerData816=timer816.data;
+      window.status816=document.querySelector('#live [data-live-timer]')?.closest('summary')?.querySelector('[data-live-status]')?.firstChild;
+      if(!status816)throw new Error('Missing live tool status Text');window.statusData816=status816.data;window.announcerData816=document.querySelector('#chat-announcer').textContent;window.timerMutations816=[];
       window.timerObserver816=new MutationObserver(items=>timerMutations816.push(...items));timerObserver816.observe(document.querySelector('#transcript'),{childList:true,subtree:true,characterData:true});
       __stream816.resetStats();window.realNow816=Date.now;Date.now=()=>realNow816()+3000;__raf816.tick(1000);Date.now=realNow816;
     }''')
     settle(page,25)
     check(page.evaluate('timer816===document.querySelector("[data-live-timer]").firstChild && timer816.data!==timerData816'),name+' elapsed interval updates existing time Text')
+    check(page.evaluate('status816===document.querySelector("#live [data-live-timer]").closest("summary").querySelector("[data-live-status]").firstChild && status816.data!==statusData816 && status816.data.includes("Running ·")'),name+' elapsed interval refreshes accessible tool duration')
+    check(page.evaluate('document.querySelector("#chat-announcer").textContent===announcerData816'),name+' elapsed interval leaves chat announcements unchanged')
     check(page.evaluate('__stream816.stats.history===0 && __stream816.stats.live===0'),name+' elapsed interval does not repaint transcript')
     check(page.evaluate('!timerMutations816.some(m=>m.type==="childList")'),name+' elapsed interval changes only text, not structure')
     page.evaluate('timerObserver816.disconnect();__raf816.release()')
@@ -576,8 +581,8 @@ def run_engine(p, name, url, out):
 
 def run():
     parser=argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('artifacts',nargs='?',default='/tmp/formless-816-browser')
-    parser.add_argument('--browser',choices=['all','chromium','webkit'],default='all',help='all is required for complete validation; a single engine is partial')
+    parser.add_argument('artifacts',nargs='?',default=artifact_dir('/tmp/formless-816-browser'))
+    parser.add_argument('--browser',choices=['all','chromium','webkit'],default=os.environ.get('FORMLESS_BROWSER_TEST_ENGINE','all'),help='all is required for complete validation; a single engine is partial')
     args=parser.parse_args()
     out=pathlib.Path(args.artifacts);out.mkdir(parents=True,exist_ok=True)
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),functools.partial(QuietHandler,directory=str(ROOT/'web')))

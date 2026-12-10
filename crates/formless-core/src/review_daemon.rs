@@ -532,20 +532,23 @@ impl Daemon {
                 } else {
                     None
                 };
-                let missing_marker = if !record.existed {
-                    original.as_ref().and_then(|missing| {
-                        store.as_ref().and_then(|store| {
-                            store
-                                .lookup_missing(
-                                    &retained_owner(session, &recorded.run_id, &record.path),
-                                    missing,
-                                )
-                                .ok()
-                                .flatten()
-                        })
-                    })
-                } else {
-                    None
+                let missing_marker = match (!record.existed, original.as_ref(), store.as_ref()) {
+                    (true, Some(missing), Some(store)) => match store.lookup_missing(
+                        &retained_owner(session, &recorded.run_id, &record.path),
+                        missing,
+                    ) {
+                        Ok(marker) => marker,
+                        Err(error) => {
+                            entry.view.files.push(excluded(
+                                &record.path,
+                                error.to_string(),
+                                before_hash,
+                                image.hash(),
+                            ));
+                            continue;
+                        }
+                    },
+                    _ => None,
                 };
                 if !record.existed && missing_marker.is_none() {
                     entry.view.files.push(excluded(&record.path,
@@ -938,11 +941,15 @@ impl Daemon {
         #[cfg(not(windows))]
         let _ = live;
         #[cfg(windows)]
+        let requires_confirmed_namespace = before.bytes.is_some() != after.bytes.is_some();
+        #[cfg(not(windows))]
+        let requires_confirmed_namespace = false;
+        #[cfg(windows)]
         let outcome = if let Some((prepared, source)) = prepared_move {
             retained_store
                 .as_ref()
                 .context("Retained store disappeared")?
-                .commit_move(prepared, &source)
+                .commit_move(prepared, source)
                 .map(|token| {
                     receipt.retained = Some(token);
                     Vec::new()
@@ -971,7 +978,7 @@ impl Daemon {
         let mut warnings=match outcome {
             Ok(warnings)=>warnings,
             Err(error)=>match &observed {
-                Ok(image) if image==&after=>vec![format!("File changed, but replacement reported an error: {error}. Private undo receipt {} is retained.",receipt.id)],
+                Ok(image) if image==&after && !requires_confirmed_namespace=>vec![format!("File changed, but replacement reported an error: {error}. Private undo receipt {} is retained.",receipt.id)],
                 Ok(image) if image==&before=>return Err(invalid(format!("No inverse edit was applied: {error}. Prepared private receipt {} is retained.",receipt.id))),
                 _=>{let _=journal.set_phase(&receipt,Phase::Ambiguous);return Err(invalid(format!("File state may have changed during replacement. No automatic retry or overwrite is allowed; private recovery receipt {} is retained.",receipt.id)));}
             }
@@ -1418,13 +1425,9 @@ impl Daemon {
                 "This Run is finishing. Your comment was not saved; retry after it finishes.",
             )));
         }
-        let step = active
-            .as_ref()
-            .and_then(|run| self.with_reader(|st| st.run_steps(&run.run_id)).ok())
-            .unwrap_or(0);
         let mut meta = json!({"review_context":context});
         if let Some(run) = &active {
-            meta["steer"] = json!({"step":step,"run_id":run.run_id});
+            meta["steer"] = json!({"run_id":run.run_id});
         }
         let message = self.with_store(|st| {
             st.append_message_meta(

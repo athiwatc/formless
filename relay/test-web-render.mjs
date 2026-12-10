@@ -5,10 +5,15 @@ import vm from 'node:vm';
 import assert from 'node:assert/strict';
 
 export function installEventRenderFixture(context, fn) {
+  context.announceChat ??= () => {};
+  context.completedRunAnswer ??= () => '';
+  context.announcedRun ??= null;
+  context.lastAnnouncedFinishedRun ??= null;
+  if (context.S) context.S.messages ??= [];
   // Event/session reducers use the production incremental live-text helpers.
   // Keep their state scoped to this VM, rather than stubbing cache resets.
   vm.runInContext('const liveText = { session: undefined, run: undefined, answer: {}, thinking: {}, answerSource: undefined, thinkingSource: undefined, expanded: false };\n'
-    + ['currentLiveText', 'appendLiveText', 'clearLiveText'].map(fn).join('\n'), context);
+    + ['currentLiveText', 'appendLiveText', 'clearLiveText', 'focusedLiveTools'].map(fn).join('\n'), context);
   // Keep presentation dependencies real when reducers render localized values.
   context.navigator ??= { language: 'en-US' };
   vm.runInContext(['uiLang', 'uiLocale', 'uiFormat', 'uiFixed', 'uiMoney'].map(fn).join('\n'), context);
@@ -25,6 +30,9 @@ export function installEventRenderFixture(context, fn) {
   context.withTranscriptLayout ??= update => update();
   context.resetReadingSession ??= () => {};
   context.renderSessions ??= () => {};
+  if (context.S && !context.S.drafts) context.S.drafts = {};
+  context.saveDraft ??= () => true;
+  context.autosize ??= () => {};
   context.reading ??= { session: null, anchor: null, saved: new Map() };
   vm.runInContext(['readingStreamMatches', 'remapReadingStream', 'commitReadingStream'].map(fn).join('\n'), context);
   context.flushEventRender = () => {
@@ -45,7 +53,7 @@ export function installEventRenderFixture(context, fn) {
 export function installHistoryFixture(context, fn) {
   // Intent fixtures omit diagram/layout DOM; real lifecycle runs in Chromium.
   context.refreshDiagrams ??= () => {};
+  context.tr ??= text => text;
   vm.runInContext('const historyRender = { session: undefined, turns: new Map(), live: null, welcome: null, banner: null };\n'
-    + ['reconcileChildren', 'updateText', 'sessionLoadNotice'].map(fn).join('\n'), context);
+    + ['releaseAttachmentObjectUrls', 'reconcileChildren', 'updateText', 'sessionLoadNotice', 'turnTimestamp'].map(fn).join('\n'), context);
 }
-

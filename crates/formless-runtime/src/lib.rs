@@ -4,8 +4,13 @@
 
 pub mod caps;
 mod clipboard_diagnostics;
+mod desktop_notification;
 mod dns;
+pub use desktop_notification::desktop_notify;
+#[cfg(any(target_os = "macos", test))]
+pub use desktop_notification::macos_notification_script;
 mod process_executable;
+pub mod process_group;
 mod processes;
 mod read_size;
 use read_size::ReadSize;
@@ -19,7 +24,7 @@ use anyhow::{anyhow, Result};
 use base64::Engine as _;
 use rquickjs::{context::EvalOptions, Context, Function, Runtime};
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -101,6 +106,19 @@ pub trait HostOps: Send + Sync {
     ) -> Result<Value, String> {
         Err("store is not available in this context".into())
     }
+    /// Exact membership, including keys whose stored value is JSON null.
+    fn kv_contains(&self, _namespace: &str, _key: &str) -> Result<bool, String> {
+        Err("store is not available in this context".into())
+    }
+    /// Return up to 1,000 matching keys in ascending order, after the cursor.
+    fn kv_list_page(
+        &self,
+        _namespace: &str,
+        _prefix: &str,
+        _after: Option<&str>,
+    ) -> Result<Vec<String>, String> {
+        Err("store is not available in this context".into())
+    }
     /// A live `fs.write` / `fs.append` / `fs.remove` / `fs.rename` is about
     /// to change `path` (each side of a rename): the daemon snapshots the
     /// file first so the Run's changes can be listed and reverted.
@@ -178,6 +196,16 @@ pub fn set_fetch_timeouts(connect_ms: u64, total_ms: u64) {
     FETCH_TIMEOUT_MS.store(total_ms.clamp(1, DAY_MS), Ordering::Relaxed);
 }
 
+/// Look up a host in the bounded native resolver pool. Callers on an async
+/// executor must run this wait on a blocking worker.
+pub fn resolve_host_until(
+    host: &str,
+    port: u16,
+    deadline: std::time::Instant,
+) -> Result<Vec<std::net::SocketAddr>, String> {
+    dns::resolve_host_until(host, port, deadline)
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct FetchTimeouts {
     connect_ms: u64,
@@ -249,6 +277,14 @@ fn read_capped(p: &std::path::Path) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
+fn rename_error(from: &Path, to: &Path, error: std::io::Error) -> String {
+    let mut message = format!("rename {} -> {}: {error}", from.display(), to.display());
+    if error.kind() == std::io::ErrorKind::CrossesDevices {
+        message.push_str(" (fs.rename cannot move directly across file systems)");
+    }
+    message
+}
+
 /// Set how many `tools.call` Invocations one sandbox may have in
 /// flight at once; the rest queue (SPEC §7.12, `scripts.max_parallel`).
 pub fn set_max_parallel_calls(n: u64) {
@@ -289,6 +325,7 @@ pub struct ExecRequest {
 pub struct ExecOutcome {
     pub output: Value,
     pub logs: Vec<String>,
+    pub after_stub: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -333,8 +370,57 @@ struct Stream {
     resp: reqwest::blocking::Response,
     timeouts: FetchTimeouts,
     enc: Enc,
-    /// Bytes read but not yet handed out (an incomplete UTF-8 sequence).
-    carry: Vec<u8>,
+    scratch: Vec<u8>,
+    /// Incomplete UTF-8 bytes at the beginning of scratch.
+    buffered: usize,
+    terminal_error: Option<String>,
+}
+
+impl Stream {
+    fn read_chunk(&mut self, size: usize) -> Result<(Value, bool), String> {
+        if let Some(error) = &self.terminal_error {
+            return Err(error.clone());
+        }
+        self.scratch.resize(size, 0);
+        let mut used = self.buffered;
+        loop {
+            let eof = match self.resp.read(&mut self.scratch[used..]) {
+                Ok(0) => true,
+                Ok(count) => {
+                    used += count;
+                    false
+                }
+                Err(error) => {
+                    let error = fetch_error(&error, self.timeouts, "reading response body");
+                    self.terminal_error = Some(error.clone());
+                    if used == 0 {
+                        return Err(error);
+                    }
+                    // Deliver the incomplete text using the same lossy policy
+                    // as EOF. The next read still reports the terminal error.
+                    self.buffered = 0;
+                    return Ok((encode(&self.scratch[..used], self.enc), false));
+                }
+            };
+            let mut cut = used;
+            if self.enc == Enc::Text && !eof {
+                let possible = utf8_cut(&self.scratch[..used]);
+                if std::str::from_utf8(&self.scratch[possible..used])
+                    .is_err_and(|error| error.error_len().is_none())
+                {
+                    cut = possible;
+                }
+            }
+            if cut != 0 || eof {
+                let data = encode(&self.scratch[..cut], self.enc);
+                self.scratch.copy_within(cut..used, 0);
+                self.buffered = used - cut;
+                return Ok((data, eof));
+            }
+            // Read again only when none of the bytes can yet be delivered.
+            // A valid UTF-8 carry is at most three bytes and size is at least four.
+        }
+    }
 }
 
 #[derive(Default)]
@@ -402,7 +488,7 @@ struct State {
     /// poll it so Esc stops them, not only the JS interpreter.
     cancel: Arc<AtomicBool>,
     /// Smoke/Replay key-value store: in memory, gone after the run.
-    kv_overlay: Mutex<std::collections::BTreeMap<(String, String), Value>>,
+    kv_overlay: Mutex<HashMap<String, BTreeMap<String, Option<Value>>>>,
     /// `tools.call` bookkeeping: each call runs on its own thread.
     calls: Mutex<AsyncCalls>,
     settled_tx: std::sync::mpsc::Sender<Settled>,
@@ -1034,6 +1120,12 @@ fn fetch_error(
         }
         if let Some(e) = e.downcast_ref::<std::io::Error>() {
             timeout |= e.kind() == std::io::ErrorKind::TimedOut;
+            // A custom I/O error's source() skips the wrapped error itself.
+            // Inspect it directly to retain its type without repeating its Display.
+            if let Some(inner) = e.get_ref() {
+                next = Some(inner);
+                continue;
+            }
         }
         parts.push(e.to_string());
         next = e.source();
@@ -1234,13 +1326,8 @@ const PROCESS_BASE_ENV: &[&str] = &[
 /// A `process:` grant's command and, for `process:git:status|log`, the
 /// first arguments it allows (None = any).
 pub fn process_grant(grant: &str) -> (&str, Option<Vec<&str>>) {
-    match grant.rsplit_once(':') {
-        // `C:\…` is a Windows path, not a command with sub-commands.
-        Some((cmd, subs)) if cmd.len() > 1 && !subs.is_empty() && !subs.contains(['/', '\\']) => {
-            (cmd, Some(subs.split('|').collect()))
-        }
-        _ => (grant, None),
-    }
+    let (cmd, scope) = formless_protocol::split_process_grant(grant);
+    (cmd, scope.map(|scope| scope.split('|').collect()))
 }
 
 fn process_allowed(allowed: &[String], cmd: &str, first_arg: Option<&str>) -> bool {
@@ -1445,7 +1532,7 @@ impl State {
                         Ok(Value::Null)
                     }
                     HostMode::Live => {
-                        notify(
+                        desktop_notify(
                             a["title"].as_str().unwrap_or_default(),
                             a["body"].as_str().unwrap_or_default(),
                         )?;
@@ -1490,49 +1577,43 @@ impl State {
                 let value = a.get("value").filter(|v| !v.is_null());
                 match self.mode {
                     HostMode::Live => self.ops.kv(op, ns, key, value),
-                    // Reads see real values (and this run's writes); writes
-                    // stay in memory.
-                    HostMode::DryRun => {
-                        let mut kv = self.kv_overlay.locked();
-                        let k = (ns.to_string(), key.to_string());
+                    mode => {
+                        let mut overlay = self.kv_overlay.locked();
+                        let values = overlay.entry(ns.to_owned()).or_default();
+                        let dry_run = mode == HostMode::DryRun;
                         match op {
-                            "get" => match kv.get(&k) {
-                                Some(v) => Ok(v.clone()),
-                                None => self.ops.kv(op, ns, key, None),
+                            "get" => match values.get(key) {
+                                Some(value) => Ok(value.clone().unwrap_or(Value::Null)),
+                                None if dry_run => self.ops.kv(op, ns, key, None),
+                                None => Ok(Value::Null),
                             },
                             "set" => {
-                                self.would(format!(
-                                    "store {key} = {}",
-                                    value.cloned().unwrap_or(Value::Null)
-                                ));
-                                kv.insert(k, value.cloned().unwrap_or(Value::Null));
+                                let value = value.cloned().unwrap_or(Value::Null);
+                                if dry_run {
+                                    self.would(format!("store {key} = {value}"));
+                                }
+                                values.insert(key.to_owned(), Some(value));
                                 Ok(Value::Null)
                             }
-                            "delete" => {
+                            "delete" if dry_run => {
+                                let present = match values.get(key) {
+                                    Some(value) => value.is_some(),
+                                    None => self.ops.kv_contains(ns, key)?,
+                                };
                                 self.would(format!("delete the stored {key}"));
-                                kv.insert(k, Value::Null);
-                                Ok(json!(true))
+                                values.insert(key.to_owned(), None);
+                                Ok(json!(present))
                             }
-                            _ => self.ops.kv(op, ns, key, value),
-                        }
-                    }
-                    HostMode::Smoke | HostMode::Replay => {
-                        let mut kv = self.kv_overlay.locked();
-                        let k = (ns.to_string(), key.to_string());
-                        Ok(match op {
-                            "get" => kv.get(&k).cloned().unwrap_or(Value::Null),
-                            "set" => {
-                                kv.insert(k, value.cloned().unwrap_or(Value::Null));
-                                Value::Null
+                            "delete" => Ok(json!(values.remove(key).is_some())),
+                            "list" if dry_run => {
+                                Ok(json!(self.dry_run_store_keys(ns, key, values)?))
                             }
-                            "delete" => json!(kv.remove(&k).is_some()),
-                            "list" => json!(kv
+                            "list" => Ok(json!(values
                                 .keys()
-                                .filter(|(n, key2)| n == ns && key2.starts_with(key))
-                                .map(|(_, key2)| key2.clone())
-                                .collect::<Vec<_>>()),
-                            other => return Err(format!("unknown store op {other}")),
-                        })
+                                .filter(|name| name.starts_with(key))
+                                .collect::<Vec<_>>())),
+                            other => Err(format!("unknown store op {other}")),
+                        }
                     }
                 }
             }
@@ -1626,11 +1707,11 @@ impl State {
             "fs_read" => {
                 let enc = enc_of(&a["encoding"])?;
                 let p = self.resolve(a["path"].as_str().unwrap_or_default(), false)?;
-                match self.overlay_get(&p) {
-                    Some(Some(bytes)) => {
-                        check_read_size(ReadSize::Exact(bytes.len() as u64))?;
-                        return Ok(encode(&bytes, enc));
-                    }
+                match self.overlay_read(&p, |bytes| {
+                    check_read_size(ReadSize::Exact(bytes.len() as u64))?;
+                    Ok(encode(bytes, enc))
+                }) {
+                    Some(Some(encoded)) => return encoded,
                     Some(None) => return Err(format!("not found: {}", p.display())),
                     None => {}
                 }
@@ -1653,7 +1734,7 @@ impl State {
                     // Capability must still be declared; the write lands in
                     // the overlay (readable this run, never on disk) (§8.4).
                     let mut full = if append {
-                        match self.overlay_get(&p) {
+                        match self.overlay_read(&p, <[u8]>::to_vec) {
                             Some(prev) => prev.unwrap_or_default(),
                             None if p.exists() => read_capped(&p)?,
                             None => Vec::new(),
@@ -1693,16 +1774,16 @@ impl State {
             }
             "fs_exists" => {
                 let p = self.resolve(a["path"].as_str().unwrap_or_default(), false)?;
-                Ok(json!(match self.overlay_get(&p) {
+                Ok(json!(match self.overlay_read(&p, |_| ()) {
                     Some(v) => v.is_some(),
                     None => p.exists(),
                 }))
             }
             "fs_stat" => {
                 let p = self.resolve(a["path"].as_str().unwrap_or_default(), false)?;
-                match self.overlay_get(&p) {
-                    Some(Some(b)) => {
-                        return Ok(json!({"type": "file", "size": b.len(), "modified_ms": null}))
+                match self.overlay_read(&p, <[u8]>::len) {
+                    Some(Some(size)) => {
+                        return Ok(json!({"type": "file", "size": size, "modified_ms": null}))
                     }
                     Some(None) => return Ok(Value::Null),
                     None => {}
@@ -1715,7 +1796,7 @@ impl State {
                         "readonly": m.permissions().readonly(),
                     })),
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Value::Null),
-                    Err(e) => Err(e.to_string()),
+                    Err(e) => Err(format!("{}: {e}", p.display())),
                 }
             }
             "fs_list" => self.fs_list(a),
@@ -1786,7 +1867,7 @@ impl State {
                 }
 
                 if self.mode.is_overlay() {
-                    let bytes = match self.overlay_get(&from) {
+                    let bytes = match self.overlay_read(&from, <[u8]>::to_vec) {
                         Some(Some(b)) => b,
                         Some(None) => return Err(format!("not found: {}", from.display())),
                         None if from.is_dir() => {
@@ -1806,7 +1887,7 @@ impl State {
                 if let Some(parent) = to.parent() {
                     self.create_tracked_directories(parent)?;
                 }
-                std::fs::rename(&from, &to).map_err(|e| e.to_string())?;
+                std::fs::rename(&from, &to).map_err(|e| rename_error(&from, &to, e))?;
                 self.changed(a["from"].as_str().unwrap_or_default(), &from, "rename");
                 self.changed(a["to"].as_str().unwrap_or_default(), &to, "rename");
                 Ok(Value::Null)
@@ -1817,22 +1898,23 @@ impl State {
                 let offset = a["offset"].as_u64().unwrap_or(0);
                 let size = a["size"].as_u64().unwrap_or(65536).clamp(4, 1 << 20) as usize;
                 self.guard_read(a["path"].as_str().unwrap_or_default(), &p, "file chunk")?;
-                let (buf, total) = match self.overlay_get(&p) {
-                    Some(Some(bytes)) => {
-                        let start = (offset as usize).min(bytes.len());
-                        let end = (start + size).min(bytes.len());
-                        (bytes[start..end].to_vec(), bytes.len() as u64)
-                    }
+                let overlay_chunk = self.overlay_read(&p, |bytes| {
+                    let start = offset.min(bytes.len() as u64) as usize;
+                    let end = (start + size).min(bytes.len());
+                    (bytes[start..end].to_vec(), bytes.len() as u64)
+                });
+                let (buf, total) = match overlay_chunk {
+                    Some(Some(chunk)) => chunk,
                     Some(None) => return Err(format!("not found: {}", p.display())),
                     None => {
-                        let mut f =
-                            std::fs::File::open(&p).map_err(|e| format!("{}: {e}", p.display()))?;
-                        let total = f.metadata().map_err(|e| e.to_string())?.len();
-                        f.seek(SeekFrom::Start(offset)).map_err(|e| e.to_string())?;
+                        let path_error = |e| format!("{}: {e}", p.display());
+                        let mut f = std::fs::File::open(&p).map_err(path_error)?;
+                        let total = f.metadata().map_err(path_error)?.len();
+                        f.seek(SeekFrom::Start(offset)).map_err(path_error)?;
                         let mut buf = Vec::with_capacity(size);
                         f.take(size as u64)
                             .read_to_end(&mut buf)
-                            .map_err(|e| e.to_string())?;
+                            .map_err(path_error)?;
                         (buf, total)
                     }
                 };
@@ -1850,18 +1932,64 @@ impl State {
         }
     }
 
-    /// Overlay entry for `p`: `Some(None)` if it or an ancestor was removed.
-    fn overlay_get(&self, p: &Path) -> Option<Option<Vec<u8>>> {
+    fn dry_run_store_keys(
+        &self,
+        namespace: &str,
+        prefix: &str,
+        values: &BTreeMap<String, Option<Value>>,
+    ) -> Result<Vec<String>, String> {
+        const LIST_LIMIT: usize = 1_000;
+        // SQLite's text-prefix expression cannot match a prefix containing NUL.
+        if prefix.contains('\0') {
+            return Ok(Vec::new());
+        }
+        let mut keys: BTreeSet<_> = values
+            .range(prefix.to_owned()..)
+            .take_while(|(key, _)| key.starts_with(prefix))
+            .filter(|(_, value)| value.is_some())
+            .take(LIST_LIMIT)
+            .map(|(key, _)| key.clone())
+            .collect();
+        let mut after = None;
+        'pages: loop {
+            if self.cancel.load(Ordering::Relaxed) {
+                return Err("interrupted".into());
+            }
+            let page = self.ops.kv_list_page(namespace, prefix, after.as_deref())?;
+            let exhausted = page.len() < LIST_LIMIT;
+            after = page.last().cloned();
+            for key in page {
+                if keys.len() == LIST_LIMIT && keys.last().is_some_and(|last| key >= *last) {
+                    break 'pages;
+                }
+                if !values.contains_key(&key) {
+                    keys.insert(key);
+                    if keys.len() > LIST_LIMIT {
+                        keys.pop_last();
+                    }
+                }
+            }
+            if exhausted {
+                break;
+            }
+        }
+        Ok(keys.into_iter().collect())
+    }
+
+    /// Inspect an exact overlay entry while holding the lock. A removed entry
+    /// or ancestor returns `Some(None)`. The callback only reads the borrowed
+    /// bytes and must perform no filesystem access or reacquire the overlay.
+    fn overlay_read<T>(&self, path: &Path, inspect: impl FnOnce(&[u8]) -> T) -> Option<Option<T>> {
         if !self.mode.is_overlay() {
             return None;
         }
-        let g = self.overlay.lock().ok()?;
-        if let Some(v) = g.get(&p.to_string_lossy().to_string()) {
-            return Some(v.clone());
+        let overlay = self.overlay.lock().ok()?;
+        if let Some(entry) = overlay.get(path.to_string_lossy().as_ref()) {
+            return Some(entry.as_deref().map(inspect));
         }
-        p.ancestors()
+        path.ancestors()
             .skip(1)
-            .any(|a| matches!(g.get(&a.to_string_lossy().to_string()), Some(None)))
+            .any(|ancestor| matches!(overlay.get(ancestor.to_string_lossy().as_ref()), Some(None)))
             .then_some(None)
     }
 
@@ -1875,12 +2003,12 @@ impl State {
         let p = self.resolve(a["path"].as_str().unwrap_or_default(), false)?;
         let details = a["details"].as_bool().unwrap_or(false);
         let mut entries: std::collections::BTreeMap<String, Value> = Default::default();
-        if self.overlay_get(&p) != Some(None) {
+        if self.overlay_read(&p, |_| ()) != Some(None) {
             if let Some(rd) =
                 listing_directory(&p, self.mode.is_overlay(), |path| std::fs::read_dir(path))?
             {
                 for e in rd {
-                    let e = e.map_err(|e| e.to_string())?;
+                    let e = e.map_err(|e| format!("{}: {e}", p.display()))?;
                     let name = e.file_name().to_string_lossy().to_string();
                     let entry_path = e.path();
                     let raw_entry = entry_path
@@ -2208,7 +2336,9 @@ impl State {
                 resp,
                 timeouts,
                 enc,
-                carry: Vec::new(),
+                scratch: Vec::new(),
+                buffered: 0,
+                terminal_error: None,
             },
         );
         meta["id"] = json!(id);
@@ -2224,40 +2354,16 @@ impl State {
             // Smoke stub (id 0) or an already-closed stream: empty body.
             return Ok(json!({"data": "", "eof": true}));
         };
-        let (mut s, read) = self.cancellable(move || {
-            let mut buf = std::mem::take(&mut s.carry);
-            let mut eof = false;
-            while buf.len() < size {
-                let mut chunk = vec![0u8; size - buf.len()];
-                let n = match s.resp.read(&mut chunk) {
-                    Ok(n) => n,
-                    Err(e) => {
-                        let error = fetch_error(&e, s.timeouts, "reading response body");
-                        return Ok((s, Err(error)));
-                    }
-                };
-                if n == 0 {
-                    eof = true;
-                    break;
-                }
-                buf.extend_from_slice(&chunk[..n]);
-            }
-            Ok((s, Ok((buf, eof))))
+        let (s, read) = self.cancellable(move || {
+            let read = s.read_chunk(size);
+            Ok((s, read))
         })?;
-        let (mut buf, eof) = match read {
-            Ok(r) => r,
-            Err(e) => {
-                self.streams.locked().insert(id, s);
-                return Err(e);
-            }
-        };
-        if s.enc == Enc::Text && !eof {
-            let cut = utf8_cut(&buf).max(1);
-            s.carry = buf.split_off(cut);
+        if self.cancel.load(Ordering::SeqCst) {
+            return Err("interrupted".into());
         }
-        let out = json!({"data": encode(&buf, s.enc), "eof": eof && s.carry.is_empty()});
         self.streams.locked().insert(id, s);
-        Ok(out)
+        let (data, eof) = read?;
+        Ok(json!({"data": data, "eof": eof}))
     }
 
     fn process_start(&self, a: &Value) -> Result<Option<processes::Process>, String> {
@@ -2442,23 +2548,14 @@ impl State {
 
     fn process_run(&self, a: &Value) -> Result<Value, String> {
         let Some(process) = self.process_start(a)? else {
-            return Ok(self.process_stub());
+            return Ok(processes::RunOutput::new(0, Enc::Text).finish(self.process_stub()));
         };
         let cap = MAX_PROCESS_OUTPUT.load(Ordering::Relaxed) as usize;
-        let mut stdout = Vec::new();
-        let mut stderr = Vec::new();
-        let mut truncated = false;
+        let mut output = processes::RunOutput::new(cap, enc_of(&a["encoding"])?);
         while let Some((is_stdout, chunk)) = process.read_bytes(65536)? {
-            let out = if is_stdout { &mut stdout } else { &mut stderr };
-            let room = cap.saturating_sub(out.len());
-            out.extend_from_slice(&chunk[..chunk.len().min(room)]);
-            truncated |= chunk.len() > room;
+            output.push(is_stdout, &chunk);
         }
-        let mut result = process.wait()?;
-        result["stdout"] = encode(&stdout, enc_of(&a["encoding"])?);
-        result["stderr"] = encode(&stderr, Enc::Text);
-        result["truncated"] = json!(truncated || result["truncated"] == true);
-        Ok(result)
+        Ok(output.finish(process.wait()?))
     }
 
     fn process_spawn(&self, a: &Value) -> Result<Value, String> {
@@ -2842,51 +2939,133 @@ fn run_capture_impl(
     stdin_text: Option<&str>,
     detailed: bool,
 ) -> Result<String, String> {
-    use std::io::Write;
-    // All stdin-bearing callers are clipboard writes. Protect their errors
-    // on every platform, including the legacy non-detailed helper path.
-    let protected_diagnostics = detailed || stdin_text.is_some();
-    let mut child = std::process::Command::new(cmd)
-        .args(args)
-        .stdin(std::process::Stdio::piped())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .map_err(|e| {
-            if protected_diagnostics {
-                clipboard_diagnostics::failure(cmd, "could not spawn", &e.to_string(), stdin_text)
-            } else {
-                format!("{cmd}: {e}")
-            }
-        })?;
-    if let Some(text) = stdin_text {
-        if let Some(mut stdin) = child.stdin.take() {
-            let _ = stdin.write_all(text.as_bytes());
-        }
-    }
-    let out = child.wait_with_output().map_err(|e| {
-        if protected_diagnostics {
-            clipboard_diagnostics::failure(cmd, "could not wait", &e.to_string(), stdin_text)
-        } else {
-            e.to_string()
-        }
-    })?;
-    if !out.status.success() {
-        if protected_diagnostics {
-            return Err(clipboard_diagnostics::failure(
-                cmd,
-                &format!("exited unsuccessfully ({})", out.status),
-                &String::from_utf8_lossy(&out.stderr),
-                stdin_text,
-            ));
-        }
-        return Err(format!(
-            "{cmd} failed: {}",
-            String::from_utf8_lossy(&out.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&out.stdout).to_string())
+    run_capture_until(
+        cmd,
+        args,
+        stdin_text,
+        detailed,
+        std::time::Duration::from_secs(2),
+    )
 }
+
+fn run_capture_until(
+    cmd: &str,
+    args: &[&str],
+    stdin_text: Option<&str>,
+    detailed: bool,
+    timeout: std::time::Duration,
+) -> Result<String, String> {
+    use std::process::{Command, Stdio};
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    // All stdin-bearing callers are clipboard writes. Protect their errors
+    // and avoid retaining pipes from the background clipboard owner.
+    let protected_diagnostics = detailed || stdin_text.is_some();
+    let write = stdin_text.is_some();
+    let mut command = Command::new(cmd);
+    command.args(args);
+    if write {
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+    } else {
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt as _;
+        command.process_group(0);
+    }
+    let program = cmd.to_owned();
+    let input = stdin_text.map(|text| text.as_bytes().to_vec());
+    std::thread::Builder::new()
+        .name("formless-system-helper".into())
+        .spawn(move || {
+            let failure = |kind: &str, detail: &str| {
+                if protected_diagnostics {
+                    clipboard_diagnostics::failure(&program, kind, detail, write.then_some(""))
+                } else {
+                    format!("{program}: {kind}: {detail}")
+                }
+            };
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|error| failure("could not start helper runtime", &error.to_string()))?;
+            runtime.block_on(async {
+                let mut child = tokio::process::Command::from(command)
+                    .kill_on_drop(true)
+                    .spawn()
+                    .map_err(|error| failure("could not spawn", &error.to_string()))?;
+                let stdin = child.stdin.take();
+                let stdout = child.stdout.take();
+                let stderr = child.stderr.take();
+                let send = async {
+                    match (stdin, input) {
+                        (Some(mut pipe), Some(input)) => pipe.write_all(&input).await,
+                        _ => Ok(()),
+                    }
+                };
+                async fn read(
+                    pipe: Option<impl tokio::io::AsyncRead + Unpin>,
+                ) -> std::io::Result<Vec<u8>> {
+                    let mut bytes = Vec::new();
+                    if let Some(mut pipe) = pipe {
+                        pipe.read_to_end(&mut bytes).await?;
+                    }
+                    Ok(bytes)
+                }
+                let result = tokio::time::timeout(timeout, async {
+                    let (sent, stdout, stderr) = tokio::join!(send, read(stdout), read(stderr));
+                    let status = child.wait().await?;
+                    Ok::<_, std::io::Error>((status, sent, stdout?, stderr?))
+                })
+                .await;
+                let (status, sent, stdout, stderr) = match result {
+                    Ok(Ok(output)) => output,
+                    Ok(Err(error)) => return Err(failure("could not wait", &error.to_string())),
+                    Err(_) => {
+                        #[cfg(unix)]
+                        if let Some(pid) = child.id() {
+                            // The leader is still owned until wait succeeds.
+                            unsafe { libc::kill(-(pid as libc::pid_t), libc::SIGKILL) };
+                        }
+                        let _ = tokio::time::timeout(
+                            std::time::Duration::from_millis(100),
+                            child.kill(),
+                        )
+                        .await;
+                        return Err(format!("{program}: timed out"));
+                    }
+                };
+                if !status.success() {
+                    let detail = String::from_utf8_lossy(&stderr);
+                    return if protected_diagnostics {
+                        Err(failure(
+                            &format!("exited unsuccessfully ({status})"),
+                            &detail,
+                        ))
+                    } else {
+                        Err(format!("{program} failed: {}", detail.trim()))
+                    };
+                }
+                sent.map_err(|error| failure("could not write stdin", &error.to_string()))?;
+                Ok(String::from_utf8_lossy(&stdout).into_owned())
+            })
+        })
+        .map_err(|error| format!("{cmd}: could not start helper worker: {error}"))?
+        .join()
+        .map_err(|_| format!("{cmd}: helper worker failed"))?
+}
+
+#[cfg(windows)]
+const POWERSHELL_CLIPBOARD_WRITE: &str =
+    "[Console]::InputEncoding = [Text.UTF8Encoding]::new($false); \
+     Set-Clipboard -Value ([Console]::In.ReadToEnd()) -ErrorAction Stop";
 
 fn clipboard_read() -> Result<String, String> {
     #[cfg(target_os = "macos")]
@@ -2921,7 +3100,12 @@ pub fn clipboard_write(text: &str) -> Result<(), String> {
     {
         run_capture(
             "powershell",
-            &["-NoProfile", "-Command", "Set-Clipboard -Value $input"],
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                POWERSHELL_CLIPBOARD_WRITE,
+            ],
             Some(text),
         )
         .map(|_| ())
@@ -2934,28 +3118,6 @@ pub fn clipboard_write(text: &str) -> Result<(), String> {
     {
         let _ = text;
         Err("clipboard unsupported on this platform".into())
-    }
-}
-
-fn notify(title: &str, body: &str) -> Result<(), String> {
-    #[cfg(target_os = "macos")]
-    {
-        let esc = |s: &str| s.replace('\\', "\\\\").replace('"', "\\\"");
-        let script = format!(
-            "display notification \"{}\" with title \"{}\"",
-            esc(body),
-            esc(title)
-        );
-        run_capture("osascript", &["-e", &script], None).map(|_| ())
-    }
-    #[cfg(all(unix, not(target_os = "macos")))]
-    {
-        run_capture("notify-send", &[title, body], None).map(|_| ())
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = (title, body);
-        Err("notifications unsupported on this platform".into())
     }
 }
 
@@ -3310,6 +3472,7 @@ pub fn execute(req: &ExecRequest, ops: Arc<dyn HostOps>) -> Result<ExecOutcome, 
     // including on early error paths, as required by rquickjs::Persistent.
     #[derive(Clone)]
     struct Rejection {
+        sequence: u64,
         message: String,
         reason: rquickjs::Persistent<rquickjs::Value<'static>>,
     }
@@ -3325,24 +3488,47 @@ pub fn execute(req: &ExecRequest, ops: Arc<dyn HostOps>) -> Result<ExecOutcome, 
     let unhandled: Rejections = Default::default();
     let _clear_rejections = ClearRejections(unhandled.clone());
     let rejected = unhandled.clone();
+    let next_sequence = std::cell::Cell::new(0);
     runtime.set_host_promise_rejection_tracker(Some(Box::new(
         move |ctx, promise, reason, handled| {
             let promise = rquickjs::Persistent::save(&ctx, promise);
             if handled {
                 rejected.borrow_mut().remove(&promise);
             } else {
+                let sequence = {
+                    let mut rejected = rejected.borrow_mut();
+                    let entry = rejected.entry(promise.clone());
+                    // Re-observing a still-tracked Promise retains its place.
+                    // If handled and later reinserted, it gets a new sequence.
+                    let sequence = match &entry {
+                        std::collections::hash_map::Entry::Occupied(entry) => entry.get().sequence,
+                        std::collections::hash_map::Entry::Vacant(_) => {
+                            let sequence = next_sequence.get();
+                            next_sequence.set(sequence + 1);
+                            sequence
+                        }
+                    };
+                    entry.insert_entry(Rejection {
+                        sequence,
+                        message: String::new(),
+                        reason: rquickjs::Persistent::save(&ctx, reason.clone()),
+                    });
+                    sequence
+                };
+                // Reading an Error message can call JS. The observation is
+                // already ordered, and any handling during the read is final.
                 let message = reason
                     .as_exception()
                     .and_then(|e| e.message())
                     .or_else(|| reason.as_string().and_then(|s| s.to_string().ok()))
                     .unwrap_or_else(|| format!("{reason:?}"));
-                rejected.borrow_mut().insert(
-                    promise,
-                    Rejection {
-                        message,
-                        reason: rquickjs::Persistent::save(&ctx, reason),
-                    },
-                );
+                if let Some(entry) = rejected
+                    .borrow_mut()
+                    .get_mut(&promise)
+                    .filter(|entry| entry.sequence == sequence)
+                {
+                    entry.message = message;
+                }
             }
         },
     )));
@@ -3455,8 +3641,14 @@ pub fn execute(req: &ExecRequest, ops: Arc<dyn HostOps>) -> Result<ExecOutcome, 
              tools.call returns a Promise, await every call"
         )));
     }
-    let rejection = unhandled.borrow().values().next().cloned();
-    if let Some(rejection) = rejection {
+    let rejection = {
+        let unhandled = unhandled.borrow();
+        unhandled
+            .values()
+            .min_by_key(|rejection| rejection.sequence)
+            .map(|first| (first.clone(), unhandled.len() - 1))
+    };
+    if let Some((rejection, extras)) = rejection {
         let mut message = format!("unhandled Promise rejection: {}", rejection.message);
         let nested = ctx.with(|ctx| {
             let reason = rejection.reason.clone().restore(&ctx).ok()?;
@@ -3470,6 +3662,19 @@ pub fn execute(req: &ExecRequest, ops: Arc<dyn HostOps>) -> Result<ExecOutcome, 
             nested_error(&ctx, reason)
         });
         let mut error = err(&message);
+        if extras > 0 && error.kind != ExecErrorKind::Cancelled {
+            if !error.message.ends_with('\n') {
+                error.message.push('\n');
+            }
+            let noun = if extras == 1 {
+                "rejection"
+            } else {
+                "rejections"
+            };
+            error
+                .message
+                .push_str(&format!("and {extras} more unhandled {noun}"));
+        }
         error.nested = nested;
         return Err(error);
     }
@@ -3486,7 +3691,11 @@ pub fn execute(req: &ExecRequest, ops: Arc<dyn HostOps>) -> Result<ExecOutcome, 
         )));
     }
     let logs = state.logs.lock().map(|l| l.snapshot()).unwrap_or_default();
-    Ok(ExecOutcome { output, logs })
+    Ok(ExecOutcome {
+        output,
+        logs,
+        after_stub: state.stubbed.load(Ordering::SeqCst),
+    })
 }
 
 /// Convenience for callers that only need a Result.
@@ -3497,6 +3706,15 @@ pub fn execute_anyhow(req: &ExecRequest, ops: Arc<dyn HostOps>) -> Result<ExecOu
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn macos_notifications_put_multiline_messages_on_one_source_line() {
+        let script = macos_notification_script("title\rline", "first\r\nsecond \"quoted\" \\");
+        assert_eq!(
+            script,
+            r#"display notification "first second \"quoted\" \\" with title "title line""#
+        );
+    }
 
     #[test]
     fn log_buffer_counts_empty_lines_and_retains_tool_text() {
@@ -3540,6 +3758,58 @@ mod tests {
                 && error.contains("fs.readChunks")
                 && error.contains("fs.readLines")
         );
+    }
+
+    #[test]
+    fn fs_error_messages_name_the_paths_and_explain_cross_filesystem_renames() {
+        let fixture = std::env::temp_dir().join(format!("fl-io-error-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir(&fixture).unwrap();
+        struct RemoveDirectory(PathBuf);
+        impl Drop for RemoveDirectory {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _cleanup = RemoveDirectory(fixture.clone());
+        let root = fixture.canonicalize().unwrap();
+        let from = root.join("missing.txt");
+        let to = root.join("destination.txt");
+        let run = |code: &str| {
+            let mut request = live(code);
+            request.caps = Capabilities::parse(&[
+                format!("fs:read:{}", root.display()),
+                format!("fs:write:{}", root.display()),
+            ])
+            .unwrap();
+            request.input = json!({"root": root, "from": from, "to": to});
+            execute(&request, Arc::new(NoHostOps))
+        };
+        let error = run("function run(i) { fs.rename(i.from, i.to); }").unwrap_err();
+        assert_eq!(error.kind, ExecErrorKind::Js);
+        assert!(
+            error
+                .message
+                .contains(&format!("rename {} -> {}", from.display(), to.display())),
+            "{}",
+            error.message
+        );
+        assert_eq!(
+            run("function run(i) { return fs.stat(i.from); }")
+                .unwrap()
+                .output,
+            Value::Null
+        );
+
+        let error = run("function run(i) { fs.readChunks(i.root, 16, () => {}); }").unwrap_err();
+        assert_eq!(error.kind, ExecErrorKind::Js);
+        assert!(
+            error.message.contains(&root.display().to_string()),
+            "{}",
+            error.message
+        );
+
+        let error = rename_error(&from, &to, std::io::ErrorKind::CrossesDevices.into());
+        assert!(error.contains("fs.rename cannot move directly across file systems"));
     }
 
     #[test]
@@ -3973,6 +4243,10 @@ mod tests {
         assert_eq!(
             process_grant("C:\\tools\\x.exe"),
             ("C:\\tools\\x.exe", None)
+        );
+        assert_eq!(
+            process_grant("C:/Program Files/git.exe:status|log"),
+            ("C:/Program Files/git.exe", Some(vec!["status", "log"]))
         );
         let allowed = vec!["git:status|log".to_string()];
         assert!(process_allowed(&allowed, "git", Some("log")));
@@ -4673,6 +4947,24 @@ mod tests {
     }
 
     #[test]
+    fn smoke_and_replay_store_use_only_their_own_membership() {
+        for mode in [HostMode::Smoke, HostMode::Replay] {
+            let mut request = live(
+                r#"function run() {
+                const before = store.list('');
+                store.set('n', null);
+                const after = store.list('n');
+                return [before, after, store.get('n'), store.delete('n'), store.delete('n'), store.list('')];
+            }"#,
+            );
+            request.mode = mode;
+            request.caps = Capabilities::parse(&["store".into()]).unwrap();
+            let result = execute(&request, Arc::new(NoHostOps)).unwrap().output;
+            assert_eq!(result, json!([[], ["n"], null, true, false, []]));
+        }
+    }
+
+    #[test]
     fn fs_list_open_keeps_the_first_error_without_consuming_a_later_success() {
         use std::{cell::Cell, collections::VecDeque, io};
         let path = Path::new("synthetic-listing-path");
@@ -4728,6 +5020,7 @@ mod tests {
         std::fs::write(root.join("a.txt"), "aa").unwrap();
         std::fs::write(root.join("b.txt"), "bbb").unwrap();
         std::fs::create_dir(root.join("目录")).unwrap();
+        std::fs::write(root.join("目录/disk.txt"), "hidden on disk").unwrap();
         let request = |code: &str, mode| {
             let mut req = live(code);
             req.mode = mode;
@@ -4768,6 +5061,38 @@ mod tests {
                 out,
                 json!({"before":[],"after":["made"],"details":[{"name":"made","type":"file","size":3}]})
             );
+            let content = "fixture ไทย 日本語\n".repeat(9000);
+            let mut stream = request(
+                r#"function run(i) {
+                    const dir = i.root + '/目录';
+                    fs.remove(dir, {recursive:true});
+                    const hidden = dir + '/disk.txt';
+                    const path = dir + '/overlay.txt';
+                    fs.write(path, i.content);
+                    const chunks = [];
+                    fs.readChunks(path, 65536, chunk => chunks.push(chunk));
+                    return {
+                        content: chunks.join(''), chunks: chunks.length,
+                        exists: fs.exists(path), stat: fs.stat(path),
+                        hidden: fs.exists(hidden), hiddenStat: fs.stat(hidden),
+                        diskFallback: fs.read(i.root + '/b.txt'),
+                    };
+                }"#,
+                mode,
+            );
+            stream.input["content"] = json!(content);
+            let result = execute(&stream, Arc::new(NoHostOps)).unwrap().output;
+            assert_eq!(result["content"], content);
+            assert!(result["chunks"].as_u64().unwrap() > 1);
+            assert_eq!(result["exists"], true);
+            assert_eq!(
+                result["stat"],
+                json!({"type":"file","size":content.len(),"modified_ms":null})
+            );
+            assert_eq!(result["hidden"], false);
+            assert_eq!(result["hiddenStat"], Value::Null);
+            assert_eq!(result["diskFallback"], "bbb");
+            assert!(!root.join("目录/overlay.txt").exists());
         }
         assert_eq!(std::fs::read_to_string(root.join("a.txt")).unwrap(), "aa");
         assert_eq!(std::fs::read_to_string(root.join("b.txt")).unwrap(), "bbb");
@@ -4898,10 +5223,154 @@ mod tests {
     }
 
     #[test]
+    fn unhandled_rejections_follow_observation_order_and_count_only_extras() {
+        for (handle_first, expected, extra_count) in
+            [(false, "first observed", 2), (true, "second observed", 1)]
+        {
+            let mut req = live(
+                "function first() { return new Error('first observed'); }
+                 function second() { return new Error('second observed'); }
+                 function run(input) {
+                   const pending = Promise.reject(first());
+                   Promise.reject(second());
+                   Promise.reject(new Error('third observed'));
+                   if (input.handle_first) pending.catch(() => {});
+                   return 1;
+                 }",
+            );
+            req.input = json!({"handle_first": handle_first});
+            let error = execute(&req, Arc::new(NoHostOps)).unwrap_err();
+            assert!(
+                error
+                    .message
+                    .starts_with(&format!("unhandled Promise rejection: {expected}\n")),
+                "{}",
+                error.message
+            );
+            let frame = if handle_first { "second" } else { "first" };
+            assert!(error
+                .message
+                .contains(&format!("{frame} (formless-tool.js:")));
+            for other in ["first observed", "second observed", "third observed"] {
+                if other != expected {
+                    assert!(!error.message.contains(other), "{}", error.message);
+                }
+            }
+            assert_eq!(
+                error.message.lines().last().unwrap(),
+                format!(
+                    "and {extra_count} more unhandled rejection{}",
+                    if extra_count == 1 { "" } else { "s" }
+                )
+            );
+            assert!(error.nested.is_none());
+        }
+    }
+
+    #[test]
+    fn rejection_order_is_recorded_before_reading_the_message() {
+        let req = live(
+            "function run() {
+               const first = new Error();
+               Object.defineProperty(first, 'message', { get() {
+                 Promise.reject('observed while reading');
+                 return 'observed first';
+               } });
+               Promise.reject(first);
+               return 1;
+             }",
+        );
+        let error = execute(&req, Arc::new(NoHostOps)).unwrap_err();
+        assert!(
+            error
+                .message
+                .starts_with("unhandled Promise rejection: observed first\n"),
+            "{}",
+            error.message
+        );
+        assert!(error.message.ends_with("and 1 more unhandled rejection"));
+        assert!(!error.message.contains("observed while reading"));
+    }
+
+    #[test]
+    fn selected_rejection_keeps_its_nested_detail_and_pending_calls_take_precedence() {
+        let nested = live(
+            "async function run() {
+               try { await tools.call('bad', {}); }
+               catch (error) {
+                 Promise.reject(error);
+                 Promise.reject(new Error('other rejection'));
+               }
+               return 1;
+             }",
+        );
+        let error = execute(&nested, Arc::new(SlowOps)).unwrap_err();
+        let detail = error.nested.as_ref().unwrap();
+        assert_eq!((&*detail.tool, &*detail.detail), ("bad", "bad tool"));
+        assert!(error
+            .message
+            .starts_with("unhandled Promise rejection: bad tool\n"));
+        assert!(error.message.contains("run (formless-tool.js:2:"));
+        assert!(error.message.ends_with("and 1 more unhandled rejection"));
+        assert!(!error.message.contains("other rejection"));
+
+        let pending = live(
+            "function run() {
+               Promise.reject(new Error('first'));
+               Promise.reject(new Error('second'));
+               tools.call('t', {});
+               return 1;
+             }",
+        );
+        let error = execute(&pending, Arc::new(SlowOps)).unwrap_err();
+        assert!(
+            error.message.contains("await every call"),
+            "{}",
+            error.message
+        );
+        assert!(!error.message.contains("unhandled Promise rejection"));
+        assert!(error.nested.is_none());
+
+        let single = live("function run() { Promise.reject('single'); return 1; }");
+        let error = execute(&single, Arc::new(NoHostOps)).unwrap_err();
+        assert_eq!(error.message, "unhandled Promise rejection: single");
+
+        let early = live("Promise.reject('early floating'); throw new Error('early stop');");
+        let error = execute(&early, Arc::new(NoHostOps)).unwrap_err();
+        assert!(!error.message.contains("unhandled Promise rejection"));
+    }
+
+    #[test]
     fn rejections_handled_before_completion_do_not_fail() {
         let req = live("async function run() { const p = Promise.reject(new Error('later handled')); await tools.call('t', {}); p.catch(() => {}); return 7; }");
         let out = execute(&req, Arc::new(SlowOps)).unwrap();
         assert_eq!(out.output, json!(7));
+    }
+
+    #[test]
+    fn fetch_errors_keep_the_kind_of_wrapped_io_errors() {
+        let timeouts = FetchTimeouts {
+            connect_ms: 1_000,
+            total_ms: 1_200,
+        };
+        let phase = "reading response body";
+        let timeout = std::io::Error::other(std::io::Error::other(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "fixture deadline",
+        )));
+        assert_eq!(
+            fetch_error(&timeout, timeouts, phase),
+            "fetch timed out: fixture deadline (reading response body, configured tools.fetch_connect_timeout_secs=1s, tools.fetch_timeout_secs=1.2s)"
+        );
+
+        let eof = std::io::Error::other(std::io::Error::new(
+            std::io::ErrorKind::UnexpectedEof,
+            "operation timed out",
+        ));
+        assert_eq!(
+            fetch_error(&eof, timeouts, phase),
+            "fetch failed: operation timed out"
+        );
     }
 
     /// The peer remains connected until the request's own deadline closes it.
@@ -5009,6 +5478,7 @@ mod tests {
             let cancel = Arc::new(AtomicBool::new(false));
             let flag = cancel.clone();
             let (completed_tx, completed_rx) = std::sync::mpsc::channel();
+            let (return_tx, return_rx) = std::sync::mpsc::channel();
             let caller = std::thread::spawn(move || {
                 cancellable_work(&flag, move || {
                     let result = send_prepared_timeout_request(req, addr, &client).and_then(
@@ -5022,6 +5492,9 @@ mod tests {
                     // A completion signal from inside the abandoned worker, not
                     // merely the caller returning or a sleep that hopes it stopped.
                     completed_tx.send(result.clone()).unwrap();
+                    // Keep the real I/O deadline, but don't race delivering its
+                    // result against scheduling the cancellation observer.
+                    let _ = return_rx.recv_timeout(std::time::Duration::from_secs(5));
                     result
                 })
             });
@@ -5030,6 +5503,7 @@ mod tests {
                 .unwrap();
             cancel.store(true, Ordering::SeqCst);
             assert_eq!(caller.join().unwrap().unwrap_err(), "interrupted");
+            return_tx.send(()).unwrap();
             let error = completed_rx
                 .recv_timeout(std::time::Duration::from_secs(2))
                 .unwrap()

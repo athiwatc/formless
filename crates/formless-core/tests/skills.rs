@@ -1,7 +1,7 @@
 //! Skills (SPEC §7.10): SKILL.md parsing, installs from a folder, a zip and
 //! git, versioning, trust (installed disabled) and safe file reads.
 
-use formless_core::skills::{has_scripts, install, parse_skill_md, read_file};
+use formless_core::skills::{install, parse_skill_md, read_file, script_flags, validate_name};
 use formless_core::{Paths, Store};
 
 struct Fixture(std::path::PathBuf);
@@ -33,13 +33,23 @@ fn temp_paths(tag: &str) -> (Fixture, Paths) {
 
 fn write_skill(dir: &std::path::Path, name: &str, body: &str) {
     std::fs::create_dir_all(dir.join("scripts")).unwrap();
+    std::fs::create_dir_all(dir.join("bin")).unwrap();
     std::fs::write(
         dir.join("SKILL.md"),
         format!("---\nname: {name}\ndescription: >\n  Turn spreadsheets into\n  tidy reports.\n---\n\n{body}\n"),
     )
     .unwrap();
     std::fs::write(dir.join("reference.md"), "extra notes").unwrap();
-    std::fs::write(dir.join("scripts/fix.py"), "print('hi')").unwrap();
+    std::fs::write(dir.join("scripts/run"), b"#!\n").unwrap();
+    std::fs::write(dir.join("bin/fake-elf"), b"\x7fELF").unwrap();
+}
+
+#[cfg(unix)]
+fn mark_inert_file_executable(path: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let mut permissions = std::fs::metadata(path).unwrap().permissions();
+    permissions.set_mode(permissions.mode() | 0o100);
+    std::fs::set_permissions(path, permissions).unwrap();
 }
 
 #[test]
@@ -54,18 +64,126 @@ fn skill_md_frontmatter_is_parsed_and_validated() {
     );
     assert!(parse_skill_md("no frontmatter").is_err());
     assert!(parse_skill_md("---\nname: Bad Name\ndescription: x\n---\n").is_err());
+    assert!(parse_skill_md("---anything\nname: ok\ndescription: x\n---\n").is_err());
+    assert!(parse_skill_md("---\nname: ok\ndescription: x\n---anything\n").is_err());
     assert!(
         parse_skill_md("---\nname: ok\n---\nbody").is_err(),
         "description required"
     );
-    assert!(has_scripts(&["scripts/run.sh".into()]) && !has_scripts(&["SKILL.md".into()]));
+    let literal = parse_skill_md(
+        "---\nname: pdf-tools\ndescription: |\n  before\n  ---\n  after\n---\n# Body",
+    )
+    .unwrap();
+    assert_eq!(literal.description, "before\n---\nafter\n");
+    assert_eq!(literal.body, "# Body");
 }
 
 #[test]
-fn skill_scalar_quotes_preserve_literal_text_and_decode_complete_pairs() {
+fn executable_skill_classifier_reports_content_and_metadata_reasons() {
+    let (_fixture, paths) = temp_paths("skill-classifier");
+    let root = paths.data_dir.join("classifier");
+    std::fs::create_dir_all(&root).unwrap();
+    for (name, bytes) in [
+        ("run", b"#!\n".as_slice()),
+        ("fake-elf", b"\x7fELF".as_slice()),
+        ("fake-macho", b"\xfe\xed\xfa\xcf".as_slice()),
+        ("fake-macho-fat64", b"\xca\xfe\xba\xbf".as_slice()),
+        ("fake-macho-fat64-reverse", b"\xbf\xba\xfe\xca".as_slice()),
+        ("fake-macho-fat32", b"\xca\xfe\xba\xbe".as_slice()),
+        ("fake-macho-fat32-reverse", b"\xbe\xba\xfe\xca".as_slice()),
+        ("fake-pe", b"MZ".as_slice()),
+        ("fake-wasm", b"\0asm".as_slice()),
+        (".sh", b"inert fixture data\n".as_slice()),
+        ("Makefile", b"inert fixture data\n".as_slice()),
+        ("hook.zsh", b"inert fixture data\n".as_slice()),
+        ("hook.fish", b"inert fixture data\n".as_slice()),
+        ("plugin.php", b"inert fixture data\n".as_slice()),
+        ("task.lua", b"inert fixture data\n".as_slice()),
+        ("app.exe", b"inert fixture data\n".as_slice()),
+        ("archive.jar", b"inert fixture data\n".as_slice()),
+        ("plain.txt", b"inert fixture data\n".as_slice()),
+    ] {
+        std::fs::write(root.join(name), bytes).unwrap();
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let path = root.join("mode.txt");
+        std::fs::write(&path, b"inert fixture data\n").unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+
+    let files = formless_core::skills::files(&root).unwrap();
+    let flags = script_flags(&root, &files).unwrap();
+    let reasons = |path: &str| {
+        flags
+            .iter()
+            .find(|flag| flag.path == path)
+            .unwrap_or_else(|| panic!("missing flag for {path}"))
+            .reasons
+            .clone()
+    };
+    assert_eq!(
+        reasons("run"),
+        vec!["shebang header on first line".to_string()]
+    );
+    assert_eq!(reasons("fake-elf"), vec!["ELF magic".to_string()]);
+    assert_eq!(
+        reasons("fake-macho"),
+        vec!["Mach-O native binary magic".to_string()]
+    );
+    assert_eq!(
+        reasons("fake-macho-fat64"),
+        vec!["Mach-O 64-bit universal signature (CAFEBABF)".to_string()]
+    );
+    assert_eq!(
+        reasons("fake-macho-fat64-reverse"),
+        vec!["Mach-O 64-bit universal signature (reverse CAFEBABF)".to_string()]
+    );
+    assert_eq!(
+        reasons("fake-macho-fat32"),
+        vec!["CAFEBABE signature (Mach-O universal or Java class)".to_string()]
+    );
+    assert_eq!(
+        reasons("fake-macho-fat32-reverse"),
+        vec!["Mach-O universal binary signature (reverse CAFEBABE)".to_string()]
+    );
+    assert_eq!(
+        reasons("fake-pe"),
+        vec!["DOS/PE signature (MZ)".to_string()]
+    );
+    assert_eq!(reasons("fake-wasm"), vec!["WebAssembly magic".to_string()]);
+    assert_eq!(reasons("Makefile"), vec!["Makefile filename".to_string()]);
+    for name in [
+        ".sh",
+        "hook.zsh",
+        "hook.fish",
+        "plugin.php",
+        "task.lua",
+        "app.exe",
+        "archive.jar",
+    ] {
+        assert_eq!(
+            reasons(name),
+            vec![format!(
+                "recognized executable/script extension (.{})",
+                name.rsplit('.').next().unwrap()
+            )]
+        );
+    }
+    assert!(flags.iter().all(|flag| flag.path != "plain.txt"));
+    #[cfg(unix)]
+    assert_eq!(
+        reasons("mode.txt"),
+        vec!["executable permission bits".to_string()]
+    );
+}
+
+#[test]
+fn skill_scalar_quotes_follow_yaml_semantics() {
     for (value, expected) in [
         (r#"say "hello""#, r#"say "hello""#),
-        (r#""hi" there"#, r#""hi" there"#),
+        (r#"hi" there"#, r#"hi" there"#),
         ("users'", "users'"),
         (r#""Work with PDFs""#, "Work with PDFs"),
         (r#""say \"hi\"""#, r#"say "hi""#),
@@ -78,11 +196,203 @@ fn skill_scalar_quotes_preserve_literal_text_and_decode_complete_pairs() {
         assert_eq!(meta.description, expected, "{value}");
         assert_eq!(meta.body, "# Body\n");
     }
+    assert!(parse_skill_md("---\nname: pdf-tools\ndescription: \"hi\" there\n---\n").is_err());
     let meta = parse_skill_md(
         "---\nname: pdf-tools\ndescription: |-\n  \"literal quoted block\"\n---\nBody",
     )
     .unwrap();
     assert_eq!(meta.description, "\"literal quoted block\"");
+}
+
+#[test]
+fn skill_frontmatter_follows_yaml_scalar_semantics() {
+    for (indicator, expected) in [
+        ("|", "First\nSecond\n"),
+        ("|-", "First\nSecond"),
+        ("|+", "First\nSecond\n"),
+        ("|2", "First\nSecond\n"),
+        ("|2-", "First\nSecond"),
+        ("|-2", "First\nSecond"),
+        ("|+2", "First\nSecond\n"),
+        ("|2+", "First\nSecond\n"),
+        (">", "First Second\n"),
+        (">-", "First Second"),
+        (">+", "First Second\n"),
+        ("> # note", "First Second\n"),
+        (">2-", "First Second"),
+        (">-2", "First Second"),
+        (">+2", "First Second\n"),
+        (">2+", "First Second\n"),
+    ] {
+        let source =
+            format!("---\nname: pdf-tools\ndescription: {indicator}\n  First\n  Second\n---\nBody");
+        assert_eq!(
+            parse_skill_md(&source).unwrap().description,
+            expected,
+            "{indicator}"
+        );
+    }
+    let kept =
+        parse_skill_md("---\nname: pdf-tools\ndescription: |+\n  First\n\n---\nBody").unwrap();
+    assert_eq!(kept.description, "First\n\n");
+    let folded_kept =
+        parse_skill_md("---\nname: pdf-tools\ndescription: >+\n  First\n\n---\nBody").unwrap();
+    assert_eq!(folded_kept.description, "First\n\n");
+
+    let plain = parse_skill_md(
+        "---\nname: pdf-tools\ndescription: Work with PDFs\n  across multiple lines.\n---\nBody",
+    )
+    .unwrap();
+    assert_eq!(plain.description, "Work with PDFs across multiple lines.");
+
+    let escaped =
+        parse_skill_md("---\nname: pdf-tools\ndescription: \"Say: \\\"hi\\\"\\nnext\"\n---\nBody")
+            .unwrap();
+    assert_eq!(escaped.description, "Say: \"hi\"\nnext");
+    let yaml_escape =
+        parse_skill_md("---\nname: pdf-tools\ndescription: \"Letter: \\x41\"\n---\nBody").unwrap();
+    assert_eq!(yaml_escape.description, "Letter: A");
+
+    let crlf =
+        parse_skill_md("---\r\nname: pdf-tools\r\ndescription: CRLF fences\r\n---\r\n# Body\r\n")
+            .unwrap();
+    assert_eq!(crlf.description, "CRLF fences");
+    assert_eq!(crlf.body, "# Body\r\n");
+
+    let quoted_colon_key = parse_skill_md(
+        "---\n':anything': ignored\nname: pdf-tools\ndescription: quoted key\n---\nBody",
+    )
+    .unwrap();
+    assert_eq!(quoted_colon_key.name, "pdf-tools");
+
+    let example = parse_skill_md(
+        "---\nname: expense-report\ndescription: File and validate reports.\nlicense: Apache-2.0\ncompatibility: Requires python3\nmetadata:\n  author: example-org\n  version: \"2.1\"\nallowed-tools: Bash(git status:*)\n---\n# Expense reports",
+    )
+    .unwrap();
+    assert_eq!(example.name, "expense-report");
+    assert_eq!(example.description, "File and validate reports.");
+}
+
+#[test]
+fn skill_frontmatter_errors_name_duplicate_keys_and_source_lines() {
+    for (key, line, source) in [
+        (
+            "name",
+            3,
+            "---\nname: first\nname: second\ndescription: d\n---\nBody",
+        ),
+        (
+            "description",
+            4,
+            "---\nname: skill\ndescription: first\ndescription: second\n---\nBody",
+        ),
+        (
+            "license",
+            5,
+            "---\nname: skill\ndescription: d\nlicense: MIT\nlicense: Apache-2.0\n---\nBody",
+        ),
+    ] {
+        let error = parse_skill_md(source).unwrap_err().to_string();
+        assert!(
+            error.contains(&format!("duplicate frontmatter key '{key}'")),
+            "{error}"
+        );
+        assert!(error.contains(&format!("on line {line}")), "{error}");
+    }
+
+    let error = parse_skill_md(
+        "---\nname: skill\ndescription: \"first line\nlicense: scalar text\ncontinues\"\nlicense: MIT\nlicense: Apache-2.0\n---\nBody",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(
+        error.contains("duplicate frontmatter key 'license'"),
+        "{error}"
+    );
+    assert!(error.contains("on line 7"), "{error}");
+
+    let error = parse_skill_md("---\nname: skill\ndescription: [unterminated\n---\nBody")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("on line 3"), "{error}");
+}
+
+#[test]
+fn skill_frontmatter_field_errors_include_source_lines() {
+    for (source, line) in [
+        ("---\nname: Bad Name\ndescription: d\n---\nBody", 2),
+        ("---\nname: skill\ndescription: \"\"\n---\nBody", 3),
+        ("---\ndescription: d\n---\nBody", 3),
+        ("---\nname: skill\n---\nBody", 3),
+        ("---\nname: 42\ndescription: d\n---\nBody", 2),
+        ("---\nname: true\ndescription: d\n---\nBody", 2),
+        ("---\nname: null\ndescription: d\n---\nBody", 2),
+        ("---\nname: skill\ndescription: 42\n---\nBody", 3),
+        ("---\nname: skill\ndescription: false\n---\nBody", 3),
+        ("---\nname: skill\ndescription: null\n---\nBody", 3),
+    ] {
+        let error = parse_skill_md(source).unwrap_err().to_string();
+        assert!(error.contains(&format!("line {line}")), "{error}");
+    }
+
+    let too_long = format!(
+        "---\nname: skill\ndescription: {}\n---\nBody",
+        "d".repeat(1025)
+    );
+    let error = parse_skill_md(&too_long).unwrap_err().to_string();
+    assert!(error.contains("line 3"), "{error}");
+
+    let indented =
+        parse_skill_md("---\n# Root comment\n  name: skill\n  description: d\n---\nBody").unwrap();
+    assert_eq!(indented.name, "skill");
+    let error =
+        parse_skill_md("---\n# Root comment\n  name: Bad Name\n  description: d\n---\nBody")
+            .unwrap_err()
+            .to_string();
+    assert!(error.contains("on line 3"), "{error}");
+}
+
+#[test]
+fn skill_names_follow_agent_skills_rules_and_match_source_directory() {
+    for name in ["-leading", "trailing-", "double--hyphen"] {
+        assert!(validate_name(name).is_err(), "{name}");
+    }
+    for name in ["pdf-tools", "a", "a-1"] {
+        validate_name(name).unwrap();
+    }
+    let too_long = "d".repeat(1025);
+    assert!(parse_skill_md(&format!(
+        "---\nname: skill\ndescription: {too_long}\n---\nBody"
+    ))
+    .is_err());
+
+    let (_fixture, paths) = temp_paths("skill-name-directory");
+    let store = Store::open(&paths.db_file()).unwrap();
+    let src = paths.data_dir.join("src/directory-name");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("SKILL.md"),
+        "---\nname: metadata-name\ndescription: d\n---\nBody",
+    )
+    .unwrap();
+    let error = install(&paths, &store, src.to_str().unwrap(), None, None, "user")
+        .unwrap_err()
+        .to_string();
+    assert!(error.contains("metadata-name"), "{error}");
+    assert!(error.contains("directory-name"), "{error}");
+    assert!(store.list_skills().unwrap().is_empty());
+
+    let text = "---\nname: metadata-name\ndescription: d\n---\nBody";
+    let info = formless_core::skills::install_text(&paths, &store, text, "auto", "auto").unwrap();
+    assert_eq!(info.name, "metadata-name");
+
+    let bundle = formless_core::skills::export(&store, "metadata-name").unwrap();
+    let (_other_fixture, other_paths) = temp_paths("skill-name-bundle");
+    let other_store = Store::open(&other_paths.db_file()).unwrap();
+    let staged = formless_core::skills::prepare_bundle(&other_paths, &bundle).unwrap();
+    let imported =
+        formless_core::skills::commit(&other_paths, &other_store, &staged, "import").unwrap();
+    assert_eq!(imported.name, "metadata-name");
 }
 
 #[test]
@@ -115,7 +425,7 @@ fn skill_scalar_comments_leave_quoted_hashes_and_block_content_intact() {
 fn skill_scalar_metadata_survives_disabled_installation() {
     let (_fixture, paths) = temp_paths("skill-scalars");
     let store = Store::open(&paths.db_file()).unwrap();
-    let src = paths.data_dir.join("src/skill");
+    let src = paths.data_dir.join("src/pdf-tools");
     std::fs::create_dir_all(&src).unwrap();
     let source="---\nname: pdf-tools # primary\ndescription: \"say \\\"hi\\\"\" # annotation\n---\n# Body\n";
     std::fs::write(src.join("SKILL.md"), source).unwrap();
@@ -131,8 +441,14 @@ fn skill_scalar_metadata_survives_disabled_installation() {
 fn skills_install_from_folder_zip_and_git_and_version() {
     let (_fixture, paths) = temp_paths("skills");
     let store = Store::open(&paths.db_file()).unwrap();
-    let src = paths.data_dir.join("src/report");
+    let src = paths.data_dir.join("src/report-writer");
     write_skill(&src, "report-writer", "Step 1: read the sheet.");
+    #[cfg(unix)]
+    {
+        let mode_file = src.join("folder-mode.txt");
+        std::fs::write(&mode_file, b"inert permission fixture\n").unwrap();
+        mark_inert_file_executable(&mode_file);
+    }
 
     let v1 = install(&paths, &store, src.to_str().unwrap(), None, None, "user").unwrap();
     assert_eq!(
@@ -141,6 +457,24 @@ fn skills_install_from_folder_zip_and_git_and_version() {
         "installed disabled"
     );
     assert_eq!(v1.description, "Turn spreadsheets into tidy reports.");
+    #[cfg(unix)]
+    {
+        assert!(v1.script_flags.iter().any(|flag| {
+            flag.path == "folder-mode.txt"
+                && flag
+                    .reasons
+                    .iter()
+                    .any(|reason| reason == "executable permission bits")
+        }));
+        let installed = paths
+            .data_dir
+            .join("skills/report-writer/v1/folder-mode.txt");
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            std::fs::metadata(installed).unwrap().permissions().mode() & 0o111,
+            0
+        );
+    }
     store.set_skill_enabled("report-writer", true).unwrap();
     assert_eq!(
         read_file(&store, "report-writer", "reference.md").unwrap(),
@@ -154,11 +488,11 @@ fn skills_install_from_folder_zip_and_git_and_version() {
     // A zip that wraps the skill in a folder: a new version, disabled again.
     write_skill(&src, "report-writer", "Step 1: read the sheet carefully.");
     let zip = paths.data_dir.join("report.zip");
-    let report = paths.data_dir.join("src/report");
+    let report = paths.data_dir.join("src/report-writer");
     let mut entries = Vec::new();
     for rel in formless_core::skills::files(&report).unwrap() {
         entries.push((
-            format!("report/{rel}"),
+            format!("report-writer/{rel}"),
             std::fs::read(report.join(&rel)).unwrap(),
         ));
     }
@@ -170,10 +504,53 @@ fn skills_install_from_folder_zip_and_git_and_version() {
         std::fs::read_to_string(src.join("SKILL.md")).unwrap(),
         "zip install must contain the updated version's actual files"
     );
+    let mismatched_entries = entries
+        .iter()
+        .map(|(path, bytes)| {
+            (
+                path.replacen("report-writer/", "wrong-wrapper/", 1),
+                bytes.clone(),
+            )
+        })
+        .collect::<Vec<_>>();
+    let mismatched_zip = paths.data_dir.join("mismatched.zip");
+    write_zip(&mismatched_zip, &mismatched_entries);
+    let error = install(
+        &paths,
+        &store,
+        mismatched_zip.to_str().unwrap(),
+        None,
+        None,
+        "user",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("report-writer"), "{error}");
+    assert!(error.contains("wrong-wrapper"), "{error}");
+    assert_eq!(
+        store.get_skill("report-writer").unwrap().unwrap().version,
+        2
+    );
 
     // git (a local bare repo stands in for a URL), with a subdir.
     let repo = paths.data_dir.join("work");
     write_skill(&repo.join("skills/git-skill"), "git-skill", "From git.");
+    write_skill(
+        &repo.join("skills/wrong-directory"),
+        "git-skill",
+        "Wrong directory.",
+    );
+    write_skill(
+        &repo.join("container/nested-skill"),
+        "nested-skill",
+        "From a nested directory.",
+    );
+    #[cfg(unix)]
+    {
+        let mode_file = repo.join("skills/git-skill/git-mode.txt");
+        std::fs::write(&mode_file, b"inert permission fixture\n").unwrap();
+        mark_inert_file_executable(&mode_file);
+    }
     let git = |args: &[&str], dir: &std::path::Path| {
         let output = std::process::Command::new("git")
             .args(args)
@@ -236,15 +613,45 @@ fn skills_install_from_folder_zip_and_git_and_version() {
     assert_eq!(g.name, "git-skill");
     assert_eq!(g.source, source);
     assert_eq!((g.version, g.enabled, g.has_scripts), (1, false, true));
+    #[cfg(unix)]
+    {
+        assert!(g.script_flags.iter().any(|flag| {
+            flag.path == "git-mode.txt"
+                && flag
+                    .reasons
+                    .iter()
+                    .any(|reason| reason == "executable permission bits")
+        }));
+        let installed = paths.data_dir.join("skills/git-skill/v1/git-mode.txt");
+        use std::os::unix::fs::PermissionsExt;
+        assert_ne!(
+            std::fs::metadata(installed).unwrap().permissions().mode() & 0o111,
+            0
+        );
+    }
     assert_eq!(
         read_file(&store, "git-skill", "reference.md").unwrap(),
         "extra notes"
     );
     assert_eq!(
-        read_file(&store, "git-skill", "scripts/fix.py").unwrap(),
-        "print('hi')"
+        read_file(&store, "git-skill", "scripts/run").unwrap(),
+        "#!\n"
     );
-    assert_eq!(store.list_skills().unwrap().len(), 2);
+    let nested = install(&paths, &store, &source, Some("container"), None, "user").unwrap();
+    assert_eq!(nested.name, "nested-skill");
+    let error = install(
+        &paths,
+        &store,
+        &source,
+        Some("skills/wrong-directory"),
+        None,
+        "user",
+    )
+    .unwrap_err()
+    .to_string();
+    assert!(error.contains("git-skill"), "{error}");
+    assert!(error.contains("wrong-directory"), "{error}");
+    assert_eq!(store.list_skills().unwrap().len(), 3);
     // Removing deletes rows; files are the caller's to delete.
     assert!(!store.remove_skill("git-skill").unwrap().is_empty());
     assert!(store.get_skill("git-skill").unwrap().is_none());
@@ -256,7 +663,7 @@ async fn skills_are_managed_through_the_daemon() {
     use std::sync::Arc;
     let (_fixture, paths) = temp_paths("skillsd");
     formless_core::Config::default().save(&paths).unwrap();
-    let src = paths.data_dir.join("src/notes");
+    let src = paths.data_dir.join("src/note-taker");
     write_skill(&src, "note-taker", "Write notes.");
     let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
     let info = daemon
@@ -271,6 +678,19 @@ async fn skills_are_managed_through_the_daemon() {
         (info["name"].as_str(), info["enabled"].as_bool()),
         (Some("note-taker"), Some(false))
     );
+    assert_eq!(info["has_scripts"], true);
+    assert_eq!(
+        info["script_flags"],
+        serde_json::json!([
+            {"path":"bin/fake-elf","reasons":["ELF magic"]},
+            {"path":"scripts/run","reasons":["shebang header on first line"]}
+        ])
+    );
+    std::fs::write(
+        paths.data_dir.join("skills/note-taker/v1/SKILL.md"),
+        "---\nname: note-taker\ndescription: \"hi\" there\n---\nWrite notes.\n",
+    )
+    .unwrap();
     let got = daemon
         .handle(Request::GetSkill {
             name: "note-taker".into(),
@@ -280,8 +700,9 @@ async fn skills_are_managed_through_the_daemon() {
     assert_eq!(got["body"], "Write notes.\n");
     assert_eq!(
         got["files"],
-        serde_json::json!(["SKILL.md", "reference.md", "scripts/fix.py"])
+        serde_json::json!(["SKILL.md", "bin/fake-elf", "reference.md", "scripts/run"])
     );
+    assert_eq!(got["script_flags"], info["script_flags"]);
     daemon
         .handle(Request::SetSkillEnabled {
             name: "note-taker".into(),
@@ -291,6 +712,15 @@ async fn skills_are_managed_through_the_daemon() {
         .unwrap();
     let list = daemon.handle(Request::ListSkills).await.unwrap();
     assert_eq!(list[0]["enabled"], true);
+    assert_eq!(list[0]["script_flags"], info["script_flags"]);
+    std::fs::remove_dir_all(paths.data_dir.join("skills/note-taker/v1")).unwrap();
+    let list_without_files = daemon.handle(Request::ListSkills).await.unwrap();
+    assert_eq!(list_without_files.as_array().unwrap().len(), 1);
+    assert_eq!(list_without_files[0]["has_scripts"], true);
+    assert!(list_without_files[0]["script_classification_error"]
+        .as_str()
+        .unwrap()
+        .contains("classification is unavailable"));
     daemon
         .handle(Request::RemoveSkill {
             name: "note-taker".into(),
@@ -313,9 +743,11 @@ async fn the_agent_loads_enabled_skills() {
     let (_fixture, paths) = temp_paths("loadskill");
     formless_core::Config::default().save(&paths).unwrap();
     let store = Store::open(&paths.db_file()).unwrap();
-    let src = paths.data_dir.join("src/report");
+    let src = paths.data_dir.join("src/report-writer");
     write_skill(&src, "report-writer", "Step 1: read the sheet.");
-    install(&paths, &store, src.to_str().unwrap(), None, None, "user").unwrap();
+    #[cfg(unix)]
+    mark_inert_file_executable(&src.join("SKILL.md"));
+    let info = install(&paths, &store, src.to_str().unwrap(), None, None, "user").unwrap();
     let session = store.create_session(None).unwrap().id;
     let daemon = Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
     let call = |name: &'static str, args: serde_json::Value| {
@@ -328,6 +760,11 @@ async fn the_agent_loads_enabled_skills() {
         "disabled skills stay closed: {off}"
     );
     store.set_skill_enabled("report-writer", true).unwrap();
+    std::fs::write(
+        paths.data_dir.join("skills/report-writer/v1/SKILL.md"),
+        "---\nname: report-writer\ndescription: \"hi\" there\n---\nStep 1: read the sheet.\n",
+    )
+    .unwrap();
     let loaded: serde_json::Value = serde_json::from_str(
         &call("load_skill", serde_json::json!({"name": "report-writer"})).await,
     )
@@ -335,15 +772,27 @@ async fn the_agent_loads_enabled_skills() {
     assert_eq!(loaded["instructions"], "Step 1: read the sheet.\n");
     assert_eq!(
         loaded["files"],
-        serde_json::json!(["reference.md", "scripts/fix.py"])
+        serde_json::json!(["bin/fake-elf", "reference.md", "scripts/run"])
     );
     assert_eq!(store.get_skill("report-writer").unwrap().unwrap().loads, 1);
     // Bundled scripts are listed with how (not) to run them.
-    assert_eq!(loaded["scripts"], serde_json::json!(["scripts/fix.py"]));
+    #[cfg(unix)]
+    let expected_paths = ["SKILL.md", "bin/fake-elf", "scripts/run"];
+    #[cfg(not(unix))]
+    let expected_paths = ["bin/fake-elf", "scripts/run"];
+    assert_eq!(loaded["scripts"], serde_json::json!(expected_paths));
+    assert_eq!(
+        loaded["script_flags"],
+        serde_json::to_value(&info.script_flags).unwrap()
+    );
     assert!(loaded["scripts_note"]
         .as_str()
         .unwrap()
         .contains("never runs them on the host"));
+    assert!(loaded["scripts_note"]
+        .as_str()
+        .unwrap()
+        .contains("ELF magic"));
     let file = call(
         "read_skill_file",
         serde_json::json!({"name": "report-writer", "path": "reference.md"}),
@@ -359,6 +808,7 @@ async fn the_agent_loads_enabled_skills() {
     )
     .unwrap();
     assert_eq!(found["skills"][0]["name"], "report-writer");
+    let before_manual = store.get_skill("report-writer").unwrap().unwrap();
     // The user loads it by hand: a note in the chat, counted as a load.
     daemon
         .handle(formless_protocol::Request::LoadSkill {
@@ -379,15 +829,46 @@ async fn the_agent_loads_enabled_skills() {
         note.content.contains("Step 1: read the sheet.")
             && note.content.contains("Arguments: Q3 sheet")
     );
+    assert!(note.content.contains("ELF magic") && note.content.contains("shebang header"));
+    let after_manual = store.get_skill("report-writer").unwrap().unwrap();
+    assert_eq!(after_manual.loads, 2);
+    assert_eq!(after_manual.runs, before_manual.runs);
+    let original = formless_protocol::Request::LoadSkill {
+        session_id: "missing-session".into(),
+        name: "report-writer".into(),
+        args: None,
+    };
+    assert!(daemon
+        .handle(original)
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("session not found"));
     assert_eq!(store.get_skill("report-writer").unwrap().unwrap().loads, 2);
+    store.set_skill_enabled("report-writer", false).unwrap();
+    for (name, message) in [
+        ("report-writer", "disabled"),
+        ("missing-skill", "no skill named"),
+    ] {
+        let error = daemon
+            .handle(formless_protocol::Request::LoadSkill {
+                session_id: session.clone(),
+                name: name.into(),
+                args: None,
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(message));
+    }
 }
 
 #[test]
 fn skills_export_and_import_bundles() {
+    use base64::Engine;
     use formless_core::skills::{commit, export, prepare_bundle};
     let (_fixture, paths) = temp_paths("skbundle");
     let store = Store::open(&paths.db_file()).unwrap();
-    let src = paths.data_dir.join("src/report");
+    let src = paths.data_dir.join("src/report-writer");
     write_skill(&src, "report-writer", "Step 1: read the sheet.");
     install(&paths, &store, src.to_str().unwrap(), None, None, "user").unwrap();
     store.set_skill_enabled("report-writer", true).unwrap();
@@ -410,9 +891,25 @@ fn skills_export_and_import_bundles() {
         ("import", "import")
     );
     assert_eq!(
-        read_file(&store2, "report-writer", "scripts/fix.py").unwrap(),
-        "print('hi')"
+        read_file(&store2, "report-writer", "scripts/run").unwrap(),
+        "#!\n"
     );
+
+    let mut invalid_bundle = bundle.clone();
+    let skill_file = invalid_bundle["files"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|file| file["path"] == "SKILL.md")
+        .unwrap();
+    skill_file["content_b64"] = base64::engine::general_purpose::STANDARD
+        .encode("---\nname: report-writer\ndescription: \"hi\" there\n---\nBody\n")
+        .into();
+    let error = prepare_bundle(&other, &invalid_bundle)
+        .err()
+        .unwrap()
+        .to_string();
+    assert!(error.contains("on line 3"), "{error}");
 
     // Paths that leave the folder are refused.
     let mut evil = bundle.clone();
@@ -423,6 +920,14 @@ fn skills_export_and_import_bundles() {
 #[test]
 fn distilled_skills_parse_and_install_as_auto() {
     use formless_core::skills::{distil_input, install_text, parse_distilled};
+    let example = formless_core::skills::DISTIL_PROMPT
+        .split_once("Reply with the SKILL.md only, in this exact form:\n")
+        .unwrap()
+        .1
+        .split_once("\nRules:\n")
+        .unwrap()
+        .0;
+    assert!(parse_skill_md(example).is_ok());
     assert!(parse_distilled("NONE").is_none());
     assert!(parse_distilled("Sure! here is a skill").is_none());
     let reply = "```markdown\n---\nname: csv-cleanup\ndescription: Clean a CSV before analysis.\n---\n# CSV cleanup\n## Steps\n1. Read it.\n```";
@@ -458,9 +963,9 @@ fn auto_skills_are_measured_and_retired() {
     for n in ["idle-skill", "bad-skill", "user-skill"] {
         store.set_skill_enabled(n, true).unwrap();
     }
-    // bad-skill: loaded in 2 Runs, one completed, one interrupted.
+    // bad-skill: one of two finished Runs completed successfully.
     let session = store.create_session(None).unwrap().id;
-    for status in ["completed", "interrupted"] {
+    for status in ["completed", "failed"] {
         let run = store.create_run(&session).unwrap();
         store.set_run_status(&run, status).unwrap();
         store
@@ -479,7 +984,7 @@ fn auto_skills_are_measured_and_retired() {
     let bad = store.get_skill("bad-skill").unwrap().unwrap();
     assert_eq!(
         bad.retire_reason.as_deref(),
-        Some("unhelpful: 1 of 2 Runs that loaded it completed")
+        Some("unhelpful: 1 of 2 finished Runs that loaded it completed without follow-up")
     );
     // A cutoff in the future: idle-skill was never loaded; user skills are
     // never auto-retired.
@@ -494,6 +999,150 @@ fn auto_skills_are_measured_and_retired() {
     store.set_skill_enabled("idle-skill", true).unwrap();
     let restored = store.get_skill("idle-skill").unwrap().unwrap();
     assert!(!restored.retired && restored.retire_reason.is_none());
+    let updated = install_text(&paths, &store, &md("bad-skill"), "auto", "auto").unwrap();
+    assert_eq!(updated.version, 2);
+    assert!(!updated.retired && updated.retire_reason.is_none());
+}
+
+#[test]
+fn auto_skill_retirement_judges_finished_runs_and_counts_followups_as_failures() {
+    use formless_core::skills::install_text;
+    let (_fixture, paths) = temp_paths("retire-unfinished");
+    let store = Store::open(&paths.db_file()).unwrap();
+    let md = |n: &str| format!("---\nname: {n}\ndescription: d\n---\nbody\n");
+    for name in ["mostly-unfinished", "too-few-finished", "unhelpful-mixed"] {
+        install_text(&paths, &store, &md(name), "auto", "auto").unwrap();
+        store.set_skill_enabled(name, true).unwrap();
+    }
+    let session = store.create_session(None).unwrap().id;
+    for (name, statuses) in [
+        (
+            "mostly-unfinished",
+            vec![
+                ("completed", false),
+                ("completed", false),
+                ("completed", false),
+                ("completed", false),
+                ("completed", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("running", false),
+                ("paused", false),
+                ("abandoned", false),
+            ],
+        ),
+        (
+            "too-few-finished",
+            vec![
+                ("failed", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("interrupted", false),
+                ("running", false),
+            ],
+        ),
+        (
+            "unhelpful-mixed",
+            vec![
+                ("completed", false),
+                ("completed", true),
+                ("failed", false),
+                ("failed", false),
+                ("failed", false),
+                ("failed", false),
+                ("interrupted", false),
+                ("running", false),
+                ("paused", false),
+                ("abandoned", false),
+            ],
+        ),
+    ] {
+        for (status, corrective_followup) in statuses {
+            let run = store.create_run(&session).unwrap();
+            if status != "running" {
+                store.set_run_status(&run, status).unwrap();
+            }
+            store.record_skill_load(name, &session, &run).unwrap();
+            if corrective_followup {
+                store.mark_last_run_followup(&session, "corrected").unwrap();
+            }
+        }
+    }
+
+    assert_eq!(
+        store.retire_auto_skills(None, 0.5, 5).unwrap(),
+        vec!["unhelpful-mixed".to_string()]
+    );
+    for name in ["mostly-unfinished", "too-few-finished"] {
+        let skill = store.get_skill(name).unwrap().unwrap();
+        assert!(!skill.retired, "{name} should remain active");
+        assert!(skill.retire_reason.is_none());
+    }
+    let unhelpful = store.get_skill("unhelpful-mixed").unwrap().unwrap();
+    assert!(unhelpful.retired && !unhelpful.enabled);
+    assert_eq!(
+        unhelpful.retire_reason.as_deref(),
+        Some("unhelpful: 1 of 6 finished Runs that loaded it completed without follow-up")
+    );
+}
+
+#[tokio::test]
+async fn manual_loads_and_legacy_blank_run_ids_do_not_trigger_unhelpful_retirement() {
+    use formless_core::skills::install_text;
+    let (_fixture, paths) = temp_paths("manual-retire");
+    let store = Store::open(&paths.db_file()).unwrap();
+    let name = "manual-skill";
+    install_text(
+        &paths,
+        &store,
+        "---\nname: manual-skill\ndescription: d\n---\nbody\n",
+        "auto",
+        "auto",
+    )
+    .unwrap();
+    store.set_skill_enabled(name, true).unwrap();
+    let session = store.create_session(None).unwrap().id;
+    let raw = rusqlite::Connection::open(paths.db_file()).unwrap();
+    raw.execute(
+        "INSERT INTO skill_loads(skill_id,session_id,run_id,created_at) SELECT id,?1,'','2000-01-01T00:00:00Z' FROM skills WHERE name=?2",
+        rusqlite::params![session, name],
+    ).unwrap();
+    let daemon = std::sync::Arc::new(formless_core::daemon::Daemon::new(paths.clone()).unwrap());
+    let load = || formless_protocol::Request::LoadSkill {
+        session_id: session.clone(),
+        name: name.into(),
+        args: None,
+    };
+    assert_eq!(daemon.handle(load()).await.unwrap()["loaded"], name);
+    let skill = store.get_skill(name).unwrap().unwrap();
+    assert_eq!((skill.loads, skill.runs, skill.runs_completed), (2, 0, 0));
+    assert!(store.retire_auto_skills(None, 0.9, 1).unwrap().is_empty());
+    assert_eq!(
+        raw.query_row(
+            "SELECT COUNT(*) FROM skill_loads WHERE run_id IS NULL",
+            [],
+            |row| row.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    assert_eq!(
+        store
+            .retire_auto_skills(Some("2999-01-01T00:00:00Z"), 0.0, 1)
+            .unwrap(),
+        vec![name]
+    );
+    assert!(daemon
+        .handle(load())
+        .await
+        .unwrap_err()
+        .to_string()
+        .contains("is retired"));
+    assert_eq!(store.get_skill(name).unwrap().unwrap().loads, 2);
 }
 
 #[test]
@@ -555,6 +1204,78 @@ fn write_zip(path: &std::path::Path, entries: &[(String, Vec<u8>)]) {
         w.write_all(bytes).unwrap();
     }
     w.finish().unwrap();
+}
+
+#[test]
+fn zip_executable_metadata_is_flagged_without_changing_file_permissions() {
+    use std::io::Write;
+    let (_fixture, paths) = temp_paths("zip-executable-mode");
+    let archive = paths.data_dir.join("inert.zip");
+    let mut writer = zip::ZipWriter::new(std::fs::File::create(&archive).unwrap());
+    let skill_options = zip::write::SimpleFileOptions::default();
+    writer.start_file("SKILL.md", skill_options).unwrap();
+    writer
+        .write_all(b"---\nname: zip-evidence\ndescription: inert fixture\n---\n\nInert.\n")
+        .unwrap();
+    let options = zip::write::SimpleFileOptions::default().unix_permissions(0o700);
+    writer.start_file("metadata.txt", options).unwrap();
+    writer.write_all(b"inert fixture data\n").unwrap();
+    writer.finish().unwrap();
+
+    let extracted = paths.data_dir.join("extracted");
+    std::fs::create_dir_all(&extracted).unwrap();
+    formless_core::skills::extract_zip(&archive, &extracted).unwrap();
+    let files = formless_core::skills::files(&extracted).unwrap();
+    assert!(script_flags(&extracted, &files).unwrap().is_empty());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(extracted.join("metadata.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+    }
+
+    let store = Store::open(&paths.db_file()).unwrap();
+    let info = install(
+        &paths,
+        &store,
+        archive.to_str().unwrap(),
+        None,
+        None,
+        "user",
+    )
+    .unwrap();
+    let zip_flag = info
+        .script_flags
+        .iter()
+        .find(|flag| flag.path == "metadata.txt")
+        .unwrap();
+    assert_eq!(
+        zip_flag.reasons,
+        vec!["executable permission bits in ZIP metadata".to_string()]
+    );
+    let installed = paths.data_dir.join("skills/zip-evidence/v1");
+    let installed_files = formless_core::skills::files(&installed).unwrap();
+    assert!(script_flags(&installed, &installed_files)
+        .unwrap()
+        .contains(zip_flag));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            std::fs::metadata(installed.join("metadata.txt"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o111,
+            0
+        );
+    }
 }
 
 /// Archives are extracted in-process with caps enforced while writing:
@@ -631,7 +1352,7 @@ fn hostile_skill_zips_are_refused_and_leave_nothing() {
 }
 
 #[test]
-fn local_skill_directory_with_git_suffix_is_copied_as_a_folder() {
+fn local_skill_directory_with_git_suffix_is_not_treated_as_a_git_url() {
     let (_fixture, paths) = temp_paths("skill-git-name");
     let store = Store::open(&paths.db_file()).unwrap();
     let src = paths.data_dir.join("vendor/notes.git");
@@ -642,9 +1363,12 @@ fn local_skill_directory_with_git_suffix_is_copied_as_a_folder() {
         src.to_string_lossy().into_owned(),
         format!("{}/", src.display()),
     ] {
-        let info = install(&paths, &store, &source, None, None, "user").unwrap();
-        assert_eq!(info.name, "git-named-folder");
-        assert_eq!(info.description, "Turn spreadsheets into tidy reports.");
-        assert!(!info.enabled);
+        let error = install(&paths, &store, &source, None, None, "user")
+            .unwrap_err()
+            .to_string();
+        assert!(
+            error.contains("does not match source directory 'notes.git'"),
+            "{error}"
+        );
     }
 }

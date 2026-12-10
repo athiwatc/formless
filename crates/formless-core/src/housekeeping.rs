@@ -8,8 +8,6 @@ use std::path::{Path, PathBuf};
 use crate::config::Config;
 use crate::{Paths, Store};
 
-/// MCP server logs larger than this are cut to their last part by `gc`.
-const MCP_LOG_KEEP: u64 = 1_000_000;
 /// Pre-migration database copies kept by `gc` (newest first).
 const MIGRATION_BACKUPS_KEEP: usize = 2;
 /// Recovery points have independent retention from daily snapshots.
@@ -28,16 +26,23 @@ pub fn path_bytes(p: &Path) -> u64 {
 
 /// The database with its WAL and shared-memory files.
 pub fn db_bytes(paths: &Paths) -> u64 {
+    db_paths(paths).iter().map(|p| path_bytes(p)).sum()
+}
+
+fn db_paths(paths: &Paths) -> [PathBuf; 3] {
     let db = paths.db_file();
-    ["", "-wal", "-shm"]
-        .iter()
-        .map(|s| path_bytes(&PathBuf::from(format!("{}{s}", db.display()))))
-        .sum()
+    ["", "-wal", "-shm"].map(|suffix| PathBuf::from(format!("{}{suffix}", db.display())))
 }
 
 /// Where rotated backups go.
 pub fn backup_dir(paths: &Paths) -> PathBuf {
     paths.data_dir.join("backups")
+}
+
+fn is_migration_backup(path: &Path, prefix: &str) -> bool {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.starts_with(prefix) && name.ends_with(".bak"))
 }
 
 /// Copies made before schema migrations, newest first.
@@ -46,16 +51,13 @@ pub(crate) fn migration_backups(paths: &Paths) -> Vec<PathBuf> {
     let (Some(dir), Some(name)) = (db.parent(), db.file_name().and_then(|n| n.to_str())) else {
         return Vec::new();
     };
+    let prefix = format!("{name}.v");
     let mut found: Vec<PathBuf> = std::fs::read_dir(dir)
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with(&format!("{name}.v")) && n.ends_with(".bak"))
-        })
+        .filter(|p| is_migration_backup(p, &prefix))
         .collect();
     // Schema prefixes have different widths (v9 sorts after v52). Compare
     // the timestamp after the version instead; malformed legacy names sort
@@ -64,7 +66,7 @@ pub(crate) fn migration_backups(paths: &Paths) -> Vec<PathBuf> {
         let stamp = p
             .file_name()?
             .to_str()?
-            .strip_prefix(&format!("{name}.v"))?
+            .strip_prefix(&prefix)?
             .split_once('-')?
             .1
             .strip_suffix(".bak")?;
@@ -74,45 +76,217 @@ pub(crate) fn migration_backups(paths: &Paths) -> Vec<PathBuf> {
     found
 }
 
+#[derive(Debug, PartialEq, Eq)]
+struct DiskBytes {
+    total: u64,
+    database: u64,
+    mcp_logs: u64,
+    skills: u64,
+    backups: u64,
+}
+
+/// Reuse counts that have the same semantics in the total and in the buckets.
+/// The filesystem may still change between observations.
+fn disk_bytes(paths: &Paths, mut measure: impl FnMut(&Path) -> u64) -> DiskBytes {
+    let root = &paths.data_dir;
+    let [db, wal, shm] = db_paths(paths);
+    let known = [
+        root.join("mcp"),
+        root.join("skills"),
+        backup_dir(paths),
+        db,
+        wal,
+        shm,
+    ];
+    let mut buckets = [None; 6];
+    let mut migration_bytes = 0;
+    let mut total = 0;
+    let db = paths.db_file();
+    let migration_prefix = db
+        .file_name()
+        .and_then(|name| name.to_str())
+        .map(|name| format!("{name}.v"));
+
+    // A final symlink counts as a link in the total. A separate bucket
+    // lookup can still follow it as an intermediate component.
+    let entries = std::fs::symlink_metadata(root)
+        .ok()
+        .filter(|metadata| metadata.is_dir())
+        .and_then(|_| std::fs::read_dir(root).ok());
+    if let Some(entries) = entries {
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let bytes = measure(&path);
+            total += bytes;
+            if let Some(index) = known.iter().position(|candidate| *candidate == path) {
+                buckets[index] = Some(bytes);
+            }
+            if migration_prefix
+                .as_deref()
+                .is_some_and(|prefix| is_migration_backup(&path, prefix))
+            {
+                migration_bytes += bytes;
+            }
+        }
+    } else {
+        // Preserve independent bucket checks if the root cannot be listed.
+        total = measure(root);
+        migration_bytes = migration_backups(paths)
+            .iter()
+            .map(|path| measure(path))
+            .sum();
+    }
+    let [mcp_logs, skills, copies, db, wal, shm] =
+        std::array::from_fn(|index| buckets[index].unwrap_or_else(|| measure(&known[index])));
+    DiskBytes {
+        total,
+        database: db + wal + shm,
+        mcp_logs,
+        skills,
+        backups: copies + migration_bytes,
+    }
+}
+
 /// Disk use by kind: the database (and roughly what fills it), artifacts,
 /// logs, skills and backups.
 pub fn usage(paths: &Paths, store: &Store) -> Result<Value> {
+    usage_report(paths, store, || {
+        storage_backup_listing(paths, |directory| std::fs::read_dir(directory), false)
+    })
+    .map(|(report, _)| report)
+}
+
+pub(crate) fn storage_usage(paths: &Paths, store: &Store) -> Result<Value> {
+    storage_usage_with_reader(paths, store, |directory| std::fs::read_dir(directory))
+}
+
+fn storage_usage_with_reader(
+    paths: &Paths,
+    store: &Store,
+    read_dir: impl FnOnce(&Path) -> std::io::Result<std::fs::ReadDir>,
+) -> Result<Value> {
+    let (mut report, last_daily) = usage_report(paths, store, || {
+        storage_backup_listing(paths, read_dir, true)
+    })?;
+    report["last_backup"] = json!(last_daily.and_then(|path| {
+        std::fs::metadata(&path)
+            .and_then(|metadata| metadata.modified())
+            .ok()
+            .map(|_| path.display().to_string())
+    }));
+    Ok(report)
+}
+
+fn usage_report(
+    paths: &Paths,
+    store: &Store,
+    backup_listing: impl FnOnce() -> StorageBackupListing,
+) -> Result<(Value, Option<PathBuf>)> {
     let (artifact_count, artifact_bytes) = crate::artifacts::usage(store)?;
     let inside = store.content_bytes()?;
     let (tool_store_bytes, orphaned_namespaces, orphaned_bytes) = store.tool_store_usage()?;
     let snapshots = store.run_file_usage()?;
-    let mcp_logs = path_bytes(&paths.data_dir.join("mcp"));
-    let backups = path_bytes(&backup_dir(paths))
-        + migration_backups(paths)
-            .iter()
-            .map(|p| path_bytes(p))
-            .sum::<u64>();
+    let routing = &inside["routing"];
+    let routing_calls = routing["calls"]["rows"].as_u64().unwrap_or(0);
+    let routing_tasks = routing["tasks"]["rows"].as_u64().unwrap_or(0);
+    let routing_links = routing["links"]["rows"].as_u64().unwrap_or(0);
+    let routing_payload_bytes = routing["calls"]["payload_bytes"]
+        .as_u64()
+        .unwrap_or(0)
+        .saturating_add(routing["tasks"]["payload_bytes"].as_u64().unwrap_or(0));
+    let routing_link_id_bytes = routing["links"]["id_bytes"].as_u64().unwrap_or(0);
+    let oversized_mcp_logs = crate::mcp_log::over_limit(paths);
+    let log_detail = if oversized_mcp_logs == 0 {
+        "daemon and MCP server logs".to_owned()
+    } else {
+        format!("daemon and MCP server logs ({oversized_mcp_logs} MCP logs over 2 MB)")
+    };
+    let disk = disk_bytes(paths, path_bytes);
+    let StorageBackupListing {
+        before_restore,
+        last_daily,
+    } = backup_listing();
     let rows = vec![
-        json!({"kind": "database", "bytes": db_bytes(paths), "detail": "formless.db (with its WAL)"}),
+        json!({"kind": "database", "bytes": disk.database, "detail": "formless.db (with its WAL)"}),
         json!({"kind": "sessions", "bytes": inside["messages"], "detail": "messages, inside the database", "inside_db": true}),
         json!({"kind": "invocation logs", "bytes": inside["invocations"], "detail": "Tool inputs and outputs, inside the database", "inside_db": true}),
         json!({"kind": "tool versions", "bytes": inside["tool_versions"], "detail": "every version's code, inside the database", "inside_db": true}),
         json!({"kind": "Tool store", "bytes": tool_store_bytes, "orphaned_namespaces": orphaned_namespaces, "orphaned_bytes": orphaned_bytes, "detail": format!("inside the database, {orphaned_namespaces} shared namespaces without a Tool version ({} retained)", human_bytes(orphaned_bytes as u64)), "inside_db": true}),
         json!({"kind": "file snapshots", "bytes": snapshots.retained_bytes.saturating_add(snapshots.after_state_bytes), "rows": snapshots.rows, "retained_files": snapshots.retained_files, "before_bytes": snapshots.before_bytes, "metadata_bytes": snapshots.metadata_bytes, "after_state_bytes": snapshots.after_state_bytes, "detail": format!("{} recorded paths, {} retained snapshots, inside the database", snapshots.rows, snapshots.retained_files), "inside_db": true}),
+        json!({"kind": "routing receipts", "bytes": routing_payload_bytes.saturating_add(routing_link_id_bytes), "calls": routing_calls, "tasks": routing_tasks, "links": routing_links, "payload_bytes": routing_payload_bytes, "link_id_bytes": routing_link_id_bytes, "detail": format!("{routing_calls} calls, {routing_tasks} tasks, {routing_links} links; UTF-8 payload and link-ID bytes are logical only, excluding indexes and SQLite page overhead"), "inside_db": true}),
         json!({"kind": "artifacts", "bytes": artifact_bytes, "detail": format!("{artifact_count} stored outputs")}),
-        json!({"kind": "logs", "bytes": crate::logs::log_usage(paths) + mcp_logs, "detail": "daemon and MCP server logs"}),
-        json!({"kind": "skills", "bytes": path_bytes(&paths.data_dir.join("skills")), "detail": "installed skill files"}),
-        json!({"kind": "backups", "bytes": backups, "detail": "daily, pre-migration and before-restore database copies", "before_restore": list_restore_backups(paths), "before_restore_keep": RESTORE_BACKUPS_KEEP}),
+        json!({"kind": "logs", "bytes": crate::logs::log_usage(paths) + disk.mcp_logs, "detail": log_detail, "oversized_mcp_logs": oversized_mcp_logs}),
+        json!({"kind": "skills", "bytes": disk.skills, "detail": "installed skill files"}),
+        json!({"kind": "backups", "bytes": disk.backups, "detail": "daily, pre-migration and before-restore database copies", "before_restore": before_restore, "before_restore_keep": RESTORE_BACKUPS_KEEP}),
     ];
-    let total = path_bytes(&paths.data_dir);
-    Ok(
-        json!({"data_dir": paths.data_dir.display().to_string(), "total_bytes": total, "kinds": rows}),
-    )
+    Ok((
+        json!({"data_dir": paths.data_dir.display().to_string(), "total_bytes": disk.total, "kinds": rows}),
+        last_daily,
+    ))
 }
 
 /// What `gc` would free (dry run) or freed: one row per kind.
 pub fn gc(paths: &Paths, store: &Store, cfg: &Config, dry_run: bool) -> Result<Value> {
+    gc_inner(
+        paths,
+        store,
+        cfg,
+        dry_run,
+        true,
+        chrono::Utc::now().timestamp_millis(),
+        |_| {},
+    )
+    .map(|(report, _)| report)
+}
+
+pub(crate) fn gc_deferred_vacuum(
+    paths: &Paths,
+    store: &Store,
+    cfg: &Config,
+    dry_run: bool,
+    notify_expired: impl FnMut(String),
+) -> Result<(Value, bool)> {
+    gc_inner(
+        paths,
+        store,
+        cfg,
+        dry_run,
+        false,
+        chrono::Utc::now().timestamp_millis(),
+        notify_expired,
+    )
+}
+
+#[cfg(test)]
+pub(crate) fn gc_at(
+    paths: &Paths,
+    store: &Store,
+    cfg: &Config,
+    dry_run: bool,
+    now_ms: i64,
+) -> Result<Value> {
+    gc_inner(paths, store, cfg, dry_run, true, now_ms, |_| {}).map(|(report, _)| report)
+}
+
+fn gc_inner(
+    paths: &Paths,
+    store: &Store,
+    cfg: &Config,
+    dry_run: bool,
+    vacuum_here: bool,
+    now_ms: i64,
+    mut notify_expired: impl FnMut(String),
+) -> Result<(Value, bool)> {
+    let free = store.free_bytes()?;
     let mut rows = Vec::new();
     // Artifacts past their retention.
     let (n, bytes) = if dry_run {
         crate::artifacts::gc_preview(store, &cfg.artifacts)?
     } else {
-        let c = crate::artifacts::gc(store, &cfg.artifacts)?;
+        let (c, sessions) = crate::artifacts::gc_with_expired_sessions(store, &cfg.artifacts)?;
+        for session_id in sessions {
+            notify_expired(session_id);
+        }
         (c.files, c.bytes)
     };
     // Files the database lost track of (#609).
@@ -131,23 +305,14 @@ pub fn gc(paths: &Paths, store: &Store, cfg: &Config, dry_run: bool) -> Result<V
         "bytes": snapshots.bytes, "pinned_bytes": snapshots.pinned_bytes,
         "remaining_bytes": snapshots.remaining_bytes, "over_budget_bytes": snapshots.over_budget_bytes,
         "detail": format!("keep {} Runs per Session, {} days, {} MiB (run_files.*); active/latest Runs protected; expired paths remain listed", cfg.run_files.keep_runs_per_session, cfg.run_files.max_age_days, cfg.run_files.max_total_mb)}));
+    let routing = store.routing_receipt_gc(cfg, now_ms, dry_run)?;
+    rows.push(json!({"kind": "routing receipts", "items": routing.items(), "bytes": 0,
+        "calls": routing.calls, "tasks": routing.tasks, "links": routing.links,
+        "fully_orphaned_links": routing.fully_orphaned_links,
+        "logical_bytes": routing.logical_bytes(),
+        "detail": format!("{} calls, {} tasks, {} links ({} fully orphaned); per-provider opt-in via provider.routing_retention_days, effective horizon max(retention, routing_window_days); fully orphaned links are removed only with retention enabled, unresolved one-ended links are preserved unless their persisted task expires; {} logical bytes are not immediate database-file shrinkage", routing.calls, routing.tasks, routing.links, routing.fully_orphaned_links, routing.logical_bytes())}));
     // MCP logs cut to their last part.
-    let (mut n, mut bytes) = (0, 0u64);
-    for e in std::fs::read_dir(paths.data_dir.join("mcp"))
-        .into_iter()
-        .flatten()
-        .flatten()
-    {
-        let p = e.path();
-        let len = path_bytes(&p);
-        if p.extension().is_some_and(|x| x == "log") && len > MCP_LOG_KEEP {
-            n += 1;
-            bytes += len - MCP_LOG_KEEP;
-            if !dry_run {
-                keep_tail(&p, MCP_LOG_KEEP)?;
-            }
-        }
-    }
+    let (n, bytes) = crate::mcp_log::compact_logs(paths, crate::mcp_log::KEEP_BYTES, dry_run)?;
     rows.push(json!({"kind": "MCP logs", "items": n, "bytes": bytes,
         "detail": "cut to their last 1 MB"}));
     // Recovery copies are removed only after a newer one has actually passed
@@ -243,8 +408,8 @@ pub fn gc(paths: &Paths, store: &Store, cfg: &Config, dry_run: bool) -> Result<V
     rows.push(json!({"kind":"migration backups","items":removed.len(),"bytes":bytes,
         "detail":format!("keep newest {MIGRATION_BACKUPS_KEEP} and receipt-pinned recovery; verify newest before pruning"),"verification_error":verification_error}));
     // Free pages left behind in the database.
-    let free = store.free_bytes()?;
-    if !dry_run && free > 0 {
+    let vacuum_needed = !dry_run && store.free_bytes()? > 0;
+    if vacuum_here && vacuum_needed {
         store.vacuum()?;
     }
     rows.push(
@@ -252,19 +417,10 @@ pub fn gc(paths: &Paths, store: &Store, cfg: &Config, dry_run: bool) -> Result<V
         "detail": "reclaimed with VACUUM"}),
     );
     let total: u64 = rows.iter().map(|r| r["bytes"].as_u64().unwrap_or(0)).sum();
-    Ok(json!({"dry_run": dry_run, "total_bytes": total, "kinds": rows}))
-}
-
-/// Keep only the last `keep` bytes of a file (from a line start).
-fn keep_tail(p: &Path, keep: u64) -> Result<()> {
-    let data = std::fs::read(p)?;
-    let start = data.len().saturating_sub(keep as usize);
-    let start = data[start..]
-        .iter()
-        .position(|b| *b == b'\n')
-        .map_or(start, |i| start + i + 1);
-    std::fs::write(p, &data[start..])?;
-    Ok(())
+    Ok((
+        json!({"dry_run": dry_run, "total_bytes": total, "kinds": rows}),
+        vacuum_needed,
+    ))
 }
 
 fn parse_backup_stamp(stamp: &str) -> Option<chrono::NaiveDateTime> {
@@ -284,13 +440,52 @@ fn backup_stamp() -> String {
 /// A consistent copy of the database into `backups/`, keeping the newest
 /// `keep` (SPEC §9.6). Returns the new file.
 pub fn backup(paths: &Paths, store: &Store, keep: usize) -> Result<PathBuf> {
-    let dir = backup_dir(paths);
-    std::fs::create_dir_all(&dir)?;
-    let stamp = backup_stamp();
-    let dest = dir.join(format!("formless-{stamp}.db"));
+    let dest = backup_destination(paths)?;
     store.backup_into(&dest)?;
-    crate::backup_verification::verify(paths, &dest)
-        .context("verify new backup before retention")?;
+    verify_backup_snapshot(paths, &dest)?;
+    finish_backup(paths, store, keep, dest)
+}
+
+pub(crate) fn create_backup_snapshot(paths: &Paths, source: &Store) -> Result<PathBuf> {
+    create_backup_snapshot_with_compactor(paths, source, Store::vacuum_database)
+}
+
+fn create_backup_snapshot_with_compactor(
+    paths: &Paths,
+    source: &Store,
+    compact: impl FnOnce(&Path) -> Result<()>,
+) -> Result<PathBuf> {
+    let dest = backup_destination(paths)?;
+    source.backup_incrementally_into(&dest, compact)?;
+    verify_backup_snapshot(paths, &dest)?;
+    Ok(dest)
+}
+
+fn verify_backup_snapshot(paths: &Paths, dest: &Path) -> Result<()> {
+    if let Err(error) = crate::backup_verification::verify(paths, dest)
+        .context("verify new backup before retention")
+    {
+        if let Err(cleanup_error) = crate::backup_verification::remove_copy(paths, dest) {
+            tracing::warn!(
+                "could not remove unverified backup {}: {cleanup_error:#}",
+                dest.display()
+            );
+        }
+        for suffix in ["-wal", "-shm", "-journal"] {
+            let sidecar = PathBuf::from(format!("{}{suffix}", dest.display()));
+            let _ = std::fs::remove_file(sidecar);
+        }
+        return Err(error);
+    }
+    Ok(())
+}
+
+pub(crate) fn finish_backup(
+    paths: &Paths,
+    store: &Store,
+    keep: usize,
+    dest: PathBuf,
+) -> Result<PathBuf> {
     let mut all = list_backups(paths);
     all.reverse(); // newest first
                    // Always retain this verified destination, including after clock rollback
@@ -319,6 +514,13 @@ pub fn backup(paths: &Paths, store: &Store, keep: usize) -> Result<PathBuf> {
     Ok(dest)
 }
 
+fn backup_destination(paths: &Paths) -> Result<PathBuf> {
+    let dir = backup_dir(paths);
+    std::fs::create_dir_all(&dir)?;
+    let stamp = backup_stamp();
+    Ok(dir.join(format!("formless-{stamp}.db")))
+}
+
 /// Daily snapshots, oldest first (independent from restore retention).
 pub fn list_backups(paths: &Paths) -> Vec<PathBuf> {
     list_copies(paths, "formless-", ".db")
@@ -326,8 +528,84 @@ pub fn list_backups(paths: &Paths) -> Vec<PathBuf> {
 
 /// Before-restore recovery points, oldest first.
 pub fn list_restore_backups(paths: &Paths) -> Vec<PathBuf> {
-    let mut copies = list_copies(paths, "before-restore-", ".db");
-    copies.extend(list_copies(paths, "formless.db.pre-restore-", ""));
+    storage_backup_listing(paths, |directory| std::fs::read_dir(directory), false).before_restore
+}
+
+#[derive(Debug, Default)]
+struct StorageBackupListing {
+    before_restore: Vec<PathBuf>,
+    last_daily: Option<PathBuf>,
+}
+
+fn storage_backup_listing(
+    paths: &Paths,
+    read_dir: impl FnOnce(&Path) -> std::io::Result<std::fs::ReadDir>,
+    include_last_daily: bool,
+) -> StorageBackupListing {
+    let mut before_restore = Vec::new();
+    let mut daily = Vec::new();
+    for entry in read_dir(&backup_dir(paths)).into_iter().flatten().flatten() {
+        if !entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
+            continue;
+        }
+        let path = entry.path();
+        if include_last_daily && copy_name_matches(&path, "formless-", ".db") {
+            daily.push(path.clone());
+        }
+        if copy_name_matches(&path, "before-restore-", ".db")
+            || copy_name_matches(&path, "formless.db.pre-restore-", "")
+        {
+            before_restore.push(path);
+        }
+    }
+    sort_restore_copies(&mut before_restore);
+    sort_copy_paths(&mut daily, "formless-", ".db");
+    StorageBackupListing {
+        before_restore,
+        last_daily: if include_last_daily {
+            daily.pop()
+        } else {
+            None
+        },
+    }
+}
+
+// New names have no extension, so require the *entire* generated stamp. A
+// prefix match alone would mistake a selected snapshot's WAL/SHM for backups.
+fn valid_recovery_stamp(stamp: &str) -> bool {
+    let Some((timestamp, id)) = stamp.split_once('-') else {
+        return false;
+    };
+    parse_backup_stamp(timestamp).is_some() && id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()
+}
+
+fn copy_name_matches(path: &Path, prefix: &str, suffix: &str) -> bool {
+    path.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
+        n.starts_with(prefix)
+            && n.ends_with(suffix)
+            && (suffix != "" || n.strip_prefix(prefix).is_some_and(valid_recovery_stamp))
+    })
+}
+
+fn copy_sort_key(
+    path: &Path,
+    prefix: &str,
+    suffix: &str,
+) -> (Option<chrono::NaiveDateTime>, PathBuf) {
+    let at = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_prefix(prefix))
+        .and_then(|n| n.strip_suffix(suffix))
+        .and_then(parse_backup_stamp);
+    (at, path.to_path_buf())
+}
+
+fn sort_copy_paths(found: &mut [PathBuf], prefix: &str, suffix: &str) {
+    found.sort_by_cached_key(|path| copy_sort_key(path, prefix, suffix));
+}
+
+fn sort_restore_copies(copies: &mut [PathBuf]) {
     copies.sort_by_cached_key(|path| {
         let at = path
             .file_name()
@@ -341,16 +619,6 @@ pub fn list_restore_backups(paths: &Paths) -> Vec<PathBuf> {
             .and_then(parse_backup_stamp);
         (at, path.clone())
     });
-    copies
-}
-
-// New names have no extension, so require the *entire* generated stamp. A
-// prefix match alone would mistake a selected snapshot's WAL/SHM for backups.
-fn valid_recovery_stamp(stamp: &str) -> bool {
-    let Some((timestamp, id)) = stamp.split_once('-') else {
-        return false;
-    };
-    parse_backup_stamp(timestamp).is_some() && id.len() == 36 && uuid::Uuid::parse_str(id).is_ok()
 }
 
 fn list_copies(paths: &Paths, prefix: &str, suffix: &str) -> Vec<PathBuf> {
@@ -360,23 +628,9 @@ fn list_copies(paths: &Paths, prefix: &str, suffix: &str) -> Vec<PathBuf> {
         .flatten()
         .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
         .map(|e| e.path())
-        .filter(|p| {
-            p.file_name().and_then(|n| n.to_str()).is_some_and(|n| {
-                n.starts_with(prefix)
-                    && n.ends_with(suffix)
-                    && (suffix != "" || n.strip_prefix(prefix).is_some_and(valid_recovery_stamp))
-            })
-        })
+        .filter(|p| copy_name_matches(p, prefix, suffix))
         .collect();
-    found.sort_by_cached_key(|p| {
-        let at = p
-            .file_name()
-            .and_then(|n| n.to_str())
-            .and_then(|n| n.strip_prefix(prefix))
-            .and_then(|n| n.strip_suffix(suffix))
-            .and_then(parse_backup_stamp);
-        (at, p.clone())
-    });
+    sort_copy_paths(&mut found, prefix, suffix);
     found
 }
 
@@ -696,6 +950,120 @@ mod tests {
         }
     }
 
+    fn legacy_storage_backup_listing(paths: &Paths) -> StorageBackupListing {
+        let mut before_restore = list_copies(paths, "before-restore-", ".db");
+        before_restore.extend(list_copies(paths, "formless.db.pre-restore-", ""));
+        sort_restore_copies(&mut before_restore);
+        StorageBackupListing {
+            before_restore,
+            last_daily: list_copies(paths, "formless-", ".db").pop(),
+        }
+    }
+
+    #[test]
+    fn reader_backup_snapshot_is_verified_and_contains_current_rows() {
+        let (fixture, paths) = Fixture::new();
+        let store = Store::open(&paths.db_file()).unwrap();
+        let session = store.create_session(Some("backup fixture".into())).unwrap();
+        let database = paths.db_file();
+        {
+            let connection = rusqlite::Connection::open(&database).unwrap();
+            connection
+                .execute_batch("CREATE TABLE backup_compaction_fixture(payload BLOB NOT NULL)")
+                .unwrap();
+            connection
+                .execute(
+                    "INSERT INTO backup_compaction_fixture(payload) VALUES (?1)",
+                    rusqlite::params![vec![0x5au8; 2 * 1024 * 1024]],
+                )
+                .unwrap();
+            connection
+                .execute("DELETE FROM backup_compaction_fixture", [])
+                .unwrap();
+            connection
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")
+                .unwrap();
+        }
+        let source_stats = rusqlite::Connection::open(&database).unwrap();
+        let source_freelist: i64 = source_stats
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap();
+        let source_bytes = path_bytes(&database);
+        assert!(
+            source_freelist > 0,
+            "fixture should retain unused source pages"
+        );
+        let reader = Store::open_reader(&paths.db_file()).unwrap();
+
+        let destination = create_backup_snapshot(&paths, &reader).unwrap();
+        assert!(crate::backup_verification::verified(&paths, &destination).is_some());
+        let copy = Store::open(&destination).unwrap();
+        assert!(copy.get_session(&session.id).unwrap().is_some());
+        let copied_stats = rusqlite::Connection::open(&destination).unwrap();
+        let copied_freelist: i64 = copied_stats
+            .query_row("PRAGMA freelist_count", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(copied_freelist, 0, "backup should discard unused pages");
+        assert!(
+            path_bytes(&destination) < source_bytes,
+            "compacted backup should be smaller than the source database"
+        );
+
+        drop(copy);
+        drop(copied_stats);
+        drop(source_stats);
+        drop(reader);
+        drop(store);
+        drop(fixture);
+    }
+
+    #[test]
+    fn copied_backup_survives_compaction_failure_for_verification() {
+        let (fixture, paths) = Fixture::new();
+        let store = Store::open(&paths.db_file()).unwrap();
+        let session = store
+            .create_session(Some("compaction failure fixture".into()))
+            .unwrap();
+        let destination = create_backup_snapshot_with_compactor(&paths, &store, |_| {
+            Err(anyhow!("injected no-space VACUUM failure"))
+        })
+        .unwrap_or_else(|error| {
+            panic!("a valid copied database must survive compaction failure: {error:#}")
+        });
+
+        assert!(crate::backup_verification::verified(&paths, &destination).is_some());
+        let copy = Store::open(&destination).unwrap();
+        assert!(copy.get_session(&session.id).unwrap().is_some());
+
+        drop(copy);
+        drop(store);
+        drop(fixture);
+    }
+
+    #[test]
+    fn unverified_snapshot_is_discarded_without_replacing_last_backup() {
+        let (fixture, paths) = Fixture::new();
+        let store = Store::open(&paths.db_file()).unwrap();
+        store
+            .create_session(Some("verification failure fixture".into()))
+            .unwrap();
+        let previous = create_backup_snapshot(&paths, &store).unwrap();
+        assert!(crate::backup_verification::verified(&paths, &previous).is_some());
+
+        let failed = create_backup_snapshot_with_compactor(&paths, &store, |dest| {
+            std::fs::write(dest, b"not a SQLite database")?;
+            Ok(())
+        });
+        assert!(failed.is_err(), "corrupted copy should fail verification");
+
+        let (last, _) = last_backup(&paths).expect("previous verified backup remains");
+        assert_eq!(last, previous);
+        assert_eq!(list_backups(&paths), vec![previous]);
+
+        drop(store);
+        drop(fixture);
+    }
+
     fn seed_external_references(paths: &Paths, make_files: bool) -> Store {
         let store = Store::open(&paths.db_file()).unwrap();
         let artifact = paths.data_dir.join("artifacts/output.txt");
@@ -922,6 +1290,41 @@ mod tests {
 
     #[test]
     fn restore_retention_is_seven_and_independent_of_daily_backups_and_gc() {
+        // A parallel sibling can fork while restore holds its launcher lock;
+        // CLOEXEC closes the inherited descriptor at exec, not at fork. Run
+        // this fixture in a single-test child after exec to avoid contention.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "housekeeping::tests::restore_retention_child_fixture",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "isolated restore retention fixture failed: {}\n{}{}",
+            output.status,
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("running 1 test"),
+            "isolated restore retention fixture did not execute exactly one test:\n{}{}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    #[ignore = "private subprocess fixture for the restore retention test"]
+    fn restore_retention_child_fixture() {
+        restore_retention_assertions();
+    }
+
+    fn restore_retention_assertions() {
         let (fixture, paths) = Fixture::new();
         let current = Store::open(&paths.db_file()).unwrap();
         current.create_session(Some("original".into())).unwrap();
@@ -1248,6 +1651,455 @@ mod tests {
         let _ = std::fs::remove_dir_all(base);
     }
 
+    fn legacy_disk_bytes(paths: &Paths, mut measure: impl FnMut(&Path) -> u64) -> DiskBytes {
+        let root = &paths.data_dir;
+        let mcp_logs = measure(&root.join("mcp"));
+        let db = paths.db_file();
+        let name = db.file_name().and_then(|name| name.to_str()).unwrap();
+        let backups = measure(&backup_dir(paths))
+            + std::fs::read_dir(db.parent().unwrap())
+                .into_iter()
+                .flatten()
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| {
+                    path.file_name()
+                        .and_then(|n| n.to_str())
+                        .is_some_and(|n| n.starts_with(&format!("{name}.v")) && n.ends_with(".bak"))
+                })
+                .map(|path| measure(&path))
+                .sum::<u64>();
+        let database = ["", "-wal", "-shm"]
+            .iter()
+            .map(|suffix| measure(&PathBuf::from(format!("{}{suffix}", db.display()))))
+            .sum();
+        let skills = measure(&root.join("skills"));
+        let total = measure(root);
+        DiskBytes {
+            total,
+            database,
+            mcp_logs,
+            skills,
+            backups,
+        }
+    }
+
+    fn synthetic_file(root: &Path, relative: &str, len: usize) {
+        let path = root.join(relative);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, vec![0u8; len]).unwrap();
+    }
+
+    #[derive(Default, Debug)]
+    struct WalkWork {
+        metadata: usize,
+        listings: usize,
+    }
+
+    impl WalkWork {
+        fn measure(&mut self, path: &Path) -> u64 {
+            self.metadata += 1;
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.is_dir() => {
+                    self.listings += 1;
+                    std::fs::read_dir(path)
+                        .map(|entries| {
+                            entries
+                                .flatten()
+                                .map(|entry| self.measure(&entry.path()))
+                                .sum()
+                        })
+                        .unwrap_or(0)
+                }
+                Ok(metadata) => metadata.len(),
+                Err(_) => 0,
+            }
+        }
+    }
+
+    #[test]
+    fn usage_reuses_each_accounted_subtree_measurement() {
+        let (_fixture, paths) = Fixture::new();
+        let root = &paths.data_dir;
+        for (index, relative) in [
+            "formless.db",
+            "formless.db-wal",
+            "formless.db.v9-malformed.bak/copy",
+            "formless.db.v52-20260101T120000Z.bak",
+            "formless.db.v52-ignored.bak-wal",
+            "unclassified/data",
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            synthetic_file(root, relative, index + 1);
+        }
+        for dir in ["mcp", "skills", "backups"] {
+            for i in 0..16 {
+                synthetic_file(root, &format!("{dir}/nested/file-{i}"), i + 1);
+            }
+        }
+        // Include the root metadata/listing done directly by the shared walk,
+        // and the separate migration listing in the previous implementation.
+        let mut old = WalkWork {
+            metadata: 0,
+            listings: 1,
+        };
+        let legacy = legacy_disk_bytes(&paths, |path| old.measure(path));
+        let mut new = WalkWork {
+            metadata: 1,
+            listings: 1,
+        };
+        let mut top_level = std::collections::HashMap::new();
+        let measured = disk_bytes(&paths, |path| {
+            *top_level.entry(path.to_path_buf()).or_insert(0) += 1;
+            new.measure(path)
+        });
+        assert_eq!(measured, legacy);
+        assert_eq!(measured, disk_bytes(&paths, path_bytes));
+        assert!(!top_level.contains_key(root));
+        for entry in std::fs::read_dir(root).unwrap() {
+            assert_eq!(top_level.get(&entry.unwrap().path()), Some(&1));
+        }
+        assert_eq!(top_level.get(&root.join("formless.db-shm")), Some(&1));
+        assert!(new.metadata < old.metadata && new.listings < old.listings);
+        eprintln!("synthetic accounting work: legacy {old:?}, shared {new:?}");
+    }
+
+    #[test]
+    fn usage_preserves_bucket_rows_and_listing_order_on_a_stable_layout() {
+        let (fixture, paths) = Fixture::new();
+        let store = Store::open(&fixture.0.join("synthetic-report.db")).unwrap();
+        let root = &paths.data_dir;
+        let backups = root.join("backups");
+        let session = store.create_session(Some("usage fixture".into())).unwrap();
+        store.append_message(&session.id, "user", "hello").unwrap();
+        let tool_code = "function run(){return 1;}";
+        let (tool, version) = store
+            .create_tool_version(
+                "usage fixture",
+                "",
+                "{}",
+                "{}",
+                tool_code,
+                &formless_runtime::Capabilities::default(),
+                64,
+                "test",
+            )
+            .unwrap();
+        store
+            .record_invocation(
+                &tool.id,
+                version,
+                Some(&session.id),
+                None,
+                None,
+                "success",
+                "",
+                "i",
+                "o",
+                "e",
+                0,
+                10,
+            )
+            .unwrap();
+        let run = store.create_run(&session.id).unwrap();
+        store
+            .snapshot_run_file_capped(
+                &session.id,
+                &run,
+                "snapshot.txt",
+                true,
+                Some(b"before"),
+                Some("{}"),
+                "file",
+                None,
+                &crate::config::RunFilesCfg::default(),
+            )
+            .unwrap();
+        let after_state = r#"{"version":1}"#;
+        assert!(store
+            .set_run_file_after_state(&session.id, &run, "snapshot.txt", after_state)
+            .unwrap());
+        store
+            .save_artifact(Some(&session.id), "artifact.txt", "", 11)
+            .unwrap();
+        for (relative, size) in [
+            ("formless.db", 8),
+            ("formless.db-wal", 3),
+            ("daemon.log", 2),
+            ("daemon.log.1", 3),
+            ("daemon.log.65", 5),
+            ("daemon.log.0", 11),
+            ("daemon.log.fake", 13),
+            ("formless.db.v9-20260101T120000Z.bak", 17),
+            ("formless.db.v52-20251231T120000Z.bak", 19),
+            ("mcp/owned.log", 23),
+            ("backups/formless-not-a-date.db", 29),
+            ("backups/formless-20260101T120000Z.db", 31),
+            ("backups/formless-20260102T120000Z.db", 32),
+            ("backups/before-restore-20260102T120000Z.db", 31),
+            ("backups/before-restore-20260101T120000Z.db", 37),
+            ("backups/before-restore-not-a-date.db", 41),
+            (
+                "backups/formless.db.pre-restore-20260103T120000Z-123e4567-e89b-12d3-a456-426614174000",
+                43,
+            ),
+            (
+                "backups/formless.db.pre-restore-20260102T120000Z-123e4567-e89b-12d3-a456-426614174000",
+                44,
+            ),
+            (
+                "backups/formless.db.pre-restore-20260104T120000Z-not-a-uuid",
+                47,
+            ),
+        ] {
+            synthetic_file(root, relative, size);
+        }
+        synthetic_file(root, "backups/formless-20260105T120000Z.db/child", 5);
+        synthetic_file(root, "backups/before-restore-20260105T120000Z.db/child", 7);
+        #[cfg(unix)]
+        {
+            let target = fixture.0.join("backup-target");
+            std::fs::write(&target, "target").unwrap();
+            std::os::unix::fs::symlink(target, backups.join("formless-20260106T120000Z.db"))
+                .unwrap();
+        }
+        let expected = legacy_disk_bytes(&paths, path_bytes);
+        let mut backup_listing_reads = 0;
+        let report = storage_usage_with_reader(&paths, &store, |directory| {
+            backup_listing_reads += 1;
+            assert_eq!(directory, backup_dir(&paths));
+            std::fs::read_dir(directory)
+        })
+        .unwrap();
+        assert_eq!(backup_listing_reads, 1);
+        let before_restore = [
+            backups.join("before-restore-not-a-date.db"),
+            backups.join("before-restore-20260101T120000Z.db"),
+            backups.join("before-restore-20260102T120000Z.db"),
+            backups.join(
+                "formless.db.pre-restore-20260102T120000Z-123e4567-e89b-12d3-a456-426614174000",
+            ),
+            backups.join(
+                "formless.db.pre-restore-20260103T120000Z-123e4567-e89b-12d3-a456-426614174000",
+            ),
+        ];
+        let legacy_listing = legacy_storage_backup_listing(&paths);
+        assert_eq!(
+            before_restore.as_slice(),
+            legacy_listing.before_restore.as_slice()
+        );
+        assert_eq!(
+            last_backup(&paths).map(|(path, _)| path),
+            legacy_listing.last_daily
+        );
+        assert_eq!(
+            report["last_backup"],
+            json!(last_backup(&paths).map(|(path, _)| path.display().to_string()))
+        );
+        assert_eq!(
+            report,
+            json!({
+                "data_dir": root.display().to_string(),
+                "total_bytes": expected.total,
+                "last_backup": backups.join("formless-20260102T120000Z.db").display().to_string(),
+                "kinds": [
+                    {"kind": "database", "bytes": expected.database, "detail": "formless.db (with its WAL)"},
+                    {"kind": "sessions", "bytes": 5, "detail": "messages, inside the database", "inside_db": true},
+                    {"kind": "invocation logs", "bytes": 5, "detail": "Tool inputs and outputs, inside the database", "inside_db": true},
+                    {"kind": "tool versions", "bytes": tool_code.len() + 4, "detail": "every version's code, inside the database", "inside_db": true},
+                    {"kind": "file snapshots", "bytes": 6 + 2 + after_state.len(), "rows": 1, "retained_files": 1, "before_bytes": 6, "metadata_bytes": 2, "after_state_bytes": after_state.len(), "detail": "1 recorded paths, 1 retained snapshots, inside the database", "inside_db": true},
+                    {"kind": "routing receipts", "bytes": 0, "calls": 0, "tasks": 0, "links": 0, "payload_bytes": 0, "link_id_bytes": 0, "detail": "0 calls, 0 tasks, 0 links; UTF-8 payload and link-ID bytes are logical only, excluding indexes and SQLite page overhead", "inside_db": true},
+                    {"kind": "artifacts", "bytes": 11, "detail": "1 stored outputs"},
+                    {"kind": "logs", "bytes": 2 + 3 + 5 + expected.mcp_logs, "detail": "daemon and MCP server logs", "oversized_mcp_logs": 0},
+                    {"kind": "skills", "bytes": expected.skills, "detail": "installed skill files"},
+                    {"kind": "backups", "bytes": expected.backups, "detail": "daily, pre-migration and before-restore database copies", "before_restore": before_restore, "before_restore_keep": RESTORE_BACKUPS_KEEP},
+                ],
+            })
+        );
+        let mut usage_report = report.clone();
+        usage_report.as_object_mut().unwrap().remove("last_backup");
+        assert_eq!(usage(&paths, &store).unwrap(), usage_report);
+        assert_eq!(
+            migration_backups(&paths),
+            [
+                root.join("formless.db.v9-20260101T120000Z.bak"),
+                root.join("formless.db.v52-20251231T120000Z.bak"),
+            ]
+        );
+        let missing = Paths {
+            data_dir: root.join("missing"),
+            ..paths
+        };
+        assert_eq!(
+            disk_bytes(&missing, path_bytes),
+            legacy_disk_bytes(&missing, path_bytes)
+        );
+    }
+
+    #[test]
+    fn storage_backup_listing_matches_legacy_for_empty_and_missing_directories() {
+        let (fixture, _) = Fixture::new();
+        let store = Store::open(&fixture.0.join("empty-report.db")).unwrap();
+        let empty =
+            Paths::from_dirs(fixture.0.join("empty"), fixture.0.join("empty-config")).unwrap();
+        std::fs::create_dir_all(backup_dir(&empty)).unwrap();
+        let missing =
+            Paths::from_dirs(fixture.0.join("missing"), fixture.0.join("missing-config")).unwrap();
+
+        for paths in [&empty, &missing] {
+            let shared =
+                storage_backup_listing(paths, |directory| std::fs::read_dir(directory), true);
+            let legacy = legacy_storage_backup_listing(paths);
+            assert_eq!(shared.before_restore, legacy.before_restore);
+            assert_eq!(shared.last_daily, legacy.last_daily);
+            assert_eq!(last_backup(paths).map(|(path, _)| path), legacy.last_daily);
+
+            let report =
+                storage_usage_with_reader(paths, &store, |directory| std::fs::read_dir(directory))
+                    .unwrap();
+            assert!(report["last_backup"].is_null());
+            let backups = report["kinds"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["kind"] == "backups")
+                .unwrap();
+            assert_eq!(backups["before_restore"], json!([]));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_preserves_final_links_and_counts_hard_link_names_independently() {
+        use std::os::unix::fs::symlink;
+
+        let (fixture, paths) = Fixture::new();
+        let root = &paths.data_dir;
+        let target = fixture.0.join("link-target");
+        synthetic_file(&target, "large", 4096);
+        symlink(&target, root.join("skills")).unwrap();
+        symlink(target.join("large"), root.join("formless.db.v9-old.bak")).unwrap();
+        symlink(fixture.0.join("missing"), root.join("unclassified")).unwrap();
+        symlink(target.join("large"), root.join("daemon.log")).unwrap();
+        symlink(target.join("large"), root.join("daemon.log.66")).unwrap();
+        synthetic_file(root, "mcp/original", 3);
+        std::fs::hard_link(root.join("mcp/original"), root.join("mcp/second-name")).unwrap();
+        let measured = disk_bytes(&paths, path_bytes);
+        assert_eq!(measured, legacy_disk_bytes(&paths, path_bytes));
+        assert_eq!(crate::logs::log_usage(&paths), 0);
+        assert_eq!(measured.mcp_logs, 6);
+        assert_eq!(
+            measured.skills,
+            std::fs::symlink_metadata(root.join("skills"))
+                .unwrap()
+                .len()
+        );
+
+        let linked_root = fixture.0.join("linked-root");
+        symlink(root, &linked_root).unwrap();
+        let linked = Paths {
+            data_dir: linked_root,
+            ..paths
+        };
+        let measured = disk_bytes(&linked, path_bytes);
+        assert_eq!(measured, legacy_disk_bytes(&linked, path_bytes));
+        assert_eq!(measured.mcp_logs, 6);
+        assert_eq!(
+            measured.total,
+            std::fs::symlink_metadata(&linked.data_dir).unwrap().len()
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_probes_known_paths_when_the_root_cannot_be_listed() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (_fixture, paths) = Fixture::new();
+        let root = &paths.data_dir;
+        synthetic_file(root, "mcp/owned.log", 11);
+        synthetic_file(root, "formless.db", 13);
+        synthetic_file(root, "formless.db.v9-hidden.bak", 17);
+        let permissions = std::fs::metadata(root).unwrap().permissions();
+        // Permit traversal to known names but deny directory enumeration.
+        std::fs::set_permissions(root, std::fs::Permissions::from_mode(0o300)).unwrap();
+        let listing = std::fs::read_dir(root);
+        let measured = disk_bytes(&paths, path_bytes);
+        let legacy = legacy_disk_bytes(&paths, path_bytes);
+        std::fs::set_permissions(root, permissions).unwrap();
+
+        assert_eq!(measured, legacy);
+        if let Err(error) = listing {
+            assert_eq!(error.kind(), std::io::ErrorKind::PermissionDenied);
+            assert_eq!(
+                (
+                    measured.total,
+                    measured.mcp_logs,
+                    measured.database,
+                    measured.backups
+                ),
+                (0, 11, 13, 0)
+            );
+            eprintln!("synthetic denied-listing fallback exercised");
+        } else {
+            // A privileged test process may bypass ordinary permissions.
+            assert_eq!(measured.total, 41);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn database_bucket_paths_use_display_spelling_on_non_utf8_roots() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let paths = Paths {
+            data_dir: PathBuf::from(std::ffi::OsString::from_vec(b"raw-\xff".to_vec())),
+            config_dir: PathBuf::from("config"),
+            profile: "default".into(),
+        };
+        let display_root = Path::new("raw-�");
+        assert_ne!(paths.db_file(), display_root.join("formless.db"));
+        assert_eq!(
+            db_paths(&paths),
+            ["formless.db", "formless.db-wal", "formless.db-shm"]
+                .map(|name| display_root.join(name))
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn usage_keeps_database_display_paths_distinct_on_non_utf8_roots() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let (fixture, paths) = Fixture::new();
+        let root = fixture
+            .0
+            .join(std::ffi::OsString::from_vec(b"raw-\xff".to_vec()));
+        match std::fs::create_dir(&root) {
+            Ok(()) => {}
+            // APFS rejects invalid UTF-8 names. The separate database path
+            // test exercises the lossy spelling without creating this directory.
+            #[cfg(target_vendor = "apple")]
+            Err(error) if error.raw_os_error() == Some(libc::EILSEQ) => return,
+            Err(error) => panic!("could not create invalid-byte test directory: {error}"),
+        }
+        let replacement = fixture.0.join("raw-�");
+        synthetic_file(&root, "formless.db", 4);
+        synthetic_file(&root, "formless.db.v9-test.bak", 3);
+        synthetic_file(&replacement, "formless.db", 6);
+        let raw = Paths {
+            data_dir: root,
+            ..paths
+        };
+        let measured = disk_bytes(&raw, path_bytes);
+        assert_eq!(measured, legacy_disk_bytes(&raw, path_bytes));
+        assert_eq!(measured.total, 7);
+        assert_eq!(measured.database, 6);
+        assert_eq!(measured.backups, 3);
+    }
+
     #[test]
     fn usage_and_gc_report_every_kind() {
         let base = std::env::temp_dir().join(format!("fl-hk-{}", uuid::Uuid::new_v4()));
@@ -1273,7 +2125,7 @@ mod tests {
             "dry run changes nothing"
         );
         gc(&paths, &store, &cfg, false).unwrap();
-        assert!(path_bytes(&paths.data_dir.join("mcp/x.log")) <= MCP_LOG_KEEP);
+        assert!(path_bytes(&paths.data_dir.join("mcp/x.log")) <= crate::mcp_log::KEEP_BYTES);
         assert_eq!(human_bytes(1_500_000), "1.5 MB");
         let _ = std::fs::remove_dir_all(&base);
     }

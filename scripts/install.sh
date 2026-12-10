@@ -73,6 +73,24 @@ quote_path() {
   printf "'"
 }
 
+# Compare real directories from a colon-delimited discovery path. The suffix
+# converts an XDG data directory to the shell's vendor directory.
+completion_path_contains() (
+  search_dirs="$2"
+  suffix="$3"
+  while [ -n "$search_dirs" ]; do
+    search_dir="${search_dirs%%:*}"
+    if [ -n "$search_dir" ] && [ "$1" -ef "$search_dir$suffix" ]; then
+      exit 0
+    fi
+    case "$search_dirs" in
+      *:*) search_dirs="${search_dirs#*:}" ;;
+      *) break ;;
+    esac
+  done
+  exit 1
+)
+
 install_guidance() {
   installed_bin="$PREFIX/bin"
   case ":${PATH:-}:" in
@@ -105,6 +123,8 @@ install_guidance() {
       ;;
   esac
   guidance_shell="${SHELL:-sh}"
+  data_home="${XDG_DATA_HOME:-${HOME:-~}/.local/share}"
+  data_dirs="${XDG_DATA_DIRS:-/usr/local/share:/usr/share}"
   case "${guidance_shell##*/}" in
     zsh)
       completion_dir="$PREFIX/share/zsh/site-functions"
@@ -121,8 +141,27 @@ install_guidance() {
       fi
       ;;
     bash)
-      if [ "$PREFIX" != "${HOME:-}/.local" ]; then
-        printf '\nBash completions are in %s/share; bash-completion discovers XDG_DATA_HOME/XDG_DATA_DIRS. Include this share directory there to load them.\n' "$PREFIX"
+      completion_dir="$PREFIX/share/bash-completion"
+      bash_user_match=false
+      if [ -n "${BASH_COMPLETION_USER_DIR:-}" ]; then
+        if completion_path_contains "$completion_dir" "$BASH_COMPLETION_USER_DIR" ''; then
+          bash_user_match=true
+        fi
+      elif [ "$completion_dir" -ef "$data_home/bash-completion" ]; then
+        bash_user_match=true
+      fi
+      if [ -f "$completion_dir/completions/formless" ] &&
+          ! "$bash_user_match" &&
+          ! completion_path_contains "$completion_dir" "$data_dirs" /bash-completion; then
+        printf '\nBash completions are in %s. If they are unavailable, add that directory to BASH_COMPLETION_USER_DIR or add %s/share to XDG_DATA_DIRS.\n' "$completion_dir" "$PREFIX"
+      fi
+      ;;
+    fish)
+      completion_dir="$PREFIX/share/fish/vendor_completions.d"
+      if [ -f "$completion_dir/formless.fish" ] &&
+          ! [ "$completion_dir" -ef "$data_home/fish/vendor_completions.d" ] &&
+          ! completion_path_contains "$completion_dir" "$data_dirs" /fish/vendor_completions.d; then
+        printf '\nFish completions are in %s/formless.fish. If they are unavailable, link that file into %s/fish/completions or add %s/share to XDG_DATA_DIRS.\n' "$completion_dir" "${XDG_CONFIG_HOME:-${HOME:-~}/.config}" "$PREFIX"
       fi
       ;;
   esac
@@ -135,10 +174,11 @@ install_guidance() {
 # running daemon keeps its old file.
 install_file() {
   tmpfile="$(dirname "$2")/.$(basename "$2").new.$$"
-  cp "$1" "$tmpfile" && chmod "$3" "$tmpfile" && mv -f "$tmpfile" "$2" || {
-    rm -f "$tmpfile"
-    die "could not write $2"
-  }
+  if cp "$1" "$tmpfile" && chmod "$3" "$tmpfile" && mv -f "$tmpfile" "$2"; then
+    return 0
+  fi
+  rm -f "$tmpfile"
+  return 1
 }
 
 # A source install renders the manual; an archive install supplies its file.
@@ -191,10 +231,37 @@ else
 fi
 
 os="$(uname -s)"; arch="$(uname -m)"
+if [ "$os" = Darwin ] && [ "$arch" = x86_64 ] && command -v sysctl >/dev/null 2>&1; then
+  translated="$(sysctl -in sysctl.proc_translated 2>/dev/null || true)"
+  [ "$translated" != 1 ] || arch=arm64
+fi
+if [ "$os" = Linux ]; then
+  ldd_version=""
+  if command -v ldd >/dev/null 2>&1; then
+    ldd_version="$(ldd --version 2>&1 || true)"
+  fi
+  musl_loader=""
+  case "$ldd_version" in
+    *musl*) musl_loader=detected ;;
+    *GLIBC* | *glibc* | *GNU*) ;;
+    *)
+      for loader in /lib/ld-musl-*.so.1 /lib64/ld-musl-*.so.1 /usr/lib/ld-musl-*.so.1; do
+        if [ -e "$loader" ]; then
+          musl_loader="$loader"
+          break
+        fi
+      done
+      ;;
+  esac
+  if [ -n "$musl_loader" ]; then
+    die "musl libc is not supported by prebuilt releases; build from source with FORMLESS_FROM_SOURCE=1 (requires Rust/cargo and a C compiler/linker; see README.md source-build requirements)"
+  fi
+fi
 case "${FORMLESS_TARGET:-$os/$arch}" in
   Darwin/arm64) target="aarch64-apple-darwin" ;;
   Darwin/x86_64) target="x86_64-apple-darwin" ;;
   Linux/x86_64) target="x86_64-unknown-linux-gnu" ;;
+  Linux/aarch64 | Linux/arm64) target="aarch64-unknown-linux-gnu" ;;
   */*) die "unsupported platform $os/$arch; build from source with FORMLESS_FROM_SOURCE=1 (requires Rust/cargo and a C compiler/linker; see README.md source-build requirements)" ;;
   *) target="$FORMLESS_TARGET" ;;
 esac
@@ -234,7 +301,31 @@ fetch "$RELEASES/$version/$asset" "$tmp/$asset" || die "could not download $asse
 fetch "$RELEASES/$version/$asset.sha256" "$tmp/$asset.sha256" || die "could not download $asset.sha256"
 (cd "$tmp" && check_sum "$asset.sha256") || die "checksum mismatch for $asset; nothing was installed"
 tar -xzf "$tmp/$asset" -C "$tmp"
-install_file "$tmp/formless-$version-$target/formless" "$PREFIX/bin/formless" 755
+installed_binary="$PREFIX/bin/formless"
+previous_binary="$PREFIX/bin/.formless-previous.$$"
+had_previous=""
+if [ -e "$installed_binary" ] || [ -L "$installed_binary" ]; then
+  if ! cp -Pp "$installed_binary" "$previous_binary"; then
+    rm -f "$previous_binary" || die "could not remove incomplete backup $previous_binary"
+    die "could not preserve existing $installed_binary"
+  fi
+  had_previous=1
+fi
+if ! install_file "$tmp/formless-$version-$target/formless" "$installed_binary" 755; then
+  [ -z "$had_previous" ] || rm -f "$previous_binary"
+  die "could not write $installed_binary"
+fi
+if ! "$installed_binary" --version >/dev/null 2>&1; then
+  if [ -n "$had_previous" ]; then
+    mv -f "$previous_binary" "$installed_binary" || die "could not restore previous $installed_binary from $previous_binary"
+  else
+    rm -f "$installed_binary" || die "could not remove failed executable $installed_binary"
+  fi
+  die "installed binary could not run; the release may not match this system's architecture or libc (build from source with FORMLESS_FROM_SOURCE=1)"
+fi
+if [ -n "$had_previous" ]; then
+  rm -f "$previous_binary"
+fi
 if [ -f "$tmp/formless-$version-$target/formless.1" ]; then
   install_optional_man_page "$tmp/formless-$version-$target/formless.1"
 fi

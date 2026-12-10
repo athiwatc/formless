@@ -2,21 +2,88 @@
 //! into `<details>`, and a self-contained HTML page. The JSON bundle stays
 //! the re-importable format.
 
-use formless_protocol::MessageInfo;
-use pulldown_cmark::{html, Event, Options, Parser};
+use formless_protocol::{MessageInfo, ServedModelInfo};
+use pulldown_cmark::{html, CodeBlockKind, Event, Options, Parser, Tag};
 use serde_json::Value;
 use std::collections::HashMap;
 
 /// Each Tool argument/result longer than this is cut in exports.
 const MAX_CALL_CHARS: usize = 4000;
+const MARKDOWN_OPTIONS: Options = Options::ENABLE_TABLES.union(Options::ENABLE_STRIKETHROUGH);
 
 /// One turn of the transcript, ready to render.
 enum Part {
-    User(String),
-    Assistant(String),
+    User(String, Vec<TranscriptAttachment>),
+    Assistant(String, Option<ServedModelInfo>),
     Note(String),
     /// A Tool call: name, arguments, and its result once it came back.
     Call(String, String, Option<CallResult>),
+}
+
+struct TranscriptAttachment {
+    name: String,
+    mime: Option<String>,
+    bytes: Option<u64>,
+    expired: bool,
+    reference: bool,
+}
+
+impl TranscriptAttachment {
+    fn label(&self) -> String {
+        let mime = self.mime.as_deref().unwrap_or("unknown type");
+        let size = self
+            .bytes
+            .map(|bytes| format!("{bytes} bytes"))
+            .unwrap_or_else(|| "size unknown".into());
+        let mut label = format!("{} ({mime}, {size})", self.name);
+        if self.expired {
+            label.push_str(" — expired");
+        } else if self.reference {
+            label.push_str(" — referenced, not stored");
+        }
+        label
+    }
+}
+
+fn transcript_attachments(meta: &Value) -> Vec<TranscriptAttachment> {
+    meta["attachments"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|attachment| TranscriptAttachment {
+            name: attachment["name"]
+                .as_str()
+                .unwrap_or("attachment")
+                .to_string(),
+            mime: attachment["mime"].as_str().map(str::to_string),
+            bytes: attachment["bytes"].as_u64(),
+            expired: attachment["expired"] == true,
+            reference: attachment["reference"] == true,
+        })
+        .collect()
+}
+
+fn markdown_attachments(out: &mut String, attachments: &[TranscriptAttachment]) {
+    if attachments.is_empty() {
+        return;
+    }
+    out.push_str("Attachments:\n");
+    for attachment in attachments {
+        out.push_str("- ");
+        out.push_str(&escape_markdown_inline(&attachment.label()));
+        out.push('\n');
+    }
+}
+
+fn html_attachments(attachments: &[TranscriptAttachment]) -> String {
+    if attachments.is_empty() {
+        return String::new();
+    }
+    let items = attachments
+        .iter()
+        .map(|attachment| format!("<li>{}</li>", escape(&attachment.label())))
+        .collect::<String>();
+    format!("<p>Attachments:</p><ul>{items}</ul>")
 }
 
 /// Text and the explicit stored failure marker always travel together.
@@ -36,10 +103,11 @@ fn parts(msgs: &[MessageInfo], arguments: impl Fn(&str) -> String) -> Vec<Part> 
             .and_then(|s| serde_json::from_str(s).ok())
             .unwrap_or(Value::Null);
         match m.role.as_str() {
-            "user" => out.push(Part::User(m.content.clone())),
+            "user" => out.push(Part::User(m.content.clone(), transcript_attachments(&meta))),
             "assistant" => {
-                if !m.content.trim().is_empty() {
-                    out.push(Part::Assistant(m.content.clone()));
+                let served_model = serde_json::from_value(meta["model"].clone()).ok();
+                if !m.content.trim().is_empty() || served_model.is_some() {
+                    out.push(Part::Assistant(m.content.clone(), served_model));
                 }
                 for c in meta["tool_calls"].as_array().into_iter().flatten() {
                     let args = c["function"]["arguments"].as_str().unwrap_or_default();
@@ -103,15 +171,59 @@ fn html_arguments(args: &str) -> String {
 }
 
 /// Remove complete leading blank lines, retaining indentation on the first
-/// content line. Keep the existing trailing-boundary policy.
-fn turn_boundaries(mut text: &str) -> &str {
+/// content line.
+fn trim_turn_start(mut text: &str) -> &str {
     while let Some((line, rest)) = text.split_once('\n') {
         if !line.trim().is_empty() {
             break;
         }
         text = rest;
     }
-    text.trim_end()
+    text
+}
+
+fn append_markdown_turn(out: &mut String, heading: &str, text: &str) {
+    let text = trim_turn_start(text);
+    out.push_str(heading);
+    let start = out.len();
+    let probe = text.trim_end_matches([' ', '\t', '\r', '\n']);
+    let fence_start = if probe.contains("```") || probe.contains("~~~") {
+        // Ask the Markdown parser whether a fenced block consumes a following
+        // top-level heading. Fences in a quote or list may end with their
+        // container. Trim ASCII whitespace so the probe accepts a final
+        // closer padded with spaces or tabs as the export already does.
+        out.push_str(probe);
+        out.push_str("\n\n##");
+        let boundary = probe.len() + 2;
+        let fence = Parser::new_ext(&out[start..], MARKDOWN_OPTIONS)
+            .into_offset_iter()
+            .find_map(|(event, range)| {
+                (matches!(
+                    event,
+                    Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_)))
+                ) && range.contains(&boundary))
+                .then_some(range.start)
+            });
+        out.truncate(start);
+        fence
+    } else {
+        None
+    };
+    if let Some(fence_start) = fence_start {
+        // Reuse the original delimiter. Retain trailing whitespace here
+        // because it is still part of the open fenced block.
+        let opener = &text[fence_start..];
+        let delimiter = opener.as_bytes()[0];
+        let width = opener.bytes().take_while(|&c| c == delimiter).count();
+        out.push_str(text);
+        if !text.ends_with('\n') {
+            out.push('\n');
+        }
+        out.push_str(&opener[..width]);
+    } else {
+        out.push_str(text.trim_end());
+    }
+    out.push('\n');
 }
 
 /// The transcript as Markdown: user and assistant turns, notes as quotes,
@@ -121,9 +233,19 @@ pub fn markdown(name: &str, msgs: &[MessageInfo]) -> String {
     for part in parts(msgs, clip) {
         out.push('\n');
         match part {
-            Part::User(t) => out.push_str(&format!("## You\n\n{}\n", turn_boundaries(&t))),
-            Part::Assistant(t) => {
-                out.push_str(&format!("## Assistant\n\n{}\n", turn_boundaries(&t)))
+            Part::User(t, attachments) => {
+                append_markdown_turn(&mut out, "## You\n\n", &t);
+                markdown_attachments(&mut out, &attachments);
+            }
+            Part::Assistant(t, served) => {
+                append_markdown_turn(&mut out, "## Assistant\n\n", &t);
+                if let Some(served) = served {
+                    out.push_str(&format!(
+                        "\n*via {} ({})*\n",
+                        escape_markdown_inline(&served.name),
+                        escape_markdown_inline(&served.via)
+                    ));
+                }
             }
             Part::Note(t) => out.push_str(&format!("> *{}*\n", t.trim().replace('\n', " "))),
             Part::Call(tool, args, result) => {
@@ -159,17 +281,32 @@ fn escape(s: &str) -> String {
         .replace('"', "&quot;")
 }
 
+fn escape_markdown_inline(s: &str) -> String {
+    let mut escaped = String::with_capacity(s.len());
+    for character in s.chars() {
+        if character.is_control() {
+            escaped.push(' ');
+        } else {
+            if character.is_ascii_punctuation() {
+                escaped.push('\\');
+            }
+            escaped.push(character);
+        }
+    }
+    escaped
+}
+
 /// Markdown to HTML with any raw HTML in it shown as text, so a message
 /// can't add markup or scripts to the page. Images become their alt text
 /// and address as text (an `<img>` would fetch from wherever it points
 /// when the file is opened), and links keep only http(s) and mailto
 /// destinations (#826).
 fn md_html(s: &str) -> String {
-    use pulldown_cmark::{Tag, TagEnd};
+    use pulldown_cmark::TagEnd;
     let mut in_image: Option<String> = None;
     let mut dropped_link = Vec::new();
     let mut events = Vec::new();
-    for e in Parser::new_ext(s, Options::ENABLE_TABLES | Options::ENABLE_STRIKETHROUGH) {
+    for e in Parser::new_ext(s, MARKDOWN_OPTIONS) {
         match e {
             Event::Html(t) | Event::InlineHtml(t) => events.push(Event::Text(t)),
             Event::Start(Tag::Image { dest_url, .. }) => {
@@ -210,14 +347,24 @@ pub fn html(name: &str, msgs: &[MessageInfo]) -> String {
     let mut body = String::new();
     for part in parts(msgs, html_arguments) {
         match part {
-            Part::User(t) => body.push_str(&format!(
-                "<section class=\"user\"><h2>You</h2>{}</section>\n",
-                md_html(&t)
+            Part::User(t, attachments) => body.push_str(&format!(
+                "<section class=\"user\"><h2>You</h2>{}{}</section>\n",
+                md_html(&t),
+                html_attachments(&attachments)
             )),
-            Part::Assistant(t) => body.push_str(&format!(
-                "<section class=\"assistant\"><h2>Assistant</h2>{}</section>\n",
-                md_html(&t)
-            )),
+            Part::Assistant(t, served) => {
+                let served = served.map_or_else(String::new, |served| {
+                    format!(
+                        "<p class=\"model\">via {} ({})</p>",
+                        escape(&served.name),
+                        escape(&served.via)
+                    )
+                });
+                body.push_str(&format!(
+                    "<section class=\"assistant\"><h2>Assistant</h2>{served}{}</section>\n",
+                    md_html(&t)
+                ));
+            }
             Part::Note(t) => body.push_str(&format!("<p class=\"note\">{}</p>\n", escape(&t))),
             Part::Call(tool, args, result) => {
                 body.push_str(&format!(
@@ -254,6 +401,7 @@ pre {{ padding: 10px 12px; overflow-x: auto; white-space: pre-wrap; overflow-wra
 details {{ border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; margin: 8px 0; }}
 summary {{ cursor: pointer; color: var(--muted); }}
 .note {{ color: var(--muted); font-style: italic; }}
+.model {{ color: var(--muted); font-size: .9em; margin: 0 0 8px; }}
 table {{ border-collapse: collapse; display: block; overflow-x: auto; }} td, th {{ border: 1px solid var(--line); padding: 4px 8px; }}
 </style></head>
 <body><h1>{title}</h1>
@@ -269,6 +417,7 @@ mod tests {
 
     fn msg(role: &str, content: &str, meta: Option<&str>) -> MessageInfo {
         MessageInfo {
+            generated_by: None,
             id: String::new(),
             session_id: String::new(),
             seq: 0,
@@ -306,6 +455,109 @@ mod tests {
         assert!(md.contains("````\na.rs: 3"), "{md}");
         assert!(md.contains("> *The working directory is now /x.*"));
         assert!(md.trim_end().ends_with("There are **3**."));
+    }
+
+    #[test]
+    fn markdown_repairs_fences_that_consume_following_turns() {
+        for (content, closing) in [
+            ("```rust\nlet x = 1;  \n   \n", "```"),
+            (
+                " ~~~~~text\r\n  ~~~\r\n  ~~~~~ still code\r\n```\r\n",
+                "~~~~~",
+            ),
+            ("   ````rust\n```\n````\u{a0}", "````"),
+            ("~~~", "~~~"),
+            ("```rust\r\nvalue\r", "```"),
+        ] {
+            for (role, next_role, heading, next_heading) in [
+                ("assistant", "user", "Assistant", "You"),
+                ("user", "assistant", "You", "Assistant"),
+            ] {
+                let messages = [msg(role, content, None), msg(next_role, "Continue", None)];
+                let before = serde_json::to_value(&messages).unwrap();
+                let md = markdown("fixture", &messages);
+                let newline = if content.ends_with('\n') { "" } else { "\n" };
+                assert_eq!(
+                    md,
+                    format!(
+                        "# fixture\n\n## {heading}\n\n{content}{newline}{closing}\n\n## {next_heading}\n\nContinue\n"
+                    )
+                );
+                let mut rendered = String::new();
+                html::push_html(&mut rendered, Parser::new(&md));
+                assert!(
+                    rendered.contains(&format!("<h2>{next_heading}</h2>\n<p>Continue</p>")),
+                    "{rendered}"
+                );
+                assert_eq!(serde_json::to_value(&messages).unwrap(), before);
+            }
+        }
+    }
+
+    #[test]
+    fn markdown_repairs_transcript_fences_before_tool_results() {
+        let mut messages = sample();
+        messages[1].content = "~~~text\nincomplete".into();
+        let md = markdown("fixture", &messages);
+        assert!(md.contains("~~~text\nincomplete\n~~~\n\n<details>"), "{md}");
+        assert!(
+            md.contains("Result:\n\n````\na.rs: 3\n```b```\n````"),
+            "{md}"
+        );
+    }
+
+    #[test]
+    fn markdown_model_labels_cannot_inject_links_images_or_blocks() {
+        let name = "![pixel](https://evil.example/pixel.png)\n\n[click](https://evil.example)";
+        let message = MessageInfo {
+            id: "assistant".into(),
+            session_id: "session".into(),
+            seq: 1,
+            role: "assistant".into(),
+            generated_by: None,
+            content: "answer".into(),
+            created_at: String::new(),
+            meta: Some(
+                serde_json::json!({"model":{"name":name,"via":"fallback","requested":"requested"}})
+                    .to_string(),
+            ),
+        };
+        let rendered = markdown("fixture", &[message]);
+        assert!(!rendered.contains("![pixel]"), "{rendered}");
+        assert!(!rendered.contains("[click]("), "{rendered}");
+        let html = md_html(&rendered);
+        assert!(!html.contains("<img"), "{html}");
+        assert!(!html.contains("<a href"), "{html}");
+    }
+
+    #[test]
+    fn markdown_keeps_balanced_fences_and_other_blocks_unchanged() {
+        for content in [
+            "````rust\n```\n   `````",
+            " ~~~text\n  ~~~~ \t",
+            "    ```rust\n    code",
+            "\t~~~text\n\tcode",
+            "```invalid`info\nplain",
+            "inline ````code````",
+            "> ```rust\n> code",
+            "- ~~~text\n  code",
+            "<div>\n```rust\n</div>",
+        ] {
+            let md = markdown(
+                "fixture",
+                &[
+                    msg("assistant", content, None),
+                    msg("user", "Continue", None),
+                ],
+            );
+            assert_eq!(
+                md,
+                format!(
+                    "# fixture\n\n## Assistant\n\n{}\n\n## You\n\nContinue\n",
+                    content.trim_end()
+                )
+            );
+        }
     }
 
     #[test]
@@ -367,6 +619,79 @@ mod tests {
         assert!(page.contains("<strong>3</strong>"));
         assert!(page.contains("<summary>Tool: grep</summary>"));
         assert!(!page.contains("http"), "no external resources");
+    }
+
+    #[test]
+    fn exports_show_served_model_for_assistant_turns_including_tool_calls() {
+        let meta = serde_json::json!({
+            "model": {"name": "served", "via": "fallback", "requested": "requested"},
+            "tool_calls": [{"id": "c1", "function": {"name": "grep", "arguments": "{}"}}]
+        })
+        .to_string();
+        let messages = [msg("assistant", "", Some(&meta))];
+        let markdown = markdown("fixture", &messages);
+        assert!(markdown.contains("*via served (fallback)*"), "{markdown}");
+        assert!(
+            markdown.contains("<summary>Tool: grep</summary>"),
+            "{markdown}"
+        );
+        let html = html("fixture", &messages);
+        assert!(
+            html.contains("<p class=\"model\">via served (fallback)</p>"),
+            "{html}"
+        );
+        assert!(html.contains("<summary>Tool: grep</summary>"), "{html}");
+    }
+
+    #[test]
+    fn markdown_served_model_is_not_inside_answer_blockquote() {
+        let meta = serde_json::json!({
+            "model": {"name": "served", "via": "fallback", "requested": "requested"}
+        })
+        .to_string();
+        let markdown = markdown(
+            "fixture",
+            &[msg("assistant", "> quoted answer", Some(&meta))],
+        );
+        assert!(
+            markdown.contains("> quoted answer\n\n*via served (fallback)*\n"),
+            "{markdown}"
+        );
+
+        let html = md_html(&markdown);
+        let quote_end = html.find("</blockquote>").unwrap();
+        let attribution = html.find("<em>via served (fallback)</em>").unwrap();
+        assert!(attribution > quote_end, "{html}");
+    }
+
+    #[test]
+    fn exports_name_attachments_and_mark_expired_ones() {
+        let meta = serde_json::json!({
+            "attachments": [
+                {"id":"a1", "name":"report.pdf", "mime":"application/pdf", "bytes":1024},
+                {"name":"clip.mp4", "mime":"video/mp4", "bytes":2048, "expired":true}
+            ]
+        })
+        .to_string();
+        let messages = [msg("user", "See files", Some(&meta))];
+        let markdown = markdown("fixture", &messages);
+        assert!(
+            markdown.contains(r"report\.pdf \(application\/pdf\, 1024 bytes\)"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains(r"clip\.mp4 \(video\/mp4\, 2048 bytes\) — expired"),
+            "{markdown}"
+        );
+        let html = html("fixture", &messages);
+        assert!(
+            html.contains("<li>report.pdf (application/pdf, 1024 bytes)</li>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("clip.mp4 (video/mp4, 2048 bytes) — expired"),
+            "{html}"
+        );
     }
 
     /// Tool output is attacker-controlled: an exported page must not fetch

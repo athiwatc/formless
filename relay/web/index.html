@@ -47,6 +47,7 @@
     </nav>
     <div class="spacer"></div>
     <span id="conn" class="pill" aria-live="polite">connecting…</span>
+    <button id="conn-retry" class="btn small ghost" type="button" hidden>Retry now</button>
     <button class="icon-btn" id="notes-btn" type="button" aria-label="Activity log, 0 unread" aria-expanded="false" aria-controls="notes-panel">◔<span id="notes-badge" class="badge hidden" aria-hidden="true"></span></button>
     <select id="theme" aria-label="Theme" title="Theme">
       <option value="auto">Auto</option>
@@ -58,6 +59,7 @@
 
   <div class="body">
     <!-- Sessions sidebar (Chat view) -->
+    <button id="sidebar-scrim" class="sidebar-scrim" type="button" aria-label="Close sessions" hidden></button>
     <aside id="sidebar" class="sidebar" aria-label="Sessions">
       <div class="sidebar-head">
         <button class="btn primary small grow" id="new-session" type="button">+ New session</button>
@@ -67,6 +69,8 @@
         <input id="search" type="search" placeholder="Search all sessions" aria-label="Search all sessions" autocapitalize="none" autocorrect="off" inputmode="search">
       </form>
       <div id="search-results" class="search-results hidden"></div>
+      <nav id="topic-nav" class="topic-nav hidden" aria-label="Main and topic chats"></nav>
+      <h3 id="other-chats-label" class="sidebar-label hidden">Other conversations</h3>
       <ul id="sessions" class="session-list"></ul>
       <div id="running" class="running hidden"></div>
     </aside>
@@ -78,12 +82,18 @@
         <div class="chat-head">
           <h2 id="session-title" class="session-title">No session</h2>
           <div class="chat-head-actions">
+            <button class="btn small" id="propose-topic" type="button" hidden>Move to topic…</button>
+            <button class="btn ghost small" id="canvas-list" type="button">Canvas</button>
             <label class="toggle"><input type="checkbox" id="show-thinking" checked> thinking</label>
+            <button class="btn ghost small" id="keep-awake" type="button" aria-pressed="false" title="Keep the screen awake while watching this Run" hidden>Keep awake</button>
             <button class="btn ghost small" id="fork-btn" type="button" title="Fork this session (/fork)">Fork</button>
             <button class="btn ghost small" id="export-session" type="button" title="Download session bundle">Export</button>
           </div>
         </div>
-        <div id="transcript" class="transcript" tabindex="0" aria-live="polite"></div>
+        <div id="topic-context" class="topic-context hidden" aria-label="Topic workflow"></div>
+        <div id="transcript" class="transcript" tabindex="0"></div>
+        <aside id="canvas-pane" class="canvas-pane hidden" aria-label="Canvas editor"></aside>
+        <div id="chat-announcer" class="sr-only" role="status" aria-atomic="true"></div>
         <button id="jump" class="jump hidden" type="button">↓ New output</button>
         <form id="composer" class="composer">
           <div id="run-banner" class="run-banner hidden"></div>
@@ -91,6 +101,7 @@
           <div id="step" class="run-banner hidden" role="alert"></div>
           <div id="plan" class="plan hidden" aria-label="The agent's plan" aria-live="polite"></div>
           <div id="queue" class="queue hidden" aria-label="Messages queued for after this Run"></div>
+          <div id="outbox" class="outbox hidden" role="region" aria-label="Outbox" aria-live="polite"></div>
           <div id="forecast-hint" class="muted" aria-live="polite"></div>
           <details id="forecast-warnings" class="forecast-warnings muted" hidden>
             <summary>Forecast warnings</summary>
@@ -100,7 +111,7 @@
           <div id="attach-chips" class="attach-chips hidden" aria-label="Attachments for your next message"></div>
           <div class="compose-row">
             <button class="btn ghost" id="attach-btn" type="button" aria-label="Attach a file" title="Attach a file (or paste an image)"><span aria-hidden="true">📎</span></button>
-            <input id="attach-input" type="file" multiple hidden>
+            <input id="attach-input" type="file" accept="image/*,.heic,.heif,.pdf,.txt,.md,.json,.csv,audio/wav,audio/x-wav,audio/mpeg,.wav,.mp3" multiple hidden>
             <textarea id="input" rows="1" placeholder="Message Formless…" aria-label="Message" aria-describedby="compose-hint" enterkeyhint="enter" inputmode="text"></textarea>
             <button class="btn danger" id="stop-btn" type="button" hidden>Stop</button>
             <button class="btn primary" id="send-btn" type="submit">Send</button>
@@ -192,9 +203,9 @@
   <footer class="statusbar">
     <span id="state" class="state">● ready</span>
     <span class="sep">│</span><span id="status-session" class="strong"></span><span id="status-others" class="muted hidden"></span>
-    <span class="sep">│</span><span id="status-model" class="muted clickable" title="Change model (/model)"></span>
+    <span class="sep">│</span><button id="status-model" class="muted linkish" type="button" aria-haspopup="dialog" aria-label="Model unavailable. Choose model." title="Change model (/model)">Model unavailable</button>
     <span id="status-usage" class="muted"></span>
-    <span id="status-context" class="muted clickable hidden" title="Context window (/context)"></span>
+    <button id="status-context" class="muted linkish" type="button" hidden title="Context window (/context)"></button>
     <button id="status-approvals" class="warn linkish hidden" type="button" title="Show it (a)"></button>
     <span class="spacer"></span>
     <span id="status-note" class="muted note"></span>
@@ -206,6 +217,7 @@
   <div class="modal" role="alertdialog" aria-modal="true" aria-labelledby="modal-title" aria-describedby="modal-body">
     <h2 id="modal-title"></h2>
     <div id="modal-body"></div>
+    <div id="modal-confirm" class="error broad-confirm" role="alert"></div>
     <div class="modal-actions">
       <span id="modal-more" class="muted"></span>
       <span class="spacer"></span>
@@ -223,7 +235,7 @@
 <!-- Generic prompt/confirm dialog -->
 <div id="ask-backdrop" class="backdrop hidden">
   <form class="modal" id="ask-form" role="dialog" aria-modal="true" aria-labelledby="ask-title" aria-describedby="ask-text">
-    <h2 id="ask-title"></h2>
+    <h2 id="ask-title" tabindex="-1"></h2>
     <p id="ask-text" class="muted"></p>
     <fieldset id="ask-fields">
       <div id="ask-body"></div>
@@ -240,6 +252,6 @@
 </div>
 
 <input id="file-input" type="file" accept="application/json,.json" class="hidden">
-<div id="toasts" class="toasts" aria-live="assertive" data-dialog-keep></div>
+<div id="toasts" class="toasts" data-dialog-keep></div>
 </body>
 </html>

@@ -1,12 +1,16 @@
 use anyhow::{anyhow, Context, Result};
 use formless_protocol::{
     MessageInfo, ModuleInfo, PromptProposalInfo, SearchHit, SessionInfo, SubagentInfo,
-    TemplateInfo, ToolInfo, ToolMetricsInfo, ToolVersionInfo,
+    TemplateInfo, ToolInfo, ToolMetricsInfo, ToolSummary, ToolVersionInfo, TopicAttemptInfo,
+    TopicFeatureInfo, TopicInfo,
 };
 use formless_runtime::Capabilities;
 use rusqlite::{functions::FunctionFlags, params, types::ValueRef, Connection, OptionalExtension};
 use serde_json::{json, Value};
+use std::cmp::Reverse;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use unicode_normalization::UnicodeNormalization;
 
 #[cfg(test)]
 #[path = "job_schedule_tests.rs"]
@@ -19,6 +23,10 @@ mod pin_batch_tests;
 #[cfg(test)]
 #[path = "run_id_lookup_tests.rs"]
 mod run_id_lookup_tests;
+
+#[path = "short_ids.rs"]
+mod short_ids;
+use short_ids::insert_short_id;
 
 /// A usage bucket's key, provider, model, prompt, completion, cache read and
 /// write tokens, reported cost, and whether the cost is explicitly unknown.
@@ -33,6 +41,16 @@ pub type GroupedUsage = (
     Option<f64>,
     bool,
 );
+
+pub(crate) type ImportedChatMessage = (String, String, Option<String>);
+
+pub struct ImportedChat {
+    pub(crate) name: String,
+    pub(crate) messages: Vec<ImportedChatMessage>,
+}
+
+#[path = "storage_forecast.rs"]
+mod forecast_storage;
 
 #[path = "forecast_snapshot.rs"]
 mod forecast_snapshot;
@@ -55,10 +73,25 @@ pub use runfile_storage::{
 
 #[path = "run_state_storage.rs"]
 mod run_state_storage;
+pub(crate) use run_state_storage::portable_plan;
+
+#[path = "topic_storage.rs"]
+mod topic_storage;
+
+#[cfg(test)]
+#[path = "topic_storage_tests.rs"]
+mod topic_storage_tests;
+
+#[path = "attachment_expiry.rs"]
+mod attachment_expiry;
 
 #[path = "recap_storage.rs"]
 mod recap_storage;
 pub(crate) use recap_storage::RecapRunFacts;
+
+#[path = "forecast_report_storage.rs"]
+mod forecast_report_storage;
+pub(crate) use forecast_report_storage::ForecastMetricInput;
 
 pub struct Store {
     conn: Connection,
@@ -70,6 +103,40 @@ pub struct Store {
     _forecast_snapshot: Option<forecast_snapshot::SnapshotDir>,
     pub(super) artifact_root: Option<PathBuf>,
     description_notifications: std::sync::Mutex<(Vec<formless_protocol::DescriptionReview>, bool)>,
+}
+
+#[derive(Default)]
+pub(crate) struct DatabaseMaintenanceStats {
+    pub checkpointed_pages: i64,
+    pub page_size: i64,
+    pub freelist_pages: i64,
+    pub maintenance_busy: bool,
+    pub truncate_attempted: bool,
+    pub truncate_busy: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CanvasArtifactRecord {
+    pub id: String,
+    pub path: String,
+    pub preview: String,
+    pub bytes: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ProfilePathRebase {
+    Artifact {
+        id: String,
+        old_path: String,
+        new_path: String,
+    },
+    Skill {
+        skill_id: String,
+        version: i64,
+        old_path: String,
+        new_path: String,
+    },
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -90,6 +157,60 @@ pub struct CandidateData {
     pub memory_mb: u32,
 }
 
+#[derive(Debug, Clone, Default)]
+pub(crate) struct RegistryToolSummary {
+    pub id: String,
+    pub name: String,
+    pub title: String,
+    pub tags: Vec<String>,
+    pub pinned: bool,
+    pub disabled: bool,
+    pub description: String,
+    pub retired: bool,
+    pub current_version: i64,
+    pub capabilities: Vec<String>,
+    pub memory_mb: u32,
+    pub invocations: i64,
+    pub success: i64,
+    pub failure: i64,
+    pub validation_failures: i64,
+    pub denied: i64,
+    pub sessions: i64,
+    pub success_rate: Option<f64>,
+    pub needs_attention: bool,
+    pub created_at: String,
+    pub updated_at: String,
+    pub last_used_at: Option<String>,
+    pub author: String,
+    pub input_schema: String,
+    pub has_current_version: bool,
+}
+
+impl From<&RegistryToolSummary> for ToolSummary {
+    fn from(summary: &RegistryToolSummary) -> Self {
+        Self {
+            id: summary.id.clone(),
+            name: summary.name.clone(),
+            title: summary.title.clone(),
+            tags: summary.tags.clone(),
+            pinned: summary.pinned,
+            disabled: summary.disabled,
+            description: summary.description.clone(),
+            retired: summary.retired,
+            current_version: summary.current_version,
+            capabilities: summary.capabilities.clone(),
+            memory_mb: summary.memory_mb,
+            invocations: summary.invocations,
+            success_rate: summary.success_rate,
+            needs_attention: summary.needs_attention,
+            created_at: summary.created_at.clone(),
+            updated_at: summary.updated_at.clone(),
+            last_used_at: summary.last_used_at.clone(),
+            author: summary.author.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct AttemptRecord {
     pub tool_id: String,
@@ -106,11 +227,214 @@ fn now() -> String {
     chrono::Utc::now().to_rfc3339()
 }
 
+#[cfg(test)]
+#[test]
+fn tool_list_reports_the_latest_retained_start_independently_of_metadata() {
+    let store = Store::open_in_memory().unwrap();
+    let caps = Capabilities::parse(&[]).unwrap();
+    let (tool, version) = store
+        .create_tool_version(
+            "usage_fixture",
+            "usage fixture",
+            "{}",
+            "{}",
+            "",
+            &caps,
+            64,
+            "user",
+        )
+        .unwrap();
+    let (unused, _) = store
+        .create_tool_version("unused_fixture", "", "{}", "{}", "", &caps, 64, "user")
+        .unwrap();
+    let running = store
+        .start_invocation(&tool.id, version, None, None, None, "{}")
+        .unwrap();
+    let older = store
+        .record_invocation(
+            &tool.id, version, None, None, None, "denied", "", "{}", "", "", 0, 20,
+        )
+        .unwrap();
+    let latest = "2026-01-02T03:04:05+00:00";
+    for (id, stamp) in [(&running, latest), (&older, "2026-01-01T03:04:05+00:00")] {
+        store
+            .conn
+            .execute(
+                "UPDATE invocations SET created_at=?2 WHERE id=?1",
+                params![id, stamp],
+            )
+            .unwrap();
+    }
+    let rows = store.list_tools(true).unwrap();
+    let used = rows.iter().find(|row| row.id == tool.id).unwrap();
+    assert_eq!(used.updated_at, tool.updated_at);
+    assert_eq!(used.invocations, 2);
+    assert_eq!(used.last_used_at.as_deref(), Some(latest));
+    assert_eq!(
+        store
+            .tool_last_used()
+            .unwrap()
+            .get(&tool.id)
+            .map(String::as_str),
+        Some(latest)
+    );
+    assert_eq!(
+        rows.iter()
+            .find(|row| row.id == unused.id)
+            .unwrap()
+            .last_used_at,
+        None
+    );
+
+    let (revised, revised_version) = store
+        .create_tool_version(
+            "usage_fixture",
+            "updated usage fixture",
+            "{}",
+            "{}",
+            "function run() { return {}; }",
+            &caps,
+            64,
+            "user",
+        )
+        .unwrap();
+    assert_eq!(revised.id, tool.id);
+    assert!(revised_version > version);
+    assert_eq!(revised.last_used_at.as_deref(), Some(latest));
+    let rolled_back = store.rollback_tool(&tool.id, version).unwrap().unwrap();
+    assert_eq!(rolled_back.current_version, version);
+    assert_eq!(rolled_back.last_used_at.as_deref(), Some(latest));
+
+    store.set_needs_attention(&tool.id, true).unwrap();
+    let retired = store.set_tool_retired(&tool.id, true).unwrap().unwrap();
+    assert!(retired.retired && retired.needs_attention);
+    assert_eq!(retired.last_used_at.as_deref(), Some(latest));
+    assert_eq!(
+        store
+            .get_tool_current(&tool.id)
+            .unwrap()
+            .unwrap()
+            .0
+            .last_used_at
+            .as_deref(),
+        Some(latest)
+    );
+    store
+        .finish_invocation(&running, &tool.id, "success", "", "", "", 1, 0)
+        .unwrap();
+    let pruned = store
+        .list_tools(true)
+        .unwrap()
+        .into_iter()
+        .find(|row| row.id == tool.id)
+        .unwrap();
+    assert_eq!(pruned.invocations, 0);
+    assert_eq!(pruned.last_used_at, None);
+}
+
+#[cfg(test)]
+#[test]
+fn invocation_served_models_are_exposed_in_tool_detail() {
+    let store = Store::open_in_memory().unwrap();
+    let caps = Capabilities::parse(&[]).unwrap();
+    let (tool, version) = store
+        .create_tool_version(
+            "served_model_fixture",
+            "served model fixture",
+            "{}",
+            "{}",
+            "",
+            &caps,
+            64,
+            "user",
+        )
+        .unwrap();
+    let invocation = store
+        .record_invocation(
+            &tool.id, version, None, None, None, "success", "", "{}", "answer", "", 1, 20,
+        )
+        .unwrap();
+    let served = formless_protocol::ServedModelInfo {
+        name: "actual-model".into(),
+        via: "fallback".into(),
+        requested: "requested-model".into(),
+    };
+    store
+        .add_invocation_served_model(&invocation, &served)
+        .unwrap();
+    let detail = store.tool_detail(&tool.id).unwrap().unwrap();
+    assert_eq!(detail.recent_calls[0].served_models, vec![served]);
+}
+
+#[cfg(test)]
+#[test]
+fn upgrade_paths_from_v80_v81_and_v82_reach_v84_and_preserve_data() {
+    let dir = std::env::temp_dir().join(format!("fl-upgrade-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&dir).unwrap();
+    for start_version in [80i64, 81, 82] {
+        let path = dir.join(format!("v{start_version}.db"));
+        {
+            let conn = Connection::open(&path).unwrap();
+            for (target, step) in MIGRATIONS {
+                if target <= start_version {
+                    step(&conn).unwrap();
+                }
+            }
+            conn.execute_batch(&format!("PRAGMA user_version={start_version};"))
+                .unwrap();
+            if start_version >= 81 {
+                conn.execute(
+                    "INSERT INTO sessions(id,name,created_at,updated_at) VALUES('s1','s1','2026-01-01T00:00:00Z','2026-01-01T00:00:00Z')",
+                    [],
+                )
+                .unwrap();
+                conn.execute(
+                    "INSERT INTO imported_session_bundles(fingerprint,session_id) VALUES('fp-1','s1')",
+                    [],
+                )
+                .unwrap();
+            }
+        }
+        let store = Store::open(&path).unwrap();
+        let version: i64 = store
+            .conn
+            .query_row("PRAGMA user_version", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(version, SCHEMA_VERSION, "from v{start_version}");
+        if start_version >= 81 {
+            let sid: String = store
+                .conn
+                .query_row(
+                    "SELECT session_id FROM imported_session_bundles WHERE fingerprint='fp-1'",
+                    [],
+                    |r| r.get(0),
+                )
+                .unwrap();
+            assert_eq!(sid, "s1");
+        }
+        let has_col = |table: &str, col: &str| -> bool {
+            let mut stmt = store
+                .conn
+                .prepare(&format!("PRAGMA table_info({table})"))
+                .unwrap();
+            let found = stmt
+                .query_map([], |r| r.get::<_, String>(1))
+                .unwrap()
+                .filter_map(|r| r.ok())
+                .any(|c| c == col);
+            found
+        };
+        assert!(has_col("imported_session_bundles", "fingerprint"));
+        assert!(has_col("jobs", "source_session_id"));
+        assert!(has_col("invocations", "served_models"));
+        assert!(has_col("subagents", "served_model"));
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 const RUN_INSPECT_EXACT: &str = "SELECT id,session_id,status,error,steps,created_at,updated_at,
     start_message_seq,end_message_seq,
-    (SELECT COUNT(*) FROM invocations WHERE run_id=runs.id),
-    (SELECT COALESCE(SUM(prompt_tokens),0) FROM run_usage WHERE run_id=runs.id),
-    (SELECT COALESCE(SUM(completion_tokens),0) FROM run_usage WHERE run_id=runs.id)
+    (SELECT COUNT(*) FROM invocations WHERE run_id=runs.id)
     FROM runs WHERE id=?1";
 const RUN_ID_PREFIX_RANGE: &str = "SELECT id FROM runs WHERE id>=?1 AND id<?2 ORDER BY id LIMIT 2";
 const RUN_ID_PREFIX_TAIL: &str = "SELECT id FROM runs WHERE id>=?1 ORDER BY id LIMIT 2";
@@ -132,25 +456,422 @@ fn run_id_prefix_end(prefix: &str) -> Option<String> {
     Some(upper)
 }
 
-fn make_snippet(content: &str, needle_lower: &str) -> String {
-    let flat: String = content
-        .chars()
-        .map(|c| if c == '\n' { ' ' } else { c })
-        .collect();
-    let chars: Vec<char> = flat.chars().collect();
-    // Found in a folded copy that keeps each char's original index, so
-    // the snippet centres on the match whatever case folding or Unicode
-    // normal form did to the length (#789).
-    let found = crate::fuzzy::find_folded(&flat, needle_lower).unwrap_or(0..0);
-    let start = found.start.saturating_sub(40);
-    let end = (found.end + 60).min(chars.len());
-    let core: String = chars[start..end].iter().collect();
-    format!(
-        "{}{}{}",
-        if start > 0 { "…" } else { "" },
-        core,
-        if end < chars.len() { "…" } else { "" }
+const SEARCH_RECENT_MESSAGES: usize = 10_000;
+const RECENT_SEARCH_SQL: &str =
+    "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at
+     FROM messages m JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL
+     ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?1";
+
+const SEARCH_READ_BYTES: usize = 16 * 1024;
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MessageSearchIndex {
+    Words,
+    Unicode,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum SearchEncoding {
+    Utf8,
+    Utf16Le,
+    Utf16Be,
+}
+
+struct SearchContent<'conn>(rusqlite::blob::Blob<'conn>, SearchEncoding);
+
+impl SearchContent<'_> {
+    fn scan<T>(&self, f: impl FnOnce(&mut SearchChars<'_>) -> T) -> Result<T> {
+        let mut chars = SearchChars {
+            blob: &self.0,
+            encoding: self.1,
+            bytes: [0; SEARCH_READ_BYTES],
+            offset: 0,
+            start: 0,
+            end: 0,
+            error: None,
+        };
+        let out = f(&mut chars);
+        match chars.error {
+            Some(error) => Err(error),
+            None => Ok(out),
+        }
+    }
+
+    fn snippet(&self, range: std::ops::Range<usize>) -> Result<String> {
+        self.scan(|chars| {
+            let mut out = String::new();
+            if range.start > 0 {
+                out.push('…');
+            }
+            let mut chars = chars.skip(range.start);
+            for ch in chars.by_ref().take(range.len()) {
+                out.push(if ch == '\n' { ' ' } else { ch });
+            }
+            if chars.next().is_some() {
+                out.push('…');
+            }
+            out
+        })
+    }
+}
+
+struct SearchChars<'a> {
+    blob: &'a rusqlite::blob::Blob<'a>,
+    encoding: SearchEncoding,
+    bytes: [u8; SEARCH_READ_BYTES],
+    offset: usize,
+    start: usize,
+    end: usize,
+    error: Option<anyhow::Error>,
+}
+
+impl SearchChars<'_> {
+    fn refill(&mut self) -> Result<()> {
+        let len = self.blob.read_at(&mut self.bytes, self.offset)?;
+        self.end = if self.encoding == SearchEncoding::Utf8 {
+            match std::str::from_utf8(&self.bytes[..len]) {
+                Ok(_) => len,
+                Err(error)
+                    if error.error_len().is_none() && self.offset + len < self.blob.len() =>
+                {
+                    error.valid_up_to()
+                }
+                Err(error) => return Err(error.into()),
+            }
+        } else {
+            anyhow::ensure!(len % 2 == 0, "invalid UTF-16 message content");
+            if len > 0
+                && self.offset + len < self.blob.len()
+                && (0xd800..=0xdbff).contains(&self.utf16_unit(len - 2))
+            {
+                len - 2
+            } else {
+                len
+            }
+        };
+        self.start = 0;
+        self.offset += self.end;
+        Ok(())
+    }
+
+    fn utf16_unit(&self, start: usize) -> u16 {
+        let bytes = [self.bytes[start], self.bytes[start + 1]];
+        if self.encoding == SearchEncoding::Utf16Le {
+            u16::from_le_bytes(bytes)
+        } else {
+            u16::from_be_bytes(bytes)
+        }
+    }
+
+    fn next_utf16(&mut self) -> Result<char> {
+        let mut units = [self.utf16_unit(self.start), 0];
+        self.start += 2;
+        let len = if (0xd800..=0xdbff).contains(&units[0]) && self.start < self.end {
+            units[1] = self.utf16_unit(self.start);
+            self.start += 2;
+            2
+        } else {
+            1
+        };
+        Ok(char::decode_utf16(units[..len].iter().copied())
+            .next()
+            .unwrap()?)
+    }
+}
+
+impl Iterator for SearchChars<'_> {
+    type Item = char;
+
+    fn next(&mut self) -> Option<char> {
+        if self.error.is_some() {
+            return None;
+        }
+        if self.start == self.end {
+            if self.offset == self.blob.len() {
+                return None;
+            }
+            if let Err(error) = self.refill() {
+                self.error = Some(error);
+                return None;
+            }
+        }
+        if self.encoding != SearchEncoding::Utf8 {
+            return match self.next_utf16() {
+                Ok(ch) => Some(ch),
+                Err(error) => {
+                    self.error = Some(error);
+                    None
+                }
+            };
+        }
+        let start = self.start;
+        let byte = self.bytes[start];
+        if byte.is_ascii() {
+            self.start += 1;
+            return Some(char::from(byte));
+        }
+        self.start += byte.leading_ones() as usize;
+        std::str::from_utf8(&self.bytes[start..self.start])
+            .ok()?
+            .chars()
+            .next()
+    }
+
+    fn nth(&mut self, mut n: usize) -> Option<char> {
+        while n != 0 {
+            let available = (self.end - self.start).min(n);
+            let bytes = &self.bytes[self.start..self.start + available];
+            let ascii = if self.encoding != SearchEncoding::Utf8 {
+                0
+            } else if bytes.is_ascii() {
+                available
+            } else {
+                bytes.iter().position(|byte| !byte.is_ascii()).unwrap()
+            };
+            if ascii != 0 {
+                self.start += ascii;
+                n -= ascii;
+            } else {
+                self.next()?;
+                n -= 1;
+            }
+        }
+        self.next()
+    }
+}
+
+fn matching_range(
+    chars: impl Iterator<Item = (usize, char)>,
+    needle: &[char],
+    boundary: bool,
+) -> Option<std::ops::Range<usize>> {
+    if needle.is_empty() {
+        return None;
+    }
+    let mut window = VecDeque::with_capacity(needle.len());
+    let mut pending = None;
+    for (index, ch) in chars {
+        if let Some(found) = pending.take() {
+            if !unicode_normalization::char::is_combining_mark(ch) {
+                return Some(found);
+            }
+        }
+        if window.is_empty() && ch != needle[0] {
+            continue;
+        }
+        if window.len() == needle.len() {
+            window.pop_front();
+        }
+        window.push_back((index, ch));
+        if window.len() == needle.len()
+            && window.iter().map(|&(_, ch)| ch).eq(needle.iter().copied())
+        {
+            let found = window[0].0..index + 1;
+            if !boundary {
+                return Some(found);
+            }
+            pending = Some(found);
+        }
+    }
+    pending
+}
+
+fn make_snippet(content: &SearchContent<'_>, needle: &[char]) -> Result<String> {
+    let found = content
+        .scan(|chars| {
+            matching_range(
+                chars.enumerate().flat_map(|(index, ch)| {
+                    let ch = if ch == '\n' { ' ' } else { ch };
+                    let ascii = ch.is_ascii().then(|| (index, ch.to_ascii_lowercase()));
+                    ascii.into_iter().chain(
+                        (!ch.is_ascii())
+                            .then(|| crate::fuzzy::fold_char(ch))
+                            .into_iter()
+                            .flatten()
+                            .map(move |ch| (index, ch)),
+                    )
+                }),
+                needle,
+                false,
+            )
+        })?
+        .unwrap_or(0..0);
+    content.snippet(found.start.saturating_sub(40)..found.end + 60)
+}
+
+/// For multi-term searches, fit as many distinct word-prefix matches as
+/// possible into 100 original characters, plus ellipses. Match from the
+/// start of alphanumeric words with the app's accent-insensitive folding;
+/// Han terms also match substrings within long runs.
+fn is_han_char(character: char) -> bool {
+    matches!(
+        character as u32,
+        0x3400..=0x4dbf | 0x4e00..=0x9fff | 0xf900..=0xfaff | 0x20000..=0x323af
     )
+}
+
+type MultiTermSnippetMatch = (usize, usize, Vec<usize>);
+
+fn record_multi_term_snippet_matches(
+    window: &mut VecDeque<MultiTermSnippetMatch>,
+    end_counts: &mut BTreeMap<usize, usize>,
+    counts: &mut [usize],
+    covered: &mut usize,
+    best: &mut (usize, Reverse<usize>, Reverse<usize>),
+    budget: usize,
+    start_char: usize,
+    end_char: usize,
+    matched: Vec<usize>,
+) {
+    for &id in &matched {
+        *covered += usize::from(counts[id] == 0);
+        counts[id] += 1;
+    }
+    let position = window
+        .iter()
+        .position(|(start, _, _)| *start > start_char)
+        .unwrap_or(window.len());
+    window.insert(position, (start_char, end_char, matched));
+    *end_counts.entry(end_char).or_default() += 1;
+    loop {
+        let Some((start, _, ids)) = window.front() else {
+            break;
+        };
+        let Some((&right_char, _)) = end_counts.last_key_value() else {
+            break;
+        };
+        if right_char - *start <= budget && !ids.iter().all(|&id| counts[id] > 1) {
+            break;
+        }
+        let (_, removed_end, ids) = window.pop_front().unwrap();
+        for id in ids {
+            counts[id] -= 1;
+            *covered -= usize::from(counts[id] == 0);
+        }
+        let count = end_counts.get_mut(&removed_end).unwrap();
+        *count -= 1;
+        if *count == 0 {
+            end_counts.remove(&removed_end);
+        }
+    }
+    if let (Some(&(start, _, _)), Some((&end_char, _))) =
+        (window.front(), end_counts.last_key_value())
+    {
+        *best = (*best).max((*covered, Reverse(end_char - start), Reverse(start)));
+    }
+}
+
+fn multi_term_snippet(
+    content: &SearchContent<'_>,
+    terms: &HashMap<String, usize>,
+) -> Result<String> {
+    const BUDGET: usize = 100;
+    let max_term_bytes = terms.keys().map(String::len).max().unwrap_or(0);
+    let mut han_terms = HashMap::<char, Vec<(&str, usize, usize)>>::new();
+    for (term, &id) in terms {
+        if let Some(last) = term.chars().next_back() {
+            if term.chars().all(is_han_char) {
+                han_terms
+                    .entry(last)
+                    .or_default()
+                    .push((term, id, term.chars().count()));
+            }
+        }
+    }
+    let longest_han = han_terms
+        .values()
+        .flatten()
+        .map(|&(_, _, len)| len)
+        .max()
+        .unwrap_or(0);
+    let mut counts = vec![0; terms.len()];
+    let mut covered = 0;
+    let mut window = VecDeque::new();
+    let mut end_counts = BTreeMap::new();
+    let mut best = (0, Reverse(0), Reverse(0));
+    content.scan(|chars| {
+        let mut suffix = VecDeque::with_capacity(longest_han);
+        let mut word_start = None;
+        let mut word = String::new();
+        let mut folded = String::new();
+        for (end, ch) in chars.chain(['\0']).enumerate() {
+            let combining = unicode_normalization::char::is_combining_mark(ch);
+            if !combining {
+                if let Some(candidates) = suffix.back().and_then(|last| han_terms.get(last)) {
+                    for &(term, id, len) in candidates {
+                        if suffix.len() >= len
+                            && suffix
+                                .iter()
+                                .rev()
+                                .take(len)
+                                .copied()
+                                .eq(term.chars().rev())
+                        {
+                            record_multi_term_snippet_matches(
+                                &mut window,
+                                &mut end_counts,
+                                &mut counts,
+                                &mut covered,
+                                &mut best,
+                                BUDGET,
+                                end - len,
+                                end,
+                                vec![id],
+                            );
+                        }
+                    }
+                }
+            }
+            if longest_han != 0 {
+                if suffix.len() == longest_han {
+                    suffix.pop_front();
+                }
+                suffix.push_back(ch);
+            }
+            let alphanumeric = ch.is_alphanumeric();
+            if alphanumeric {
+                word_start.get_or_insert(end);
+            }
+            if alphanumeric || combining {
+                if word_start.is_some_and(|start| end - start < BUDGET) {
+                    word.push(ch);
+                }
+                continue;
+            }
+            if let Some(start) = word_start.take() {
+                if end - start <= BUDGET {
+                    folded.clear();
+                    let mut matched = Vec::new();
+                    for key in crate::fuzzy::fold_chars(&word) {
+                        if folded.len() + key.len_utf8() > max_term_bytes {
+                            break;
+                        }
+                        folded.push(key);
+                        if let Some(&id) = terms.get(&folded) {
+                            matched.push(id);
+                        }
+                    }
+                    if !matched.is_empty() {
+                        record_multi_term_snippet_matches(
+                            &mut window,
+                            &mut end_counts,
+                            &mut counts,
+                            &mut covered,
+                            &mut best,
+                            BUDGET,
+                            start,
+                            end,
+                            matched,
+                        );
+                    }
+                }
+                word.clear();
+            }
+        }
+    })?;
+    let (_, Reverse(width), Reverse(start)) = best;
+    let from = start.saturating_sub((BUDGET - width).min(40));
+    content.snippet(from..from + BUDGET)
 }
 
 /// Name of a Session nobody has named yet; auto-naming replaces it.
@@ -304,7 +1025,7 @@ pub(crate) struct SkillSummary {
 /// Columns for [`Store::row_skill`]: the row plus usage metrics.
 const SKILL_COLS: &str = "s.*,
   (SELECT COUNT(*) FROM skill_loads l WHERE l.skill_id=s.id) AS loads,
-  (SELECT COUNT(DISTINCT l.run_id) FROM skill_loads l WHERE l.skill_id=s.id AND l.run_id IS NOT NULL) AS runs,
+  (SELECT COUNT(DISTINCT NULLIF(l.run_id,'')) FROM skill_loads l WHERE l.skill_id=s.id) AS runs,
   (SELECT COUNT(DISTINCT l.run_id) FROM skill_loads l JOIN runs r ON r.id=l.run_id
      WHERE l.skill_id=s.id AND r.status='completed' AND r.followup='') AS runs_completed";
 
@@ -344,7 +1065,7 @@ CREATE TABLE IF NOT EXISTS tool_kv (
 
 // Count existing data once and keep the profile admission check independent
 // of the number of keys. A rollback reverts both the payload and its charge.
-const SCHEMA_V68_TOOL_STORE_USAGE: &str = "
+const SCHEMA_V85_TOOL_STORE_USAGE: &str = "
 CREATE TABLE IF NOT EXISTS tool_store_profile_usage (
   singleton INTEGER PRIMARY KEY CHECK(singleton=1),
   bytes INTEGER NOT NULL CHECK(bytes>=0));
@@ -434,15 +1155,6 @@ CREATE INDEX IF NOT EXISTS idx_builtin_calls ON builtin_calls(name, created_at);
 CREATE INDEX IF NOT EXISTS idx_builtin_calls_run ON builtin_calls(run_id);
 ";
 
-/// Applied memory-kind proposals move into the memory store (author
-/// `optimiser`, linked for rollback).
-const SCHEMA_V18: &str = "
-INSERT OR IGNORE INTO memories(id,text,dedup_key,scope,author,enabled,created_at,updated_at,proposal_id)
-  SELECT 'm' || lower(hex(randomblob(4))), trim(content), lower(trim(content)), 'global', 'optimiser', 1,
-         COALESCE(applied_at, created_at), COALESCE(applied_at, created_at), id
-  FROM prompt_proposals WHERE kind='memory' AND status='applied';
-";
-
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct ModelStat {
     pub model: String,
@@ -471,8 +1183,233 @@ impl ModelStat {
 /// list is one scan instead of three correlated subqueries per Session.
 const SESSION_SUMMARY: &str = "s.*";
 
+// These indexes are rebuilt from existing rows and change no record layout.
+// Install them on writable opens without accepting a new schema stamp.
+const DERIVED_INDEXES: &str = "
+CREATE INDEX IF NOT EXISTS idx_messages_created ON messages(created_at);
+    CREATE INDEX IF NOT EXISTS idx_checkpoints_session ON checkpoints(session_id, up_to_seq);
+    CREATE INDEX IF NOT EXISTS idx_run_usage_created ON run_usage(created_at);
+    CREATE INDEX IF NOT EXISTS idx_inv_replay_recent ON invocations(tool_id)
+        WHERE status IN ('success','failure');
+";
+
+const LATEST_CHECKPOINT_SQL: &str = "SELECT id, summary, up_to_seq FROM checkpoints
+     WHERE session_id=?1 ORDER BY up_to_seq DESC, rowid DESC LIMIT 1";
+
+fn usage_by_model_sql(bounded: bool) -> String {
+    let filter = if bounded {
+        "WHERE created_at >= ?1"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT model, SUM(prompt_tokens), SUM(completion_tokens), SUM(cached_tokens)
+         FROM run_usage {filter} GROUP BY model"
+    )
+}
+
+fn grouped_usage_sql(by: &str, bounded: bool, utc_offset_minutes: Option<i32>) -> String {
+    let shifted_day =
+        utc_offset_minutes.map(|offset| format!("date(u.created_at, '{offset:+} minutes')"));
+    let key = match by {
+        "model" => "u.model",
+        "provider" => "CASE u.provider WHEN '' THEN 'default' ELSE u.provider END",
+        "purpose" => "u.source",
+        "session" => "u.session_id",
+        "role" => {
+            "COALESCE((SELECT t.role FROM task_stats t WHERE t.run_id=u.run_id LIMIT 1), 'main')"
+        }
+        _ => shifted_day
+            .as_deref()
+            .unwrap_or("substr(u.created_at, 1, 10)"),
+    };
+    let (label, order) = if by == "session" {
+        (
+            "COALESCE((SELECT s.name FROM sessions s WHERE s.id=u.session_id), u.session_id)",
+            // Keep alphabetical labels on token-count ties. The ID
+            // makes buckets with an identical label stay contiguous.
+            "10, 1",
+        )
+    } else {
+        ("NULL", "1")
+    };
+    let filter = if bounded {
+        "WHERE u.created_at >= ?1"
+    } else {
+        ""
+    };
+    format!(
+        "SELECT {key}, u.provider, u.model, SUM(u.prompt_tokens), SUM(u.completion_tokens),
+           SUM(u.cached_tokens), SUM(u.cache_write_tokens),
+           CASE WHEN COUNT(u.cost)=COUNT(*) THEN SUM(u.cost) END, MAX(u.cost_unknown), {label}
+         FROM run_usage u
+         {filter}
+         GROUP BY 1, 2, 3, (u.cost IS NULL), u.cost_unknown ORDER BY {order}"
+    )
+}
+
+#[cfg(test)]
+#[test]
+fn checkpoint_and_usage_range_queries_use_their_indexes() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(Some("fixture".into())).unwrap().id;
+    store
+        .conn
+        .execute(
+            "WITH RECURSIVE fixture(n) AS (
+           SELECT 1 UNION ALL SELECT n + 1 FROM fixture WHERE n < 2000
+         )
+         INSERT INTO run_usage (session_id, run_id, model, prompt_tokens, completion_tokens,
+                                reasoning_tokens, cached_tokens, created_at, source, provider)
+         SELECT ?1, 'fixture', 'model', 1, 2, 0, 0,
+                printf('2026-01-%02dT00:00:00Z', n % 28 + 1), 'run', ''
+         FROM fixture",
+            params![session],
+        )
+        .unwrap();
+    store
+        .conn
+        .execute(
+            "WITH RECURSIVE fixture(n) AS (
+           SELECT 1 UNION ALL SELECT n + 1 FROM fixture WHERE n < 200
+         )
+         INSERT INTO checkpoints (id, session_id, summary, up_to_seq, created_at)
+         SELECT printf('fixture-%d', n), ?1, 'old', n, '2026-01-01T00:00:00Z' FROM fixture",
+            params![session],
+        )
+        .unwrap();
+    let newest = store.save_checkpoint(&session, "newest", 200).unwrap();
+    let plan = |sql: &str, param: &str| {
+        let mut stmt = store
+            .conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+            .unwrap();
+        let plan = stmt
+            .query_map([param], |row| row.get::<_, String>(3))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .unwrap();
+        plan.join("\n")
+    };
+    let checkpoint_plan = plan(LATEST_CHECKPOINT_SQL, &session);
+    assert!(
+        checkpoint_plan.contains("USING INDEX idx_checkpoints_session"),
+        "{checkpoint_plan}"
+    );
+    assert!(
+        !checkpoint_plan.contains("TEMP B-TREE"),
+        "{checkpoint_plan}"
+    );
+    let latest = store.latest_checkpoint_record(&session).unwrap().unwrap();
+    assert_eq!(latest, (newest, "newest".into(), 200));
+
+    let since = "2026-01-28T00:00:00Z";
+    let check_range = |sql: &str| {
+        let usage_plan = plan(sql, since);
+        assert!(
+            usage_plan.contains("USING INDEX idx_run_usage_created (created_at>?)"),
+            "{usage_plan}"
+        );
+    };
+    check_range(&usage_by_model_sql(true));
+    for group in ["model", "provider", "purpose", "session", "role", "day"] {
+        check_range(&grouped_usage_sql(group, true, None));
+    }
+    assert_eq!(
+        store.usage_by_model(None).unwrap()["model"],
+        (2000, 4000, 0)
+    );
+    assert_eq!(
+        store.usage_by_model(Some(since)).unwrap()["model"],
+        (71, 142, 0)
+    );
+    assert_eq!(
+        store.usage_grouped(Some(since), "model").unwrap(),
+        [(
+            "model".into(),
+            "".into(),
+            "model".into(),
+            71,
+            142,
+            0,
+            0,
+            None,
+            false
+        )]
+    );
+}
+
+fn run_duration_ms(created: &str, updated: &str) -> i64 {
+    match (
+        chrono::DateTime::parse_from_rfc3339(created),
+        chrono::DateTime::parse_from_rfc3339(updated),
+    ) {
+        (Ok(start), Ok(end)) => (end - start).num_milliseconds().max(0),
+        _ => 0,
+    }
+}
+
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 68;
+pub const SCHEMA_VERSION: i64 = 85;
+
+#[path = "topic_context.rs"]
+mod topic_context;
+
+#[path = "topic_schema_v72.rs"]
+mod topic_schema_v72;
+
+#[cfg(test)]
+#[path = "topic_schema_v72_tests.rs"]
+mod topic_schema_v72_tests;
+
+const SCHEMA_V71: &str = "
+CREATE TABLE IF NOT EXISTS profile_metadata (key TEXT PRIMARY KEY,value TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS topics (
+ id TEXT PRIMARY KEY,name TEXT NOT NULL,parent_topic_id TEXT REFERENCES topics(id) ON DELETE CASCADE,
+ workspace TEXT,workspace_kind TEXT NOT NULL,
+ base_revision TEXT,outline TEXT NOT NULL DEFAULT '[]',
+ source_session_id TEXT NOT NULL,
+ topic_session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,status TEXT NOT NULL,
+ redirect_message_id TEXT,rejection_reason TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_topics_status_updated ON topics(status,updated_at DESC);
+CREATE INDEX IF NOT EXISTS idx_topics_parent ON topics(parent_topic_id);
+CREATE TABLE IF NOT EXISTS topic_repo_locks (
+ workspace TEXT PRIMARY KEY,topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,acquired_at TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS topic_source_messages (
+ topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,source_session_id TEXT NOT NULL,
+ message_id TEXT NOT NULL,source_seq INTEGER NOT NULL,source_content TEXT NOT NULL,
+ source_content_hash TEXT NOT NULL,moved_at TEXT,PRIMARY KEY(topic_id,message_id));
+CREATE TABLE IF NOT EXISTS topic_features (
+ id TEXT PRIMARY KEY,topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+ source_message_id TEXT NOT NULL,source_seq INTEGER NOT NULL,request TEXT NOT NULL,status TEXT NOT NULL,
+ active_attempt_id TEXT,outputs TEXT NOT NULL DEFAULT '[]',attempt_count INTEGER NOT NULL DEFAULT 0,
+ detail TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_topic_features_status ON topic_features(topic_id,status,source_seq);
+CREATE TABLE IF NOT EXISTS topic_attempts (
+ id TEXT PRIMARY KEY,topic_id TEXT NOT NULL REFERENCES topics(id) ON DELETE CASCADE,
+ feature_id TEXT NOT NULL REFERENCES topic_features(id) ON DELETE CASCADE,step_title TEXT NOT NULL,
+ access TEXT NOT NULL,harness_kind TEXT NOT NULL,model TEXT,acp_agent TEXT,inputs TEXT NOT NULL DEFAULT '[]',
+ outputs TEXT NOT NULL DEFAULT '[]',summary TEXT,status TEXT NOT NULL,
+ conversation_session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+ capability_hash TEXT NOT NULL,worktree_path TEXT,outputs_dir TEXT,harness_session_id TEXT,child_pid INTEGER,
+ detail TEXT,created_at TEXT NOT NULL,updated_at TEXT NOT NULL);
+CREATE INDEX IF NOT EXISTS idx_topic_attempts_feature ON topic_attempts(feature_id,created_at);
+";
+
+fn migrate_v71(c: &Connection) -> Result<()> {
+    add_column(c, "sessions", "parent_session_id TEXT")?;
+    add_column(c, "sessions", "session_kind TEXT NOT NULL DEFAULT 'chat'")?;
+    add_column(c, "sessions", "topic_id TEXT")?;
+    add_column(c, "sessions", "topic_attempt_id TEXT")?;
+    add_column(c, "sessions", "harness_kind TEXT")?;
+    c.execute_batch("CREATE INDEX IF NOT EXISTS idx_sessions_parent ON sessions(parent_session_id, session_kind);")?;
+    c.execute_batch(SCHEMA_V71)?;
+    Ok(())
+}
+
+fn unsupported_preview_schema(version: i64) -> bool {
+    matches!(version, 68 | 69)
+}
 
 /// Add a column, tolerating only "it already exists" (a step that was
 /// partly applied by an older build); every other error is real.
@@ -556,8 +1493,172 @@ fn migrate_v39(c: &Connection) -> Result<()> {
 
 type MigrationStep = fn(&Connection) -> Result<()>;
 
+const SCHEMA_V79: &str = r#"
+CREATE TABLE IF NOT EXISTS tool_invocation_summary (
+  tool_id TEXT PRIMARY KEY REFERENCES tools(id) ON DELETE CASCADE,
+  total INTEGER NOT NULL DEFAULT 0,
+  success INTEGER NOT NULL DEFAULT 0,
+  failure INTEGER NOT NULL DEFAULT 0,
+  validation_failures INTEGER NOT NULL DEFAULT 0,
+  denied INTEGER NOT NULL DEFAULT 0,
+  sessions INTEGER NOT NULL DEFAULT 0,
+  last_used_at TEXT
+);
+CREATE TABLE IF NOT EXISTS tool_invocation_sessions (
+  tool_id TEXT NOT NULL REFERENCES tools(id) ON DELETE CASCADE,
+  session_id TEXT NOT NULL,
+  invocation_count INTEGER NOT NULL,
+  PRIMARY KEY(tool_id, session_id)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_inv_tool_created ON invocations(tool_id, created_at);
+
+DROP TRIGGER IF EXISTS tool_invocation_summary_insert;
+DROP TRIGGER IF EXISTS tool_invocation_summary_update;
+DROP TRIGGER IF EXISTS tool_invocation_summary_delete;
+DROP TRIGGER IF EXISTS tool_invocation_sessions_insert;
+DROP TRIGGER IF EXISTS tool_invocation_sessions_delete;
+DELETE FROM tool_invocation_sessions;
+DELETE FROM tool_invocation_summary;
+
+INSERT INTO tool_invocation_summary
+    (tool_id, total, success, failure, validation_failures, denied, sessions, last_used_at)
+SELECT tool_id, COUNT(*), COALESCE(SUM(status='success'), 0),
+       COALESCE(SUM(status='failure'), 0), COALESCE(SUM(tag='validation'), 0),
+       COALESCE(SUM(status='denied'), 0), COUNT(DISTINCT session_id), MAX(created_at)
+FROM invocations GROUP BY tool_id;
+INSERT INTO tool_invocation_sessions(tool_id, session_id, invocation_count)
+SELECT tool_id, session_id, COUNT(*) FROM invocations
+WHERE session_id IS NOT NULL GROUP BY tool_id, session_id;
+
+CREATE TRIGGER tool_invocation_sessions_insert AFTER INSERT ON tool_invocation_sessions
+BEGIN
+  UPDATE tool_invocation_summary SET sessions=sessions+1 WHERE tool_id=NEW.tool_id;
+END;
+CREATE TRIGGER tool_invocation_sessions_delete AFTER DELETE ON tool_invocation_sessions
+BEGIN
+  UPDATE tool_invocation_summary SET sessions=sessions-1 WHERE tool_id=OLD.tool_id;
+END;
+
+CREATE TRIGGER tool_invocation_summary_insert AFTER INSERT ON invocations
+BEGIN
+  INSERT INTO tool_invocation_summary
+      (tool_id, total, success, failure, validation_failures, denied, sessions, last_used_at)
+  VALUES (NEW.tool_id, 1, NEW.status='success', NEW.status='failure',
+          NEW.tag='validation', NEW.status='denied', 0, NEW.created_at)
+  ON CONFLICT(tool_id) DO UPDATE SET
+      total=total+1,
+      success=success+excluded.success,
+      failure=failure+excluded.failure,
+      validation_failures=validation_failures+excluded.validation_failures,
+      denied=denied+excluded.denied,
+      last_used_at=CASE WHEN last_used_at IS NULL OR last_used_at<excluded.last_used_at
+                        THEN excluded.last_used_at ELSE last_used_at END;
+  INSERT INTO tool_invocation_sessions(tool_id, session_id, invocation_count)
+  SELECT NEW.tool_id, NEW.session_id, 1 WHERE NEW.session_id IS NOT NULL
+  ON CONFLICT(tool_id, session_id) DO UPDATE SET invocation_count=invocation_count+1;
+END;
+
+CREATE TRIGGER tool_invocation_summary_update
+AFTER UPDATE OF tool_id, session_id, status, tag, created_at ON invocations
+WHEN OLD.tool_id IS NOT NEW.tool_id OR OLD.session_id IS NOT NEW.session_id
+  OR OLD.status IS NOT NEW.status OR OLD.tag IS NOT NEW.tag
+  OR OLD.created_at IS NOT NEW.created_at
+BEGIN
+  UPDATE tool_invocation_summary
+  SET total=total-1,
+      success=success-(OLD.status='success'),
+      failure=failure-(OLD.status='failure'),
+      validation_failures=validation_failures-(OLD.tag='validation'),
+      denied=denied-(OLD.status='denied'),
+      last_used_at=CASE WHEN last_used_at=OLD.created_at
+                        THEN (SELECT MAX(created_at) FROM invocations WHERE tool_id=OLD.tool_id)
+                        ELSE last_used_at END
+  WHERE tool_id=OLD.tool_id;
+  INSERT INTO tool_invocation_summary
+      (tool_id, total, success, failure, validation_failures, denied, sessions, last_used_at)
+  VALUES (NEW.tool_id, 1, NEW.status='success', NEW.status='failure',
+          NEW.tag='validation', NEW.status='denied', 0, NEW.created_at)
+  ON CONFLICT(tool_id) DO UPDATE SET
+      total=total+1,
+      success=success+excluded.success,
+      failure=failure+excluded.failure,
+      validation_failures=validation_failures+excluded.validation_failures,
+      denied=denied+excluded.denied,
+      last_used_at=CASE WHEN last_used_at IS NULL OR last_used_at<excluded.last_used_at
+                        THEN excluded.last_used_at ELSE last_used_at END;
+  UPDATE tool_invocation_sessions
+  SET invocation_count=invocation_count-1
+  WHERE (OLD.tool_id IS NOT NEW.tool_id OR OLD.session_id IS NOT NEW.session_id)
+    AND tool_id=OLD.tool_id AND session_id=OLD.session_id;
+  DELETE FROM tool_invocation_sessions
+  WHERE tool_id=OLD.tool_id AND session_id=OLD.session_id AND invocation_count<=0;
+  INSERT INTO tool_invocation_sessions(tool_id, session_id, invocation_count)
+  SELECT NEW.tool_id, NEW.session_id, 1
+  WHERE NEW.session_id IS NOT NULL
+    AND (OLD.tool_id IS NOT NEW.tool_id OR OLD.session_id IS NOT NEW.session_id)
+  ON CONFLICT(tool_id, session_id) DO UPDATE SET invocation_count=invocation_count+1;
+END;
+
+CREATE TRIGGER tool_invocation_summary_delete AFTER DELETE ON invocations
+BEGIN
+  UPDATE tool_invocation_summary
+  SET total=total-1,
+      success=success-(OLD.status='success'),
+      failure=failure-(OLD.status='failure'),
+      validation_failures=validation_failures-(OLD.tag='validation'),
+      denied=denied-(OLD.status='denied'),
+      last_used_at=CASE WHEN last_used_at=OLD.created_at
+                        THEN (SELECT MAX(created_at) FROM invocations WHERE tool_id=OLD.tool_id)
+                        ELSE last_used_at END
+  WHERE tool_id=OLD.tool_id;
+  UPDATE tool_invocation_sessions SET invocation_count=invocation_count-1
+  WHERE tool_id=OLD.tool_id AND session_id=OLD.session_id;
+  DELETE FROM tool_invocation_sessions
+  WHERE tool_id=OLD.tool_id AND session_id=OLD.session_id AND invocation_count<=0;
+END;
+"#;
+
+fn migrate_v80(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE VIRTUAL TABLE messages_unicode_fts USING fts5(
+           grams, content='', tokenize='unicode61 remove_diacritics 0'
+         );",
+    )?;
+    let mut statement = conn.prepare("SELECT rowid,content FROM messages ORDER BY rowid")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let rowid: i64 = row.get(0)?;
+        let content: String = row.get(1)?;
+        let grams = unicode_search_tokens(&content);
+        if !grams.is_empty() {
+            conn.execute(
+                "INSERT INTO messages_unicode_fts(rowid,grams) VALUES(?1,?2)",
+                params![rowid, grams.join(" ")],
+            )?;
+        }
+    }
+    Ok(())
+}
+
+fn migrate_v81(conn: &Connection) -> Result<()> {
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS imported_session_bundles (
+           fingerprint TEXT PRIMARY KEY,
+           session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE
+         );
+         CREATE INDEX IF NOT EXISTS idx_imported_session_bundles_session
+           ON imported_session_bundles(session_id);",
+    )?;
+    Ok(())
+}
+
+fn migrate_v82(conn: &Connection) -> Result<()> {
+    add_column(conn, "jobs", "source_session_id TEXT")?;
+    Ok(())
+}
+
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); SCHEMA_VERSION as usize] = [
+const MIGRATIONS: [(i64, MigrationStep); 83] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -598,7 +1699,7 @@ const MIGRATIONS: [(i64, MigrationStep); SCHEMA_VERSION as usize] = [
     (17, |c| Ok(c.execute_batch(SCHEMA_V17)?)),
     (18, |c| {
         add_column(c, "memories", "proposal_id TEXT")?;
-        Ok(c.execute_batch(SCHEMA_V18)?)
+        short_ids::migrate_applied_memories(c, uuid::Uuid::new_v4)
     }),
     // Run-level metrics (SPEC §8.7).
     (19, |c| {
@@ -883,13 +1984,60 @@ const MIGRATIONS: [(i64, MigrationStep); SCHEMA_VERSION as usize] = [
         add_column(c, "sessions", "plan_state TEXT")?;
         Ok(c.execute_batch(run_state_storage::SCHEMA)?)
     }),
-    (68, |c| Ok(c.execute_batch(SCHEMA_V68_TOOL_STORE_USAGE)?)),
+    // Versions 68 and 69 were unpublished preview schemas.
+    (70, |c| {
+        add_column(c, "queued_messages", "position INTEGER")?;
+        add_column(c, "queued_messages", "revision INTEGER NOT NULL DEFAULT 0")?;
+        Ok(c.execute_batch("CREATE INDEX IF NOT EXISTS idx_queued_order ON queued_messages(session_id,COALESCE(position,id),id)")?)
+    }),
+    (71, migrate_v71),
+    (72, topic_schema_v72::migrate),
+    (73, |c| {
+        add_column(c,"topics","allow_external_context INTEGER NOT NULL DEFAULT 0 CHECK(allow_external_context IN (0,1))")
+    }),
+    (74, |c| add_column(c, "messages", "generated_by TEXT")),
+    (75, |c| {
+        add_column(c, "topics", "permission_rules TEXT NOT NULL DEFAULT '[]'")
+    }),
+    (76, |c| {
+        add_column(
+            c,
+            "topics",
+            r#"limits TEXT NOT NULL DEFAULT '{"max_retries_per_step":3,"max_attempts_per_topic":20}'"#,
+        )
+    }),
+    (77, |c| {
+        Ok(c.execute_batch(
+            "CREATE TABLE IF NOT EXISTS durable_send_receipts (
+               session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+               client_msg_id TEXT NOT NULL,
+               outcome TEXT NOT NULL,
+               PRIMARY KEY(session_id, client_msg_id)
+             );",
+        )?)
+    }),
+    (78, |c| {
+        add_column(
+            c,
+            "queued_messages",
+            "no_pending_attachments INTEGER NOT NULL DEFAULT 0 CHECK(no_pending_attachments IN (0,1))",
+        )
+    }),
+    (79, |c| Ok(c.execute_batch(SCHEMA_V79)?)),
+    (80, migrate_v80),
+    (81, migrate_v81),
+    (82, migrate_v82),
+    (83, |c| {
+        add_column(c, "invocations", "served_models TEXT NOT NULL DEFAULT '[]'")
+    }),
+    (84, |c| add_column(c, "subagents", "served_model TEXT")),
+    (85, |c| Ok(c.execute_batch(SCHEMA_V85_TOOL_STORE_USAGE)?)),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
 /// Applies the same ordered migration prefix without opening/upgrading a backup.
 pub(crate) fn schema_at(version: i64) -> Result<Connection> {
-    if !(1..=SCHEMA_VERSION).contains(&version) {
+    if !(1..=SCHEMA_VERSION).contains(&version) || unsupported_preview_schema(version) {
         return Err(anyhow!("unsupported backup schema v{version}"));
     }
     let conn = Connection::open_in_memory()?;
@@ -931,6 +2079,9 @@ fn register_utf8_bytes(conn: &Connection) -> Result<()> {
 fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
     register_utf8_bytes(conn)?;
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    if unsupported_preview_schema(version) {
+        return Err(anyhow!("database schema v{version} is an unsupported preview schema (this build writes v{SCHEMA_VERSION})"));
+    }
     if version > SCHEMA_VERSION {
         return Err(anyhow!(
             "database schema v{version} is newer than this build (v{SCHEMA_VERSION}); upgrade formless"
@@ -942,7 +2093,7 @@ fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
     } else {
         None
     };
-    let result = (|| {
+    let result: Result<()> = (|| {
         for (target, step) in MIGRATIONS {
             if version < target {
                 let tx = conn.unchecked_transaction()?;
@@ -964,7 +2115,9 @@ fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
             let _ = std::fs::remove_file(migration_receipt_path(file));
         }
     }
-    result
+    result?;
+    conn.execute_batch(DERIVED_INDEXES)
+        .context("create derived database indexes")
 }
 
 /// Whether `e` says the database file itself is damaged (corrupt, or not a
@@ -1192,6 +2345,55 @@ PRAGMA foreign_keys=ON;\
 PRAGMA temp_store=MEMORY;\
 PRAGMA cache_size=-32000;";
 
+struct ScopedBusyTimeout<'a> {
+    connection: &'a Connection,
+    previous: std::time::Duration,
+    restore_on_drop: bool,
+}
+
+impl<'a> ScopedBusyTimeout<'a> {
+    fn nonblocking(connection: &'a Connection) -> Result<Self> {
+        let timeout_ms =
+            connection.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))?;
+        let timeout = Self {
+            connection,
+            previous: std::time::Duration::from_millis(timeout_ms.max(0) as u64),
+            restore_on_drop: true,
+        };
+        connection.busy_timeout(std::time::Duration::ZERO)?;
+        Ok(timeout)
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        if self.restore_on_drop {
+            self.connection.busy_timeout(self.previous)?;
+            self.restore_on_drop = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ScopedBusyTimeout<'_> {
+    fn drop(&mut self) {
+        if self.restore_on_drop {
+            if let Err(error) = self.connection.busy_timeout(self.previous) {
+                tracing::warn!("restore SQLite busy timeout after maintenance: {error}");
+            }
+        }
+    }
+}
+
+fn is_sqlite_busy_or_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(error, _)
+            if matches!(
+                error.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
 /// Keep the newest `retention` finished Invocations of a Tool. The old
 /// `rowid NOT IN (… ORDER BY rowid DESC LIMIT n)` form made SQLite read the
 /// Tool's whole index range on every call; finding the cutoff rowid once
@@ -1349,6 +2551,24 @@ impl Store {
         Ok(self.conn.prepare_cached(sql)?.execute(params)?)
     }
 
+    #[cfg(test)]
+    pub(crate) fn inject_topic_human_answer_receipt_commit_failure_for_test(&self) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TABLE topic_answer_commit_parent (id TEXT PRIMARY KEY);
+             CREATE TABLE topic_answer_commit_child (
+                 parent_id TEXT NOT NULL REFERENCES topic_answer_commit_parent(id)
+                     DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER topic_answer_commit_failure
+             AFTER INSERT ON messages
+             WHEN NEW.generated_by = 'topic_human_answer'
+             BEGIN
+                 INSERT INTO topic_answer_commit_child(parent_id) VALUES ('missing');
+             END;",
+        )?;
+        Ok(())
+    }
+
     /// `prepare` through the connection's statement cache.
     fn ps(&self, sql: &str) -> Result<rusqlite::CachedStatement<'_>> {
         Ok(self.conn.prepare_cached(sql)?)
@@ -1392,6 +2612,13 @@ impl Store {
     }
     fn row_msg(r: &rusqlite::Row) -> rusqlite::Result<MessageInfo> {
         Ok(MessageInfo {
+            generated_by: r
+                .as_ref()
+                .column_index("generated_by")
+                .ok()
+                .map(|index| r.get::<_, Option<String>>(index))
+                .transpose()?
+                .flatten(),
             id: r.get("id")?,
             session_id: r.get("session_id")?,
             seq: r.get("seq")?,
@@ -1675,13 +2902,164 @@ impl Store {
         Ok(rows)
     }
 
+    pub(crate) fn topic_session_family(&self, id: &str) -> Result<Vec<String>> {
+        let descendants = self
+            .conn
+            .prepare(
+                "WITH RECURSIVE family(id) AS (SELECT ?1 UNION
+                 SELECT s.id FROM sessions s JOIN family f ON s.parent_session_id=f.id
+                 WHERE s.session_kind='topic_attempt' OR EXISTS(
+                   SELECT 1 FROM topics child JOIN topics parent ON child.parent_topic_id=parent.id
+                   WHERE child.topic_session_id=s.id AND parent.topic_session_id=f.id))
+                 SELECT id FROM family",
+            )?
+            .query_map([id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(descendants)
+    }
+
     pub fn delete_session(&self, id: &str) -> Result<bool> {
         self.note_rewrite();
         self.transaction(|st| {
-            st.ex("DELETE FROM run_files WHERE session_id=?1 OR run_id IN (SELECT id FROM runs WHERE session_id=?1)", params![id])?;
-            st.ex("DELETE FROM run_recaps WHERE session_id=?1 OR run_id IN (SELECT id FROM runs WHERE session_id=?1)",params![id])?;
-            st.ex("DELETE FROM session_plan_revisions WHERE session_id=?1",params![id])?;
-            Ok(st.ex("DELETE FROM sessions WHERE id=?1", params![id])? > 0)
+            let descendants=st.topic_session_family(id)?;
+            let mut deleted=false;
+            for session_id in descendants {
+                st.ex("DELETE FROM topics WHERE source_session_id=?1 AND status IN ('pending_approval','rejected')",params![session_id])?;
+                st.ex("DELETE FROM run_files WHERE session_id=?1 OR run_id IN (SELECT id FROM runs WHERE session_id=?1)", params![session_id])?;
+                st.ex("DELETE FROM run_recaps WHERE session_id=?1 OR run_id IN (SELECT id FROM runs WHERE session_id=?1)",params![session_id])?;
+                st.ex("DELETE FROM session_plan_revisions WHERE session_id=?1",params![session_id])?;
+                st.remove_session_unicode_search_index(&session_id)?;
+                let changed=st.ex("DELETE FROM sessions WHERE id=?1",params![session_id])?>0;
+                deleted|=session_id==id && changed;
+            }
+            Ok(deleted)
+        })
+    }
+
+    /// Remove every Session and its owned artifacts from this stored profile.
+    pub fn delete_all_sessions(&self) -> Result<usize> {
+        let mut statement = self.conn.prepare("SELECT id FROM sessions ORDER BY id")?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut removed = 0;
+        for id in ids {
+            crate::artifacts::remove_for_session(self, &id)?;
+            if self.delete_session(&id)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    pub(crate) fn plan_profile_path_rebases(
+        &self,
+        source_data_root: &Path,
+        destination_data_root: &Path,
+    ) -> Result<Vec<ProfilePathRebase>> {
+        match std::fs::symlink_metadata(source_data_root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error).context("inspect source profile data directory"),
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                anyhow::bail!(
+                    "source profile data path is not a real directory: {source_data_root:?}"
+                )
+            }
+            Ok(_) => {}
+        }
+        let root = crate::artifact_delete::Root::open(source_data_root)
+            .context("open source profile data directory")?;
+        let destination_root = std::path::absolute(destination_data_root)?;
+        let mut rebases = Vec::new();
+        for (id, old_path, _, _) in self.list_artifacts()? {
+            let relative = match root.relative(Path::new(&old_path)) {
+                Ok(relative) if relative.starts_with("artifacts") => relative,
+                Ok(_) => continue,
+                Err(error) if crate::artifact_delete::rejection(&error).is_some() => continue,
+                Err(error) => return Err(error).context("plan profile artifact paths"),
+            };
+            let new_path = destination_root
+                .join(relative)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("transferred artifact path is not valid UTF-8"))?;
+            if new_path != old_path {
+                rebases.push(ProfilePathRebase::Artifact {
+                    id,
+                    old_path,
+                    new_path,
+                });
+            }
+        }
+        let skill_versions = self
+            .conn
+            .prepare("SELECT skill_id, version, path FROM skill_versions")?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (skill_id, version, old_path) in skill_versions {
+            let relative = match root.relative(Path::new(&old_path)) {
+                Ok(relative) if relative.starts_with("skills") => relative,
+                Ok(_) => continue,
+                Err(error) if crate::artifact_delete::rejection(&error).is_some() => continue,
+                Err(error) => return Err(error).context("plan profile skill paths"),
+            };
+            let new_path = destination_root
+                .join(relative)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("transferred skill path is not valid UTF-8"))?;
+            if new_path != old_path {
+                rebases.push(ProfilePathRebase::Skill {
+                    skill_id,
+                    version,
+                    old_path,
+                    new_path,
+                });
+            }
+        }
+        Ok(rebases)
+    }
+
+    pub(crate) fn apply_profile_path_rebases(
+        &self,
+        rebases: &[ProfilePathRebase],
+    ) -> Result<usize> {
+        if rebases.is_empty() {
+            return Ok(0);
+        }
+        self.transaction(|store| {
+            for rebase in rebases {
+                let updated = match rebase {
+                    ProfilePathRebase::Artifact {
+                        id,
+                        old_path,
+                        new_path,
+                    } => store.conn.execute(
+                        "UPDATE artifacts SET path=?3 WHERE id=?1 AND path=?2",
+                        params![id, old_path, new_path],
+                    )?,
+                    ProfilePathRebase::Skill {
+                        skill_id,
+                        version,
+                        old_path,
+                        new_path,
+                    } => store.conn.execute(
+                        "UPDATE skill_versions SET path=?4 WHERE skill_id=?1 AND version=?2 AND path=?3",
+                        params![skill_id, version, old_path, new_path],
+                    )?,
+                };
+                anyhow::ensure!(
+                    updated == 1,
+                    "profile path record changed while profile was being transferred"
+                );
+            }
+            Ok(rebases.len())
         })
     }
 
@@ -1749,6 +3127,64 @@ impl Store {
         }
         Ok(copy)
     }
+    pub(crate) fn add_unicode_search_index(&self, rowid: i64, content: &str) -> Result<()> {
+        let grams = unicode_search_tokens(content);
+        if !grams.is_empty() {
+            self.conn.execute(
+                "INSERT INTO messages_unicode_fts(rowid,grams) VALUES(?1,?2)",
+                params![rowid, grams.join(" ")],
+            )?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn remove_unicode_search_index(&self, rowid: i64, content: &str) -> Result<()> {
+        let grams = unicode_search_tokens(content);
+        if !grams.is_empty() {
+            self.conn.execute(
+                "INSERT INTO messages_unicode_fts(messages_unicode_fts,rowid,grams)
+                 VALUES('delete',?1,?2)",
+                params![rowid, grams.join(" ")],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn remove_unicode_search_index_by_rowid(&self, rowid: i64) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS temp.messages_unicode_fts_vocab
+             USING fts5vocab(main, messages_unicode_fts, 'instance');",
+        )?;
+        let terms = {
+            let mut statement = self.conn.prepare(
+                "SELECT DISTINCT term FROM temp.messages_unicode_fts_vocab WHERE doc=?1 ORDER BY term",
+            )?;
+            let rows = statement.query_map([rowid], |row| row.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if !terms.is_empty() {
+            self.conn.execute(
+                "INSERT INTO messages_unicode_fts(messages_unicode_fts,rowid,grams)
+                 VALUES('delete',?1,?2)",
+                params![rowid, terms.join(" ")],
+            )?;
+        }
+        Ok(())
+    }
+
+    fn remove_session_unicode_search_index(&self, session_id: &str) -> Result<()> {
+        let mut statement = self
+            .conn
+            .prepare("SELECT rowid,content FROM messages WHERE session_id=?1")?;
+        let mut rows = statement.query(params![session_id])?;
+        while let Some(row) = rows.next()? {
+            let rowid: i64 = row.get(0)?;
+            let content: String = row.get(1)?;
+            self.remove_unicode_search_index(rowid, &content)?;
+        }
+        Ok(())
+    }
+
     pub fn append_message(
         &self,
         session_id: &str,
@@ -1765,6 +3201,16 @@ impl Store {
         content: &str,
         meta: Option<String>,
     ) -> Result<MessageInfo> {
+        self.append_message_generated(session_id, role, content, meta, None)
+    }
+    pub(crate) fn append_message_generated(
+        &self,
+        session_id: &str,
+        role: &str,
+        content: &str,
+        meta: Option<String>,
+        generated_by: Option<&str>,
+    ) -> Result<MessageInfo> {
         let id = uuid::Uuid::new_v4().to_string();
         let t = now();
         // One write transaction, taken up front (IMMEDIATE): the next seq is
@@ -1774,14 +3220,16 @@ impl Store {
         let tx=&st.conn;
         let seq: i64 = tx
             .prepare_cached(
-                "INSERT INTO messages(id,session_id,seq,role,content,created_at,meta) \
-                 SELECT ?1, ?2, COALESCE(MAX(seq),0)+1, ?3, ?4, ?5, ?6 FROM messages WHERE session_id=?2 \
+                "INSERT INTO messages(id,session_id,seq,role,content,created_at,meta,generated_by) \
+                 SELECT ?1, ?2, COALESCE(MAX(seq),0)+1, ?3, ?4, ?5, ?6, ?7 FROM messages WHERE session_id=?2 \
                  RETURNING seq",
             )?
-            .query_row(params![id, session_id, role, content, t, meta], |r| r.get(0))?;
+            .query_row(params![id, session_id, role, content, t, meta,generated_by], |r| r.get(0))?;
+        st.add_unicode_search_index(tx.last_insert_rowid(), content)?;
         tx.prepare_cached("UPDATE sessions SET updated_at=?2 WHERE id=?1")?
             .execute(params![session_id, t])?;
         Ok(MessageInfo {
+            generated_by:generated_by.map(str::to_owned),
             id,
             session_id: session_id.into(),
             seq,
@@ -1790,6 +3238,123 @@ impl Store {
             created_at: t,
             meta,
         })
+        })
+    }
+
+    pub(crate) fn mark_steering_context_included(
+        &self,
+        session_id: &str,
+        run_id: &str,
+        through_seq: i64,
+        included_steer_message_ids: &[String],
+        resumed_from: Option<&str>,
+        step: i64,
+    ) -> Result<bool> {
+        if included_steer_message_ids.is_empty() {
+            return Ok(false);
+        }
+        self.transaction(|st| {
+            let messages = {
+                let mut statement = st.conn.prepare(
+                    "SELECT meta FROM messages WHERE session_id=?1 AND id=?2 AND seq<=?3 AND role='user' AND meta IS NOT NULL",
+                )?;
+                let mut messages = Vec::new();
+                for id in included_steer_message_ids {
+                    if let Some(meta) = statement
+                        .query_row(params![session_id, id, through_seq], |row| {
+                            row.get::<_, String>(0)
+                        })
+                        .optional()?
+                    {
+                        messages.push((id, meta));
+                    }
+                }
+                messages
+            };
+            let mut changed = false;
+            for (id, metadata) in messages {
+                let Ok(mut meta) = serde_json::from_str::<Value>(&metadata) else {
+                    continue;
+                };
+                let Some(steer) = meta.get_mut("steer").and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                let steer_run_id = steer.get("run_id").and_then(Value::as_str);
+                let belongs_to_run = steer_run_id == Some(run_id)
+                    || resumed_from.is_some_and(|previous| steer_run_id == Some(previous));
+                if !belongs_to_run
+                    || steer.get("context_included").and_then(Value::as_bool) == Some(true)
+                {
+                    continue;
+                }
+                steer.insert("run_id".into(), json!(run_id));
+                steer.insert("step".into(), json!(step));
+                steer.insert("context_included".into(), json!(true));
+                changed |= st.ex(
+                    "UPDATE messages SET meta=?3 WHERE session_id=?1 AND id=?2",
+                    params![session_id, id, meta.to_string()],
+                )? > 0;
+            }
+            if changed {
+                st.note_rewrite();
+            }
+            Ok(changed)
+        })
+    }
+
+    pub(crate) fn rebind_pending_steers_for_resume(
+        &self,
+        session_id: &str,
+        previous_run_id: &str,
+        run_id: &str,
+        candidate_ids: &[String],
+    ) -> Result<bool> {
+        if candidate_ids.is_empty() || previous_run_id == run_id {
+            return Ok(false);
+        }
+        self.transaction(|st| {
+            let messages = {
+                let mut statement = st.conn.prepare(
+                    "SELECT meta FROM messages WHERE session_id=?1 AND id=?2 AND role='user' AND meta IS NOT NULL",
+                )?;
+                let mut messages = Vec::new();
+                for id in candidate_ids {
+                    if let Some(meta) = statement
+                        .query_row(params![session_id, id], |row| row.get::<_, String>(0))
+                        .optional()?
+                    {
+                        messages.push((id, meta));
+                    }
+                }
+                messages
+            };
+            let mut changed = false;
+            for (id, metadata) in messages {
+                let Ok(mut meta) = serde_json::from_str::<Value>(&metadata) else {
+                    continue;
+                };
+                let Some(steer) = meta.get_mut("steer").and_then(Value::as_object_mut) else {
+                    continue;
+                };
+                if steer.get("run_id").and_then(Value::as_str) != Some(previous_run_id)
+                    || steer.get("context_included").and_then(Value::as_bool) == Some(true)
+                    || steer.get("step").is_some_and(|step| !step.is_null())
+                {
+                    continue;
+                }
+                if !steer.contains_key("origin_run_id") {
+                    steer.insert("origin_run_id".into(), json!(previous_run_id));
+                }
+                steer.insert("run_id".into(), json!(run_id));
+                changed |= st.ex(
+                    "UPDATE messages SET meta=?3 WHERE session_id=?1 AND id=?2",
+                    params![session_id, id, meta.to_string()],
+                )? > 0;
+            }
+            if changed {
+                st.note_rewrite();
+            }
+            Ok(changed)
         })
     }
 
@@ -1803,6 +3368,188 @@ impl Store {
         Ok(rows)
     }
 
+    /// Newest transcript sequence without decoding any message bodies.
+    pub(crate) fn last_message_seq(&self, session_id: &str) -> Result<i64> {
+        Ok(self.conn.query_row(
+            "SELECT COALESCE(MAX(seq),0) FROM messages WHERE session_id=?1",
+            params![session_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// The same newest user row as reversing a Session transcript, including
+    /// empty content. Compare and retry need its identity, sequence, and text.
+    pub(crate) fn last_user_message(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(String, i64, String)>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id, seq, content FROM messages WHERE session_id=?1 AND role='user'
+             ORDER BY seq DESC, rowid DESC LIMIT 1",
+                params![session_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?)
+    }
+
+    pub(crate) fn model_comparison_context(
+        &self,
+        session_id: &str,
+    ) -> Result<(i64, Option<(i64, String)>)> {
+        let messages = self.list_messages(session_id)?;
+        let snapshot_up_to = Self::completed_turn_boundary(&messages)?;
+        let last_standalone_user = messages
+            .iter()
+            .rev()
+            .find(|message| Self::is_standalone_user_message(message))
+            .map(|message| (message.seq, message.content.clone()));
+        Ok((snapshot_up_to, last_standalone_user))
+    }
+
+    fn is_standalone_user_message(message: &MessageInfo) -> bool {
+        Self::is_comparison_turn_start(message) && message.generated_by.is_none()
+    }
+
+    fn is_comparison_turn_start(message: &MessageInfo) -> bool {
+        message.role == "user" && !Self::is_steer_message(message)
+    }
+
+    fn is_steer_message(message: &MessageInfo) -> bool {
+        message
+            .meta
+            .as_deref()
+            .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+            .is_some_and(|meta| meta.get("steer").is_some_and(|steer| !steer.is_null()))
+    }
+
+    fn comparison_tool_call_ids(message: &MessageInfo) -> Result<Option<Vec<String>>> {
+        if message.role != "assistant"
+            || !message
+                .meta
+                .as_deref()
+                .is_some_and(|meta| meta.contains("\"tool_calls\""))
+        {
+            return Ok(None);
+        }
+        let meta: Value = serde_json::from_str(message.meta.as_deref().unwrap_or("{}"))?;
+        let Some(calls) = meta["tool_calls"]
+            .as_array()
+            .filter(|calls| !calls.is_empty())
+        else {
+            return Ok(None);
+        };
+        let ids = calls
+            .iter()
+            .map(|call| call["id"].as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .context("comparison snapshot found a tool call without an id")?;
+        Ok(Some(ids))
+    }
+
+    fn assistant_response_was_truncated(message: &MessageInfo) -> bool {
+        message.role == "assistant"
+            && message
+                .meta
+                .as_deref()
+                .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                .is_some_and(|meta| {
+                    meta["truncated"] == true
+                        || meta["stop_reason"] == "model_context_window_exceeded"
+                        || meta["stop_reason"] == "max_tokens"
+                })
+    }
+
+    fn completed_turn_boundary(messages: &[MessageInfo]) -> Result<i64> {
+        let mut safe_up_to = 0;
+        let mut turn_open = false;
+        let mut pending_tool_calls = BTreeSet::new();
+
+        for message in messages {
+            if Self::assistant_response_was_truncated(message) {
+                return Ok(safe_up_to);
+            }
+
+            if Self::is_comparison_turn_start(message) {
+                if turn_open {
+                    return Ok(safe_up_to);
+                }
+                turn_open = true;
+            }
+
+            if let Some(call_ids) = Self::comparison_tool_call_ids(message)? {
+                if !pending_tool_calls.is_empty() {
+                    return Ok(safe_up_to);
+                }
+                turn_open = true;
+                pending_tool_calls.extend(call_ids);
+                continue;
+            }
+
+            if message.role == "tool" {
+                if let Some(call_id) = message
+                    .meta
+                    .as_deref()
+                    .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                    .and_then(|meta| meta["tool_call_id"].as_str().map(str::to_owned))
+                {
+                    pending_tool_calls.remove(&call_id);
+                }
+                continue;
+            }
+
+            if message.role == "system-note" {
+                if !turn_open && pending_tool_calls.is_empty() {
+                    safe_up_to = message.seq;
+                }
+                continue;
+            }
+
+            if message.role == "assistant" {
+                let paused = message
+                    .meta
+                    .as_deref()
+                    .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                    .is_some_and(|meta| meta["stop_reason"].as_str() == Some("pause_turn"));
+                if paused {
+                    turn_open = true;
+                    continue;
+                }
+                if !pending_tool_calls.is_empty() {
+                    return Ok(safe_up_to);
+                }
+                safe_up_to = message.seq;
+                turn_open = false;
+            }
+        }
+
+        Ok(safe_up_to)
+    }
+
+    /// Suggest-name prompt: the latest four nonblank user rows, in transcript
+    /// order. Step through a single SQL snapshot rather than materializing
+    /// unrelated messages or retaining unbounded user text.
+    pub(crate) fn recent_user_naming_input(&self, session_id: &str) -> Result<String> {
+        const LIMIT: usize = 4;
+        const MAX_CHARS: usize = 2000;
+        let mut stmt = self.ps(
+            "SELECT content FROM messages WHERE session_id=?1 AND role='user'
+             ORDER BY seq DESC, rowid DESC",
+        )?;
+        let mut rows = stmt.query(params![session_id])?;
+        let mut recent = Vec::with_capacity(LIMIT);
+        while recent.len() < LIMIT {
+            let Some(row) = rows.next()? else { break };
+            let text = row.get_ref(0)?.as_str()?;
+            if !text.trim().is_empty() {
+                recent.push(text.chars().take(MAX_CHARS).collect::<String>());
+            }
+        }
+        recent.reverse();
+        Ok(recent.join("\n").chars().take(MAX_CHARS).collect())
+    }
+
     /// One Session-scoped message, using the same row/metadata conversion as
     /// transcript reads. Unrelated rows are deliberately not decoded here.
     pub fn get_message(&self, session_id: &str, message_id: &str) -> Result<Option<MessageInfo>> {
@@ -1814,6 +3561,45 @@ impl Store {
                 Self::row_msg,
             )
             .optional()?)
+    }
+
+    pub(crate) fn topic_suggestion_source(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<crate::main_topic_suggestions::SuggestionSource>> {
+        use crate::main_topic_suggestions::SuggestionSource;
+        let active: Option<(String, Option<String>)> = self
+            .ps("SELECT session_kind, topic_id FROM sessions WHERE id=?1 AND deleted_at IS NULL")?
+            .query_row(params![session_id], |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        match active {
+            Some((kind, Some(id))) if kind == "topic" => Ok(Some(SuggestionSource::Topic(id))),
+            Some((kind, _)) if kind == "main" && self.is_main_chat(session_id)? => {
+                Ok(Some(SuggestionSource::Main))
+            }
+            _ => Ok(None),
+        }
+    }
+
+    pub(crate) fn recent_topic_messages(&self, session_id: &str) -> Result<Vec<Value>> {
+        let mut stmt = self.ps(
+            "SELECT id, seq, CASE WHEN length(CAST(content AS BLOB)) <= 4096 THEN content END
+             FROM messages WHERE session_id=?1 AND role='user' AND generated_by IS NULL
+             ORDER BY seq DESC LIMIT 8",
+        )?;
+        let mut rows = stmt
+            .query_map(params![session_id], |row| {
+                let content = row.get::<_, Option<String>>(2)?;
+                Ok(json!({
+                    "id": row.get::<_, String>(0)?,
+                    "seq": row.get::<_, i64>(1)?,
+                    "content_omitted": content.is_none(),
+                    "content": content,
+                }))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.reverse();
+        Ok(rows)
     }
 
     /// Fork source prefix, decoded within the existing fork transaction.
@@ -1922,6 +3708,50 @@ impl Store {
         self.get_session(&s.id).map(|o| o.unwrap_or(s))
     }
 
+    pub fn import_chats(&self, tag: &str, chats: &[ImportedChat]) -> Result<Vec<SessionInfo>> {
+        self.transaction(|store| {
+            let tags = [tag.to_owned()];
+            chats
+                .iter()
+                .map(|chat| {
+                    let session = store.create_session(Some(chat.name.clone()))?;
+                    for (role, content, meta) in &chat.messages {
+                        store.append_message_meta(&session.id, role, content, meta.clone())?;
+                    }
+                    store
+                        .set_session_tags(&session.id, &tags)?
+                        .context("imported Session vanished")
+                })
+                .collect()
+        })
+    }
+
+    pub(crate) fn imported_session_for_fingerprint(
+        &self,
+        fingerprint: &str,
+    ) -> Result<Option<String>> {
+        self.conn
+            .query_row(
+                "SELECT session_id FROM imported_session_bundles WHERE fingerprint=?1",
+                params![fingerprint],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    pub(crate) fn remember_imported_session_fingerprint(
+        &self,
+        fingerprint: &str,
+        session_id: &str,
+    ) -> Result<()> {
+        self.ex(
+            "INSERT OR IGNORE INTO imported_session_bundles(fingerprint,session_id) VALUES(?1,?2)",
+            params![fingerprint, session_id],
+        )?;
+        Ok(())
+    }
+
     /// Fork a session: copy its messages (optionally only up to `up_to_seq`)
     /// and checkpoints into a new independent session.
     pub fn fork_session(
@@ -1930,6 +3760,7 @@ impl Store {
         name: Option<String>,
         up_to_seq: Option<i64>,
     ) -> Result<Option<SessionInfo>> {
+        self.ensure_topic_chat_writable(id)?;
         self.transaction(|st| st.fork_session_locked(id, name, up_to_seq))
     }
 
@@ -1963,7 +3794,8 @@ impl Store {
         let fork = self.create_session(Some(name))?;
         self.set_session_model(&fork.id, orig.model, orig.reasoning_effort)?;
         for message in messages {
-            self.ex("INSERT INTO messages(id,session_id,seq,role,content,created_at,meta) VALUES(?1,?2,?3,?4,?5,?6,?7)", params![uuid::Uuid::new_v4().to_string(),fork.id,message.seq,message.role,message.content,message.created_at,message.meta])?;
+            self.ex("INSERT INTO messages(id,session_id,seq,role,content,created_at,meta,generated_by) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)", params![uuid::Uuid::new_v4().to_string(),fork.id,message.seq,message.role,message.content,message.created_at,message.meta,message.generated_by])?;
+            self.add_unicode_search_index(self.conn.last_insert_rowid(), &message.content)?;
         }
         let complete = up_to_seq.is_none()
             || !self.conn.query_row(
@@ -1995,73 +3827,244 @@ impl Store {
         }
     }
 
-    /// Case-insensitive substring search across all sessions' messages.
+    /// English word-prefix and Unicode substring search across session messages.
     pub fn search_sessions(&self, query: &str, limit: usize) -> Result<Vec<SearchHit>> {
+        Ok(self.search_sessions_with_scope(query, limit)?.hits)
+    }
+
+    pub(crate) fn optimize_message_search_step(
+        &self,
+        index: MessageSearchIndex,
+        start: bool,
+    ) -> Result<bool> {
+        const MERGE_PAGES: i64 = 64;
+        let (merge, optimize) = match index {
+            MessageSearchIndex::Words => (
+                "INSERT INTO messages_fts(messages_fts,rank) VALUES('merge',?1)",
+                "INSERT INTO messages_fts(messages_fts) VALUES('optimize')",
+            ),
+            MessageSearchIndex::Unicode => (
+                "INSERT INTO messages_unicode_fts(messages_unicode_fts,rank) VALUES('merge',?1)",
+                "INSERT INTO messages_unicode_fts(messages_unicode_fts) VALUES('optimize')",
+            ),
+        };
+        let before = self.conn.total_changes();
+        self.conn
+            .execute(merge, [if start { -MERGE_PAGES } else { MERGE_PAGES }])?;
+        let changed = self.conn.total_changes() - before >= 2;
+        if start && !changed {
+            // A negative merge found nothing to optimize, so the full FTS
+            // command can finish without holding the writer for a merge.
+            self.conn.execute(optimize, [])?;
+        }
+        Ok(changed)
+    }
+
+    pub fn search_sessions_with_scope(
+        &self,
+        query: &str,
+        limit: usize,
+    ) -> Result<formless_protocol::SearchResults> {
         let query = query.trim();
         if query.is_empty() {
-            return Ok(Vec::new());
-        }
-        let limit = limit.clamp(1, 200) as i64;
-        // FTS5 (bm25, then newest): every word as a prefix term. A query
-        // with no word characters falls back to a substring scan.
-        let fts = fts_query(query);
-        let phrase = identifier_prefix_phrase(query);
-        let sql = if phrase.is_some() {
-            "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.content, m.created_at \
-             FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
-             JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
-             WHERE messages_fts MATCH ?1 \
-             ORDER BY CASE WHEN m.rowid IN \
-               (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?3) \
-               THEN 0 ELSE 1 END, bm25(messages_fts), m.created_at DESC, m.rowid DESC LIMIT ?2"
-        } else if fts.is_some() {
-            "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.content, m.created_at \
-             FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
-             JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
-             WHERE messages_fts MATCH ?1 \
-             ORDER BY bm25(messages_fts), m.created_at DESC, m.rowid DESC LIMIT ?2"
-        } else {
-            "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.content, m.created_at \
-             FROM messages m JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
-             WHERE instr(lower(m.content), lower(?1)) > 0 \
-             ORDER BY m.created_at DESC, m.rowid DESC LIMIT ?2"
-        };
-        let mut stmt = self.ps(sql)?;
-        let arg = fts.unwrap_or_else(|| query.to_string());
-        let mut args = vec![rusqlite::types::Value::from(arg), limit.into()];
-        if let Some(phrase) = phrase {
-            args.push(phrase.into());
-        }
-        let rows = stmt.query_map(rusqlite::params_from_iter(args), |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, String>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, String>(4)?,
-                r.get::<_, String>(5)?,
-                r.get::<_, String>(6)?,
-            ))
-        })?;
-        let needle = query
-            .split(|c: char| !c.is_alphanumeric())
-            .find(|w| !w.is_empty())
-            .unwrap_or(query)
-            .to_lowercase();
-        let mut hits = Vec::new();
-        for row in rows {
-            let (session_id, session_name, message_id, seq, role, content, created_at) = row?;
-            hits.push(SearchHit {
-                session_id,
-                session_name,
-                message_id,
-                seq,
-                role,
-                snippet: make_snippet(&content, &needle),
-                created_at,
+            return Ok(formless_protocol::SearchResults {
+                hits: Vec::new(),
+                searched_latest: None,
             });
         }
-        Ok(hits)
+        let limit = limit.clamp(1, 200);
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        let mut literal = None;
+        let (sql, verify_terms) = if query.is_ascii() {
+            let fts = fts_query(query);
+            let phrase = fts.as_ref().and_then(|_| identifier_prefix_phrase(query));
+            if let Some(fts) = fts {
+                if let Some(phrase) = phrase {
+                    args.push(fts.into());
+                    args.push((limit as i64).into());
+                    args.push(phrase.into());
+                    (
+                        "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
+                         FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
+                         JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
+                         WHERE messages_fts MATCH ?1 \
+                         ORDER BY CASE WHEN m.rowid IN \
+                           (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?3) \
+                           THEN 0 ELSE 1 END, bm25(messages_fts), m.created_at DESC, m.rowid DESC LIMIT ?2"
+                            .to_owned(),
+                        None,
+                    )
+                } else {
+                    args.push(fts.into());
+                    args.push((limit as i64).into());
+                    (
+                        "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
+                         FROM messages_fts f JOIN messages m ON m.rowid = f.rowid \
+                         JOIN sessions s ON s.id = m.session_id AND s.deleted_at IS NULL \
+                         WHERE messages_fts MATCH ?1 \
+                         ORDER BY bm25(messages_fts), m.created_at DESC, m.rowid DESC LIMIT ?2"
+                            .to_owned(),
+                        None,
+                    )
+                }
+            } else {
+                literal = Some(query.to_owned());
+                args.push((SEARCH_RECENT_MESSAGES as i64).into());
+                (RECENT_SEARCH_SQL.to_owned(), None)
+            }
+        } else {
+            let normalized_query = search_normalize(query);
+            let normalized_terms: Vec<String> =
+                search_words(&normalized_query).map(str::to_owned).collect();
+            let ascii_terms: Vec<String> = normalized_terms
+                .iter()
+                .filter(|term| term.is_ascii())
+                .cloned()
+                .collect();
+            let unicode_terms: Vec<UnicodeSearchTerm> = normalized_terms
+                .into_iter()
+                .filter(|term| !term.is_ascii())
+                .map(|normalized| UnicodeSearchTerm {
+                    latin_folded: latin_folded_term(&normalized),
+                    normalized,
+                })
+                .collect();
+            let unicode_candidates = unicode_terms
+                .iter()
+                .filter_map(|term| {
+                    Some((
+                        unicode_search_query(std::slice::from_ref(term))?,
+                        fts_query(&term.normalized)?,
+                    ))
+                })
+                .collect::<Vec<_>>();
+            let ascii_fts = fts_query(&ascii_terms.join(" "));
+            let unicode_phrase = identifier_prefix_phrase(&normalized_query);
+            if !unicode_candidates.is_empty() {
+                let mut conditions = Vec::new();
+                for (index_query, legacy_fts) in unicode_candidates {
+                    args.push(index_query.into());
+                    let index_position = args.len();
+                    args.push(legacy_fts.into());
+                    let legacy_position = args.len();
+                    conditions.push(format!(
+                        "(m.rowid IN (SELECT rowid FROM messages_unicode_fts WHERE messages_unicode_fts MATCH ?{index_position}) \
+                         OR m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{legacy_position}))"
+                    ));
+                }
+                if let Some(ascii_fts) = ascii_fts {
+                    args.push(ascii_fts.into());
+                    conditions.push(format!(
+                        "m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{})",
+                        args.len()
+                    ));
+                }
+                let sql = format!(
+                    "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
+                     FROM messages m JOIN sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
+                     WHERE {}",
+                    conditions.join(" AND ")
+                );
+                let order = if let Some(phrase) = unicode_phrase {
+                    args.push(phrase.into());
+                    format!(
+                        "CASE WHEN m.rowid IN (SELECT rowid FROM messages_fts WHERE messages_fts MATCH ?{}) THEN 0 ELSE 1 END, m.created_at DESC, m.rowid DESC",
+                        args.len()
+                    )
+                } else {
+                    "m.created_at DESC, m.rowid DESC".to_owned()
+                };
+                (format!("{sql} ORDER BY {order}"), Some(unicode_terms))
+            } else if let Some(ascii_fts) = ascii_fts {
+                args.push(ascii_fts.into());
+                args.push((limit as i64).into());
+                (
+                    "SELECT m.session_id, s.name, m.id, m.seq, m.role, m.rowid, m.created_at \
+                     FROM messages_fts f JOIN messages m ON m.rowid=f.rowid \
+                     JOIN sessions s ON s.id=m.session_id AND s.deleted_at IS NULL \
+                     WHERE messages_fts MATCH ?1 \
+                     ORDER BY bm25(messages_fts), m.created_at DESC, m.rowid DESC LIMIT ?2"
+                        .to_owned(),
+                    None,
+                )
+            } else {
+                literal = Some(normalized_query);
+                args.push((SEARCH_RECENT_MESSAGES as i64).into());
+                (RECENT_SEARCH_SQL.to_owned(), None)
+            }
+        };
+        let mut stmt = self.ps(&sql)?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(args))?;
+        let needle = search_words(query).next().unwrap_or(query).to_lowercase();
+        let mut terms = HashMap::new();
+        for word in search_words(query) {
+            let next = terms.len();
+            terms
+                .entry(crate::fuzzy::fold_chars(word).collect())
+                .or_insert(next);
+        }
+        let needle: Vec<_> = crate::fuzzy::fold_chars(&needle).collect();
+        let literal_needle: Option<Vec<_>> = literal
+            .as_ref()
+            .map(|text| text.chars().map(|ch| ch.to_ascii_lowercase()).collect());
+        let encoding: String = self
+            .ps("PRAGMA encoding")?
+            .query_row([], |row| row.get(0))?;
+        let encoding = match encoding.as_str() {
+            "UTF-16le" => SearchEncoding::Utf16Le,
+            "UTF-16be" => SearchEncoding::Utf16Be,
+            _ => SearchEncoding::Utf8,
+        };
+        let mut hits = Vec::new();
+        while let Some(row) = rows.next()? {
+            let content = SearchContent(
+                self.conn.blob_open(
+                    rusqlite::DatabaseName::Main,
+                    "messages",
+                    "content",
+                    row.get(5)?,
+                    true,
+                )?,
+                encoding,
+            );
+            if let Some(terms) = &verify_terms {
+                if !session_search_matches(&content, terms)? {
+                    continue;
+                }
+            }
+            if let Some(needle) = &literal_needle {
+                if !content.scan(|chars| {
+                    matching_range(
+                        chars.map(|ch| ch.to_ascii_lowercase()).enumerate(),
+                        needle,
+                        false,
+                    )
+                    .is_some()
+                })? {
+                    continue;
+                }
+            }
+            hits.push(SearchHit {
+                session_id: row.get(0)?,
+                session_name: row.get(1)?,
+                message_id: row.get(2)?,
+                seq: row.get(3)?,
+                role: row.get(4)?,
+                snippet: if terms.len() > 1 {
+                    multi_term_snippet(&content, &terms)?
+                } else {
+                    make_snippet(&content, &needle)?
+                },
+                created_at: row.get(6)?,
+            });
+            if hits.len() >= limit {
+                break;
+            }
+        }
+        Ok(formless_protocol::SearchResults {
+            hits,
+            searched_latest: literal.map(|_| SEARCH_RECENT_MESSAGES),
+        })
     }
 
     /// Edit a user message in place and delete everything after it
@@ -2073,6 +4076,7 @@ impl Store {
         message_id: &str,
         content: &str,
     ) -> Result<Option<MessageInfo>> {
+        self.ensure_topic_chat_writable(session_id)?;
         let found = self.get_message(session_id, message_id)?;
         let Some(mut msg) = found else {
             return Ok(None);
@@ -2080,15 +4084,57 @@ impl Store {
         if msg.role != "user" {
             return Ok(None);
         }
+        let replacement_meta = if msg.content.as_str() != content {
+            msg.meta.as_deref().and_then(|metadata| {
+                let mut meta = serde_json::from_str::<Value>(metadata).ok()?;
+                let removed = meta.as_object_mut()?.remove("steer").is_some();
+                removed.then(|| meta.to_string())
+            })
+        } else {
+            None
+        };
+        let meta_changed = replacement_meta.is_some();
+        if let Some(metadata) = replacement_meta {
+            msg.meta = Some(metadata);
+        }
         self.note_rewrite();
         // One edit is one commit: four separate ones cost four fsyncs (or
         // four WAL commits) for a single user action.
         self.transaction(|st| {
             let tx = &st.conn;
-            tx.execute(
-                "UPDATE messages SET content=?3 WHERE session_id=?1 AND id=?2",
-                params![session_id, message_id, content],
+            let (rowid, previous_content): (i64, String) = tx.query_row(
+                "SELECT rowid,content FROM messages WHERE session_id=?1 AND id=?2",
+                params![session_id, message_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )?;
+            st.remove_unicode_search_index(rowid, &previous_content)?;
+            if meta_changed {
+                tx.execute(
+                    "UPDATE messages SET content=?3, meta=?4 WHERE session_id=?1 AND id=?2",
+                    params![session_id, message_id, content, msg.meta.as_deref()],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE messages SET content=?3 WHERE session_id=?1 AND id=?2",
+                    params![session_id, message_id, content],
+                )?;
+            }
+            st.add_unicode_search_index(rowid, content)?;
+            {
+                let mut statement = tx
+                    .prepare("SELECT rowid,content FROM messages WHERE session_id=?1 AND seq>?2")?;
+                let mut rows = statement.query(params![session_id, msg.seq])?;
+                while let Some(row) = rows.next()? {
+                    let rowid: i64 = row.get(0)?;
+                    match row.get::<_, String>(1) {
+                        Ok(content) => st.remove_unicode_search_index(rowid, &content)?,
+                        Err(rusqlite::Error::InvalidColumnType(_, _, _)) => {
+                            st.remove_unicode_search_index_by_rowid(rowid)?;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
             tx.execute(
                 "DELETE FROM messages WHERE session_id=?1 AND seq>?2",
                 params![session_id, msg.seq],
@@ -2108,13 +4154,20 @@ impl Store {
     }
 
     pub fn create_run(&self, session_id: &str) -> Result<String> {
+        self.transaction(|st|{
+        let topic:bool=st.conn.query_row("SELECT EXISTS(SELECT 1 FROM topics WHERE topic_session_id=?1)",[session_id],|row|row.get(0))?;
+        if topic {st.abandon_resumable_runs(session_id)?;}
         let id = uuid::Uuid::new_v4().to_string();
         let t = now();
-        self.ex(
+        st.ex(
             "INSERT INTO runs(id,session_id,status,created_at,updated_at,start_message_id,start_message_seq) VALUES(?1,?2,'running',?3,?3,(SELECT id FROM messages WHERE session_id=?2 ORDER BY seq DESC,rowid DESC LIMIT 1),(SELECT COALESCE(MAX(seq),0) FROM messages WHERE session_id=?2))",
             params![id, session_id, t],
         )?;
         Ok(id)
+        })
+    }
+    pub(crate) fn abandon_resumable_runs(&self, session: &str) -> Result<usize> {
+        Ok(self.conn.execute("UPDATE runs SET status='abandoned',updated_at=?2 WHERE session_id=?1 AND status IN ('paused','interrupted')",params![session,now()])?)
     }
     pub fn run_status(&self, run_id: &str) -> Result<Option<String>> {
         Ok(self
@@ -2125,6 +4178,16 @@ impl Store {
                 |r| r.get::<_, String>(0),
             )
             .ok())
+    }
+
+    pub(crate) fn running_run_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM runs WHERE status='running'")?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
     }
     /// Record a built-in call: outcome and a short kind, never its input
     /// or output.
@@ -2330,6 +4393,35 @@ impl Store {
         Ok(())
     }
 
+    pub fn add_invocation_served_model(
+        &self,
+        inv_id: &str,
+        served_model: &formless_protocol::ServedModelInfo,
+    ) -> Result<()> {
+        use rusqlite::OptionalExtension;
+        let stored = self
+            .conn
+            .query_row(
+                "SELECT served_models FROM invocations WHERE id=?1",
+                params![inv_id],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        let Some(stored) = stored else {
+            return Ok(());
+        };
+        let mut models: Vec<formless_protocol::ServedModelInfo> =
+            serde_json::from_str(&stored).unwrap_or_default();
+        if !models.contains(served_model) {
+            models.push(served_model.clone());
+            self.ex(
+                "UPDATE invocations SET served_models=?2 WHERE id=?1",
+                params![inv_id, serde_json::to_string(&models)?],
+            )?;
+        }
+        Ok(())
+    }
+
     pub fn add_invocation_tokens(&self, inv_id: &str, tokens: i64) -> Result<()> {
         self.ex(
             "UPDATE invocations SET tokens=tokens+?2 WHERE id=?1",
@@ -2343,6 +4435,7 @@ impl Store {
             id: r.get("id")?,
             prompt: r.get("prompt")?,
             session_id: r.get("session_id")?,
+            source_session_id: r.get("source_session_id")?,
             cron: r.get("cron")?,
             next_run: r.get("next_run")?,
             last_run: r.get("last_run")?,
@@ -2374,6 +4467,14 @@ impl Store {
             let d = (!empty).then(|| d.to_string());
             self.ex("UPDATE jobs SET deliver=?2 WHERE id=?1", params![id, d])?;
         }
+        Ok(())
+    }
+
+    pub fn set_job_source_session_id(&self, id: &str, source_session_id: &str) -> Result<()> {
+        self.ex(
+            "UPDATE jobs SET source_session_id=?2 WHERE id=?1",
+            params![id, source_session_id],
+        )?;
         Ok(())
     }
 
@@ -2455,11 +4556,14 @@ impl Store {
         approved: bool,
         author: &str,
     ) -> Result<formless_protocol::JobInfo> {
-        let id = format!("j{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        self.ex(
-            "INSERT INTO jobs(id,prompt,session_id,cron,next_run,enabled,approved,author,created_at) VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8)",
-            params![id, prompt, session_id, cron, next_run, approved, author, now()],
-        )?;
+        let created = now();
+        let id = insert_short_id('j', "job", uuid::Uuid::new_v4, |id| {
+            self.ex(
+                "INSERT INTO jobs(id,prompt,session_id,cron,next_run,enabled,approved,author,created_at) VALUES(?1,?2,?3,?4,?5,?6,?6,?7,?8)
+                 ON CONFLICT(id) DO NOTHING",
+                params![id, prompt, session_id, cron, next_run, approved, author, created],
+            )
+        })?;
         self.get_job(&id)?.context("job vanished")
     }
 
@@ -2699,6 +4803,27 @@ impl Store {
         Ok(())
     }
 
+    /// Read the live Session and latest Run status with strict SQL errors.
+    /// `None` means the Session is unavailable, not that it has no Run.
+    pub(crate) fn idle_step_off_status(&self, session_id: &str) -> Result<Option<bool>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT (SELECT status FROM runs WHERE session_id=sessions.id
+                     ORDER BY created_at DESC, rowid DESC LIMIT 1)
+               FROM sessions WHERE id=?1 AND deleted_at IS NULL",
+                params![session_id],
+                |row| {
+                    let status = row.get::<_, Option<String>>(0)?;
+                    Ok(matches!(
+                        status.as_deref(),
+                        None | Some("completed" | "abandoned" | "failed")
+                    ))
+                },
+            )
+            .optional()?)
+    }
+
     /// The Session's last Run when it stopped unfinished (interrupted or
     /// paused): (id, status, reason).
     pub fn unfinished_last_run(
@@ -2804,12 +4929,14 @@ impl Store {
         tool: &str,
         reason: &str,
     ) -> Result<String> {
-        let id = format!("h{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-        self.ex(
-            "INSERT INTO harness_changes(id,op,target,before,after,tool,reason,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)",
-            params![id, op, target, before.to_string(), after.to_string(), tool, reason, now()],
-        )?;
-        Ok(id)
+        let (before, after, created) = (before.to_string(), after.to_string(), now());
+        insert_short_id('h', "harness change", uuid::Uuid::new_v4, |id| {
+            self.ex(
+                "INSERT INTO harness_changes(id,op,target,before,after,tool,reason,created_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?8)
+                 ON CONFLICT(id) DO NOTHING",
+                params![id, op, target, before, after, tool, reason, created],
+            )
+        })
     }
 
     /// Harness changes, newest first.
@@ -2993,9 +5120,10 @@ impl Store {
         };
         Ok(serde_json::json!({
             "messages": sum("SELECT SUM(formless_utf8_bytes(content) + COALESCE(formless_utf8_bytes(meta),0)) FROM messages")?,
-            "invocations": sum("SELECT SUM(formless_utf8_bytes(input) + formless_utf8_bytes(output) + formless_utf8_bytes(error)) FROM invocations")?,
+            "invocations": sum("SELECT SUM(formless_utf8_bytes(input) + formless_utf8_bytes(output) + formless_utf8_bytes(error) + formless_utf8_bytes(served_models)) FROM invocations")?,
             "tool_versions": sum("SELECT SUM(formless_utf8_bytes(code) + formless_utf8_bytes(input_schema) + formless_utf8_bytes(output_schema)) FROM tool_versions")?,
             "run_files": sum("SELECT SUM(COALESCE(length(before),0)) FROM run_files")?,
+            "routing": self.routing_receipt_usage()?,
         }))
     }
 
@@ -3006,6 +5134,127 @@ impl Store {
             .query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
         let size: i64 = self.conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
         Ok((free * size).max(0) as u64)
+    }
+
+    pub(crate) fn maintenance_checkpoint(
+        &self,
+        truncate_when_idle: bool,
+    ) -> Result<DatabaseMaintenanceStats> {
+        self.maintenance_checkpoint_inner(truncate_when_idle, |_| Ok(()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maintenance_checkpoint_with_hook(
+        &self,
+        truncate_when_idle: bool,
+        before_maintenance: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<DatabaseMaintenanceStats> {
+        self.maintenance_checkpoint_inner(truncate_when_idle, before_maintenance)
+    }
+
+    fn maintenance_checkpoint_inner(
+        &self,
+        truncate_when_idle: bool,
+        before_maintenance: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<DatabaseMaintenanceStats> {
+        let mut timeout = ScopedBusyTimeout::nonblocking(&self.conn)?;
+        let maintenance_result = (|| {
+            before_maintenance(&self.conn)?;
+            let mut stats = DatabaseMaintenanceStats::default();
+            match self
+                .conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                }) {
+                Ok((busy, _, checkpointed)) => {
+                    stats.checkpointed_pages = checkpointed.max(0);
+                    stats.maintenance_busy = busy != 0;
+                }
+                Err(error) if is_sqlite_busy_or_locked(&error) => {
+                    stats.maintenance_busy = true;
+                }
+                Err(error) => return Err(error.into()),
+            }
+
+            let mut optimize_error = None;
+            if truncate_when_idle && !stats.maintenance_busy {
+                match self.conn.execute_batch("PRAGMA optimize;") {
+                    Ok(()) => {}
+                    Err(error) if is_sqlite_busy_or_locked(&error) => {
+                        stats.maintenance_busy = true;
+                    }
+                    Err(error) => optimize_error = Some(error),
+                }
+                if !stats.maintenance_busy {
+                    stats.truncate_attempted = true;
+                    match self
+                        .conn
+                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, i64>(2)?,
+                            ))
+                        }) {
+                        Ok((busy, _, truncated)) => {
+                            stats.truncate_busy = busy != 0;
+                            stats.maintenance_busy = busy != 0;
+                            stats.checkpointed_pages += truncated.max(0);
+                        }
+                        Err(error) if is_sqlite_busy_or_locked(&error) => {
+                            stats.truncate_busy = true;
+                            stats.maintenance_busy = true;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+
+            match self
+                .conn
+                .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+            {
+                Ok(page_size) => stats.page_size = page_size,
+                Err(error) if is_sqlite_busy_or_locked(&error) => {
+                    stats.maintenance_busy = true;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            match self
+                .conn
+                .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
+            {
+                Ok(freelist_pages) => stats.freelist_pages = freelist_pages,
+                Err(error) if is_sqlite_busy_or_locked(&error) => {
+                    stats.maintenance_busy = true;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            if let Some(error) = optimize_error {
+                return Err(error.into());
+            }
+            Ok(stats)
+        })();
+        timeout.restore()?;
+        maintenance_result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn busy_timeout_millis(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_busy_timeout_millis(&self, timeout_ms: u64) -> Result<()> {
+        self.conn
+            .busy_timeout(std::time::Duration::from_millis(timeout_ms))?;
+        Ok(())
     }
 
     pub fn vacuum(&self) -> Result<()> {
@@ -3025,6 +5274,54 @@ impl Store {
         self.conn
             .execute("VACUUM INTO ?1", params![dest.to_string_lossy()])
             .with_context(|| format!("back up database to {}", dest.display()))?;
+        Ok(())
+    }
+
+    pub(crate) fn backup_incrementally_into(
+        &self,
+        dest: &Path,
+        compact: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        if dest.exists() {
+            return Err(anyhow!(
+                "backup destination already exists: {}",
+                dest.display()
+            ));
+        }
+        let copied = (|| -> Result<()> {
+            {
+                let mut target = Connection::open(dest)
+                    .with_context(|| format!("open backup {}", dest.display()))?;
+                let backup = rusqlite::backup::Backup::new(&self.conn, &mut target)
+                    .context("start incremental database backup")?;
+                backup
+                    .run_to_completion(128, std::time::Duration::from_millis(10), None)
+                    .context("copy incremental database backup")?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = copied {
+            let _ = std::fs::remove_file(dest);
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let sidecar = PathBuf::from(format!("{}{suffix}", dest.display()));
+                let _ = std::fs::remove_file(sidecar);
+            }
+            return Err(error);
+        }
+        if let Err(error) = compact(dest).context("compact incremental database backup") {
+            tracing::warn!(
+                "could not compact incremental database backup {}; retaining copied snapshot: {error:#}",
+                dest.display()
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn vacuum_database(file: &Path) -> Result<()> {
+        let conn = Connection::open(file).with_context(|| format!("open db {}", file.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("VACUUM")
+            .with_context(|| format!("vacuum database {}", file.display()))?;
         Ok(())
     }
 
@@ -3110,8 +5407,7 @@ impl Store {
         &self,
         limit: usize,
     ) -> Result<Vec<(String, formless_protocol::RunForecast)>> {
-        let exists: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='run_forecasts')", [], |r| r.get(0))?;
-        if !exists {
+        if !self.has_forecast_history()? {
             return Ok(Vec::new());
         }
         let mut stmt =
@@ -3139,10 +5435,10 @@ impl Store {
             params![run_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok(expected > 0
-            && expected == rows
-            && expected == known
-            && main >= self.run_steps(run_id)?)
+        Ok(
+            forecast_report_storage::covered_requests(expected, rows, known)
+                && main >= self.run_steps(run_id)?,
+        )
     }
 
     /// Check coverage for a branch's allocated Runs in one statement.
@@ -3184,43 +5480,6 @@ impl Store {
         let rows = stmt.query_map(params![run_id], |r| Ok((r.get(0)?, r.get(1)?)))?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
     }
-    pub fn forecast_usage(
-        &self,
-        run_id: &str,
-        cfg: &crate::Config,
-    ) -> Result<(Option<f64>, u64, u64)> {
-        let mut stmt = self.ps("SELECT provider,model,prompt_tokens,completion_tokens,cached_tokens,cache_write_tokens,cost,source,cost_unknown FROM run_usage WHERE run_id=?1")?;
-        let rows = stmt.query_map(params![run_id], |r| {
-            Ok((
-                r.get::<_, String>(0)?,
-                r.get::<_, String>(1)?,
-                r.get::<_, i64>(2)?,
-                r.get::<_, i64>(3)?,
-                r.get::<_, i64>(4)?,
-                r.get::<_, i64>(5)?,
-                r.get::<_, Option<f64>>(6)?,
-                r.get::<_, String>(7)?,
-                r.get::<_, bool>(8)?,
-            ))
-        })?;
-        let (mut cost, mut peak, mut cached) = (Some(0.0), 0, 0);
-        let mut any = false;
-        for row in rows {
-            let (p, m, input, output, cache, write, reported, source, unknown) = row?;
-            any = true;
-            // Only the main Session request drives its compaction threshold;
-            // nested llm/sub-agent/summarizer contexts have separate windows.
-            if source == "run" {
-                peak = peak.max(input.max(0) as u64);
-            }
-            cached += cache.max(0) as u64;
-            cost = cost
-                .zip(cfg.cost_of_known(&p, &m, input, output, cache, write, reported, unknown))
-                .map(|(a, b)| a + b);
-        }
-        Ok((cost.filter(|_| any), peak, cached))
-    }
-
     pub(crate) fn count_runs_for_session(&self, session_id: &str) -> Result<i64> {
         Ok(self
             .ps("SELECT COUNT(*) FROM runs WHERE session_id=?1")?
@@ -3268,14 +5527,29 @@ impl Store {
         })
     }
 
-    fn inspect_exact_run(&self, id: &str) -> Result<Option<serde_json::Value>> {
-        self.ps(RUN_INSPECT_EXACT)?.query_row(params![id], |r| Ok(serde_json::json!({
+    pub(crate) fn inspect_exact_run(&self, id: &str) -> Result<Option<serde_json::Value>> {
+        let Some(mut run) = self.ps(RUN_INSPECT_EXACT)?.query_row(params![id], |r| Ok(serde_json::json!({
             "run_id":r.get::<_,String>(0)?, "session_id":r.get::<_,String>(1)?,
             "status":r.get::<_,String>(2)?, "error":r.get::<_,Option<String>>(3)?,
             "steps":r.get::<_,i64>(4)?, "created_at":r.get::<_,String>(5)?, "updated_at":r.get::<_,String>(6)?,
             "start_message_seq":r.get::<_,Option<i64>>(7)?, "end_message_seq":r.get::<_,Option<i64>>(8)?,
-            "tool_calls":r.get::<_,i64>(9)?, "prompt_tokens":r.get::<_,i64>(10)?, "completion_tokens":r.get::<_,i64>(11)?
-        }))).optional().map_err(Into::into)
+            "tool_calls":r.get::<_,i64>(9)?
+        }))).optional()? else {
+            return Ok(None);
+        };
+        let usage = self.run_usage(id)?;
+        // Preserve the signed SQLite totals already returned by GetRun.
+        run["prompt_tokens"] = serde_json::json!(usage.prompt_tokens as i64);
+        run["completion_tokens"] = serde_json::json!(usage.completion_tokens as i64);
+        run["cached_tokens"] = serde_json::json!(usage.cached_tokens);
+        run["cache_write_tokens"] = serde_json::json!(usage.cache_write_tokens);
+        run["reasoning_tokens"] = serde_json::json!(usage.reasoning_tokens);
+        Ok(Some(run))
+    }
+
+    pub(crate) fn run_used_tool(&self, run_id: &str, tool_id: &str) -> Result<bool> {
+        Ok(self.ps("SELECT EXISTS(SELECT 1 FROM invocations WHERE run_id=?1 AND tool_id=?2 AND status='success')")?
+            .query_row(params![run_id, tool_id], |row| row.get(0))?)
     }
 
     pub fn run_metrics_for(
@@ -3319,13 +5593,7 @@ impl Store {
         let rows = stmt
             .query_map(params![limit as i64, session_id, since, run_id], |r| {
                 let (created, updated): (String, String) = (r.get(8)?, r.get(9)?);
-                let duration_ms = match (
-                    chrono::DateTime::parse_from_rfc3339(&created),
-                    chrono::DateTime::parse_from_rfc3339(&updated),
-                ) {
-                    (Ok(a), Ok(b)) => (b - a).num_milliseconds().max(0),
-                    _ => 0,
-                };
+                let duration_ms = run_duration_ms(&created, &updated);
                 let status: String = r.get(2)?;
                 let followup: String = r.get(3)?;
                 let rating: String = r.get(10)?;
@@ -3383,6 +5651,9 @@ impl Store {
     fn row_subagent(r: &rusqlite::Row) -> rusqlite::Result<SubagentInfo> {
         Ok(SubagentInfo {
             model: r.get("model")?,
+            served_model: r
+                .get::<_, Option<String>>("served_model")?
+                .and_then(|value| serde_json::from_str(&value).ok()),
             id: r.get("id")?,
             session_id: r.get("session_id")?,
             run_id: r.get("run_id")?,
@@ -3451,10 +5722,18 @@ impl Store {
         Ok(())
     }
 
-    pub fn finish_subagent(&self, id: &str, status: &str, result: &str) -> Result<SubagentInfo> {
+    pub fn finish_subagent(
+        &self,
+        id: &str,
+        status: &str,
+        result: &str,
+        model: &str,
+        served_model: Option<&formless_protocol::ServedModelInfo>,
+    ) -> Result<SubagentInfo> {
+        let served_model = served_model.map(serde_json::to_string).transpose()?;
         self.ex(
-            "UPDATE subagents SET status=?2, result=?3, updated_at=?4 WHERE id=?1",
-            params![id, status, result, now()],
+            "UPDATE subagents SET status=?2, result=?3, updated_at=?4, model=?5, served_model=?6 WHERE id=?1",
+            params![id, status, result, now(), model, served_model],
         )?;
         self.get_subagent(id)?.context("sub-agent vanished")
     }
@@ -3524,34 +5803,91 @@ impl Store {
 
     /// Queue a message to start its own Run after the current one (§5.3).
     pub fn enqueue_message(&self, session_id: &str, content: &str) -> Result<()> {
+        self.enqueue_message_with_policy(session_id, content, false)
+    }
+
+    pub(crate) fn enqueue_outbox_message(&self, session_id: &str, content: &str) -> Result<()> {
+        self.enqueue_message_with_policy(session_id, content, true)
+    }
+
+    fn enqueue_message_with_policy(
+        &self,
+        session_id: &str,
+        content: &str,
+        no_pending_attachments: bool,
+    ) -> Result<()> {
         self.ex(
-            "INSERT INTO queued_messages(session_id,content,created_at) VALUES(?1,?2,?3)",
-            params![session_id, content, now()],
+            "INSERT INTO queued_messages(session_id,content,created_at,no_pending_attachments) VALUES(?1,?2,?3,?4)",
+            params![session_id, content, now(), no_pending_attachments],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn durable_send_receipt(
+        &self,
+        session_id: &str,
+        client_msg_id: &str,
+    ) -> Result<Option<serde_json::Value>> {
+        let outcome: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT outcome FROM durable_send_receipts WHERE session_id=?1 AND client_msg_id=?2",
+                params![session_id, client_msg_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        outcome
+            .map(|outcome| serde_json::from_str(&outcome).context("invalid durable send receipt"))
+            .transpose()
+    }
+
+    pub(crate) fn record_durable_send_receipt(
+        &self,
+        session_id: &str,
+        client_msg_id: &str,
+        outcome: &serde_json::Value,
+    ) -> Result<()> {
+        self.ex(
+            "INSERT INTO durable_send_receipts(session_id,client_msg_id,outcome) VALUES(?1,?2,?3)",
+            params![session_id, client_msg_id, outcome.to_string()],
         )?;
         Ok(())
     }
 
     /// Remove and return the Session's oldest queued message.
     pub fn pop_queued_message(&self, session_id: &str) -> Result<Option<String>> {
-        let next: Option<(i64, String)> = self
-            .conn
-            .query_row(
-                "SELECT id, content FROM queued_messages WHERE session_id=?1 ORDER BY id LIMIT 1",
-                params![session_id],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )
-            .ok();
-        if let Some((id, _)) = &next {
-            self.conn
-                .execute("DELETE FROM queued_messages WHERE id=?1", params![id])?;
-        }
-        Ok(next.map(|(_, content)| content))
+        Ok(self
+            .pop_queued_message_with_policy(session_id)?
+            .map(|(content, _)| content))
+    }
+
+    pub(crate) fn pop_queued_message_with_policy(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(String, bool)>> {
+        Ok(self.ps(
+            "DELETE FROM queued_messages WHERE id=(SELECT id FROM queued_messages WHERE session_id=?1
+               ORDER BY COALESCE(position,id),id LIMIT 1) RETURNING content,no_pending_attachments",
+        )?.query_row([session_id], |row| Ok((row.get(0)?, row.get(1)?))).optional()?)
+    }
+
+    pub(crate) fn peek_queued_message_with_policy(
+        &self,
+        session_id: &str,
+    ) -> Result<Option<(String, bool)>> {
+        Ok(self
+            .ps(
+                "SELECT content,no_pending_attachments FROM queued_messages WHERE session_id=?1
+               ORDER BY COALESCE(position,id),id LIMIT 1",
+            )?
+            .query_row([session_id], |row| Ok((row.get(0)?, row.get(1)?)))
+            .optional()?)
     }
 
     pub fn list_queued_messages(&self, session_id: &str) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT content FROM queued_messages WHERE session_id=?1 ORDER BY id")?;
+            .prepare("SELECT content FROM queued_messages WHERE session_id=?1 ORDER BY COALESCE(position,id),id")?;
         let rows = stmt
             .query_map(params![session_id], |r| r.get(0))?
             .collect::<rusqlite::Result<Vec<String>>>()?;
@@ -3561,12 +5897,13 @@ impl Store {
     /// The Session's queued messages with their ids, in send order.
     pub fn queued_items(&self, session_id: &str) -> Result<Vec<formless_protocol::QueuedMessage>> {
         let mut stmt =
-            self.ps("SELECT id, content FROM queued_messages WHERE session_id=?1 ORDER BY id")?;
+            self.ps("SELECT id, content, revision FROM queued_messages WHERE session_id=?1 ORDER BY COALESCE(position,id),id")?;
         let rows = stmt
             .query_map(params![session_id], |r| {
                 Ok(formless_protocol::QueuedMessage {
                     id: r.get(0)?,
                     content: r.get(1)?,
+                    revision: Some(r.get(2)?),
                 })
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -3578,7 +5915,7 @@ impl Store {
     pub fn edit_queued(&self, session_id: &str, id: i64, content: Option<&str>) -> Result<bool> {
         let n = match content {
             Some(c) => self.ex(
-                "UPDATE queued_messages SET content=?3 WHERE id=?1 AND session_id=?2",
+                "UPDATE queued_messages SET content=?3, revision=revision+1 WHERE id=?1 AND session_id=?2",
                 params![id, session_id, c],
             )?,
             None => self.ex(
@@ -3589,27 +5926,44 @@ impl Store {
         Ok(n > 0)
     }
 
-    /// Move a queued message one place earlier (`up`) or later, by
-    /// swapping its text with its neighbour's. Returns the id that now
-    /// holds it, or None when it is not queued or already at that end.
+    /// A revision binds editable text and position. Reject a stale draft
+    /// atomically even when there was no event on the editing connection.
+    pub fn edit_queued_if_current(
+        &self,
+        session_id: &str,
+        id: i64,
+        revision: i64,
+        content: &str,
+    ) -> Result<bool> {
+        Ok(self.ex(
+            "UPDATE queued_messages SET content=?4, revision=revision+1 WHERE session_id=?1 AND id=?2 AND revision=?3",
+            params![session_id, id, revision, content],
+        )? > 0)
+    }
+
+    /// Move a queued message one place without changing its identity or text.
     pub fn move_queued(&self, session_id: &str, id: i64, up: bool) -> Result<Option<i64>> {
-        let items = self.queued_items(session_id)?;
-        let Some(i) = items.iter().position(|q| q.id == id) else {
-            return Ok(None);
-        };
-        let j = if up { i.checked_sub(1) } else { Some(i + 1) };
-        let Some(other) = j.and_then(|j| items.get(j)) else {
-            return Ok(None);
-        };
-        self.ex(
-            "UPDATE queued_messages SET content=?2 WHERE id=?1",
-            params![items[i].id, other.content],
-        )?;
-        self.ex(
-            "UPDATE queued_messages SET content=?2 WHERE id=?1",
-            params![other.id, items[i].content],
-        )?;
-        Ok(Some(other.id))
+        self.transaction(|st| {
+            let Some(position) = st.ps("SELECT COALESCE(position,id) FROM queued_messages WHERE session_id=?1 AND id=?2")?
+                .query_row(params![session_id, id], |row| row.get::<_, i64>(0)).optional()? else {
+                return Ok(None);
+            };
+            let neighbor = if up {
+                "SELECT id, COALESCE(position,id) FROM queued_messages WHERE session_id=?1 AND COALESCE(position,id)<?2 ORDER BY COALESCE(position,id) DESC,id DESC LIMIT 1"
+            } else {
+                "SELECT id, COALESCE(position,id) FROM queued_messages WHERE session_id=?1 AND COALESCE(position,id)>?2 ORDER BY COALESCE(position,id),id LIMIT 1"
+            };
+            let Some((other, other_position)) = st.ps(neighbor)?
+                .query_row(params![session_id, position], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?))).optional()? else {
+                return Ok(None);
+            };
+            st.ex(
+                "UPDATE queued_messages SET position=CASE id WHEN ?2 THEN ?4 ELSE ?5 END, revision=revision+1
+                 WHERE session_id=?1 AND id IN (?2,?3)",
+                params![session_id, id, other, other_position, position],
+            )?;
+            Ok(Some(id))
+        })
     }
 
     pub fn clear_queued_messages(&self, session_id: &str) -> Result<()> {
@@ -3682,6 +6036,10 @@ impl Store {
     /// result (the Run stopped mid-batch), as (call id, tool name).
     pub fn dangling_tool_calls(&self, session_id: &str) -> Result<Vec<(String, String)>> {
         let msgs = self.list_messages(session_id)?;
+        Self::dangling_tool_calls_in_messages(&msgs)
+    }
+
+    fn dangling_tool_calls_in_messages(msgs: &[MessageInfo]) -> Result<Vec<(String, String)>> {
         let Some(pos) = msgs.iter().rposition(|m| {
             m.role == "assistant"
                 && m.meta
@@ -3783,11 +6141,12 @@ impl Store {
         &self,
         session_id: &str,
     ) -> Result<Option<(String, String, i64)>> {
-        Ok(self.conn.query_row(
-            "SELECT id, summary, up_to_seq FROM checkpoints WHERE session_id=?1 ORDER BY up_to_seq DESC, rowid DESC LIMIT 1",
-            params![session_id],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        ).optional()?)
+        Ok(self
+            .conn
+            .query_row(LATEST_CHECKPOINT_SQL, params![session_id], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })
+            .optional()?)
     }
 
     // --- Tools (SPEC §7, §8) ---
@@ -3850,7 +6209,7 @@ impl Store {
                 )
             })
             .unwrap_or_default();
-        let metrics = self.tool_metrics(&id, None)?;
+        let (metrics, last_used_at) = self.tool_metrics_with_last_use(&id, None)?;
         let mut recent: Vec<char> = {
             let mut stmt = self.conn.prepare_cached(
                 "SELECT status FROM invocations WHERE tool_id=?1 AND status IN ('success','failure')
@@ -3880,6 +6239,7 @@ impl Store {
             needs_attention: needs_attention != 0,
             created_at,
             updated_at,
+            last_used_at,
             recent: recent.into_iter().collect(),
             author,
         }))
@@ -3974,8 +6334,8 @@ impl Store {
         // Look-up and insert under one write lock: two connections (the
         // daemon and a CLI import) creating one name must serialise into
         // versions of one Tool, not race on the unique name (SPEC §16).
-        if !self.conn.is_autocommit() {
-            return self.create_tool_version_locked(
+        let create = |store: &Self| {
+            store.create_tool_version_locked(
                 name,
                 description,
                 input_schema,
@@ -3985,27 +6345,14 @@ impl Store {
                 memory_mb,
                 author,
                 policy,
-            );
+            )
+        };
+        if self.conn.is_autocommit() {
+            // The guard rolls back even if SQLite rejects COMMIT.
+            self.transaction(create)
+        } else {
+            create(self)
         }
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let out = self.create_tool_version_locked(
-            name,
-            description,
-            input_schema,
-            output_schema,
-            code,
-            caps,
-            memory_mb,
-            author,
-            policy,
-        );
-        match &out {
-            Ok(_) => self.conn.execute_batch("COMMIT")?,
-            Err(_) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-            }
-        }
-        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -4096,6 +6443,21 @@ impl Store {
         ))
     }
 
+    pub(crate) fn tool_info_by_name(&self, name: &str) -> Result<Option<ToolInfo>> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM tools WHERE name_lower=?1",
+                params![name.to_lowercase()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => self.tool_info(&id),
+            None => Ok(None),
+        }
+    }
+
     pub fn get_tool_by_name(&self, name: &str) -> Result<Option<(ToolInfo, ToolVersionInfo)>> {
         let id: Option<String> = self
             .conn
@@ -4130,30 +6492,79 @@ impl Store {
                     code: r.get(7)?,
                 })
             },
-        )?;
+        ).optional()?;
+        let Some(v) = v else {
+            return Ok(None);
+        };
         Ok(Some((info, v)))
     }
 
+    pub fn list_tool_summaries(&self, include_retired: bool) -> Result<Vec<ToolSummary>> {
+        self.registry_tool_summaries(include_retired)
+            .map(|tools| tools.iter().map(ToolSummary::from).collect())
+    }
+
+    pub(crate) fn registry_tool_summaries(
+        &self,
+        include_retired: bool,
+    ) -> Result<Vec<RegistryToolSummary>> {
+        let mut stmt = self.ps(
+            "SELECT t.id,t.name,t.description,t.retired,t.current_version,t.needs_attention,
+                    t.created_at,t.updated_at,t.title,t.tags,t.user_pinned,t.disabled,
+                    v.capabilities,v.memory_mb,v.author,v.input_schema,
+                    COALESCE(i.total,0),COALESCE(i.success,0),COALESCE(i.failure,0),
+                    COALESCE(i.validation_failures,0),COALESCE(i.denied,0),
+                    COALESCE(i.sessions,0),i.last_used_at,v.tool_id IS NOT NULL
+             FROM tools t
+             LEFT JOIN tool_versions v ON v.tool_id=t.id AND v.version=t.current_version
+             LEFT JOIN tool_invocation_summary i ON i.tool_id=t.id
+             WHERE (?1 OR t.retired=0)
+             ORDER BY t.name_lower",
+        )?;
+        let rows = stmt.query_map([include_retired], |r| {
+            let invocations = r.get::<_, i64>(16)?;
+            let success = r.get::<_, i64>(17)?;
+            let failure = r.get::<_, i64>(18)?;
+            let denom = success + failure;
+            Ok(RegistryToolSummary {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                description: crate::descriptions::screen(&r.get::<_, String>(2)?).text,
+                retired: r.get::<_, i64>(3)? != 0,
+                current_version: r.get(4)?,
+                needs_attention: r.get::<_, i64>(5)? != 0,
+                created_at: r.get(6)?,
+                updated_at: r.get(7)?,
+                title: r.get(8)?,
+                tags: serde_json::from_str(&r.get::<_, String>(9)?).unwrap_or_default(),
+                pinned: r.get::<_, i64>(10)? != 0,
+                disabled: r.get::<_, i64>(11)? != 0,
+                capabilities: serde_json::from_str(
+                    &r.get::<_, Option<String>>(12)?.unwrap_or_default(),
+                )
+                .unwrap_or_default(),
+                memory_mb: r.get::<_, Option<i64>>(13)?.unwrap_or_default() as u32,
+                author: r.get::<_, Option<String>>(14)?.unwrap_or_default(),
+                input_schema: r
+                    .get::<_, Option<String>>(15)?
+                    .unwrap_or_else(|| "{}".into()),
+                has_current_version: r.get(23)?,
+                invocations,
+                success,
+                failure,
+                validation_failures: r.get(19)?,
+                denied: r.get(20)?,
+                sessions: r.get(21)?,
+                success_rate: (denom > 0).then(|| success as f64 / denom as f64),
+                last_used_at: r.get(22)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
     pub fn list_tools(&self, include_retired: bool) -> Result<Vec<ToolInfo>> {
-        let ids: Vec<String> = {
-            let sql = if include_retired {
-                "SELECT id FROM tools ORDER BY name_lower"
-            } else {
-                "SELECT id FROM tools WHERE retired=0 ORDER BY name_lower"
-            };
-            let mut stmt = self.ps(sql)?;
-            let rows = stmt
-                .query_map([], |r| r.get::<_, String>(0))?
-                .collect::<rusqlite::Result<Vec<_>>>()?;
-            rows
-        };
-        let mut out = Vec::new();
-        for id in ids {
-            if let Some(info) = self.tool_info(&id)? {
-                out.push(info);
-            }
-        }
-        Ok(out)
+        self.list_tool_summaries(include_retired)
+            .map(|tools| tools.into_iter().map(ToolInfo::from).collect())
     }
 
     fn module_row(r: &rusqlite::Row) -> rusqlite::Result<ModuleInfo> {
@@ -4513,39 +6924,113 @@ impl Store {
             "rolled_back" => ("status='applied'", false),
             other => return Err(anyhow::anyhow!("unknown proposal status '{other}'")),
         };
-        let changed = if applied {
-            self.ex(
-                &format!("UPDATE prompt_proposals SET status='applied', applied_at=?2 WHERE id=?1 AND {from}"),
-                params![id, now()],
-            )?
-        } else {
-            self.ex(
-                &format!("UPDATE prompt_proposals SET status=?2 WHERE id=?1 AND {from}"),
-                params![id, status],
-            )?
-        };
-        if changed == 0 {
-            return Ok(None);
-        }
-        let p = self.get_proposal(id)?;
-        // A memory proposal lives in the memory store (SPEC §7.11).
-        if let Some(p) = p.as_ref().filter(|p| p.kind == "memory") {
-            match status {
-                "applied" => {
-                    let (m, _) = self.add_memory(&p.content, "global", "optimiser", None)?;
-                    self.ex(
-                        "UPDATE memories SET proposal_id=?2 WHERE id=?1",
-                        params![m.id, p.id],
-                    )?;
-                }
-                "rolled_back" => {
-                    self.conn
-                        .execute("DELETE FROM memories WHERE proposal_id=?1", params![p.id])?;
-                }
-                _ => {}
+        self.transaction(|st| {
+            let changed = if applied {
+                st.ex(
+                    &format!("UPDATE prompt_proposals SET status='applied', applied_at=?2 WHERE id=?1 AND {from}"),
+                    params![id, now()],
+                )?
+            } else {
+                st.ex(
+                    &format!("UPDATE prompt_proposals SET status=?2 WHERE id=?1 AND {from}"),
+                    params![id, status],
+                )?
+            };
+            if changed == 0 {
+                return Ok(None);
             }
-        }
-        Ok(p)
+            let p = st.get_proposal(id)?;
+            // A memory proposal lives in the memory store (SPEC §7.11).
+            if let Some(p) = p.as_ref().filter(|p| p.kind == "memory") {
+                match status {
+                    "applied" => {
+                        crate::memory::validate_len(
+                            &p.content,
+                            crate::memory::MAX_OPTIMISER_CHARS,
+                        )?;
+                        let dedup_key = crate::memory::dedup_key(&p.content);
+                        let notes = {
+                            let mut stmt = st
+                                .conn
+                                .prepare("SELECT text,enabled FROM memories WHERE scope='global'")?;
+                            let rows = stmt.query_map([], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                            })?;
+                            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                        };
+                        let matches_disabled = notes
+                            .iter()
+                            .any(|(text, enabled)| {
+                                !enabled && crate::memory::dedup_key(text) == dedup_key
+                            });
+                        if matches_disabled {
+                            anyhow::bail!(
+                                "memory proposal matches an existing disabled note; enable or edit that note before applying the proposal"
+                            );
+                        }
+                        let exists = notes
+                            .iter()
+                            .any(|(text, _)| crate::memory::dedup_key(text) == dedup_key);
+                        if !exists {
+                            let (m, created) =
+                                st.add_memory(&p.content, "global", "optimiser", None)?;
+                            if created {
+                                st.ex(
+                                    "UPDATE memories SET proposal_id=?2 WHERE id=?1",
+                                    params![m.id, p.id],
+                                )?;
+                            }
+                        }
+                    }
+                    "rolled_back" => {
+                        let dedup_key = crate::memory::dedup_key(&p.content);
+                        let applied_keys = {
+                            let mut stmt = st.conn.prepare(
+                                "SELECT content FROM prompt_proposals WHERE kind='memory' AND status='applied'",
+                            )?;
+                            let contents = stmt
+                                .query_map([], |row| row.get::<_, String>(0))?
+                                .collect::<rusqlite::Result<Vec<_>>>()?;
+                            contents
+                                .iter()
+                                .map(|content| crate::memory::dedup_key(content))
+                                .collect::<Vec<_>>()
+                        };
+                        let proposal_memories = {
+                            let mut stmt = st.conn.prepare(
+                                "SELECT m.id,m.text,p.content FROM memories m
+                                 JOIN prompt_proposals p ON p.id=m.proposal_id
+                                 WHERE m.scope='global' AND m.author='optimiser'
+                                   AND m.proposal_id IS NOT NULL",
+                            )?;
+                            let rows = stmt.query_map([], |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, String>(2)?,
+                                ))
+                            })?;
+                            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                        };
+                        for (memory_id, text, owner_content) in proposal_memories {
+                            let memory_key = crate::memory::dedup_key(&text);
+                            if memory_key != dedup_key
+                                || memory_key != crate::memory::dedup_key(&owner_content)
+                                || applied_keys.iter().any(|key| key == &memory_key)
+                            {
+                                continue;
+                            }
+                            st.ex(
+                                "DELETE FROM memories WHERE id=?1 AND scope='global' AND author='optimiser' AND proposal_id IS NOT NULL",
+                                params![memory_id],
+                            )?;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Ok(p)
+        })
     }
 
     /// Effective system prompt: frozen bootstrap + applied guidance
@@ -4694,7 +7179,7 @@ impl Store {
         };
         let recent_calls = {
             let mut stmt = self.ps(
-                "SELECT id, version, session_id, status, input, output, error, duration_ms, created_at
+                "SELECT id, version, session_id, status, input, output, error, duration_ms, created_at, served_models
                  FROM invocations WHERE tool_id=?1 ORDER BY created_at DESC, rowid DESC LIMIT 20",
             )?;
             let rows = stmt
@@ -4709,6 +7194,8 @@ impl Store {
                         error: cap(r.get(6)?),
                         duration_ms: r.get(7)?,
                         created_at: r.get(8)?,
+                        served_models: serde_json::from_str(&r.get::<_, String>(9)?)
+                            .unwrap_or_default(),
                     })
                 })?
                 .collect::<rusqlite::Result<Vec<_>>>()?;
@@ -5244,13 +7731,36 @@ impl Store {
         )? > 0)
     }
 
-    /// Keys under `prefix`, sorted (at most 1000).
+    pub fn kv_contains(&self, namespace: &str, key: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM tool_kv WHERE namespace=?1 AND key=?2)",
+            params![namespace, key],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Keys under the prefix, sorted (at most 1,000).
     pub fn kv_list(&self, namespace: &str, prefix: &str) -> Result<Vec<String>> {
-        let mut stmt = self.ps(
-            "SELECT key FROM tool_kv WHERE namespace=?1 AND substr(key,1,length(?2))=?2 ORDER BY key LIMIT 1000",
-        )?;
+        self.kv_list_page(namespace, prefix, None)
+    }
+
+    pub(crate) fn kv_list_page(
+        &self,
+        namespace: &str,
+        prefix: &str,
+        after: Option<&str>,
+    ) -> Result<Vec<String>> {
+        let sql = if after.is_some() {
+            "SELECT key FROM tool_kv WHERE namespace=?1 AND key>?3 AND substr(key,1,length(?2))=?2 ORDER BY key LIMIT 1000"
+        } else {
+            "SELECT key FROM tool_kv WHERE namespace=?1 AND substr(key,1,length(?2))=?2 ORDER BY key LIMIT 1000"
+        };
+        let mut stmt = self.ps(sql)?;
         let rows = stmt
-            .query_map(params![namespace, prefix], |r| r.get(0))?
+            .query_map(
+                rusqlite::params_from_iter([namespace, prefix].into_iter().chain(after)),
+                |r| r.get(0),
+            )?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -5426,10 +7936,24 @@ impl Store {
     }
 
     pub fn tool_metrics(&self, tool_id: &str, version: Option<i64>) -> Result<ToolMetricsInfo> {
-        let (total, success, failure, denied, cancelled, validation, retried): (i64, i64, i64, i64, i64, i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(status='success'),0), COALESCE(SUM(status='failure'),0), COALESCE(SUM(status='denied'),0), COALESCE(SUM(status='cancelled'),0), COALESCE(SUM(tag='validation'),0), COALESCE(SUM(retried),0) FROM invocations WHERE tool_id=?1 AND (?2 IS NULL OR version=?2)",
+        self.tool_metrics_with_last_use(tool_id, version)
+            .map(|(metrics, _)| metrics)
+    }
+
+    fn tool_metrics_with_last_use(
+        &self,
+        tool_id: &str,
+        version: Option<i64>,
+    ) -> Result<(ToolMetricsInfo, Option<String>)> {
+        // Reuse the existing per-Tool counts scan instead of making an extra
+        // query for every Tool in a list. Match tool_last_used's retained MAX.
+        let (total, success, failure, denied, cancelled, validation, retried, last_used_at) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(status='success'),0), COALESCE(SUM(status='failure'),0),
+                    COALESCE(SUM(status='denied'),0), COALESCE(SUM(status='cancelled'),0),
+                    COALESCE(SUM(tag='validation'),0), COALESCE(SUM(retried),0), MAX(created_at)
+             FROM invocations WHERE tool_id=?1 AND (?2 IS NULL OR version=?2)",
             params![tool_id, version],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get::<_, i64>(6)?, r.get::<_, Option<String>>(7)?)),
         )?;
         // Cost per Success (§8.1 metric 3): everything spent, failures
         // included, over the successes it bought.
@@ -5469,7 +7993,7 @@ impl Store {
             |r| r.get(0),
         )?;
         let denom = success + failure;
-        Ok(ToolMetricsInfo {
+        let metrics = ToolMetricsInfo {
             total,
             success,
             failure,
@@ -5493,7 +8017,8 @@ impl Store {
             tokens_per_success: per_success(all_tokens),
             model_tokens_per_call: model_used.then(|| model_tokens as f64 / total as f64),
             model_cost_per_call: (model_used && unpriced == 0).then(|| model_cost / total as f64),
-        })
+        };
+        Ok((metrics, last_used_at))
     }
 
     /// Remove one Capability spec from a Tool's grant (or the whole grant
@@ -5596,9 +8121,11 @@ impl Store {
     /// Store a grant for the Tool's current version: it holds only while
     /// that code runs (#704).
     pub fn set_approval(&self, tool_id: &str, caps: &Capabilities, memory_mb: u32) -> Result<()> {
-        let hash = self
-            .get_tool_current(tool_id)?
-            .map(|(_, v)| crate::daemon::code_hash(&v));
+        let current = self.get_tool_current(tool_id)?;
+        if current.is_none() && self.tool_info(tool_id)?.is_some() {
+            return Err(anyhow!("Tool '{tool_id}' has no current version"));
+        }
+        let hash = current.map(|(_, v)| crate::daemon::code_hash(&v));
         self.ex(
             "INSERT INTO approvals(tool_id,capabilities,memory_mb,approved_at,code_hash) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(tool_id) DO UPDATE SET capabilities=excluded.capabilities, memory_mb=excluded.memory_mb, approved_at=excluded.approved_at, code_hash=excluded.code_hash",
             params![tool_id, serde_json::to_string(&caps.to_specs())?, memory_mb, now(), hash],
@@ -5684,7 +8211,7 @@ impl Store {
              VALUES(?1,?2,?3,?4,0,?5,?6,?7,?8,?8)
              ON CONFLICT(name) DO UPDATE SET description=excluded.description, current_version=excluded.current_version,
                enabled=0, source=excluded.source, author=excluded.author, has_scripts=excluded.has_scripts,
-               retired=0, updated_at=excluded.updated_at",
+               retired=0, retire_reason=NULL, updated_at=excluded.updated_at",
             params![uuid::Uuid::new_v4().to_string(), name, description, version, source, author, has_scripts, t],
         )?;
         self.ex(
@@ -5713,6 +8240,8 @@ impl Store {
             source: r.get("source")?,
             author: r.get("author")?,
             has_scripts: r.get::<_, i64>("has_scripts")? != 0,
+            script_flags: Vec::new(),
+            script_classification_error: None,
             retired: r.get::<_, i64>("retired")? != 0,
             loads: r.get("loads")?,
             runs: r.get("runs")?,
@@ -5800,10 +8329,10 @@ impl Store {
         )? > 0)
     }
 
-    /// Record that a Session loaded a skill (usage metrics).
+    /// Record a skill load. An empty Run ID represents a manual load.
     pub fn record_skill_load(&self, name: &str, session_id: &str, run_id: &str) -> Result<()> {
         self.ex(
-            "INSERT INTO skill_loads(skill_id, session_id, run_id, created_at) SELECT id, ?2, ?3, ?4 FROM skills WHERE name=?1",
+            "INSERT INTO skill_loads(skill_id, session_id, run_id, created_at) SELECT id, ?2, NULLIF(?3,''), ?4 FROM skills WHERE name=?1",
             params![name, session_id, run_id, now()],
         )?;
         Ok(())
@@ -5811,7 +8340,8 @@ impl Store {
 
     /// Retire auto-created skills that are unused (no load since `cutoff`,
     /// counting from their latest version) or unhelpful (Runs that loaded
-    /// them complete less often than `min_rate`, once there are `min_runs`).
+    /// them complete without follow-up less often than `min_rate`, once there
+    /// are `min_runs` completed or failed Runs).
     /// Returns the retired names; they stay restorable.
     pub fn retire_auto_skills(
         &self,
@@ -5835,13 +8365,21 @@ impl Store {
                 }
                 None => false,
             };
-            let unhelpful =
-                s.runs >= min_runs.max(1) && (s.runs_completed as f64) < min_rate * s.runs as f64;
+            let (judged_runs, judged_successes): (i64, i64) = self.conn.query_row(
+                "SELECT COUNT(DISTINCT CASE WHEN r.status IN ('completed','failed') THEN l.run_id END),
+                        COUNT(DISTINCT CASE WHEN r.status='completed' AND r.followup='' THEN l.run_id END)
+                 FROM skill_loads l JOIN skills k ON k.id=l.skill_id JOIN runs r ON r.id=l.run_id
+                 WHERE k.name=?1",
+                params![s.name],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )?;
+            let unhelpful = judged_runs >= min_runs.max(1)
+                && (judged_successes as f64) < min_rate * judged_runs as f64;
             if idle || unhelpful {
                 let reason = if unhelpful {
                     format!(
-                        "unhelpful: {} of {} Runs that loaded it completed",
-                        s.runs_completed, s.runs
+                        "unhelpful: {} of {} finished Runs that loaded it completed without follow-up",
+                        judged_successes, judged_runs
                     )
                 } else {
                     "unused: not loaded since it was last changed".to_string()
@@ -5955,32 +8493,32 @@ impl Store {
         }
         let key = crate::memory::dedup_key(text);
         let t = now();
-        let existing: Option<String> = self
-            .conn
-            .query_row(
-                "SELECT id FROM memories WHERE scope=?1 AND dedup_key=?2",
-                params![scope, key],
-                |r| r.get(0),
-            )
-            .ok();
-        let (id, created) = match existing {
-            Some(id) => {
-                self.ex(
-                    "UPDATE memories SET enabled=1, updated_at=?2 WHERE id=?1",
+        self.transaction(|st| {
+            let existing: Option<String> = st
+                .conn
+                .query_row(
+                    "SELECT id FROM memories WHERE scope=?1 AND dedup_key=?2",
+                    params![scope, key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if let Some(id) = existing {
+                st.ex(
+                    "UPDATE memories SET updated_at=?2 WHERE id=?1",
                     params![id, t],
                 )?;
-                (id, false)
+                return Ok((st.get_memory(&id)?.context("memory vanished")?, false));
             }
-            None => {
-                let id = format!("m{}", &uuid::Uuid::new_v4().simple().to_string()[..8]);
-                self.ex(
-                    "INSERT INTO memories(id,text,dedup_key,scope,author,session_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7)",
-                    params![id, crate::memory::clean(text), key, scope, author, session_id, t],
-                )?;
-                (id, true)
-            }
-        };
-        Ok((self.get_memory(&id)?.context("memory vanished")?, created))
+            let text = crate::memory::clean(text);
+            let id = insert_short_id('m', "memory", uuid::Uuid::new_v4, |id| {
+                st.ex(
+                    "INSERT INTO memories(id,text,dedup_key,scope,author,session_id,created_at,updated_at) VALUES(?1,?2,?3,?4,?5,?6,?7,?7)
+                     ON CONFLICT(id) DO NOTHING",
+                    params![id, text, key, scope, author, session_id, t],
+                )
+            })?;
+            Ok((st.get_memory(&id)?.context("memory vanished")?, true))
+        })
     }
 
     pub fn get_memory(&self, id: &str) -> Result<Option<formless_protocol::MemoryInfo>> {
@@ -6015,21 +8553,56 @@ impl Store {
         let Some(cur) = self.get_memory(id)? else {
             return Ok(None);
         };
+        let revalidate_text_and_scope = text.is_some() || scope.is_some();
+        let text_was_provided = text.is_some();
         let text = text.unwrap_or(&cur.text);
         let scope = scope.unwrap_or(&cur.scope);
-        crate::memory::validate(text, scope)?;
-        self.ex(
-            "UPDATE memories SET text=?2, dedup_key=?3, scope=?4, enabled=?5, updated_at=?6 WHERE id=?1",
-            params![
-                id,
-                crate::memory::clean(text),
-                crate::memory::dedup_key(text),
-                scope,
-                enabled.unwrap_or(cur.enabled),
-                now()
-            ],
-        )?;
-        self.get_memory(id)
+        if revalidate_text_and_scope {
+            let max_chars = if cur.author == "optimiser" {
+                crate::memory::MAX_OPTIMISER_CHARS
+            } else {
+                crate::memory::MAX_CHARS
+            };
+            crate::memory::validate_len(text, max_chars)?;
+            crate::memory::validate_scope(scope)?;
+        }
+        let dedup_key = crate::memory::dedup_key(text);
+        let stored_text = if text_was_provided {
+            crate::memory::clean(text)
+        } else {
+            cur.text.clone()
+        };
+        let detach_proposal = stored_text != cur.text
+            || scope != cur.scope
+            || enabled.unwrap_or(cur.enabled) != cur.enabled;
+        self.transaction(|st| {
+            let duplicate: Option<String> = st
+                .conn
+                .query_row(
+                    "SELECT id FROM memories WHERE scope=?1 AND dedup_key=?2 AND id<>?3",
+                    params![scope, dedup_key, id],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            if duplicate.is_some() {
+                anyhow::bail!(
+                    "memory duplicate: another note already has this text in the selected scope; edit that note instead"
+                );
+            }
+            st.ex(
+                "UPDATE memories SET text=?2, dedup_key=?3, scope=?4, enabled=?5, updated_at=?6, proposal_id=CASE WHEN ?7 THEN NULL ELSE proposal_id END WHERE id=?1",
+                params![
+                    id,
+                    stored_text,
+                    dedup_key,
+                    scope,
+                    enabled.unwrap_or(cur.enabled),
+                    now(),
+                    detach_proposal
+                ],
+            )?;
+            st.get_memory(id)
+        })
     }
 
     pub fn delete_memory(&self, id: &str) -> Result<bool> {
@@ -6088,6 +8661,14 @@ impl Store {
         self.ex(
             "INSERT OR REPLACE INTO mcp_server_grants(server, approved_at) VALUES(?1, ?2)",
             params![server, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_mcp_server(&self, server: &str) -> Result<()> {
+        self.ex(
+            "DELETE FROM mcp_server_grants WHERE server=?1",
+            params![server],
         )?;
         Ok(())
     }
@@ -6344,6 +8925,42 @@ impl Store {
         Ok(rows)
     }
 
+    /// Strict bounded metadata read: never silently omits corrupt rows.
+    /// The SQL projection avoids loading an oversized individual metadata value.
+    pub fn pending_attachment_inventory(&self, session_id: &str) -> Result<Vec<Value>> {
+        let max_rows = formless_protocol::PENDING_ATTACHMENT_MAX_ENTRIES;
+        let max_bytes = formless_protocol::PENDING_ATTACHMENT_METADATA_BYTES;
+        let mut stmt=self.ps("SELECT length(CAST(att AS BLOB)), CASE WHEN length(CAST(att AS BLOB))<=?2 THEN att ELSE NULL END FROM pending_attachments WHERE session_id=?1 ORDER BY rowid LIMIT ?3")?;
+        let rows = stmt.query_map(
+            params![session_id, max_bytes as i64, (max_rows + 1) as i64],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, Option<String>>(1)?)),
+        )?;
+        let mut out = Vec::new();
+        let mut bytes = 0usize;
+        for row in rows {
+            let (size, text) = row?;
+            if out.len() >= max_rows || size < 0 || size as u64 > max_bytes as u64 {
+                return Err(anyhow!(
+                    "pending attachment inventory exceeds metadata bounds"
+                ));
+            }
+            let text = text.context("pending attachment metadata unavailable")?;
+            bytes = bytes.saturating_add(text.len());
+            if bytes > max_bytes {
+                return Err(anyhow!(
+                    "pending attachment inventory exceeds metadata bounds"
+                ));
+            }
+            let value: Value =
+                serde_json::from_str(&text).context("pending attachment metadata is corrupt")?;
+            if !value.is_object() {
+                return Err(anyhow!("pending attachment metadata is not a record"));
+            }
+            out.push(value);
+        }
+        Ok(out)
+    }
+
     /// Take the Session's held attachments (they go with its next message).
     pub fn take_pending_attachments(&self, session_id: &str) -> Result<Vec<Value>> {
         let out = self.pending_attachments(session_id)?;
@@ -6404,12 +9021,9 @@ impl Store {
         &self,
         since: Option<&str>,
     ) -> Result<std::collections::HashMap<String, (i64, i64, i64)>> {
-        let mut stmt = self.ps(
-            "SELECT model, SUM(prompt_tokens), SUM(completion_tokens), SUM(cached_tokens) FROM run_usage
-             WHERE ?1 IS NULL OR created_at >= ?1 GROUP BY model",
-        )?;
+        let mut stmt = self.ps(&usage_by_model_sql(since.is_some()))?;
         let rows = stmt
-            .query_map(params![since], |r| {
+            .query_map(rusqlite::params_from_iter(since), |r| {
                 Ok((r.get(0)?, (r.get(1)?, r.get(2)?, r.get(3)?)))
             })?
             .collect::<rusqlite::Result<_>>()?;
@@ -6420,52 +9034,28 @@ impl Store {
     /// "purpose", "role", the immutable "session" ID, else the UTC day),
     /// then by provider and model for pricing.
     pub fn usage_grouped(&self, since: Option<&str>, by: &str) -> Result<Vec<GroupedUsage>> {
-        self.query_usage_groups(since, by, |usage, _| usage)
+        self.query_usage_groups(since, by, None, |usage, _| usage)
     }
 
     pub(crate) fn usage_grouped_with_labels(
         &self,
         since: Option<&str>,
         by: &str,
+        utc_offset_minutes: Option<i32>,
     ) -> Result<Vec<(GroupedUsage, Option<String>)>> {
-        self.query_usage_groups(since, by, |usage, label| (usage, label))
+        self.query_usage_groups(since, by, utc_offset_minutes, |usage, label| (usage, label))
     }
 
     fn query_usage_groups<T>(
         &self,
         since: Option<&str>,
         by: &str,
+        utc_offset_minutes: Option<i32>,
         project: impl Fn(GroupedUsage, Option<String>) -> T,
     ) -> Result<Vec<T>> {
-        let key = match by {
-            "model" => "u.model",
-            "provider" => "CASE u.provider WHEN '' THEN 'default' ELSE u.provider END",
-            "purpose" => "u.source",
-            "session" => "u.session_id",
-            "role" => "COALESCE((SELECT t.role FROM task_stats t WHERE t.run_id=u.run_id LIMIT 1), 'main')",
-            _ => "substr(u.created_at, 1, 10)",
-        };
-        let (label, join, order) = if by == "session" {
-            (
-                "COALESCE(s.name, u.session_id)",
-                "LEFT JOIN sessions s ON s.id=u.session_id",
-                // Keep alphabetical labels on token-count ties. The ID
-                // makes buckets with an identical label stay contiguous.
-                "10, 1",
-            )
-        } else {
-            ("NULL", "", "1")
-        };
-        let mut stmt = self.ps(&format!(
-            "SELECT {key}, u.provider, u.model, SUM(u.prompt_tokens), SUM(u.completion_tokens),
-               SUM(u.cached_tokens), SUM(u.cache_write_tokens),
-               CASE WHEN COUNT(u.cost)=COUNT(*) THEN SUM(u.cost) END, MAX(u.cost_unknown), {label}
-             FROM run_usage u {join}
-             WHERE ?1 IS NULL OR u.created_at >= ?1
-             GROUP BY 1, 2, 3, (u.cost IS NULL), u.cost_unknown ORDER BY {order}"
-        ))?;
+        let mut stmt = self.ps(&grouped_usage_sql(by, since.is_some(), utc_offset_minutes))?;
         let rows = stmt
-            .query_map(params![since], |r| {
+            .query_map(rusqlite::params_from_iter(since), |r| {
                 let usage = (
                     r.get(0)?,
                     r.get(1)?,
@@ -6541,6 +9131,37 @@ impl Store {
     }
 
     /// Paths of a Session's artifacts (to delete with it).
+    pub(crate) fn session_artifact_records(
+        &self,
+        session_id: &str,
+    ) -> Result<Vec<(String, String)>> {
+        Ok(self
+            .conn
+            .prepare("SELECT id,path FROM artifacts WHERE session_id=?1")?
+            .query_map([session_id], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub(crate) fn orphaned_artifact_records(&self) -> Result<Vec<(String, String)>> {
+        Ok(self.conn.prepare("SELECT id,session_id FROM artifacts WHERE session_id IS NOT NULL AND NOT EXISTS(SELECT 1 FROM sessions WHERE sessions.id=artifacts.session_id)")?
+            .query_map([],|row|Ok((row.get(0)?,row.get(1)?)))?.collect::<rusqlite::Result<_>>()?)
+    }
+    pub(crate) fn artifact_reference_sessions(&self) -> Result<Vec<String>> {
+        Ok(self
+            .conn
+            .prepare("SELECT id FROM sessions")?
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+    pub(crate) fn session_references_artifact(
+        &self,
+        id: &str,
+        session: &str,
+        owner: &str,
+    ) -> Result<bool> {
+        crate::attachment_access::session_references_artifact(&self.conn, id, session, owner)
+    }
+
+    /// Paths of a Session's artifacts (to delete with it).
     pub fn session_artifact_paths(&self, session_id: &str) -> Result<Vec<String>> {
         let mut stmt = self
             .conn
@@ -6562,44 +9183,6 @@ impl Store {
     /// Mark the attachments with these artifact ids as expired in the
     /// messages that carry them, so every client and the model's history
     /// say so instead of pointing at a removed file (#858).
-    pub fn mark_attachments_expired(&self, ids: &[String]) -> Result<usize> {
-        let mut changed = 0;
-        for id in ids {
-            let rows: Vec<(String, String)> = {
-                let mut stmt =
-                    self.ps("SELECT id, meta FROM messages WHERE role='user' AND meta LIKE ?1")?;
-                let rows = stmt
-                    .query_map(params![format!("%{id}%")], |r| Ok((r.get(0)?, r.get(1)?)))?
-                    .collect::<rusqlite::Result<_>>()?;
-                rows
-            };
-            for (msg_id, meta) in rows {
-                let Ok(mut v) = serde_json::from_str::<Value>(&meta) else {
-                    continue;
-                };
-                let mut hit = false;
-                for a in v["attachments"].as_array_mut().into_iter().flatten() {
-                    if a["id"].as_str() == Some(id.as_str()) && a["expired"] != true {
-                        a["expired"] = json!(true);
-                        hit = true;
-                    }
-                }
-                if hit {
-                    self.ex(
-                        "UPDATE messages SET meta=?1 WHERE id=?2",
-                        params![v.to_string(), msg_id],
-                    )?;
-                    changed += 1;
-                }
-            }
-        }
-        if changed > 0 {
-            self.rewrites
-                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        }
-        Ok(changed)
-    }
-
     pub fn delete_session_artifact_rows(&self, session_id: &str) -> Result<()> {
         self.ex(
             "DELETE FROM artifacts WHERE session_id=?1",
@@ -6623,6 +9206,45 @@ impl Store {
         Ok(id)
     }
 
+    pub(crate) fn canvas_artifacts(&self, session_id: &str) -> Result<Vec<CanvasArtifactRecord>> {
+        let mut stmt = self.ps("SELECT id,path,preview,bytes,created_at FROM artifacts
+             WHERE session_id=?1 AND preview LIKE 'canvas:v1:%'
+             ORDER BY created_at,rowid")?;
+        let mut rows = stmt
+            .query_map([session_id], |row| {
+                Ok(CanvasArtifactRecord {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    preview: row.get(2)?,
+                    bytes: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.retain(|artifact| {
+            let path = std::path::Path::new(&artifact.path);
+            if self
+                .artifact_root
+                .as_deref()
+                .is_some_and(|root| path.parent() != Some(root))
+            {
+                return false;
+            }
+            let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            let Some(stem) = filename.strip_prefix("canvas-") else {
+                return false;
+            };
+            let Some((id, extension)) = stem.rsplit_once('.') else {
+                return false;
+            };
+            uuid::Uuid::parse_str(id).is_ok()
+                && matches!(extension, "md" | "html" | "mmd" | "csv" | "txt")
+        });
+        Ok(rows)
+    }
+
     // --- Optimiser state (SPEC §8) ---
 
     /// Success rate over the last `window` executed invocations
@@ -6641,6 +9263,26 @@ impl Store {
                 None
             },
         ))
+    }
+
+    pub fn windowed_successes(&self, window: usize) -> Result<HashMap<String, (i64, Option<f64>)>> {
+        let mut stmt = self.ps("SELECT tool_id,COUNT(*),COALESCE(SUM(status='success'),0)
+             FROM (
+                 SELECT i.tool_id,i.status,
+                        ROW_NUMBER() OVER (PARTITION BY i.tool_id ORDER BY i.rowid DESC) AS position
+                 FROM invocations i JOIN tools t ON t.id=i.tool_id
+                 WHERE i.status IN ('success','failure') AND t.retired=0 AND t.needs_attention=0
+             )
+             WHERE position<=?1
+             GROUP BY tool_id")?;
+        let rows = stmt.query_map([window as i64], |row| {
+            let tool_id = row.get::<_, String>(0)?;
+            let sample = row.get::<_, i64>(1)?;
+            let successes = row.get::<_, i64>(2)?;
+            let rate = (sample > 0).then(|| successes as f64 / sample as f64);
+            Ok((tool_id, (sample, rate)))
+        })?;
+        Ok(rows.collect::<rusqlite::Result<HashMap<_, _>>>()?)
     }
 
     /// Bounded recent terminal inputs, selected without balancing outcomes.
@@ -6848,36 +9490,47 @@ impl Store {
                 None => (Some(f), None),
             },
         };
-        let mut stmt = self.ps(
-            "SELECT actor, action, detail, created_at, id FROM audit
-             WHERE (?1 IS NULL OR instr(lower(actor || ' ' || action || ' ' || detail), lower(?1)) > 0)
-               AND (?4 IS NULL OR instr(lower(actor || ' ' || action || ' ' || detail), lower(?4)) = 0)
-               AND (?2 IS NULL OR created_at < ?2 OR (?5 IS NOT NULL AND created_at=?2 AND id < ?5))
-             ORDER BY created_at DESC, id DESC LIMIT ?3",
-        )?;
-        let rows = stmt
-            .query_map(
-                params![
-                    include,
-                    before_time,
-                    limit.clamp(1, 500) as i64,
-                    exclude,
-                    before_id
-                ],
-                |r| {
-                    let created_at: String = r.get(3)?;
-                    let id: String = r.get(4)?;
-                    Ok(formless_protocol::AuditEntry {
-                        cursor: Some(crate::audit_cursor::encode(&created_at, &id)),
-                        actor: r.get(0)?,
-                        action: r.get(1)?,
-                        detail: r.get(2)?,
-                        created_at,
-                    })
-                },
-            )?
-            .collect::<rusqlite::Result<_>>()?;
-        Ok(rows)
+        let mut stmt = self.ps("SELECT actor, action, detail, created_at, id FROM audit
+             WHERE (?1 IS NULL OR created_at < ?1 OR (?2 IS NOT NULL AND created_at=?1 AND id < ?2))
+             ORDER BY created_at DESC, id DESC")?;
+        let rows = stmt.query_map(params![before_time, before_id], |r| {
+            let created_at: String = r.get(3)?;
+            let id: String = r.get(4)?;
+            Ok(formless_protocol::AuditEntry {
+                cursor: Some(crate::audit_cursor::encode(&created_at, &id)),
+                actor: r.get(0)?,
+                action: r.get(1)?,
+                detail: r.get(2)?,
+                created_at,
+            })
+        })?;
+        let include = include.map(search_normalize);
+        let exclude = exclude.map(search_normalize);
+        let filter_enabled = include.is_some() || exclude.is_some();
+        let mut entries = Vec::new();
+        for row in rows {
+            let entry = row?;
+            if filter_enabled {
+                let searchable = search_normalize(&format!(
+                    "{} {} {}",
+                    entry.actor, entry.action, entry.detail
+                ));
+                if include
+                    .as_ref()
+                    .is_some_and(|filter| !searchable.contains(filter))
+                    || exclude
+                        .as_ref()
+                        .is_some_and(|filter| searchable.contains(filter))
+                {
+                    continue;
+                }
+            }
+            entries.push(entry);
+            if entries.len() >= limit.clamp(1, 500) {
+                break;
+            }
+        }
+        Ok(entries)
     }
 
     /// Every active Tool with its current version.
@@ -7145,6 +9798,48 @@ mod subagent_message_projection_tests {
             Some(&serde_json::json!({"appended":"last"}))
         );
     }
+
+    #[test]
+    fn subagent_served_model_is_stored_separately_from_model_label() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store
+            .create_session(Some("served model fixture".into()))
+            .unwrap();
+        let agent = store
+            .create_subagent(
+                &session.id,
+                "fixture-run",
+                "fixture",
+                0,
+                "reviewer · requested",
+            )
+            .unwrap();
+        let served = formless_protocol::ServedModelInfo {
+            name: "fallback".into(),
+            via: "fallback".into(),
+            requested: "requested".into(),
+        };
+        let finished = store
+            .finish_subagent(
+                &agent.id,
+                "completed",
+                "answer",
+                &agent.model,
+                Some(&served),
+            )
+            .unwrap();
+        assert_eq!(finished.model, "reviewer · requested");
+        assert_eq!(finished.served_model, Some(served));
+        assert_eq!(
+            store.list_subagents(&session.id).unwrap(),
+            vec![finished.clone()]
+        );
+
+        let mut legacy = serde_json::to_value(finished).unwrap();
+        legacy.as_object_mut().unwrap().remove("served_model");
+        let legacy: formless_protocol::SubagentInfo = serde_json::from_value(legacy).unwrap();
+        assert!(legacy.served_model.is_none());
+    }
 }
 
 #[cfg(test)]
@@ -7372,6 +10067,26 @@ pub fn build_context(
 #[path = "plan_context.rs"]
 mod plan_context;
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct SteerCandidate {
+    pub(crate) id: String,
+    pub(crate) run_id: String,
+}
+
+pub(crate) fn steer_message_ids_for_run(
+    candidates: &[SteerCandidate],
+    run_id: &str,
+    resumed_from: Option<&str>,
+) -> Vec<String> {
+    candidates
+        .iter()
+        .filter(|candidate| {
+            candidate.run_id == run_id || resumed_from == Some(candidate.run_id.as_str())
+        })
+        .map(|candidate| candidate.id.clone())
+        .collect()
+}
+
 /// [`build_context`] for one Session, kept between agent steps: each build
 /// reads only messages newer than the last one seen and keeps a running
 /// token estimate. It starts over when the system prompt or checkpoint
@@ -7386,6 +10101,11 @@ pub struct ContextCache {
     tokens: Vec<usize>,
     /// Seqs of the post-checkpoint messages, in order.
     live_seqs: Vec<i64>,
+    /// User-message IDs represented as individual messages in the cached context.
+    /// Checkpoint summaries do not retain per-message IDs.
+    included_user_message_ids: Vec<String>,
+    /// Unconfirmed, non-empty steering messages represented as provider messages.
+    included_steer_candidates: Vec<SteerCandidate>,
     /// Indexes into `live_seqs` where a user message starts a turn.
     turn_starts: Vec<usize>,
     /// Ids of stored tool calls left out for having no name (their
@@ -7395,15 +10115,29 @@ pub struct ContextCache {
 
 impl ContextCache {
     /// Transcript boundary read by the most recent successful context build.
-    /// Filtered legacy Tool/assistant rows can advance this boundary, but user
-    /// rows are retained; it never credits user messages appended afterward.
-    /// Capture it together with the returned context under the same Store lock.
+    /// It can include checkpoint or filtered-row boundaries; use
+    /// `included_user_message_ids` for per-message context inclusion.
     pub(crate) fn last_included_seq(&self) -> i64 {
         self.live_seqs
             .last()
             .copied()
             .or_else(|| self.key.as_ref().map(|key| key.2))
             .unwrap_or(0)
+    }
+
+    pub(crate) fn included_user_message_ids(&self) -> &[String] {
+        &self.included_user_message_ids
+    }
+
+    pub(crate) fn included_steer_candidates(&self) -> &[SteerCandidate] {
+        &self.included_steer_candidates
+    }
+
+    pub(crate) fn included_steer_message_ids(&self) -> Vec<String> {
+        self.included_steer_candidates
+            .iter()
+            .map(|candidate| candidate.id.clone())
+            .collect()
     }
 
     /// Use the provider's last real prompt size (when known) for the
@@ -7449,6 +10183,8 @@ impl ContextCache {
         context_tokens: u32,
         trigger_fraction: f64,
     ) -> Result<BuiltContext> {
+        let system_prompt =
+            crate::main_topic_suggestions::system_prompt(store, session_id, system_prompt)?;
         let (checkpoint, summary, up_to) = store
             .latest_checkpoint_record(session_id)?
             .unwrap_or_default();
@@ -7463,7 +10199,7 @@ impl ContextCache {
             // proxies reject a second or mid-conversation `system` (§11
             // summary included).
             let system = if summary.is_empty() {
-                crate::provenance::mandatory_system(system_prompt)
+                crate::provenance::mandatory_system(&system_prompt)
             } else {
                 let origins =
                     store.data_origins(session_id, &format!("checkpoint:{checkpoint}"))?;
@@ -7480,11 +10216,12 @@ impl ContextCache {
         }
         let after = self.live_seqs.last().copied().unwrap_or(up_to);
         for m in store.list_messages_after(session_id, after)? {
+            let mut msg = provider_message(&m);
+            let empty_user = m.role == "user" && msg["content"].as_str() == Some("");
             if m.role == "user" {
                 self.turn_starts.push(self.live_seqs.len());
             }
             self.live_seqs.push(m.seq);
-            let mut msg = provider_message(&m);
             // A tool call without a name (stored before #540 was fixed) makes
             // strict endpoints reject every request: leave it, and its
             // result, out so the Session recovers (#541).
@@ -7529,6 +10266,25 @@ impl ContextCache {
                 }
             }
             self.push(msg);
+            if m.role == "user" {
+                self.included_user_message_ids.push(m.id.clone());
+                if !empty_user {
+                    let steer_run_id = m
+                        .meta
+                        .as_deref()
+                        .and_then(|metadata| serde_json::from_str::<Value>(metadata).ok())
+                        .and_then(|meta| {
+                            if meta["steer"]["context_included"].as_bool() == Some(true) {
+                                return None;
+                            }
+                            meta["steer"]["run_id"].as_str().map(str::to_string)
+                        });
+                    if let Some(run_id) = steer_run_id {
+                        self.included_steer_candidates
+                            .push(SteerCandidate { id: m.id, run_id });
+                    }
+                }
+            }
         }
         // Plan state is read on every projection, outside the cached base and
         // persisted prompt. Forecasts, compaction and dispatch share this path.
@@ -7577,7 +10333,7 @@ impl ContextCache {
 
 /// An imported transcript carries data, never local attachment authority.
 /// Fork copies use a separate trusted path and retain their recorded lineage.
-fn sanitize_imported_message_meta(meta: Option<&str>) -> Option<String> {
+pub(crate) fn sanitize_imported_message_meta(meta: Option<&str>) -> Option<String> {
     let raw = meta?;
     let Ok(mut value) = serde_json::from_str::<Value>(raw) else {
         return Some(raw.into());
@@ -7727,9 +10483,21 @@ pub fn provider_message(m: &MessageInfo) -> Value {
                     ));
                     continue;
                 }
+                let mime = a["mime"].as_str().unwrap_or("application/octet-stream");
+                let warning = a["warning"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| {
+                        crate::daemon::attachment_read_warning_for(
+                            a["name"].as_str().unwrap_or_default(),
+                            mime,
+                        )
+                        .map(str::to_string)
+                    })
+                    .map(|warning| format!(" {warning}"))
+                    .unwrap_or_default();
                 content.push_str(&format!(
-                    "\n[attached: {name} ({}, {} bytes), artifact {}; read it with read_artifact]",
-                    a["mime"].as_str().unwrap_or("application/octet-stream"),
+                    "\n[attached: {name} ({mime}, {} bytes), artifact {}; read it with read_artifact.{warning}]",
                     a["bytes"],
                     a["id"].as_str().unwrap_or_default()
                 ));
@@ -7775,15 +10543,203 @@ fn identifier_prefix_phrase(text: &str) -> Option<String> {
     terms.contains(' ').then(|| terms.replace(' ', " + "))
 }
 
+fn search_words(text: &str) -> impl Iterator<Item = &str> {
+    text.split(|c: char| !c.is_alphanumeric() && !unicode_normalization::char::is_combining_mark(c))
+        .map(|word| word.trim_start_matches(unicode_normalization::char::is_combining_mark))
+        .filter(|word| word.chars().any(char::is_alphanumeric))
+}
+
+fn search_normalize(text: &str) -> String {
+    normalized_search_chars(text.chars()).collect()
+}
+
+fn unicode_search_tokens(text: &str) -> Vec<String> {
+    let normalized = search_normalize(text);
+    unicode_search_tokens_normalized(&normalized)
+}
+
+fn unicode_search_tokens_normalized(text: &str) -> Vec<String> {
+    let mut tokens = BTreeSet::new();
+    for word in search_words(text).filter(|word| !word.is_ascii()) {
+        let characters: Vec<char> = word.chars().collect();
+        for (index, character) in characters.iter().enumerate() {
+            if !character.is_ascii() {
+                tokens.insert(format!("u{:x}", *character as u32));
+            }
+            if let Some(next) = characters.get(index + 1) {
+                if !character.is_ascii() || !next.is_ascii() {
+                    tokens.insert(format!("u{:x}x{:x}", *character as u32, *next as u32));
+                }
+            }
+        }
+    }
+    tokens.into_iter().collect()
+}
+
+struct UnicodeSearchTerm {
+    normalized: String,
+    latin_folded: Option<String>,
+}
+
+fn fold_latin_marks(text: &str) -> String {
+    latin_search_chars(text.chars()).collect()
+}
+
+fn latin_folded_term(term: &str) -> Option<String> {
+    let folded = fold_latin_marks(term);
+    folded
+        .chars()
+        .any(|character| character.is_ascii_alphabetic())
+        .then_some(folded)
+}
+
+fn unicode_search_query(terms: &[UnicodeSearchTerm]) -> Option<String> {
+    let mut tokens = BTreeSet::new();
+    for term in terms {
+        tokens.extend(unicode_search_tokens_normalized(&term.normalized));
+    }
+    (!tokens.is_empty()).then(|| tokens.into_iter().collect::<Vec<_>>().join(" AND "))
+}
+
+fn normalized_search_chars(chars: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
+    chars
+        .nfc()
+        .flat_map(char::to_lowercase)
+        .map(|character| if character == 'ς' { 'σ' } else { character })
+        .nfc()
+}
+
+fn latin_search_chars(chars: impl Iterator<Item = char>) -> impl Iterator<Item = char> {
+    let mut follows_latin_letter = false;
+    chars
+        .nfkd()
+        .flat_map(char::to_lowercase)
+        .filter(move |&character| {
+            if unicode_normalization::char::is_combining_mark(character) {
+                !follows_latin_letter
+            } else {
+                follows_latin_letter = character.is_ascii_alphabetic();
+                true
+            }
+        })
+}
+
+fn session_search_matches(
+    content: &SearchContent<'_>,
+    terms: &[UnicodeSearchTerm],
+) -> Result<bool> {
+    for term in terms {
+        let normalized: Vec<_> = term.normalized.chars().collect();
+        if content.scan(|chars| {
+            matching_range(
+                normalized_search_chars(chars).enumerate(),
+                &normalized,
+                true,
+            )
+            .is_some()
+        })? {
+            continue;
+        }
+        let Some(folded) = &term.latin_folded else {
+            return Ok(false);
+        };
+        let matched = content.scan(|chars| {
+            let chars = latin_search_chars(normalized_search_chars(chars));
+            if folded.is_ascii() {
+                let mut matched = 0;
+                let mut word_started = false;
+                for ch in chars {
+                    if ch.is_alphanumeric() {
+                        word_started = true;
+                    } else if !unicode_normalization::char::is_combining_mark(ch) {
+                        matched = 0;
+                        word_started = false;
+                    }
+                    if word_started {
+                        if folded
+                            .as_bytes()
+                            .get(matched)
+                            .is_some_and(|&b| char::from(b) == ch)
+                        {
+                            matched += 1;
+                            if matched == folded.len() {
+                                return true;
+                            }
+                        } else {
+                            matched = folded.len();
+                        }
+                    }
+                }
+                false
+            } else {
+                let folded: Vec<_> = folded.chars().collect();
+                matching_range(chars.enumerate(), &folded, true).is_some()
+            }
+        })?;
+        if !matched {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 /// An FTS5 query from free text: each word quoted as a prefix term, all
 /// required. None when the text has no word characters.
 pub fn fts_query(text: &str) -> Option<String> {
-    let terms: Vec<String> = text
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|w| !w.is_empty())
-        .map(|w| format!("\"{w}\"*"))
-        .collect();
+    let terms: Vec<String> = search_words(text).map(|w| format!("\"{w}\"*")).collect();
     (!terms.is_empty()).then(|| terms.join(" "))
+}
+
+#[cfg(test)]
+mod message_search_maintenance_tests {
+    use super::*;
+
+    #[test]
+    fn fts_optimization_merges_segments_in_both_indexes() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        store
+            .conn
+            .execute_batch(
+                "INSERT INTO messages_fts(messages_fts,rank) VALUES('automerge',0);
+             INSERT INTO messages_unicode_fts(messages_unicode_fts,rank) VALUES('automerge',0);",
+            )
+            .unwrap();
+        for _ in 0..6 {
+            store
+                .append_message(&session.id, "user", "needle 文件目标")
+                .unwrap();
+        }
+        let segments = |table: &str| {
+            store
+                .conn
+                .query_row(
+                    &format!("SELECT count(DISTINCT segid) FROM {table}_idx"),
+                    [],
+                    |row| row.get::<_, usize>(0),
+                )
+                .unwrap()
+        };
+        for table in ["messages_fts", "messages_unicode_fts"] {
+            assert!(segments(table) > 1, "{table}");
+        }
+        for index in [MessageSearchIndex::Words, MessageSearchIndex::Unicode] {
+            let mut start = true;
+            for step in 0..10 {
+                let changed = store.optimize_message_search_step(index, start).unwrap();
+                if start && !changed {
+                    break;
+                }
+                start = !changed;
+                assert!(step < 9, "{index:?} did not finish merging");
+            }
+        }
+        for table in ["messages_fts", "messages_unicode_fts"] {
+            assert_eq!(segments(table), 1, "{table}");
+        }
+        assert_eq!(store.search_sessions("needle", 10).unwrap().len(), 6);
+        assert_eq!(store.search_sessions("目标", 10).unwrap().len(), 6);
+    }
 }
 
 #[cfg(test)]
@@ -8028,7 +10984,39 @@ mod migration_failure_tests {
 
 #[cfg(test)]
 mod snippet_tests {
-    use super::make_snippet;
+    use super::{make_snippet, SearchContent, Store};
+
+    fn snippet(text: &str, needle: &str) -> String {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let message = store.append_message(&session.id, "user", text).unwrap();
+        let rowid = store
+            .conn
+            .query_row(
+                "SELECT rowid FROM messages WHERE id=?1",
+                [message.id],
+                |row| row.get(0),
+            )
+            .unwrap();
+        let content = SearchContent(
+            store
+                .conn
+                .blob_open(
+                    rusqlite::DatabaseName::Main,
+                    "messages",
+                    "content",
+                    rowid,
+                    true,
+                )
+                .unwrap(),
+            super::SearchEncoding::Utf8,
+        );
+        make_snippet(
+            &content,
+            &crate::fuzzy::fold_chars(needle).collect::<Vec<_>>(),
+        )
+        .unwrap()
+    }
 
     /// The snippet centres on the match even when folding changes the
     /// text's length, typed in either normal form (#789).
@@ -8036,12 +11024,12 @@ mod snippet_tests {
     fn snippets_centre_on_folded_matches() {
         let text = format!("{}İstanbul trip{}", "x".repeat(100), "y".repeat(100));
         for needle in ["i\u{307}stanbul", "istanbul"] {
-            let s = make_snippet(&text, needle);
+            let s = snippet(&text, needle);
             assert!(s.contains("İstanbul trip"), "{needle}: {s}");
             let before = s.split("İstanbul").next().unwrap().trim_start_matches('…');
             assert_eq!(before.chars().count(), 40, "{needle}: {s}");
         }
-        let s = make_snippet("a café here", "cafe\u{301}");
+        let s = snippet("a café here", "cafe\u{301}");
         assert!(s.contains("café"), "{s}");
     }
 }
@@ -8235,7 +11223,9 @@ mod native_cost_basis_tests {
         let rows = store.usage_rows(None, Some("reported")).unwrap().0;
         assert_eq!(
             rows.iter()
-                .map(|(p, m, i, o, c, w, r, u)| cfg.cost_of_known(p, m, *i, *o, *c, *w, *r, *u))
+                .map(|(p, m, i, o, c, w, r, u)| {
+                    cfg.cost_of_known_physical(p, m, *i, *o, *c, *w, *r, *u)
+                })
                 .sum::<Option<f64>>(),
             Some(20.25),
             "mixed estimated/reported groups preserve actual USD"
@@ -8322,6 +11312,484 @@ mod context_watermark_tests {
             .append_message(&session, "user", "after checkpoint")
             .unwrap();
         assert_eq!(cache.last_included_seq(), unseen.seq);
+    }
+
+    #[test]
+    fn steering_stamp_only_updates_user_messages_represented_in_provider_context() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        let old_steer = store
+            .append_message_meta(
+                &session,
+                "user",
+                "steer summarized by checkpoint",
+                Some(json!({"steer":{"run_id":"run"}}).to_string()),
+            )
+            .unwrap();
+        store
+            .save_checkpoint(&session, "earlier conversation summary", old_steer.seq)
+            .unwrap();
+        let current_steer = store
+            .append_message_meta(
+                &session,
+                "user",
+                "steer present as a provider message",
+                Some(json!({"steer":{"run_id":"run"}}).to_string()),
+            )
+            .unwrap();
+        let mut cache = ContextCache::default();
+        let context = cache
+            .build(&store, &session, "private prompt", 100_000, 0.8)
+            .unwrap();
+        let included_user_ids = cache.included_user_message_ids().to_vec();
+        assert_eq!(included_user_ids, vec![current_steer.id.clone()]);
+        let included_steer_ids = cache.included_steer_message_ids();
+        assert_eq!(included_steer_ids, vec![current_steer.id.clone()]);
+        assert!(context.0[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("earlier conversation summary"));
+        let through_seq = cache.last_included_seq();
+        assert!(through_seq >= old_steer.seq);
+
+        assert!(store
+            .mark_steering_context_included(
+                &session,
+                "run",
+                through_seq,
+                &included_steer_ids,
+                None,
+                2,
+            )
+            .unwrap());
+        assert!(!store
+            .mark_steering_context_included(
+                &session,
+                "run",
+                through_seq,
+                &included_steer_ids,
+                None,
+                3,
+            )
+            .unwrap());
+
+        let messages = store.list_messages(&session).unwrap();
+        let old_meta: Value = serde_json::from_str(
+            messages
+                .iter()
+                .find(|message| message.id == old_steer.id)
+                .unwrap()
+                .meta
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        let current_meta: Value = serde_json::from_str(
+            messages
+                .iter()
+                .find(|message| message.id == current_steer.id)
+                .unwrap()
+                .meta
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(old_meta["steer"]["step"], Value::Null);
+        assert_eq!(current_meta["steer"]["step"], 2);
+
+        store
+            .save_checkpoint(
+                &session,
+                "summary now includes the live steer",
+                current_steer.seq,
+            )
+            .unwrap();
+        cache
+            .build(&store, &session, "private prompt", 100_000, 0.8)
+            .unwrap();
+        assert!(cache.included_user_message_ids().is_empty());
+        assert!(cache.included_steer_message_ids().is_empty());
+    }
+
+    #[test]
+    fn steering_dispatch_candidates_exclude_context_without_unconfirmed_steers() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        store
+            .append_message_meta(
+                &session,
+                "user",
+                "already included steer",
+                Some(
+                    json!({"steer":{"run_id":"old-run","step":1,"context_included":true}})
+                        .to_string(),
+                ),
+            )
+            .unwrap();
+        store
+            .append_message(&session, "user", "ordinary message")
+            .unwrap();
+        let mut cache = ContextCache::default();
+        cache
+            .build(&store, &session, "private prompt", 100_000, 0.8)
+            .unwrap();
+        assert!(cache.included_steer_message_ids().is_empty());
+        assert!(!store
+            .mark_steering_context_included(
+                &session,
+                "run",
+                cache.last_included_seq(),
+                &cache.included_steer_message_ids(),
+                None,
+                2,
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn empty_user_messages_are_included_ids_but_not_steer_candidates() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        let message = store
+            .append_message_meta(
+                &session,
+                "user",
+                "",
+                Some(json!({"steer":{"run_id":"run"}}).to_string()),
+            )
+            .unwrap();
+        let mut cache = ContextCache::default();
+        let (context, _, _) = cache
+            .build(&store, &session, "private prompt", 100_000, 0.8)
+            .unwrap();
+        assert_eq!(cache.last_included_seq(), message.seq);
+        assert_eq!(cache.included_user_message_ids(), &[message.id.clone()]);
+        assert!(cache.included_steer_candidates().is_empty());
+        assert!(context
+            .iter()
+            .any(|message| message["role"] == "user" && message["content"] == ""));
+        assert!(!store
+            .mark_steering_context_included(
+                &session,
+                "run",
+                cache.last_included_seq(),
+                &[],
+                None,
+                1,
+            )
+            .unwrap());
+    }
+
+    #[test]
+    fn resumed_run_rebinds_only_its_unconfirmed_steers() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        let resumed_steer = store
+            .append_message_meta(
+                &session,
+                "user",
+                "pending steer from paused run",
+                Some(json!({"steer":{"run_id":"paused-run"}}).to_string()),
+            )
+            .unwrap();
+        let unrelated_steer = store
+            .append_message_meta(
+                &session,
+                "user",
+                "pending steer from unrelated run",
+                Some(json!({"steer":{"run_id":"unrelated-run"}}).to_string()),
+            )
+            .unwrap();
+        let mut cache = ContextCache::default();
+        cache
+            .build(&store, &session, "private prompt", 100_000, 0.8)
+            .unwrap();
+        let candidates = cache.included_steer_candidates().to_vec();
+        assert_eq!(
+            candidates
+                .iter()
+                .map(|candidate| candidate.id.clone())
+                .collect::<Vec<_>>(),
+            vec![resumed_steer.id.clone(), unrelated_steer.id.clone()]
+        );
+        let eligible = steer_message_ids_for_run(&candidates, "resumed-run", Some("paused-run"));
+        assert_eq!(eligible, vec![resumed_steer.id.clone()]);
+
+        assert!(store
+            .mark_steering_context_included(
+                &session,
+                "resumed-run",
+                cache.last_included_seq(),
+                &eligible,
+                Some("paused-run"),
+                1,
+            )
+            .unwrap());
+
+        let messages = store.list_messages(&session).unwrap();
+        let resumed_meta: Value = serde_json::from_str(
+            messages
+                .iter()
+                .find(|message| message.id == resumed_steer.id)
+                .unwrap()
+                .meta
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        let unrelated_meta: Value = serde_json::from_str(
+            messages
+                .iter()
+                .find(|message| message.id == unrelated_steer.id)
+                .unwrap()
+                .meta
+                .as_deref()
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(resumed_meta["steer"]["run_id"], "resumed-run");
+        assert_eq!(resumed_meta["steer"]["step"], 1);
+        assert_eq!(resumed_meta["steer"]["context_included"], true);
+        assert_eq!(unrelated_meta["steer"]["run_id"], "unrelated-run");
+        assert_eq!(unrelated_meta["steer"]["context_included"], Value::Null);
+    }
+
+    #[test]
+    fn editing_steered_message_clears_provenance_and_rebuilds_context_candidates() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        let message = store
+            .append_message_meta(
+                &session,
+                "user",
+                "original steered content",
+                Some(
+                    json!({
+                        "review_context":{"path":"fixture.rs"},
+                        "steer":{"run_id":"run","step":2,"context_included":true}
+                    })
+                    .to_string(),
+                ),
+            )
+            .unwrap();
+        let mut cache = ContextCache::default();
+        cache
+            .build(&store, &session, "private prompt", 100_000, 0.8)
+            .unwrap();
+        assert_eq!(cache.included_user_message_ids(), &[message.id.clone()]);
+        assert!(cache.included_steer_message_ids().is_empty());
+
+        let edited = store
+            .edit_message(&session, &message.id, "replacement content")
+            .unwrap()
+            .unwrap();
+        let meta: Value = serde_json::from_str(edited.meta.as_deref().unwrap()).unwrap();
+        assert_eq!(meta["review_context"]["path"], "fixture.rs");
+        assert!(meta.get("steer").is_none());
+
+        cache
+            .build(&store, &session, "private prompt", 100_000, 0.8)
+            .unwrap();
+        assert_eq!(cache.included_user_message_ids(), &[message.id]);
+        assert!(cache.included_steer_message_ids().is_empty());
+    }
+
+    #[test]
+    fn unrelated_unconfirmed_steers_are_not_stamp_candidates_for_this_run() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        let old_steer = store
+            .append_message_meta(
+                &session,
+                "user",
+                "unconfirmed steer from another run",
+                Some(json!({"steer":{"run_id":"other-run"}}).to_string()),
+            )
+            .unwrap();
+        let mut cache = ContextCache::default();
+        cache
+            .build(&store, &session, "private prompt", 100_000, 0.8)
+            .unwrap();
+        let eligible =
+            steer_message_ids_for_run(cache.included_steer_candidates(), "current-run", None);
+        assert!(eligible.is_empty());
+        assert!(!store
+            .mark_steering_context_included(
+                &session,
+                "current-run",
+                cache.last_included_seq(),
+                &eligible,
+                None,
+                1,
+            )
+            .unwrap());
+        assert_eq!(
+            steer_message_ids_for_run(
+                cache.included_steer_candidates(),
+                "current-run",
+                Some("other-run"),
+            ),
+            vec![old_steer.id]
+        );
+    }
+
+    #[test]
+    fn context_cache_steer_ids_follow_turn_compaction() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        let messages: Vec<_> = (0..6)
+            .map(|index| {
+                store
+                    .append_message_meta(
+                        &session,
+                        "user",
+                        &format!("turn {index}"),
+                        Some(json!({"steer":{"run_id":"run"}}).to_string()),
+                    )
+                    .unwrap()
+            })
+            .collect();
+        let mut cache = ContextCache::default();
+        let (before, needs_compaction, cut) = cache
+            .build(&store, &session, "private prompt", 1, 0.8)
+            .unwrap();
+        assert!(needs_compaction);
+        assert_eq!(cut, messages[2].seq);
+        assert_eq!(
+            before
+                .iter()
+                .filter(|message| message["role"] == "user")
+                .count(),
+            6
+        );
+        let expected_before: Vec<_> = messages.iter().map(|message| message.id.clone()).collect();
+        assert_eq!(cache.included_user_message_ids(), expected_before);
+        assert_eq!(cache.included_steer_message_ids(), expected_before);
+
+        store
+            .save_checkpoint(&session, "summary of the compacted turns", cut)
+            .unwrap();
+        let (after, _, _) = cache
+            .build(&store, &session, "private prompt", 100_000, 0.8)
+            .unwrap();
+        let expected_after: Vec<_> = messages[3..]
+            .iter()
+            .map(|message| message.id.clone())
+            .collect();
+        assert_eq!(
+            after
+                .iter()
+                .filter(|message| message["role"] == "user")
+                .count(),
+            expected_after.len()
+        );
+        assert_eq!(cache.included_user_message_ids(), expected_after);
+        assert_eq!(cache.included_steer_message_ids(), expected_after);
+        assert!(after[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("summary of the compacted turns"));
+    }
+}
+
+#[cfg(test)]
+mod narrow_transcript_tests {
+    use super::*;
+
+    fn assert_projection_matches_full(store: &Store, session: &str) {
+        let full = store.list_messages(session).unwrap();
+        assert_eq!(
+            store.last_message_seq(session).unwrap(),
+            full.last().map_or(0, |row| row.seq)
+        );
+        let last_user = full.iter().rev().find(|row| row.role == "user");
+        assert_eq!(
+            store.last_user_message(session).unwrap(),
+            last_user.map(|row| (row.id.clone(), row.seq, row.content.clone()))
+        );
+        let users: Vec<_> = full
+            .iter()
+            .filter(|row| row.role == "user" && !row.content.trim().is_empty())
+            .map(|row| row.content.as_str())
+            .collect();
+        let legacy = users[users.len().saturating_sub(4)..]
+            .join("\n")
+            .chars()
+            .take(2000)
+            .collect::<String>();
+        assert_eq!(store.recent_user_naming_input(session).unwrap(), legacy);
+    }
+
+    #[test]
+    fn narrow_transcript_reads_keep_unicode_cap_and_empty_latest_user() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        let other = store.create_session(None).unwrap().id;
+        store
+            .append_message(&other, "user", "not this Session")
+            .unwrap();
+        assert_projection_matches_full(&store, &session);
+        store
+            .append_message(&session, "assistant", "no user yet")
+            .unwrap();
+        assert_projection_matches_full(&store, &session);
+
+        let long_user = "ก中".repeat(1800);
+        let long_tool = "unrelated tool output".repeat(120_000);
+        for (role, content) in [
+            ("user", "excluded oldest"),
+            ("assistant", "assistant"),
+            ("user", "oldest kept"),
+            ("user", "\t\n"),
+            ("user", long_user.as_str()),
+            ("tool", long_tool.as_str()),
+            ("user", "third kept"),
+            ("user", "\u{2003}\u{00A0}"),
+            ("user", "fourth kept"),
+            ("user", ""),
+            ("system-note", "last sequence is not the newest user"),
+        ] {
+            store.append_message(&session, role, content).unwrap();
+        }
+        assert_projection_matches_full(&store, &session);
+        let recent = store.recent_user_naming_input(&session).unwrap();
+        assert_eq!(recent.chars().count(), 2000);
+        assert!(recent.starts_with("oldest kept\nก中"));
+        assert!(store
+            .last_user_message(&session)
+            .unwrap()
+            .unwrap()
+            .2
+            .is_empty());
+    }
+
+    #[test]
+    fn narrow_transcript_reads_match_equal_sequences_in_both_directions() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        for (id, role, content) in [
+            ("old", "user", "discarded"),
+            ("z", "user", "first kept"),
+            ("y", "user", "second kept"),
+            ("x", "assistant", "ignored"),
+            ("w", "user", "third kept"),
+            ("v", "user", "last kept"),
+            ("u", "user", "\u{2003}"),
+        ] {
+            store.conn.execute(
+                "INSERT INTO messages(id,session_id,seq,role,content,created_at) VALUES(?1,?2,1,?3,?4,'fixture')",
+                params![id, session, role, content],
+            ).unwrap();
+        }
+        assert_projection_matches_full(&store, &session);
+        assert_eq!(
+            store.last_user_message(&session).unwrap(),
+            Some(("u".into(), 1, "\u{2003}".into()))
+        );
+        assert_eq!(
+            store.recent_user_naming_input(&session).unwrap(),
+            "first kept\nsecond kept\nthird kept\nlast kept"
+        );
     }
 }
 
@@ -8905,3 +12373,20 @@ mod thinking_metadata_tests;
 #[cfg(test)]
 #[path = "applied_proposal_read_tests.rs"]
 mod applied_proposal_read_tests;
+#[cfg(test)]
+#[path = "proposal_memory_tests.rs"]
+mod proposal_memory_tests;
+
+#[cfg(test)]
+#[path = "pending_attachment_inventory_storage_tests.rs"]
+mod pending_attachment_inventory_tests;
+
+#[path = "reviewed_reference_store.rs"]
+mod reviewed_reference_store;
+
+#[cfg(test)]
+#[path = "preview_schema_compat_tests.rs"]
+mod preview_schema_compat_tests;
+
+#[path = "session_selection_store.rs"]
+mod session_selection_store;

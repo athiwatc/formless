@@ -1,50 +1,60 @@
-# Self-hosted CI
+# CI runners
 
-Linux and macOS jobs now require `self-hosted` plus OS and architecture labels.
-Using only `self-hosted` would let Linux container jobs land on a Mac, or package
-an ARM binary as an Intel release. GitHub assigns these default labels when a
-runner is registered normally:
+Regular CI, documentation checks, optional desktop CI and the manual cold
+release baseline use standard GitHub-hosted runners. Regular CI retains the
+Linux x64 and Apple Silicon matrix and its same-repository PR policy. Documentation
+checks remain restricted to main, and the cold baseline remains manual on main.
 
-| Jobs | Required labels | Prerequisites |
-| --- | --- | --- |
-| Documentation | `self-hosted`, `macOS`, `ARM64` | Git, Bash, curl, tar, shasum; native pinned lychee downloaded into job temp |
-| Linux packages/install checks, Docker, publication | `self-hosted`, `Linux`, `X64` | Git, Bash, Docker, Python 3; normal action/toolchain dependencies |
-| Native Apple Silicon release/baseline | `self-hosted`, `macOS`, `ARM64` | Git, Bash, Rust toolchain prerequisites, Xcode command-line tools; PowerShell for cold-baseline instrumentation |
-| Native Intel Mac release/baseline | `self-hosted`, `macOS`, `X64` | Same Mac prerequisites |
+| Workflow | Runner labels |
+| --- | --- |
+| CI | `ubuntu-24.04`, `macos-15` |
+| docs | `macos-15` |
+| Desktop | `ubuntu-latest`, `macos-latest`, `windows-latest` |
+| release-baseline | `ubuntu-24.04`, `macos-15`, `macos-15-intel`, `windows-latest` |
 
-On 2026-11-13, the GitHub runner settings UI showed one idle runner:
-`Athiwats-MacBook-Pro`, labelled `self-hosted`, `macOS`, `ARM64`. Documentation
-checks use this observed platform. No Linux/X64 or Intel Mac runner was listed;
-those release/baseline jobs still require their correct platforms and will queue
-until matching runners are available. Do not relabel a Mac as Linux to unblock them.
-Jobs queue if a matching runner is absent. Verify labels, free disk space and
-Docker availability before dispatching a release or baseline. A registered
-self-hosted runner is not automatically an isolated or disposable machine.
+In the release workflow, the Linux x64 CLI build and native package install
+tests run in containers on GitHub-hosted `ubuntu-24.04`. The Linux ARM64 CLI
+build runs on `ubuntu-24.04-arm`, and the Windows CLI build and preview desktop
+packaging jobs also use hosted runners. The preview release publishing job
+runs on `ubuntu-24.04`.
 
-The standalone Windows workflow is removed. Windows release artifacts and the
-manual Windows baseline remain on GitHub-hosted Windows runners, because release
-packaging still requires the Windows archive for winget. Local Windows testing
-remains part of PR verification; removing that workflow does not prove portability.
+The release preflight and the version-tag Docker build, release publishing,
+Docker publishing, and channel summary jobs still use self-hosted Linux x64.
+Main-branch preview CLI builds (including manual dispatches on main) use
+GitHub-hosted `macos-15` (ARM64) and `macos-15-intel` (Intel) runners. Version-tag
+CLI builds retain self-hosted Apple Silicon and Intel Macs. A version-tag
+release can queue if a required self-hosted runner is offline. Do not use a
+personal self-hosted runner for untrusted contributions to this public repository.
+
+## Linux relay browser checks
+
+The Linux CI browser step installs Playwright and its Chromium build in the job's
+temporary directory. The PDF fixtures use Poppler to render pages and extract
+text. The runner environment needs both `pdftoppm` and `pdftotext` on the job's
+`PATH`, with runtime libraries compatible with that environment. On Debian and
+Ubuntu, both commands are provided by `poppler-utils`.
+
+Run this check from the Linux runner environment and account that CI uses.
+
+```sh
+command -v pdftoppm && command -v pdftotext && pdftoppm -v && pdftotext -v
+```
+
+The CI dependency step installs `poppler-utils` when the tools are missing.
+Playwright installs Chromium and its required Linux system libraries.
 
 ## Trust boundary
 
-No automatic `pull_request` or `pull_request_target` event runs on self-hosted
-machines. Documentation checks run on reviewed `main` pushes, weekly schedules,
-and manual `main` dispatches only. The release baseline is manual on `main`;
-release builds accept version tags and manual `main` dispatches. Existing release
-publication remains tag-only. Review all source and workflow changes before
-merging or creating a release tag. Repository write access must be trusted.
-
-Do not dispatch unreviewed PR code on persistent runners. Use local isolated
-checks for PRs; use disposable, restricted runners if automatic untrusted PR
-coverage is needed later. Runner groups, network restrictions, branch protection,
-and host permissions are not changed by this migration. `main` had no required
-status checks at inspection time; no existing protection was removed.
+No current PR workflow intentionally targets self-hosted runners. Do not
+approve unreviewed changes to workflows that could target a persistent runner.
+Release builds accept version tags, pushes to main, and manual main dispatches.
+Main builds publish previews; stable distribution remains tag-only. Review
+source and workflow changes before merging or tagging.
+Runner registrations, branch protection, and host permissions are not changed.
 
 ## Pipeline behavior
 
-- Documentation cancels superseded runs; release publication is not canceled
-  halfway through a run.
+- Release publication is not canceled halfway through a run.
 - Build/test jobs have read-only repository tokens and checkout does not persist
   credentials. Docker client configuration is job-local; Homebrew tap access
   uses a temporary askpass helper, never a token-bearing remote URL. Only Docker
@@ -61,7 +71,6 @@ status checks at inspection time; no existing protection was removed.
 - Timeout limits remain provisional until real successful cold-run timings are
   collected; YAML/static checks are not a substitute for first-run evidence.
 
-The first live validation should be a documentation main run, followed by manual
-release-baseline families on their matching platforms. Do not publish a release
-to test the migration. Verify job logs, source SHA and uploaded artifacts before
-claiming the self-hosted migration is operational.
+Validate hosted runs using job logs and the exact source SHA. A baseline run is
+not required for a routine code change. Do not publish a release to test runner
+routing.

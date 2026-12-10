@@ -127,6 +127,20 @@ fn lock_paths(paths: &Paths, launcher: bool) -> Result<Vec<PathBuf>> {
     Ok(names)
 }
 
+fn skill_install_lock_paths(paths: &Paths, name: &str) -> Result<Vec<PathBuf>> {
+    let dir = directory(true)?;
+    let roots = [configured_identity(paths)?, canonical_identity(paths)?];
+    let mut names: Vec<_> = roots
+        .iter()
+        .map(|root| {
+            identity_lock_path(&dir, &root.join("skills").join(name), false).with_extension("skill")
+        })
+        .collect();
+    names.sort();
+    names.dedup();
+    Ok(names)
+}
+
 fn open_lock(path: &Path, create: bool) -> Result<Option<File>> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if !meta.is_file() || meta.file_type().is_symlink() => {
@@ -293,6 +307,64 @@ impl MaintenanceGate {
             roots,
         })
     }
+
+    pub fn freeze_pair(self, other: Self) -> Result<MaintenanceGuard> {
+        let Self {
+            paths: first_paths,
+            shared: first_shared,
+            launch: first_launch,
+            roots: first_roots,
+        } = self;
+        let Self {
+            paths: second_paths,
+            shared: second_shared,
+            launch: second_launch,
+            roots: second_roots,
+        } = other;
+        drop(first_shared);
+        drop(second_shared);
+        if root_identities(&first_paths)? != first_roots
+            || root_identities(&second_paths)? != second_roots
+        {
+            anyhow::bail!("profile namespace changed during preparation; maintenance was refused");
+        }
+
+        let mut roots = first_roots.clone();
+        roots.extend(second_roots.iter().cloned());
+        roots.sort();
+        roots.dedup();
+        let exclusive = try_plan(hierarchy_roots(&roots, true)?)?.ok_or_else(|| {
+            anyhow!(
+                "profile family is in use; close TUIs and stop named profiles before maintenance"
+            )
+        })?;
+
+        let mut owner_plan = lock_paths(&first_paths, false)?
+            .into_iter()
+            .chain(lock_paths(&second_paths, false)?)
+            .map(|path| (path, LockMode::Exclusive))
+            .collect::<Vec<_>>();
+        owner_plan.sort_by(|left, right| left.0.cmp(&right.0));
+        owner_plan.dedup_by(|left, right| left.0 == right.0);
+        let owner = try_plan(owner_plan)?
+            .ok_or_else(|| anyhow!("a profile is still owned; profile maintenance was refused"))?;
+        if root_identities(&first_paths)? != first_roots
+            || root_identities(&second_paths)? != second_roots
+        {
+            anyhow::bail!("profile namespace changed while freezing; maintenance was refused");
+        }
+
+        let mut launch_files = first_launch._files;
+        launch_files.extend(second_launch._files);
+        Ok(MaintenanceGuard {
+            _owner: owner,
+            _exclusive: exclusive,
+            _launch: ProfileLock {
+                _files: launch_files,
+            },
+            roots,
+        })
+    }
 }
 
 impl MaintenanceGuard {
@@ -306,6 +378,34 @@ impl MaintenanceGuard {
 }
 
 impl ProfileLock {
+    /// Serialize installers for one Skill across processes.
+    pub(crate) fn skill_install(paths: &Paths, name: &str) -> Result<Self> {
+        let mut files = Vec::new();
+        for path in skill_install_lock_paths(paths, name)? {
+            let file = open_lock(&path, true)?.expect("create opens a lock file");
+            file.lock()
+                .with_context(|| format!("claim Skill installation lock {}", path.display()))?;
+            files.push(file);
+        }
+        Ok(Self { _files: files })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn try_skill_install(paths: &Paths, name: &str) -> Result<Option<Self>> {
+        let mut files = Vec::new();
+        for path in skill_install_lock_paths(paths, name)? {
+            let file = open_lock(&path, true)?.expect("create opens a lock file");
+            match file.try_lock() {
+                Ok(()) => files.push(file),
+                Err(TryLockError::WouldBlock) => return Ok(None),
+                Err(TryLockError::Error(error)) => {
+                    return Err(error).context("claim Skill installation lock")
+                }
+            }
+        }
+        Ok(Some(Self { _files: files }))
+    }
+
     pub fn try_owner(paths: &Paths) -> Result<Option<Self>> {
         Self::try_kind(paths, false)
     }
@@ -365,6 +465,29 @@ impl ProfileLock {
             launch,
             roots,
         })
+    }
+
+    pub fn maintenance_pair(
+        first: &Paths,
+        second: &Paths,
+        timeout: Duration,
+    ) -> Result<(MaintenanceGate, MaintenanceGate)> {
+        let first_roots = root_identities(first)?;
+        let second_roots = root_identities(second)?;
+        anyhow::ensure!(
+            first_roots != second_roots,
+            "profiles share the same configured namespace"
+        );
+        if first_roots < second_roots {
+            Ok((
+                Self::maintenance(first, timeout)?,
+                Self::maintenance(second, timeout)?,
+            ))
+        } else {
+            let second_gate = Self::maintenance(second, timeout)?;
+            let first_gate = Self::maintenance(first, timeout)?;
+            Ok((first_gate, second_gate))
+        }
     }
 
     pub fn owner(paths: &Paths) -> Result<Self> {

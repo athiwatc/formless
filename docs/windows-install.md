@@ -6,7 +6,7 @@ live download or a native Windows acceptance run. It defines a Windows x64
 sibling `.zip.sha256`. Choose an actually available matching ZIP and checksum
 from [Releases](https://github.com/athiwatc/formless/releases). Do not infer
 that an asset exists from its expected name. Other architectures need a
-matching supported release or the [source-build route](../README.md#32-install).
+matching supported release or the [source-build route](usage.md#install).
 
 The ZIP contains a nested directory with the same base name, containing
 `formless.exe`, `README.md`, `SPEC.md` and `LICENSE`. The checksum file contains
@@ -98,11 +98,16 @@ No administrator or machine-wide PATH change is needed.
 
 ## Manual updates
 
+WinGet-installed binaries get the `winget upgrade` command, and Cargo
+installations get the Cargo upgrade command. Build outputs are directed to
+update their source checkout and rebuild with `cargo run`. Manual ZIP
+installations are directed to the verified ZIP procedure below.
+
 `formless update check` reports releases; it does not replace the installed
 binary. For a manual update, choose a newer actually available matching release
 and repeat checksum verification and extraction into a new directory. Close
 clients and stop the relevant running daemon instances before replacing the
-installed executable or switching the selected PATH entry. See the existing [daemon controls](../README.md#36-daemon-diagnostics-and-reset).
+installed executable or switching the selected PATH entry. See the existing [daemon controls](usage.md#daemon-diagnostics-and-reset).
 Use the same `--profile NAME` when managing an instance belonging to a named profile.
 
 If PATH points to a version-specific directory, replace only that old entry
@@ -110,6 +115,10 @@ with the newly verified executable directory, preserving other entries. Open
 a fresh terminal and verify its resolved path and version. Do not overwrite
 configuration/data as part of replacing the binary. Winget publication is
 separate; templates alone do not establish that `winget install` is available.
+
+If Windows rejects a long profile data directory, `formless doctor` reports
+the path length alongside the directory or database error. A shorter
+`FORMLESS_DATA_DIR` can avoid the Windows path limit.
 
 PowerShell reference: [Get-FileHash](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.utility/get-filehash),
 [Expand-Archive](https://learn.microsoft.com/en-us/powershell/module/microsoft.powershell.archive/expand-archive),

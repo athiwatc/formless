@@ -15,8 +15,10 @@ import sys
 import threading
 from playwright.sync_api import sync_playwright
 
+from browser_fixture import artifact_dir, chromium_executable
+
 ROOT = pathlib.Path(__file__).resolve().parent
-OUT = pathlib.Path(sys.argv[1] if len(sys.argv) > 1 else '/tmp/formless-817-browser')
+OUT = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else artifact_dir('/tmp/formless-817-browser')
 OUT.mkdir(parents=True, exist_ok=True)
 PASSES = 0
 
@@ -59,7 +61,7 @@ def expose_script(route):
     exposure = '''
     window.__focus817 = {
       S,h,openArtifact,openModelPicker,openSwitcher,showHelp,showRunFiles,modal,
-      ask,closeAsk,renderApproval,sessionMenu,messageMenu,closePopover,toast,onEvent,
+      ask,closeAsk,showHarnessStatus,renderApproval,sessionMenu,messageMenu,closePopover,toast,onEvent,
       renderHistory,renderSessions,renderChrome,setView,
       openDialog,closeDialog,activeDialog,focusReturn,
       calls:[], deferredArtifact:false, deferredModels:false,
@@ -71,6 +73,12 @@ def expose_script(route):
     const reply817 = async (req) => {
       fixture817.calls.push(req.type);
       if(req.type==='get_artifact') {
+        if (fixture817.pagedArtifact) {
+          fixture817.pagedArtifact.offsets.push(req.offset);
+          const chunks = {0: ['Preview ', 8], 8: ['ไทย ', 12], 12: ['end', 15]};
+          const [text, end] = chunks[req.offset];
+          return {text, end, total_chars:15, bytes:21};
+        }
         const value={text:'Local artifact output',end:21,total_chars:21,bytes:21};
         if(fixture817.deferredArtifact) return new Promise(resolve=>fixture817.finishArtifact=()=>resolve(value));
         return value;
@@ -86,6 +94,8 @@ def expose_script(route):
       }
       if(req.type==='run_files') return {run_id:'fixture-run',files:[{path:'example.txt',status:'unchanged',revertible:false}],untracked_writes_possible:false};
       if(req.type==='list_tools'||req.type==='list_modules') return [];
+      if(req.type==='list_harnesses') return ['claude','codex','pi','opencode','antigravity','acp','muse'].map(kind=>({
+        kind,installed:true,signed_in:null,detail:'Long harness probe detail. '.repeat(12)}));
       return null;
     };
     act = reply817;
@@ -204,7 +214,10 @@ def feedback_checks(page, cdp):
     keyboard_action=page.get_by_role('button',name='Keyboard feedback action',exact=True)
     check(keyboard_action.evaluate('(e)=>{const r=e.getBoundingClientRect();return e.contains(document.elementFromPoint(r.x+r.width/2,r.y+r.height/2));}'),'feedback remains above nested dialog')
     page.locator('.backdrop[aria-label="Nested feedback fixture"] button').last.focus();page.keyboard.press('Tab')
-    check(keyboard_action.evaluate('(e)=>document.activeElement===e'),'Tab from nested modal reaches feedback action')
+    dismissal=page.locator('#toasts .toast.err button[aria-label="Dismiss notification"]')
+    check(dismissal.evaluate('(e)=>document.activeElement===e'),'Tab from nested modal reaches persistent toast dismissal')
+    page.keyboard.press('Tab')
+    check(keyboard_action.evaluate('(e)=>document.activeElement===e'),'Tab from toast dismissal reaches feedback action')
     page.keyboard.press('Enter');check(page.evaluate('__focus817.feedbackActions')==2,'feedback action supports keyboard activation')
     check(page.evaluate('__focus817.calls.length')==0,'feedback fixtures never dispatch approval or Tool requests')
     page.evaluate("""()=>{const d=__focus817;d.closeDialog(d.activeDialog().node);d.S.approvals=[];d.renderApproval();document.querySelector('#toasts').replaceChildren();}""")
@@ -235,12 +248,37 @@ def click_away_checks(page):
     page.evaluate("""()=>{const d=__focus817;d.S.running.delete(d.S.current);d.S.streaming='';d.S.view='tools';d.renderChrome();d.renderHistory();document.querySelector('#focus-click-away').remove();document.querySelector('#toasts').replaceChildren();}""")
 
 
+def artifact_download_checks(page):
+    page.evaluate('''() => {
+      const fixture = __focus817.pagedArtifact = {offsets: [], connectedClicks: 0};
+      document.body.addEventListener('click', event => {
+        if (event.target.matches('a[download="artifact-00000000.txt"]') && event.target.isConnected)
+          fixture.connectedClicks++;
+      });
+    }''')
+    invoke(page, "__focus817.openArtifact('00000000-0000-0000-0000-000000000000')")
+    viewer = page.get_by_role('dialog', name='Full output')
+    with page.expect_download() as saved:
+        viewer.get_by_role('button', name='Download').click()
+    check(saved.value.suggested_filename == 'artifact-00000000.txt', 'artifact has its expected download filename')
+    check(saved.value.path().read_text(encoding='utf-8') == 'Preview ไทย end', 'artifact download contains all pages')
+    check(page.evaluate('__focus817.pagedArtifact.connectedClicks') == 1, 'artifact download clicks an attached link')
+    check(viewer.locator('pre').text_content() == 'Preview ', 'downloading leaves the artifact preview unchanged')
+    check(viewer.get_by_text('8 of 15 characters').is_visible(), 'downloading leaves the preview count unchanged')
+    viewer.get_by_role('button', name='Load more').click()
+    viewer.get_by_text('12 of 15 characters').wait_for(state='visible')
+    check(viewer.locator('pre').text_content() == 'Preview ไทย ', 'Load more resumes from the displayed preview')
+    check(page.evaluate('__focus817.pagedArtifact.offsets') == [0, 8, 12, 8], 'download and preview request their own offsets')
+    close_and_return(page,'.backdrop:has(.viewer)','#fixture-tools-open','downloaded artifact viewer')
+    page.evaluate('__focus817.pagedArtifact=null')
+
+
 def run():
     server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(QuietHandler, directory=str(ROOT / 'web')))
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         with sync_playwright() as p:
-            browser = p.chromium.launch(executable_path='/usr/bin/chromium', headless=True, args=['--no-sandbox'])
+            browser = p.chromium.launch(executable_path=chromium_executable(p), headless=True, args=['--no-sandbox'])
             context = browser.new_context(viewport={'width':1280,'height':900}, reduced_motion='reduce')
             context.route('**/app.js', expose_script)
             page = context.new_page()
@@ -290,6 +328,24 @@ def run():
                 check(not page.evaluate('!!__focus817.activeDialog()'), label + ' safe backdrop closes on repeated open')
                 check(page.locator('#fixture-tools-open').evaluate('(e)=>e===document.activeElement'), label + ' backdrop restores trigger')
 
+            # Read-only status lists open at their heading, even when long enough
+            # to scroll. Reopening must not retain the previous footer position.
+            for viewport in ({'width':1280,'height':900}, {'width':390,'height':640}):
+                page.set_viewport_size(viewport)
+                for opening in range(2):
+                    invoke(page, '__focus817.showHarnessStatus()')
+                    page.wait_for_selector('#ask-backdrop:not(.hidden)')
+                    check(page.locator('#ask-title').evaluate('(e)=>e===document.activeElement'), 'harness status initially focuses heading')
+                    check(page.locator('#ask-form').evaluate('(e)=>e.scrollTop===0'), 'harness status starts scrolled to top')
+                    check(page.locator('#ask-form').evaluate('''e=>{const bounds=e.getBoundingClientRect();
+                      const title=document.querySelector('#ask-title').getBoundingClientRect();
+                      const guidance=document.querySelector('#ask-text').getBoundingClientRect();
+                      return title.top>=bounds.top && guidance.bottom<=bounds.bottom;}'''), 'harness heading and substitution guidance visible on open')
+                    focus_cycle(page, '#ask-backdrop:not(.hidden)', 'tall harness status')
+                    page.locator('#ask-form').evaluate('(e)=>e.scrollTop=e.scrollHeight')
+                    close_and_return(page, '#ask-backdrop:not(.hidden)', '#fixture-tools-open', 'tall harness status')
+            page.set_viewport_size({'width':1280,'height':900})
+
             # A deferred viewer must remember its original invoking control before
             # awaiting content, rather than whoever gains focus during the await.
             page.evaluate('__focus817.deferredArtifact=true')
@@ -300,6 +356,8 @@ def run():
             page.evaluate('__focus817.finishArtifact();__focus817.deferredArtifact=false')
             page.wait_for_selector('.viewer')
             close_and_return(page,'.backdrop:has(.viewer)','#fixture-tools-open','deferred viewer')
+
+            artifact_download_checks(page)
 
             # A picker closed while list_models is pending must stay closed when
             # the reply eventually arrives, without stealing the restored focus.
@@ -469,15 +527,27 @@ def run():
             check(page.evaluate('document.activeElement!==document.body && !!document.activeElement.getClientRects().length'),'removed menu trigger gets visible fallback focus')
             check(page.locator('[aria-haspopup="menu"][aria-expanded="true"]').count()==0,'all context-menu expanded states cleaned up')
             check(not page.locator('#app').evaluate('(e)=>e.inert'),'final background is interactive')
-            # Mobile root scaling retains the drawer while pointer-activating
-            # a harmless copy action, then returns to its visible menu trigger.
+            # Clipboard completion is asynchronous; dismiss its result before
+            # later pointer actions so it cannot arrive after test cleanup.
             page.set_viewport_size({'width':390,'height':844})
             page.evaluate('__focus817.S.readScale=2;document.documentElement.style.setProperty("--read-scale","2");__focus817.renderSessions();document.querySelector("#sidebar").classList.add("open")')
             page.wait_for_timeout(50)
+            page.evaluate('''() => Object.defineProperty(navigator, 'clipboard', {
+                configurable:true,
+                value:{writeText:() => new Promise(resolve => {window.__resolveFocusCopy=resolve;})}
+            })''')
             page.locator(session_trigger).click()
             page.get_by_role('menuitem',name='Copy link',exact=False).click()
             check(page.locator('#sidebar').evaluate('(e)=>e.classList.contains("open")'),'mobile copy action leaves sidebar open')
             check(page.locator(session_trigger).evaluate('(e)=>e===document.activeElement'),'mobile copy action restores visible menu trigger')
+            page.wait_for_function("typeof window.__resolveFocusCopy === 'function'")
+            check(page.locator('#toasts .toast').count()==0,'copy notification waits for clipboard completion')
+            page.evaluate('window.__resolveFocusCopy()')
+            copy_toast=page.get_by_role('status').filter(has_text='Copied: opens')
+            copy_toast.wait_for(state='visible')
+            copy_toast.get_by_role('button',name='Dismiss notification').click()
+            copy_toast.wait_for(state='detached')
+            check(page.locator('#sidebar').evaluate('(e)=>e.classList.contains("open")'),'mobile toast dismissal preserves the Session drawer')
             # Pointer dismissal of an overlay is not an outside click on the
             # drawer behind it, including when a close button removes the modal.
             page.locator(session_trigger).click()
@@ -493,15 +563,74 @@ def run():
             check(page.locator('#sidebar').evaluate('(e)=>e.classList.contains("open")'),'mobile prompt Cancel preserves background drawer')
             check(page.locator(session_trigger).evaluate('(e)=>e===document.activeElement'),'mobile prompt Cancel restores invoking menu trigger')
             page.evaluate('() => {__focus817.modal("Mobile close fixture",__focus817.h("p",null,"Pointer close fixture"));}')
+            check(page.evaluate('() => __focus817.activeDialog().trigger===document.querySelector("#sessions .session.active .menu")'),'mobile close modal captures invoking menu trigger')
+            page.evaluate('__focus817.renderSessions()')
+            check(page.locator('[aria-label="Mobile close fixture"]').get_by_role('button',name='Close',exact=True).evaluate('(e)=>e===document.activeElement'),'mobile session rerender preserves modal focus')
+            check(page.evaluate('() => __focus817.activeDialog().trigger===document.querySelector("#sessions .session.active .menu")'),'mobile session rerender updates modal focus-return trigger')
             page.locator('[aria-label="Mobile close fixture"]').get_by_role('button',name='Close',exact=True).click()
             check(page.locator('#sidebar').evaluate('(e)=>e.classList.contains("open")'),'removed modal close-button event preserves background drawer')
             check(page.locator(session_trigger).evaluate('(e)=>e===document.activeElement'),'removed modal close button restores invoking control')
+            page.evaluate('() => {__focus817.modal("Missing session fixture",__focus817.h("p",null,"Removed session close fixture"));}')
+            page.evaluate('''() => {const d=__focus817;d.removedSessionForTest=d.S.sessions.find(s=>s.id===d.S.current);d.S.sessions=d.S.sessions.filter(s=>s.id!==d.S.current);d.renderSessions();}''')
+            check(page.locator('[aria-label="Missing session fixture"]').get_by_role('button',name='Close',exact=True).evaluate('(e)=>e===document.activeElement'),'session removal while modal open preserves modal focus')
+            page.locator('[aria-label="Missing session fixture"]').get_by_role('button',name='Close',exact=True).click()
+            check(page.locator('#tabs button[aria-current="page"]').evaluate('(e)=>e===document.activeElement'),'removed invoking session uses active view focus fallback')
+            page.evaluate('''() => {const d=__focus817;if(d.removedSessionForTest)d.S.sessions.push(d.removedSessionForTest);delete d.removedSessionForTest;d.renderSessions();}''')
+            inactive_session_menu='#sessions [data-session-id="focus-second"] .menu'
+            page.locator('#sessions [data-session-id="focus-second"] .session-open').focus()
+            page.keyboard.press('Tab')
+            check(page.locator(inactive_session_menu).evaluate('(e)=>e===document.activeElement'),'keyboard reaches an inactive session menu')
+            page.evaluate('() => {__focus817.modal("Inactive session fixture",__focus817.h("p",null,"Keyboard focus return"));}')
+            page.evaluate('__focus817.renderSessions()')
+            check(page.locator('[aria-label="Inactive session fixture"]').get_by_role('button',name='Close',exact=True).evaluate('(e)=>e===document.activeElement'),'inactive session rerender preserves modal focus')
+            check(page.locator(inactive_session_menu).evaluate('(e)=>getComputedStyle(e).visibility==="hidden"'),'inactive replacement menu is hidden while modal owns focus')
+            page.locator('[aria-label="Inactive session fixture"]').get_by_role('button',name='Close',exact=True).click()
+            check(page.locator(inactive_session_menu).evaluate('(e)=>e===document.activeElement && getComputedStyle(e).visibility==="visible"'),'modal close restores keyboard focus to inactive session menu')
+            page.evaluate('''() => {const d=__focus817;d.scrollFocusFixture={sessions:d.S.sessions.slice(),current:d.S.current};d.S.sessions=Array.from({length:16},(_,i)=>({id:'scroll-'+i,name:'Scroll '+i,tags:[],updated_at:new Date(Date.UTC(2026,10,20-i,12)).toISOString()}));d.S.current='scroll-15';d.renderSessions();const list=document.querySelector('#sessions');list.scrollTop=list.scrollHeight;document.querySelector('#sessions .session.active .menu').focus({preventScroll:true});}''')
+            check(page.evaluate('''() => {const list=document.querySelector('#sessions'),e=document.querySelector('#sessions .session.active .menu'),r=e.getBoundingClientRect(),b=list.getBoundingClientRect();return e===document.activeElement&&r.top>=b.top&&r.bottom<=b.bottom;}'''),'scroll fixture starts with the target session visible')
+            page.evaluate('() => {__focus817.modal("Reordered session fixture",__focus817.h("p",null,"Scroll focus return"));}')
+            page.evaluate('''() => {const d=__focus817;d.S.sessions.find(s=>s.id===d.S.current).updated_at='2027-01-01T12:00:00Z';d.renderSessions();}''')
+            check(page.locator('[aria-label="Reordered session fixture"]').get_by_role('button',name='Close',exact=True).evaluate('(e)=>e===document.activeElement'),'session reorder preserves modal focus')
+            check(page.evaluate('''() => {const list=document.querySelector('#sessions'),e=document.querySelector('#sessions .session.active .menu'),r=e.getBoundingClientRect(),b=list.getBoundingClientRect();return r.bottom<=b.top||r.top>=b.bottom;}'''),'session reorder moves the captured trigger outside the sidebar viewport')
+            page.locator('[aria-label="Reordered session fixture"]').get_by_role('button',name='Close',exact=True).click()
+            check(page.evaluate('''() => {const list=document.querySelector('#sessions'),e=document.querySelector('#sessions .session.active .menu'),r=e.getBoundingClientRect(),b=list.getBoundingClientRect();return e===document.activeElement&&r.top>=b.top&&r.bottom<=b.bottom;}'''),'modal close reveals the reordered session trigger in the sidebar viewport')
+            page.evaluate('''() => {const d=__focus817;d.S.sessions=d.scrollFocusFixture.sessions;d.S.current=d.scrollFocusFixture.current;delete d.scrollFocusFixture;d.renderSessions();}''')
+            page.locator(session_trigger).focus()
             page.locator(session_trigger).click()
             check(page.evaluate('!document.elementFromPoint(3,3).closest(".popover,#sidebar") && !document.elementFromPoint(3,3).matches("button,input,select,textarea,a[href]")'),'mobile outside point is nonfocusable and outside menu/drawer')
             page.mouse.click(3,3)
             check(page.locator('.popover').count()==0,'mobile nonfocusable outside click closes menu')
             check(page.evaluate('document.activeElement!==document.body && !document.activeElement.closest("#sidebar:not(.open)")'),'mobile outside click does not leave focus in closed drawer')
             check(page.locator('#sessions .menu').evaluate_all('(items)=>items.every(e=>getComputedStyle(e).visibility==="hidden")'),'closed mobile drawer menu descendants are hidden from Tab navigation')
+            # At large text size the toolbar wraps into its own scrollport.
+            # Drawer dismissal must bring an obscured return target back into view.
+            for height in (740, 200, 160):
+                page.set_viewport_size({'width':320,'height':height})
+                toolbar = page.locator('.topbar')
+                for trigger, panel, to_end in [('#notes-btn','#notes-panel:not(.hidden)',False),
+                                               ('#menu-btn','#sidebar.open',True)]:
+                    page.locator(trigger).click()
+                    page.locator(panel).wait_for()
+                    sliver = height == 160 and not to_end
+                    toolbar.evaluate('''(e,{toEnd,sliver,selector})=>{
+                        if (!sliver) { e.scrollTop=toEnd?e.scrollHeight:0; return; }
+                        const button=document.querySelector(selector).getBoundingClientRect();
+                        e.scrollTop += button.top-e.getBoundingClientRect().bottom+4;
+                    }''',{'toEnd':to_end,'sliver':sliver,'selector':trigger})
+                    check(toolbar.evaluate('''(e,{sliver,selector})=>{
+                        const bounds=e.getBoundingClientRect(), button=document.querySelector(selector).getBoundingClientRect();
+                        const overlap=Math.min(button.bottom,bounds.bottom)-Math.max(button.top,bounds.top);
+                        return sliver ? overlap>0 && overlap<8 : overlap<=0;
+                    }''',{'sliver':sliver,'selector':trigger}),'scrolled toolbar clips open drawer trigger '+trigger)
+                    page.keyboard.press('Escape')
+                    page.locator(panel).wait_for(state='hidden')
+                    page.wait_for_function('''selector=>{
+                        const target=document.querySelector(selector);
+                        const button=target.getBoundingClientRect(), bounds=target.closest('.topbar').getBoundingClientRect();
+                        const overlap=Math.min(button.bottom,bounds.bottom)-Math.max(button.top,bounds.top);
+                        return target===document.activeElement && overlap>=Math.min(button.height,bounds.height-2)-1;
+                    }''',arg=trigger)
+                    check(page.locator(trigger).evaluate('e=>e===document.activeElement'),'closing drawer reveals restored toolbar focus '+trigger)
             check(not errors,'no browser page errors: '+repr(errors))
             page.screenshot(path=str(OUT/'final-state.png'))
             context.close();browser.close()

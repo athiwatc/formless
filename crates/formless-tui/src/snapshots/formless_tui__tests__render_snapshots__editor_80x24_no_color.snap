@@ -1,0 +1,42 @@
+---
+source: crates/formless-tui/src/render_snapshots.rs
+expression: "format!(\"{buffer:?}\")"
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 80, height: 24 },
+    content: [
+        "╭ Edit viewport-fixture ───────────────────────────────────────────────────────╮",
+        "│ 1 const label = "東京";                                                      │", // hidden by multi-width symbols: [(20, " "), (22, " ")]
+        "│ 2 // Return a short release note.                                            │",
+        "│ 3 return { label, published: true };                                         │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "╰──────────────────────────────────────────────────────────────────────────────╯",
+        " Ln 3, Col 35  Ctrl+D review diff and checks · Ctrl+S save as new version (smoke",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 1, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 4, y: 1, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 2, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 4, y: 2, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 0, y: 23, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 14, y: 23, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+    ]
+}

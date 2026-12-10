@@ -15,8 +15,9 @@ import sys
 import threading
 from playwright.sync_api import sync_playwright
 
+from browser_fixture import artifact_dir, browser_engines, chromium_executable
+
 ROOT = pathlib.Path(__file__).resolve().parent
-os.environ.setdefault('PLAYWRIGHT_BROWSERS_PATH', '/workspace/.formless-browsers')
 PASSES = 0
 
 
@@ -102,7 +103,7 @@ def edit_text(page, key, text, expected):
 def run_engine(p, engine, url, artifacts, payload):
     start = PASSES
     artifacts.mkdir(parents=True, exist_ok=True)
-    browser = p.chromium.launch(executable_path='/usr/bin/chromium', headless=True, args=['--no-sandbox']) if engine == 'chromium' else p.webkit.launch(executable_path=p.webkit.executable_path, headless=True)
+    browser = p.chromium.launch(executable_path=chromium_executable(p), headless=True, args=['--no-sandbox']) if engine == 'chromium' else p.webkit.launch(executable_path=p.webkit.executable_path, headless=True)
     context = browser.new_context(viewport={'width':1280,'height':900})
     context.route('**/app.js', lambda route: expose(route, payload))
     page = context.new_page()
@@ -111,7 +112,7 @@ def run_engine(p, engine, url, artifacts, payload):
     page.on('pageerror', lambda error: errors.append(str(error)))
     page.goto(url)
     page.wait_for_function('!!window.__settings822')
-    page.evaluate(r'''()=>{const d=__settings822;d.S.view='settings';d.S.channel={};d.S.daemonOnline=true;d.S.local=true;
+    page.evaluate(r'''()=>{const d=__settings822;d.S.view='settings';d.S.ws={readyState:1};d.S.channel={local:true};d.S.daemonOnline=true;d.S.local=true;
       d.S.settings=structuredClone(d.data);d.S.status={secure:true,protocol:1,pid:42,sessions:0};
       document.querySelector('#pair').classList.add('hidden');document.querySelector('#app').classList.remove('hidden');d.renderAll();}''')
     for key in payload['values']:
@@ -147,15 +148,23 @@ def run_engine(p, engine, url, artifacts, payload):
     edit_text(page,'provider.fallback_models','["first,comma","second"]',['first,comma','second'])
     edit_text(page,'tui.pane_widths','[20,30]',[20,30])
     edit_text(page,'provider.prices','{"fixture":{"input":0.001,"output":0.002}}',{'fixture':{'input':0.001,'output':0.002}})
-    edit_text(page,'naming.model','fixture-title','fixture-title')
+    before = len(calls(page))
+    button(page,'naming.model').click()
+    options = page.locator('#setting-choice option').all_text_contents()
+    check('heuristic only' in options, engine+' explicit empty naming-model choice')
+    page.locator('#setting-choice').select_option('1')
+    page.get_by_role('button',name='Save',exact=True).click()
+    page.wait_for_function('(before)=>__settings822.calls.filter(r=>r.type==="set_setting").length>before',arg=before)
+    page.wait_for_function('__settings822.S.settings.values["naming.model"]===""')
+    check(calls(page)[-1] == {'type':'set_setting','key':'naming.model','value':''},engine+' heuristic-only choice submits empty string')
     before = len(calls(page))
     button(page,'tui.on_start').click()
     check(page.evaluate('document.activeElement.id')=='setting-choice', engine+' choice initially focused')
     native_select_key(page,'#setting-choice','End')
     check(page.evaluate('document.activeElement.id')=='setting-choice', engine+' native choice keyboard navigation retains focus')
     # Select a known typed value separately from OS-specific End behavior.
-    page.locator('#setting-choice').select_option('picker')
-    check(page.locator('#setting-choice').input_value()=='picker', engine+' typed choice selected for Save')
+    page.locator('#setting-choice').select_option('3')
+    check(page.locator('#setting-choice').input_value()=='3', engine+' typed choice selected for Save')
     # Safari on macOS uses Option+Tab to include every native control without
     # changing the user's system keyboard-navigation preference.
     tab_key = 'Alt+Tab' if sys.platform == 'darwin' and engine == 'webkit' else 'Tab'
@@ -169,12 +178,16 @@ def run_engine(p, engine, url, artifacts, payload):
     check(page.locator('#notes').inner_text().find('when the TUI next starts')>=0, engine+' startup-only setting notice')
     # Cancellation and invalid local syntax never reach the daemon boundary.
     before = len(calls(page))
-    button(page,'naming.model').click();page.locator('#ask-input').fill('cancelled draft');page.keyboard.press('Escape')
+    button(page,'naming.model').click();page.locator('#setting-choice').select_option('2');page.keyboard.press('Escape')
     check(len(calls(page))==before,engine+' Escape cancels without submit')
     check(page.evaluate('document.activeElement.getAttribute("aria-label")')=='Edit naming.model',engine+' Escape restores invoking Edit')
     for key,text in [('provider.max_retries','Infinity'),('provider.prices','{broken')]:
         button(page,key).click();page.locator('#ask-input').fill(text);page.get_by_role('button',name='Save',exact=True).click()
+        page.locator('#ask-body [role="alert"]').wait_for()
         check(len(calls(page))==before,engine+' invalid syntax does not submit '+key)
+        check(page.locator('#ask-input').input_value()==text,engine+' invalid syntax retains draft '+key)
+        page.keyboard.press('Escape')
+        check(page.evaluate('document.activeElement.getAttribute("aria-label")')=='Edit '+key,engine+' invalid edit cancellation restores '+key)
     page.evaluate('__settings822.reject=true')
     button(page,'provider.max_retries').click();page.locator('#ask-input').fill('-1');page.get_by_role('button',name='Save',exact=True).click()
     page.wait_for_function('document.querySelector("#toasts").textContent.includes("Fixture daemon rejected this value")')
@@ -210,14 +223,17 @@ def run_engine(p, engine, url, artifacts, payload):
 
 
 def run():
-    artifacts=pathlib.Path(sys.argv[1] if len(sys.argv)>1 else '/tmp/formless-settings-check')
-    payload=json.loads(pathlib.Path(sys.argv[2] if len(sys.argv)>2 else '/workspace/scratch/formless-822-settings-fixture.json').read_text())
+    artifacts=pathlib.Path(sys.argv[1]) if len(sys.argv)>1 else artifact_dir('/tmp/formless-settings-check')
+    fixture_path = sys.argv[2] if len(sys.argv) > 2 else os.environ.get('FORMLESS_SETTINGS_FIXTURE')
+    if not fixture_path:
+        raise SystemExit('Pass the Settings fixture path or set FORMLESS_SETTINGS_FIXTURE.')
+    payload = json.loads(pathlib.Path(fixture_path).read_text())
     artifacts.mkdir(parents=True,exist_ok=True)
     server=http.server.ThreadingHTTPServer(('127.0.0.1',0),functools.partial(QuietHandler,directory=str(ROOT/'web')))
     threading.Thread(target=server.serve_forever,daemon=True).start()
     try:
         with sync_playwright() as p:
-            for engine in ['chromium','webkit']:
+            for engine in browser_engines():
                 run_engine(p,engine,f'http://127.0.0.1:{server.server_port}/',artifacts/engine,payload)
     finally:
         server.shutdown()

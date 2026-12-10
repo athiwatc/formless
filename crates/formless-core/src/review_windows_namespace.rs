@@ -3,7 +3,6 @@
 //!
 //! https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/ns-ntifs-_file_link_information
 //! https://learn.microsoft.com/en-us/windows-hardware/drivers/ddi/ntifs/nf-ntifs-ntsetinformationfile
-//! https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_rename_info
 use std::{
     ffi::OsStr,
     fs::File,
@@ -34,13 +33,13 @@ use windows_sys::{
             STATUS_SUCCESS, UNICODE_STRING, WAIT_OBJECT_0,
         },
         Storage::FileSystem::{
-            FileDispositionInfoEx, FileIdInfo, FileRenameInfo, GetFileInformationByHandleEx,
+            FileDispositionInfoEx, FileIdInfo, GetFileInformationByHandleEx,
             SetFileInformationByHandle, DELETE, FILE_ADD_FILE, FILE_ADD_SUBDIRECTORY,
             FILE_APPEND_DATA, FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_REPARSE_POINT,
             FILE_DISPOSITION_FLAG_DELETE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
             FILE_DISPOSITION_INFO_EX, FILE_GENERIC_READ, FILE_GENERIC_WRITE, FILE_ID_INFO,
             FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_READ_DATA, FILE_READ_EA,
-            FILE_RENAME_INFO, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE,
             FILE_WRITE_ATTRIBUTES, FILE_WRITE_DATA, FILE_WRITE_EA, READ_CONTROL, SYNCHRONIZE,
         },
         System::{
@@ -241,62 +240,13 @@ pub(super) unsafe fn link_existing(
     Ok(())
 }
 
-/// Move the exact opened link into a pinned directory without replacement.
-///
-/// # Safety
-/// Same synchronous, exclusive file-object contract as `link_existing` applies.
-/// Additionally the source must have DELETE access. Its opened-link identity
-/// must be the authorized locator: a different hardlink of the same file is not
-/// interchangeable. File::try_clone preserves this file object and link name.
-pub(super) unsafe fn rename_existing(
-    source: &File,
-    directory: &File,
-    leaf: &OsStr,
-) -> io::Result<()> {
-    let _gate = NATIVE_GATE.enter()?;
-    let name = component(leaf)?;
-    check(source, directory)?;
-    let source = source.try_clone()?;
-    let directory = directory.try_clone()?;
-    let mut buffer = buffer_bytes(
-        size_of::<FILE_RENAME_INFO>(),
-        offset_of!(FILE_RENAME_INFO, FileName),
-        &name,
-    );
-    let info = buffer.as_mut_ptr().cast::<FILE_RENAME_INFO>();
-    unsafe {
-        (*info).Anonymous.ReplaceIfExists = 0;
-        (*info).RootDirectory = directory.as_raw_handle();
-        (*info).FileNameLength = (name.len() * 2) as u32;
-        std::ptr::copy_nonoverlapping(
-            name.as_ptr(),
-            std::ptr::addr_of_mut!((*info).FileName).cast::<u16>(),
-            name.len(),
-        );
-    }
-    // SAFETY: documented public Win32 synchronous API, no OVERLAPPED argument;
-    // complete aligned storage and both owned HANDLEs outlive its return.
-    if unsafe {
-        SetFileInformationByHandle(
-            source.as_raw_handle(),
-            FileRenameInfo,
-            info.cast(),
-            (buffer.len() * 8) as u32,
-        )
-    } == 0
-    {
-        return Err(io::Error::last_os_error());
-    }
-    Ok(())
-}
-
 /// Unlink only the exact opened name, preserving all other links and handles.
 /// Uses DELETE | POSIX_SEMANTICS only: no read-only override, replacement or
 /// bypass access flags. Unsupported filesystems fail closed.
 ///
 /// # Safety
 /// Caller proves the same synchronous exclusive file-object contract as
-/// `rename_existing`, DELETE access, and the checked exact opened-link name.
+/// `link_existing`, DELETE access, and the checked exact opened-link name.
 /// A source opened by `open_exclusive` prevents competing DELETE-only renames.
 /// Successful return marks POSIX deletion; caller must drop EVERY clone of this
 /// source file object before proving visible-name absence or committing Undo.
@@ -511,6 +461,18 @@ pub(super) fn create_private(directory: &File, leaf: &OsStr) -> io::Result<File>
         true,
         false,
         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+    )
+}
+
+/// Create a private staging file for exact-link publication and cleanup.
+pub(super) fn create_private_exclusive(directory: &File, leaf: &OsStr) -> io::Result<File> {
+    open_relative(
+        directory,
+        leaf,
+        FILE_GENERIC_READ | FILE_GENERIC_WRITE | DELETE,
+        true,
+        false,
+        0,
     )
 }
 
@@ -760,7 +722,6 @@ mod tests {
         let file = source(&from);
         unsafe {
             link_existing(&file, &parent, OsStr::new("retained")).unwrap();
-            rename_existing(&file, &parent, OsStr::new("moved")).unwrap();
         }
         let mut intent = create_private(&parent, OsStr::new("intent")).unwrap();
         intent.write_all(b"private intent").unwrap();
@@ -774,7 +735,7 @@ mod tests {
             .unwrap()
             .is_dir());
         let names = pinned_names(&parent);
-        for name in ["retained", "moved", "intent", "child"] {
+        for name in ["retained", "intent", "child"] {
             assert!(names.contains(&name.into()));
         }
         assert_eq!(
@@ -804,24 +765,15 @@ mod tests {
             assert!(component(OsStr::new(name)).is_err(), "{name:?}");
         }
         let name = component(OsStr::new("retained-雪")).unwrap();
-        for (header, offset) in [
-            (
-                size_of::<FILE_LINK_INFORMATION>(),
-                offset_of!(FILE_LINK_INFORMATION, FileName),
-            ),
-            (
-                size_of::<FILE_RENAME_INFO>(),
-                offset_of!(FILE_RENAME_INFO, FileName),
-            ),
-        ] {
-            let storage = buffer_bytes(header, offset, &name);
-            assert_eq!(
-                storage.as_ptr() as usize % std::mem::align_of::<FILE_LINK_INFORMATION>(),
-                0
-            );
-            assert!(storage.len() * 8 >= header.max(offset + (name.len() + 1) * 2));
-            assert!(storage.iter().all(|value| *value == 0));
-        }
+        let header = size_of::<FILE_LINK_INFORMATION>();
+        let offset = offset_of!(FILE_LINK_INFORMATION, FileName);
+        let storage = buffer_bytes(header, offset, &name);
+        assert_eq!(
+            storage.as_ptr() as usize % std::mem::align_of::<FILE_LINK_INFORMATION>(),
+            0
+        );
+        assert!(storage.len() * 8 >= header.max(offset + (name.len() + 1) * 2));
+        assert!(storage.iter().all(|value| *value == 0));
     }
     #[test]
     fn impossible_completion_poison_is_sticky_without_retries() {
@@ -926,7 +878,7 @@ mod tests {
         assert_eq!(secret_pin.metadata().unwrap().len(), 17);
     }
     #[test]
-    fn native_link_and_rename_are_same_object_and_never_replace() {
+    fn native_link_is_same_object_and_never_replaces() {
         let fixture = fixture();
         let from = fixture.0.join("source");
         let destination = fixture.0.join("destination");
@@ -940,15 +892,12 @@ mod tests {
         unsafe {
             assert!(link_existing(&file, &parent, OsStr::new("occupied")).is_err());
             link_existing(&file, &parent, OsStr::new("retained")).unwrap();
-            assert!(rename_existing(&file, &parent, OsStr::new("occupied")).is_err());
-            rename_existing(&file, &parent, OsStr::new("moved")).unwrap();
         }
-        assert!(!from.exists());
         assert_eq!(
             std::fs::read(destination.join("occupied")).unwrap(),
             b"sentinel"
         );
-        std::fs::write(destination.join("moved"), b"same object").unwrap();
+        std::fs::write(&from, b"same object").unwrap();
         assert_eq!(
             std::fs::read(destination.join("retained")).unwrap(),
             b"same object"

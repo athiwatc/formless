@@ -10,13 +10,25 @@ const fn = name => {
   return source.slice(start, source.indexOf('\n  }', start) + 4);
 };
 function setup(actualRefresh = false) {
-  const notes = [], box = { classList: { toggle() {} }, children: [], replaceChildren(...children) { this.children = children; } };
-  const h = (tag, props, ...children) => ({ tag, props, children: children.flat(Infinity).filter(x => x != null) });
-  const c = vm.createContext({S:{current:'s',running:new Set(),sessions:[],liveTools:[],invocations:[],ws:{},conn:1,channel:{}}, h, $:() => box,
+  const notes = [], box = { contains(node) { return !!node && this.children.some(row => row.children.includes(node)); }, classList: { toggle() {} }, children: [], replaceChildren(...children) { this.children = children; } };
+  const doc = { activeElement: null };
+  const h = (tag, props, ...children) => ({
+    tag, props, children: children.flat(Infinity).filter(x => x != null),
+    classList: { toggle() {} },
+    append(...nodes) { for (const node of nodes) node.parent = this; this.children.push(...nodes); },
+    replaceChildren(...nodes) { this.children = nodes; },
+    get firstElementChild() { return this.children[0]; },
+    get lastElementChild() { return this.children.at(-1); },
+    closest() { return this.parent; },
+    dataset: { runningAction: props?.['data-running-action'], runningHandle: props?.['data-running-handle'] },
+    focus(options) { assert.equal(options.preventScroll, true); doc.activeElement = this; },
+  });
+  const c = vm.createContext({S:{current:'s',running:new Set(),sessions:[],liveTools:[],invocations:[],ws:{readyState:1},local:true,conn:1,channel:{}}, h, $:() => box,
     forecastRevision:0, scheduleForecast() {}, note: text => notes.push(text), branchSummaryEvent() {}, notifyFor() {}, renderLive() {}, renderStatus() {}, renderComposer() {}, renderRunBanner() {}, renderRunTools() {}, renderPlan() {}, renderHistory() {}, setActivity() {}, isRunning:() => true,
-    request: async () => [], Date});
+    reconcileChildren: (parent, nodes) => parent.replaceChildren(...nodes),
+    request: async () => [], document: doc, focusVisible: button => box.contains(button), uiFormat: String, Date});
   installEventRenderFixture(c, fn);
-  vm.runInContext(['runningTool','reconcileInvocationProgress','progressDiagnostic','refreshRunning','onEvent'].map(fn).join('\n'),c);
+  vm.runInContext('let runningRefresh = null, runningExposed = false, runningExposureEpoch = 0, runningExposurePending = false;\n' + ['runningTool','reconcileInvocationProgress','progressDiagnostic','sameRunningConnection','refreshRunning','recordedDuration','runningRow','renderRunning','onEvent'].map(fn).join('\n'),c);
   if (!actualRefresh) c.refreshRunning = () => {};
   return {c, notes, box};
 }
@@ -43,6 +55,21 @@ test('shipped events keep two identical parallel progress bars and finish the ex
   assert.equal(c.S.liveTools[1].progress.fraction,0.9);
   c.onEvent(event('tool_call_started','b'));
   assert.equal(c.S.liveTools.length,2,'duplicate start cannot make identity ambiguous');
+});
+test('subagent step events retain raw status separately from tool names', () => {
+  const {c} = setup();
+  const node = {subagent:'child',status:'running'};
+  c.S.liveTools.push(node);
+  c.setActivity = (label,isAnswering) => { c.S.activity = {label,isAnswering}; };
+  c.onEvent(event('subagent_step',null,{subagent_id:'child',step:2,tool_calls:[]}));
+  assert.equal(node.step.number,2);
+  assert.equal(node.step.answering,true);
+  assert.equal(node.step.toolCalls.length,0);
+  assert.deepEqual(c.S.activity,{label:'sub-agent step 2: answering',isAnswering:true});
+  c.onEvent(event('subagent_step',null,{subagent_id:'child',step:3,tool_calls:['answering']}));
+  assert.equal(node.step.answering,false);
+  assert.equal(node.step.toolCalls[0],'answering');
+  assert.deepEqual(c.S.activity,{label:'sub-agent step 3: answering',isAnswering:false});
 });
 test('pending handles, stall diagnostics, resumed activity and completion stay on their ID', () => {
   const {c,notes} = setup();
@@ -74,6 +101,7 @@ test('actual reconnect refresh restores distinct bars and diagnostic labels from
   assert.equal(c.S.liveTools[0].progress.fraction,0.2);
   assert.equal(c.S.liveTools[1].progress.label,'stuck-b');
   assert.ok(box.children.some(x => text(x).includes('last progress 50% (stuck-b)')));
+  assert.ok(box.children.some(x => text(x).includes('100ms') && text(x).includes('silent 30s')));
   await c.refreshRunning();
   assert.equal(c.S.liveTools.length,2);
   c.S.liveTools[0].status = 'ok';
@@ -81,18 +109,32 @@ test('actual reconnect refresh restores distinct bars and diagnostic labels from
   assert.equal(c.S.liveTools.length,2);
   assert.equal(c.S.liveTools[0].status,'ok','older snapshot cannot revive a completed ID');
 });
-test('late refresh from replaced connection or older request never overwrites live identity', async () => {
+test('refresh keeps the focused action attached to its surviving handle', async () => {
+  const {c,box} = setup(true);
+  c.request = async () => [row('a'), row('b')];
+  await c.refreshRunning();
+  box.children[2].children.find(el => el.dataset?.runningAction === 'cancel').focus({ preventScroll: true });
+  c.request = async () => [row('b'), row('a')];
+  await c.refreshRunning();
+  assert.ok(box.contains(c.document.activeElement));
+  assert.equal(c.document.activeElement.dataset.runningHandle, 'h-b');
+  assert.equal(c.document.activeElement.dataset.runningAction, 'cancel');
+});
+test('a queued event prevents stale refresh and replaced connections cannot overwrite identity', async () => {
   const {c} = setup(true), resolvers = [];
   c.request = () => new Promise(resolve => resolvers.push(resolve));
-  const old = c.refreshRunning(), current = c.refreshRunning();
-  resolvers[1]([row('b')]); await current;
+  const old = c.refreshRunning();
+  await c.refreshRunning();
+  assert.equal(resolvers.length, 1);
   resolvers[0]([row('a')]); await old;
+  assert.equal(c.S.liveTools.length, 0, 'snapshot superseded by queued event must not render');
+  c.S.channel = {};
+  const current = c.refreshRunning();
+  resolvers[2]([row('b', { last_label: 'new connection' })]); await current;
+  resolvers[1]([row('a')]); await Promise.resolve(); await Promise.resolve();
   assert.equal(c.S.liveTools.length,1);
   assert.equal(c.S.liveTools[0].invocationId,'b');
-  const replaced = c.refreshRunning(); c.S.channel = {};
-  resolvers[2]([row('a')]); await replaced;
-  assert.equal(c.S.liveTools.length,1);
-  assert.equal(c.S.liveTools[0].invocationId,'b');
+  assert.equal(c.S.liveTools[0].progress.label,'new connection');
 });
 test('pending before start retains handle, progress and stall while start fills exact metadata', () => {
   const {c} = setup();

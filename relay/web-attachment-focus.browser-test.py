@@ -5,6 +5,8 @@ from pathlib import Path
 import threading
 from playwright.sync_api import sync_playwright
 
+from browser_fixture import chromium_executable
+
 class Quiet(http.server.SimpleHTTPRequestHandler):
     def log_message(self, *_):
         pass
@@ -14,7 +16,7 @@ def run(root, hook, check, app=None):
     thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
     try:
         with sync_playwright() as p:
-            browser=p.chromium.launch(executable_path='/usr/bin/chromium',headless=True,args=['--no-sandbox'])
+            browser=p.chromium.launch(executable_path=chromium_executable(p),headless=True,args=['--no-sandbox'])
             page=browser.new_page(viewport={'width':1000,'height':900})
             def expose(route):
                 source=(app or root/'web/app.js').read_text();end=source.rfind('\n})();');assert end>0
@@ -33,13 +35,14 @@ parser.add_argument('--app',type=Path)
 args=parser.parse_args()
 hook=r"""
  const pendingRemovals=[];
+ request=async req=>req.type==='list_pending_attachments'?{attachments:S.chips[req.session_id]||[]}:null;
  act=async req=>req.type==='detach_file'?new Promise(resolve=>pendingRemovals.push({req,resolve})):null;
  window.__fixture={
-  setup(count){$('pair').classList.add('hidden');$('app').classList.remove('hidden');S.view='chat';S.current='fixture';S.daemonOnline=true;
-    S.chips.fixture=Array.from({length:count},(_,i)=>({id:'chip-'+i,name:'file '+i,mime:'text/plain',bytes:10}));renderChrome();renderChips();},
+  setup(count){$('pair').classList.add('hidden');$('app').classList.remove('hidden');S.view='chat';S.current='fixture';S.storageScope='fixture';S.channel={};S.daemonOnline=true;
+    S.chips.fixture=Array.from({length:count},(_,i)=>({id:'chip-'+i,name:'file '+i,mime:'text/plain',bytes:10}));S.attachmentInventories.fixture=S.chips.fixture;renderChrome();renderChips();},
   pending(){return pendingRemovals.map(x=>x.req);},
   reference(){S.chips.fixture=[{path:"/fixture/reference.txt",name:"reference",mime:"text/plain",bytes:1}];renderChips();},
-  resolve(ok){const pending=pendingRemovals.shift();if(!pending)throw new Error('no pending removal');pending.resolve(ok);},
+  resolve(ok){const pending=pendingRemovals.shift();if(!pending)throw new Error('no pending removal');if(ok){S.chips.fixture=S.chips.fixture.filter(a=>(a.id||a.path)!==pending.req.id);S.attachmentInventories.fixture=S.chips.fixture;}pending.resolve(ok);},
   ids(){return (S.chips.fixture||[]).map(x=>x.id);},
  };
 """

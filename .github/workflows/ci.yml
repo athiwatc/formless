@@ -28,18 +28,47 @@ env:
   RUST_BACKTRACE: "1"
 
 jobs:
+  windows-smoke:
+    name: Windows daemon and console smoke
+    runs-on: windows-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Windows login service command parsing
+        run: cargo test --locked -p formless-core --lib service::tests::native_cmd_preserves_service_assignment_paths_and_continues_script -- --exact
+      - name: Open-handle log retention
+        run: cargo test --locked -p formless-core --test logs
+      - name: Detached daemon rotation and long profile paths
+        run: cargo test --locked -p formless-bin --test windows_long_daemon -- --test-threads=1
+      - name: Legacy console code pages and TUI frame
+        run: cargo test --locked -p formless-tui --lib windows_console_smoke -- --test-threads=1
+      - name: Windows URL opener validation
+        run: 'cargo test --locked -p formless-core --lib url_opener::tests:: -- --test-threads=1'
+      - name: Windows update guidance
+        run: cargo test --locked -p formless-bin --bin formless upgrade
+      - name: Windows profile rename refusal (mock credentials)
+        run: cargo test --locked -p formless-bin --bin formless tests::profile_rename_cli_refuses_running_daemon_and_case_collision -- --exact
+      - name: Release check
+        run: .\target\debug\formless.exe update check --json
+
   build-test:
     name: Build and test (${{ matrix.platform }})
-    # Never execute fork contributions on the persistent self-hosted machine.
+    # Preserve the existing same-repository PR policy on hosted runners.
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     strategy:
       fail-fast: false
       matrix:
         include:
           - platform: macOS ARM64
-            runner: [self-hosted, macOS, ARM64]
+            runner: macos-15
           - platform: Linux X64
-            runner: [self-hosted, Linux, X64]
+            runner: ubuntu-24.04
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
     steps:
@@ -48,20 +77,21 @@ jobs:
         run: |
           set -euo pipefail
           if command -v cc >/dev/null && command -v python3 >/dev/null &&
-             command -v pkg-config >/dev/null && pkg-config --exists dbus-1; then
+             command -v pkg-config >/dev/null && pkg-config --exists dbus-1 &&
+             command -v fish >/dev/null &&
+             command -v pdftoppm >/dev/null && command -v pdftotext >/dev/null &&
+             python3 -c "import ensurepip" 2>/dev/null; then
             exit 0
           fi
-          # Native jobs also support runners hosted inside a container, where
-          # sibling Docker jobs cannot resolve the runner's bind-mount paths.
           command -v apt-get >/dev/null
           ci_privilege=()
           if [[ "$(id -u)" != 0 ]]; then
             ci_privilege=(sudo -n)
           fi
           "${ci_privilege[@]}" apt-get update
-          "${ci_privilege[@]}" apt-get install -y --no-install-recommends build-essential libdbus-1-dev pkg-config python3
+          "${ci_privilege[@]}" apt-get install -y --no-install-recommends build-essential fish libdbus-1-dev pkg-config poppler-utils python3 python3-venv
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           persist-credentials: false
 
@@ -89,13 +119,11 @@ jobs:
         with:
           components: rustfmt, clippy
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v7
         with:
           node-version: '24'
 
       - name: Verify runner Python
-        # setup-python's macOS builds require /Users/runner permissions.
-        # Use the native Python already used by this runner's docs workflow.
         run: |
           if [[ "$RUNNER_OS" == Linux ]]; then
             # The Debian/RPM manifest fixture parses Cargo.toml with tomllib.
@@ -104,14 +132,38 @@ jobs:
             python3 -c 'import sys; assert sys.version_info >= (3, 9), "Python 3.9+ is required"'
           fi
 
+      - name: Prepare Cargo cache staging
+        id: cargo-cache-stage
+        continue-on-error: true
+        run: |
+          # Cache versions include the literal input paths. Stage in the
+          # checkout without moving the active, job-private Cargo home.
+          mkdir -m 700 -- "$GITHUB_WORKSPACE/.formless-ci-cargo-cache"
+          echo "ready=true" >> "$GITHUB_OUTPUT"
+
       - name: Restore Cargo dependency cache
-        uses: actions/cache@v4
+        if: steps.cargo-cache-stage.outputs.ready == 'true'
+        id: cargo-cache
+        continue-on-error: true
+        uses: actions/cache/restore@v6
         with:
           path: |
-            ${{ env.CARGO_HOME }}/registry
-            ${{ env.CARGO_HOME }}/git
+            .formless-ci-cargo-cache/cache
+            .formless-ci-cargo-cache/index
           key: ci-cargo-${{ runner.os }}-${{ runner.arch }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: ci-cargo-${{ runner.os }}-${{ runner.arch }}-
+
+      - name: Populate the private Cargo registry
+        if: steps.cargo-cache.outputs.cache-matched-key != ''
+        continue-on-error: true
+        run: |
+          stage="$GITHUB_WORKSPACE/.formless-ci-cargo-cache"
+          mkdir -p -- "$CARGO_HOME/registry"
+          for entry in cache index; do
+            if [[ -d "$stage/$entry" && ! -L "$stage/$entry" && ! -e "$CARGO_HOME/registry/$entry" && ! -L "$CARGO_HOME/registry/$entry" ]]; then
+              mv -- "$stage/$entry" "$CARGO_HOME/registry/$entry"
+            fi
+          done
 
       - name: Record tool versions
         run: |
@@ -130,6 +182,51 @@ jobs:
       - name: Relay and web regression tests
         run: node --test relay/*.test.mjs 2>&1 | tee "$CI_DIR/logs/relay.log"
 
+      - name: Pi extension tests
+        run: node --test crates/formless-core/src/local_harness/*.test.mjs 2>&1 | tee "$CI_DIR/logs/pi-extension.log"
+
+      - name: Relay test inventory
+        run: python3 -B relay/browser_suite.py --check-inventory
+
+      - name: Relay Chromium and loopback push regression tests
+        if: runner.os == 'Linux'
+        run: |
+          set -euo pipefail
+          missing_poppler=()
+          for tool in pdftoppm pdftotext; do
+            command -v "$tool" >/dev/null || missing_poppler+=("$tool")
+          done
+          if ((${#missing_poppler[@]})); then
+            printf 'Required Poppler tools missing from PATH (%s).\n' "${missing_poppler[*]}" >&2
+            echo 'See the Linux relay browser checks section in docs/self-hosted-ci.md for required packages.' >&2
+            exit 1
+          fi
+          python3 -c 'import sys; assert sys.version_info >= (3, 10), "Chromium tests require Python 3.10+"'
+          python3 -m venv "$CI_DIR/browser-python"
+          python="$CI_DIR/browser-python/bin/python"
+          export PLAYWRIGHT_BROWSERS_PATH="$CI_DIR/browser-engines"
+          "$python" -m pip install --disable-pip-version-check --no-cache-dir 'playwright==1.62.0'
+          "$python" -m playwright install --with-deps chromium --no-shell --no-progress
+          FORMLESS_CHROMIUM_EXECUTABLE=$("$python" - <<'PY'
+          import asyncio
+          from playwright.async_api import async_playwright
+
+          async def chromium_path():
+              async with async_playwright() as playwright:
+                  print(playwright.chromium.executable_path)
+
+          asyncio.run(chromium_path())
+          PY
+          )
+          export FORMLESS_CHROMIUM_EXECUTABLE
+          "$FORMLESS_CHROMIUM_EXECUTABLE" --version
+          settings_fixture="$CI_DIR/browser-settings.json"
+          FORMLESS_SETTINGS_FIXTURE="$settings_fixture" cargo test --locked -p formless-core --test settings_inventory \
+            2>&1 | tee "$CI_DIR/logs/browser-settings-fixture.log"
+          "$python" -B relay/browser_suite.py --settings-fixture "$settings_fixture" \
+            --output "$CI_DIR/browser" --failure-artifacts "$CI_DIR/logs/browser-failures" \
+            2>&1 | tee "$CI_DIR/logs/browser.log"
+
       - name: Relay wire conformance
         run: node relay/conformance.mjs 2>&1 | tee "$CI_DIR/logs/conformance.log"
 
@@ -137,8 +234,9 @@ jobs:
         run: |
           set -euo pipefail
           for suite in scripts/test-doc-links.py scripts/test-inventory.py scripts/test-eval-tool-use.py \
-            scripts/test-release-check.py scripts/test-release-publication.py \
-            scripts/test-render-source-download.py scripts/test-storage-snapshot.py; do
+            scripts/test-release-check.py scripts/test-release-publication.py scripts/test-release-doc-archive.py \
+            scripts/test-render-source-download.py scripts/test-storage-snapshot.py \
+            scripts/test-ci-automation.py; do
             python3 "$suite" 2>&1 | tee "$CI_DIR/logs/$(basename "$suite").log"
           done
 
@@ -150,6 +248,10 @@ jobs:
         if: runner.os == 'Linux'
         run: python3 scripts/test-package-completions.py 2>&1 | tee "$CI_DIR/logs/package-completions.log"
 
+      - name: Verify Fish for Linux completion tests
+        if: runner.os == 'Linux'
+        run: fish --version
+
       - name: Workspace unit, integration and doc tests
         run: cargo test --workspace --locked --no-fail-fast 2>&1 | tee "$CI_DIR/logs/rust-tests.log"
 
@@ -158,6 +260,9 @@ jobs:
 
       - name: Build release workspace
         run: cargo build --workspace --release --locked 2>&1 | tee "$CI_DIR/logs/release.log"
+
+      - name: Compile benchmark targets
+        run: cargo bench --workspace --no-run --locked
 
       - name: Smoke test release binary and generated assets
         run: |
@@ -183,25 +288,57 @@ jobs:
           fi
 
       - name: Upload tested release binary and generated assets
-        uses: actions/upload-artifact@v4
+        if: github.event_name == 'workflow_dispatch'
+        uses: actions/upload-artifact@v7
         with:
           name: formless-${{ runner.os }}-${{ runner.arch }}-${{ github.sha }}
           path: ${{ env.CI_DIR }}/dist/
           if-no-files-found: error
-          retention-days: 7
+          retention-days: 2
 
       - name: Upload diagnostic logs
-        if: ${{ always() && env.CI_DIR != '' }}
-        uses: actions/upload-artifact@v4
+        if: ${{ !cancelled() && env.CI_DIR != '' && (failure() || github.event_name == 'workflow_dispatch') }}
+        uses: actions/upload-artifact@v7
         with:
           name: ci-logs-${{ runner.os }}-${{ runner.arch }}-${{ github.run_id }}-${{ github.run_attempt }}
           path: ${{ env.CI_DIR }}/logs/
           if-no-files-found: ignore
-          retention-days: 7
+          retention-days: 2
 
       - name: Final storage report
         if: ${{ always() && env.CI_DIR != '' }}
         run: bash scripts/ci-storage-budget.sh snapshot job-finished
+
+      - name: Stage Cargo registry for cache save
+        id: cargo-cache-save
+        continue-on-error: true
+        if: ${{ success() && github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.cargo-cache.outputs.cache-hit != 'true' && steps.cargo-cache.outputs.cache-primary-key != '' }}
+        run: |
+          # Cache crate archives and index, not unpacked sources or binaries.
+          stage="$GITHUB_WORKSPACE/.formless-ci-cargo-cache"
+          staged=false
+          for entry in cache index; do
+            if [[ -d "$CARGO_HOME/registry/$entry" && ! -L "$CARGO_HOME/registry/$entry" && ! -e "$stage/$entry" && ! -L "$stage/$entry" ]]; then
+              mv -- "$CARGO_HOME/registry/$entry" "$stage/$entry"
+              staged=true
+            fi
+          done
+          echo "staged=$staged" >> "$GITHUB_OUTPUT"
+
+      - name: Save Cargo dependency cache
+        if: steps.cargo-cache-save.outputs.staged == 'true'
+        continue-on-error: true
+        uses: actions/cache/save@v6
+        with:
+          path: |
+            .formless-ci-cargo-cache/cache
+            .formless-ci-cargo-cache/index
+          key: ${{ steps.cargo-cache.outputs.cache-primary-key }}
+
+      - name: Clean Cargo cache staging
+        if: ${{ always() && steps.cargo-cache-stage.outputs.ready == 'true' }}
+        continue-on-error: true
+        run: rm -rf -- "$GITHUB_WORKSPACE/.formless-ci-cargo-cache"
 
       - name: Clean private job directories
         if: ${{ always() && env.CI_DIR != '' }}

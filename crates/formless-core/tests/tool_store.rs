@@ -120,7 +120,7 @@ fn check_profile_quota(encoding: &str) {
     let database = dir.join("test.db");
     sqlite_encoding::create_database(&database, encoding);
     let store = Store::open(&database).unwrap();
-    // Create the v67 Tool store and verify the upgrade seeds its charge.
+    // Create the v84 Tool store and verify the upgrade seeds its charge.
     drop(store);
     let conn = rusqlite::Connection::open(&database).unwrap();
     conn.execute_batch(
@@ -128,7 +128,7 @@ fn check_profile_quota(encoding: &str) {
          DROP TRIGGER tool_store_usage_delete;
          DROP TRIGGER tool_store_usage_update;
          DROP TABLE tool_store_profile_usage;
-         PRAGMA user_version=67;",
+         PRAGMA user_version=84;",
     )
     .unwrap();
     conn.execute(
@@ -178,7 +178,7 @@ fn check_profile_quota(encoding: &str) {
         assert!(store.kv_delete("shared:legacy", &i.to_string()).unwrap());
     }
 
-    // The v67 fixture has 799 full-size values with three-byte keys. Only
+    // The v84 fixture has 799 full-size values with three-byte keys. Only
     // the 64 draft rows have a shorter namespace. Fill the remaining quota
     // exactly, reject one extra byte, and reclaim it for the writer race.
     let seeded_bytes = 799 * (65_536 + 3 + "shared:cache-00".len())
@@ -317,7 +317,10 @@ fn check_storage_report(encoding: &str) {
     let content_bytes = reader.content_bytes().unwrap();
     drop(reader);
     assert_eq!(content_bytes["messages"], content.len() + 2);
-    assert_eq!(content_bytes["invocations"], "漢字".len() + "ascii".len());
+    assert_eq!(
+        content_bytes["invocations"],
+        "漢字".len() + "ascii".len() + "[]".len()
+    );
     assert_eq!(content_bytes["tool_versions"], 2 * (code.len() + 4));
     assert_eq!(content_bytes["run_files"], 3);
     let report = || {

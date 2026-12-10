@@ -19,7 +19,7 @@ use std::{
 };
 use unix_fixture_io::FixtureStream;
 struct Fixture {
-    root: std::path::PathBuf,
+    root: tempfile::TempDir,
     paths: Paths,
     session: formless_protocol::SessionInfo,
     stop: Arc<AtomicBool>,
@@ -27,18 +27,13 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = std::path::PathBuf::from("/tmp").join(format!(
-            "fl-qh-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = tempfile::Builder::new()
+            .prefix("fl-qh-")
+            .tempdir_in("/tmp")
+            .unwrap();
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&root, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let paths = Paths::from_dirs(root.join("d"), root.join("c")).unwrap();
+        std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+        let paths = Paths::from_dirs(root.path().join("d"), root.path().join("c")).unwrap();
         let mut config = Config::default();
         config.provider.base_url = "http://127.0.0.1:9".into();
         config.provider.model = "unused-private-fixture".into();
@@ -53,7 +48,13 @@ impl Fixture {
             json!({"type":"message_delta","session_id":session.id,"run_id":"older-run-964","delta":"OLDER_ANSWER_MUST_STAY_OUT"}),
             json!({"type":"run_finished","session_id":session.id,"run_id":"older-run-964","status":"completed"}),
         ].into_iter().map(|value|serde_json::from_value(value).unwrap()).collect();
-        let listener = UnixListener::bind(paths.socket_path()).unwrap();
+        let socket_path = paths.socket_path();
+        assert!(
+            socket_path.starts_with(root.path()),
+            "fixture socket path escaped its temp directory: {}",
+            socket_path.display()
+        );
+        let listener = UnixListener::bind(socket_path).unwrap();
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let stopped = stop.clone();
@@ -89,7 +90,7 @@ impl Fixture {
             server: Some(server),
         }
     }
-    fn run(&self, mode: &str, quiet: bool, file: bool) -> Output {
+    fn run(&self, mode: &str, quiet: bool, file: bool, existing_session: bool) -> Output {
         let mut command = Command::new(env!("CARGO_BIN_EXE_formless"));
         command.env_clear();
         for key in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP"] {
@@ -103,24 +104,20 @@ impl Fixture {
             .env("FORMLESS_API_KEY", "private-headless-dummy")
             .env("NO_COLOR", "1")
             .env("RUST_LOG", "error")
-            .args([
-                "run",
-                "private headless task",
-                "--session",
-                &self.session.id,
-                "--output",
-                mode,
-            ])
+            .args(["run", "private headless task", "--output", mode])
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        if existing_session {
+            command.args(["--session", &self.session.id]);
+        }
         if quiet {
             command.arg("--quiet");
         }
         if file {
             command
                 .arg("--output-file")
-                .arg(self.root.join("answer.txt"));
+                .arg(self.root.path().join("answer.txt"));
         }
         let mut child = command.spawn().unwrap();
         let mut stdout = child.stdout.take().unwrap();
@@ -164,7 +161,6 @@ impl Drop for Fixture {
         if let Some(server) = self.server.take() {
             server.join().unwrap();
         }
-        let _ = std::fs::remove_dir_all(&self.root);
     }
 }
 fn frame(stream: &mut FixtureStream, message: ServerMessage) {
@@ -206,6 +202,13 @@ fn serve_peer(
                     json!({"version":env!("CARGO_PKG_VERSION"),"protocol":1,"secure":true})
                 }
                 Request::ListSessions => json!([session]),
+                Request::CreateSession { .. } => {
+                    frame(
+                        &mut stream,
+                        ServerMessage::err(request.id, "fixture database is locked".into()),
+                    );
+                    continue;
+                }
                 Request::Subscribe { .. } => json!({}),
                 Request::SendMessage { session_id, .. } => {
                     assert_eq!(session_id, session.id);
@@ -237,9 +240,9 @@ fn queued_headless_ack_has_no_target_run_or_answer_in_any_output_mode() {
         for quiet in [false, true] {
             for file in [false, true] {
                 let fixture = Fixture::new();
-                let output_path = fixture.root.join("answer.txt");
+                let output_path = fixture.root.path().join("answer.txt");
                 std::fs::write(&output_path, b"EXISTING_RESULT_FILE_964").unwrap();
-                let output = fixture.run(mode, quiet, file);
+                let output = fixture.run(mode, quiet, file, true);
                 assert_eq!(
                     output.status.code(),
                     Some(2),
@@ -272,4 +275,14 @@ fn queued_headless_ack_has_no_target_run_or_answer_in_any_output_mode() {
             }
         }
     }
+}
+
+#[test]
+fn rejected_session_creation_finishes_the_headless_run() {
+    let fixture = Fixture::new();
+    let result = fixture.run("text", false, false, false);
+    assert_eq!(result.status.code(), Some(2), "{result:?}");
+    assert!(result.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&result.stderr).contains("fixture database is locked"));
+    assert!(!fixture.paths.last_run_session_file().exists());
 }

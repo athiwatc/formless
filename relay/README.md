@@ -45,6 +45,11 @@ Bounded transport v1 is a separate framing layer; E2E frame v2 and daemon
 claim v3 remain unchanged. Worker, browser and daemon transport changes must be
 integrated together before use. Source changes perform no deployment.
 
+Ready clients receive a bounded `push_refused` control when the relay rejects
+notification setup or cleanup. The browser keeps its connection open, skips
+automatic registration for the refused endpoint in that room, and offers a
+manual retry in Settings.
+
 ## Bounded room transport (#638)
 
 The logical IPC ceiling stays **32 MiB**. Encrypted envelopes travel in 64 KiB
@@ -151,7 +156,30 @@ loopback servers, malformed requests and injected handler faults. It verifies
 health and valid mock replies after failures; it does not deploy a Worker.
 
 Run the relay/web regression suite with `node --test relay/*.test.mjs` from
-the repository root. Display regressions also have a browser check:
+the repository root.
+
+### Browser regressions
+
+Linux CI runs the Chromium coverage of every `relay/*.browser-test.py` suite
+and the loopback `relay/*.dev-test.mjs` suites. It generates the Settings
+fixture from Rust and saves a log for every suite. To run the same suite locally
+on Linux, install Python Playwright and Chromium, and make `pdftotext` and
+`pdftoppm` available. From the repository root:
+
+```sh
+browser_run=$(mktemp -d)
+FORMLESS_SETTINGS_FIXTURE="$browser_run/settings.json" \
+  cargo test --locked -p formless-core --test settings_inventory
+python3 -B relay/browser_suite.py --settings-fixture "$browser_run/settings.json" \
+  --output "$browser_run/results" --failure-artifacts "$browser_run/failures"
+```
+
+Set `FORMLESS_CHROMIUM_EXECUTABLE` to use a specific Chromium executable. The
+default is `/usr/bin/chromium` when present, then Playwright's installed
+Chromium. Run the individual scripts below with their defaults for dual-engine
+validation where offered.
+
+Display regressions also have a browser check:
 `python relay/web-display.browser-test.py /tmp/formless-display-check`.
 It requires Python Playwright, `/usr/bin/chromium`, and Poppler's `pdftotext`
 and `pdftoppm`. It serves the actual web assets locally with a test-only
@@ -183,6 +211,20 @@ Mobile keyboard/viewport and input regressions run with
 Chromium and the same supported Playwright WebKit runtime. The check separates
 native browser resizing and touch input from simulated visual-viewport/keyboard
 geometry. Simulations are not physical iOS/Android keyboard or device evidence.
+
+Phone touch targets, drawer swipes, message long-press, and keyboard/mouse
+regressions run with `python relay/web-touch.browser-test.py`. It uses local
+disposable fixtures in Chromium; its mobile viewport and touch input emulation
+do not replace a physical-device test.
+On touch screens, long-press the blank action strip above a message to open its
+action menu; bubble text remains native-selectable. Session rows can be swiped
+to close the drawer without activating the row, and vertical list movement
+continues to scroll natively.
+The fixture hit-tests the intended text, checks that touch does not cancel it,
+and verifies that an explicitly created selection is preserved. Chromium on
+Linux does not create native text selection from touch hold-and-drag (even for
+plain HTML text), so the fixture does not claim that the touch gesture created
+a selection; verify native gesture selection on a supported device/browser.
 
 Live reduced-motion settings and OS preference changes run in Chromium and
 WebKit with `python relay/web-motion.browser-test.py /tmp/formless-motion-check`.

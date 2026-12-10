@@ -75,6 +75,150 @@ fn hunk_open(
 }
 
 #[test]
+fn hunk_comment_draws_the_insertion_point_and_scrolls_escaped_text() {
+    use ratatui::backend::{Backend, TestBackend};
+    let (mut app, tx, sent) = hunk_test_app();
+    hunk_open(&mut app, &tx, &sent, &hunk_fixture());
+    app.key(key(KeyCode::Char('c')));
+    for c in "abc".chars() {
+        app.key(key(KeyCode::Char(c)));
+    }
+    app.key(key(KeyCode::Left));
+    app.key(key(KeyCode::Left));
+    let mut terminal = Terminal::new(TestBackend::new(60, 24)).unwrap();
+    terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+    let caret = terminal.backend_mut().get_cursor_position().unwrap();
+    let buffer = terminal.backend().buffer();
+    assert_eq!(buffer[(caret.x - 1, caret.y)].symbol(), "a");
+    assert_eq!(buffer[(caret.x, caret.y)].symbol(), "b");
+
+    app.key(key(KeyCode::Char('X')));
+    terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+    terminal
+        .backend_mut()
+        .assert_cursor_position((caret.x + 1, caret.y));
+    assert_eq!(
+        terminal.backend().buffer()[(caret.x, caret.y)].symbol(),
+        "X"
+    );
+    app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT));
+    app.paste("界e\u{301}\u{202E}\u{1B}");
+    terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+    let second = terminal.backend_mut().get_cursor_position().unwrap();
+    let rendered = "界e\u{301}⟨U+202E⟩⟨U+001B⟩";
+    assert_eq!(second.y, caret.y + 1);
+    assert_eq!(second.x, 1 + text::width(rendered) as u16);
+    assert_eq!(
+        terminal.backend().buffer()[(second.x, second.y)].symbol(),
+        "b"
+    );
+    assert_eq!(terminal.backend().buffer()[(1, second.y)].symbol(), "界");
+
+    app.paste(&"abc界\n".repeat(4_000));
+    app.hunk_review.error = Some("comment rejected".into());
+    let mut narrow = Terminal::new(TestBackend::new(20, 10)).unwrap();
+    narrow.draw(|frame| draw(frame, &mut app)).unwrap();
+    let visible = narrow.backend_mut().get_cursor_position().unwrap();
+    assert!(visible.x < 19 && visible.y < 8, "{visible:?}");
+    assert!(render(&mut app, 60, 24).contains("Server: comment rejected"));
+    app.hunk_review.busy = true;
+    narrow.backend_mut().set_cursor_position((0, 0)).unwrap();
+    narrow.draw(|frame| draw(frame, &mut app)).unwrap();
+    narrow.backend_mut().assert_cursor_position((0, 0));
+    for size in [1, 2, 3] {
+        let mut tiny = Terminal::new(TestBackend::new(size, size)).unwrap();
+        tiny.draw(|frame| draw(frame, &mut app)).unwrap();
+        tiny.backend_mut().assert_cursor_position((0, 0));
+    }
+}
+
+#[test]
+fn hunk_review_scroll_stops_at_rendered_edges_and_recovers_immediately() {
+    use crossterm::event::{MouseEvent, MouseEventKind};
+
+    let (mut app, tx, sent) = hunk_test_app();
+    let mut review = hunk_fixture();
+    let hunk = &mut review.files[0].hunks[0];
+    hunk.new_lines = 40;
+    hunk.lines = (1..=40)
+        .map(|n| formless_protocol::ReviewLine {
+            kind: "added".into(),
+            old_line: None,
+            new_line: Some(n),
+            text: vec![formless_protocol::ReviewTextSpan {
+                text: format!("diff-row-{n:02} {}\u{1b} tail", "界".repeat(45)),
+                changed: false,
+            }],
+            ending: "\n".into(),
+        })
+        .collect();
+    let second_lines = hunk.lines.clone();
+    review.files[2].hunks[0].lines = second_lines;
+    review.files[2].hunks[0].new_lines = 40;
+    hunk_open(&mut app, &tx, &sent, &review);
+    let (width, height) = (60, 23);
+    let first = render(&mut app, width, height);
+    assert!(first.contains("diff-row-01") && !first.contains("diff-row-40"));
+    for _ in 0..50 {
+        app.key(key(KeyCode::PageDown));
+        app.key(key(KeyCode::Down));
+        app.mouse(MouseEvent {
+            kind: MouseEventKind::ScrollDown,
+            column: 4,
+            row: 10,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+    let bottom = render(&mut app, width, height);
+    assert!(bottom.contains("diff-row-40"));
+    let offset = app.hunk_review.scroll;
+    app.key(key(KeyCode::Up));
+    let up = render(&mut app, width, height);
+    assert_eq!(app.hunk_review.scroll, offset - 1);
+    let first_diff = |screen: &str| {
+        screen
+            .lines()
+            .find(|line| line.contains("diff-row-"))
+            .unwrap()
+            .to_owned()
+    };
+    assert_ne!(first_diff(&bottom), first_diff(&up));
+
+    app.key(key(KeyCode::End));
+    assert_eq!(render(&mut app, width, height), bottom);
+    app.key(key(KeyCode::PageUp));
+    render(&mut app, width, height);
+    assert!(app.hunk_review.scroll < offset);
+    app.key(key(KeyCode::Home));
+    assert_eq!(render(&mut app, width, height), first);
+
+    for _ in 0..50 {
+        app.key(key(KeyCode::Right));
+    }
+    let right = render(&mut app, width, height);
+    assert!(right.contains("⟨U+001B⟩ tail  ⟨LF⟩"), "{right}");
+    let offset = app.hunk_review.left;
+    assert!(offset > 0);
+    app.key(key(KeyCode::Left));
+    assert_ne!(render(&mut app, width, height), right);
+    assert_eq!(app.hunk_review.left, offset - 8);
+
+    app.key(key(KeyCode::End));
+    render(&mut app, 250, 60);
+    assert_eq!((app.hunk_review.scroll, app.hunk_review.left), (0, 0));
+    // Focus and resize can both change before the next frame.
+    app.key(key(KeyCode::Char('n')));
+    app.key(key(KeyCode::End));
+    let second = render(&mut app, width, height);
+    assert_eq!(app.hunk_review.focus, 1);
+    assert!(second.contains("diff-row-40") && !second.contains("diff-row-01"));
+    assert!(
+        sent.try_recv().is_err(),
+        "viewport navigation sends no requests"
+    );
+}
+
+#[test]
 fn hunk_review_reachable_keys_use_opaque_ids_hashes_and_preserve_composer() {
     let _env = credential_env::EnvGuard::isolated();
     let (mut app, tx, sent) = hunk_test_app();
@@ -86,6 +230,7 @@ fn hunk_review_reachable_keys_use_opaque_ids_hashes_and_preserve_composer() {
         "image.png",
         "binary:",
         "n/p hunk",
+        "N/P pending",
         "a keep",
         "r reject",
         "u undo",
@@ -95,7 +240,8 @@ fn hunk_review_reachable_keys_use_opaque_ids_hashes_and_preserve_composer() {
     ] {
         assert!(screen.contains(expected), "missing {expected}: {screen}");
     }
-    app.key(key(KeyCode::Char('n')));
+    assert!(screen.contains("2 pending · 0 kept · 0 rejected"));
+    app.key(key(KeyCode::Char('N')));
     app.key(key(KeyCode::Char('a')));
     let accept = hunk_next(&sent);
     assert!(
@@ -119,7 +265,8 @@ fn hunk_review_reachable_keys_use_opaque_ids_hashes_and_preserve_composer() {
         .unwrap(),
     );
     app.drain_daemon();
-    app.key(key(KeyCode::Char('p')));
+    assert!(render(&mut app, 110, 30).contains("1 pending · 1 kept · 0 rejected"));
+    app.key(key(KeyCode::Char('P')));
     app.key(key(KeyCode::Char('r')));
     let reject = hunk_next(&sent);
     assert!(
@@ -155,6 +302,12 @@ fn hunk_review_reachable_keys_use_opaque_ids_hashes_and_preserve_composer() {
         .unwrap(),
     );
     app.drain_daemon();
+    let focus = app.hunk_review.focus;
+    app.key(key(KeyCode::Char('N')));
+    assert_eq!(app.hunk_review.focus, focus);
+    assert!(sent.try_recv().is_err());
+    assert_eq!(app.notes.last().unwrap(), "All hunks decided.");
+    assert!(render(&mut app, 110, 30).contains("All hunks decided."));
     app.key(key(KeyCode::Char('a')));
     assert!(
         sent.try_recv().is_err(),
@@ -212,6 +365,7 @@ fn hunk_review_comments_are_literal_and_idle_reply_does_not_start_a_run() {
         if review_id=="opaque-review"&&file_id=="opaque-file"&&hunk_id=="opaque-hunk"&&comment=="/tmp/not-an-upload\nPlease keep ไทย")
     );
     let message = MessageInfo {
+        generated_by: None,
         id: "review-comment".into(),
         session_id: "s1".into(),
         seq: 2,
@@ -257,6 +411,7 @@ fn hunk_review_wrong_owner_hidden_modal_and_reconnect_cannot_mutate() {
         lines: vec!["data".into()],
         top: 0,
         left: 0,
+        viewport: Default::default(),
         styled: vec![],
     });
     for c in ['a', 'r', 'u', 'c'] {

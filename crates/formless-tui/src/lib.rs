@@ -1,8 +1,12 @@
 mod branch_summary;
 pub mod client;
+mod clipboard_write;
 mod clipimg;
 mod commands;
+pub mod console_encoding;
+mod editor_viewport;
 mod external_editor;
+pub use external_editor::windows_editor_command;
 mod external_editor_ui;
 mod highlight;
 mod history_search_view;
@@ -18,10 +22,11 @@ mod keys;
 mod links;
 mod list_paging;
 mod lists;
-mod markdown;
+pub mod markdown;
 mod mermaid;
 mod metrics_tools;
 mod notify;
+mod pager_view;
 mod palette_view;
 mod picker;
 pub mod plain;
@@ -30,7 +35,9 @@ mod profile_context_tests;
 pub mod qr;
 mod query;
 mod review_wrap;
+mod search_display;
 mod search_jump;
+mod session_rename;
 mod session_ui;
 mod settings;
 mod tab_view;
@@ -39,6 +46,9 @@ mod text_history;
 mod theme;
 #[cfg(test)]
 mod toast_preview_tests;
+mod topic;
+mod topic_app;
+mod tour;
 mod ui;
 mod user_commands_ui;
 mod vim;
@@ -50,19 +60,22 @@ use crossterm::terminal::{
 };
 use crossterm::ExecutableCommand;
 use formless_core::auth::has_provider_credential;
-use formless_core::config::{save_api_key, Config};
+use formless_core::capability::cap_family;
+use formless_core::config::Config;
 use formless_core::daemon::ensure_daemon;
+use formless_core::onboarding::{load as load_seen, Seen};
 use formless_core::provider::{list_models_blocking, probe_blocking, ProbeResult};
 use formless_core::Paths;
 use formless_protocol::*;
 use ratatui::prelude::*;
 use ratatui::widgets::*;
-use std::collections::{HashMap, HashSet};
-use std::io::{stdout, Write};
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::io::{stdout, Read, Write};
 use std::sync::mpsc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use client::DaemonClient;
+use i18n::{tr, tr_format};
 
 /// Moving indicators, unless `tui.animations` is off or the environment
 /// asks for reduced motion (`REDUCED_MOTION` / `FORMLESS_REDUCED_MOTION`
@@ -103,6 +116,8 @@ impl MotionCursor {
 }
 
 const SPINNER: [&str; 10] = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+const FORGET_TYPED_CONFIRM_THRESHOLD: usize = 5;
+const FORGET_ARM_TTL: Duration = Duration::from_secs(30);
 
 /// Multi-pane layout is active only when persisted on and wide enough.
 pub(crate) fn pane_layout(multi_pane: bool, width: u16) -> bool {
@@ -152,6 +167,41 @@ fn format_elapsed(d: Duration) -> String {
     }
 }
 
+fn format_live_elapsed(d: Duration) -> String {
+    let s = d.as_secs();
+    if s < 3600 {
+        format_elapsed(d)
+    } else {
+        format!("{}h{:02}m{:02}s", s / 3600, s % 3600 / 60, s % 60)
+    }
+}
+
+fn format_recorded_duration(ms: u64) -> String {
+    match ms {
+        0 => "0s".into(),
+        1..=999 => format!("{ms}ms"),
+        1000..=59_999 if ms / 100 % 10 != 0 => format!("{}.{}s", ms / 1000, ms / 100 % 10),
+        _ => format_live_elapsed(Duration::from_millis(ms)),
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn recorded_invocation_durations_keep_short_and_long_times_readable() {
+    for (ms, expected) in [
+        (0, "0s"),
+        (499, "499ms"),
+        (1000, "1s"),
+        (1175, "1.1s"),
+        (59_999, "59.9s"),
+        (60_000, "1m00s"),
+        (3_600_000, "1h00m00s"),
+        (7_200_000, "2h00m00s"),
+    ] {
+        assert_eq!(format_recorded_duration(ms), expected);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum View {
     Chat,
@@ -187,8 +237,58 @@ impl View {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct McpImportPick {
+    name: String,
+    copy_secrets: bool,
+    allow_unresolved: bool,
+    replace: bool,
+}
+
+fn parse_mcp_import_pick(input: &str) -> std::result::Result<McpImportPick, String> {
+    let mut args = input.split_whitespace();
+    let Some(name) = args.next().filter(|name| !name.starts_with('-')) else {
+        return Err(
+            "usage: /mcp import NAME [--copy-secrets] [--allow-unresolved] [--replace]".into(),
+        );
+    };
+    let mut pick = McpImportPick {
+        name: name.to_string(),
+        copy_secrets: false,
+        allow_unresolved: false,
+        replace: false,
+    };
+    for arg in args {
+        match arg {
+            "--copy-secrets" => pick.copy_secrets = true,
+            "--allow-unresolved" => pick.allow_unresolved = true,
+            "--replace" => pick.replace = true,
+            _ if arg.starts_with('-') => {
+                return Err(format!(
+                    "unknown MCP import flag '{arg}' (valid flags: --copy-secrets, --allow-unresolved, --replace)"
+                ));
+            }
+            _ => {}
+        }
+    }
+    Ok(pick)
+}
+
 #[derive(Clone, PartialEq)]
 enum Pending {
+    MainBackendSubscription,
+    CanvasList {
+        session_id: String,
+        name: String,
+    },
+    CanvasRead {
+        session_id: String,
+        version: formless_protocol::CanvasVersionInfo,
+    },
+    QuestionAnswer {
+        question: OpenQuestion,
+        index: usize,
+    },
     ProviderRetry {
         session_id: String,
     },
@@ -215,6 +315,17 @@ enum Pending {
     /// Refresh the approvals mode of this connection without opening a pager.
     DaemonMode,
     SendMessage,
+    TourSession,
+    TourRun {
+        session_id: String,
+        run_id: String,
+    },
+    TourCleanup,
+    QueuedSave {
+        session_id: String,
+        edit: QueuedEdit,
+        draft: String,
+    },
     /// `/revoke TOOL [CAP]`: the reply says what config trust still allows.
     Revoked,
     /// `/test`, Ctrl+T in the picker: a model test (SPEC §4.3).
@@ -260,6 +371,7 @@ enum Pending {
     SendMcpPrompt,
     McpLog,
     McpTools,
+    McpToolToggle,
     McpCatalog,
     McpAdded,
     /// `/mcp import [NAME]`: list the candidates, or add `mcp_import_pick`.
@@ -289,10 +401,64 @@ enum Pending {
     UpdateModule,
     ListSessions,
     GetSession,
+    GetSessionMetadataOnly,
+    TopicCapability {
+        epoch: u64,
+    },
+    TopicMain {
+        generation: u64,
+        open: bool,
+    },
+    MainBackendCatalog,
+    MainBackendSaved,
+    TopicList {
+        generation: u64,
+    },
+    TopicGet {
+        topic_id: String,
+        epoch: u64,
+    },
+    TopicPropose,
+    TopicApprove {
+        topic_id: String,
+        source_session_id: String,
+        start_after_approval: bool,
+    },
+    TopicStart {
+        topic_id: String,
+    },
+    TopicReject {
+        topic_id: String,
+    },
+    TopicRecover {
+        topic_id: String,
+    },
+    TopicRetry {
+        topic_id: String,
+        feature_id: String,
+    },
+    TopicCancel {
+        topic_id: String,
+    },
+    TopicPermission {
+        permission_id: String,
+    },
+    HarnessPermissions {
+        closed: HashSet<String>,
+    },
+    TopicControl {
+        topic_id: Option<String>,
+        done: String,
+    },
     ReconnectSession,
     CreateSession,
     ForkSession,
-    SearchSessions,
+    SearchSessions {
+        context: search_display::Context,
+        serial: u64,
+        view: View,
+        session: Option<String>,
+    },
     ListTools,
     ListModules,
     ListModelStats,
@@ -311,13 +477,18 @@ enum Pending {
     ListMcpPrompts,
     GetMcpPrompt,
     ListSkills,
+    LoadSkill,
     ListMemories,
     RunMetrics,
     ListBuiltinStats,
     ListJobs,
     JobRuns,
     SkillPreview,
-    Forget,
+    Forget {
+        query: String,
+        generation: u64,
+        session_id: Option<String>,
+    },
     ListAudit,
     DescriptionReviews {
         show: bool,
@@ -339,6 +510,14 @@ enum Pending {
     GapInvocations,
     ListInvocations,
     GetArtifact,
+    GetAttachment {
+        session_id: String,
+        id: String,
+        name: String,
+        offset: usize,
+        total_bytes: Option<usize>,
+        data: Vec<u8>,
+    },
     GenerateProposal,
     ListProviders,
     ListModels,
@@ -353,11 +532,14 @@ enum Pending {
     SetTags,
     ContextReport,
     Security,
-    SuggestName,
+    SuggestName {
+        target: String,
+    },
     ToolMetrics,
     ProposalDiff,
     /// Apply, reject or roll back a Proposal: the answer is a note (errors already are).
     ProposalDecision,
+    Remember,
     Usage,
     RunToolInput,
     RunTool,
@@ -365,7 +547,9 @@ enum Pending {
     TemplateSession,
     ListTemplates,
     SaveTemplate,
-    MentionAttach,
+    MentionAttach {
+        attachment_index: Option<usize>,
+    },
     ApprovalCode,
     /// Providers and Roles for the Settings view.
     SettingsProviders,
@@ -380,11 +564,13 @@ fn attention_key(event: &Event) -> Option<(u8, &str)> {
         | Event::ApprovalAnswered { approval_id, .. }
         | Event::ApprovalClosed { approval_id }
         | Event::ApprovalSummary { approval_id, .. } => Some((0, approval_id)),
-        Event::UserQuestion { question_id, .. } | Event::UserQuestionClosed { question_id } => {
+        Event::UserQuestion { question_id, .. } | Event::UserQuestionClosed { question_id, .. } => {
             Some((1, question_id))
         }
         Event::PromotionApprovalRequested { promotion_id, .. }
         | Event::PromotionApprovalResolved { promotion_id } => Some((2, promotion_id)),
+        Event::HarnessPermissionRequested { permission_id, .. }
+        | Event::HarnessPermissionClosed { permission_id, .. } => Some((3, permission_id)),
         _ => None,
     }
 }
@@ -395,6 +581,7 @@ fn attention_request(event: &Event) -> bool {
         Event::ApprovalRequested { .. }
             | Event::UserQuestion { .. }
             | Event::PromotionApprovalRequested { .. }
+            | Event::HarnessPermissionRequested { .. }
     )
 }
 
@@ -437,7 +624,7 @@ struct ModelOverlay {
     picker: picker::ModelPicker,
     /// `ListModels` metadata per id (efforts, context, prices).
     meta: serde_json::Value,
-    effort_idx: usize,
+    selected_effort: Option<String>,
     /// Opened from Settings: Enter sets the global default.
     default_only: bool,
 }
@@ -445,38 +632,50 @@ struct ModelOverlay {
 impl ModelOverlay {
     /// The efforts the highlighted model accepts (SPEC §4.2): its listed
     /// ones, none when effort has no effect, else all of them.
-    fn efforts(&self) -> Vec<Option<&'static str>> {
+    fn efforts(&self) -> Vec<Option<String>> {
         let id = self.picker.choice().unwrap_or_default();
         let listed = &self.meta[&id]["efforts"];
         match listed.as_array() {
             Some(a) if a.is_empty() => vec![None],
-            Some(a) => {
-                let names: Vec<&str> = a.iter().filter_map(|v| v.as_str()).collect();
-                std::iter::once(None)
-                    .chain(
-                        ALL_EFFORTS
-                            .iter()
-                            .copied()
-                            .filter(|e| names.contains(e))
-                            .map(Some),
-                    )
-                    .collect()
-            }
-            None => EFFORTS.to_vec(),
+            Some(a) => std::iter::once(None)
+                .chain(
+                    a.iter()
+                        .filter_map(|value| value.as_str())
+                        .filter(|effort| !effort.is_empty())
+                        .map(|effort| Some(effort.to_string())),
+                )
+                .collect(),
+            None => EFFORTS
+                .iter()
+                .map(|effort| effort.map(str::to_string))
+                .collect(),
         }
     }
 
     /// The chosen effort, if the highlighted model accepts it.
-    fn effort(&self) -> Option<&'static str> {
+    fn effort(&self) -> Option<String> {
         let all = self.efforts();
-        all.get(self.effort_idx % all.len().max(1))
-            .copied()
-            .flatten()
+        let idx = all
+            .iter()
+            .position(|effort| effort == &self.selected_effort)
+            .unwrap_or(0);
+        all[idx].clone()
+    }
+
+    fn cycle_effort(&mut self, backwards: bool) {
+        let all = self.efforts();
+        let current = all
+            .iter()
+            .position(|effort| effort == &self.selected_effort)
+            .unwrap_or(0);
+        let next = if backwards {
+            (current + all.len() - 1) % all.len()
+        } else {
+            (current + 1) % all.len()
+        };
+        self.selected_effort = all[next].clone();
     }
 }
-
-/// Every effort level a model may accept, lowest first.
-const ALL_EFFORTS: [&str; 4] = ["minimal", "low", "medium", "high"];
 
 /// A Session's unsent input and attachments.
 #[derive(Default)]
@@ -485,18 +684,35 @@ struct Draft {
     attachments: Vec<(String, Vec<u8>)>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct QueuedEdit {
+    id: i64,
+    revision: i64,
+    stale: bool,
+}
+
 /// Where text drafts persist between TUI starts.
 fn drafts_file(paths: &Paths) -> std::path::PathBuf {
     paths.data_dir.join("tui-drafts.json")
 }
 
-/// A bulk action on marked Sessions that needs typed input first.
+/// A TUI bulk action that needs typed input first.
 #[derive(Debug, Clone, Copy, PartialEq)]
 enum BulkAction {
     /// The user must type `delete` to confirm.
     Delete,
+    /// The user must type `delete` to confirm memory deletion.
+    Forget { expires_at: Instant },
     /// The input is tags to add.
     Tag,
+}
+
+#[derive(Debug, Clone)]
+struct ForgetArm {
+    query: String,
+    memory_ids: Vec<String>,
+    session_id: Option<String>,
+    expires_at: Instant,
 }
 
 /// What a mouse click can hit.
@@ -510,6 +726,15 @@ enum Click {
     Proposal(usize),
     /// A persisted tool call's header in the chat.
     Call(String),
+}
+
+/// Pasted search queries stay on one line without joining separate words.
+fn single_line_query_paste(text: &str) -> String {
+    text.replace("\r\n", "\n")
+        .replace(['\r', '\n'], " ")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
 }
 
 /// The Ctrl+F find bar: the query, the current match and, from the last
@@ -549,11 +774,12 @@ struct PendingSend {
     waiting: usize,
     /// Keep bytes until SendMessage is actually issued, so an interrupted
     /// attachment stage can restore the user's original draft.
-    attachments: Vec<(String, Vec<u8>)>,
+    attachments: Vec<Option<(String, Vec<u8>)>>,
 }
 
 /// An open `ask_user` call (SPEC §5.5); `answers` fills as the user
 /// answers its questions in order.
+#[derive(Clone, PartialEq)]
 struct OpenQuestion {
     id: String,
     session_id: String,
@@ -564,6 +790,8 @@ struct OpenQuestion {
     cursor: usize,
     /// Ticked options of a multi-select question.
     checked: Vec<bool>,
+    /// The Formless model may not answer this one.
+    user_only: bool,
 }
 
 impl OpenQuestion {
@@ -575,6 +803,7 @@ impl OpenQuestion {
             answers: Vec::new(),
             cursor: 0,
             checked: Vec::new(),
+            user_only: false,
         };
         q.reset_choice();
         q
@@ -663,14 +892,17 @@ struct ApprovalReq {
 }
 
 fn approval_inspection_lines(req: &ApprovalReq, summary: Option<&str>) -> Vec<String> {
+    use text::escape_approval_controls as approval_text;
+
     let mut lines = vec![
-        format!("Tool {} v{}", req.tool_name, req.version),
+        format!("Tool {} v{}", approval_text(&req.tool_name), req.version),
         format!("Memory: {} MB", req.memory_mb),
         "Capabilities requested:".into(),
     ];
     for capability in &req.capabilities {
         lines.push(format!(
-            "  {capability}{}",
+            "  {}{}",
+            approval_text(capability),
             if req.already_allowed.contains(capability) {
                 " (already allowed)"
             } else {
@@ -682,26 +914,30 @@ fn approval_inspection_lines(req: &ApprovalReq, summary: Option<&str>) -> Vec<St
         }
     }
     if let Some(session) = &req.session_id {
-        lines.push(format!("Session: {session}"));
+        lines.push(format!("Session: {}", approval_text(session)));
     }
     if let Some(summary) = summary {
         lines.push(format!("AI summary (may be wrong): {summary}"));
     }
     if let Some(detail) = &req.detail {
         lines.push("Approval details:".into());
-        lines.extend(detail.lines().map(str::to_string));
+        lines.extend(detail.lines().map(|line| approval_text(line).into_owned()));
     }
     if let Some(context) = &req.context {
         if let Some(run) = &context.run_id {
-            lines.push(format!("Run: {run}"));
+            lines.push(format!("Run: {}", approval_text(run)));
         }
-        lines.extend(formless_protocol::approval_context_lines(context));
+        lines.extend(
+            formless_protocol::approval_context_lines(context)
+                .into_iter()
+                .map(|line| approval_text(&line).into_owned()),
+        );
     } else {
         lines.push("This daemon did not supply call/source evidence.".into());
     }
     if let Some(code) = &req.code_preview {
         lines.push("Code preview for this approval (first lines):".into());
-        lines.extend(code.lines().map(str::to_string));
+        lines.extend(code.lines().map(|line| approval_text(line).into_owned()));
     }
     lines.push(
         "Close this inspector, then v to fetch the full Tool code for the approval version.".into(),
@@ -787,16 +1023,16 @@ impl Wizard {
         // Remember previous startup options: a saved config starts at the
         // API-key step (Esc returns to the URL), with model/effort restored.
         let has_saved = !cfg.provider.base_url.trim().is_empty();
-        let preset = formless_core::presets::for_url(&cfg.provider.base_url);
+        let preset = formless_core::presets::for_provider(&cfg.provider);
         let (step, status) = if has_saved {
             (
                 WizardStep::ApiKey,
-                "Saved setup found. Enter a replacement API key, or press Enter to reuse its stored key when available (Esc to choose another provider).".into(),
+                tr("Saved setup found. Enter a replacement API key, or press Enter to reuse its stored key when available (Esc to choose another provider).").into(),
             )
         } else {
             (
                 WizardStep::PickPreset,
-                "Welcome to Formless. Choose your model provider.".into(),
+                tr("Welcome to Formless. Choose your model provider.").into(),
             )
         };
         let preset_idx = preset
@@ -849,7 +1085,7 @@ impl Wizard {
         w.profile = paths.profile.clone();
         if !cfg.provider.is_configured() {
             w.setup_hint = formless_core::profile_setup::alternate_setup_hint(paths)
-                .map(|hint| format!("This profile needs setup. {hint}"));
+                .map(|hint| tr_format("This profile needs setup. {}", &[&hint]));
         }
         w
     }
@@ -912,7 +1148,7 @@ impl Wizard {
         match d["step"].as_str() {
             Some("base_url") => {
                 self.step = WizardStep::BaseUrl;
-                self.status = "Welcome back. Enter your provider base URL.".into();
+                self.status = tr("Welcome back. Enter your provider base URL.").into();
             }
             Some("api_key" | "model" | "effort") if local => {
                 self.retry_fetch = true;
@@ -920,9 +1156,9 @@ impl Wizard {
             }
             Some("api_key" | "model" | "effort") if !self.base_url.is_empty() => {
                 self.enter_api_key_step();
-                self.status = format!(
+                self.status = tr_format(
                     "Welcome back: you were setting up {}. {}",
-                    self.base_url, self.status
+                    &[&self.base_url, &self.status],
                 );
             }
             _ => {}
@@ -1027,7 +1263,8 @@ impl Wizard {
         self.api_key = self.api_key.trim().to_string();
         if self.api_key.chars().any(char::is_whitespace) {
             self.status =
-                "The API key contains whitespace inside it. Remove it before continuing.".into();
+                tr("The API key contains whitespace inside it. Remove it before continuing.")
+                    .into();
             false
         } else {
             true
@@ -1061,16 +1298,27 @@ impl Wizard {
     fn enter_api_key_step(&mut self) {
         self.hide_key();
         self.step = WizardStep::ApiKey;
-        let mut status = String::from("Enter your API key (stored in the OS keychain).");
+        let mut status = tr("Enter your API key (stored in the OS keychain).").to_string();
         if let Some(p) = self.preset {
             if let Some(url) = p.key_url {
-                status.push_str(&format!(" Get one at {url}"));
+                status.push_str(&tr_format(" Get one at {}", &[url]));
             }
             if let Some((var, _)) = formless_core::presets::env_key(p) {
-                status = format!("Found ${var}: press Enter to use it, or type a different key.");
+                status = tr_format(
+                    "Found ${}: press Enter to use it, or type a different key.",
+                    &[var],
+                );
             }
         }
         self.status = status;
+    }
+
+    fn apply_provider_endpoint(&self, provider: &mut formless_core::config::ProviderCfg) {
+        provider.base_url = self.base_url.trim().to_string();
+        provider.preset = self.preset.map(|preset| preset.id.to_string());
+        if let Some(preset) = self.preset {
+            provider.api_style = preset.api_style.to_string();
+        }
     }
 
     /// List the endpoint's models in the background (`FetchModels`).
@@ -1082,13 +1330,11 @@ impl Wizard {
         self.invalidate_jobs();
         let generation = self.generation;
         self.step = WizardStep::FetchModels;
-        self.status = format!("Fetching models from {}…", self.base_url.trim());
-        let (tx, mut cfg) = (self.job_tx.clone(), Config::default());
-        cfg.provider.base_url = self.base_url.trim().to_string();
-        if let Some(p) = self.preset {
-            cfg.provider.api_style = p.api_style.to_string();
-        }
-        let (pcfg, key) = (cfg.provider.clone(), self.api_key.clone());
+        self.status = tr_format("Fetching models from {}…", &[self.base_url.trim()]);
+        let tx = self.job_tx.clone();
+        let mut pcfg = formless_core::config::ProviderCfg::default();
+        self.apply_provider_endpoint(&mut pcfg);
+        let key = self.api_key.clone();
         std::thread::spawn(move || {
             let _ = tx.send(WizardJob::Models(
                 generation,
@@ -1116,13 +1362,20 @@ impl Wizard {
             }
             self.preset = None;
             self.step = WizardStep::BaseUrl;
-            self.status = "Enter your provider base URL (any OpenAI-compatible endpoint).".into();
+            self.status =
+                tr("Enter your provider base URL (any OpenAI-compatible endpoint).").into();
             return;
         };
-        let endpoint = self
-            .local_offer_for(p.id)
-            .map(|offer| offer.base_url.clone())
-            .unwrap_or_else(|| p.base_url.to_string());
+        let endpoint = if p.local
+            && self.preset.is_some_and(|old| old.id == p.id)
+            && !self.base_url.trim().is_empty()
+        {
+            self.base_url.trim().to_string()
+        } else {
+            self.local_offer_for(p.id)
+                .map(|offer| offer.base_url.clone())
+                .unwrap_or_else(|| p.base_url.to_string())
+        };
         if self.preset.map(|old| old.id) != Some(p.id)
             || self.credential_endpoint != endpoint.trim()
         {
@@ -1145,35 +1398,6 @@ impl Wizard {
     }
 }
 
-/// One-time onboarding moments already shown (#393, #394).
-#[derive(Debug, Default, Clone)]
-struct Seen {
-    /// The first-approval explainer.
-    approval_help: bool,
-    /// The tour was offered, and finished or skipped.
-    tour_offered: bool,
-    tour_done: bool,
-}
-
-fn seen_file(paths: &Paths) -> std::path::PathBuf {
-    paths.data_dir.join("tui-seen.json")
-}
-
-fn load_seen(paths: &Paths) -> Seen {
-    let v: serde_json::Value = std::fs::read_to_string(seen_file(paths))
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
-    Seen {
-        approval_help: v["approval_help"] == true,
-        tour_offered: v["tour_offered"] == true,
-        tour_done: v["tour_done"] == true,
-    }
-}
-
-/// The tour's sample task: small, and it makes the agent build a Tool.
-const TOUR_TASK: &str = "Build a Tool that counts the words, lines and characters of a text, then use it on: \"The quick brown fox jumps over the lazy dog.\"";
-
 #[cfg(test)]
 fn wizard_draft_file(paths: &Paths) -> std::path::PathBuf {
     formless_core::setup_draft::file(paths)
@@ -1189,6 +1413,8 @@ struct PendingStep {
     step_id: String,
     tool_name: String,
     arguments: String,
+    /// The last edit sent, kept so a rejected edit can be fixed and resent.
+    draft: Option<String>,
     index: usize,
     count: usize,
 }
@@ -1196,8 +1422,40 @@ struct PendingStep {
 struct Activity {
     label: String,
     since: Instant,
+    answering: bool,
     /// A provider retry: when the next attempt is sent, and "(2/5)".
-    retry: Option<(Instant, String)>,
+    retry: Option<RetryActivity>,
+}
+
+struct RetryActivity {
+    run_id: String,
+    at: Instant,
+    clear_at: Instant,
+    count: String,
+    model: String,
+}
+
+const RETRY_ACTIVITY_GRACE: Duration = Duration::from_secs(30);
+
+fn retry_deadlines(retry_at_ms: u64, wait_secs: u64) -> (Instant, Instant) {
+    let now = Instant::now();
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+        .min(u64::MAX as u128) as u64;
+    let retry_at_ms = if retry_at_ms == 0 {
+        now_ms.saturating_add(wait_secs.saturating_mul(1000))
+    } else {
+        retry_at_ms
+    };
+    let retry_in = Duration::from_millis(retry_at_ms.saturating_sub(now_ms));
+    let clear_in = Duration::from_millis(
+        retry_at_ms
+            .saturating_add(RETRY_ACTIVITY_GRACE.as_millis() as u64)
+            .saturating_sub(now_ms),
+    );
+    (now + retry_in, now + clear_in)
 }
 
 struct EditorReview {
@@ -1428,9 +1686,9 @@ struct Pager {
     top: usize,
     /// Columns scrolled to the right (←/→), for wide content.
     left: usize,
-    /// Highlighted lines, shown instead of `lines` while not scrolled
-    /// sideways.
+    /// Highlighted lines for entries that carry presentation styles.
     styled: Vec<Line<'static>>,
+    viewport: pager_view::View,
 }
 
 struct LiveToolCall {
@@ -1511,7 +1769,12 @@ fn subagent_line(m: &serde_json::Value) -> String {
         ),
         None => m["content"].as_str().unwrap_or_default().replace('\n', " "),
     };
-    format!("  [{role}] {}", truncate_chars(&text, 120))
+    let served = m["meta"]["model"]["name"]
+        .as_str()
+        .zip(m["meta"]["model"]["via"].as_str())
+        .map(|(name, via)| format!(" · via {name} ({via})"))
+        .unwrap_or_default();
+    format!("  [{role}] {}{served}", truncate_chars(&text, 120))
 }
 
 /// Identifies a rendered streaming prefix without hashing all of it: the
@@ -1523,6 +1786,107 @@ struct StreamKey {
     head: u64,
     tail: u64,
     width: usize,
+}
+
+const MARKDOWN_CACHE_BYTES: usize = 8 * 1024 * 1024;
+
+#[derive(Clone, Eq, Hash, Ord, PartialEq, PartialOrd)]
+struct MarkdownKey {
+    id: String,
+    content_len: usize,
+    width: usize,
+}
+
+struct MarkdownCacheEntry {
+    rendered: markdown::Rendered,
+    bytes: usize,
+    used: u64,
+}
+
+#[derive(Default)]
+struct MarkdownCache {
+    entries: HashMap<MarkdownKey, MarkdownCacheEntry>,
+    lru: BTreeSet<(u64, MarkdownKey)>,
+    bytes: usize,
+    clock: u64,
+}
+
+impl MarkdownCache {
+    fn get(&mut self, key: &MarkdownKey) -> Option<markdown::Rendered> {
+        let entry = self.entries.get_mut(key)?;
+        self.lru.remove(&(entry.used, key.clone()));
+        self.clock = self.clock.wrapping_add(1);
+        entry.used = self.clock;
+        self.lru.insert((entry.used, key.clone()));
+        Some(entry.rendered.clone())
+    }
+
+    fn insert(&mut self, key: MarkdownKey, rendered: markdown::Rendered) {
+        let bytes = rendered_size(&rendered);
+        if bytes == 0 || bytes > MARKDOWN_CACHE_BYTES {
+            return;
+        }
+        if let Some(old) = self.entries.remove(&key) {
+            self.bytes = self.bytes.saturating_sub(old.bytes);
+            self.lru.remove(&(old.used, key.clone()));
+        }
+        while self.bytes.saturating_add(bytes) > MARKDOWN_CACHE_BYTES {
+            let Some((used, oldest)) = self.lru.pop_first() else {
+                break;
+            };
+            if let Some(evicted) = self.entries.remove(&oldest) {
+                self.bytes = self.bytes.saturating_sub(evicted.bytes);
+                debug_assert_eq!(evicted.used, used);
+            }
+        }
+        self.clock = self.clock.wrapping_add(1);
+        let used = self.clock;
+        self.bytes = self.bytes.saturating_add(bytes);
+        self.entries.insert(
+            key.clone(),
+            MarkdownCacheEntry {
+                rendered,
+                bytes,
+                used,
+            },
+        );
+        self.lru.insert((used, key));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+        self.bytes = 0;
+    }
+}
+
+fn rendered_size(rendered: &markdown::Rendered) -> usize {
+    let lines = rendered.lines.iter().fold(
+        rendered
+            .lines
+            .capacity()
+            .saturating_mul(std::mem::size_of::<Line<'static>>()),
+        |bytes, line| {
+            let span_bytes = line.spans.iter().fold(0usize, |total, span| {
+                total.saturating_add(span.content.len())
+            });
+            bytes
+                .saturating_add(
+                    line.spans
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<Span<'static>>()),
+                )
+                .saturating_add(span_bytes)
+        },
+    );
+    let links = rendered.links.iter().fold(
+        rendered
+            .links
+            .capacity()
+            .saturating_mul(std::mem::size_of::<markdown::Link>()),
+        |bytes, link| bytes.saturating_add(link.target.len()),
+    );
+    lines.saturating_add(links)
 }
 
 impl StreamKey {
@@ -1586,6 +1950,37 @@ fn window_source_text(source: &str) -> &'static str {
 fn truncate_chars(s: &str, max: usize) -> String {
     let flat: String = s.chars().map(|c| if c == '\n' { ' ' } else { c }).collect();
     text::truncate(&flat, max)
+}
+
+fn memory_activity_note(memory: &formless_protocol::MemoryInfo) -> String {
+    let source = match memory.session_id.as_deref() {
+        Some(session) => format!(
+            "from session {}",
+            plain::display_text(&truncate_chars(session, 8))
+        ),
+        None => plain::display_text(&memory.author),
+    };
+    format!(
+        "memory {} [{}{}] {} · {source}",
+        plain::display_text(&memory.id),
+        plain::display_text(&memory.scope),
+        if memory.enabled { "" } else { ", off" },
+        plain::display_text(&memory.text),
+    )
+}
+
+fn memory_remember_notice(result: &serde_json::Value) -> String {
+    let text = result
+        .get("text")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("memory");
+    if result.get("enabled").and_then(serde_json::Value::as_bool) == Some(false) {
+        format!(
+            "already remembered (disabled): {text} — it remains off until you explicitly enable it"
+        )
+    } else {
+        format!("remembered: {text}")
+    }
 }
 
 /// Borrow this Session's user payloads; collecting the iterator copies only
@@ -1658,7 +2053,13 @@ struct App {
     wizard: Option<Wizard>,
     client: Option<DaemonClient>,
     inbox: Option<mpsc::Receiver<ServerMessage>>,
+    clipboard_write: clipboard_write::ClipboardWrite,
     sessions: Vec<SessionInfo>,
+    topic: topic::State,
+    topic_main_generation: u64,
+    topic_list_generation: u64,
+    topic_epoch: u64,
+    pending_topic_actions: HashSet<String>,
     session_idx: usize,
     session_filter: lists::ListFilter,
     session_comparison_revision: u64,
@@ -1667,6 +2068,7 @@ struct App {
     editor_generation: u64,
     current: Option<String>,
     messages: Vec<MessageInfo>,
+    canvas_version: Option<formless_protocol::CanvasVersionInfo>,
     streaming: String,
     /// Live reasoning for the current Run (ephemeral; never persisted).
     thinking: String,
@@ -1715,6 +2117,8 @@ struct App {
     pending_since: HashMap<u64, Instant>,
     /// `Status.secure` of the daemon this TUI is attached to.
     daemon_secure: Option<bool>,
+    attachment_limits: Option<AttachmentLimits>,
+    shares_approval_help: bool,
     /// What the last `/revoke` named, for its reply.
     revoking: String,
     tools: Vec<ToolInfo>,
@@ -1760,6 +2164,7 @@ struct App {
     /// Files and pasted images for the next message, shown as chips in
     /// the input and uploaded when it is sent (SPEC §5.6).
     attachments: Vec<(String, Vec<u8>)>,
+    attachment_temp_dir: Option<std::path::PathBuf>,
     /// Local prompt-template cache, bound to this Session's working directory.
     user_commands: std::cell::RefCell<user_commands_ui::State>,
     /// The `/` palette's selected row.
@@ -1770,6 +2175,7 @@ struct App {
     /// (key, text), the key being saved and the last error by key.
     settings_sel: usize,
     settings_edit: Option<(String, input::InputLine)>,
+    settings_download_armed: bool,
     settings_saving: Option<String>,
     settings_error: Option<(String, String)>,
     settings_form: Option<settings::Form>,
@@ -1794,6 +2200,7 @@ struct App {
     /// Open `ask_user` calls. The next typed line answers the current
     /// Session's oldest one, one question at a time.
     questions: Vec<OpenQuestion>,
+    questions_awaiting_close: HashMap<String, String>,
     /// Latest Run usage per Session, for the status line (SPEC §10.6).
     run_usage: HashMap<String, formless_protocol::UsageInfo>,
     /// The current Session's Runs, for the footer under each answer.
@@ -1808,10 +2215,15 @@ struct App {
     /// calls expanded to show their input and result (SPEC §10.2).
     call_focus: Option<String>,
     expanded_calls: HashSet<String>,
+    expanded_calls_revision: u64,
     /// Scroll the chat to the focused call on the next draw.
     scroll_to_focus: bool,
     /// Wrapped row of each user message, from the last draw.
     user_rows: Vec<usize>,
+    user_rows_generation: u64,
+    chat_index: std::cell::RefCell<ChatIndex>,
+    #[cfg(test)]
+    reference_chat_render: bool,
     /// Ctrl+F find in this Session (SPEC §10.2).
     find: Option<FindBar>,
     /// An edit that would discard later turns waits for a second Enter.
@@ -1827,6 +2239,7 @@ struct App {
     /// The chat's inner area in the last frame, and the OSC 8 links
     /// painted over it (SPEC §10.2).
     chat_area: Option<Rect>,
+    chat_markdown_links: Vec<links::Painted>,
     hyperlinks: bool,
     /// Path words already checked against the filesystem: their
     /// `file://` target when the file exists.
@@ -1834,6 +2247,7 @@ struct App {
     /// Inline images (SPEC §10.2): the terminal's protocol, the
     /// thumbnails this frame places and those last sent.
     image_proto: Option<images::Protocol>,
+    kitty_images_suppressed: bool,
     /// Side pane widths in the multi-pane layout, percent (left, right).
     pane_widths: (u16, u16),
     /// While an approval is open: whether keys go to the input (Tab
@@ -1876,7 +2290,7 @@ struct App {
     subagents: Vec<SubagentInfo>,
     import_mode: Option<ImportKind>,
     /// The Session being renamed (the input holds its new name).
-    renaming: Option<String>,
+    renaming: Option<session_rename::Rename>,
     /// The Session whose instructions the input is editing.
     instructing: Option<String>,
     /// Sessions marked with Space for a bulk action (SPEC §10.4), and a
@@ -1892,12 +2306,10 @@ struct App {
     approval_summaries: HashMap<String, String>,
     /// Batch positions of held calls, by approval id (SPEC §5.2) …
     approval_batches: HashMap<String, ApprovalBatch>,
-    /// `/forget`: the query whose matches were just listed (the same
-    /// command again deletes them), the current query, and whether this
-    /// answer deletes.
-    forget_arm: Option<String>,
-    forget_query: String,
-    forget_confirm: bool,
+    /// The exact memory ids listed by `/forget`, pending until confirmation,
+    /// expiry, or another command, chat message, or Session switch.
+    forget_arm: Option<ForgetArm>,
+    forget_generation: u64,
     /// Path scopes an approval offers, each with the one picked (0 = the
     /// path itself), by approval id (SPEC §10.3).
     approval_scopes: HashMap<String, Vec<(PathOption, usize)>>,
@@ -1924,6 +2336,8 @@ struct App {
     /// shown before saving (SPEC §10.4).
     editor_review: Option<EditorReview>,
     search_hits: Vec<SearchHit>,
+    search_context: Option<search_display::Context>,
+    search_serial: u64,
     search_jump: Option<search_jump::Target>,
     search_idx: usize,
     search_mode: bool,
@@ -1932,7 +2346,7 @@ struct App {
     /// the chat and editable with `/queue`.
     queued: Vec<formless_protocol::QueuedMessage>,
     /// `/queue edit N`: the queued message the input replaces.
-    editing_queued: Option<i64>,
+    editing_queued: Option<QueuedEdit>,
     /// The last long Run's "What I did" recap, and whether `/recap`
     /// expanded it.
     recap: Option<formless_protocol::RunRecap>,
@@ -1940,22 +2354,23 @@ struct App {
     recap_run_id: Option<String>,
     run_state_revision: u64,
     run_state_reads: HashMap<u64, (String, u64)>,
+    retry_activity_revision: u64,
+    retry_activity_reads: HashMap<u64, (String, u64, HashSet<String>)>,
     /// The agent's checklist (`update_plan`), pinned under the chat.
     plan: Vec<formless_protocol::PlanItem>,
     plan_state: Option<formless_protocol::PlanState>,
-    /// `/mcp import NAME`: the server to add once the candidates arrive.
-    mcp_import_pick: Option<String>,
+    /// Validated `/mcp import NAME` options to apply once candidates arrive.
+    mcp_import_pick: Option<McpImportPick>,
     /// An Ollama download in progress (`/pull`), for the status bar.
     pull_status: Option<String>,
     /// One-time onboarding moments, persisted.
     seen: Seen,
-    /// The guided tour's stage while it runs (`/tour`): 1 sent the task,
-    /// 2 the Tool exists, 3 done.
-    tour: Option<u8>,
+    tour: Option<tour::Tour>,
     /// The daemon connection was lost: (since, last reconnect attempt).
     offline: Option<(Instant, Instant)>,
     /// The authoritative Session read required before leaving reconnect mode.
     reconnect_request: Option<(u64, String)>,
+    reconnect_retry_revision: u64,
     reconnect_events: Vec<Event>,
     /// Step mode (`/step`) for the Session on screen, the call waiting
     /// for a decision, and whether the input holds its edited arguments.
@@ -1965,39 +2380,90 @@ struct App {
     should_quit: bool,
     /// Rendered Markdown of settled messages, keyed by content and width.
     /// Rendered settled messages by (id, content length, width).
-    md_cache: std::cell::RefCell<HashMap<(String, usize, usize), Vec<Line<'static>>>>,
+    md_cache: std::cell::RefCell<MarkdownCache>,
     /// Clickable regions of the last frame (SPEC §10.5), and the last
     /// click for double-click detection.
     click_targets: std::cell::RefCell<Vec<(Rect, Click)>>,
+    /// The visible list panel in the last frame, if it can show a selectable row.
+    list_wheel_region: std::cell::Cell<Option<(View, Rect)>>,
     draft_hits: std::cell::RefCell<Vec<(Rect, usize)>>,
     selecting_draft: bool,
     last_click: Option<(Click, Instant)>,
     /// The streaming answer's settled prefix: (key, rendered lines).
-    stream_cache: std::cell::RefCell<Option<(StreamKey, Vec<Line<'static>>)>>,
+    stream_cache: std::cell::RefCell<Option<(StreamKey, markdown::Rendered)>>,
+}
+
+impl Drop for App {
+    fn drop(&mut self) {
+        if let Some(dir) = self.attachment_temp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
 }
 
 impl App {
     /// Markdown for a settled message, rendered once per message and width
     /// (assistant messages never change; reloads clear the cache).
-    fn markdown_cached(&self, m: &MessageInfo, width: usize) -> Vec<Line<'static>> {
+    fn markdown_cached(&self, m: &MessageInfo, width: usize) -> markdown::Rendered {
         let content = &m.content;
-        let key = (m.id.clone(), content.len(), width);
+        let key = MarkdownKey {
+            id: m.id.clone(),
+            content_len: content.len(),
+            width,
+        };
         let mut cache = self.md_cache.borrow_mut();
         if let Some(lines) = cache.get(&key) {
-            return lines.clone();
+            return lines;
         }
-        if cache.len() > 1024 {
-            cache.clear();
-        }
-        let lines = markdown::render(content, self.color, "  ", width);
+        let lines = markdown::render_with_links(content, self.color, "  ", width);
         cache.insert(key, lines.clone());
         lines
+    }
+
+    fn invalidate_chat_index(&mut self) {
+        self.chat_index.borrow_mut().reset();
+        self.user_rows_generation = u64::MAX;
+    }
+
+    fn replace_messages(&mut self, messages: Vec<MessageInfo>) {
+        self.messages = messages;
+        self.md_cache.borrow_mut().clear();
+        self.invalidate_chat_index();
+    }
+
+    fn replace_session_runs(&mut self, runs: Vec<RunMetricsInfo>) {
+        self.session_runs = runs;
+        self.invalidate_chat_index();
+    }
+
+    fn toggle_expanded_call(&mut self, id: &str) {
+        if !self.expanded_calls.remove(id) {
+            self.expanded_calls.insert(id.to_string());
+        }
+        self.expanded_calls_revision = self.expanded_calls_revision.wrapping_add(1);
+    }
+
+    fn expand_all_calls(&mut self) {
+        let mut changed = false;
+        for id in self.call_ids() {
+            changed |= self.expanded_calls.insert(id);
+        }
+        if changed {
+            self.expanded_calls_revision = self.expanded_calls_revision.wrapping_add(1);
+        }
+    }
+
+    fn collapse_all_calls(&mut self) {
+        if !self.expanded_calls.is_empty() {
+            self.expanded_calls.clear();
+            self.expanded_calls_revision = self.expanded_calls_revision.wrapping_add(1);
+        }
     }
 
     /// The live answer, rendered incrementally: everything up to its last
     /// block boundary is rendered once and reused while tokens arrive, so
     /// each frame only renders the unfinished tail block.
-    fn streaming_markdown(&self, width: usize) -> Vec<Line<'static>> {
+    fn streaming_markdown(&self, width: usize) -> markdown::Rendered {
         let text = &self.streaming;
         let split = stable_prefix_len(text);
         let (prefix, tail) = text.split_at(split);
@@ -2006,21 +2472,23 @@ impl App {
         let mut lines = match cache.as_ref() {
             Some((k, lines)) if *k == key => lines.clone(),
             _ => {
-                let lines = markdown::render(prefix, self.color, "  ", width);
+                let lines = markdown::render_with_links(prefix, self.color, "  ", width);
                 *cache = Some((key, lines.clone()));
                 lines
             }
         };
-        if !lines.is_empty() && !tail.is_empty() {
+        if !lines.lines.is_empty() && !tail.is_empty() {
             // The block gap a single render would put between them.
-            lines.push(Line::default());
+            lines.lines.push(Line::default());
         }
-        lines.extend(markdown::render(tail, self.color, "  ", width));
+        markdown::render_with_links(tail, self.color, "  ", width)
+            .append_to(&mut lines.lines, &mut lines.links);
         lines
     }
 
     fn new(paths: Paths) -> Result<Self> {
         let cfg = Config::load(&paths)?;
+        i18n::set(&cfg.tui.language);
         let chosen = theme::from_config(&cfg.tui.theme, &cfg.tui.colors);
         // Overrides that would be hard to read are used, with a note.
         let theme_warnings = theme::contrast_warnings(&chosen);
@@ -2036,7 +2504,8 @@ impl App {
             cfg.provider.is_configured() && cfg.provider.oauth() && !has_credential;
         let mut app = Self {
             wizard: if needs_wizard {
-                Some(Wizard::start(&cfg, &paths))
+                // Setup choices can be saved; runtime overrides cannot seed them.
+                Some(Wizard::start(&Config::load_file_only(&paths)?, &paths))
             } else {
                 None
             },
@@ -2045,7 +2514,13 @@ impl App {
             view: View::Chat,
             client: None,
             inbox: None,
+            clipboard_write: Default::default(),
             sessions: Vec::new(),
+            topic: topic::State::default(),
+            topic_main_generation: 0,
+            topic_list_generation: 0,
+            topic_epoch: 0,
+            pending_topic_actions: HashSet::new(),
             session_idx: 0,
             session_filter: lists::ListFilter::default(),
             session_comparison_revision: 0,
@@ -2054,6 +2529,7 @@ impl App {
             editor_generation: 0,
             current: None,
             messages: Vec::new(),
+            canvas_version: None,
             streaming: String::new(),
             thinking: String::new(),
             show_thinking: true,
@@ -2063,10 +2539,7 @@ impl App {
             vim_input: vim::Vim::default(),
             vim_help: false,
             show_timestamps: cfg.tui.timestamps,
-            animations: {
-                i18n::set(&cfg.tui.language);
-                animations_enabled(cfg.tui.animations)
-            },
+            animations: animations_enabled(cfg.tui.animations),
             hyperlinks: links::enabled(&cfg.tui.hyperlinks),
             model_label: cfg.provider.model.clone(),
             tick: 0,
@@ -2089,6 +2562,8 @@ impl App {
             pending: HashMap::new(),
             pending_since: HashMap::new(),
             daemon_secure: None,
+            attachment_limits: None,
+            shares_approval_help: false,
             revoking: String::new(),
             tools: Vec::new(),
             tool_idx: 0,
@@ -2119,11 +2594,13 @@ impl App {
             import_description_preview: None,
             import_description_requested: None,
             attachments: Vec::new(),
+            attachment_temp_dir: None,
             user_commands: Default::default(),
             palette_sel: 0,
             palette_hidden: None,
             settings_sel: 0,
             settings_edit: None,
+            settings_download_armed: false,
             settings_saving: None,
             settings_error: None,
             settings_form: None,
@@ -2138,6 +2615,7 @@ impl App {
             conn: None,
             others: Vec::new(),
             questions: Vec::new(),
+            questions_awaiting_close: HashMap::new(),
             run_usage: HashMap::new(),
             context_fill: HashMap::new(),
             session_runs: Vec::new(),
@@ -2145,16 +2623,23 @@ impl App {
             last_error: None,
             call_focus: None,
             expanded_calls: HashSet::new(),
+            expanded_calls_revision: 0,
             scroll_to_focus: false,
             user_rows: Vec::new(),
+            user_rows_generation: 0,
+            chat_index: Default::default(),
+            #[cfg(test)]
+            reference_chat_render: false,
             find: None,
             edit_armed: false,
             fork_prefill: None,
             drafts: HashMap::new(),
             target_flash: None,
             chat_area: None,
+            chat_markdown_links: Vec::new(),
             path_cache: HashMap::new(),
             image_proto,
+            kitty_images_suppressed: false,
             pane_widths: pane_widths(&cfg.tui.pane_widths),
             input_focus: false,
             approval_explain: false,
@@ -2190,8 +2675,7 @@ impl App {
             approval_scopes: HashMap::new(),
             scope_focus: HashMap::new(),
             forget_arm: None,
-            forget_query: String::new(),
-            forget_confirm: false,
+            forget_generation: 0,
             grants_family: None,
             broad_arm: None,
             batch_answers: HashMap::new(),
@@ -2204,6 +2688,8 @@ impl App {
             editor: None,
             editor_review: None,
             search_hits: Vec::new(),
+            search_context: None,
+            search_serial: 0,
             search_jump: None,
             search_idx: 0,
             search_mode: false,
@@ -2215,11 +2701,14 @@ impl App {
             recap_run_id: None,
             run_state_revision: 0,
             run_state_reads: HashMap::new(),
+            retry_activity_revision: 0,
+            retry_activity_reads: HashMap::new(),
             plan: Vec::new(),
             plan_state: None,
             mcp_import_pick: None,
             offline: None,
             reconnect_request: None,
+            reconnect_retry_revision: 0,
             reconnect_events: Vec::new(),
             seen: Seen::default(),
             tour: None,
@@ -2230,12 +2719,13 @@ impl App {
             should_quit: false,
             md_cache: Default::default(),
             click_targets: Default::default(),
+            list_wheel_region: Default::default(),
             draft_hits: Default::default(),
             selecting_draft: false,
             last_click: None,
             stream_cache: Default::default(),
         };
-        app.seen = load_seen(&app.paths);
+        app.seen = load_seen(&app.paths).unwrap_or_default();
         if oauth_login_required {
             app.notes
                 .push("OAuth login required: run `formless auth login`.".into());
@@ -2248,8 +2738,8 @@ impl App {
 
     fn connect_daemon(&mut self) -> Result<()> {
         ensure_daemon(&self.paths)?;
-        // An incompatible daemon refuses here, with the fix; another
-        // version of a compatible one is a note (SPEC §9.1).
+        // Incompatible protocol ranges refuse here; stale compatible builds
+        // remain a note (SPEC §9.1).
         if let Some(warning) = client::check_daemon_version(&self.paths)? {
             self.notes
                 .push(format!("Warning: {warning} Or type /restart-daemon."));
@@ -2261,6 +2751,13 @@ impl App {
 
     /// Initial connection and reconnect both refresh connection-specific state.
     fn attach_daemon(&mut self, client: DaemonClient, inbox: mpsc::Receiver<ServerMessage>) {
+        if self
+            .renaming
+            .as_ref()
+            .is_some_and(session_rename::Rename::suggesting)
+        {
+            self.cancel_rename();
+        }
         self.cancel_branch_summary();
         self.hunk_review.clear();
         self.clear_attention();
@@ -2269,15 +2766,18 @@ impl App {
         self.description_editor_revision = self.description_editor_revision.wrapping_add(1);
         self.pending.clear();
         self.run_state_reads.clear();
+        self.retry_activity_reads.clear();
         self.pending_since.clear();
         self.reconnect_request = None;
         self.reconnect_events.clear();
         self.daemon_secure = None;
+        self.shares_approval_help = false;
         self.sends.disconnected();
         self.client = Some(client);
         self.inbox = Some(inbox);
         self.send_request(Pending::DaemonMode, Request::Status);
         self.send_request(Pending::ListSessions, Request::ListSessions);
+        self.topic_connected();
         self.refresh_description_reviews(false);
         if self.offline.is_some() {
             self.begin_reconnect_snapshot();
@@ -2309,13 +2809,18 @@ impl App {
 
     /// Answer the call waiting in step mode.
     fn step_decide(&mut self, action: &str, arguments: Option<String>) {
-        let Some(step) = self.step.clone() else {
+        let Some(step_id) = self.step.as_mut().map(|step| {
+            if action == "edit" {
+                step.draft = arguments.clone();
+            }
+            step.step_id.clone()
+        }) else {
             return;
         };
         self.request(
             Pending::StepDecision,
             Request::StepDecision {
-                step_id: step.step_id,
+                step_id,
                 action: action.into(),
                 arguments,
             },
@@ -2325,16 +2830,25 @@ impl App {
     /// The daemon went away (restart, crash): keep everything on screen,
     /// show "reconnecting…" and try again every 2 s (SPEC §10.5).
     fn daemon_lost(&mut self) {
+        if self
+            .renaming
+            .as_ref()
+            .is_some_and(session_rename::Rename::suggesting)
+        {
+            self.cancel_rename();
+        }
         self.cancel_branch_summary();
         self.hunk_review.clear();
         self.forecast = ForecastUi::default();
         self.restore_unsent_draft();
+        self.tour_send_lost(None);
         self.interrupt_attachment_send("Attachment upload was interrupted before sending; its text/files are kept for review, never sent automatically.");
         self.sends.disconnected();
         self.clear_attention();
         self.client = None;
         self.inbox = None;
         self.daemon_secure = None;
+        self.shares_approval_help = false;
         self.pending.clear();
         self.pending_since.clear();
         self.activity = None;
@@ -2402,9 +2916,16 @@ impl App {
                 self.questions.len()
             ));
         }
+        let permissions = self.topic.clear_permissions();
+        if permissions > 0 {
+            self.notes.push(format!(
+                "{permissions} harness permission request(s) from the old daemon discarded"
+            ));
+        }
         self.approvals.clear();
         self.promotions.clear();
         self.questions.clear();
+        self.questions_awaiting_close.clear();
         self.approval_summaries.clear();
         self.approval_batches.clear();
         self.approval_scopes.clear();
@@ -2421,6 +2942,7 @@ impl App {
             return;
         };
         self.reconnect_events.clear();
+        self.reconnect_retry_revision = self.retry_activity_revision;
         let subscribe = client.send(Request::Subscribe {
             sessions: Some(vec![session_id.clone()]),
             deltas: true,
@@ -2428,6 +2950,14 @@ impl App {
         });
         self.pending.insert(subscribe, Pending::Subscribed);
         self.pending_since.insert(subscribe, Instant::now());
+        let permissions = client.send(Request::PendingApprovals);
+        self.pending.insert(
+            permissions,
+            Pending::HarnessPermissions {
+                closed: HashSet::new(),
+            },
+        );
+        self.pending_since.insert(permissions, Instant::now());
         let id = client.send(Request::GetSession {
             id: session_id.clone(),
         });
@@ -2459,11 +2989,14 @@ impl App {
         }
         self.reconnect_read_failed(id);
         if self.current.as_deref() == Some(session_id.as_str()) {
+            self.cancel_rename();
+            self.invalidate_forget();
             // Do not move an old Session's retained input into another Session.
             self.stash_current_draft(&session_id);
             self.current = None;
             self.input.invalidate_history();
             self.messages.clear();
+            self.invalidate_chat_index();
             self.notes.push("The previous Session is no longer available; its draft is kept. Choose a Session or use /new once reconnected.".into());
         }
         // A list requested before the missing-Session reply can still contain
@@ -2484,6 +3017,28 @@ impl App {
                 "reconnected to the daemon after {}",
                 format_elapsed(since.elapsed())
             ));
+            self.refresh_tour();
+        }
+    }
+
+    fn restore_retry_snapshot(
+        &mut self,
+        result: &serde_json::Value,
+        session_id: &str,
+        completed_compaction_runs: &HashSet<String>,
+    ) {
+        if result["running"] != true {
+            return;
+        }
+        let Ok(event) = serde_json::from_value::<Event>(result["provider_retrying"].clone()) else {
+            return;
+        };
+        if matches!(
+            &event,
+            Event::ProviderRetrying { session_id: sid, run_id, .. }
+                if sid == session_id && !completed_compaction_runs.contains(run_id)
+        ) {
+            self.on_event(event);
         }
     }
 
@@ -2494,6 +3049,7 @@ impl App {
         if request != id {
             return;
         }
+        let restore_retry = self.retry_activity_revision == self.reconnect_retry_revision;
         if self.current.as_deref() != Some(session_id.as_str()) {
             self.reconnect_read_failed(id);
             self.begin_reconnect_snapshot();
@@ -2517,6 +3073,17 @@ impl App {
             return;
         };
         let events = std::mem::take(&mut self.reconnect_events);
+        let completed_compaction_runs: HashSet<String> = events
+            .iter()
+            .filter_map(|event| match event {
+                Event::CompactionNotice {
+                    session_id: sid,
+                    run_id: Some(run_id),
+                    ..
+                } if sid == &session_id => Some(run_id.clone()),
+                _ => None,
+            })
+            .collect();
         let mut plan_state: Option<formless_protocol::PlanState> =
             serde_json::from_value(result["plan_state"].clone()).ok();
         let mut latest_run = result["latest_run"]["run_id"].as_str().map(str::to_string);
@@ -2648,9 +3215,8 @@ impl App {
         }
         messages.sort_by_key(|message| message.seq);
         self.input.invalidate_history();
-        self.messages = messages;
-        self.md_cache.borrow_mut().clear();
-        self.queued = queued;
+        self.replace_messages(messages);
+        self.apply_queued_items(queued);
         self.plan = plan;
         self.plan_state = plan_state;
         let same_recap =
@@ -2663,7 +3229,7 @@ impl App {
         self.live_run = latest_run.map(|id| (id, !running));
         self.step_mode = result["step_mode"] == true;
         if running {
-            self.running_sessions.insert(session_id);
+            self.running_sessions.insert(session_id.clone());
         } else {
             self.running_sessions.remove(&session_id);
             self.activity = None;
@@ -2671,6 +3237,9 @@ impl App {
         self.run_banner = if running { None } else { run_banner };
         self.clear_attention();
         self.finish_reconnect();
+        if running && restore_retry {
+            self.restore_retry_snapshot(&result, &session_id, &completed_compaction_runs);
+        }
         if running && self.activity.is_none() {
             self.set_activity("working");
         }
@@ -2756,6 +3325,7 @@ impl App {
                     | Request::PreviewDescriptionBundle { .. }
                     | Request::ContextUsage { .. }
                     | Request::RunMetrics { .. }
+                    | Request::GetTourRun { .. }
                     | Request::SessionUsage { .. }
                     | Request::ListInvocations
                     | Request::Subscribe { .. }
@@ -2771,8 +3341,16 @@ impl App {
     fn send_request(&mut self, kind: Pending, req: Request) {
         if let Some(c) = &self.client {
             let state_read = match &req {
-                Request::GetSession { id } if matches!(kind, Pending::GetSession) => {
+                Request::GetSession { id }
+                    if matches!(&kind, Pending::GetSession | Pending::GetSessionMetadataOnly) =>
+                {
                     Some((id.clone(), self.run_state_revision))
+                }
+                _ => None,
+            };
+            let retry_activity_read = match &req {
+                Request::GetSession { id } if matches!(kind, Pending::GetSession) => {
+                    Some((id.clone(), self.retry_activity_revision, HashSet::new()))
                 }
                 _ => None,
             };
@@ -2788,9 +3366,17 @@ impl App {
             if let Some(read) = state_read {
                 self.run_state_reads.insert(id, read);
             }
+            if let Some(read) = retry_activity_read {
+                self.retry_activity_reads.insert(id, read);
+            }
             self.pending.insert(id, kind);
             self.pending_since.insert(id, Instant::now());
         }
+    }
+
+    fn stale_search(&self, pending: &Pending) -> bool {
+        matches!(pending, Pending::SearchSessions { serial, view, session, .. }
+            if *serial != self.search_serial || *view != self.view || *session != self.current)
     }
 
     /// Give up on requests the daemon never answered.
@@ -2805,9 +3391,28 @@ impl App {
             self.failed_search_jump(id);
             self.pending_since.remove(&id);
             self.run_state_reads.remove(&id);
+            self.retry_activity_reads.remove(&id);
             let Some(kind) = self.pending.remove(&id) else {
                 continue;
             };
+            if let Pending::QueuedSave {
+                session_id,
+                edit,
+                draft,
+            } = &kind
+            {
+                self.finish_queued_save(
+                    session_id,
+                    *edit,
+                    draft,
+                    false,
+                    Some("no daemon acknowledgement"),
+                );
+                continue;
+            }
+            if self.stale_search(&kind) {
+                continue;
+            }
             if matches!(kind, Pending::ProviderRetry { .. }) {
                 self.notes.push(
                     "Provider retry was not confirmed; the request may already have been re-sent."
@@ -2833,6 +3438,13 @@ impl App {
             if matches!(kind, Pending::ForecastHint { .. }) {
                 continue;
             }
+            if matches!(kind, Pending::TopicPropose) {
+                self.topic_proposal_timed_out();
+                continue;
+            }
+            if matches!(kind, Pending::SuggestName { .. }) {
+                self.cancel_rename();
+            }
             if matches!(&kind, Pending::InspectBranchSummary { generation, .. } | Pending::PrepareBranchSummary { generation, .. } | Pending::CommitBranchSummary { generation, .. } if *generation == self.branch_summary.generation)
             {
                 self.cancel_branch_summary();
@@ -2843,11 +3455,12 @@ impl App {
             ));
             if matches!(kind, Pending::SendMessage) {
                 self.restore_unsent_draft();
+                self.tour_send_lost(Some(id));
             }
             if matches!(kind, Pending::ReconnectSession) {
                 self.reconnect_read_failed(id);
             }
-            if matches!(kind, Pending::MentionAttach) {
+            if matches!(kind, Pending::MentionAttach { .. }) {
                 self.interrupt_attachment_send("Attachment upload timed out before sending; its text/files are kept for review, never sent automatically.");
             }
             if matches!(kind, Pending::SaveSetting) {
@@ -2858,8 +3471,12 @@ impl App {
         }
     }
     fn send_chat_message(&mut self, session_id: String, content: String, mode: SendMode) {
+        let is_tour = self.tour_draft_sent(&session_id, &content, &mode);
         if let Some(client) = &self.client {
             let id = self.sends.send(client, session_id, content, mode);
+            if is_tour {
+                self.tour_sending(id);
+            }
             self.pending.insert(id, Pending::SendMessage);
             self.pending_since.insert(id, Instant::now());
         }
@@ -2900,7 +3517,7 @@ impl App {
         // Forget all its request identities so a late reply cannot decrement
         // the waiting count of a later message's attachment stage.
         self.pending
-            .retain(|_, kind| *kind != Pending::MentionAttach);
+            .retain(|_, kind| !matches!(kind, Pending::MentionAttach { .. }));
         let pending = &self.pending;
         self.pending_since
             .retain(|request, _| pending.contains_key(request));
@@ -2926,15 +3543,16 @@ impl App {
                 continue;
             }
             let send = self.interrupted_attachment_sends.remove(index).unwrap();
+            let attachments: Vec<_> = send.attachments.into_iter().flatten().collect();
             if current {
                 self.input.set(&send.content);
                 self.input.set_literal(true);
-                self.attachments.splice(0..0, send.attachments);
+                self.attachments.splice(0..0, attachments);
             } else {
                 let draft = self.drafts.entry(send.session_id).or_default();
                 draft.input.set(&send.content);
                 draft.input.set_literal(true);
-                draft.attachments.splice(0..0, send.attachments);
+                draft.attachments.splice(0..0, attachments);
             }
         }
     }
@@ -2970,6 +3588,7 @@ impl App {
 
     fn drain_daemon(&mut self) {
         self.expire_pending();
+        self.topic_tick();
         self.restore_attachment_drafts();
         let Some(inbox) = self.inbox.take() else {
             return;
@@ -2997,6 +3616,7 @@ impl App {
                     result,
                     error,
                 } => {
+                    self.tour_send_answered(id, ok, result.as_ref());
                     if ok
                         && self.sends.message(id).is_some_and(|(session, text)| {
                             self.restored_send
@@ -3038,12 +3658,60 @@ impl App {
                     }
                     self.pending_since.remove(&id);
                     let state_read = self.run_state_reads.remove(&id);
+                    let retry_activity_read = self.retry_activity_reads.remove(&id);
                     if !ok {
                         self.failed_search_jump(id);
                     }
                     let Some(kind) = self.pending.remove(&id) else {
                         continue;
                     };
+                    if let Pending::QueuedSave {
+                        session_id,
+                        edit,
+                        draft,
+                    } = &kind
+                    {
+                        let saved = ok && result.as_ref().is_some_and(|value| value["ok"] == true);
+                        self.finish_queued_save(session_id, *edit, draft, saved, error.as_deref());
+                        continue;
+                    }
+                    if let Pending::QuestionAnswer { question, index } = &kind {
+                        if !ok {
+                            let still_open =
+                                self.questions_awaiting_close.remove(&question.id).is_some();
+                            if still_open
+                                && !self.questions.iter().any(|open| open.id == question.id)
+                            {
+                                let mut restored = question.clone();
+                                restored.answers.pop();
+                                restored.reset_choice();
+                                let session_id = restored.session_id.clone();
+                                self.questions
+                                    .insert((*index).min(self.questions.len()), restored);
+                                if self.is_current(&session_id)
+                                    && self.activity.as_ref().is_none_or(|activity| {
+                                        activity.label == "awaiting your answer"
+                                    })
+                                {
+                                    self.set_activity("awaiting your answer");
+                                }
+                            }
+                            self.notes
+                                .push(format!("daemon: {}", error.clone().unwrap_or_default()));
+                        }
+                        continue;
+                    }
+                    if self.stale_search(&kind) {
+                        continue;
+                    }
+                    if let Pending::SuggestName { target } = &kind {
+                        self.finish_rename_suggestion(
+                            target,
+                            if ok { result } else { None },
+                            if ok { None } else { error },
+                        );
+                        continue;
+                    }
                     if let Pending::ProviderRetry { session_id } = &kind {
                         let text = if ok {
                             match result.as_ref().and_then(|r| r["retrying"].as_bool()) {
@@ -3072,6 +3740,9 @@ impl App {
                             if !self.seen.approval_help {
                                 self.seen.approval_help = true;
                                 self.save_seen();
+                                if self.shares_approval_help {
+                                    self.fire(Request::AcknowledgeApprovalHelp);
+                                }
                             }
                             self.notes.push(note.clone());
                             if result
@@ -3104,6 +3775,10 @@ impl App {
                             }));
                         }
                     }
+                    if kind.is_topic() {
+                        self.topic_reply(kind, ok, result, error);
+                        continue;
+                    }
                     if matches!(&kind, Pending::InspectBranchSummary { generation, .. } | Pending::PrepareBranchSummary { generation, .. } | Pending::CommitBranchSummary { generation, .. } if *generation != self.branch_summary.generation)
                     {
                         continue;
@@ -3129,10 +3804,18 @@ impl App {
                                 self.reconnect_read_failed(id);
                             }
                         }
-                        self.notes
-                            .push(format!("daemon: {}", error.clone().unwrap_or_default()));
-                        if matches!(kind, Pending::MentionAttach) {
-                            self.mention_attached();
+                        let error_text = error.clone().unwrap_or_default();
+                        if matches!(kind, Pending::MentionAttach { .. })
+                            && error_text.starts_with("attachment budget exceeded:")
+                        {
+                            self.notes.push(error_text);
+                        } else {
+                            self.notes.push(format!("daemon: {error_text}"));
+                        }
+                        if matches!(kind, Pending::MentionAttach { .. }) {
+                            self.interrupt_attachment_send(
+                                "Attachment failed; the message was not sent.",
+                            );
                         }
                         if matches!(kind, Pending::SaveSetting) {
                             if let Some(key) = self.settings_saving.take() {
@@ -3162,11 +3845,29 @@ impl App {
                         continue;
                     };
                     match kind {
+                        Pending::MainBackendSubscription => {}
                         Pending::ProviderRetry { .. } => {
                             unreachable!("retry acknowledgements handled above")
                         }
                         Pending::ApprovalDecision { .. } => {
                             unreachable!("approval acknowledgements handled above")
+                        }
+                        Pending::TopicCapability { .. }
+                        | Pending::MainBackendCatalog
+                        | Pending::MainBackendSaved
+                        | Pending::TopicMain { .. }
+                        | Pending::TopicList { .. }
+                        | Pending::TopicGet { .. }
+                        | Pending::TopicPropose
+                        | Pending::TopicApprove { .. }
+                        | Pending::TopicStart { .. }
+                        | Pending::TopicReject { .. }
+                        | Pending::TopicRecover { .. }
+                        | Pending::TopicRetry { .. }
+                        | Pending::TopicCancel { .. }
+                        | Pending::TopicPermission { .. }
+                        | Pending::TopicControl { .. } => {
+                            unreachable!("topic replies handled above")
                         }
                         Pending::HunkReview { reply, action } => {
                             self.hunk_review_result(reply, action, result)
@@ -3193,7 +3894,120 @@ impl App {
                             }
                         }
                         Pending::SendMessage => {}
-                        Pending::DaemonMode => self.daemon_secure = result["secure"].as_bool(),
+                        Pending::CanvasList { session_id, name } => {
+                            if !self.is_current(&session_id) {
+                                continue;
+                            }
+                            let canvases = serde_json::from_value::<
+                                Vec<formless_protocol::CanvasVersionInfo>,
+                            >(result["canvases"].clone())
+                            .unwrap_or_default();
+                            if canvases.is_empty() {
+                                self.notes
+                                    .push("no Canvas documents in this Session".into());
+                                continue;
+                            }
+                            let selected = if name.is_empty() {
+                                (canvases.len() == 1).then(|| canvases[0].clone())
+                            } else {
+                                canvases
+                                    .iter()
+                                    .find(|canvas| canvas.name.eq_ignore_ascii_case(&name))
+                                    .cloned()
+                            };
+                            let Some(version) = selected else {
+                                let names = canvases
+                                    .iter()
+                                    .map(|canvas| canvas.name.as_str())
+                                    .collect::<Vec<_>>()
+                                    .join(", ");
+                                self.notes.push(if name.is_empty() {
+                                    format!("Canvases: {names} · open one with /canvas <name>")
+                                } else {
+                                    format!("Canvas '{name}' not found · available: {names}")
+                                });
+                                continue;
+                            };
+                            self.request(
+                                Pending::CanvasRead {
+                                    session_id: session_id.clone(),
+                                    version: version.clone(),
+                                },
+                                Request::ReadCanvasVersion {
+                                    session_id,
+                                    canvas_id: version.canvas_id.clone(),
+                                    version_id: version.version_id.clone(),
+                                },
+                            );
+                        }
+                        Pending::CanvasRead {
+                            session_id,
+                            version,
+                        } => {
+                            if !self.is_current(&session_id) {
+                                continue;
+                            }
+                            let content = result["content"].as_str().unwrap_or_default();
+                            let display = match version.kind.as_str() {
+                                "markdown" => content.to_string(),
+                                "code" => format!(
+                                    "```{}\n{}\n```",
+                                    version.language.as_deref().unwrap_or("text"),
+                                    content
+                                ),
+                                "html" => format!("```html\n{content}\n```"),
+                                "mermaid" => format!("```mermaid\n{content}\n```"),
+                                _ => content.to_string(),
+                            };
+                            let rendered =
+                                markdown::render_with_links(&display, self.color, "  ", 100);
+                            let lines = rendered
+                                .lines
+                                .iter()
+                                .map(|line| {
+                                    line.spans
+                                        .iter()
+                                        .map(|span| span.content.as_ref())
+                                        .collect::<Vec<_>>()
+                                        .concat()
+                                })
+                                .collect();
+                            self.canvas_version = Some(version.clone());
+                            self.pager = Some(Pager {
+                                title: format!(
+                                    "Canvas · {} · v{} · {} · {}",
+                                    text::escape_terminal_line(&version.name),
+                                    version.version,
+                                    text::escape_terminal_line(&version.author),
+                                    text::escape_terminal_line(&version.created_at),
+                                ),
+                                lines,
+                                top: 0,
+                                left: 0,
+                                styled: rendered.lines,
+                                viewport: Default::default(),
+                            });
+                        }
+                        Pending::QuestionAnswer { .. } => {
+                            unreachable!("question answers are handled above")
+                        }
+                        Pending::TourSession => self.open_tour_reply(result),
+                        Pending::TourRun { session_id, run_id } => {
+                            self.apply_tour_status(&session_id, &run_id, &result);
+                        }
+                        Pending::TourCleanup => self.tour_cleanup_reply(&result),
+                        Pending::QueuedSave { .. } => {
+                            unreachable!("queued saves are acknowledged above")
+                        }
+                        Pending::DaemonMode => {
+                            self.daemon_secure = result["secure"].as_bool();
+                            self.attachment_limits =
+                                serde_json::from_value(result["attachment_limits"].clone()).ok();
+                            if let Some(seen) = result["approval_help_seen"].as_bool() {
+                                self.shares_approval_help = true;
+                                self.seen.approval_help |= seen;
+                            }
+                        }
                         Pending::ReconnectSession => self.apply_reconnect_snapshot(id, result),
                         Pending::ListSessions => {
                             if let Ok(v) = serde_json::from_value::<Vec<SessionInfo>>(result) {
@@ -3211,6 +4025,7 @@ impl App {
                                         continue;
                                     }
                                     if self.on_start == "picker" {
+                                        self.cancel_rename();
                                         self.view = View::Sessions;
                                     }
                                     if let Some(first) = self.start_session() {
@@ -3309,12 +4124,17 @@ impl App {
                                 }
                             }
                         }
-                        Pending::SearchSessions => {
-                            if let Ok(v) = serde_json::from_value::<Vec<SearchHit>>(result) {
-                                self.notes.push(format!("{} search hit(s)", v.len()));
-                                self.search_hits = v;
+                        Pending::SearchSessions { mut context, .. } => {
+                            if let Ok(results) =
+                                serde_json::from_value::<formless_protocol::SearchResults>(result)
+                            {
+                                self.notes
+                                    .push(format!("{} search hit(s)", results.hits.len()));
+                                self.search_hits = results.hits;
+                                context.searched_latest = results.searched_latest;
+                                self.search_context = Some(context);
                                 self.search_idx = 0;
-                                self.view = View::Search;
+                                self.open_view(View::Search);
                             }
                         }
                         Pending::ListBuiltinStats => {
@@ -3431,8 +4251,8 @@ impl App {
                             }
                         }
                         Pending::ListTools => {
-                            if let Ok(v) = serde_json::from_value::<Vec<ToolInfo>>(result) {
-                                self.tools = v;
+                            if let Ok(v) = serde_json::from_value::<Vec<ToolSummary>>(result) {
+                                self.tools = v.into_iter().map(ToolInfo::from).collect();
                             }
                         }
                         Pending::RunToolInput => {
@@ -3450,8 +4270,22 @@ impl App {
                                 lines: approval_lines(&grants, family.as_deref()),
                                 top: 0,
                                 left: 0,
+                                viewport: Default::default(),
                                 styled: Vec::new(),
                             });
+                        }
+                        Pending::HarnessPermissions { closed } => {
+                            let events: Vec<Event> =
+                                serde_json::from_value(result).unwrap_or_default();
+                            for event in events {
+                                if matches!(
+                                    &event,
+                                    Event::HarnessPermissionRequested { permission_id, .. }
+                                        if !closed.contains(permission_id)
+                                ) {
+                                    self.topic_permission_event(event);
+                                }
+                            }
                         }
                         Pending::RevokeAll => {
                             let family = self.grants_family.take();
@@ -3522,6 +4356,7 @@ impl App {
                                 lines: dry_run_lines(&result),
                                 top: 0,
                                 left: 0,
+                                viewport: Default::default(),
                                 styled: Vec::new(),
                             });
                         }
@@ -3536,6 +4371,7 @@ impl App {
                                 lines: body.lines().map(str::to_string).collect(),
                                 top: 0,
                                 left: 0,
+                                viewport: Default::default(),
                                 styled: Vec::new(),
                             });
                         }
@@ -3638,13 +4474,16 @@ impl App {
                                     .map(|s| s.name.clone())
                                     .unwrap_or_else(|| truncate_chars(&i.session_id, 8));
                                 self.notes.push(format!(
-                                    "{} {} · {}s · {}{}{}{} · /kill or /drop {}",
+                                    "{} {} · {} · {}{}{}{} · /kill or /drop {}",
                                     if i.stalled { "⚠" } else { "•" },
                                     i.tool_name,
-                                    i.elapsed_ms / 1000,
+                                    format_recorded_duration(i.elapsed_ms),
                                     session,
                                     if i.stalled {
-                                        format!(" · silent {}s", i.silent_ms / 1000)
+                                        format!(
+                                            " · silent {}",
+                                            format_recorded_duration(i.silent_ms)
+                                        )
                                     } else {
                                         String::new()
                                     },
@@ -3709,7 +4548,7 @@ impl App {
                                 m.sel = 0;
                             }
                         }
-                        Pending::MentionAttach => {
+                        Pending::MentionAttach { attachment_index } => {
                             let name = result["name"].as_str().unwrap_or_default();
                             self.notes.push(if result["reference"] == true {
                                 format!("referenced {name} (the agent reads it with its Tools)")
@@ -3719,7 +4558,10 @@ impl App {
                                     result["bytes"].as_u64().unwrap_or(0) / 1024
                                 )
                             });
-                            self.mention_attached();
+                            if let Some(warning) = result["inline_warning"].as_str() {
+                                self.notes.push(format!("{name}: {warning}"));
+                            }
+                            self.mention_attached(attachment_index);
                         }
                         Pending::SettingsProviders => self.providers_info = result,
                         Pending::SetTags => {
@@ -3777,7 +4619,7 @@ impl App {
                             let runs: Vec<RunMetricsInfo> =
                                 serde_json::from_value(result["runs"].clone()).unwrap_or_default();
                             if runs.first().map(|r| &r.session_id) == self.current.as_ref() {
-                                self.session_runs = runs;
+                                self.replace_session_runs(runs);
                             }
                         }
                         Pending::ApprovalCode => {
@@ -3790,8 +4632,12 @@ impl App {
                                     .or(d.versions.last());
                                 if let Some(v) = v {
                                     self.pager = Some(code_pager(
-                                        &format!("{} v{} code", d.tool.name, v.version),
-                                        &v.code,
+                                        &format!(
+                                            "{} v{} code",
+                                            text::escape_approval_controls(&d.tool.name),
+                                            v.version
+                                        ),
+                                        &text::escape_approval_controls(&v.code),
                                         self.color,
                                     ));
                                 }
@@ -3836,17 +4682,8 @@ impl App {
                                 })
                                 .collect();
                         }
-                        Pending::SuggestName => {
-                            match (self.current.clone(), result["name"].as_str()) {
-                                (Some(id), Some(name)) => {
-                                    self.start_rename(&id, name);
-                                    self.notes.push(
-                                        "suggested name: Enter to use it, edit it first, or Esc"
-                                            .into(),
-                                    );
-                                }
-                                _ => self.notes.push("no name to suggest yet".into()),
-                            }
+                        Pending::SuggestName { .. } => {
+                            unreachable!("name suggestions handled above")
                         }
                         Pending::Security => {
                             self.pager = Some(Pager {
@@ -3857,6 +4694,7 @@ impl App {
                                     .collect(),
                                 top: 0,
                                 left: 0,
+                                viewport: Default::default(),
                                 styled: Vec::new(),
                             });
                         }
@@ -3890,6 +4728,13 @@ impl App {
                             }
                         }
                         Pending::SaveSetting => {
+                            if let Some(warnings) = result["routing_warnings"].as_array() {
+                                self.notes.extend(
+                                    warnings
+                                        .iter()
+                                        .filter_map(|warning| warning.as_str().map(str::to_owned)),
+                                );
+                            }
                             if let Some(key) = self.settings_saving.take() {
                                 self.notes.push(format!(
                                     "saved {key} = {} (used from the next Run)",
@@ -3984,8 +4829,106 @@ impl App {
                                 lines,
                                 top: 0,
                                 left: 0,
+                                viewport: Default::default(),
                                 styled: Vec::new(),
                             });
+                        }
+                        Pending::GetAttachment {
+                            session_id,
+                            id,
+                            name,
+                            offset,
+                            total_bytes,
+                            mut data,
+                        } => {
+                            use base64::Engine;
+                            let returned_offset = result["offset"]
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok());
+                            let total = result["total_bytes"]
+                                .as_u64()
+                                .and_then(|n| usize::try_from(n).ok());
+                            let chunk = result["data_b64"].as_str().and_then(|encoded| {
+                                base64::engine::general_purpose::STANDARD
+                                    .decode(encoded)
+                                    .ok()
+                            });
+                            let Some(chunk) = chunk.filter(|_| {
+                                returned_offset == Some(offset)
+                                    && result["id"] == id
+                                    && total.is_some_and(|size| {
+                                        size <= formless_core::daemon::MAX_ATTACHMENT_BYTES
+                                    })
+                            }) else {
+                                self.notes.push(
+                                    "could not read attachment: invalid daemon response".into(),
+                                );
+                                continue;
+                            };
+                            let total = total.unwrap();
+                            if total_bytes.is_some_and(|previous| previous != total)
+                                || data
+                                    .len()
+                                    .checked_add(chunk.len())
+                                    .is_none_or(|end| end > total)
+                                || chunk.len() > 256 * 1024
+                                || (offset < total && chunk.is_empty())
+                            {
+                                self.notes.push(
+                                    "could not read attachment: invalid attachment range".into(),
+                                );
+                                continue;
+                            }
+                            data.extend_from_slice(&chunk);
+                            if data.len() < total {
+                                let next = data.len();
+                                self.request(
+                                    Pending::GetAttachment {
+                                        session_id: session_id.clone(),
+                                        id: id.clone(),
+                                        name: name.clone(),
+                                        offset: next,
+                                        total_bytes: Some(total),
+                                        data,
+                                    },
+                                    Request::GetAttachment {
+                                        session_id,
+                                        id,
+                                        offset: Some(next),
+                                        length: Some(256 * 1024),
+                                    },
+                                );
+                            } else {
+                                let saved = if let Some(dir) = self.attachment_temp_dir.as_deref() {
+                                    write_attachment_file(dir, &name, &data)
+                                } else {
+                                    create_attachment_temp_dir().and_then(|dir| {
+                                        self.attachment_temp_dir = Some(dir);
+                                        write_attachment_file(
+                                            self.attachment_temp_dir.as_deref().unwrap(),
+                                            &name,
+                                            &data,
+                                        )
+                                    })
+                                };
+                                match saved {
+                                    Ok(path) => match links::open_external(&path.to_string_lossy())
+                                    {
+                                        Ok(()) => {
+                                            self.notes.push(format!("opened attachment: {name}"))
+                                        }
+                                        Err(error) => {
+                                            let _ = std::fs::remove_file(path);
+                                            self.notes.push(format!(
+                                                "could not open attachment: {error}"
+                                            ));
+                                        }
+                                    },
+                                    Err(error) => self
+                                        .notes
+                                        .push(format!("could not save attachment: {error}")),
+                                }
+                            }
                         }
                         Pending::GapUsage { session_id } => {
                             if let Ok(usage) = serde_json::from_value::<formless_protocol::UsageInfo>(
@@ -3997,7 +4940,13 @@ impl App {
                                         .entry(session_id.clone())
                                         .or_insert((usage.context_used, usage.context_tokens));
                                 }
+                                let current = self.current.as_deref() == Some(session_id.as_str());
+                                let footer_changed = !self.run_usage.contains_key(&session_id)
+                                    && usage.cost.is_some();
                                 self.run_usage.entry(session_id).or_insert(usage);
+                                if current && footer_changed {
+                                    self.invalidate_chat_index();
+                                }
                             }
                         }
                         Pending::GapInvocations => {
@@ -4060,6 +5009,7 @@ impl App {
                                     lines,
                                     top: 0,
                                     left: 0,
+                                    viewport: Default::default(),
                                     styled: Vec::new(),
                                 });
                             }
@@ -4094,6 +5044,7 @@ impl App {
                                     lines,
                                     top: 0,
                                     left: 0,
+                                    viewport: Default::default(),
                                     styled: Vec::new(),
                                 });
                             } else if current {
@@ -4124,6 +5075,7 @@ impl App {
                                     lines,
                                     top: 0,
                                     left: 0,
+                                    viewport: Default::default(),
                                     styled: Vec::new(),
                                 });
                             } else {
@@ -4188,14 +5140,23 @@ impl App {
                                 ));
                             }
                         }
+                        Pending::LoadSkill => {
+                            if let Some(name) = result["loaded"].as_str() {
+                                self.notes.push(format!("loaded skill {name}"));
+                            }
+                        }
                         Pending::SkillPreview => {
                             let name = result["skill"]["name"].as_str().unwrap_or_default();
+                            let retired = result["skill"]["retired"] == true;
+                            let enabled = result["skill"]["enabled"] == true && !retired;
                             let mut lines = vec![
                                 format!(
                                     "{} v{} · {} · {}",
                                     name,
                                     result["skill"]["version"],
-                                    if result["skill"]["enabled"] == true {
+                                    if retired {
+                                        "retired"
+                                    } else if enabled {
                                         "enabled"
                                     } else {
                                         "disabled"
@@ -4227,46 +5188,61 @@ impl App {
                             for f in result["files"].as_array().into_iter().flatten() {
                                 lines.push(format!("  {}", f.as_str().unwrap_or_default()));
                             }
-                            let scripts: Vec<&str> = result["scripts"]
-                                .as_array()
-                                .into_iter()
-                                .flatten()
-                                .filter_map(|s| s.as_str())
-                                .collect();
-                            if !scripts.is_empty() {
+                            let script_flags: Vec<formless_protocol::SkillScriptFlag> =
+                                serde_json::from_value(result["script_flags"].clone())
+                                    .unwrap_or_default();
+                            if !script_flags.is_empty() {
                                 lines.push(String::new());
-                                lines.push(format!("Scripts: {}", scripts.join(", ")));
+                                lines.push("Flagged executable/script-like files:".into());
+                                for flag in script_flags {
+                                    lines.push(format!(
+                                        "  {}: {}",
+                                        flag.path,
+                                        flag.reasons.join("; ")
+                                    ));
+                                }
                                 lines.push(
-                                    "  Never run on the host: the agent can only port one into a Tool, whose Capabilities you approve."
+                                    "  Never run on the host; use approved sandboxed Tools instead."
                                         .into(),
                                 );
                             }
                             lines.push(String::new());
-                            lines.push(format!("/skill:{name} loads it into this Session"));
+                            lines.push(if enabled {
+                                format!("/skill:{name} loads it into this Session")
+                            } else {
+                                format!(
+                                    "/skills enable {name} {} it for loading",
+                                    if retired { "restores" } else { "enables" }
+                                )
+                            });
                             self.pager = Some(Pager {
                                 title: format!("Skill {name}"),
                                 lines,
                                 top: 0,
                                 left: 0,
+                                viewport: Default::default(),
                                 styled: Vec::new(),
                             });
                         }
-                        Pending::Forget => {
+                        Pending::Forget {
+                            query,
+                            generation,
+                            session_id,
+                        } => {
+                            if generation != self.forget_generation
+                                || session_id.as_deref() != self.current.as_deref()
+                            {
+                                continue;
+                            }
                             let list: Vec<MemoryInfo> =
                                 serde_json::from_value(result).unwrap_or_default();
-                            let q = self.forget_query.to_lowercase();
+                            let q = query.to_lowercase();
                             let hits: Vec<MemoryInfo> = list
                                 .into_iter()
                                 .filter(|m| m.text.to_lowercase().contains(&q))
                                 .collect();
                             if hits.is_empty() {
-                                self.notes
-                                    .push(format!("no memory mentions \"{}\"", self.forget_query));
-                            } else if self.forget_confirm {
-                                for m in &hits {
-                                    self.fire(Request::DeleteMemory { id: m.id.clone() });
-                                }
-                                self.notes.push(format!("forgot {} memories", hits.len()));
+                                self.notes.push(format!("no memory mentions \"{query}\""));
                             } else {
                                 for m in &hits {
                                     self.notes.push(format!(
@@ -4276,11 +5252,16 @@ impl App {
                                     ));
                                 }
                                 self.notes.push(format!(
-                                    "/forget {} again deletes these {}",
-                                    self.forget_query,
-                                    hits.len()
+                                "/forget {query} again within {} seconds confirms these {}; other commands, chat messages, or a Session switch cancel",
+                                    FORGET_ARM_TTL.as_secs(),
+                                    hits.len(),
                                 ));
-                                self.forget_arm = Some(self.forget_query.clone());
+                                self.forget_arm = Some(ForgetArm {
+                                    query,
+                                    memory_ids: hits.into_iter().map(|memory| memory.id).collect(),
+                                    session_id,
+                                    expires_at: Instant::now() + FORGET_ARM_TTL,
+                                });
                             }
                         }
                         Pending::JobRuns => {
@@ -4317,16 +5298,7 @@ impl App {
                                 );
                             }
                             for m in list {
-                                self.notes.push(format!(
-                                    "memory {} [{}{}] {} · {}",
-                                    m.id,
-                                    m.scope,
-                                    if m.enabled { "" } else { ", off" },
-                                    m.text,
-                                    m.session_id
-                                        .map(|s| format!("from session {}", truncate_chars(&s, 8)))
-                                        .unwrap_or(m.author)
-                                ));
+                                self.notes.push(memory_activity_note(&m));
                             }
                         }
                         Pending::ListSkills => {
@@ -4354,9 +5326,22 @@ impl App {
                                     s.loads,
                                     skill_success(&s),
                                     truncate_chars(&s.description, 70),
-                                    if s.has_scripts { " · scripts" } else { "" },
+                                    if s.script_classification_error.is_some() {
+                                        " · executable-content classification unavailable"
+                                    } else if s.has_scripts {
+                                        " · executable content"
+                                    } else {
+                                        ""
+                                    },
                                     if s.author == "auto" { " · auto" } else { "" }
                                 ));
+                                for flag in &s.script_flags {
+                                    self.notes.push(format!(
+                                        "  {}: {}",
+                                        flag.path,
+                                        flag.reasons.join("; ")
+                                    ));
+                                }
                                 if let Some(why) = s.retire_reason.as_deref().filter(|_| s.retired)
                                 {
                                     self.notes.push(format!("  retired: {why}"));
@@ -4385,6 +5370,9 @@ impl App {
                             }
                         }
                         Pending::SendMcpPrompt => {
+                            if self.cancel_pending_bulk_for_mcp_prompt() {
+                                continue;
+                            }
                             let text = result["text"].as_str().unwrap_or_default().to_string();
                             if text.trim().is_empty() {
                                 self.notes.push("the prompt came back empty".into());
@@ -4400,6 +5388,7 @@ impl App {
                                 lines: status_lines(&result),
                                 top: 0,
                                 left: 0,
+                                viewport: Default::default(),
                                 styled: Vec::new(),
                             });
                         }
@@ -4415,6 +5404,7 @@ impl App {
                                 lines: storage_lines(&result, gc),
                                 top: 0,
                                 left: 0,
+                                viewport: Default::default(),
                                 styled: Vec::new(),
                             });
                         }
@@ -4445,6 +5435,7 @@ impl App {
                                 },
                                 top: 0,
                                 left: 0,
+                                viewport: Default::default(),
                                 styled: Vec::new(),
                             });
                         }
@@ -4456,9 +5447,10 @@ impl App {
                                 .flatten()
                                 .map(|t| {
                                     format!(
-                                        "{} {:<32} ~{:>5} tokens  {}",
+                                        "{} {:<32} {:<14} ~{:>5} tokens  {}",
                                         if t["enabled"] == true { "●" } else { "○" },
                                         t["name"].as_str().unwrap_or_default(),
+                                        mcp_tool_access_label(t),
                                         t["tokens"],
                                         t["description"]
                                             .as_str()
@@ -4476,17 +5468,28 @@ impl App {
                                 lines.extend(description_review_text(&metadata, &[]));
                             }
                             lines.push(String::new());
-                            lines.push(format!(
-                                "Enabled tools cost ~{} tokens per request. /mcp tool {name} TOOL on|off",
-                                result["enabled_tokens"]
-                            ));
+                            lines.push(mcp_tool_cost_summary(&result, &name));
                             self.pager = Some(Pager {
                                 title: format!("MCP {name} tools"),
                                 lines,
                                 top: 0,
                                 left: 0,
+                                viewport: Default::default(),
                                 styled: Vec::new(),
                             });
+                        }
+                        Pending::McpToolToggle => {
+                            let name = result["name"].as_str().unwrap_or_default().to_string();
+                            let tool = result["tool"].as_str().unwrap_or_default();
+                            let enabled = result["enabled"] == true;
+                            self.notes.push(format!(
+                                "{name}: {tool} is {}",
+                                if enabled { "on" } else { "off" }
+                            ));
+                            if !enabled {
+                                self.notes.extend(mcp_tool_disable_messages(&result));
+                            }
+                            self.request(Pending::McpTools, Request::ListMcpTools { name });
                         }
                         Pending::McpCatalog => {
                             let mut lines = Vec::new();
@@ -4540,6 +5543,7 @@ impl App {
                                 lines,
                                 top: 0,
                                 left: 0,
+                                viewport: Default::default(),
                                 styled: Vec::new(),
                             });
                         }
@@ -4572,10 +5576,28 @@ impl App {
                             }
                         }
                         Pending::McpImport => {
-                            let found = result.as_array().cloned().unwrap_or_default();
+                            let safe_import = result["safe_import"] == true;
+                            let mut found = result["candidates"]
+                                .as_array()
+                                .cloned()
+                                .or_else(|| result.as_array().cloned())
+                                .unwrap_or_default();
+                            for candidate in &mut found {
+                                if candidate.get("unresolved").is_none() {
+                                    candidate["unresolved"] = candidate["missing_env"].clone();
+                                }
+                            }
+                            let errors = result["errors"].as_array().cloned().unwrap_or_default();
+                            for error in &errors {
+                                self.notes.push(format!(
+                                    "{}: {}",
+                                    error["source"].as_str().unwrap_or_default(),
+                                    error["message"].as_str().unwrap_or_default()
+                                ));
+                            }
                             match self.mcp_import_pick.take() {
                                 None => {
-                                    if found.is_empty() {
+                                    if found.is_empty() && errors.is_empty() {
                                         self.notes.push(
                                             "no MCP servers found in Claude Desktop, Cursor or VS Code configs".into(),
                                         );
@@ -4596,26 +5618,65 @@ impl App {
                                                 ""
                                             }
                                         ));
+                                        if let Some(unresolved) = c["unresolved"]
+                                            .as_array()
+                                            .filter(|values| !values.is_empty())
+                                        {
+                                            self.notes.push(format!(
+                                                "{} unresolved placeholder(s): {} · use /mcp import {} --allow-unresolved to add explicitly",
+                                                unresolved.len(),
+                                                unresolved.iter().filter_map(|value| value.as_str()).collect::<Vec<_>>().join(", "),
+                                                c["name"].as_str().unwrap_or_default()
+                                            ));
+                                        }
                                     }
                                     for c in &found {
                                         self.notes.push(format!("{} value keys: env {} / headers {}. Default skips values; --copy-secrets stores them in plaintext config.toml.", c["name"], c["env"], c["headers"]));
                                     }
                                     if found.iter().any(|c| c["exists"] != true) {
-                                        self.notes.push(
+                                        self.notes.push(if safe_import {
                                             "/mcp import NAME adds one (check its command first)"
-                                                .into(),
-                                        );
+                                                .into()
+                                        } else {
+                                            "Safe MCP import support is unavailable in this daemon; update it before importing."
+                                                .into()
+                                        });
                                     }
                                 }
+                                Some(_) if !safe_import => self.notes.push(
+                                    "Safe MCP import support is unavailable in this daemon; update it before importing."
+                                        .into(),
+                                ),
                                 Some(pick) => {
-                                    let (name, copy_secrets) = pick
-                                        .strip_suffix(" --copy-secrets")
-                                        .map_or((pick.as_str(), false), |n| (n, true));
-                                    match found.iter().find(|c| c["name"] == name) {
-                                        Some(c) if c["exists"] == true => {
-                                            self.notes.push(format!("{name} is already configured"))
+                                    let McpImportPick {
+                                        name,
+                                        copy_secrets,
+                                        allow_unresolved,
+                                        replace,
+                                    } = pick;
+                                    match found
+                                        .iter()
+                                        .find(|c| c["name"].as_str() == Some(name.as_str()))
+                                    {
+                                        Some(c) if !c["unresolved"].as_array().is_none_or(Vec::is_empty) && !allow_unresolved => {
+                                            self.notes.push(format!(
+                                                "{name} has unresolved placeholders: {}; rerun with --allow-unresolved to explicitly add it",
+                                                c["unresolved"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")
+                                            ))
+                                        }
+                                        Some(c) if c["exists"] == true && !replace => {
+                                            self.notes.push(format!("{name} is already configured; use --replace to explicitly replace it"))
                                         }
                                         Some(c) => {
+                                            if !c["unresolved"].as_array().is_none_or(Vec::is_empty) {
+                                                self.notes.push(format!(
+                                                    "explicitly adding despite unresolved placeholders: {}",
+                                                    c["unresolved"].as_array().into_iter().flatten().filter_map(|v| v.as_str()).collect::<Vec<_>>().join(", ")
+                                                ));
+                                            }
+                                            if c["exists"] == true && replace {
+                                                self.notes.push(format!("explicitly replacing existing server {name}"));
+                                            }
                                             self.notes.push(format!(
                                                 "adding {name}: {}",
                                                 c["target"].as_str().unwrap_or_default()
@@ -4630,6 +5691,8 @@ impl App {
                                                         .unwrap_or_default()
                                                         .into(),
                                                     skip_secrets: !copy_secrets,
+                                                    allow_unresolved,
+                                                    replace,
                                                 },
                                             );
                                         }
@@ -4641,6 +5704,9 @@ impl App {
                             }
                         }
                         Pending::GetMcpPrompt => {
+                            if self.cancel_pending_bulk_for_mcp_prompt() {
+                                continue;
+                            }
                             self.input.set(result["text"].as_str().unwrap_or_default());
                             self.notes
                                 .push("prompt loaded into the input; edit it, then Enter".into());
@@ -4663,6 +5729,7 @@ impl App {
                                 lines: routing_lines(&result),
                                 top: 0,
                                 left: 0,
+                                viewport: Default::default(),
                                 styled: Vec::new(),
                             });
                         }
@@ -4760,6 +5827,7 @@ impl App {
                                         lines,
                                         top: 0,
                                         left: 0,
+                                        viewport: Default::default(),
                                         styled: Vec::new(),
                                     });
                                     self.branch_summary.review = Some(preview);
@@ -4802,6 +5870,7 @@ impl App {
                                         lines: session_ui::comparison_lines(&comparison),
                                         top: 0,
                                         left: 0,
+                                        viewport: Default::default(),
                                         styled: Vec::new(),
                                     })
                                 }
@@ -4837,6 +5906,7 @@ impl App {
                                 ),
                                 top: 0,
                                 left: 0,
+                                viewport: Default::default(),
                                 styled: Vec::new(),
                             });
                         }
@@ -4894,6 +5964,7 @@ impl App {
                                 None => format!("no step limit for {which}"),
                             });
                         }
+                        Pending::Remember => self.notes.push(memory_remember_notice(&result)),
                         Pending::RunControl => match result["abandoned"].as_bool() {
                             Some(true) => self.notes.push("abandoned the interrupted run".into()),
                             Some(false) => self.notes.push("nothing to abandon".into()),
@@ -4923,7 +5994,9 @@ impl App {
                                 Err(e) => self.notes.push(format!("export failed: {e}")),
                             }
                         }
-                        Pending::GetSession => {
+                        kind @ (Pending::GetSession | Pending::GetSessionMetadataOnly) => {
+                            let preserve_chat_position =
+                                matches!(&kind, Pending::GetSessionMetadataOnly);
                             if state_read.as_ref().is_some_and(|(session, _)| {
                                 self.current.as_deref() != Some(session.as_str())
                             }) {
@@ -4932,25 +6005,43 @@ impl App {
                             let restore_state = state_read
                                 .as_ref()
                                 .is_none_or(|(_, revision)| *revision == self.run_state_revision);
+                            let restore_retry =
+                                retry_activity_read.as_ref().is_none_or(|(_, revision, _)| {
+                                    *revision == self.retry_activity_revision
+                                });
                             if restore_state {
                                 self.restore_run_state(&result);
+                            }
+                            if restore_retry {
+                                let session_id = self.current.clone().unwrap_or_default();
+                                let completed_compaction_runs = retry_activity_read
+                                    .as_ref()
+                                    .map_or_else(HashSet::new, |(_, _, completed)| {
+                                        completed.clone()
+                                    });
+                                self.restore_retry_snapshot(
+                                    &result,
+                                    &session_id,
+                                    &completed_compaction_runs,
+                                );
                             }
                             if let Some(msgs) = result.get("messages").cloned() {
                                 if let Ok(v) = serde_json::from_value::<Vec<MessageInfo>>(msgs) {
                                     self.input.invalidate_history();
-                                    self.messages = v;
+                                    self.replace_messages(v);
                                     if let Some(at) = self.jump_to.take() {
                                         self.focus_call_at(&at);
                                     }
                                     // Edits arrive as reloads: drop renders of old content.
-                                    self.md_cache.borrow_mut().clear();
                                     if restore_state {
                                         self.live_tools.retain(|call| {
                                             call.status == "running" && call.handle.is_some()
                                         });
                                     }
                                     let search_jump = self.search_jump.take();
-                                    self.follow_chat_bottom();
+                                    if !preserve_chat_position {
+                                        self.follow_chat_bottom();
+                                    }
                                     self.search_jump = search_jump;
                                     self.loaded_search_jump(id);
                                 }
@@ -4961,8 +6052,10 @@ impl App {
                                     r["error"].as_str().unwrap_or_default().to_string(),
                                 )
                             });
-                            self.queued = serde_json::from_value(result["queued_items"].clone())
-                                .unwrap_or_default();
+                            self.apply_queued_items(
+                                serde_json::from_value(result["queued_items"].clone())
+                                    .unwrap_or_default(),
+                            );
                             if restore_state {
                                 self.plan = serde_json::from_value(result["plan"].clone())
                                     .unwrap_or_default();
@@ -5015,7 +6108,21 @@ impl App {
         };
         match verb {
             "edit" => {
-                self.editing_queued = Some(item.id);
+                let Some(revision) = item.revision else {
+                    self.notes
+                        .push("Update the daemon to edit queued messages safely.".into());
+                    return;
+                };
+                if self.queue_save_pending(&session_id) {
+                    self.notes
+                        .push("Waiting for the queued edit acknowledgement.".into());
+                    return;
+                }
+                self.editing_queued = Some(QueuedEdit {
+                    id: item.id,
+                    revision,
+                    stale: false,
+                });
                 self.input.set(&item.content);
                 self.input.set_literal(true);
                 self.notes
@@ -5035,8 +6142,103 @@ impl App {
         }
     }
 
+    fn queue_save_pending(&self, session_id: &str) -> bool {
+        self.pending.values().any(|pending| {
+            matches!(pending, Pending::QueuedSave { session_id: owner, .. } if owner == session_id)
+        })
+    }
+
+    fn apply_queued_items(&mut self, queued: Vec<QueuedMessage>) {
+        let pending = self
+            .current
+            .as_deref()
+            .is_some_and(|id| self.queue_save_pending(id));
+        if let Some(edit) = self
+            .editing_queued
+            .as_mut()
+            .filter(|edit| !edit.stale && !pending)
+        {
+            let current = queued.iter().find(|message| message.id == edit.id);
+            if current.and_then(|message| message.revision) != Some(edit.revision) {
+                edit.stale = true;
+                self.notes.push(if current.is_some() {
+                    "The queued message changed or moved. Your draft is still here. Review the queue before editing again."
+                } else {
+                    "The message left the queue. Your draft is still here."
+                }.into());
+            }
+        }
+        self.queued = queued;
+    }
+
+    fn submit_queued_edit(&mut self, edit: QueuedEdit) {
+        let Some(session_id) = self.current.clone() else {
+            return;
+        };
+        if edit.stale {
+            self.notes.push("The queue changed. Review the latest message with /queue edit N, or press Esc to cancel this edit.".into());
+            return;
+        }
+        if self.queue_save_pending(&session_id) {
+            return;
+        }
+        let draft = self.input.expanded();
+        let content = draft.trim().to_owned();
+        if content.is_empty() {
+            self.notes
+                .push("A queued message cannot be empty. Use /queue rm N to remove it.".into());
+            return;
+        }
+        self.request(
+            Pending::QueuedSave {
+                session_id: session_id.clone(),
+                edit,
+                draft,
+            },
+            Request::EditQueuedIfCurrent {
+                session_id,
+                id: edit.id,
+                revision: edit.revision,
+                content,
+            },
+        );
+    }
+
+    fn finish_queued_save(
+        &mut self,
+        session_id: &str,
+        edit: QueuedEdit,
+        draft: &str,
+        saved: bool,
+        error: Option<&str>,
+    ) {
+        if self.is_current(session_id) && self.editing_queued == Some(edit) {
+            if saved {
+                self.editing_queued = None;
+                if self.input.expanded() == draft {
+                    self.input.clear();
+                }
+            } else if let Some(edit) = &mut self.editing_queued {
+                edit.stale = true;
+            }
+        }
+        if saved {
+            self.notes.push("Queued message saved.".into());
+        } else {
+            self.notes.push(format!(
+                "Queued edit was not confirmed. Your draft is still here. {}",
+                error.unwrap_or("Review the latest queue before retrying.")
+            ));
+        }
+    }
+
     fn invalidate_rollback_viewport(&self) {
         self.rollback_visible_version.set(None);
+    }
+
+    fn resized(&self) {
+        self.invalidate_rollback_viewport();
+        self.list_wheel_region.set(None);
     }
 
     fn rollback_key(&mut self, key: KeyEvent) {
@@ -5325,16 +6527,32 @@ impl App {
     }
 
     fn set_activity(&mut self, label: impl Into<String>) {
+        self.set_activity_with_answering(label, false);
+    }
+
+    fn set_activity_with_answering(&mut self, label: impl Into<String>, answering: bool) {
         let label = label.into();
         match &mut self.activity {
-            Some(a) if a.label == label => {}
+            Some(a) if a.label == label && a.answering == answering => {}
             slot => {
                 *slot = Some(Activity {
                     label,
                     since: Instant::now(),
                     retry: None,
+                    answering,
                 })
             }
+        }
+    }
+
+    fn expire_retry_activity_at(&mut self, now: Instant) {
+        if self.activity.as_ref().is_some_and(|activity| {
+            activity
+                .retry
+                .as_ref()
+                .is_some_and(|retry| now >= retry.clear_at)
+        }) {
+            self.activity = None;
         }
     }
 
@@ -5349,28 +6567,39 @@ impl App {
     /// `⠙ rate limited · retrying in 8s (2/5) · Esc to stop`.
     fn activity_text(&self) -> Option<String> {
         self.activity.as_ref().map(|a| {
-            if let Some((at, count)) = &a.retry {
-                let left = at
+            if let Some(retry) = &a.retry {
+                let left = retry
+                    .at
                     .saturating_duration_since(Instant::now())
                     .as_secs_f64()
                     .ceil();
+                let label = i18n::activity_label(&a.label, a.answering);
                 let stop = i18n::tr("Esc to stop");
+                let label = format!("{} {label}", self.spinner());
+                let count = if retry.model.is_empty() {
+                    std::borrow::Cow::Borrowed(retry.count.as_str())
+                } else {
+                    std::borrow::Cow::Owned(i18n::tr_format(
+                        "{} · failed model {}",
+                        &[&retry.count, &retry.model],
+                    ))
+                };
                 return if left > 0.0 {
-                    format!(
-                        "{} {} · {} {left}s {count} · {stop}",
-                        self.spinner(),
-                        a.label,
-                        i18n::tr("retrying in")
+                    i18n::tr_format(
+                        "{} · retrying in {}s {} · {}",
+                        &[&label, &left.to_string(), &count, stop],
                     )
                 } else {
-                    format!("{} {} · retrying {count} · {stop}", self.spinner(), a.label)
+                    i18n::tr_format("{} · retrying… {} · {}", &[&label, &count, stop])
                 };
             }
-            format!(
+            i18n::tr_format(
                 "{} {}… ({})",
-                self.spinner(),
-                i18n::tr_str(&a.label),
-                format_elapsed(a.since.elapsed())
+                &[
+                    self.spinner(),
+                    &i18n::activity_label(&a.label, a.answering),
+                    &format_live_elapsed(a.since.elapsed()),
+                ],
             )
         })
     }
@@ -5417,8 +6646,18 @@ impl App {
     /// Make `id` the session on screen, dropping the previous one's live
     /// Run state so it cannot bleed into this one.
     fn switch_session(&mut self, id: String) {
+        self.search_serial = self.search_serial.wrapping_add(1);
+        self.cancel_rename();
         self.vim_input.reset();
         if self.current.as_deref() != Some(&id) {
+            self.invalidate_forget();
+            if self
+                .tour
+                .as_ref()
+                .is_some_and(|tour| self.is_current(&tour.session_id))
+            {
+                self.notes.push(tr("Tour guidance paused. Return to the Guided tour Session or type /tour to continue.").into());
+            }
             self.cancel_branch_summary();
             self.hunk_review.clear();
         }
@@ -5432,6 +6671,14 @@ impl App {
                 client: Some("TUI".into()),
             },
         );
+        if self.offline.is_none() {
+            self.request(
+                Pending::HarnessPermissions {
+                    closed: HashSet::new(),
+                },
+                Request::PendingApprovals,
+            );
+        }
         self.request(
             Pending::ContextFill,
             Request::ContextUsage {
@@ -5439,6 +6686,7 @@ impl App {
             },
         );
         self.session_runs.clear();
+        self.invalidate_chat_index();
         self.request_session_runs(&id);
         // Each Session keeps its own unsent input (SPEC §10.2).
         if self.current.as_deref() != Some(id.as_str()) {
@@ -5478,9 +6726,56 @@ impl App {
             self.set_activity("working");
         }
         self.follow_chat_bottom();
+        self.refresh_tour();
     }
 
     fn on_event(&mut self, ev: Event) {
+        if let Event::CompactionNotice {
+            session_id,
+            run_id: Some(run_id),
+            ..
+        } = &ev
+        {
+            for (read_session, _, completed_runs) in self.retry_activity_reads.values_mut() {
+                if read_session == session_id {
+                    completed_runs.insert(run_id.clone());
+                }
+            }
+        }
+        let retry_activity_session = match &ev {
+            Event::ProviderRetrying { session_id, .. }
+            | Event::RunStarted { session_id, .. }
+            | Event::RunFinished { session_id, .. }
+            | Event::RunPaused { session_id, .. }
+            | Event::MessageDelta { session_id, .. }
+            | Event::ReasoningDelta { session_id, .. }
+            | Event::MessageComplete { session_id, .. }
+            | Event::StreamRestarted { session_id, .. }
+            | Event::ToolCallStarted { session_id, .. }
+            | Event::ToolCallFinished { session_id, .. } => Some(session_id),
+            Event::CompactionNotice {
+                session_id,
+                run_id: Some(run_id),
+                ..
+            } if self.activity.as_ref().is_some_and(|activity| {
+                activity
+                    .retry
+                    .as_ref()
+                    .is_some_and(|retry| retry.run_id.as_str() == run_id.as_str())
+            }) =>
+            {
+                Some(session_id)
+            }
+            Event::MessageAppended {
+                session_id,
+                message,
+            } if message.role == "assistant" => Some(session_id),
+            _ => None,
+        };
+        if retry_activity_session.is_some_and(|session_id| self.is_current(session_id)) {
+            self.retry_activity_revision = self.retry_activity_revision.wrapping_add(1);
+        }
+        self.observe_tour_event(&ev);
         if let Event::RunFinished {
             session_id,
             run_id,
@@ -5529,6 +6824,7 @@ impl App {
         if matches!(
             &ev,
             Event::SettingsChanged
+                | Event::MainChatBackendChanged { .. }
                 | Event::RegistryChanged { .. }
                 | Event::SessionUpdated { .. }
                 | Event::MessageAppended { .. }
@@ -5544,6 +6840,13 @@ impl App {
             self.forecast.revision = self.forecast.revision.wrapping_add(1);
             self.forecast.hint = None;
             self.forecast.approved = None;
+        }
+        if let Event::HarnessPermissionClosed { permission_id, .. } = &ev {
+            for pending in self.pending.values_mut() {
+                if let Pending::HarnessPermissions { closed } = pending {
+                    closed.insert(permission_id.clone());
+                }
+            }
         }
         if self.offline.is_some() && self.client.is_some() && reconnect_state_event(&ev) {
             self.reconnect_events.push(ev.clone());
@@ -5571,6 +6874,13 @@ impl App {
         }
         self.maybe_notify(&ev);
         match ev {
+            // This client keeps legacy Subscribe. Correlated answer frames
+            // belong only to explicit future-attempt consumers.
+            Event::TranscriptAttempt { .. } => {}
+            ev @ (Event::HarnessPermissionRequested { .. }
+            | Event::HarnessPermissionClosed { .. }) => self.topic_permission_event(ev),
+            Event::TopicChanged { topic_id } => self.topic_changed(topic_id),
+            Event::MainChatBackendChanged { backend } => self.topic.main_backend_changed(backend),
             Event::MessageAppended {
                 session_id,
                 message,
@@ -5603,7 +6913,13 @@ impl App {
                 ..
             } => {
                 if self.is_current(&session_id) {
-                    self.set_activity("provider stalled");
+                    if self
+                        .activity
+                        .as_ref()
+                        .is_none_or(|activity| activity.retry.is_none())
+                    {
+                        self.set_activity("provider stalled");
+                    }
                     self.notes.push(format!(
                         "no data from the provider for {idle_secs}s; /resend re-sends the request"
                     ));
@@ -5677,6 +6993,7 @@ impl App {
                     lines: compare_lines(&results, width),
                     top: 0,
                     left: 0,
+                    viewport: Default::default(),
                     styled: Vec::new(),
                 });
             }
@@ -5695,6 +7012,7 @@ impl App {
                         step_id,
                         tool_name,
                         arguments,
+                        draft: None,
                         index,
                         count,
                     });
@@ -5754,38 +7072,45 @@ impl App {
             }
             Event::QueueChanged { session_id, queued } => {
                 if self.is_current(&session_id) {
-                    if self
-                        .editing_queued
-                        .is_some_and(|id| !queued.iter().any(|q| q.id == id))
-                    {
-                        self.editing_queued = None;
-                        self.notes
-                            .push("the queued message you were editing was sent".into());
-                    }
-                    self.queued = queued;
+                    self.apply_queued_items(queued);
                 }
             }
             Event::ProviderRetrying {
                 session_id,
+                run_id,
                 reason,
+                model,
+                retry_at_ms,
                 wait_secs,
                 attempt,
                 max_attempts,
                 ..
             } => {
                 if self.is_current(&session_id) {
+                    let (at, clear_at) = retry_deadlines(retry_at_ms, wait_secs);
                     self.activity = Some(Activity {
                         label: reason,
                         since: Instant::now(),
-                        retry: Some((
-                            Instant::now() + Duration::from_secs(wait_secs),
-                            format!("({attempt}/{max_attempts})"),
-                        )),
+                        answering: false,
+                        retry: Some(RetryActivity {
+                            run_id,
+                            at,
+                            clear_at,
+                            count: format!("({attempt}/{max_attempts})"),
+                            model,
+                        }),
                     });
                 }
             }
             Event::StreamRestarted { session_id, .. } => {
                 if self.is_current(&session_id) {
+                    if self
+                        .activity
+                        .as_ref()
+                        .is_some_and(|activity| activity.retry.is_some())
+                    {
+                        self.activity = None;
+                    }
                     self.streaming.clear();
                     self.thinking.clear();
                     self.notes.push("provider stream dropped; retrying".into());
@@ -5802,8 +7127,15 @@ impl App {
                 self.notes.push(format!("display fell behind{}; some live text, reasoning or progress is unavailable; final answers remain in the transcript",
                     if here || session_id.is_empty() { String::new() } else { format!(" in Session {}", truncate_chars(&session_id, 8)) }));
                 if kinds.contains(&K::RunUsage) {
-                    self.run_usage.remove(&session_id);
+                    let current = self.current.as_deref() == Some(session_id.as_str());
+                    let footer_changed = self
+                        .run_usage
+                        .remove(&session_id)
+                        .is_some_and(|usage| usage.cost.is_some());
                     self.context_fill.remove(&session_id);
+                    if current && footer_changed {
+                        self.invalidate_chat_index();
+                    }
                     if !self.pending.values().any(
                         |p| matches!(p, Pending::GapUsage { session_id: id } if id == &session_id),
                     ) {
@@ -5837,9 +7169,9 @@ impl App {
                 }
                 if kinds.contains(&K::ModelPullProgress) {
                     self.pull_status = None;
-                    self.notes.push(format!(
+                    self.notes.push(i18n::tr_format(
                         "download progress unavailable for {}; /models checks installed models",
-                        model.as_deref().unwrap_or("model")
+                        &[model.as_deref().unwrap_or("model")],
                     ));
                 }
             }
@@ -5862,6 +7194,13 @@ impl App {
                 }
                 self.streaming.clear();
                 self.thinking.clear();
+                if self
+                    .activity
+                    .as_ref()
+                    .is_some_and(|activity| activity.retry.is_some())
+                {
+                    self.activity = None;
+                }
                 if !self.messages.iter().any(|m| m.id == message.id) {
                     self.messages.push(message);
                 }
@@ -5881,24 +7220,6 @@ impl App {
                     .retain(|call| call.status == "running" && call.handle.is_some());
                 self.live_run = Some((run_id, false));
                 self.set_activity("waiting for model");
-            }
-            Event::RunFinished {
-                session_id,
-                run_id,
-                status,
-            } if self.tour.is_some() && self.is_current(&session_id) => {
-                self.tour = None;
-                self.seen.tour_done = true;
-                self.save_seen();
-                self.notes.push(
-                    "Tour 3/3 · Done. Ask for anything: the agent reuses its Tools and builds new ones. /help lists every command and key; Tab switches views."
-                        .into(),
-                );
-                self.on_event(Event::RunFinished {
-                    session_id,
-                    run_id,
-                    status,
-                });
             }
             Event::RunFinished {
                 session_id,
@@ -5960,8 +7281,22 @@ impl App {
                 }
             }
             Event::CompactionNotice {
-                summary_preview, ..
+                session_id,
+                run_id,
+                summary_preview,
             } => {
+                if let Some(run_id) = run_id.as_deref() {
+                    if self.is_current(&session_id)
+                        && self.activity.as_ref().is_some_and(|activity| {
+                            activity
+                                .retry
+                                .as_ref()
+                                .is_some_and(|retry| retry.run_id.as_str() == run_id)
+                        })
+                    {
+                        self.activity = None;
+                    }
+                }
                 self.notes.push(format!("compacted: {summary_preview}"));
             }
             Event::Note { text, .. } => self.notes.push(text),
@@ -5993,6 +7328,7 @@ impl App {
                     self.pane_widths = pane_widths(&cfg.tui.pane_widths);
                     // Rendered answers carry the old colours and options.
                     self.md_cache.borrow_mut().clear();
+                    self.invalidate_chat_index();
                     self.model_label = cfg.provider.model;
                 }
             }
@@ -6064,13 +7400,6 @@ impl App {
                 if !self.is_current(&session_id) {
                     return;
                 }
-                if ok && tool_name == "create_tool" && self.tour == Some(1) {
-                    self.tour = Some(2);
-                    self.notes.push(
-                        "Tour 2/3 · The agent just built a Tool. It's in the Tools view now (Tab to switch views, Esc back): its code, versions and how well it does. Watch it use the Tool next."
-                            .into(),
-                    );
-                }
                 if let Some(call) = self.running_call(
                     &session_id,
                     invocation_id.as_deref(),
@@ -6097,12 +7426,15 @@ impl App {
                 question,
                 options,
                 mut questions,
+                user_only,
+                ..
             } => {
                 // An older daemon sends only the single-question form.
                 if questions.is_empty() {
                     questions.push(Question::single(question, options));
                 }
-                let open = OpenQuestion::new(question_id, session_id, questions);
+                let mut open = OpenQuestion::new(question_id, session_id, questions);
+                open.user_only = user_only;
                 self.notes.push(open.prompt());
                 if self.is_current(&open.session_id) {
                     self.set_activity("awaiting your answer");
@@ -6131,10 +7463,61 @@ impl App {
                         (usage.context_used, usage.context_tokens),
                     );
                 }
+                let current = self.current.as_deref() == Some(session_id.as_str());
+                let footer_changed = self
+                    .run_usage
+                    .get(&session_id)
+                    .and_then(|existing| existing.cost)
+                    != usage.cost;
                 self.run_usage.insert(session_id, usage);
+                if current && footer_changed {
+                    self.invalidate_chat_index();
+                }
             }
-            Event::UserQuestionClosed { question_id } => {
+            Event::UserQuestionClosed {
+                question_id,
+                answered_by,
+            } => {
+                let open_session = self
+                    .questions
+                    .iter()
+                    .find(|question| question.id == question_id)
+                    .map(|question| question.session_id.clone());
+                let closed_session =
+                    open_session.or_else(|| self.questions_awaiting_close.remove(&question_id));
+                if answered_by.as_deref() == Some("model") {
+                    let asker = closed_session
+                        .as_deref()
+                        .and_then(|session| self.topic.harness_label_for_session(session));
+                    self.notes.push(match asker {
+                        Some(asker) => format!(
+                            "Formless answered the question from {asker}; the answer is in the Topic Chat."
+                        ),
+                        None => "Formless answered an open question.".into(),
+                    });
+                }
+                self.questions_awaiting_close.remove(&question_id);
                 self.questions.retain(|q| q.id != question_id);
+                let current_session_has_question = self.current.as_deref().is_some_and(|session| {
+                    self.questions
+                        .iter()
+                        .any(|question| question.session_id == session)
+                        || self
+                            .questions_awaiting_close
+                            .values()
+                            .any(|closed_session| closed_session == session)
+                });
+                if closed_session
+                    .as_deref()
+                    .is_some_and(|session| self.is_current(session))
+                    && !current_session_has_question
+                    && self
+                        .activity
+                        .as_ref()
+                        .is_some_and(|activity| activity.label == "awaiting your answer")
+                {
+                    self.activity = None;
+                }
             }
             Event::SessionClients {
                 session_id,
@@ -6147,6 +7530,7 @@ impl App {
                         .collect();
                 }
             }
+            Event::ApprovalHelpSeen => self.seen.approval_help = true,
             Event::ApprovalClosed { approval_id } => {
                 let before = self.approvals.len();
                 self.approvals.retain(|a| a.approval_id != approval_id);
@@ -6432,16 +7816,19 @@ impl App {
                         .find(|c| c.subagent.as_deref() == Some(&subagent_id))
                     {
                         node.arguments = if tool_calls.is_empty() {
-                            format!("step {step}: answering")
+                            format!("step {step}: {}", i18n::tr("answering"))
                         } else {
                             format!("step {step}: {}", tool_calls.join(", "))
                         };
                     }
-                    self.set_activity(if tool_calls.is_empty() {
-                        format!("sub-agent step {step}: answering")
-                    } else {
-                        format!("sub-agent step {step}: {}", tool_calls.join(", "))
-                    });
+                    self.set_activity_with_answering(
+                        if tool_calls.is_empty() {
+                            format!("sub-agent step {step}: answering")
+                        } else {
+                            format!("sub-agent step {step}: {}", tool_calls.join(", "))
+                        },
+                        tool_calls.is_empty(),
+                    );
                 }
             }
             Event::SubagentFinished {
@@ -6458,6 +7845,19 @@ impl App {
                         .iter_mut()
                         .find(|c| c.subagent.as_deref() == Some(&subagent.id))
                     {
+                        if !subagent.model.is_empty() || subagent.served_model.is_some() {
+                            let served = subagent
+                                .served_model
+                                .as_ref()
+                                .map_or_else(String::new, |served| {
+                                    format!(" · via {} ({})", served.name, served.via)
+                                });
+                            node.name = format!(
+                                "sub-agent ({}{served}): {}",
+                                subagent.model,
+                                truncate_chars(&subagent.task, 60)
+                            );
+                        }
                         node.status = if subagent.status == "completed" {
                             "ok".into()
                         } else {
@@ -6513,21 +7913,39 @@ impl App {
                 }
                 self.restore_session_selection(selected.as_deref());
             }
-            Event::MessagesEdited { session_id } => {
+            Event::MessagesEdited {
+                session_id,
+                metadata_only,
+            } => {
                 if self.current.as_deref() == Some(&session_id) {
-                    self.request(Pending::GetSession, Request::GetSession { id: session_id });
+                    let pending = if metadata_only == Some(true) {
+                        Pending::GetSessionMetadataOnly
+                    } else {
+                        Pending::GetSession
+                    };
+                    self.request(pending, Request::GetSession { id: session_id });
                 }
             }
             Event::SessionDeleted { id } => {
+                if self.is_current(&id)
+                    || self
+                        .renaming
+                        .as_ref()
+                        .is_some_and(|rename| rename.target == id)
+                {
+                    self.cancel_rename();
+                }
                 let selected = self.selected_session().map(|s| s.id.clone());
                 self.sessions.retain(|s| s.id != id);
                 self.running_sessions.remove(&id);
                 self.restore_session_selection(selected.as_deref());
                 if self.is_current(&id) {
                     self.stash_current_draft(&id);
+                    self.invalidate_forget();
                     self.current = None;
                     self.input.invalidate_history();
                     self.messages.clear();
+                    self.invalidate_chat_index();
                     self.streaming.clear();
                     self.thinking.clear();
                     self.live_tools.clear();
@@ -6556,7 +7974,7 @@ impl App {
         let paths: Vec<_> = formless_core::files::mentions(&text)
             .iter()
             .map(|p| {
-                let path = mention_path_in(&root, p).unwrap_or_else(|| root.join(p));
+                let path = file_mention_path_in(&root, p).unwrap_or_else(|| root.join(p));
                 let stamp = path.metadata().ok().map(|m| (m.len(), m.modified().ok()));
                 (path, stamp)
             })
@@ -6578,19 +7996,25 @@ impl App {
             .iter()
             .map(|(name, bytes)| formless_core::forecast::attachment(name.clone(), bytes))
             .collect();
-        let root = self.work_dir();
-        for mention in formless_core::files::mentions(&self.input.expanded()) {
-            let Some(candidate) = mention_path_in(&root, &mention) else {
+        let canonical_root = root.canonicalize().ok();
+        for mention in formless_core::files::mentions(&text) {
+            let Some(candidate) = file_mention_path_in(&root, &mention) else {
                 continue;
             };
             let Ok(path) = candidate.canonicalize() else {
                 continue;
             };
-            let inside = path.starts_with(&root)
-                || (mention.starts_with("~/")
+            let inside = canonical_root
+                .as_ref()
+                .is_some_and(|root| path.starts_with(root))
+                || (formless_core::files::home_path_suffix(&mention).is_some()
                     && directories::BaseDirs::new()
-                        .is_some_and(|b| path.starts_with(b.home_dir())));
-            if !inside || formless_core::daemon::credential_path(&path).is_some() {
+                        .and_then(|base| base.home_dir().canonicalize().ok())
+                        .is_some_and(|home| path.starts_with(home)));
+            if !inside
+                || formless_core::daemon::credential_path(&path).is_some()
+                || formless_core::daemon::credential_path(&candidate).is_some()
+            {
                 continue;
             }
             let Ok(meta) = path.metadata() else {
@@ -6696,6 +8120,7 @@ impl App {
                     Pending::RetryRun,
                     Request::RetryRun {
                         session_id,
+                        expected_run_id: None,
                         model,
                         keep_original,
                     },
@@ -6743,21 +8168,36 @@ impl App {
     }
 
     fn submit_chat(&mut self, queued: bool) {
-        if !self.expand_user_command() {
-            return;
-        }
         if self.offline.is_some() {
             // Nothing can be sent: keep the draft until the daemon is back.
             self.notes
                 .push("not sent — offline; your input is kept as a draft".into());
             return;
         }
+        if self.topic_blocks_submit() {
+            return;
+        }
+        if let Some(edit) = self.editing_queued {
+            self.submit_queued_edit(edit);
+            return;
+        }
+        if !self.expand_user_command() || self.topic_blocks_submit() {
+            return;
+        }
         let text = self.input.expanded();
-        if !text.trim().is_empty()
-            && (!text.starts_with('/') || self.input.is_literal())
+        let has_input = !text.trim().is_empty();
+        let is_slash_command =
+            !self.input.is_literal() && self.editing_id.is_none() && text.trim().starts_with('/');
+        let is_forget_confirmation =
+            matches!(self.bulk.as_ref(), Some((BulkAction::Forget { .. }, _)));
+        if has_input && !is_slash_command && !is_forget_confirmation {
+            self.invalidate_forget();
+        }
+        if has_input
+            && !is_slash_command
+            && !is_forget_confirmation
             && !self.running()
             && self.current.is_some()
-            && self.editing_queued.is_none()
             && Config::load(&self.paths).is_ok_and(|c| c.limits.forecast_confirm_usd.is_some())
         {
             let generation = self.forecast_generation();
@@ -6836,38 +8276,31 @@ impl App {
             self.set_instructions(id, &text);
             return;
         }
-        if let Some(id) = self.renaming.take() {
-            let name = text.trim().to_string();
-            if !name.is_empty() {
-                self.fire(Request::RenameSession { id, name });
-            }
-            return;
-        }
         if self.search_mode {
             self.search_mode = false;
+            const LIMIT: usize = 50;
+            self.search_serial = self.search_serial.wrapping_add(1);
             self.request(
-                Pending::SearchSessions,
-                Request::SearchSessions {
+                Pending::SearchSessions {
+                    context: search_display::Context {
+                        query: text.clone(),
+                        limit: LIMIT,
+                        searched_latest: None,
+                    },
+                    serial: self.search_serial,
+                    view: self.view,
+                    session: self.current.clone(),
+                },
+                Request::SearchSessionsWithScope {
                     query: text,
-                    limit: Some(50),
+                    limit: Some(LIMIT),
                 },
             );
             return;
         }
         if self.editing_step {
-            let text = self.input.take();
             self.editing_step = false;
-            self.step_decide("edit", Some(text.trim().to_string()));
-            return;
-        }
-        if let Some(id) = self.editing_queued.take() {
-            if let Some(session_id) = self.current.clone() {
-                self.fire(Request::EditQueued {
-                    session_id,
-                    id,
-                    content: Some(text),
-                });
-            }
+            self.step_decide("edit", Some(text));
             return;
         }
         if let Some(message_id) = self.editing_id.take() {
@@ -6916,14 +8349,16 @@ impl App {
             .into_iter()
             .filter(|p| {
                 root.as_ref()
-                    .is_some_and(|r| mention_path_in(r, p).is_some_and(|p| p.exists()))
+                    .is_some_and(|r| file_mention_path_in(r, p).is_some_and(|p| p.exists()))
             })
             .collect();
         let held = std::mem::take(&mut self.attachments);
-        for (name, bytes) in &held {
+        for (attachment_index, (name, bytes)) in held.iter().enumerate() {
             use base64::Engine;
             self.request(
-                Pending::MentionAttach,
+                Pending::MentionAttach {
+                    attachment_index: Some(attachment_index),
+                },
                 Request::AttachFile {
                     session_id: session_id.clone(),
                     name: name.clone(),
@@ -6939,7 +8374,9 @@ impl App {
         let root = root.map(|r| r.to_string_lossy().into_owned());
         for path in &found {
             self.request(
-                Pending::MentionAttach,
+                Pending::MentionAttach {
+                    attachment_index: None,
+                },
                 Request::AttachPath {
                     session_id: session_id.clone(),
                     path: path.clone(),
@@ -6952,21 +8389,95 @@ impl App {
             content: text,
             mode,
             waiting: found.len() + held.len(),
-            attachments: held,
+            attachments: held.into_iter().map(Some).collect(),
         });
     }
 
     /// Hold a file for the next message (a chip in the input).
     fn add_attachment(&mut self, name: String, bytes: Vec<u8>) {
-        if bytes.len() > 20 * 1024 * 1024 {
-            self.notes.push(format!("{name} is larger than 20 MB"));
+        let (limits, _) = match self.attachment_preflight(bytes.len() as u64) {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                self.notes.push(error);
+                return;
+            }
+        };
+        self.keep_attachment(name, bytes, limits);
+    }
+
+    fn attachment_preflight(&self, added_bytes: u64) -> Result<(AttachmentLimits, u64), String> {
+        let limits = self
+            .attachment_limits
+            .or_else(|| {
+                let status = client::request_once(&self.paths, Request::Status).ok()?;
+                serde_json::from_value(status["attachment_limits"].clone()).ok()
+            })
+            .ok_or_else(|| "daemon attachment limits are unavailable".to_string())?;
+        if added_bytes > limits.max_file_bytes {
+            return Err(format!(
+                "attachment is larger than {} MB",
+                limits.max_file_bytes / 1024 / 1024
+            ));
+        }
+        let mut current_count = self.attachments.len();
+        let mut current_bytes = self
+            .attachments
+            .iter()
+            .try_fold(0u64, |total, (_, bytes)| {
+                total.checked_add(bytes.len() as u64)
+            })
+            .ok_or_else(|| "held attachment sizes exceed the supported range".to_string())?;
+        if self.client.is_some() {
+            if let Some(session_id) = self.current.as_deref() {
+                let inventory = client::request_once(
+                    &self.paths,
+                    Request::ListPendingAttachments {
+                        session_id: session_id.to_string(),
+                    },
+                )
+                .map_err(|error| format!("could not check pending attachment budget: {error:#}"))?;
+                let attachments = inventory["attachments"]
+                    .as_array()
+                    .ok_or_else(|| "daemon did not return pending attachments".to_string())?;
+                current_count = current_count.saturating_add(attachments.len());
+                for attachment in attachments {
+                    let bytes = attachment["bytes"].as_u64().ok_or_else(|| {
+                        "could not determine a pending attachment size".to_string()
+                    })?;
+                    current_bytes = current_bytes.checked_add(bytes).ok_or_else(|| {
+                        "pending attachment sizes exceed the supported range".to_string()
+                    })?;
+                }
+            }
+        }
+        if limits.exceeds_budget(current_count, current_bytes, 1, added_bytes) {
+            return Err(limits.budget_error());
+        }
+        Ok((limits, limits.max_total_bytes.saturating_sub(current_bytes)))
+    }
+
+    fn keep_attachment(&mut self, name: String, bytes: Vec<u8>, limits: AttachmentLimits) {
+        if bytes.len() as u64 > limits.max_file_bytes {
+            self.notes.push(format!(
+                "{name} is larger than {} MB",
+                limits.max_file_bytes / 1024 / 1024
+            ));
             return;
         }
+        let mime = formless_core::daemon::resolve_mime(None, &name, &bytes);
         let image = formless_core::daemon::guess_mime(&name).starts_with("image/");
         self.notes.push(format!(
             "attached {name} ({}); it goes with your next message · Backspace on an empty input removes it",
             size_text(bytes.len())
         ));
+        if let Some(warning) = formless_core::daemon::attachment_read_warning(&mime) {
+            self.notes.push(format!("{name}: {warning}"));
+        }
+        if let Some(warning) =
+            formless_core::daemon::attachment_inline_warning(&mime, bytes.len() as u64, &limits)
+        {
+            self.notes.push(format!("{name}: {warning}"));
+        }
         if image && !self.vision_model() {
             self.notes.push(
                 "the current model may not read images (set provider.vision = true if it does); it will get a reference instead"
@@ -6977,23 +8488,83 @@ impl App {
     }
 
     fn attach_path_file(&mut self, path: &std::path::Path) {
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                let name = path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .unwrap_or_else(|| "attachment".into());
-                self.add_attachment(name, bytes);
+        let metadata = match std::fs::metadata(path) {
+            Ok(metadata) if metadata.is_file() => metadata,
+            Ok(_) => {
+                self.notes
+                    .push(format!("cannot attach {}: not a file", path.display()));
+                return;
             }
-            Err(e) => self
-                .notes
-                .push(format!("cannot attach {}: {e}", path.display())),
+            Err(error) => {
+                self.notes
+                    .push(format!("cannot attach {}: {error}", path.display()));
+                return;
+            }
+        };
+        let (limits, remaining_bytes) = match self.attachment_preflight(metadata.len()) {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                self.notes.push(error);
+                return;
+            }
+        };
+        let file = match std::fs::File::open(path) {
+            Ok(file) => file,
+            Err(error) => {
+                self.notes
+                    .push(format!("cannot attach {}: {error}", path.display()));
+                return;
+            }
+        };
+        let mut bytes = Vec::new();
+        let allowed = limits.max_file_bytes.min(remaining_bytes);
+        if let Err(error) = file.take(allowed.saturating_add(1)).read_to_end(&mut bytes) {
+            self.notes
+                .push(format!("cannot attach {}: {error}", path.display()));
+            return;
         }
+        if bytes.len() as u64 > allowed {
+            self.notes.push(if allowed < limits.max_file_bytes {
+                limits.budget_error()
+            } else {
+                format!(
+                    "{} is larger than {} MB",
+                    path.display(),
+                    limits.max_file_bytes / 1024 / 1024
+                )
+            });
+            return;
+        }
+        let (limits, _) = match self.attachment_preflight(bytes.len() as u64) {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                self.notes.push(error);
+                return;
+            }
+        };
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "attachment".into());
+        self.keep_attachment(name, bytes, limits);
     }
 
     /// `/paste` and Ctrl+V: an image from the system clipboard.
     fn paste_image(&mut self) {
-        match clipimg::read_png() {
+        let (limits, remaining_bytes) = match self.attachment_preflight(0) {
+            Ok(preflight) => preflight,
+            Err(error) => {
+                self.notes.push(error);
+                return;
+            }
+        };
+        if remaining_bytes == 0 {
+            self.notes.push(limits.budget_error());
+            return;
+        }
+        let allowed =
+            usize::try_from(limits.max_file_bytes.min(remaining_bytes)).unwrap_or(usize::MAX - 1);
+        match clipimg::read_png(allowed) {
             Ok(png) => {
                 let n = self
                     .attachments
@@ -7003,12 +8574,23 @@ impl App {
                     + 1;
                 self.add_attachment(format!("pasted-image-{n}.png"), png);
             }
+            Err(error) if error == clipimg::SIZE_LIMIT_ERROR => {
+                self.notes
+                    .push(if (allowed as u64) < limits.max_file_bytes {
+                        limits.budget_error()
+                    } else {
+                        format!(
+                            "attachment is larger than {} MB",
+                            limits.max_file_bytes / 1024 / 1024
+                        )
+                    });
+            }
             Err(e) => self.notes.push(e),
         }
     }
 
-    /// Whether the current model takes images (`provider.vision`, else a
-    /// guess from its name).
+    /// Whether the current model takes images (per-model setting, provider
+    /// default, else a guess from its name).
     fn vision_model(&self) -> bool {
         let Ok(cfg) = Config::load(&self.paths) else {
             return true;
@@ -7018,10 +8600,8 @@ impl App {
             .as_ref()
             .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
             .and_then(|s| s.model.clone())
-            .unwrap_or(cfg.provider.model);
-        cfg.provider
-            .vision
-            .unwrap_or_else(|| formless_core::provider::is_vision_model(&model))
+            .unwrap_or_else(|| cfg.provider.model.clone());
+        formless_core::provider::model_sends_images(&cfg.provider, &model)
     }
 
     /// `/compact [focus]`: summarise the Session now (SPEC §11).
@@ -7039,10 +8619,15 @@ impl App {
     }
 
     /// One `@` attachment answered; send the message once all have.
-    fn mention_attached(&mut self) {
+    fn mention_attached(&mut self, attachment_index: Option<usize>) {
         let Some(p) = &mut self.pending_send else {
             return;
         };
+        if let Some(index) = attachment_index {
+            if let Some(attachment) = p.attachments.get_mut(index) {
+                *attachment = None;
+            }
+        }
         p.waiting = p.waiting.saturating_sub(1);
         if p.waiting == 0 {
             let p = self.pending_send.take().unwrap();
@@ -7053,6 +8638,15 @@ impl App {
     /// Record an answer to open question `i`'s current question; send
     /// them all after the last one.
     fn answer_question(&mut self, i: usize, answer: QuestionAnswer) {
+        if self
+            .client
+            .as_ref()
+            .is_some_and(|client| !client.supports_feature(ASK_USER_FEATURE))
+        {
+            self.notes
+                .push("Update the daemon to answer: ask_user is unavailable.".into());
+            return;
+        }
         let open = &mut self.questions[i];
         self.notes.push(format!("answered: {}", answer.summary()));
         open.answers.push(answer);
@@ -7063,11 +8657,19 @@ impl App {
             return;
         }
         let open = self.questions.remove(i);
-        self.fire(Request::AnswerQuestion {
-            question_id: open.id,
-            answer: QuestionAnswer::summary_of(&open.answers),
-            answers: open.answers,
-        });
+        self.questions_awaiting_close
+            .insert(open.id.clone(), open.session_id.clone());
+        self.request(
+            Pending::QuestionAnswer {
+                question: open.clone(),
+                index: i,
+            },
+            Request::AnswerQuestion {
+                question_id: open.id,
+                answer: QuestionAnswer::summary_of(&open.answers),
+                answers: open.answers,
+            },
+        );
     }
 
     fn session_name(&self, id: &str) -> String {
@@ -7377,7 +8979,10 @@ impl App {
 
     /// Switch view and fetch what it shows.
     fn open_view(&mut self, view: View) {
+        self.settings_download_armed = false;
+        self.search_serial = self.search_serial.wrapping_add(1);
         if view != View::Chat {
+            self.cancel_rename();
             self.search_jump = None;
         }
         self.view = view;
@@ -7407,7 +9012,39 @@ impl App {
         self.open_view(VIEW_ORDER[next]);
     }
 
+    fn invalidate_forget(&mut self) {
+        self.forget_generation = self.forget_generation.wrapping_add(1);
+        self.forget_arm = None;
+        if matches!(self.bulk.as_ref(), Some((BulkAction::Forget { .. }, _))) {
+            self.bulk = None;
+        }
+    }
+
+    fn cancel_pending_bulk_for_mcp_prompt(&mut self) -> bool {
+        if self.bulk.take().is_some() {
+            self.notes
+                .push("pending bulk action canceled; MCP prompt response discarded".into());
+            true
+        } else {
+            false
+        }
+    }
+
     fn slash(&mut self, cmd: &str) {
+        let forget_query = cmd.strip_prefix("forget ").map(str::trim);
+        if cmd == "forget" || forget_query.is_some() {
+            self.forget_generation = self.forget_generation.wrapping_add(1);
+            let query = forget_query.unwrap_or_default();
+            if !self.forget_arm.as_ref().is_some_and(|arm| {
+                arm.query == query
+                    && arm.session_id.as_deref() == self.current.as_deref()
+                    && Instant::now() < arm.expires_at
+            }) {
+                self.forget_arm = None;
+            }
+        } else {
+            self.invalidate_forget();
+        }
         match cmd {
             "editor"=>self.begin_external_edit(),
             "new" => self.request(
@@ -7415,6 +9052,23 @@ impl App {
                 Request::CreateSession { name: None },
             ),
             "sessions" => self.open_view(View::Sessions),
+            cmd if cmd == "canvas" || cmd.starts_with("canvas ") => {
+                let Some(session_id) = self.current.clone() else {
+                    self.notes.push("no current Session".into());
+                    return;
+                };
+                let name = cmd.strip_prefix("canvas").unwrap_or_default().trim().to_string();
+                self.request(
+                    Pending::CanvasList {
+                        session_id: session_id.clone(),
+                        name,
+                    },
+                    Request::ListCanvases { session_id },
+                );
+            }
+            "main" | "topics" | "topic" => self.topic_slash(cmd, ""),
+            cmd if cmd.starts_with("main ") => self.topic_slash("main", &cmd[5..]),
+            cmd if cmd.starts_with("topic ") => self.topic_slash("topic", &cmd[6..]),
             "fork" => {
                 if let Some(id) = self.current.clone() {
                     self.request(
@@ -7450,6 +9104,7 @@ impl App {
             },
             cmd if cmd.starts_with("template ") => self.template_cmd(cmd[9..].trim()),
             "search" => {
+                self.search_serial = self.search_serial.wrapping_add(1);
                 self.search_mode = true;
                 self.notes
                     .push("Type a search query, then Enter (searches all sessions).".into());
@@ -7684,14 +9339,13 @@ impl App {
                 match (self.current.clone(), name.is_empty()) {
                     (Some(session_id), false) => {
                         self.request(
-                            Pending::RunControl,
+                            Pending::LoadSkill,
                             Request::LoadSkill {
                                 session_id,
                                 name: name.to_string(),
                                 args: (!args.trim().is_empty()).then(|| args.trim().to_string()),
                             },
                         );
-                        self.notes.push(format!("loaded skill {name}"));
                     }
                     (None, _) => self.notes.push("no current session".into()),
                     _ => self.notes.push("usage: /skill:NAME [arguments]".into()),
@@ -7704,15 +9358,14 @@ impl App {
                     self.notes.push("usage: /remember TEXT".into());
                 } else {
                     self.request(
-                        Pending::RunControl,
+                        Pending::Remember,
                         Request::UpsertMemory {
                             id: None,
-                            text: Some(text.clone()),
+                            text: Some(text),
                             scope: None,
                             enabled: None,
                         },
                     );
-                    self.notes.push(format!("remembered: {text}"));
                 }
             }
             // Find memories; the same command again deletes them.
@@ -7720,11 +9373,17 @@ impl App {
                 let query = cmd["forget".len()..].trim().to_string();
                 if query.is_empty() {
                     self.notes.push("usage: /forget TEXT (then the same again to delete)".into());
+                } else if let Some(arm) = self.forget_arm.take() {
+                    self.confirm_forget(arm);
                 } else {
-                    let confirm = self.forget_arm.take().is_some_and(|q| q == query);
-                    self.forget_confirm = confirm;
-                    self.forget_query = query;
-                    self.request(Pending::Forget, Request::ListMemories);
+                    self.request(
+                        Pending::Forget {
+                            query,
+                            generation: self.forget_generation,
+                            session_id: self.current.clone(),
+                        },
+                        Request::ListMemories,
+                    );
                 }
             }
             "memory" => self.request(Pending::ListMemories, Request::ListMemories),
@@ -7908,13 +9567,11 @@ impl App {
             }
             cmd if cmd.starts_with("attach ") => {
                 let path = cmd["attach ".len()..].trim().trim_matches(['"', '\'']);
-                let path = match path.strip_prefix("~/") {
-                    Some(rest) => std::env::var("HOME")
-                        .map(|h| format!("{h}/{rest}"))
-                        .unwrap_or_else(|_| path.to_string()),
-                    None => path.to_string(),
-                };
-                self.attach_path_file(std::path::Path::new(&path));
+                if let Some(path) = mention_path_in(std::path::Path::new(""), path) {
+                    self.attach_path_file(&path);
+                } else {
+                    self.notes.push("native home is unavailable for this attachment".into());
+                }
             }
             "paste" => self.paste_image(),
             "tag" | "tags" => self.tag_cmd("", true),
@@ -7937,6 +9594,7 @@ impl App {
                     lines: self.notes.clone(),
                     top: self.notes.len().saturating_sub(20),
                     left: 0,
+                    viewport: Default::default(),
                     styled: Vec::new(),
                 })
             }
@@ -7987,6 +9645,7 @@ impl App {
                         lines: raw.lines().map(str::to_string).collect(),
                         top: 0,
                         left: 0,
+                        viewport: Default::default(),
                         styled: Vec::new(),
                     })
                 }
@@ -8146,12 +9805,14 @@ impl App {
                 let words: Vec<&str> = cmd["mcp tool ".len()..].split_whitespace().collect();
                 match words.as_slice() {
                     [name, tool, state @ ("on" | "off")] => {
-                        self.fire(Request::SetMcpToolEnabled {
-                            name: name.to_string(),
-                            tool: tool.to_string(),
-                            enabled: *state == "on",
-                        });
-                        self.notes.push(format!("{name}: {tool} turned {state}"));
+                        self.request(
+                            Pending::McpToolToggle,
+                            Request::SetMcpToolEnabled {
+                                name: name.to_string(),
+                                tool: tool.to_string(),
+                                enabled: *state == "on",
+                            },
+                        );
                     }
                     _ => self.notes.push("usage: /mcp tool SERVER TOOL on|off".into()),
                 }
@@ -8166,7 +9827,7 @@ impl App {
                             self.pager = Some(Pager {
                                 title: format!("Guide · {} (bundled {})", if topic.is_empty() { "gallery" } else { &topic }, env!("CARGO_PKG_VERSION")),
                                 lines: body.lines().map(str::to_owned).collect(),
-                                top: 0, left: 0, styled: Vec::new(),
+                                top: 0, left: 0, styled: Vec::new(), viewport: Default::default(),
                             });
                             self.notes.push(format!("Current online copy (may differ from this build): {}", guide.url));
                         } else {
@@ -8183,15 +9844,16 @@ impl App {
                 self.tour = None;
                 self.seen.tour_done = true;
                 self.save_seen();
-                self.notes.push("tour skipped; /tour starts it any time".into());
+                self.notes.push(tr("tour skipped; /tour starts it any time").into());
             }
+            "tour cleanup" => self.request(Pending::TourCleanup, Request::CleanupTour),
             "setup" => {
                 // The wizard again, at the key step of the saved provider:
                 // re-enter a key, or Esc back to change provider (§10.1).
-                match Config::load(&self.paths) {
+                match Config::load_file_only(&self.paths) {
                     Ok(cfg) => {
                         let mut w = Wizard::new_for_profile(&cfg, &self.paths);
-                        w.can_cancel = cfg.provider.is_configured();
+                        w.can_cancel = true;
                         if w.step == WizardStep::PickPreset {
                             w.offer_local();
                         }
@@ -8201,16 +9863,9 @@ impl App {
                 }
             }
             cmd if cmd.starts_with("tour ") => {
-                self.notes.push("usage: /tour starts the guided first task; /tour skip hides the offer".into())
+                self.notes.push(tr("Use /tour to start, /tour skip to hide the offer, and /tour cleanup to archive the tour and retire its sample.").into())
             }
-            "tour" => {
-                self.tour = Some(1);
-                self.input.set(TOUR_TASK);
-                self.notes.push(
-                    "Tour 1/3 · A sample task is in the input. Press Enter: the agent has no Tool for this yet, so it builds one, and keeps it for next time."
-                        .into(),
-                );
-            }
+            "tour" => self.open_tour(),
             "routing" => self.request(Pending::Routing, Request::RoutingDecisions),
             cmd if cmd == "test" || cmd.starts_with("test ") => {
                 let model = cmd["test".len()..].trim().to_string();
@@ -8267,7 +9922,7 @@ impl App {
                 let (a, b) = (words.next(), words.next());
                 let (Some(a), Some(b)) = (a, b) else {
                     self.notes.push(
-                        "usage: /compare-models MODEL_A MODEL_B [prompt] (no prompt: your last message again)".into(),
+                        "usage: /compare-models MODEL_A MODEL_B [prompt] (no prompt: your last standalone user turn again)".into(),
                     );
                     return;
                 };
@@ -8317,13 +9972,30 @@ impl App {
             "mcp import" => {
                 let cwd = Some(self.work_dir().to_string_lossy().into_owned());
                 self.mcp_import_pick = None;
-                self.request(Pending::McpImport, Request::McpImportCandidates { cwd });
+                self.request(
+                    Pending::McpImport,
+                    Request::McpImportCandidates {
+                        cwd,
+                        include_errors: true,
+                    },
+                );
             }
             cmd if cmd.starts_with("mcp import ") => {
-                let name = cmd["mcp import ".len()..].trim().to_string();
-                let cwd = Some(self.work_dir().to_string_lossy().into_owned());
-                self.mcp_import_pick = Some(name);
-                self.request(Pending::McpImport, Request::McpImportCandidates { cwd });
+                let input = cmd["mcp import ".len()..].trim();
+                match parse_mcp_import_pick(input) {
+                    Ok(pick) => {
+                        let cwd = Some(self.work_dir().to_string_lossy().into_owned());
+                        self.mcp_import_pick = Some(pick);
+                        self.request(
+                            Pending::McpImport,
+                            Request::McpImportCandidates {
+                                cwd,
+                                include_errors: true,
+                            },
+                        );
+                    }
+                    Err(error) => self.notes.push(error),
+                }
             }
             cmd if cmd.starts_with("mcp restart ") => {
                 let name = cmd["mcp restart ".len()..].trim().to_string();
@@ -8438,6 +10110,7 @@ impl App {
                     lines,
                     top: 0,
                     left: 0,
+                    viewport: Default::default(),
                     styled: Vec::new(),
                 })
             }
@@ -8468,14 +10141,10 @@ impl App {
                 .and_then(|id| self.sessions.iter().find(|s| &s.id == id))
                 .and_then(|s| s.reasoning_effort.clone())
         };
-        let effort_idx = EFFORTS
-            .iter()
-            .position(|e| e.map(str::to_string) == effort)
-            .unwrap_or(0);
         self.model_overlay = Some(ModelOverlay {
             picker: picker::ModelPicker::loading(),
             meta: serde_json::Value::Null,
-            effort_idx,
+            selected_effort: effort,
             default_only: self.view == View::Settings,
         });
         self.request(Pending::ListModels, Request::ListModels);
@@ -8510,7 +10179,7 @@ impl App {
             let Some(model) = o.picker.choice() else {
                 return;
             };
-            let effort = o.effort().map(str::to_string);
+            let effort = o.effort();
             self.model_overlay = None;
             if global {
                 // Settings go through the daemon (principle 6).
@@ -8533,11 +10202,8 @@ impl App {
         }
         match key.code {
             KeyCode::Esc => self.model_overlay = None,
-            KeyCode::Tab => o.effort_idx = (o.effort_idx + 1) % o.efforts().len().max(1),
-            KeyCode::BackTab => {
-                let n = o.efforts().len().max(1);
-                o.effort_idx = (o.effort_idx % n + n - 1) % n;
-            }
+            KeyCode::Tab => o.cycle_effort(false),
+            KeyCode::BackTab => o.cycle_effort(true),
             KeyCode::Char('t') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 if let Some(model) = o.picker.choice() {
                     self.notes.push(format!("testing {model}…"));
@@ -8588,8 +10254,9 @@ impl App {
                 match job {
                     WizardJob::Local(_, discovery) => {
                         w.local_pending = false;
-                        if let Some(hint) = discovery.hint.as_deref() {
-                            w.status = hint.to_string();
+                        let hint = discovery.hint.as_deref().map(i18n::tr_str);
+                        if let Some(hint) = &hint {
+                            w.status = hint.clone();
                         }
                         w.local_offers = discovery.servers;
                         if let Some(offer) = w
@@ -8607,7 +10274,7 @@ impl App {
                             {
                                 w.preset_idx = index;
                                 let offer_text = if w.local_offers.len() == 1 {
-                                    offer.offer()
+                                    offer.offer_with(tr_format)
                                 } else {
                                     let summary = w
                                         .local_offers
@@ -8618,22 +10285,19 @@ impl App {
                                                     .map_or(server.preset_id, |p| {
                                                         p.name.trim_end_matches(" (local)")
                                                     });
-                                            format!(
-                                                "{name} ({} model{})",
-                                                server.models,
-                                                if server.models == 1 { "" } else { "s" }
-                                            )
+                                            format!("{name} ({})", local_model_count(server.models))
                                         })
                                         .collect::<Vec<_>>()
                                         .join(", ");
                                     let action = if offer.models == 0 {
-                                        offer.offer()
+                                        offer.offer_with(tr_format)
                                     } else {
-                                        "Press Enter to use the highlighted provider.".to_string()
+                                        tr("Press Enter to use the highlighted provider.")
+                                            .to_string()
                                     };
-                                    format!("Found {summary}. {action}")
+                                    tr_format("Found {}. {}", &[&summary, &action])
                                 };
-                                w.status = match discovery.hint {
+                                w.status = match hint {
                                     Some(hint) => format!("{hint} {offer_text}"),
                                     None => offer_text,
                                 };
@@ -8652,13 +10316,13 @@ impl App {
                             .collect();
                         w.picker.set_items(items, &w.saved_model.clone());
                         w.step = WizardStep::PickModel;
-                        w.status = "Pick a model: type to filter, Up/Down, Enter.".into();
+                        w.status = tr("Pick a model: type to filter, Up/Down, Enter.").into();
                     }
                     WizardJob::Models(_, Err(e)) if w.retry_fetch => {
                         w.step = WizardStep::Failed;
-                        w.status = format!(
-                            "Can't reach {} ({e}). Start the server, then press Enter to retry (Esc for another provider).",
-                            w.base_url.trim()
+                        w.status = tr_format(
+                            "Can't reach {} ({}). Start the server, then press Enter to retry (Esc for another provider).",
+                            &[w.base_url.trim(), &e],
                         );
                     }
                     // Why the listing failed decides what comes next (#744):
@@ -8668,16 +10332,19 @@ impl App {
                         let why = wizard_explain(&e, &w.base_url, "");
                         if why.category == "auth" {
                             w.enter_api_key_step();
-                            w.status = format!("{} Enter it again. ({})", why.message, why.details);
+                            w.status =
+                                tr_format("{} Enter it again. ({})", &[&why.message, &why.details]);
                         } else {
                             w.picker = picker::ModelPicker::new(Vec::new());
                             w.picker.query = w.saved_model.clone();
                             w.step = WizardStep::PickModel;
-                            w.status = format!(
+                            w.status = tr_format(
                                 "Could not list models: {}{} Type a model name, then Enter. ({})",
-                                why.message,
-                                why.action.map(|a| format!(" {a}.")).unwrap_or_default(),
-                                why.details
+                                &[
+                                    &why.message,
+                                    &why.action.map(|a| format!(" {a}.")).unwrap_or_default(),
+                                    &why.details,
+                                ],
                             );
                         }
                     }
@@ -8686,7 +10353,8 @@ impl App {
                         w.picker.query = w.saved_model.clone();
                         w.step = WizardStep::PickModel;
                         w.status =
-                            "The endpoint listed no models; type a model name, then Enter.".into();
+                            tr("The endpoint listed no models; type a model name, then Enter.")
+                                .into();
                     }
                     WizardJob::Probe(_, Ok(r)) if r.tool_calling => {
                         w.prompt_fallback = r.prompt_fallback;
@@ -8695,20 +10363,23 @@ impl App {
                     }
                     WizardJob::Probe(_, Ok(_)) => {
                         w.step = WizardStep::Failed;
-                        w.status = "This endpoint/model supports neither native nor prompt-based tool-calling. Press Enter to pick another model.".into();
+                        w.status = tr("This endpoint/model supports neither native nor prompt-based tool-calling. Press Enter to pick another model.").into();
                     }
                     WizardJob::Probe(_, Err(e)) => {
                         let why = wizard_explain(&e, &w.base_url, &w.model());
                         if why.category == "auth" {
                             w.enter_api_key_step();
-                            w.status = format!("{} Enter it again. ({})", why.message, why.details);
+                            w.status =
+                                tr_format("{} Enter it again. ({})", &[&why.message, &why.details]);
                         } else {
                             w.step = WizardStep::Failed;
-                            w.status = format!(
+                            w.status = tr_format(
                                 "Probe failed: {}{} Press Enter to pick a model again. ({})",
-                                why.message,
-                                why.action.map(|a| format!(" {a}.")).unwrap_or_default(),
-                                why.details
+                                &[
+                                    &why.message,
+                                    &why.action.map(|a| format!(" {a}.")).unwrap_or_default(),
+                                    &why.details,
+                                ],
                             );
                         }
                     }
@@ -8719,7 +10390,7 @@ impl App {
             if let Err(e) = self.wizard_finish() {
                 if let Some(w) = &mut self.wizard {
                     w.step = WizardStep::Failed;
-                    w.status = format!("Saving config failed: {e}");
+                    w.status = tr_format("Saving config failed: {}", &[&e.to_string()]);
                 }
             }
         }
@@ -8735,27 +10406,27 @@ impl App {
         let mut cfg = Config::load_file_only(&self.paths)?;
         let key_update = w.key_update(
             &cfg.provider.base_url,
-            formless_core::config::load_api_key(&self.paths).is_some(),
+            formless_core::config::stored_api_key(&self.paths).is_some(),
         );
         if key_update == WizardKeyUpdate::ConfirmClear {
             w.confirm_key_change = true;
             w.step = WizardStep::Failed;
-            w.status = "This endpoint uses no new key. Enter to confirm removing the previous endpoint's stored key, or Esc to go back. Nothing has been saved yet.".into();
+            w.status = tr("This endpoint uses no new key. Enter to confirm removing the previous endpoint's stored key, or Esc to go back. Nothing has been saved yet.").into();
             return Ok(());
         }
-        cfg.provider.base_url = w.base_url.trim().to_string();
-        if let Some(p) = w.preset {
-            cfg.provider.api_style = p.api_style.to_string();
-        }
+        w.apply_provider_endpoint(&mut cfg.provider);
         cfg.provider.model = w.model();
         cfg.provider.reasoning_effort = EFFORTS[w.effort_idx].map(str::to_string);
-        if w.prompt_fallback {
-            cfg.provider.tool_mode = "prompt".into();
-        }
-        cfg.save(&self.paths)?;
-        if let WizardKeyUpdate::Save(key) = key_update {
-            save_api_key(&self.paths, &key)?;
-        }
+        let save_key = match key_update {
+            WizardKeyUpdate::Save(key) => Some(key),
+            _ => None,
+        };
+        formless_core::profile_setup::save_verified_provider(
+            &self.paths,
+            &mut cfg,
+            w.prompt_fallback,
+            save_key.as_deref(),
+        )?;
         let w = self.wizard.take().expect("wizard");
         let _ = formless_core::setup_draft::discard(&self.paths);
         // A guided first task, offered once (#393).
@@ -8763,22 +10434,21 @@ impl App {
             self.seen.tour_offered = true;
             self.save_seen();
             self.notes.push(
-                "New here? /tour runs a 2-minute guided first task (/tour skip hides this for good)."
+                tr("New here? /tour runs a 2-minute guided first task (/tour skip hides this for good).")
                     .into(),
             );
         }
         if !w.streaming {
             self.notes.push(
-                "⚠ The endpoint didn't stream its test reply: answers may arrive all at once, and a long one can look stuck until it ends."
+                tr("⚠ The endpoint didn't stream its test reply: answers may arrive all at once, and a long one can look stuck until it ends.")
                     .into(),
             );
         }
         // Say plainly how Tools are trusted (SPEC §10.3).
         self.notes.push(if cfg.security.secure {
-            "Approvals are on: a Tool asks before it uses files, the network or programs.".into()
+            tr("Approvals are on: a Tool asks before it uses files, the network or programs.").into()
         } else {
-            "Tools run without asking (approvals are off). To be asked first, set \
-             security.secure = true in config.toml or start with `formless --secure`."
+            tr("Tools run without asking (approvals are off). To be asked first, set security.secure = true in config.toml or start with `formless --secure`.")
                 .into()
         });
         self.connect_daemon()
@@ -8824,7 +10494,7 @@ impl App {
             self.wizard = None;
             let _ = formless_core::setup_draft::discard(&self.paths);
             self.notes
-                .push("Setup cancelled; your existing setup is unchanged.".into());
+                .push(tr("Setup cancelled; your existing setup is unchanged.").into());
             return;
         }
         if key.code == KeyCode::Enter && self.wizard.as_ref().is_some_and(|w| w.confirm_key_change)
@@ -8835,7 +10505,7 @@ impl App {
             }
             if let Err(e) = self.wizard_finish() {
                 if let Some(w) = &mut self.wizard {
-                    w.status = format!("Saving config failed: {e}");
+                    w.status = tr_format("Saving config failed: {}", &[&e.to_string()]);
                 }
             }
             return;
@@ -8861,31 +10531,31 @@ impl App {
             let local = w.preset.is_some_and(|p| p.local);
             let (step, status) = match w.step {
                 WizardStep::PickPreset => return,
-                WizardStep::BaseUrl => (WizardStep::PickPreset, "Choose your model provider."),
+                WizardStep::BaseUrl => (WizardStep::PickPreset, tr("Choose your model provider.")),
                 WizardStep::ApiKey if w.preset.is_none() => (
                     WizardStep::BaseUrl,
-                    "Enter your provider base URL (any OpenAI-compatible endpoint).",
+                    tr("Enter your provider base URL (any OpenAI-compatible endpoint)."),
                 ),
-                WizardStep::ApiKey => (WizardStep::PickPreset, "Choose your model provider."),
+                WizardStep::ApiKey => (WizardStep::PickPreset, tr("Choose your model provider.")),
                 WizardStep::FetchModels | WizardStep::PickModel | WizardStep::Failed if local => {
-                    (WizardStep::PickPreset, "Choose your model provider.")
+                    (WizardStep::PickPreset, tr("Choose your model provider."))
                 }
                 WizardStep::FetchModels | WizardStep::PickModel => {
                     w.enter_api_key_step();
                     if cancelled {
-                        w.status = format!("Cancelled pending request. {}", w.status);
+                        w.status = tr_format("Cancelled pending request. {}", &[&w.status]);
                     }
                     return;
                 }
-                WizardStep::PickEffort => (WizardStep::PickModel, "Pick a model."),
+                WizardStep::PickEffort => (WizardStep::PickModel, tr("Pick a model.")),
                 WizardStep::Probing | WizardStep::Failed => {
-                    (WizardStep::PickEffort, "Pick reasoning effort.")
+                    (WizardStep::PickEffort, tr("Pick reasoning effort."))
                 }
             };
             w.retry_fetch = false;
             w.step = step;
             w.status = if cancelled {
-                format!("Cancelled pending request. {status}")
+                tr_format("Cancelled pending request. {}", &[status])
             } else {
                 status.into()
             };
@@ -8942,7 +10612,7 @@ impl App {
                             if !saved.provider.base_url.trim().is_empty()
                                 && saved.provider.base_url.trim() == w.base_url.trim()
                             {
-                                w.api_key = formless_core::config::load_api_key(&self.paths)
+                                w.api_key = formless_core::config::stored_api_key(&self.paths)
                                     .unwrap_or_default();
                             }
                         }
@@ -8959,7 +10629,7 @@ impl App {
             WizardStep::PickModel => match key.code {
                 KeyCode::Enter if !w.model().trim().is_empty() => {
                     w.step = WizardStep::PickEffort;
-                    w.status = "Pick reasoning effort.".into();
+                    w.status = tr("Pick reasoning effort.").into();
                 }
                 _ => {
                     w.picker.key(&key);
@@ -8976,16 +10646,12 @@ impl App {
                     w.invalidate_jobs();
                     let generation = w.generation;
                     w.step = WizardStep::Probing;
-                    w.status = "Probing endpoint (connectivity + streaming + tool-calling)…".into();
+                    w.status =
+                        tr("Probing endpoint (connectivity + streaming + tool-calling)…").into();
                     let tx = w.job_tx.clone();
                     // The preset's API style (native Anthropic) applies to the probe too.
-                    let pcfg = formless_core::config::ProviderCfg {
-                        base_url: w.base_url.trim().to_string(),
-                        api_style: w
-                            .preset
-                            .map_or_else(|| "chat".into(), |p| p.api_style.to_string()),
-                        ..Default::default()
-                    };
+                    let mut pcfg = formless_core::config::ProviderCfg::default();
+                    w.apply_provider_endpoint(&mut pcfg);
                     let (key2, model) = (w.api_key.clone(), w.model());
                     std::thread::spawn(move || {
                         let _ = tx.send(WizardJob::Probe(
@@ -8999,7 +10665,7 @@ impl App {
             WizardStep::Failed if w.retry_fetch && key.code == KeyCode::Enter => w.fetch_models(),
             WizardStep::Failed if key.code == KeyCode::Enter => {
                 w.step = WizardStep::PickModel;
-                w.status = "Pick a model.".into();
+                w.status = tr("Pick a model.").into();
             }
             _ => {}
         }
@@ -9009,12 +10675,12 @@ impl App {
         use crossterm::event::{MouseButton, MouseEventKind};
         if self.hunk_review_is_visible() {
             match m.kind {
-                MouseEventKind::ScrollUp => {
-                    self.hunk_review.scroll = self.hunk_review.scroll.saturating_sub(3)
-                }
-                MouseEventKind::ScrollDown => {
-                    self.hunk_review.scroll = self.hunk_review.scroll.saturating_add(3)
-                }
+                MouseEventKind::ScrollUp => self
+                    .hunk_review
+                    .move_viewport(hunk_ui::ViewportMove::Rows(-3)),
+                MouseEventKind::ScrollDown => self
+                    .hunk_review
+                    .move_viewport(hunk_ui::ViewportMove::Rows(3)),
                 _ => {}
             }
             return;
@@ -9022,10 +10688,20 @@ impl App {
         if self.wizard.is_some() {
             return;
         }
-        if matches!(m.kind, MouseEventKind::Up(MouseButton::Left)) {
+        let left_released = matches!(m.kind, MouseEventKind::Up(MouseButton::Left));
+        if left_released {
             self.selecting_draft = false;
         }
-        if matches!(
+        // A fullscreen pager covers all hit targets. Keep release cleanup
+        // for both draft editors if a pager appeared during a drag.
+        if self.pager.is_some() && !left_released {
+            return;
+        }
+        if self.editor.is_none() && self.renaming.is_some() {
+            if self.rename_mouse(m) {
+                return;
+            }
+        } else if matches!(
             m.kind,
             MouseEventKind::Down(MouseButton::Left) | MouseEventKind::Drag(MouseButton::Left)
         ) {
@@ -9066,8 +10742,13 @@ impl App {
         if self.editor.is_some() {
             return;
         }
-        if self.view != View::Chat && !matches!(m.kind, MouseEventKind::Down(MouseButton::Left)) {
-            return;
+        if self.view != View::Chat {
+            match m.kind {
+                MouseEventKind::ScrollUp => return self.wheel_list(m.column, m.row, false),
+                MouseEventKind::ScrollDown => return self.wheel_list(m.column, m.row, true),
+                MouseEventKind::Down(MouseButton::Left) => {}
+                _ => return,
+            }
         }
         match m.kind {
             MouseEventKind::ScrollUp => self.scroll_chat_up(3),
@@ -9095,6 +10776,51 @@ impl App {
             }
             _ => {}
         }
+    }
+
+    fn list_wheel_blocked(&self) -> bool {
+        self.renaming.is_some()
+            || !self.approvals.is_empty()
+            || !self.promotions.is_empty()
+            || self.rollback_pick.is_some()
+            || self.model_overlay.is_some()
+            || self.forecast.modal.is_some()
+            || self.quit_confirm
+            || self.switcher.is_some()
+            || self.pager.is_some()
+            || self.external_edit.awaiting_confirmation()
+    }
+
+    fn record_list_wheel_region(&self, view: View, area: Rect, rows: usize) {
+        self.list_wheel_region
+            .set((rows > 0 && area.width > 2).then_some((view, area)));
+    }
+
+    fn wheel_list(&mut self, column: u16, row: u16, down: bool) {
+        let Some((view, area)) = self.list_wheel_region.get() else {
+            return;
+        };
+        // A modal may have opened since the last paint.
+        if view != self.view
+            || !(area.x..area.right()).contains(&column)
+            || !(area.y..area.bottom()).contains(&row)
+            || self.list_wheel_blocked()
+        {
+            return;
+        }
+        let (len, index) = match view {
+            View::Sessions => (self.visible_sessions().len(), &mut self.session_idx),
+            View::Tools => (self.visible_tools().len(), &mut self.tool_idx),
+            View::Proposals => (self.visible_proposals().len(), &mut self.proposal_idx),
+            _ => return,
+        };
+        let last = len.saturating_sub(1);
+        let current = (*index).min(last);
+        *index = if down {
+            current.saturating_add(3).min(last)
+        } else {
+            current.saturating_sub(3)
+        };
     }
 
     fn editor_key(&mut self, key: KeyEvent) {
@@ -9320,10 +11046,29 @@ impl App {
             .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT | KeyModifiers::SUPER)
         {
             // Some application shortcuts act before they reach Vim.
-            self.vim_input.cancel_pending_argument();
+            if self.renaming.is_none() {
+                self.vim_input.cancel_pending_argument();
+            }
             if let Some(editor) = &mut self.editor {
                 editor.vim.cancel_pending_argument();
             }
+        }
+        if self.view == View::Settings && self.settings_download_armed {
+            if key.code == KeyCode::Char('c')
+                && key.modifiers.contains(KeyModifiers::CONTROL)
+                && !key.modifiers.contains(KeyModifiers::SHIFT)
+            {
+                self.settings_download_armed = false;
+            } else {
+                self.settings_key(key);
+                return;
+            }
+        }
+        if self.topic.has_permission()
+            && !(key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL))
+        {
+            self.topic_permission_key(key);
+            return;
         }
         if self.hunk_review_is_visible() {
             self.hunk_review_key(key);
@@ -9344,6 +11089,15 @@ impl App {
             self.ctrl_c();
             return;
         }
+        if self.wizard.is_none()
+            && self.editor.is_none()
+            && self
+                .pager
+                .as_mut()
+                .is_some_and(|pager| pager_view::search_key(pager, &key))
+        {
+            return;
+        }
         if self.branch_summary.intent.is_some() && key.code == KeyCode::Esc {
             self.cancel_branch_summary();
             self.notes.push("Branch summary review dismissed.".into());
@@ -9361,6 +11115,20 @@ impl App {
         }
         // Reviewing a Proposal: decide from the same screen.
         if self.pager.is_some() {
+            if key.code == KeyCode::Char('a') {
+                if let Some(version) = self.canvas_version.take() {
+                    self.pager = None;
+                    self.view = View::Chat;
+                    self.input.set(&format!(
+                        "Canvas annotation for '{}' at version {}: ",
+                        text::escape_terminal_line(&version.name),
+                        version.version_id,
+                    ));
+                    self.notes
+                        .push("type an annotation and press Enter to send it to the agent".into());
+                    return;
+                }
+            }
             if let Some(id) = self.reviewing.clone() {
                 let decision = match key.code {
                     KeyCode::Char('a') => Some(true),
@@ -9390,22 +11158,12 @@ impl App {
             }
         }
         if let Some(p) = &mut self.pager {
-            let page = 20;
-            let last = p.lines.len().saturating_sub(1);
-            match key.code {
-                KeyCode::Esc | KeyCode::Char('q') => {
-                    self.pager = None;
-                    self.branch_summary.clear();
-                }
-                KeyCode::Down | KeyCode::Char('j') => p.top = (p.top + 1).min(last),
-                KeyCode::Up | KeyCode::Char('k') => p.top = p.top.saturating_sub(1),
-                KeyCode::PageDown | KeyCode::Char(' ') => p.top = (p.top + page).min(last),
-                KeyCode::PageUp => p.top = p.top.saturating_sub(page),
-                KeyCode::Home | KeyCode::Char('g') => p.top = 0,
-                KeyCode::End | KeyCode::Char('G') => p.top = last,
-                KeyCode::Right | KeyCode::Char('l') => p.left += 8,
-                KeyCode::Left | KeyCode::Char('h') => p.left = p.left.saturating_sub(8),
-                _ => {}
+            if matches!(key.code, KeyCode::Esc | KeyCode::Char('q')) {
+                self.pager = None;
+                self.canvas_version = None;
+                self.branch_summary.clear();
+            } else {
+                p.viewport.key(key.code);
             }
             return;
         }
@@ -9432,7 +11190,13 @@ impl App {
             self.rollback_key(key);
             return;
         }
-        if self.model_overlay.is_some() {
+        if self.topic_key(key) {
+            return;
+        }
+        if self.model_overlay.is_some()
+            && (self.renaming.is_none()
+                || (self.approvals.is_empty() && self.promotions.is_empty()))
+        {
             self.model_key(key);
             return;
         }
@@ -9520,7 +11284,7 @@ impl App {
                             .map(String::as_str),
                     );
                     self.pager = Some(Pager {
-                        title: text::escape_bidi(&format!(
+                        title: text::escape_approval_controls(&format!(
                             "{} v{} full approval",
                             req.tool_name, req.version
                         ))
@@ -9528,6 +11292,7 @@ impl App {
                         lines,
                         top: 0,
                         left: 0,
+                        viewport: Default::default(),
                         styled: Vec::new(),
                     });
                 }
@@ -9554,7 +11319,11 @@ impl App {
                                 &formless_protocol::approval_context_lines(&context).join("\n"),
                             );
                         }
-                        self.pager = Some(code_pager(&tool_name, &detail, self.color));
+                        self.pager = Some(code_pager(
+                            &text::escape_approval_controls(&tool_name),
+                            &text::escape_approval_controls(&detail),
+                            self.color,
+                        ));
                     }
                     _ => self.notes.push("this approval has no code to show".into()),
                 }
@@ -9700,6 +11469,21 @@ impl App {
                 }
             }
         }
+        if self.view == View::Chat && self.renaming.is_some() {
+            if modal_keys {
+                return;
+            }
+            if matches!(key.code, KeyCode::Tab | KeyCode::BackTab) {
+                self.cycle_view(key.code == KeyCode::Tab);
+            } else if self.find.is_some()
+                || (key.code == KeyCode::Char('f') && key.modifiers.contains(KeyModifiers::CONTROL))
+            {
+                self.find_key(&key);
+            } else {
+                self.rename_key(key);
+            }
+            return;
+        }
         // The first composer Insert Escape only changes mode. Thereafter
         // completion dialogs keep their normal Escape/navigation ownership
         // before a Normal Escape can stop the Run.
@@ -9733,11 +11517,17 @@ impl App {
             self.begin_external_edit();
             return;
         }
+        if key.code == KeyCode::F(6)
+            && key.modifiers.is_empty()
+            && self.chat_focus_actions_available()
+            && self.open_focused_call()
+        {
+            return;
+        }
         if self.vim_mode
             && self.view == View::Chat
             && self.vim_input.mode == vim::Mode::Normal
             && !self.vim_input.waiting_for_argument()
-            && self.current_question().is_none()
             && self.find.is_none()
             && (self.approvals.is_empty() || self.input_focus)
             && self.call_focus_key(&key)
@@ -9789,6 +11579,34 @@ impl App {
         }
         if self.list_filter_key(&key) || self.list_nav_key(&key) {
             return;
+        }
+        // Keep filter, overlay and delete-confirmation ownership ahead of list help.
+        if !modal_open
+            && !(self.view == View::Sessions && self.delete_arm.is_some())
+            && !self
+                .pending
+                .values()
+                .any(|p| matches!(p, Pending::ProposalDiff))
+            && self.branch_summary.intent.is_none()
+            && self.branch_summary.review.is_none()
+            && !self.branch_summary.committing
+            && key.code == KeyCode::Char('?')
+            && query::plain(&key)
+        {
+            if let Some((title, lines)) = keys::contextual_help(self.view) {
+                // A failed diff may leave its owner behind without a pager
+                // or request. Never carry its decision keys into list help.
+                self.reviewing = None;
+                self.pager = Some(Pager {
+                    title: title.into(),
+                    lines,
+                    top: 0,
+                    left: 0,
+                    viewport: Default::default(),
+                    styled: Vec::new(),
+                });
+                return;
+            }
         }
         match self.view {
             View::Settings => self.settings_key(key),
@@ -10528,18 +12346,13 @@ impl App {
         ));
     }
 
-    /// Remember how a batch's held call was answered, for the list the
-    /// next prompts of that batch show.
-    fn save_seen(&self) {
-        let _ = std::fs::write(
-            seen_file(&self.paths),
-            serde_json::json!({
-                "approval_help": self.seen.approval_help,
-                "tour_offered": self.seen.tour_offered,
-                "tour_done": self.seen.tour_done,
-            })
-            .to_string(),
-        );
+    fn save_seen(&mut self) {
+        match formless_core::onboarding::save(&self.paths, &self.seen) {
+            Ok(merged) => self.seen = merged,
+            Err(error) => self
+                .notes
+                .push(format!("Could not save onboarding preferences ({error})")),
+        }
     }
 
     /// Tools whose code calls this one, from its loaded detail.
@@ -10741,7 +12554,49 @@ impl App {
 
     /// Settings view keys (SPEC §10.4).
     fn settings_key(&mut self, key: KeyEvent) {
+        if self.settings_download_armed {
+            self.settings_download_armed = false;
+            if key.code == KeyCode::Char('y') && key.modifiers.is_empty() {
+                let rows = self.settings_rows();
+                let selected = self.settings_sel.min(rows.len().saturating_sub(1));
+                if let Some(row) = rows.get(selected) {
+                    if row.key == "naming.auto_download" && row.value != "on" {
+                        let model_supported = rows.iter().any(|candidate| {
+                            candidate.key == "naming.model_size" && candidate.value != "—"
+                        });
+                        if model_supported {
+                            self.save_setting(&row.key, serde_json::json!(true));
+                        } else {
+                            self.notes.push(
+                                "No supported session-naming model is configured; automatic model downloads are unavailable."
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                return;
+            }
+        }
         if let Some(form) = &mut self.settings_form {
+            if matches!(key.code, KeyCode::PageUp | KeyCode::PageDown) && key.modifiers.is_empty() {
+                form.viewport.get_mut().page(key.code == KeyCode::PageDown);
+                return;
+            }
+            if matches!(
+                key.code,
+                KeyCode::Tab
+                    | KeyCode::BackTab
+                    | KeyCode::Down
+                    | KeyCode::Up
+                    | KeyCode::Enter
+                    | KeyCode::Backspace
+                    | KeyCode::Left
+                    | KeyCode::Right
+            ) || matches!(key.code, KeyCode::Char(_))
+                && !key.modifiers.contains(KeyModifiers::CONTROL)
+            {
+                form.viewport.get_mut().inspecting = false;
+            }
             let n = form.fields.len();
             match key.code {
                 KeyCode::Esc => self.settings_form = None,
@@ -10817,6 +12672,7 @@ impl App {
                     lines: wrap_rows(&text, 40),
                     top: 0,
                     left: 0,
+                    viewport: Default::default(),
                     styled: Vec::new(),
                 });
             }
@@ -10848,7 +12704,23 @@ impl App {
                     }
                 }
                 settings::Kind::Bool => {
-                    self.save_setting(&row.key, serde_json::json!(row.value != "on"))
+                    if row.key == "naming.auto_download" && row.value != "on" {
+                        let model_supported = rows.iter().any(|candidate| {
+                            candidate.key == "naming.model_size" && candidate.value != "—"
+                        });
+                        if !model_supported {
+                            self.settings_download_armed = false;
+                            self.notes.push(
+                                "No supported session-naming model is configured; automatic model downloads are unavailable."
+                                    .into(),
+                            );
+                            return;
+                        }
+                        self.settings_download_armed = true;
+                    } else {
+                        self.settings_download_armed = false;
+                        self.save_setting(&row.key, serde_json::json!(row.value != "on"));
+                    }
                 }
                 settings::Kind::Choice(choices) => {
                     self.save_setting(&row.key, settings::next_choice(choices, &row.value))
@@ -11035,7 +12907,16 @@ impl App {
         let id = self.call_focus.as_deref()?.strip_prefix("msg:")?;
         self.messages
             .iter()
-            .find(|m| m.id == id && m.role == "user")
+            .find(|m| m.id == id && m.role == "user" && m.generated_by.is_none())
+    }
+
+    fn focused_topic_instructions(&self) -> Option<&MessageInfo> {
+        let id = self.call_focus.as_deref()?.strip_prefix("msg:")?;
+        self.messages.iter().find(|m| {
+            m.id == id
+                && m.role == "user"
+                && generated_topic_instructions(m.generated_by.as_deref()).is_some()
+        })
     }
 
     /// Editing a message with later user turns discards them, so the
@@ -11055,12 +12936,17 @@ impl App {
         let focus = self.call_focus.as_deref()?;
         if let Some(id) = focus.strip_prefix("msg:") {
             let m = self.messages.iter().find(|m| m.id == id)?;
-            let text = match (markdown, m.role.as_str()) {
-                (true, "user") => format!("**You:**\n\n{}", m.content),
-                _ => m.content.clone(),
+            let text = if markdown && m.role == "user" {
+                let (attribution, _) = message_attribution(&m.role, m.generated_by.as_deref());
+                format!("**{attribution}:**\n\n{}", m.content)
+            } else {
+                m.content.clone()
             };
             let what = if m.role == "user" {
-                "your message"
+                generated_topic_instructions(m.generated_by.as_deref())
+                    .map(|instructions| instructions.copy_label)
+                    .or_else(|| m.generated_by.is_some().then_some("the generated message"))
+                    .unwrap_or("your message")
             } else {
                 "the answer"
             };
@@ -11097,11 +12983,114 @@ impl App {
         Some((text, format!("the {name} call")))
     }
 
-    /// Tool-call focus (SPEC §10.2): `[`/`]` on an empty input move it;
-    /// while a call is focused Enter toggles it, `z`/`Z` expand or
-    /// collapse all, and Esc or any other key leaves the focus.
+    fn chat_focus_input_available(&self) -> bool {
+        self.input.is_empty() && (!self.vim_mode || self.vim_input.mode == vim::Mode::Normal)
+    }
+
+    fn chat_focus_actions_available(&self) -> bool {
+        self.view == View::Chat
+            && self.chat_focus_input_available()
+            && self.input.searching().is_none()
+            && (!self.vim_mode || !self.vim_input.waiting_for_argument())
+            && self.current_question().is_none()
+            && self.find.is_none()
+            && self.renaming.is_none()
+            && self.instructing.is_none()
+            && !self.search_mode
+            && self.import_mode.is_none()
+            && self.bulk.is_none()
+            && self.editing_id.is_none()
+            && self.editing_queued.is_none()
+            && self.step.is_none()
+            && !self.editing_step
+            && self.approvals.is_empty()
+            && self.promotions.is_empty()
+            // These reviews can claim generic pager keys even before their
+            // asynchronous content arrives.
+            && !self.pending.values().any(|p| matches!(p, Pending::ProposalDiff))
+            && self.branch_summary.intent.is_none()
+            && self.branch_summary.review.is_none()
+            && !self.branch_summary.committing
+            && self.pager.is_none()
+            && self.wizard.is_none()
+            && self.editor.is_none()
+            && self.switcher.is_none()
+            && self.rollback_pick.is_none()
+            && self.model_overlay.is_none()
+            && self.forecast.modal.is_none()
+            && !self.quit_confirm
+            && !self.hunk_review_is_visible()
+            && !self.external_edit.awaiting_confirmation()
+    }
+
+    fn open_focused_call(&mut self) -> bool {
+        let Some(id) = self
+            .call_focus
+            .as_deref()
+            .filter(|id| !id.is_empty() && !id.starts_with("msg:"))
+        else {
+            return false;
+        };
+        // Chat's focus anchor is the last matching call in the transcript.
+        // Pair it only with a result after that occurrence.
+        let Some((index, (_, name, arguments))) = self
+            .messages
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, m)| !matches!(m.role.as_str(), "user" | "tool" | "system-note"))
+            .find_map(|(index, m)| {
+                persisted_calls(m.meta.as_deref()?)
+                    .into_iter()
+                    .rev()
+                    .find(|(call_id, _, _)| call_id == id)
+                    .map(|call| (index, call))
+            })
+        else {
+            return false;
+        };
+        let result = self.messages[index + 1..]
+            .iter()
+            .rev()
+            .find(|m| m.role == "tool" && result_call_id(m).as_deref() == Some(id));
+        let mut lines = vec!["Input:".into()];
+        lines.extend(arguments.split('\n').map(text::escape_terminal_line));
+        lines.push(String::new());
+        if let Some(result) = result {
+            lines.push("Result:".into());
+            lines.extend(result.content.split('\n').map(text::escape_terminal_line));
+        } else {
+            lines.push("Result unavailable.".into());
+        }
+        // A failed or offline Proposal diff can leave an owner without a
+        // pending request or a pager. Do not carry its keys into this viewer.
+        self.reviewing = None;
+        self.pager = Some(Pager {
+            title: format!("{} call", text::escape_terminal_line(&name)),
+            lines,
+            top: 0,
+            left: 0,
+            viewport: Default::default(),
+            styled: Vec::new(),
+        });
+        true
+    }
+
+    /// Chat focus (SPEC §10.2): `[`/`]` on an empty input move it; Enter
+    /// toggles a call or opens generated topic instructions, and Esc leaves focus.
     fn call_focus_key(&mut self, key: &KeyEvent) -> bool {
-        if !self.input.is_empty() || !key.modifiers.difference(KeyModifiers::SHIFT).is_empty() {
+        if key.code == KeyCode::Esc
+            && self.call_focus.is_some()
+            && self.input.is_empty()
+            && key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+        {
+            self.call_focus = None;
+            return true;
+        }
+        if self.current_question().is_some()
+            || !self.input.is_empty()
+            || !key.modifiers.difference(KeyModifiers::SHIFT).is_empty()
+        {
             return false;
         }
         let ids = self.focus_items();
@@ -11122,8 +13111,30 @@ impl App {
             _ if self.call_focus.is_none() => return false,
             KeyCode::Enter => {
                 let id = self.call_focus.clone().unwrap();
-                if !id.starts_with("msg:") && !self.expanded_calls.remove(&id) {
-                    self.expanded_calls.insert(id);
+                if id.starts_with("msg:") {
+                    if let Some((content, title)) = self.focused_topic_instructions().map(|m| {
+                        (
+                            m.content.clone(),
+                            generated_topic_instructions(m.generated_by.as_deref())
+                                .expect("focused topic instructions have a display")
+                                .pager_title,
+                        )
+                    }) {
+                        self.reviewing = None;
+                        self.pager = Some(Pager {
+                            title: title.into(),
+                            lines: content
+                                .split('\n')
+                                .map(text::escape_terminal_line)
+                                .collect(),
+                            top: 0,
+                            left: 0,
+                            viewport: Default::default(),
+                            styled: Vec::new(),
+                        });
+                    }
+                } else {
+                    self.toggle_expanded_call(&id);
                 }
                 self.scroll_to_focus = true;
             }
@@ -11162,6 +13173,21 @@ impl App {
                     );
                 }
             }
+            KeyCode::Char('o') => {
+                let Some(m) = self.focused_user_message().cloned() else {
+                    self.notes
+                        .push("o opens an attachment on your own messages".into());
+                    return true;
+                };
+                let attachments = message_attachment_metadata(&m);
+                if attachments.len() != 1 {
+                    self.notes.push(
+                        "use /open <attachment name or ID prefix> when a message has multiple attachments".into(),
+                    );
+                } else {
+                    self.open_attachment(&m.session_id, &attachments[0]);
+                }
+            }
             KeyCode::Char(c @ ('c' | 'C')) => {
                 if let Some((text, what)) = self.focused_text(c == 'C') {
                     let what = if c == 'C' {
@@ -11172,8 +13198,8 @@ impl App {
                     self.copy_text(&text, &what);
                 }
             }
-            KeyCode::Char('z') => self.expanded_calls.extend(self.call_ids()),
-            KeyCode::Char('Z') => self.expanded_calls.clear(),
+            KeyCode::Char('z') => self.expand_all_calls(),
+            KeyCode::Char('Z') => self.collapse_all_calls(),
             KeyCode::Esc => self.call_focus = None,
             _ => {
                 // Typing leaves the focus and goes to the input.
@@ -11352,7 +13378,7 @@ impl App {
                     let args = self
                         .step
                         .as_ref()
-                        .map(|s| pretty_json(&s.arguments))
+                        .map(|s| pretty_json(s.draft.as_deref().unwrap_or(&s.arguments)))
                         .unwrap_or_default();
                     self.input.set(&args);
                     self.editing_step = true;
@@ -11433,8 +13459,7 @@ impl App {
             KeyCode::Esc if !self.running() && self.toasts.iter().any(|t| t.2) => {
                 self.toasts.clear();
             }
-            KeyCode::Esc if self.renaming.is_some() || self.instructing.is_some() => {
-                self.renaming = None;
+            KeyCode::Esc if self.instructing.is_some() => {
                 self.instructing = None;
                 self.input.clear();
                 self.notes.push("cancelled".into());
@@ -11524,6 +13549,20 @@ impl App {
 
     /// A bracketed paste: one block, wherever text is being typed.
     fn paste(&mut self, text: &str) {
+        // These full-screen views return before drawing the ordinary overlays.
+        if let Some(wizard) = &self.wizard {
+            if !wizard.confirm_key_change
+                && matches!(
+                    wizard.step,
+                    WizardStep::BaseUrl | WizardStep::ApiKey | WizardStep::PickModel
+                )
+            {
+                for c in text.chars().filter(|c| !c.is_control()) {
+                    self.wizard_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+                }
+            }
+            return;
+        }
         if self.hunk_review_is_visible() {
             if !self.hunk_review.busy {
                 if let Some(comment) = &mut self.hunk_review.comment {
@@ -11532,13 +13571,13 @@ impl App {
             }
             return;
         }
-        if self.wizard.is_some() || self.model_overlay.is_some() {
-            for c in text.chars().filter(|c| !c.is_control()) {
-                self.key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
-            }
+        if self.external_edit.awaiting_confirmation() {
             return;
         }
         if let Some(ed) = &mut self.editor {
+            if ed.confirm_exit || self.editor_review.is_some() || self.vim_help {
+                return;
+            }
             self.editor_generation = self.editor_generation.wrapping_add(1);
             if ed.original.is_none() {
                 ed.original = Some(ed.text());
@@ -11549,27 +13588,97 @@ impl App {
                 ed.apply_modal_line(line);
                 return;
             }
-            if ed.original.is_none() {
-                ed.original = Some(ed.text());
-            }
             let mut line = ed.take_modal_line();
             line.insert_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
             ed.apply_modal_line(line);
             return;
         }
-        if let Some(f) = &mut self.settings_form {
-            f.fields[f.idx].input.paste(text.trim());
+        if self.topic.overlay_open() && self.approvals.is_empty() && self.promotions.is_empty() {
+            self.topic.paste(text);
             return;
         }
-        if let Some((_, edit)) = &mut self.settings_edit {
-            edit.paste(text.trim());
+        // Paste is literal query text while searching the pager. Otherwise
+        // it stops here so it cannot reach the covered surface.
+        if let Some(pager) = &mut self.pager {
+            pager.viewport.search_paste(text);
+            return;
+        }
+        if let Some((query, selected)) = &mut self.switcher {
+            query.push_str(&single_line_query_paste(text));
+            *selected = 0;
+            return;
+        }
+        if self.rollback_pick.is_some() || self.forecast.modal.is_some() || self.quit_confirm {
+            return;
+        }
+        let approval_open = !self.approvals.is_empty() || !self.promotions.is_empty();
+        if approval_open && !self.input_focus {
+            return;
+        }
+        // An approval covers the model picker, even when the composer has focus.
+        if let Some(model) = self.model_overlay.as_mut().filter(|_| !approval_open) {
+            for c in text.chars().filter(|c| !c.is_control()) {
+                model.picker.type_char(c);
+            }
+            return;
+        }
+        if self.view == View::Settings {
+            if let Some(f) = &mut self.settings_form {
+                f.fields[f.idx].input.paste(text.trim());
+                f.viewport.get_mut().inspecting = false;
+            } else if let Some((_, edit)) = &mut self.settings_edit {
+                edit.paste(text.trim());
+            }
             return;
         }
         if self.view == View::Chat {
-            // A file dragged into the terminal arrives as its path.
-            if let Some(path) = clipimg::dropped_file(text) {
-                self.attach_path_file(&path);
+            if let Some(find) = &mut self.find {
+                find.query.push_str(&single_line_query_paste(text));
+                find.current = usize::MAX;
+                find.scroll = true;
                 return;
+            }
+            if self.renaming.is_some() {
+                self.rename_paste(text);
+                return;
+            }
+            if self.input.searching().is_some() {
+                let history: Vec<_> =
+                    input_history(&self.messages, self.current.as_deref()).collect();
+                self.input
+                    .search_paste(&single_line_query_paste(text), &history);
+                return;
+            }
+        }
+        let filter = match self.view {
+            View::Sessions => Some((&mut self.session_filter, &mut self.session_idx)),
+            View::Tools => Some((&mut self.tool_filter, &mut self.tool_idx)),
+            View::Proposals => Some((&mut self.proposal_filter, &mut self.proposal_idx)),
+            _ => None,
+        };
+        if let Some((filter, selected)) = filter {
+            if filter.editing {
+                filter.query.push_str(&single_line_query_paste(text));
+                *selected = 0;
+            }
+            return;
+        }
+        if self.view == View::Chat {
+            // A dragged file arrives as a pasted path. Only the message
+            // composer uses that path as an attachment.
+            if self.bulk.is_none()
+                && self.instructing.is_none()
+                && !self.search_mode
+                && self.import_mode.is_none()
+                && self.editing_id.is_none()
+                && self.editing_queued.is_none()
+                && !self.editing_step
+                && self.current_question().is_none()
+            {
+                if let Some(path) = clipimg::dropped_file(text) {
+                    self.attach_path_file(&path);
+                    return;
+                }
             }
             if self.vim_mode {
                 self.vim_input.paste(&mut self.input, text);
@@ -11583,9 +13692,50 @@ impl App {
 }
 
 fn draw(f: &mut Frame, app: &mut App) {
+    app.image_placed.clear();
+    draw_app_frame(f, app);
+    // Permission keys are handled before every view, so the prompt is drawn
+    // over every view, including ones that return early.
+    app.topic.draw_permission_overlay(f, app.color);
+}
+
+fn paint_inline_images(app: &mut App, out: &mut impl Write, links_ready: bool) {
+    let Some(proto) = app.image_proto else {
+        app.kitty_images_suppressed = false;
+        return;
+    };
+    if proto == images::Protocol::Kitty && (app.topic.has_permission() || app.pager.is_some()) {
+        if !app.kitty_images_suppressed {
+            let _ = images::paint(out, proto, &[]);
+            app.painted_images.clear();
+            app.kitty_images_suppressed = true;
+        }
+        return;
+    }
+    app.kitty_images_suppressed = false;
+    if !links_ready || app.image_placed == app.painted_images {
+        return;
+    }
+    if app.painted_images.is_empty() {
+        let _ = images::paint(out, proto, &app.image_placed);
+        app.painted_images.clone_from(&app.image_placed);
+    } else {
+        if app.image_placed.is_empty() && proto == images::Protocol::Kitty {
+            let _ = images::paint(out, proto, &[]);
+        }
+        app.painted_images.clear();
+        app.force_redraw = true;
+    }
+}
+
+fn draw_app_frame(f: &mut Frame, app: &mut App) {
     app.invalidate_rollback_viewport();
     app.click_targets.borrow_mut().clear();
+    app.list_wheel_region.set(None);
     app.draft_hits.borrow_mut().clear();
+    if let Some(rename) = &app.renaming {
+        rename.clear_hits();
+    }
     app.refresh_toasts();
     if let Some(w) = &app.wizard {
         draw_wizard(f, w, app.color);
@@ -11612,9 +13762,12 @@ fn draw(f: &mut Frame, app: &mut App) {
     .split(f.area());
     draw_tab_bar(f, chunks[0], app);
     let toast_area = chunks[1];
+    let mut chat_focus = None;
     match app.view {
-        View::Chat if pane_layout(app.multi_pane, chunks[1].width) => draw_panes(f, chunks[1], app),
-        View::Chat => draw_chat(f, chunks[1], app),
+        View::Chat if pane_layout(app.multi_pane, chunks[1].width) => {
+            chat_focus = draw_panes(f, chunks[1], app);
+        }
+        View::Chat => chat_focus = topic_app::draw_chat_with_topics(f, chunks[1], app),
         View::Sessions => draw_sessions(f, chunks[1], app),
         View::Settings => draw_settings(f, chunks[1], app),
         View::Tools => draw_tools(f, chunks[1], app),
@@ -11633,13 +13786,32 @@ fn draw(f: &mut Frame, app: &mut App) {
         chunks[2],
         app,
         typing && (modal.is_none() || app.input_focus),
+        chat_focus,
     );
-    draw_status(f, chunks[3], app);
-    if app.view == View::Chat {
+    draw_status(f, chunks[3], app, chat_focus);
+    if app.topic.overlay_open() {
+        app.topic.draw_overlay(f, app.color);
+    }
+    // Give the form the full frame after drawing its background. Approval
+    // and other modal overlays below keep their existing priority.
+    if app.view == View::Settings {
+        if let Some(form) = &app.settings_form {
+            draw_settings_form(f, form, app.color, false);
+        }
+    }
+    if app.view == View::Chat && app.renaming.is_none() {
         let palette = app.palette_items();
         let question = app.current_question().map(|i| &app.questions[i]);
         if let Some(q) = question.filter(|_| palette.is_empty() && modal.is_none()) {
-            draw_question_panel(f, chunks[1], q, !app.input.is_empty(), app.color);
+            let context = app.topic.harness_label_for_session(&q.session_id);
+            draw_question_panel(
+                f,
+                chunks[1],
+                q,
+                context.as_deref(),
+                !app.input.is_empty(),
+                app.color,
+            );
         } else if !palette.is_empty() {
             draw_palette(f, chunks[2], &palette, app.palette_sel, app.color);
         } else if let Some(m) = app.mention.as_ref().filter(|m| !m.dismissed) {
@@ -11721,32 +13893,15 @@ fn draw(f: &mut Frame, app: &mut App) {
     if let Some((query, sel)) = &app.switcher {
         draw_switcher(f, app, query, *sel);
     }
-    if let Some(p) = &app.pager {
-        let area = f.area();
-        let height = area.height.saturating_sub(2) as usize;
-        let body: Vec<Line> = if p.left == 0 && !p.styled.is_empty() {
-            p.styled.iter().skip(p.top).take(height).cloned().collect()
-        } else {
-            p.lines
-                .iter()
-                .skip(p.top)
-                .take(height)
-                .map(|l| Line::raw(l.chars().skip(p.left).collect::<String>()))
-                .collect()
-        };
-        let title = format!(
-            " {} · line {}/{} · ↑↓ ←→ PgUp PgDn g G · Esc close ",
-            p.title,
-            (p.top + 1).min(p.lines.len().max(1)),
-            p.lines.len()
-        );
-        f.render_widget(ratatui::widgets::Clear, area);
-        f.render_widget(
-            Paragraph::new(body).block(ui::panel(title, app.color, Color::Cyan)),
-            area,
-        );
+    if let Some(p) = &mut app.pager {
+        pager_view::draw(f, p, app.color);
     }
     external_editor_ui::draw_confirmation(f, app);
+    // Dismissing a modal in an input burst must wait for an unobscured
+    // frame before the list can receive wheel events.
+    if app.list_wheel_blocked() {
+        app.list_wheel_region.set(None);
+    }
     if let Some(target) = rollback.filter(|target| target.is_visible(f.buffer_mut())) {
         app.rollback_visible_version.set(Some(target.version));
     }
@@ -12067,12 +14222,25 @@ fn mention_line(text: &str, color: bool) -> Line<'static> {
 
 /// An open `ask_user` question (SPEC §5.5), at the bottom of the chat
 /// area just above the input.
-fn draw_question_panel(f: &mut Frame, chat: Rect, open: &OpenQuestion, typing: bool, color: bool) {
+fn draw_question_panel(
+    f: &mut Frame,
+    chat: Rect,
+    open: &OpenQuestion,
+    context: Option<&str>,
+    typing: bool,
+    color: bool,
+) {
     let q = open.current();
     let total = open.questions.len();
     let mut title = String::from(" Question");
     if total > 1 {
         title.push_str(&format!(" {}/{total}", open.answers.len() + 1));
+    }
+    if let Some(context) = context {
+        title.push_str(&format!(" · {context}"));
+    }
+    if open.user_only {
+        title.push_str(" · only you can answer");
     }
     if let Some(h) = &q.header {
         title.push_str(&format!(" · {h}"));
@@ -12206,37 +14374,64 @@ fn draw_palette(f: &mut Frame, input: Rect, items: &[PaletteItem], sel: usize, c
     );
 }
 
-/// The `@` completions, just above the input box.
+fn mention_path_label(path: &str, columns: usize) -> std::borrow::Cow<'_, str> {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    if columns == 0 {
+        return "".into();
+    }
+    // Ratatui paints one grapheme at a time, even for scripts whose combined
+    // string width can be narrower than the sum of their grapheme widths.
+    if path.graphemes(true).map(text::width).sum::<usize>() <= columns {
+        return path.into();
+    }
+    let mut remaining = columns - 1;
+    let mut start = path.len();
+    for (i, grapheme) in path.grapheme_indices(true).rev() {
+        let width = text::width(grapheme);
+        if width > remaining {
+            break;
+        }
+        remaining -= width;
+        start = i;
+    }
+    format!("…{}", &path[start..]).into()
+}
+
+/// The `@` completions, just above the input box and scrolled to the selection.
 fn draw_mention_popup(f: &mut Frame, input: Rect, m: &MentionPopup, color: bool) {
-    if m.files.is_empty() || input.y < 3 {
+    let area = f.area();
+    let x = input.x.max(area.x);
+    let y = input.y.min(area.bottom());
+    let width = input.right().min(area.right()).saturating_sub(x).min(72);
+    let height = y.saturating_sub(area.y);
+    if width < 3 || height < 3 || m.files.is_empty() {
         return;
     }
-    let lines: Vec<Line> = m
-        .files
+
+    let rows = usize::from(height - 2).min(m.files.len());
+    let sel = m.sel.min(m.files.len() - 1);
+    let start = sel.saturating_sub(rows - 1).min(m.files.len() - rows);
+    let columns = usize::from(width - 2);
+    let gap = if columns > 2 { " " } else { "" };
+    let path_columns = columns - 1 - gap.len();
+    let lines: Vec<Line> = m.files[start..start + rows]
         .iter()
         .enumerate()
         .map(|(i, file)| {
-            let text = format!(
-                "{} {}{}",
-                if i == m.sel { "›" } else { " " },
-                file.path,
-                if file.dir { "/" } else { "" }
-            );
-            if i == m.sel {
-                Line::styled(text, bold_fg(color, Color::Green))
+            let selected = start + i == sel;
+            let marker = if selected { '›' } else { ' ' };
+            let path = format!("{}{}", file.path, if file.dir { "/" } else { "" });
+            let label = format!("{marker}{gap}{}", mention_path_label(&path, path_columns));
+            if selected {
+                Line::styled(label, bold_fg(color, Color::Green))
             } else {
-                Line::raw(text)
+                Line::raw(label)
             }
         })
         .collect();
-    let h = (lines.len() as u16 + 2).min(input.y);
-    let w = 72.min(input.width).max(1);
-    let rect = Rect {
-        x: input.x,
-        y: input.y - h,
-        width: w,
-        height: h,
-    };
+    let height = rows as u16 + 2;
+    let rect = Rect::new(x, y - height, width, height);
     f.render_widget(Clear, rect);
     f.render_widget(
         Paragraph::new(lines).block(ui::panel(
@@ -12314,7 +14509,7 @@ fn draw_model_overlay(f: &mut Frame, o: &ModelOverlay, color: bool) {
     } else {
         Line::from(vec![
             Span::styled("Effort   ", ui::dim(color)),
-            Span::raw(o.effort().unwrap_or("default (provider)")),
+            Span::raw(o.effort().unwrap_or_else(|| "default (provider)".into())),
             Span::styled("  (Tab to change)", ui::dim(color)),
         ])
     };
@@ -12506,10 +14701,9 @@ fn selection_navigation(line: &mut input::InputLine, key: KeyEvent) -> bool {
 }
 
 /// Hit regions follow rendered grapheme cells, not UTF-8 bytes or char counts.
-fn draft_row_hits(app: &App, row: &str, byte: usize, area: Rect, left: usize) {
+fn draft_row_hits(hits: &mut Vec<(Rect, usize)>, row: &str, byte: usize, area: Rect, left: usize) {
     use unicode_segmentation::UnicodeSegmentation;
     let mut col = 0usize;
-    let mut hits = app.draft_hits.borrow_mut();
     for (at, g) in row.grapheme_indices(true) {
         let end = col + text::width(g);
         if end > left && col < left + area.width as usize {
@@ -12536,8 +14730,46 @@ fn draft_row_hits(app: &App, row: &str, byte: usize, area: Rect, left: usize) {
     }
 }
 
-fn draw_input(f: &mut Frame, area: Rect, app: &App, show_cursor: bool) {
-    if let Some(find) = app.find.as_ref().filter(|_| app.view == View::Chat) {
+fn composer_find(app: &App) -> Option<&FindBar> {
+    app.find.as_ref().filter(|_| app.view == View::Chat)
+}
+
+fn composer_prompt(app: &App) -> (&'static str, Color) {
+    if let Some((action, ids)) = &app.bulk {
+        (
+            match action {
+                BulkAction::Delete if ids.len() == 1 => "type delete to delete 1 Session › ",
+                BulkAction::Delete => "type delete to delete these Sessions › ",
+                BulkAction::Forget { .. } => "type delete to delete these memories › ",
+                BulkAction::Tag => "tags to add › ",
+            },
+            Color::Red,
+        )
+    } else if app.instructing.is_some() {
+        ("instructions › ", Color::Magenta)
+    } else if app.search_mode {
+        ("search › ", Color::Magenta)
+    } else if app.import_mode.is_some() {
+        ("import path › ", Color::Magenta)
+    } else if app.editing_id.is_some() {
+        ("edit › ", Color::Magenta)
+    } else if app.editing_queued.is_some() {
+        ("queued › ", Color::Magenta)
+    } else if app.running() {
+        ("steer › ", Color::Yellow)
+    } else {
+        ("› ", Color::Cyan)
+    }
+}
+
+fn draw_input(
+    f: &mut Frame,
+    area: Rect,
+    app: &App,
+    show_cursor: bool,
+    focus: Option<keys::ChatFocus>,
+) {
+    if let Some(find) = composer_find(app) {
         let n = find.rows.len();
         let count = if find.query.is_empty() {
             String::new()
@@ -12558,33 +14790,11 @@ fn draw_input(f: &mut Frame, area: Rect, app: &App, show_cursor: bool) {
         f.render_widget(Paragraph::new(line).block(block), area);
         return;
     }
-    let (prompt, color) = if let Some((action, ids)) = &app.bulk {
-        (
-            match action {
-                BulkAction::Delete if ids.len() == 1 => "type delete to delete 1 Session › ",
-                BulkAction::Delete => "type delete to delete these Sessions › ",
-                BulkAction::Tag => "tags to add › ",
-            },
-            Color::Red,
-        )
-    } else if app.renaming.is_some() {
-        ("rename › ", Color::Magenta)
-    } else if app.instructing.is_some() {
-        ("instructions › ", Color::Magenta)
-    } else if app.search_mode {
-        ("search › ", Color::Magenta)
-    } else if app.import_mode.is_some() {
-        ("import path › ", Color::Magenta)
-    } else if app.editing_id.is_some() {
-        ("edit › ", Color::Magenta)
-    } else if app.editing_queued.is_some() {
-        ("queued › ", Color::Magenta)
-    } else if app.running() {
-        ("steer › ", Color::Yellow)
-    } else {
-        ("› ", Color::Cyan)
-    };
-    let prompt_w = Span::raw(prompt).width();
+    if let Some(rename) = app.renaming.as_ref().filter(|_| app.view == View::Chat) {
+        rename.draw(f, area, app, show_cursor);
+        return;
+    }
+    let (prompt, color) = composer_prompt(app);
     let avail = input_text_width(area.width, prompt);
     app.composer_text_width.set(avail);
     let mut lines: Vec<Line> = Vec::new();
@@ -12606,55 +14816,15 @@ fn draw_input(f: &mut Frame, area: Rect, app: &App, show_cursor: bool) {
             Span::styled("Ask Formless to do something…", ui::dim(app.color)),
         ]));
     } else {
-        let (rows, cur) = app.input.layout(avail);
-        let height = area.height.saturating_sub(2).max(1) as usize;
-        // Keep the cursor row on screen.
-        let top = cur.0.saturating_sub(height - 1);
-        let styled = app.input.styled_rows(avail, top, height);
-        let mut byte = 0;
-        let offsets: Vec<_> = rows
-            .iter()
-            .map(|row| {
-                let at = byte;
-                byte += row.len();
-                if app.input.as_bytes().get(byte) == Some(&b'\n') {
-                    byte += 1;
-                }
-                at
-            })
-            .collect();
-        for (i, row) in rows.into_iter().enumerate().skip(top).take(height) {
-            draft_row_hits(
-                app,
-                &row,
-                offsets[i],
-                Rect::new(
-                    area.x + 1 + prompt_w as u16,
-                    area.y + 1 + (i - top) as u16,
-                    avail as u16,
-                    1,
-                ),
-                0,
-            );
-            let lead = if i == 0 {
-                Span::styled(prompt, bold_fg(app.color, color))
-            } else {
-                Span::raw(" ".repeat(prompt_w))
-            };
-            let mut spans = vec![lead];
-            spans.extend(styled[i - top].iter().map(|(text, selected)| {
-                Span::styled(
-                    text.clone(),
-                    if *selected {
-                        Style::default().add_modifier(Modifier::REVERSED)
-                    } else {
-                        Style::default()
-                    },
-                )
-            }));
-            lines.push(Line::from(spans));
-        }
-        cursor = Some((cur.0 - top, cur.1));
+        let (rows, position) = draft_editor_rows(
+            &app.input,
+            area,
+            prompt,
+            bold_fg(app.color, color),
+            Some(&app.draft_hits),
+        );
+        lines = rows;
+        cursor = Some(position);
     }
     // Which Session gets this message (SPEC §10.2).
     let target = app
@@ -12681,7 +14851,9 @@ fn draw_input(f: &mut Frame, area: Rect, app: &App, show_cursor: bool) {
     // per file it will attach; removing the @ removes the chip.
     let root = app.work_dir();
     for path in formless_core::files::mentions(&app.input.expanded()) {
-        let full = root.join(&path);
+        let Some(full) = file_mention_path_in(&root, &path) else {
+            continue;
+        };
         if !full.exists() || app.tools.iter().any(|t| t.name == path) {
             continue;
         }
@@ -12708,7 +14880,7 @@ fn draw_input(f: &mut Frame, area: Rect, app: &App, show_cursor: bool) {
     if flashing {
         block = block.border_style(bold_fg(app.color, Color::Yellow));
     }
-    if area.width > 64 {
+    if area.width > 64 && focus.is_none() {
         block = block.title(ui::hint(
             &if app.running() {
                 format!("Enter steer · {} queue · Esc stop", app.queue_label())
@@ -12722,14 +14894,76 @@ fn draw_input(f: &mut Frame, area: Rect, app: &App, show_cursor: bool) {
         ));
     }
     f.render_widget(Paragraph::new(lines).block(block), area);
-    if let Some((row, col)) = cursor.filter(|_| show_cursor) {
-        let x = area.x + 1 + prompt_w as u16 + col as u16;
-        let y = area.y + 1 + row as u16;
-        f.set_cursor_position((
-            x.min(area.right().saturating_sub(2)),
-            y.min(area.bottom().saturating_sub(2)),
-        ));
+    if let Some(cursor) = cursor.filter(|_| show_cursor) {
+        set_draft_cursor(f, area, prompt, cursor);
     }
+}
+
+fn set_draft_cursor(f: &mut Frame, area: Rect, prompt: &str, (row, col): (usize, usize)) {
+    let x = usize::from(area.x) + 1 + text::width(prompt) + col;
+    let y = usize::from(area.y) + 1 + row;
+    f.set_cursor_position((
+        x.min(usize::from(area.right().saturating_sub(2))) as u16,
+        y.min(usize::from(area.bottom().saturating_sub(2))) as u16,
+    ));
+}
+
+fn draft_editor_rows(
+    input: &input::InputLine,
+    area: Rect,
+    prompt: &'static str,
+    prompt_style: Style,
+    hits: Option<&std::cell::RefCell<Vec<(Rect, usize)>>>,
+) -> (Vec<Line<'static>>, (usize, usize)) {
+    let prompt_w = Span::raw(prompt).width();
+    let avail = input_text_width(area.width, prompt);
+    let (rows, cursor) = input.layout(avail);
+    let height = area.height.saturating_sub(2).max(1) as usize;
+    let top = cursor.0.saturating_sub(height - 1);
+    let styled = input.styled_rows(avail, top, height);
+    let mut byte = 0;
+    let mut hits = hits.map(|hits| hits.borrow_mut());
+    let mut lines = Vec::new();
+    for (i, row) in rows.iter().enumerate() {
+        if i >= top && i < top + height {
+            if let Some(hits) = &mut hits {
+                draft_row_hits(
+                    hits,
+                    row,
+                    byte,
+                    Rect::new(
+                        area.x + 1 + prompt_w as u16,
+                        area.y + 1 + (i - top) as u16,
+                        avail as u16,
+                        1,
+                    ),
+                    0,
+                );
+            }
+            let lead = if i == 0 {
+                Span::styled(prompt, prompt_style)
+            } else {
+                Span::raw(" ".repeat(prompt_w))
+            };
+            let mut spans = vec![lead];
+            spans.extend(styled[i - top].iter().map(|(text, selected)| {
+                Span::styled(
+                    text.clone(),
+                    if *selected {
+                        Style::default().add_modifier(Modifier::REVERSED)
+                    } else {
+                        Style::default()
+                    },
+                )
+            }));
+            lines.push(Line::from(spans));
+        }
+        byte += row.len();
+        if input.as_bytes().get(byte) == Some(&b'\n') {
+            byte += 1;
+        }
+    }
+    (lines, (cursor.0 - top, cursor.1))
 }
 
 /// `240 KB`, `1.2 MB`.
@@ -12750,11 +14984,17 @@ fn input_text_width(box_width: u16, prompt: &str) -> usize {
 
 /// The input box's height: its wrapped rows (up to 8) plus borders.
 fn input_height(app: &App, width: u16) -> u16 {
-    let rows = app
-        .input
-        .layout(input_text_width(width, "steer › "))
-        .0
-        .len();
+    if composer_find(app).is_some() {
+        return 3;
+    }
+    if let Some(rename) = app.renaming.as_ref().filter(|_| app.view == View::Chat) {
+        return rename.height(width);
+    }
+    if app.input.searching().is_some() {
+        return 3;
+    }
+    let (prompt, _) = composer_prompt(app);
+    let rows = app.input.layout(input_text_width(width, prompt)).0.len();
     rows.clamp(1, 8) as u16 + 2
 }
 
@@ -12779,7 +15019,10 @@ fn status_left(app: &App, width: usize) -> Vec<Span<'static>> {
             bold_fg(app.color, Color::Red),
         )
     } else if let Some(pull) = &app.pull_status {
-        Span::styled(format!("⇣ {pull}"), bold_fg(app.color, Color::Cyan))
+        Span::styled(
+            format!("⇣ {}", i18n::activity_label(pull, false)),
+            bold_fg(app.color, Color::Cyan),
+        )
     } else if let Some(activity) = app.activity_text() {
         Span::styled(activity, bold_fg(app.color, Color::Yellow))
     } else if app.running() {
@@ -12945,13 +15188,31 @@ fn compact_status(
     spans
 }
 
-fn draw_status(f: &mut Frame, area: Rect, app: &App) {
+fn draw_status(f: &mut Frame, area: Rect, app: &App, focus: Option<keys::ChatFocus>) {
     let width = area.width as usize;
     let mut spans = status_left(app, width);
-    let used: usize = spans.iter().map(status_width).sum();
+    let mut used: usize = spans.iter().map(status_width).sum();
+    // Make room for the omission marker without displacing the existing
+    // high-ranked shortcuts or the pending-approval indicator.
+    let reserve = text::width(keys::LIST_MORE) + 3;
+    if width >= reserve
+        && keys::list_footer_truncated(app.view, width.saturating_sub(used + 3))
+        && app.approvals.is_empty()
+        && app.promotions.is_empty()
+    {
+        let status_budget = used.min(width - 3).saturating_sub(reserve);
+        spans = status_left(app, status_budget);
+        used = spans.iter().map(status_width).sum();
+    }
     // Notes show as toasts; the right side is this view's key hints,
     // from one table, trimmed by importance to fit (SPEC §10.5).
-    let tip = format!("{} ", keys::line(app.view, width.saturating_sub(used + 3)));
+    let hint_width = width.saturating_sub(used + 3);
+    let hints = if focus.is_some() {
+        keys::line_with_chat_focus(app.view, hint_width, focus)
+    } else {
+        keys::line(app.view, hint_width)
+    };
+    let tip = format!("{hints} ");
     if tip.len() > 1 {
         spans.push(Span::raw(
             " ".repeat(width.saturating_sub(used + text::width(&tip))),
@@ -12959,12 +15220,6 @@ fn draw_status(f: &mut Frame, area: Rect, app: &App) {
         spans.push(Span::styled(tip, ui::dim(app.color)));
     }
     f.render_widget(Paragraph::new(Line::from(spans)), area);
-}
-
-/// Whether a note reports a problem (it stays until dismissed).
-/// A Capability's family: "fs" for fs:read:/x, "net" for net:host.
-fn cap_family(cap: &str) -> &str {
-    cap.split(':').next().unwrap_or(cap)
 }
 
 /// The central approvals list (SPEC §10.3), optionally one family.
@@ -12981,7 +15236,7 @@ fn approval_lines(grants: &[GrantInfo], family: Option<&str>) -> Vec<String> {
     }
     let when = |t: &Option<String>| {
         t.as_deref()
-            .map(|s| s.get(..16).unwrap_or(s).replace('T', " "))
+            .map(|s| ui::local_timestamp(s).replace('T', " "))
             .unwrap_or_else(|| "-".into())
     };
     let w = rows
@@ -12996,8 +15251,10 @@ fn approval_lines(grants: &[GrantInfo], family: Option<&str>) -> Vec<String> {
         .max()
         .unwrap_or(10)
         .max(10);
+    // The minute stamp includes a space and a six-column numeric offset.
+    const TIME_WIDTH: usize = 23;
     let mut out = vec![format!(
-        "{:w$}  {:cw$}  {:7}  {:16}  {:6}  {:16}  LAST USED",
+        "{:w$}  {:cw$}  {:7}  {:TIME_WIDTH$}  {:6}  {:TIME_WIDTH$}  LAST USED",
         "TOOL", "CAPABILITY", "SCOPE", "GRANTED", "BY", "ENDS"
     )];
     for g in rows {
@@ -13007,7 +15264,7 @@ fn approval_lines(grants: &[GrantInfo], family: Option<&str>) -> Vec<String> {
             _ => "always",
         };
         out.push(format!(
-            "{:w$}  {:cw$}  {:7}  {:16}  {:6}  {:16}  {}",
+            "{:w$}  {:cw$}  {:7}  {:TIME_WIDTH$}  {:6}  {:TIME_WIDTH$}  {}",
             g.tool_name,
             g.capability,
             scope,
@@ -13727,6 +15984,83 @@ fn files_pager_lines(files: &[formless_protocol::RunFileInfo], untracked: bool) 
     out
 }
 
+fn mcp_tool_access_label(tool: &serde_json::Value) -> &'static str {
+    let Some(enabled) = tool["enabled"].as_bool() else {
+        return "unknown";
+    };
+    match (
+        tool["listed_in_new_session_prefix"].as_bool(),
+        tool["reachable_via_find_tools"].as_bool(),
+    ) {
+        (Some(true), _) => "fresh Session",
+        (Some(false), Some(true)) => "find_tools",
+        (Some(false), Some(false)) if enabled => "unavailable",
+        (Some(false), Some(false)) => "off",
+        _ => "unknown",
+    }
+}
+
+fn mcp_tool_listing_reported(listing: &serde_json::Value) -> bool {
+    let (Some(_prefix), Some(_search), Some(tools)) = (
+        listing["enabled_tokens"].as_u64(),
+        listing["find_tools_tokens"].as_u64(),
+        listing["tools"].as_array(),
+    ) else {
+        return false;
+    };
+    tools.iter().all(|tool| {
+        tool["enabled"].as_bool().is_some()
+            && tool["listed_in_new_session_prefix"].as_bool().is_some()
+            && tool["reachable_via_find_tools"].as_bool().is_some()
+    })
+}
+
+fn mcp_tool_cost_summary(listing: &serde_json::Value, server: &str) -> String {
+    if !mcp_tool_listing_reported(listing) {
+        return format!(
+            "MCP prefix and find_tools token totals: not reported by this daemon. Cost source: not reported by this daemon. /mcp tool {server} TOOL on|off"
+        );
+    }
+    format!(
+        "Fresh Session MCP prefix: ~{} tokens; ~{} tokens are reachable via find_tools but not listed in that prefix. Costs use the stored registry definition when available; otherwise the live definition. /mcp tool {server} TOOL on|off",
+        listing["enabled_tokens"], listing["find_tools_tokens"]
+    )
+}
+
+fn mcp_tool_disable_messages(result: &serde_json::Value) -> Vec<String> {
+    let (Some(sync_pending), Some(sessions)) = (
+        result["sync_pending"].as_bool(),
+        result["affected_sessions"].as_array(),
+    ) else {
+        return vec!["MCP sync and affected-Session status not reported by this daemon.".into()];
+    };
+    if sessions.is_empty() {
+        return vec![if sync_pending {
+            "No active Session has this Tool pinned; availability changes for new Sessions after a successful MCP server sync.".into()
+        } else {
+            "No active Session has this Tool pinned; new Sessions reflect the availability change now."
+                .into()
+        }];
+    }
+    sessions
+        .iter()
+        .map(|session| {
+            let name = session["name"].as_str().unwrap_or("unnamed");
+            let id = session["id"].as_str().unwrap_or("unknown");
+            let tokens = session["tokens"].as_u64().unwrap_or(0);
+            if sync_pending {
+                format!(
+                    "Session '{name}' ({id}) retains ~{tokens} tokens of this Tool's pinned definition until its next compaction after a successful server sync. Replacement filler may offset the prefix change."
+                )
+            } else {
+                format!(
+                    "Session '{name}' ({id}) retains ~{tokens} tokens of this Tool's pinned definition until its next compaction. New Sessions reflect the availability change now; replacement filler may offset the prefix change."
+                )
+            }
+        })
+        .collect()
+}
+
 /// The `/status` pager: the daemon and what it is using (SPEC §9.3).
 fn status_lines(v: &serde_json::Value) -> Vec<String> {
     use formless_core::housekeeping::human_bytes;
@@ -13906,10 +16240,17 @@ fn wrap_rows(text: &str, width: usize) -> Vec<String> {
 /// columns side by side (stacked when the screen is narrow).
 fn compare_lines(results: &[formless_protocol::ComparisonResult], width: usize) -> Vec<String> {
     use unicode_width::UnicodeWidthStr;
+    let model_label = |r: &formless_protocol::ComparisonResult| {
+        r.served_model
+            .as_ref()
+            .filter(|served| served.name != r.model)
+            .map(|served| format!("{} → {} (via {})", r.model, served.name, served.via))
+            .unwrap_or_else(|| r.model.clone())
+    };
     let head = |r: &formless_protocol::ComparisonResult| {
         format!(
             "{} · {} · {:.1}s · {} tokens · {} steps{}",
-            r.model,
+            model_label(r),
             r.status,
             r.duration_ms as f64 / 1000.0,
             i18n::number(r.tokens),
@@ -13923,7 +16264,7 @@ fn compare_lines(results: &[formless_protocol::ComparisonResult], width: usize) 
     let col = (width.saturating_sub(3 * (n - 1)) / n).max(1);
     if col < 30 {
         for r in results {
-            out.push(format!("── {} ──", r.model));
+            out.push(format!("── {} ──", model_label(r)));
             out.extend(wrap_rows(&r.answer, width));
             out.push(String::new());
         }
@@ -13931,7 +16272,7 @@ fn compare_lines(results: &[formless_protocol::ComparisonResult], width: usize) 
         let cols: Vec<Vec<String>> = results
             .iter()
             .map(|r| {
-                let mut c = vec![format!("── {} ──", r.model)];
+                let mut c = vec![format!("── {} ──", model_label(r))];
                 c.extend(wrap_rows(&r.answer, col));
                 c
             })
@@ -13986,10 +16327,29 @@ fn shell_words(s: &str) -> Vec<String> {
     out
 }
 
-/// The step a steering message (sent while a Run was active) arrived at.
+/// The provider turn whose request context first included this steering message.
 fn steer_step(m: &MessageInfo) -> Option<i64> {
     let meta: serde_json::Value = serde_json::from_str(m.meta.as_deref()?).ok()?;
-    meta["steer"]["step"].as_i64()
+    (meta["steer"]["context_included"] == true)
+        .then(|| meta["steer"]["step"].as_i64())
+        .flatten()
+        .filter(|step| *step > 0)
+}
+
+fn is_steer(m: &MessageInfo) -> bool {
+    serde_json::from_str::<serde_json::Value>(m.meta.as_deref().unwrap_or_default())
+        .ok()
+        .and_then(|meta| meta["steer"]["run_id"].as_str().map(str::to_owned))
+        .is_some()
+}
+
+fn steer_mark(m: &MessageInfo) -> Option<String> {
+    is_steer(m).then(|| {
+        steer_step(m).map_or_else(
+            || "↳ steer sent during a Run".to_string(),
+            |step| format!("↳ steer joined at step {step}"),
+        )
+    })
 }
 
 /// Text the daemon wrote in place of an empty refusal or filter stop,
@@ -14053,19 +16413,72 @@ fn others_text(others: &[AttachedClient]) -> String {
         .join(", ")
 }
 
-fn chat_header(app: &App, role: &str, when: Option<&str>) -> Line<'static> {
-    let who = match role {
-        "user" => "You",
-        "system-note" => "System",
-        _ => "Formless",
-    };
+#[derive(Clone, Copy)]
+struct GeneratedTopicInstructions {
+    summary: &'static str,
+    pager_title: &'static str,
+    attribution: &'static str,
+    copy_label: &'static str,
+}
+
+fn generated_topic_instructions(marker: Option<&str>) -> Option<GeneratedTopicInstructions> {
+    match marker {
+        Some("topic_kickoff") => Some(GeneratedTopicInstructions {
+            summary: "Workflow kickoff for this topic.",
+            pager_title: "Workflow kickoff instructions",
+            attribution: "Formless · workflow kickoff",
+            copy_label: "the workflow kickoff",
+        }),
+        Some("topic_attempt_instructions") => Some(GeneratedTopicInstructions {
+            summary: "Instructions for this topic attempt.",
+            pager_title: "Topic attempt instructions",
+            attribution: "Formless · topic attempt instructions",
+            copy_label: "the topic attempt instructions",
+        }),
+        _ => None,
+    }
+}
+
+fn message_attribution(role: &str, generated_by: Option<&str>) -> (&'static str, &'static str) {
+    if role == "user" {
+        if let Some(instructions) = generated_topic_instructions(generated_by) {
+            (instructions.attribution, "assistant")
+        } else if generated_by.is_some() {
+            ("Formless · generated", "assistant")
+        } else {
+            ("You", "user")
+        }
+    } else if role == "system-note" {
+        ("System", "system-note")
+    } else {
+        ("Formless", "assistant")
+    }
+}
+
+fn chat_header(
+    app: &App,
+    role: &str,
+    generated_by: Option<&str>,
+    when: Option<&str>,
+) -> Line<'static> {
+    chat_header_at(app, role, generated_by, when, chrono::Utc::now())
+}
+
+fn chat_header_at(
+    app: &App,
+    role: &str,
+    generated_by: Option<&str>,
+    when: Option<&str>,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Line<'static> {
+    let (who, style_role) = message_attribution(role, generated_by);
     let mut spans = vec![
-        Span::styled("▍", role_style(app.color, role)),
-        Span::styled(who.to_string(), role_style(app.color, role)),
+        Span::styled("▍", role_style(app.color, style_role)),
+        Span::styled(who, role_style(app.color, style_role)),
     ];
     if let Some(t) = when
         .filter(|_| app.show_timestamps)
-        .and_then(|w| ui::message_stamp(w, chrono::Utc::now()))
+        .and_then(|w| ui::message_stamp(w, now))
     {
         spans.push(Span::styled(format!("  {t}"), ui::dim(app.color)));
     }
@@ -14119,61 +16532,140 @@ fn thinking_rows(text: &str, width: usize, rows: usize) -> Vec<String> {
 /// How soon a second Ctrl+C must follow the first to detach.
 const CTRL_C_WINDOW: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Fenced code blocks in Markdown text, in order (fence lines dropped).
-/// Image attachments of a message that this machine can read: (name,
-/// path).
-fn image_attachments(m: &MessageInfo) -> Vec<(String, String)> {
-    let Some(meta) = m
-        .meta
+#[derive(Clone, PartialEq, Eq)]
+struct AttachmentFileState {
+    exists: bool,
+    is_file: bool,
+}
+
+struct MessageAttachment {
+    name: String,
+    mime: String,
+    id: Option<String>,
+    bytes: Option<u64>,
+    path: Option<String>,
+    reference: bool,
+    imported: bool,
+    expired: bool,
+    file: Option<AttachmentFileState>,
+}
+
+fn message_attachment_metadata(m: &MessageInfo) -> Vec<serde_json::Value> {
+    m.meta
         .as_deref()
         .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-    else {
-        return Vec::new();
-    };
-    meta["attachments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|a| {
-            a["mime"]
+        .and_then(|meta| meta["attachments"].as_array().cloned())
+        .unwrap_or_default()
+}
+
+fn attachment_file_state(
+    attachment: &serde_json::Value,
+    image_proto: Option<images::Protocol>,
+) -> Option<AttachmentFileState> {
+    if attachment["imported"] == true
+        || attachment["expired"] == true
+        || (attachment["reference"] == true
+            && (image_proto.is_none()
+                || !attachment["mime"]
+                    .as_str()
+                    .is_some_and(formless_core::daemon::is_raster_image)))
+    {
+        return None;
+    }
+    let path = attachment["path"].as_str()?;
+    let file = std::fs::metadata(path).ok();
+    Some(AttachmentFileState {
+        exists: file.is_some(),
+        is_file: file.as_ref().is_some_and(|metadata| metadata.is_file()),
+    })
+}
+
+fn message_attachments(
+    m: &MessageInfo,
+    image_proto: Option<images::Protocol>,
+) -> Vec<MessageAttachment> {
+    message_attachment_metadata(m)
+        .iter()
+        .map(|attachment| MessageAttachment {
+            name: attachment["name"].as_str().unwrap_or("attachment").into(),
+            mime: attachment["mime"].as_str().unwrap_or("unknown type").into(),
+            id: attachment["id"]
                 .as_str()
-                .is_some_and(formless_core::daemon::is_raster_image)
-        })
-        .filter_map(|a| {
-            let path = a["path"].as_str()?;
-            std::path::Path::new(path).is_file().then(|| {
-                (
-                    a["name"].as_str().unwrap_or("image").to_string(),
-                    path.to_string(),
-                )
-            })
+                .filter(|id| !id.is_empty())
+                .map(str::to_string),
+            bytes: attachment["bytes"].as_u64(),
+            path: attachment["path"].as_str().map(str::to_string),
+            reference: attachment["reference"] == true,
+            imported: attachment["imported"] == true,
+            expired: attachment["expired"] == true,
+            file: attachment_file_state(attachment, image_proto),
         })
         .collect()
 }
 
-/// Attachments of a message whose stored copy retention has removed:
-/// shown by name as expired rather than silently missing (#858).
-fn expired_attachments(m: &MessageInfo) -> Vec<String> {
-    let Some(meta) = m
-        .meta
-        .as_deref()
-        .and_then(|s| serde_json::from_str::<serde_json::Value>(s).ok())
-    else {
-        return Vec::new();
-    };
-    meta["attachments"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .filter(|a| a["reference"] != true)
-        .filter(|a| {
-            a["expired"] == true
-                || a["path"]
-                    .as_str()
-                    .is_some_and(|p| !std::path::Path::new(p).exists())
-        })
-        .map(|a| a["name"].as_str().unwrap_or("attachment").to_string())
+fn attachment_file_states(
+    m: &MessageInfo,
+    image_proto: Option<images::Protocol>,
+) -> Vec<AttachmentFileState> {
+    message_attachment_metadata(m)
+        .iter()
+        .filter_map(|attachment| attachment_file_state(attachment, image_proto))
         .collect()
+}
+
+fn render_attachments(
+    lines: &mut Vec<Line<'static>>,
+    image_lines: &mut Vec<(usize, String)>,
+    attachments: &[MessageAttachment],
+    image_proto: Option<images::Protocol>,
+    color: bool,
+) {
+    for attachment in attachments {
+        let expired = attachment.expired
+            || (!attachment.reference && attachment.file.as_ref().is_some_and(|file| !file.exists));
+        let image = !expired
+            && attachment.file.as_ref().is_some_and(|file| file.is_file)
+            && formless_core::daemon::is_raster_image(&attachment.mime);
+        let path = attachment
+            .path
+            .as_deref()
+            .filter(|path| image && image_proto.is_some_and(|proto| images::drawable(proto, path)));
+        let icon = if path.is_some() { "🖼" } else { "📎" };
+        let status = if expired {
+            " · expired (removed by artifact retention)"
+        } else if attachment.reference {
+            " · referenced file (not stored)"
+        } else if attachment.imported {
+            " · imported file (not stored)"
+        } else {
+            ""
+        };
+        let size = attachment
+            .bytes
+            .map(|bytes| format!("{bytes} bytes"))
+            .unwrap_or_else(|| "size unknown".into());
+        let id = attachment
+            .id
+            .as_ref()
+            .map(|id| format!(" · id {}", id.chars().take(8).collect::<String>()))
+            .unwrap_or_default();
+        let unsupported = if image && image_proto.is_some() && path.is_none() {
+            " · can't be shown in this terminal"
+        } else {
+            ""
+        };
+        lines.push(Line::styled(
+            format!(
+                "  {icon} {}{status} · {} · {size}{id}{unsupported}",
+                attachment.name, attachment.mime
+            ),
+            ui::dim(color),
+        ));
+        if let Some(path) = path {
+            image_lines.push((lines.len(), path.to_string()));
+            lines.extend((0..images::ROWS).map(|_| Line::raw("")));
+        }
+    }
 }
 
 /// `tui.pane_widths` as (left, right), each 0 (hidden) or 10–40%.
@@ -14232,19 +16724,30 @@ fn short_dir(dir: &str) -> String {
 /// Resolve the same native-home spelling used by daemon AttachPath. Merely
 /// constructing this path grants no access; the daemon still validates intake.
 fn mention_path_in(base: &std::path::Path, path: &str) -> Option<std::path::PathBuf> {
-    Some(match path.strip_prefix("~/") {
-        Some(rest) => directories::BaseDirs::new()?.home_dir().join(rest),
+    Some(match formless_core::files::home_path_suffix(path) {
+        Some(rest) => directories::BaseDirs::new()
+            .filter(|dirs| dirs.home_dir().is_absolute())?
+            .home_dir()
+            .join(rest),
         None => base.join(path),
     })
 }
 
+/// Use the daemon's literal-file precedence for mentions with a location.
+fn file_mention_path_in(base: &std::path::Path, path: &str) -> Option<std::path::PathBuf> {
+    let candidate = mention_path_in(base, path)?;
+    if formless_core::files::path_and_line(path).1.is_none() {
+        return Some(candidate);
+    }
+    let (requested, _) =
+        formless_core::files::resolve_file_mention(std::path::Path::new(""), candidate).ok()?;
+    Some(requested)
+}
+
 /// A file a chat mentions, resolved against `base` (the Session's working
-/// directory), or absolute, or under `~/`, when it exists.
+/// directory), or absolute, or under the native home, when it exists.
 fn resolve_path_in(base: &std::path::Path, path: &str) -> Option<std::path::PathBuf> {
-    let p = match path.strip_prefix("~/") {
-        Some(rest) => std::path::PathBuf::from(std::env::var_os("HOME")?).join(rest),
-        None => base.join(path),
-    };
+    let p = mention_path_in(base, path)?;
     p.is_file().then(|| p.canonicalize().unwrap_or(p))
 }
 
@@ -14280,6 +16783,7 @@ fn code_pager(title: &str, code: &str, color: bool) -> Pager {
             .collect(),
         top: 0,
         left: 0,
+        viewport: pager_view::View::with_gutter(w + 3),
         styled,
     }
 }
@@ -14433,9 +16937,7 @@ impl App {
             }
             Click::Proposal(i) => self.proposal_idx = i,
             Click::Call(id) => {
-                if !self.expanded_calls.remove(&id) {
-                    self.expanded_calls.insert(id);
-                }
+                self.toggle_expanded_call(&id);
             }
         }
     }
@@ -14559,8 +17061,34 @@ impl App {
         }
     }
 
+    fn confirm_forget(&mut self, arm: ForgetArm) {
+        let count = arm.memory_ids.len();
+        if count > FORGET_TYPED_CONFIRM_THRESHOLD {
+            self.bulk = Some((
+                BulkAction::Forget {
+                    expires_at: arm.expires_at,
+                },
+                arm.memory_ids,
+            ));
+            self.view = View::Chat;
+            self.input.clear();
+            self.notes.push(format!(
+                "Type delete and Enter to delete {count} memories before this confirmation expires (Esc cancels)."
+            ));
+        } else {
+            for id in &arm.memory_ids {
+                self.fire(Request::DeleteMemory { id: id.clone() });
+            }
+            self.notes.push(format!("forgot {count} memories"));
+        }
+    }
+
     /// The typed half of a bulk action.
     fn finish_bulk(&mut self, action: BulkAction, ids: Vec<String>, text: &str) {
+        self.finish_bulk_at(action, ids, text, Instant::now());
+    }
+
+    fn finish_bulk_at(&mut self, action: BulkAction, ids: Vec<String>, text: &str, now: Instant) {
         match action {
             BulkAction::Delete if text.trim() == "delete" => {
                 for id in &ids {
@@ -14570,6 +17098,18 @@ impl App {
                 self.request(Pending::ListSessions, Request::ListSessions);
             }
             BulkAction::Delete => self
+                .notes
+                .push("not deleted (type delete to confirm)".into()),
+            BulkAction::Forget { expires_at } if now >= expires_at => self
+                .notes
+                .push("not deleted (forget confirmation expired; run /forget again)".into()),
+            BulkAction::Forget { .. } if text.trim() == "delete" => {
+                for id in &ids {
+                    self.fire(Request::DeleteMemory { id: id.clone() });
+                }
+                self.notes.push(format!("forgot {} memories", ids.len()));
+            }
+            BulkAction::Forget { .. } => self
                 .notes
                 .push("not deleted (type delete to confirm)".into()),
             BulkAction::Tag => {
@@ -14606,14 +17146,14 @@ impl App {
                 let name = self.session_name(&id);
                 self.start_rename(&id, &name);
             }
-            "auto" => {
-                self.notes.push("suggesting a name…".into());
-                self.request(Pending::SuggestName, Request::SuggestSessionName { id });
+            "auto" => self.suggest_rename(id),
+            name => {
+                self.cancel_rename();
+                self.fire(Request::RenameSession {
+                    id,
+                    name: name.to_string(),
+                });
             }
-            name => self.fire(Request::RenameSession {
-                id,
-                name: name.to_string(),
-            }),
         }
     }
 
@@ -14670,6 +17210,7 @@ impl App {
         self.sessions.insert(0, s);
         self.input.invalidate_history();
         self.messages.clear();
+        self.invalidate_chat_index();
         self.view = View::Chat;
     }
 
@@ -14800,6 +17341,7 @@ impl App {
             lines,
             top: 0,
             left: 0,
+            viewport: Default::default(),
             styled,
         });
     }
@@ -14973,6 +17515,7 @@ impl App {
             lines,
             top: 0,
             left: 0,
+            viewport: Default::default(),
             styled,
         });
     }
@@ -15015,6 +17558,11 @@ impl App {
             lines.push("Output:".into());
             lines.extend(pretty(&c.output).lines().map(str::to_string));
         }
+        lines.extend(
+            c.served_models
+                .iter()
+                .map(|served| format!("Served model: via {} ({})", served.name, served.via)),
+        );
         if !c.error.is_empty() {
             lines.push(String::new());
             lines.push("Error:".into());
@@ -15030,6 +17578,7 @@ impl App {
             lines,
             top: 0,
             left: 0,
+            viewport: Default::default(),
             styled: Vec::new(),
         });
     }
@@ -15048,16 +17597,6 @@ impl App {
             self.call_focus = Some(id);
             self.scroll_to_focus = true;
         }
-    }
-
-    /// Rename Session `id` in the input, starting from `name` (Esc
-    /// cancels).
-    fn start_rename(&mut self, id: &str, name: &str) {
-        self.renaming = Some(id.to_string());
-        self.view = View::Chat;
-        self.input.set(name);
-        self.notes
-            .push("Edit the name, then Enter (Esc cancels).".into());
     }
 
     /// Sessions matching the switcher's query, best first (newest first
@@ -15252,6 +17791,7 @@ impl App {
                 since: since.clone(),
                 by: Some(USAGE_BY[self.usage_by % USAGE_BY.len()].to_string())
                     .filter(|b| b != "day"),
+                utc_offset_minutes: None,
             },
         );
         if since.is_some() {
@@ -15334,7 +17874,7 @@ impl App {
                 }
                 match links::open_external(&url) {
                     Ok(()) => self.notes.push(format!("opening {url}")),
-                    Err(e) => self.notes.push(format!("couldn't open {url}: {e}")),
+                    Err(e) => self.notes.push(format!("couldn't open link: {e}")),
                 }
             }
             None => self
@@ -15372,6 +17912,7 @@ impl App {
                 .collect(),
             top: 0,
             left: 0,
+            viewport: Default::default(),
             styled: Vec::new(),
         });
     }
@@ -15419,6 +17960,7 @@ impl App {
                     lines: plain,
                     top: 0,
                     left: 0,
+                    viewport: Default::default(),
                     styled: d.lines,
                 });
             }
@@ -15462,6 +18004,7 @@ impl App {
             lines,
             top: 0,
             left: 0,
+            viewport: Default::default(),
             styled: Vec::new(),
         });
     }
@@ -15470,13 +18013,23 @@ impl App {
     /// system clipboard too.
     fn copy_text(&mut self, text: &str, what: &str) {
         let mut out = stdout();
-        let _ = out.write_all(osc52(text).as_bytes());
-        let _ = out.flush();
-        if std::env::var_os("SSH_CONNECTION").is_none() && !cfg!(test) {
-            let _ = formless_runtime::clipboard_write(text);
+        match out
+            .write_all(osc52(text).as_bytes())
+            .and_then(|()| out.flush())
+        {
+            Ok(()) => self.notes.push(format!(
+                "sent {what} to the terminal clipboard ({} chars)",
+                text.chars().count()
+            )),
+            Err(error) => self
+                .notes
+                .push(format!("terminal clipboard write failed: {error}")),
         }
-        self.notes
-            .push(format!("copied {what} ({} chars)", text.chars().count()));
+        if std::env::var_os("SSH_CONNECTION").is_none() && !cfg!(test) {
+            if let Err(error) = self.clipboard_write.submit(text.to_owned()) {
+                self.notes.push(format!("system clipboard: {error}"));
+            }
+        }
     }
 
     /// The queue binding to advertise: one that works in this terminal.
@@ -15498,6 +18051,10 @@ impl App {
             self.should_quit = true;
             return;
         }
+        if self.renaming.is_some() {
+            self.cancel_rename();
+            return;
+        }
         let armed = self.ctrl_c_at.is_some_and(|t| t.elapsed() < CTRL_C_WINDOW);
         if armed && self.input.is_empty() {
             self.should_quit = true;
@@ -15517,6 +18074,9 @@ impl App {
     /// `/open [id-prefix]`: view a stored output in the pager. Without an
     /// id, the newest one referenced in this Session.
     fn open_artifact(&mut self, prefix: &str) {
+        if !prefix.is_empty() && self.open_attachment_selector(prefix) {
+            return;
+        }
         let refs: Vec<String> = self
             .messages
             .iter()
@@ -15541,19 +18101,158 @@ impl App {
             ),
             None => self
                 .notes
-                .push("no stored output to open in this session".into()),
+                .push("no stored output or matching attachment to open in this session".into()),
         }
+    }
+
+    fn open_attachment_selector(&mut self, prefix: &str) -> bool {
+        let mut matches = Vec::new();
+        for message in self
+            .messages
+            .iter()
+            .rev()
+            .filter(|message| message.role == "user")
+        {
+            for attachment in message_attachment_metadata(message) {
+                let id = attachment["id"].as_str().unwrap_or_default();
+                let name = attachment["name"].as_str().unwrap_or_default();
+                if !id.is_empty()
+                    && attachment["expired"] != true
+                    && attachment["reference"] != true
+                    && attachment["imported"] != true
+                    && (id.starts_with(prefix) || name.eq_ignore_ascii_case(prefix))
+                {
+                    matches.push((message.session_id.clone(), attachment));
+                }
+            }
+        }
+        match matches.len() {
+            0 => false,
+            1 => {
+                let (session_id, attachment) = matches.pop().unwrap();
+                self.open_attachment(&session_id, &attachment);
+                true
+            }
+            _ => {
+                self.notes
+                    .push("attachment name or ID prefix is ambiguous".into());
+                true
+            }
+        }
+    }
+
+    fn open_attachment(&mut self, session_id: &str, attachment: &serde_json::Value) {
+        if attachment["expired"] == true
+            || attachment["reference"] == true
+            || attachment["imported"] == true
+        {
+            self.notes
+                .push("this attachment is not available to open".into());
+            return;
+        }
+        let (Some(id), name) = (
+            attachment["id"].as_str(),
+            attachment["name"].as_str().unwrap_or("attachment"),
+        ) else {
+            self.notes.push("this attachment has no stored file".into());
+            return;
+        };
+        self.request(
+            Pending::GetAttachment {
+                session_id: session_id.to_string(),
+                id: id.to_string(),
+                name: name.to_string(),
+                offset: 0,
+                total_bytes: None,
+                data: Vec::new(),
+            },
+            Request::GetAttachment {
+                session_id: session_id.to_string(),
+                id: id.to_string(),
+                offset: Some(0),
+                length: Some(256 * 1024),
+            },
+        );
     }
 }
 
-fn tool_result_line(content: &str, color: bool) -> Line<'static> {
+fn create_attachment_temp_dir() -> std::io::Result<std::path::PathBuf> {
+    let dir = std::env::temp_dir().join(format!("formless-attachments-{}", uuid::Uuid::new_v4()));
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700).create(&dir)?;
+    }
+    #[cfg(not(unix))]
+    std::fs::create_dir(&dir)?;
+    Ok(dir)
+}
+
+fn write_attachment_file(
+    dir: &std::path::Path,
+    name: &str,
+    data: &[u8],
+) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    let leaf = std::path::Path::new(name)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("attachment");
+    let safe_name: String = leaf
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || "/\\:*?\"<>|".contains(ch) {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    let path = dir.join(format!("formless-{}-{safe_name}", uuid::Uuid::new_v4()));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(&path)?;
+    file.write_all(data)?;
+    Ok(path)
+}
+
+fn tool_result_failed(result: &MessageInfo) -> bool {
+    if let Some(is_error) = result
+        .meta
+        .as_deref()
+        .and_then(|meta| serde_json::from_str::<serde_json::Value>(meta).ok())
+        .and_then(|meta| {
+            meta.get("is_error")
+                .map(|flag| flag.as_bool() == Some(true))
+        })
+    {
+        return is_error;
+    }
+    // Older rows without an outcome may hold a JSON reply or a plain error.
+    // Only a top-level boolean `ok` describes a legacy JSON reply's outcome.
+    let content = result.content.trim_start();
+    match serde_json::from_str::<serde_json::Value>(content) {
+        Ok(reply) => reply.get("ok").and_then(serde_json::Value::as_bool) == Some(false),
+        Err(_) => content
+            .get(..5)
+            .is_some_and(|prefix| prefix.eq_ignore_ascii_case("error")),
+    }
+}
+
+fn tool_result_line(result: &MessageInfo, color: bool) -> Line<'static> {
+    let content = &result.content;
     let n = content.lines().count();
-    let failed = content.contains("\"ok\":false")
-        || content.trim_start().to_lowercase().starts_with("error");
     let mut spans = vec![
         Span::styled(
             "  ↳ ",
-            if failed {
+            if tool_result_failed(result) {
                 bold_fg(color, Color::Red)
             } else {
                 fg(color, Color::Yellow)
@@ -15617,12 +18316,24 @@ fn welcome_lines(color: bool, height: usize) -> Vec<Line<'static>> {
 }
 
 /// The keys for a focused message, under it.
-fn focus_hint(color: bool, user: bool) -> Line<'static> {
+fn focus_hint(
+    color: bool,
+    user: bool,
+    generated_instructions: bool,
+    has_attachments: bool,
+) -> Line<'static> {
+    let attachment = if has_attachments {
+        " · o open attachment"
+    } else {
+        ""
+    };
     Line::styled(
         if user {
-            "  ▲ e edit & re-run from here · f fork from here · c copy · C Markdown · [ ] move · Esc"
+            format!("  ▲ e edit & re-run from here · f fork from here · c copy · C Markdown{attachment} · [ ] move · Esc")
+        } else if generated_instructions {
+            format!("  ▲ Enter view raw instructions · c copy · C copy as Markdown{attachment} · [ ] move · Esc")
         } else {
-            "  ▲ c copy · C copy as Markdown · [ ] move · Esc"
+            format!("  ▲ c copy · C copy as Markdown{attachment} · [ ] move · Esc")
         },
         bold_fg(color, Color::Yellow),
     )
@@ -15753,13 +18464,12 @@ fn result_diff(result: &str) -> Option<String> {
 fn tool_call_block(
     app: &App,
     (id, name, args): &(String, String, String),
-    result: Option<&str>,
+    result: Option<&MessageInfo>,
 ) -> Vec<Line<'static>> {
     let focused = app.call_focus.as_deref() == Some(id.as_str());
     let expanded = app.expanded_calls.contains(id);
-    let failed = result.is_some_and(|r| {
-        r.contains("\"ok\":false") || r.trim_start().to_lowercase().starts_with("error")
-    });
+    let failed = result.is_some_and(tool_result_failed);
+    let result = result.map(|message| message.content.as_str());
     let (mark, mark_style) = match result {
         None => ("…".to_owned(), ui::dim(app.color)),
         Some(_) if failed => (
@@ -15849,12 +18559,19 @@ fn tool_call_block(
     out
 }
 
+#[derive(Clone)]
+struct TimestampHeader {
+    line: usize,
+    message: usize,
+}
+
 /// The chat as drawn: its lines, the focused item's line, where each
 /// user message starts (for jumping between them), and the rows reserved
 /// for image thumbnails (first line, file).
-#[derive(Default)]
+#[derive(Clone, Default)]
 struct ChatRender {
     lines: Vec<Line<'static>>,
+    markdown_links: Vec<markdown::Link>,
     focus_line: Option<usize>,
     search_line: Option<usize>,
     search_nearby: bool,
@@ -15862,10 +18579,837 @@ struct ChatRender {
     image_lines: Vec<(usize, String)>,
     /// Persisted tool calls' header lines, for clicks.
     call_lines: Vec<(usize, String)>,
+    timestamp_headers: Vec<TimestampHeader>,
 }
 
-fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
+#[derive(PartialEq, Eq)]
+struct ChatRenderKey {
+    width: usize,
+    color: bool,
+    show_timestamps: bool,
+    image_proto: Option<images::Protocol>,
+}
+
+#[derive(PartialEq, Eq)]
+struct ChatInteractionKey {
+    call_focus: Option<String>,
+    current_question: bool,
+    focus_actions: bool,
+}
+
+struct MessageLayout {
+    seq: i64,
+    width: usize,
+    start_line: usize,
+    end_line: usize,
+    group_after: Option<String>,
+    day_after: Option<chrono::NaiveDate>,
+    attachment_files: Vec<AttachmentFileState>,
+}
+
+#[derive(Clone, Copy)]
+enum ChatScrollAnchor {
+    Message { index: usize, row_offset: usize },
+    Tail { row_offset: usize },
+    Absolute { row: usize },
+}
+
+#[derive(Default)]
+struct ChatIndex {
+    key: Option<ChatRenderKey>,
+    interaction: Option<ChatInteractionKey>,
+    expanded_calls: HashSet<String>,
+    expanded_calls_revision: u64,
+    render: ChatRender,
+    layouts: Vec<MessageLayout>,
+    message_count: usize,
+    message_indices: HashMap<String, usize>,
+    calls_by_message: Vec<Vec<(String, String, String)>>,
+    result_ids: Vec<Option<String>>,
+    results: HashMap<String, usize>,
+    called: HashSet<String>,
+    call_owners: HashMap<String, Vec<usize>>,
+    footers: HashMap<usize, String>,
+    group: Option<String>,
+    day: Option<chrono::NaiveDate>,
+    line_rows: Vec<usize>,
+    total_rows: usize,
+    generation: u64,
+    message_builds: usize,
+    metadata_parses: usize,
+}
+
+impl ChatIndex {
+    fn append_render(&mut self, mut part: ChatRender, width: usize) {
+        let line_offset = self.render.lines.len();
+        let offset_line = |line: &mut usize| *line += line_offset;
+        if let Some(line) = &mut part.focus_line {
+            offset_line(line);
+            self.render.focus_line = Some(*line);
+        }
+        for line in &mut part.user_lines {
+            offset_line(line);
+        }
+        for (line, _) in &mut part.image_lines {
+            offset_line(line);
+        }
+        for (line, _) in &mut part.call_lines {
+            offset_line(line);
+        }
+        for header in &mut part.timestamp_headers {
+            offset_line(&mut header.line);
+        }
+        for link in &mut part.markdown_links {
+            link.row += line_offset;
+        }
+        for line in &part.lines {
+            self.line_rows.push(self.total_rows);
+            self.total_rows += if line.width() <= width {
+                1
+            } else {
+                Paragraph::new(line.clone())
+                    .wrap(Wrap { trim: false })
+                    .line_count(width as u16)
+                    .max(1)
+            };
+        }
+        self.render.lines.extend(part.lines);
+        self.render.markdown_links.extend(part.markdown_links);
+        self.render.user_lines.extend(part.user_lines);
+        self.render.image_lines.extend(part.image_lines);
+        self.render.call_lines.extend(part.call_lines);
+        self.render.timestamp_headers.extend(part.timestamp_headers);
+    }
+
+    fn truncate_from(&mut self, message: usize) -> (Option<String>, Option<chrono::NaiveDate>) {
+        let start_line = self
+            .layouts
+            .get(message)
+            .map_or(self.render.lines.len(), |layout| layout.start_line);
+        let group_day = message.checked_sub(1).and_then(|previous| {
+            self.layouts
+                .get(previous)
+                .map(|layout| (layout.group_after.clone(), layout.day_after))
+        });
+        let (group, day) = group_day.unwrap_or_default();
+        self.render.lines.truncate(start_line);
+        self.render
+            .markdown_links
+            .retain(|link| link.row < start_line);
+        self.render.user_lines.retain(|line| *line < start_line);
+        self.render
+            .image_lines
+            .retain(|(line, _)| *line < start_line);
+        self.render
+            .call_lines
+            .retain(|(line, _)| *line < start_line);
+        self.render
+            .timestamp_headers
+            .retain(|header| header.line < start_line);
+        if self
+            .render
+            .focus_line
+            .is_some_and(|line| line >= start_line)
+        {
+            self.render.focus_line = None;
+        }
+        self.total_rows = self
+            .line_rows
+            .get(start_line)
+            .copied()
+            .unwrap_or(self.total_rows);
+        self.line_rows.truncate(start_line);
+        self.layouts.truncate(message);
+        (group, day)
+    }
+
+    fn reset(&mut self) {
+        let generation = self.generation.wrapping_add(1);
+        let message_builds = self.message_builds;
+        let metadata_parses = self.metadata_parses;
+        *self = Self::default();
+        self.generation = generation;
+        self.message_builds = message_builds;
+        self.metadata_parses = metadata_parses;
+    }
+
+    fn index_message(&mut self, app: &App, index: usize) -> usize {
+        self.metadata_parses = self.metadata_parses.saturating_add(1);
+        let message = &app.messages[index];
+        let calls = message
+            .meta
+            .as_deref()
+            .map(persisted_calls)
+            .unwrap_or_default();
+        let mut dirty = index;
+        for (id, _, _) in &calls {
+            if !id.is_empty() {
+                self.called.insert(id.clone());
+            }
+            if let Some(&result) = self.results.get(id) {
+                dirty = dirty.min(result);
+            }
+            self.call_owners.entry(id.clone()).or_default().push(index);
+        }
+        let result_id = (message.role == "tool")
+            .then(|| result_call_id(message))
+            .flatten();
+        if let Some(id) = &result_id {
+            if let Some(owners) = self.call_owners.get(id) {
+                if self.called.contains(id) {
+                    dirty = owners
+                        .iter()
+                        .copied()
+                        .filter(|&owner| owner < index)
+                        .fold(dirty, usize::min);
+                }
+            }
+            self.results.insert(id.clone(), index);
+        }
+        self.message_indices.insert(message.id.clone(), index);
+        self.calls_by_message.push(calls);
+        self.result_ids.push(result_id);
+        dirty
+    }
+
+    fn rebuild(&mut self, app: &App, key: ChatRenderKey, now: chrono::DateTime<chrono::Utc>) {
+        self.reset();
+        self.key = Some(key);
+        self.interaction = Some(chat_interaction_key(app));
+        self.expanded_calls.clone_from(&app.expanded_calls);
+        self.expanded_calls_revision = app.expanded_calls_revision;
+        self.footers = run_footers(app);
+        for index in 0..app.messages.len() {
+            self.index_message(app, index);
+        }
+        self.message_builds = self.message_builds.saturating_add(app.messages.len());
+        let data = MessageRenderData {
+            now,
+            results: &self.results,
+            called: &self.called,
+            calls_by_message: &self.calls_by_message,
+            result_ids: &self.result_ids,
+            footers: &self.footers,
+        };
+        let (mut part, group, day, mut layouts) = render_message_range(
+            app,
+            self.key.as_ref().unwrap().width,
+            0,
+            app.messages.len(),
+            None,
+            None,
+            &data,
+        );
+        self.append_render(std::mem::take(&mut part), self.key.as_ref().unwrap().width);
+        self.layouts.append(&mut layouts);
+        self.group = group;
+        self.day = day;
+        self.message_count = app.messages.len();
+        self.generation = self.generation.wrapping_add(1);
+    }
+
+    fn focused_message_index(&self, id: &str) -> Option<usize> {
+        if let Some(message_id) = id.strip_prefix("msg:") {
+            return self.message_indices.get(message_id).copied();
+        }
+        self.call_owners
+            .get(id)
+            .and_then(|owners| owners.iter().copied().min())
+    }
+
+    fn interaction_dirty(&mut self, app: &App) -> usize {
+        let next = chat_interaction_key(app);
+        let mut dirty = self.message_count;
+        if let Some(previous) = &self.interaction {
+            if previous.current_question != next.current_question {
+                dirty = 0;
+            } else if previous.call_focus != next.call_focus
+                || previous.focus_actions != next.focus_actions
+            {
+                for focus in previous.call_focus.iter().chain(next.call_focus.iter()) {
+                    if let Some(index) = self.focused_message_index(focus) {
+                        dirty = dirty.min(index);
+                    }
+                }
+            }
+        }
+        if self.expanded_calls_revision != app.expanded_calls_revision {
+            for id in self
+                .expanded_calls
+                .symmetric_difference(&app.expanded_calls)
+            {
+                if let Some(index) = self
+                    .call_owners
+                    .get(id)
+                    .and_then(|owners| owners.iter().copied().min())
+                {
+                    dirty = dirty.min(index);
+                }
+            }
+            self.expanded_calls.clone_from(&app.expanded_calls);
+            self.expanded_calls_revision = app.expanded_calls_revision;
+        }
+        self.interaction = Some(next);
+        dirty
+    }
+
+    fn visible_line_range(&self, scroll_top: usize, height: usize) -> std::ops::Range<usize> {
+        let first = self
+            .line_rows
+            .partition_point(|&row| row <= scroll_top)
+            .saturating_sub(1);
+        let end = self
+            .line_rows
+            .partition_point(|&row| row < scroll_top.saturating_add(height));
+        first..end
+    }
+
+    fn attachment_change_in(&self, app: &App, range: std::ops::Range<usize>) -> Option<usize> {
+        self.layouts
+            .iter()
+            .enumerate()
+            .skip(range.start)
+            .take(range.end.saturating_sub(range.start))
+            .find_map(|(index, layout)| {
+                (app.messages.get(index).is_some_and(|message| {
+                    message.role == "user"
+                        && attachment_file_states(message, app.image_proto)
+                            != layout.attachment_files
+                }))
+                .then_some(index)
+            })
+    }
+
+    fn visible_attachment_change(
+        &self,
+        app: &App,
+        scroll_top: usize,
+        height: usize,
+    ) -> Option<usize> {
+        let visible = self.visible_line_range(scroll_top, height);
+        let first_message = self
+            .layouts
+            .partition_point(|layout| layout.end_line <= visible.start);
+        let end_message = self
+            .layouts
+            .partition_point(|layout| layout.start_line < visible.end);
+        self.attachment_change_in(app, first_message..end_message)
+    }
+
+    fn scroll_anchor_at(&self, row: usize) -> ChatScrollAnchor {
+        if row >= self.total_rows {
+            return ChatScrollAnchor::Tail {
+                row_offset: row.saturating_sub(self.total_rows),
+            };
+        }
+        let line = self
+            .line_rows
+            .partition_point(|&start| start <= row)
+            .saturating_sub(1);
+        let message = self
+            .layouts
+            .partition_point(|layout| layout.end_line <= line);
+        let Some(layout) = self.layouts.get(message) else {
+            return ChatScrollAnchor::Absolute { row };
+        };
+        let Some(start_row) = self.line_rows.get(layout.start_line).copied() else {
+            return ChatScrollAnchor::Absolute { row };
+        };
+        ChatScrollAnchor::Message {
+            index: message,
+            row_offset: row.saturating_sub(start_row),
+        }
+    }
+
+    fn row_for_scroll_anchor(&self, anchor: ChatScrollAnchor) -> usize {
+        match anchor {
+            ChatScrollAnchor::Message { index, row_offset } => {
+                let Some(layout) = self.layouts.get(index) else {
+                    return self.total_rows;
+                };
+                let start_row = self
+                    .line_rows
+                    .get(layout.start_line)
+                    .copied()
+                    .unwrap_or(self.total_rows);
+                let end_row = self
+                    .line_rows
+                    .get(layout.end_line)
+                    .copied()
+                    .unwrap_or(self.total_rows);
+                start_row.saturating_add(
+                    row_offset.min(end_row.saturating_sub(start_row).saturating_sub(1)),
+                )
+            }
+            ChatScrollAnchor::Tail { row_offset } => self.total_rows.saturating_add(row_offset),
+            ChatScrollAnchor::Absolute { row } => row.min(self.total_rows),
+        }
+    }
+
+    fn any_attachment_change(&self, app: &App) -> Option<usize> {
+        self.attachment_change_in(app, 0..self.layouts.len())
+    }
+
+    fn refresh_visible_timestamps_at(
+        &mut self,
+        app: &App,
+        scroll_top: usize,
+        height: usize,
+        width: usize,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> isize {
+        if !app.show_timestamps {
+            return 0;
+        }
+        let mut scroll_adjustment = 0isize;
+        let mut row_layout_changed = false;
+        loop {
+            let visible_top = if scroll_adjustment >= 0 {
+                scroll_top.saturating_add(scroll_adjustment as usize)
+            } else {
+                scroll_top.saturating_sub(scroll_adjustment.unsigned_abs())
+            };
+            let visible = self.visible_line_range(visible_top, height);
+            let first_header = self
+                .render
+                .timestamp_headers
+                .partition_point(|header| header.line < visible.start);
+            let end_header = self
+                .render
+                .timestamp_headers
+                .partition_point(|header| header.line < visible.end);
+            let headers = self.render.timestamp_headers[first_header..end_header].to_vec();
+            let mut changed = false;
+            for header in headers {
+                let Some(message) = app.messages.get(header.message) else {
+                    continue;
+                };
+                let updated = chat_header_at(
+                    app,
+                    &message.role,
+                    message.generated_by.as_deref(),
+                    Some(&message.created_at),
+                    now,
+                );
+                if self
+                    .render
+                    .lines
+                    .get(header.line)
+                    .is_some_and(|line| *line == updated)
+                {
+                    continue;
+                }
+                let Some(old_row) = self.line_rows.get(header.line).copied() else {
+                    continue;
+                };
+                let old_end = self
+                    .line_rows
+                    .get(header.line + 1)
+                    .copied()
+                    .unwrap_or(self.total_rows);
+                let old_height = old_end.saturating_sub(old_row);
+                let new_height = wrapped_line_rows(std::slice::from_ref(&updated), width as u16).1;
+                self.render.lines[header.line] = updated;
+                changed = true;
+                let delta = new_height as isize - old_height as isize;
+                if delta == 0 {
+                    continue;
+                }
+                let adjusted_top = if scroll_adjustment >= 0 {
+                    scroll_top.saturating_add(scroll_adjustment as usize)
+                } else {
+                    scroll_top.saturating_sub(scroll_adjustment.unsigned_abs())
+                };
+                if old_row < adjusted_top {
+                    scroll_adjustment = scroll_adjustment.saturating_add(delta);
+                }
+                for row in self.line_rows.iter_mut().skip(header.line + 1) {
+                    if delta > 0 {
+                        *row = row.saturating_add(delta as usize);
+                    } else {
+                        *row = row.saturating_sub(delta.unsigned_abs());
+                    }
+                }
+                if delta > 0 {
+                    self.total_rows = self.total_rows.saturating_add(delta as usize);
+                } else {
+                    self.total_rows = self.total_rows.saturating_sub(delta.unsigned_abs());
+                }
+                row_layout_changed = true;
+            }
+            if !changed {
+                break;
+            }
+        }
+        if row_layout_changed {
+            self.generation = self.generation.wrapping_add(1);
+        }
+        scroll_adjustment
+    }
+
+    fn sync(&mut self, app: &App, width: usize) {
+        self.sync_at(app, width, chrono::Utc::now());
+    }
+
+    fn sync_at(&mut self, app: &App, width: usize, now: chrono::DateTime<chrono::Utc>) {
+        let key = chat_render_key(app, width);
+        if self.key.as_ref() != Some(&key) || self.message_count > app.messages.len() {
+            self.rebuild(app, key, now);
+            return;
+        }
+        let first_new = self.message_count;
+        let mut dirty = self.interaction_dirty(app);
+        for index in first_new..app.messages.len() {
+            dirty = dirty.min(self.index_message(app, index));
+        }
+        if dirty == app.messages.len() && first_new == app.messages.len() {
+            return;
+        }
+        self.render_from(app, width, dirty, now);
+    }
+
+    fn render_from(
+        &mut self,
+        app: &App,
+        width: usize,
+        dirty: usize,
+        now: chrono::DateTime<chrono::Utc>,
+    ) {
+        let first_new = self.message_count;
+        let (group, day) = if dirty < first_new {
+            self.truncate_from(dirty)
+        } else {
+            (self.group.clone(), self.day)
+        };
+        self.message_builds = self
+            .message_builds
+            .saturating_add(app.messages.len().saturating_sub(dirty));
+        let data = MessageRenderData {
+            now,
+            results: &self.results,
+            called: &self.called,
+            calls_by_message: &self.calls_by_message,
+            result_ids: &self.result_ids,
+            footers: &self.footers,
+        };
+        let (mut part, group, day, mut layouts) =
+            render_message_range(app, width, dirty, app.messages.len(), group, day, &data);
+        let line_offset = self.render.lines.len();
+        for layout in &mut layouts {
+            layout.start_line += line_offset;
+            layout.end_line += line_offset;
+        }
+        self.append_render(std::mem::take(&mut part), width);
+        self.layouts.append(&mut layouts);
+        self.group = group;
+        self.day = day;
+        self.message_count = app.messages.len();
+        if dirty < first_new {
+            self.generation = self.generation.wrapping_add(1);
+        }
+    }
+
+    fn render_from_preserving_scroll(
+        &mut self,
+        app: &App,
+        width: usize,
+        dirty: usize,
+        now: chrono::DateTime<chrono::Utc>,
+        scroll_top: Option<usize>,
+    ) -> Option<usize> {
+        let anchor = scroll_top.map(|row| self.scroll_anchor_at(row));
+        self.render_from(app, width, dirty, now);
+        anchor.map(|anchor| self.row_for_scroll_anchor(anchor))
+    }
+}
+
+fn chat_render_key(app: &App, width: usize) -> ChatRenderKey {
+    ChatRenderKey {
+        width,
+        color: app.color,
+        show_timestamps: app.show_timestamps,
+        image_proto: app.image_proto,
+    }
+}
+
+fn chat_interaction_key(app: &App) -> ChatInteractionKey {
+    ChatInteractionKey {
+        call_focus: app.call_focus.clone(),
+        current_question: app.current_question().is_some(),
+        focus_actions: app.chat_focus_actions_available(),
+    }
+}
+
+struct MessageRenderData<'a> {
+    now: chrono::DateTime<chrono::Utc>,
+    results: &'a HashMap<String, usize>,
+    called: &'a HashSet<String>,
+    calls_by_message: &'a [Vec<(String, String, String)>],
+    result_ids: &'a [Option<String>],
+    footers: &'a HashMap<usize, String>,
+}
+
+fn render_message_range(
+    app: &App,
+    width: usize,
+    start: usize,
+    end: usize,
+    mut group: Option<String>,
+    mut day: Option<chrono::NaiveDate>,
+    data: &MessageRenderData<'_>,
+) -> (
+    ChatRender,
+    Option<String>,
+    Option<chrono::NaiveDate>,
+    Vec<MessageLayout>,
+) {
+    let mut render = ChatRender::default();
+    let mut layouts = Vec::with_capacity(end.saturating_sub(start));
+    let focus_actions = app.chat_focus_actions_available();
+    let open_group = |lines: &mut Vec<Line<'static>>,
+                      timestamp_headers: &mut Vec<TimestampHeader>,
+                      group: &mut Option<String>,
+                      message: usize,
+                      role: &str,
+                      generated_by: Option<&str>,
+                      when: Option<&str>| {
+        let key = generated_by
+            .map(|marker| format!("generated:{marker}"))
+            .unwrap_or_else(|| speaker(role).to_owned());
+        if group.as_deref() != Some(key.as_str()) {
+            if group.is_some() {
+                lines.push(Line::raw(""));
+            }
+            let line = lines.len();
+            lines.push(chat_header_at(app, role, generated_by, when, data.now));
+            if app.show_timestamps {
+                timestamp_headers.push(TimestampHeader { line, message });
+            }
+            *group = Some(key);
+        }
+    };
+
+    for (mi, message) in app.messages.iter().enumerate().take(end).skip(start) {
+        let message_start = render.lines.len();
+        let mut attachment_files = Vec::new();
+        let when = Some(message.created_at.as_str());
+        if let Some(current_day) =
+            ui::local_day(&message.created_at).filter(|_| app.show_timestamps)
+        {
+            if day.is_some_and(|previous| previous != current_day) {
+                let label = current_day.format("%a, %-d %b %Y").to_string();
+                render.lines.push(Line::raw(""));
+                render.lines.push(Line::styled(
+                    format!("──── {label} ────"),
+                    ui::dim(app.color),
+                ));
+                group = None;
+            }
+            day = Some(current_day);
+        }
+        match message.role.as_str() {
+            "user" => {
+                if message.generated_by.is_none() {
+                    render.user_lines.push(render.lines.len());
+                }
+                open_group(
+                    &mut render.lines,
+                    &mut render.timestamp_headers,
+                    &mut group,
+                    mi,
+                    "user",
+                    message.generated_by.as_deref(),
+                    when,
+                );
+                if let Some(from) = sent_elsewhere(app, message) {
+                    render.lines.push(Line::styled(
+                        format!("  sent from {from}"),
+                        ui::dim(app.color),
+                    ));
+                }
+                if let Some(mark) = steer_mark(message) {
+                    render.lines.push(Line::styled(
+                        format!("  {mark}"),
+                        fg(app.color, Color::Yellow),
+                    ));
+                }
+                let focused = app.current_question().is_none()
+                    && app.call_focus.as_deref() == Some(&format!("msg:{}", message.id));
+                if focused {
+                    render.focus_line = Some(render.lines.len());
+                }
+                if let Some(instructions) =
+                    generated_topic_instructions(message.generated_by.as_deref())
+                {
+                    render
+                        .lines
+                        .push(mention_line(instructions.summary, app.color));
+                    if !focused && app.current_question().is_none() {
+                        render.lines.push(Line::styled(
+                            "  [ ] select · Enter view raw instructions",
+                            ui::dim(app.color),
+                        ));
+                    }
+                } else {
+                    for line in message.content.lines() {
+                        render
+                            .lines
+                            .push(mention_line(&truncate_chars(line, 2000), app.color));
+                    }
+                }
+                let attachments = message_attachments(message, app.image_proto);
+                attachment_files = attachments.iter().filter_map(|a| a.file.clone()).collect();
+                render_attachments(
+                    &mut render.lines,
+                    &mut render.image_lines,
+                    &attachments,
+                    app.image_proto,
+                    app.color,
+                );
+                if focused {
+                    render.lines.push(focus_hint(
+                        app.color,
+                        message.generated_by.is_none(),
+                        generated_topic_instructions(message.generated_by.as_deref()).is_some(),
+                        message.generated_by.is_none() && !attachments.is_empty(),
+                    ));
+                }
+            }
+            "tool" => {
+                if data
+                    .result_ids
+                    .get(mi)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|id| data.called.contains(id))
+                {
+                    layouts.push(MessageLayout {
+                        seq: message.seq,
+                        width,
+                        start_line: message_start,
+                        end_line: render.lines.len(),
+                        group_after: group.clone(),
+                        day_after: day,
+                        attachment_files: Vec::new(),
+                    });
+                    continue;
+                }
+                open_group(
+                    &mut render.lines,
+                    &mut render.timestamp_headers,
+                    &mut group,
+                    mi,
+                    "assistant",
+                    None,
+                    when,
+                );
+                render.lines.push(tool_result_line(message, app.color));
+            }
+            "system-note" => {
+                open_group(
+                    &mut render.lines,
+                    &mut render.timestamp_headers,
+                    &mut group,
+                    mi,
+                    "system-note",
+                    None,
+                    when,
+                );
+                for line in message.content.lines() {
+                    render.lines.push(Line::styled(
+                        format!("  {line}"),
+                        ui::dim(app.color).add_modifier(Modifier::ITALIC),
+                    ));
+                }
+            }
+            _ => {
+                open_group(
+                    &mut render.lines,
+                    &mut render.timestamp_headers,
+                    &mut group,
+                    mi,
+                    "assistant",
+                    None,
+                    when,
+                );
+                if let Some(via) = served_by(message) {
+                    render
+                        .lines
+                        .push(Line::styled(format!("  {via}"), ui::dim(app.color)));
+                }
+                let focused = app.call_focus.as_deref() == Some(&format!("msg:{}", message.id));
+                if focused {
+                    render.focus_line = Some(render.lines.len());
+                }
+                if is_placeholder(message) {
+                    render.lines.push(Line::styled(
+                        format!("  {}", message.content),
+                        ui::dim(app.color),
+                    ));
+                } else {
+                    app.markdown_cached(message, width)
+                        .append_to(&mut render.lines, &mut render.markdown_links);
+                }
+                if let Some(note) = stored_stop_note(message) {
+                    render
+                        .lines
+                        .push(Line::styled(format!("  {note}"), ui::dim(app.color)));
+                }
+                if focused {
+                    render
+                        .lines
+                        .push(focus_hint(app.color, false, false, false));
+                }
+                if let Some(calls) = data.calls_by_message.get(mi) {
+                    for call in calls {
+                        let focused = !call.0.is_empty()
+                            && !call.0.starts_with("msg:")
+                            && app.call_focus.as_deref() == Some(call.0.as_str());
+                        if focused {
+                            render.focus_line = Some(render.lines.len());
+                        }
+                        render.call_lines.push((render.lines.len(), call.0.clone()));
+                        let result = data
+                            .results
+                            .get(&call.0)
+                            .and_then(|&index| app.messages.get(index));
+                        let mut block = tool_call_block(app, call, result);
+                        if focused && focus_actions {
+                            block.insert(
+                                1,
+                                Line::styled(
+                                    "  ▲ Enter toggle · F6 full call · c copy · C Markdown · [ ] move · Esc",
+                                    bold_fg(app.color, Color::Yellow),
+                                ),
+                            );
+                        }
+                        render.lines.extend(block);
+                    }
+                }
+            }
+        }
+        if let Some(footer) = data.footers.get(&mi) {
+            render
+                .lines
+                .push(Line::styled(format!("  {footer}"), ui::dim(app.color)));
+        }
+        layouts.push(MessageLayout {
+            seq: message.seq,
+            width,
+            start_line: message_start,
+            end_line: render.lines.len(),
+            group_after: group.clone(),
+            day_after: day,
+            attachment_files,
+        });
+    }
+    (render, group, day, layouts)
+}
+
+/// Uncached reference renderer for comparing indexed chat output in tests.
+#[cfg(test)]
+fn chat_lines_uncached(app: &App, width: usize, height: usize) -> ChatRender {
     let mut lines: Vec<Line> = Vec::new();
+    let mut markdown_links = Vec::new();
     let mut focus_line = None;
     let mut search_line = None;
     let mut search_nearby = false;
@@ -15877,13 +19421,14 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
     // Rows reserved for image thumbnails: (first line, file).
     let mut image_lines: Vec<(usize, String)> = Vec::new();
     let mut call_lines: Vec<(usize, String)> = Vec::new();
+    let focus_actions = app.chat_focus_actions_available();
     // Results by call id, so each call renders with its result and the
     // separate `tool` line is skipped.
-    let results: HashMap<String, &str> = app
+    let results: HashMap<String, &MessageInfo> = app
         .messages
         .iter()
         .filter(|m| m.role == "tool")
-        .filter_map(|m| result_call_id(m).map(|id| (id, m.content.as_str())))
+        .filter_map(|m| result_call_id(m).map(|id| (id, m)))
         .collect();
     let called: HashSet<String> = app
         .messages
@@ -15893,19 +19438,22 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
         .map(|(id, _, _)| id)
         .filter(|id| !id.is_empty())
         .collect();
-    let mut group: Option<&'static str> = None;
+    let mut group: Option<String> = None;
     // Header only when the speaker changes; a blank line separates turns.
     let open_group = |lines: &mut Vec<Line<'static>>,
-                      group: &mut Option<&'static str>,
+                      group: &mut Option<String>,
                       role: &str,
+                      generated_by: Option<&str>,
                       when: Option<&str>| {
-        let g = speaker(role);
-        if *group != Some(g) {
+        let key = generated_by
+            .map(|marker| format!("generated:{marker}"))
+            .unwrap_or_else(|| speaker(role).to_owned());
+        if group.as_deref() != Some(key.as_str()) {
             if group.is_some() {
                 lines.push(Line::raw(""));
             }
-            lines.push(chat_header(app, g, when));
-            *group = Some(g);
+            lines.push(chat_header(app, role, generated_by, when));
+            *group = Some(key);
         }
     };
     let footers = run_footers(app);
@@ -15928,62 +19476,73 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
         let first_line = lines.len();
         match m.role.as_str() {
             "user" => {
-                user_lines.push(lines.len());
-                open_group(&mut lines, &mut group, "user", when);
+                if m.generated_by.is_none() {
+                    user_lines.push(lines.len());
+                }
+                open_group(
+                    &mut lines,
+                    &mut group,
+                    "user",
+                    m.generated_by.as_deref(),
+                    when,
+                );
                 if let Some(from) = sent_elsewhere(app, m) {
                     lines.push(Line::styled(
                         format!("  sent from {from}"),
                         ui::dim(app.color),
                     ));
                 }
-                if let Some(step) = steer_step(m) {
+                if let Some(mark) = steer_mark(m) {
                     lines.push(Line::styled(
-                        format!("  ↳ steer at step {step}"),
+                        format!("  {mark}"),
                         fg(app.color, Color::Yellow),
                     ));
                 }
-                let focused = app.call_focus.as_deref() == Some(&format!("msg:{}", m.id));
+                let focused = app.current_question().is_none()
+                    && app.call_focus.as_deref() == Some(&format!("msg:{}", m.id));
                 if focused {
                     focus_line = Some(lines.len());
                 }
-                for l in m.content.lines() {
-                    lines.push(mention_line(&truncate_chars(l, 2000), app.color));
-                }
-                for name in expired_attachments(m) {
-                    lines.push(Line::styled(
-                        format!("  📎 {name} · expired (removed by artifact retention)"),
-                        ui::dim(app.color),
-                    ));
-                }
-                if let Some(proto) = app.image_proto {
-                    for (name, path) in image_attachments(m) {
-                        // Rows only for an image that will be drawn; else
-                        // the reference line says why (#881).
-                        if images::drawable(proto, &path) {
-                            lines.push(Line::styled(format!("  🖼 {name}"), ui::dim(app.color)));
-                            image_lines.push((lines.len(), path));
-                            lines.extend((0..images::ROWS).map(|_| Line::raw("")));
-                        } else {
-                            lines.push(Line::styled(
-                                format!("  🖼 {name} · can't be shown in this terminal"),
-                                ui::dim(app.color),
-                            ));
-                        }
+                if let Some(instructions) = generated_topic_instructions(m.generated_by.as_deref())
+                {
+                    lines.push(mention_line(instructions.summary, app.color));
+                    if !focused && app.current_question().is_none() {
+                        lines.push(Line::styled(
+                            "  [ ] select · Enter view raw instructions",
+                            ui::dim(app.color),
+                        ));
+                    }
+                } else {
+                    for l in m.content.lines() {
+                        lines.push(mention_line(&truncate_chars(l, 2000), app.color));
                     }
                 }
+                let attachments = message_attachments(m, app.image_proto);
+                render_attachments(
+                    &mut lines,
+                    &mut image_lines,
+                    &attachments,
+                    app.image_proto,
+                    app.color,
+                );
                 if focused {
-                    lines.push(focus_hint(app.color, true));
+                    lines.push(focus_hint(
+                        app.color,
+                        m.generated_by.is_none(),
+                        generated_topic_instructions(m.generated_by.as_deref()).is_some(),
+                        m.generated_by.is_none() && !attachments.is_empty(),
+                    ));
                 }
             }
             "tool" => {
                 if result_call_id(m).is_some_and(|id| called.contains(&id)) {
                     continue;
                 }
-                open_group(&mut lines, &mut group, "assistant", when);
-                lines.push(tool_result_line(&m.content, app.color));
+                open_group(&mut lines, &mut group, "assistant", None, when);
+                lines.push(tool_result_line(m, app.color));
             }
             "system-note" => {
-                open_group(&mut lines, &mut group, "system-note", when);
+                open_group(&mut lines, &mut group, "system-note", None, when);
                 for l in m.content.lines() {
                     lines.push(Line::styled(
                         format!("  {l}"),
@@ -15992,7 +19551,7 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
                 }
             }
             _ => {
-                open_group(&mut lines, &mut group, "assistant", when);
+                open_group(&mut lines, &mut group, "assistant", None, when);
                 if let Some(via) = served_by(m) {
                     lines.push(Line::styled(format!("  {via}"), ui::dim(app.color)));
                 }
@@ -16003,22 +19562,36 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
                 if is_placeholder(m) {
                     lines.push(Line::styled(format!("  {}", m.content), ui::dim(app.color)));
                 } else {
-                    lines.extend(app.markdown_cached(m, width));
+                    app.markdown_cached(m, width)
+                        .append_to(&mut lines, &mut markdown_links);
                 }
                 if let Some(note) = stored_stop_note(m) {
                     lines.push(Line::styled(format!("  {note}"), ui::dim(app.color)));
                 }
                 if focused {
-                    lines.push(focus_hint(app.color, false));
+                    lines.push(focus_hint(app.color, false, false, false));
                 }
                 if let Some(meta) = &m.meta {
                     for call in persisted_calls(meta) {
-                        if app.call_focus.as_deref() == Some(call.0.as_str()) {
+                        let focused = !call.0.is_empty()
+                            && !call.0.starts_with("msg:")
+                            && app.call_focus.as_deref() == Some(call.0.as_str());
+                        if focused {
                             focus_line = Some(lines.len());
                         }
                         call_lines.push((lines.len(), call.0.clone()));
                         let result = results.get(&call.0).copied();
-                        lines.extend(tool_call_block(app, &call, result));
+                        let mut block = tool_call_block(app, &call, result);
+                        if focused && focus_actions {
+                            block.insert(
+                                1,
+                                Line::styled(
+                                    "  ▲ Enter toggle · F6 full call · c copy · C Markdown · [ ] move · Esc",
+                                    bold_fg(app.color, Color::Yellow),
+                                ),
+                            );
+                        }
+                        lines.extend(block);
                     }
                 }
             }
@@ -16051,7 +19624,7 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
     // subtree folds to one line.
     let shown = live_tree(&app.live_tools);
     if !shown.is_empty() {
-        open_group(&mut lines, &mut group, "assistant", None);
+        open_group(&mut lines, &mut group, "assistant", None, None);
         for (call, folded) in shown {
             let version = if call.version > 0 {
                 format!(" v{}", call.version)
@@ -16080,7 +19653,7 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
             };
             let elapsed = match call.elapsed_ms {
                 Some(ms) => format!("{:.1}s", ms as f64 / 1000.0),
-                None => format_elapsed(call.started.elapsed()),
+                None => format_live_elapsed(call.started.elapsed()),
             };
             let mut spans = vec![Span::styled(
                 format!(
@@ -16167,8 +19740,9 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
         ));
     }
     if !app.streaming.is_empty() || app.running() {
-        open_group(&mut lines, &mut group, "assistant", None);
-        lines.extend(app.streaming_markdown(width));
+        open_group(&mut lines, &mut group, "assistant", None, None);
+        app.streaming_markdown(width)
+            .append_to(&mut lines, &mut markdown_links);
         if app.streaming.is_empty() {
             lines.push(Line::styled(
                 format!("  {}", app.activity_text().unwrap_or_else(|| "…".into())),
@@ -16223,7 +19797,7 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
             ui::dim(app.color),
         ));
         for (i, q) in app.queued.iter().enumerate() {
-            let editing = app.editing_queued == Some(q.id);
+            let editing = app.editing_queued.is_some_and(|edit| edit.id == q.id);
             let first = q.content.lines().next().unwrap_or_default();
             lines.push(Line::styled(
                 format!(
@@ -16242,31 +19816,827 @@ fn chat_lines(app: &App, width: usize, height: usize) -> ChatRender {
     }
     ChatRender {
         lines,
+        markdown_links,
         focus_line,
         search_line,
         search_nearby,
         user_lines,
         image_lines,
         call_lines,
+        timestamp_headers: Vec::new(),
     }
 }
 
-fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
+fn search_jump_line(
+    message_id: &str,
+    call_id: Option<&str>,
+    message_indices: &HashMap<String, usize>,
+    layouts: &[MessageLayout],
+    call_lines: &[(usize, String)],
+) -> (Option<usize>, bool) {
+    let call_line = call_id.and_then(|call| {
+        call_lines
+            .iter()
+            .find(|(_, id)| id == call)
+            .map(|(line, _)| *line)
+    });
+    if let Some(layout) = message_indices
+        .get(message_id)
+        .and_then(|&message| layouts.get(message))
+    {
+        if layout.end_line > layout.start_line {
+            return (Some(layout.start_line), false);
+        }
+        if call_line.is_some() {
+            return (call_line, true);
+        }
+        return (layout.start_line.checked_sub(1), true);
+    }
+    (call_line, call_line.is_some())
+}
+
+fn refresh_timestamp_headers(
+    app: &App,
+    render: &mut ChatRender,
+    now: chrono::DateTime<chrono::Utc>,
+) {
+    if !app.show_timestamps {
+        return;
+    }
+    for header in &render.timestamp_headers {
+        if let Some(line) = render.lines.get_mut(header.line) {
+            if let Some(message) = app.messages.get(header.message) {
+                *line = chat_header_at(
+                    app,
+                    &message.role,
+                    message.generated_by.as_deref(),
+                    Some(&message.created_at),
+                    now,
+                );
+            }
+        }
+    }
+}
+
+fn chat_lines(app: &mut App, width: usize, height: usize) -> ChatRender {
+    let (mut render, group) = {
+        let mut index = app.chat_index.borrow_mut();
+        index.sync(app, width);
+        let now = chrono::Utc::now();
+        if let Some(dirty) = index.any_attachment_change(app) {
+            if let Some(top) =
+                index.render_from_preserving_scroll(app, width, dirty, now, app.chat_scroll_top)
+            {
+                app.chat_scroll_top = Some(top);
+            }
+        }
+        let mut render = index.render.clone();
+        refresh_timestamp_headers(app, &mut render, chrono::Utc::now());
+        let target = app
+            .search_jump
+            .as_ref()
+            .filter(|target| target.ready && app.is_current(&target.session));
+        if let Some(target) = target {
+            (render.search_line, render.search_nearby) = search_jump_line(
+                &target.message,
+                target.call.as_deref(),
+                &index.message_indices,
+                &index.layouts,
+                &render.call_lines,
+            );
+        }
+        (render, index.group.clone())
+    };
+    append_chat_tail(app, width, height, &mut render, group);
+    render
+}
+
+fn append_chat_tail(
+    app: &App,
+    width: usize,
+    height: usize,
+    render: &mut ChatRender,
+    mut group: Option<String>,
+) {
+    let open_group = |lines: &mut Vec<Line<'static>>,
+                      group: &mut Option<String>,
+                      role: &str,
+                      generated_by: Option<&str>,
+                      when: Option<&str>| {
+        let key = generated_by
+            .map(|marker| format!("generated:{marker}"))
+            .unwrap_or_else(|| speaker(role).to_owned());
+        if group.as_deref() != Some(key.as_str()) {
+            if group.is_some() {
+                lines.push(Line::raw(""));
+            }
+            lines.push(chat_header(app, role, generated_by, when));
+            *group = Some(key);
+        }
+    };
+    let lines = &mut render.lines;
+    let shown = live_tree(&app.live_tools);
+    if !shown.is_empty() {
+        open_group(lines, &mut group, "assistant", None, None);
+        for (call, folded) in shown {
+            let version = if call.version > 0 {
+                format!(" v{}", call.version)
+            } else {
+                String::new()
+            };
+            let indent = "  ".repeat(call.depth);
+            let branch = if call.depth > 0 { "└ " } else { "" };
+            let (mark, style) = match call.status.as_str() {
+                "running" => (
+                    if theme::redundant(app.color) {
+                        format!("running {}", app.spinner())
+                    } else {
+                        app.spinner().to_string()
+                    },
+                    bold_fg(app.color, Color::Yellow),
+                ),
+                "ok" => (
+                    ui::status_text(app.color, SemanticTone::Good, "✓"),
+                    fg(app.color, Color::Green),
+                ),
+                _ => (
+                    ui::status_text(app.color, SemanticTone::Bad, "✗"),
+                    fg(app.color, Color::Red),
+                ),
+            };
+            let elapsed = match call.elapsed_ms {
+                Some(ms) => format!("{:.1}s", ms as f64 / 1000.0),
+                None => format_live_elapsed(call.started.elapsed()),
+            };
+            let mut spans = vec![Span::styled(
+                format!(
+                    "  {indent}{branch}{mark} {}{} · {elapsed}{}  ",
+                    call.name,
+                    version,
+                    if folded > 0 {
+                        format!(" · +{folded} nested")
+                    } else {
+                        String::new()
+                    }
+                ),
+                style,
+            )];
+            if let Some((fraction, label)) =
+                call.progress.as_ref().filter(|_| call.status == "running")
+            {
+                spans.push(Span::styled(
+                    format!("{}  ", progress_text(*fraction, label)),
+                    fg(app.color, Color::Cyan),
+                ));
+            }
+            if let Some(secs) = call.stalled_secs {
+                spans.push(Span::styled(
+                    format!("stalled {secs}s · /cancel  "),
+                    bold_fg(app.color, Color::Red),
+                ));
+            }
+            spans.push(Span::styled(
+                ui::summarize_args(&call.arguments, 160),
+                bold_fg(app.color, Color::Yellow),
+            ));
+            lines.push(Line::from(spans));
+        }
+    }
+    if app.messages.is_empty() && !app.running() && app.run_banner.is_none() {
+        *lines = welcome_lines(app.color, height);
+        return;
+    }
+    if app.show_thinking && !app.thinking.is_empty() {
+        if group.is_some() {
+            lines.push(Line::raw(""));
+        }
+        let count = app.thinking.lines().count();
+        lines.push(Line::styled(
+            format!(
+                "▍Thinking · {count} line{}",
+                if count == 1 { "" } else { "s" }
+            ),
+            thinking_style(app.color),
+        ));
+        for row in thinking_rows(&app.thinking, width.saturating_sub(2), THINKING_ROWS) {
+            lines.push(Line::styled(format!("  {row}"), thinking_style(app.color)));
+        }
+        group = None;
+    }
+    if let Some(recap) = app.recap.as_ref().filter(|_| !app.running()) {
+        lines.extend(recap_lines(recap, app.recap_open, app.color));
+    }
+    if let Some((status, reason)) = app.run_banner.as_ref().filter(|_| !app.running()) {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            format!(
+                "  ⏸ {} {status}{}",
+                i18n::tr("The last Run was"),
+                if reason.is_empty() {
+                    String::new()
+                } else {
+                    format!(": {}", truncate_chars(reason, 200))
+                }
+            ),
+            bold_fg(app.color, Color::Yellow),
+        ));
+        lines.push(Line::styled(
+            format!(
+                "    {}",
+                i18n::tr("Enter (empty input) or /resume retries it · /abandon closes it")
+            ),
+            ui::dim(app.color),
+        ));
+    }
+    if !app.streaming.is_empty() || app.running() {
+        open_group(lines, &mut group, "assistant", None, None);
+        app.streaming_markdown(width)
+            .append_to(lines, &mut render.markdown_links);
+        if app.streaming.is_empty() {
+            lines.push(Line::styled(
+                format!("  {}", app.activity_text().unwrap_or_else(|| "…".into())),
+                bold_fg(app.color, Color::Yellow),
+            ));
+        }
+    }
+    if !app.plan.is_empty() {
+        lines.extend(plan_lines(
+            &app.plan,
+            app.plan_state.as_ref(),
+            app.running(),
+            width,
+            app.color,
+        ));
+    }
+    if let Some(step) = &app.step {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            format!(
+                "  ⏸ {} {} ({} of {})",
+                i18n::tr("Step mode · about to call"),
+                step.tool_name,
+                step.index + 1,
+                step.count
+            ),
+            bold_fg(app.color, Color::Magenta),
+        ));
+        for line in pretty_json(&step.arguments).lines().take(12) {
+            lines.push(Line::styled(
+                format!("    {}", run_file_safe_text(line)),
+                ui::dim(app.color),
+            ));
+        }
+        lines.push(Line::styled(
+            format!(
+                "    {}",
+                i18n::tr("Enter run it · e edit the arguments · s skip it · a run the rest · Esc stop the Run")
+            ),
+            ui::dim(app.color),
+        ));
+    }
+    if !app.queued.is_empty() {
+        lines.push(Line::raw(""));
+        lines.push(Line::styled(
+            format!(
+                "  ⏳ {} ({}) · /queue edit|rm|up|down N",
+                i18n::tr("Queued for after this Run"),
+                app.queued.len()
+            ),
+            ui::dim(app.color),
+        ));
+        for (i, queued) in app.queued.iter().enumerate() {
+            let editing = app.editing_queued.is_some_and(|edit| edit.id == queued.id);
+            let first = queued.content.lines().next().unwrap_or_default();
+            lines.push(Line::styled(
+                format!(
+                    "    {}. {}{}",
+                    i + 1,
+                    truncate_chars(first, width.saturating_sub(10).max(20)),
+                    if editing { "  (editing)" } else { "" }
+                ),
+                if editing {
+                    fg(app.color, Color::Magenta)
+                } else {
+                    ui::dim(app.color)
+                },
+            ));
+        }
+    }
+}
+
+fn wrapped_line_rows(lines: &[Line<'static>], width: u16) -> (Vec<usize>, usize) {
+    let mut starts = Vec::with_capacity(lines.len());
+    let mut rows = 0;
+    for line in lines {
+        starts.push(rows);
+        rows += if line.width() <= usize::from(width) {
+            1
+        } else {
+            Paragraph::new(line.clone())
+                .wrap(Wrap { trim: false })
+                .line_count(width)
+                .max(1)
+        };
+    }
+    (starts, rows)
+}
+
+fn line_global_row(
+    line: usize,
+    base_line_count: usize,
+    base_rows: usize,
+    base_starts: &[usize],
+    tail_starts: &[usize],
+) -> Option<usize> {
+    if line < base_line_count {
+        base_starts.get(line).copied()
+    } else {
+        tail_starts
+            .get(line - base_line_count)
+            .map(|row| base_rows + row)
+    }
+}
+
+fn visible_chat_lines(
+    base: &[Line<'static>],
+    base_starts: &[usize],
+    base_rows: usize,
+    tail: &[Line<'static>],
+    tail_starts: &[usize],
+    scroll_top: usize,
+    height: usize,
+) -> (Vec<Line<'static>>, usize) {
+    let end = scroll_top.saturating_add(height);
+    let mut visible = Vec::new();
+    let mut offset = 0;
+    if scroll_top < base_rows && !base.is_empty() {
+        let first = base_starts
+            .partition_point(|&row| row <= scroll_top)
+            .saturating_sub(1);
+        offset = scroll_top.saturating_sub(base_starts[first]);
+        for (line, &row) in base.iter().zip(base_starts).skip(first) {
+            if row >= end {
+                break;
+            }
+            visible.push(line.clone());
+        }
+    }
+    if end > base_rows && !tail.is_empty() {
+        let tail_top = scroll_top.saturating_sub(base_rows);
+        let tail_end = end.saturating_sub(base_rows);
+        let first = tail_starts
+            .partition_point(|&row| row <= tail_top)
+            .saturating_sub(1);
+        if visible.is_empty() {
+            offset = tail_top.saturating_sub(tail_starts[first]);
+        }
+        for (line, &row) in tail.iter().zip(tail_starts).skip(first) {
+            if row >= tail_end {
+                break;
+            }
+            visible.push(line.clone());
+        }
+    }
+    (visible, offset)
+}
+
+fn draw_chat_fast(
+    f: &mut Frame,
+    area: Rect,
+    app: &mut App,
+    width: u16,
+    height: usize,
+) -> Option<keys::ChatFocus> {
+    let mut index = app.chat_index.borrow_mut();
+    index.sync(app, usize::from(width));
+    let mut tail = ChatRender::default();
+    append_chat_tail(
+        app,
+        usize::from(width),
+        height,
+        &mut tail,
+        index.group.clone(),
+    );
+    let (tail_starts, tail_rows) = wrapped_line_rows(&tail.lines, width);
+    let now = chrono::Utc::now();
+    loop {
+        let base_rows = index.total_rows;
+        let base_line_count = index.render.lines.len();
+        let rows = base_rows.saturating_add(tail_rows);
+        let max_top = rows.saturating_sub(height);
+        let search_ready = app
+            .search_jump
+            .as_ref()
+            .is_some_and(|target| target.ready && app.is_current(&target.session));
+        let search_row = app
+            .search_jump
+            .as_ref()
+            .filter(|target| target.ready && app.is_current(&target.session))
+            .and_then(|target| {
+                let (line, _) = search_jump_line(
+                    &target.message,
+                    target.call.as_deref(),
+                    &index.message_indices,
+                    &index.layouts,
+                    &index.render.call_lines,
+                );
+                line.and_then(|line| {
+                    line_global_row(
+                        line,
+                        base_line_count,
+                        base_rows,
+                        &index.line_rows,
+                        &tail_starts,
+                    )
+                })
+            });
+        let focus_row = app
+            .scroll_to_focus
+            .then(|| {
+                index
+                    .render
+                    .focus_line
+                    .and_then(|line| index.line_rows.get(line).copied())
+            })
+            .flatten();
+        let reset_to_bottom = search_ready && search_row.is_none();
+        let current_top = if reset_to_bottom {
+            max_top
+        } else {
+            app.chat_scroll_top.unwrap_or(max_top)
+        };
+        let mut viewport_top = if reset_to_bottom {
+            max_top
+        } else {
+            current_top.min(max_top)
+        };
+        if let Some(row) = search_row.or(focus_row) {
+            if row < current_top || row >= current_top.saturating_add(height) {
+                viewport_top = row.saturating_sub(height / 3).min(max_top);
+            }
+        }
+
+        if let Some(dirty) = index.visible_attachment_change(app, viewport_top, height) {
+            let preserve_viewport = app
+                .chat_scroll_top
+                .is_some_and(|top| viewport_top == top.min(max_top))
+                .then_some(viewport_top);
+            if let Some(top) = index.render_from_preserving_scroll(
+                app,
+                usize::from(width),
+                dirty,
+                now,
+                preserve_viewport,
+            ) {
+                app.chat_scroll_top = Some(top);
+            }
+            continue;
+        }
+        let generation = index.generation;
+        let timestamp_scroll_adjustment =
+            index.refresh_visible_timestamps_at(app, viewport_top, height, usize::from(width), now);
+        if let Some(top) = app.chat_scroll_top.as_mut() {
+            if viewport_top == (*top).min(max_top) {
+                if timestamp_scroll_adjustment >= 0 {
+                    *top = top.saturating_add(timestamp_scroll_adjustment as usize);
+                } else {
+                    *top = top.saturating_sub(timestamp_scroll_adjustment.unsigned_abs());
+                }
+            }
+        }
+        if index.generation != generation {
+            continue;
+        }
+        break;
+    }
+    if app.user_rows_generation != index.generation {
+        app.user_rows.clear();
+        app.user_rows_generation = index.generation;
+    }
+    let user_row_count = app.user_rows.len();
+    let new_user_rows = index
+        .render
+        .user_lines
+        .iter()
+        .skip(user_row_count)
+        .filter_map(|&line| index.line_rows.get(line).copied());
+    app.user_rows.extend(new_user_rows);
+    let focus_line = index.render.focus_line;
+    let mut search_line = None;
+    let mut search_nearby = false;
+    if let Some(target) = app
+        .search_jump
+        .as_ref()
+        .filter(|target| target.ready && app.is_current(&target.session))
+    {
+        (search_line, search_nearby) = search_jump_line(
+            &target.message,
+            target.call.as_deref(),
+            &index.message_indices,
+            &index.layouts,
+            &index.render.call_lines,
+        );
+    }
+    let base_rows = index.total_rows;
+    let base_line_count = index.render.lines.len();
+    let rows = base_rows.saturating_add(tail_rows);
+
+    let focus = app
+        .call_focus
+        .as_deref()
+        .filter(|_| app.chat_focus_input_available())
+        .map(|id| {
+            if focus_line.is_none() || !app.chat_focus_actions_available() {
+                keys::ChatFocus::Unavailable
+            } else if id.starts_with("msg:") {
+                keys::ChatFocus::Message
+            } else {
+                keys::ChatFocus::Call
+            }
+        });
+    app.chat_view_height = height;
+    app.chat_line_count = rows;
+    let max_top = rows.saturating_sub(height);
+    let search_ready = app
+        .search_jump
+        .as_ref()
+        .is_some_and(|target| target.ready && app.is_current(&target.session));
+    let search_row = search_ready
+        .then(|| {
+            search_line.and_then(|line| {
+                line_global_row(
+                    line,
+                    base_line_count,
+                    base_rows,
+                    &index.line_rows,
+                    &tail_starts,
+                )
+            })
+        })
+        .flatten();
+    if search_ready {
+        app.search_jump = None;
+        if search_row.is_none() {
+            app.chat_scroll_top = None;
+            app.notes.push(
+                "Search hit could not be shown in this view; following the Session bottom.".into(),
+            );
+        } else if search_nearby {
+            app.notes.push(
+                "Search hit is grouped with other content; showing its nearest visible context."
+                    .into(),
+            );
+        }
+    }
+    let focus_row = focus_line
+        .filter(|_| std::mem::take(&mut app.scroll_to_focus))
+        .and_then(|line| index.line_rows.get(line).copied());
+    let mut target_row = search_row.or(focus_row);
+    if let Some(row) = target_row.take() {
+        let top = app.chat_scroll_top.unwrap_or(max_top);
+        if row < top || row >= top + height {
+            app.chat_scroll_top = Some(row.saturating_sub(height / 3).min(max_top));
+        }
+    }
+    let scroll_top = match app.chat_scroll_top {
+        Some(top) => top.min(max_top),
+        None => max_top,
+    };
+    if app.chat_scroll_top == Some(scroll_top) && scroll_top >= max_top {
+        app.chat_scroll_top = None;
+    }
+    match app.chat_scroll_top {
+        None => app.unseen_from = None,
+        Some(_) if app.unseen_from.is_none() => app.unseen_from = Some(rows),
+        Some(_) => {}
+    }
+    let unseen = app.unseen_from.map_or(0, |from| rows.saturating_sub(from));
+    let mut block = ui::panel(" Chat ", app.color, Color::DarkGray);
+    app.new_badge = None;
+    if unseen > 0 {
+        let label = format!(
+            " ↓ {unseen} new line{} · End ",
+            if unseen == 1 { "" } else { "s" }
+        );
+        let badge_width = Span::raw(label.as_str()).width() as u16;
+        let right = area.right().saturating_sub(2);
+        app.new_badge = Some((
+            area.bottom().saturating_sub(1),
+            right.saturating_sub(badge_width),
+            right,
+        ));
+        block = block.title_bottom(
+            Line::styled(
+                label,
+                bold_fg(app.color, Color::Black).bg(if app.color {
+                    Color::Yellow
+                } else {
+                    Color::Reset
+                }),
+            )
+            .right_aligned(),
+        );
+    }
+    if app.chat_scroll_top.is_some() {
+        block = block.title(
+            Line::styled(
+                {
+                    let here = app
+                        .user_rows
+                        .partition_point(|&row| row <= scroll_top + height / 3);
+                    let of = app.user_rows.len();
+                    let msg = if of > 0 {
+                        format!("message {}/{of} · ", here.max(1))
+                    } else {
+                        String::new()
+                    };
+                    let line = (scroll_top + height).min(rows);
+                    format!(
+                        " {msg}line {line}/{rows} · {}% · End to follow ",
+                        line * 100 / rows.max(1)
+                    )
+                },
+                bold_fg(app.color, Color::Yellow),
+            )
+            .right_aligned(),
+        );
+    }
+
+    let end = scroll_top.saturating_add(height);
+    let mut painted = Vec::new();
+    let mut append_painted = |links: &[markdown::Link], line_offset: usize| {
+        let first = links.partition_point(|link| {
+            line_global_row(
+                link.row + line_offset,
+                base_line_count,
+                base_rows,
+                &index.line_rows,
+                &tail_starts,
+            )
+            .is_some_and(|row| row < scroll_top)
+        });
+        for link in links.iter().skip(first) {
+            let Some(row) = line_global_row(
+                link.row + line_offset,
+                base_line_count,
+                base_rows,
+                &index.line_rows,
+                &tail_starts,
+            ) else {
+                continue;
+            };
+            if row >= end {
+                break;
+            }
+            let global_line = link.row + line_offset;
+            let line = if global_line < base_line_count {
+                &index.render.lines[global_line]
+            } else {
+                &tail.lines[global_line - base_line_count]
+            };
+            if line.width() <= usize::from(width) {
+                painted.push(links::Painted {
+                    y: area.y + 1 + (row - scroll_top) as u16,
+                    x0: area.x + 1 + link.columns.start as u16,
+                    x1: area.x + link.columns.end as u16,
+                    url: link.target.to_string(),
+                });
+            }
+        }
+    };
+    append_painted(&index.render.markdown_links, 0);
+    append_painted(&tail.markdown_links, base_line_count);
+    drop(append_painted);
+
+    let (visible, offset) = visible_chat_lines(
+        &index.render.lines,
+        &index.line_rows,
+        base_rows,
+        &tail.lines,
+        &tail_starts,
+        scroll_top,
+        height,
+    );
+    f.render_widget(
+        Paragraph::new(visible)
+            .wrap(Wrap { trim: false })
+            .block(block)
+            .scroll((offset.min(u16::MAX as usize) as u16, 0)),
+        area,
+    );
+
+    let first_call = index.render.call_lines.partition_point(|(line, _)| {
+        index
+            .line_rows
+            .get(*line)
+            .is_some_and(|row| *row < scroll_top)
+    });
+    let visible_calls: Vec<_> = index
+        .render
+        .call_lines
+        .iter()
+        .skip(first_call)
+        .take_while(|(line, _)| index.line_rows.get(*line).is_some_and(|row| *row < end))
+        .filter_map(|(line, id)| Some((index.line_rows.get(*line).copied()?, id.clone())))
+        .collect();
+    let first_image = index.render.image_lines.partition_point(|(line, _)| {
+        index
+            .line_rows
+            .get(*line)
+            .is_some_and(|row| *row < scroll_top)
+    });
+    let visible_images: Vec<_> = index
+        .render
+        .image_lines
+        .iter()
+        .skip(first_image)
+        .take_while(|(line, _)| index.line_rows.get(*line).is_some_and(|row| *row < end))
+        .filter_map(|(line, path)| {
+            let row = index.line_rows.get(*line).copied()?;
+            (row < end && row + images::ROWS as usize <= end).then(|| images::Placed {
+                x: area.x + 3,
+                y: area.y + 1 + (row - scroll_top) as u16,
+                cols: images::MAX_COLS.min(width.saturating_sub(4)),
+                path: path.clone(),
+            })
+        })
+        .collect();
+    drop(index);
+    app.chat_markdown_links = painted;
+    for (row, id) in visible_calls {
+        clickable(
+            app,
+            Rect::new(area.x + 1, area.y + 1 + (row - scroll_top) as u16, width, 1),
+            Click::Call(id),
+        );
+    }
+    app.image_placed = visible_images;
+    if max_top > 0 {
+        let mut state = ScrollbarState::new(max_top + 1).position(scroll_top);
+        f.render_stateful_widget(
+            Scrollbar::new(ScrollbarOrientation::VerticalRight)
+                .begin_symbol(None)
+                .end_symbol(None)
+                .track_symbol(Some("│"))
+                .thumb_style(fg(app.color, Color::Gray)),
+            area.inner(Margin {
+                vertical: 1,
+                horizontal: 0,
+            }),
+            &mut state,
+        );
+    }
+    focus
+}
+
+fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus> {
     app.chat_area = Some(area.inner(Margin {
         vertical: 1,
         horizontal: 1,
     }));
     let height = (area.height.saturating_sub(2) as usize).max(1);
     let width = area.width.saturating_sub(2);
+    #[cfg(test)]
+    let reference_renderer = app.reference_chat_render;
+    #[cfg(not(test))]
+    let reference_renderer = false;
+    if app.find.is_none() && !reference_renderer {
+        return draw_chat_fast(f, area, app, width, height);
+    }
+    #[cfg(test)]
+    let rendered = if reference_renderer {
+        chat_lines_uncached(app, width as usize, height)
+    } else {
+        chat_lines(app, width as usize, height)
+    };
+    #[cfg(not(test))]
+    let rendered = chat_lines(app, width as usize, height);
     let ChatRender {
         mut lines,
+        markdown_links,
         focus_line,
         search_line,
         search_nearby,
         user_lines,
         image_lines,
         call_lines,
-    } = chat_lines(app, width as usize, height);
+        timestamp_headers: _,
+    } = rendered;
+    let focus = app
+        .call_focus
+        .as_deref()
+        .filter(|_| app.chat_focus_input_available())
+        .map(|id| {
+            if focus_line.is_none() || !app.chat_focus_actions_available() {
+                // Focus may still receive Enter through the existing key
+                // path beneath a prompt. Suppress the generic send hint.
+                keys::ChatFocus::Unavailable
+            } else if id.starts_with("msg:") {
+                keys::ChatFocus::Message
+            } else {
+                keys::ChatFocus::Call
+            }
+        });
     // Find (Ctrl+F): highlight matches; the current one stands out.
     let mut match_lines = Vec::new();
     if let Some(find) = app.find.as_ref().filter(|f| !f.query.is_empty()) {
@@ -16311,6 +20681,9 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
     }
     let rows = row;
     app.user_rows = user_lines.iter().map(|&i| line_rows[i]).collect();
+    if app.find.is_some() {
+        app.user_rows_generation = app.chat_index.borrow().generation.wrapping_add(1);
+    }
     let image_rows: Vec<(usize, String)> = image_lines
         .into_iter()
         .map(|(i, p)| (line_rows[i], p))
@@ -16426,6 +20799,25 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
             .right_aligned(),
         );
     }
+    app.chat_markdown_links = markdown_links
+        .into_iter()
+        .filter_map(|link| {
+            let row = line_rows[link.row];
+            let visible =
+                row >= scroll_top && row - scroll_top < usize::from(area.height.saturating_sub(2));
+            // Markdown is already wrapped. On an exceptionally narrow pane
+            // Ratatui can still rewrap its minimum-layout lines.
+            if !visible || lines[link.row].width() > usize::from(width) {
+                return None;
+            }
+            Some(links::Painted {
+                y: area.y + 1 + (row - scroll_top) as u16,
+                x0: area.x + 1 + link.columns.start as u16,
+                x1: area.x + link.columns.end as u16,
+                url: link.target.to_string(),
+            })
+        })
+        .collect();
     // Only the lines on screen go to the paragraph: wrapping a long
     // transcript every frame is what made it slow.
     let first = line_rows
@@ -16491,11 +20883,18 @@ fn draw_chat(f: &mut Frame, area: Rect, app: &mut App) {
             &mut state,
         );
     }
+    focus
 }
 
 fn draw_sessions(f: &mut Frame, area: Rect, app: &App) {
+    use unicode_segmentation::UnicodeSegmentation;
+
     let now = chrono::Utc::now();
-    let name_w = (area.width as usize / 3).clamp(10, 40);
+    // Leave room for the border, highlight, three status markers and the
+    // metadata separator. In a narrow panel, give metadata at least half
+    // of the remaining content columns. A zero-width name cell is omitted.
+    let content_w = usize::from(area.width).saturating_sub(11);
+    let name_w = (content_w / 3).clamp(10, 40).min(content_w / 2);
     let rows = app.session_rows();
     let visible: Vec<_> = rows.iter().map(|row| row.index).collect();
     let archived = app.sessions.iter().filter(|s| s.archived).count();
@@ -16529,13 +20928,8 @@ fn draw_sessions(f: &mut Frame, area: Rect, app: &App) {
                 if !row.note.is_empty() {
                     meta.push_str(&format!(" · {}", row.note));
                 }
-                let name = format!(
-                    "{}{}{}",
-                    "  ".repeat(row.depth),
-                    if row.depth > 0 { "↳ " } else { "" },
-                    s.name
-                );
-                ListItem::new(Line::from(vec![
+                let name = session_ui::name_cell(&s.name, row.depth, name_w);
+                let mut spans = vec![
                     Span::styled(
                         if app.marked.contains(&s.id) {
                             "✓ "
@@ -16551,7 +20945,15 @@ fn draw_sessions(f: &mut Frame, area: Rect, app: &App) {
                         if s.pinned { "★ " } else { "  " },
                         fg(app.color, Color::Yellow),
                     ),
-                    Span::raw(ui::pad(&name, name_w.max(text::width(&name)))),
+                ];
+                if text::width(&name) == name_w {
+                    spans.push(Span::raw(name));
+                } else {
+                    // Span advances by whole-string width, even though
+                    // it draws each grapheme separately.
+                    spans.extend(name.graphemes(true).map(|g| Span::raw(g.to_owned())));
+                }
+                spans.extend([
                     Span::styled(format!(" {meta}"), ui::dim(app.color)),
                     Span::styled(
                         s.preview
@@ -16560,7 +20962,8 @@ fn draw_sessions(f: &mut Frame, area: Rect, app: &App) {
                             .unwrap_or_default(),
                         fg(app.color, Color::Gray),
                     ),
-                ]))
+                ]);
+                ListItem::new(Line::from(spans))
             })
             .collect()
     };
@@ -16607,19 +21010,22 @@ fn draw_sessions(f: &mut Frame, area: Rect, app: &App) {
         &mut state,
     );
     clickable_rows(app, area, 0, state.offset(), count, Click::Session);
-    app.record_list_capacity(
-        View::Sessions,
-        count.min(area.height.saturating_sub(2) as usize),
-    );
+    let rows = count.min(area.height.saturating_sub(2) as usize);
+    app.record_list_capacity(View::Sessions, rows);
+    app.record_list_wheel_region(View::Sessions, area, rows);
 }
 
 fn draw_settings(f: &mut Frame, area: Rect, app: &App) {
     let rows = app.settings_rows();
     let sel = app.settings_sel.min(rows.len().saturating_sub(1));
+    let panel = ui::panel(" Settings ", app.color, Color::Cyan);
+    let inner = panel.inner(area);
+    let focused = !app.list_wheel_blocked();
     let mut lines: Vec<Line> = Vec::new();
     let mut sel_line = 0;
     let mut sel_end = 0;
     let mut section = "";
+    let mut cursor = None;
     for (i, row) in rows.iter().enumerate() {
         if row.section != section {
             if !section.is_empty() {
@@ -16638,9 +21044,16 @@ fn draw_settings(f: &mut Frame, area: Rect, app: &App) {
         } else {
             ui::dim(app.color)
         };
+        let mut label = format!("{mark}{}", ui::pad(&row.label, 20));
         let value = match &app.settings_edit {
             Some((k, edit)) if *k == row.key => {
-                Span::styled(format!("{}▏", &**edit), bold_fg(app.color, Color::Yellow))
+                let width = usize::from(inner.width);
+                label.truncate(text::take_width(&label, width.saturating_sub(8)).len());
+                let label_width = text::width(&label);
+                let (visible, col) =
+                    editor_viewport::field(edit, width.saturating_sub(label_width), false, true);
+                cursor = Some((lines.len(), label_width + col));
+                Span::styled(visible, bold_fg(app.color, Color::Yellow))
             }
             _ if row.value.is_empty() && matches!(row.kind, settings::Kind::Choice(_)) => {
                 Span::styled("default", ui::dim(app.color))
@@ -16648,14 +21061,14 @@ fn draw_settings(f: &mut Frame, area: Rect, app: &App) {
             _ if row.value.is_empty() => Span::raw(""),
             _ => Span::raw(row.value.clone()),
         };
-        lines.push(Line::from(vec![
-            Span::styled(format!("{mark}{}", ui::pad(&row.label, 20)), label_style),
-            value,
-        ]));
+        lines.push(Line::from(vec![Span::styled(label, label_style), value]));
         if selected {
             let width = area.width.saturating_sub(6) as usize;
+            let confirmation = (row.key == "naming.auto_download" && app.settings_download_armed)
+                .then(|| "Type y to allow; Enter/Space cannot confirm.".to_string());
             for text in std::iter::once(format!("{} · ? full description", row.hint()))
                 .chain(row.help.clone())
+                .chain(confirmation)
             {
                 for line in wrap_rows(&text, width) {
                     lines.push(Line::styled(format!("    {line}"), ui::dim(app.color)));
@@ -16681,83 +21094,199 @@ fn draw_settings(f: &mut Frame, area: Rect, app: &App) {
         ));
     }
     // Keep the selection on screen.
-    let height = area.height.saturating_sub(2) as usize;
+    let height = usize::from(inner.height);
     let top = sel_end.saturating_sub(height).min(sel_line);
     f.render_widget(
-        Paragraph::new(lines.into_iter().skip(top).collect::<Vec<_>>()).block(ui::panel(
-            " Settings ",
-            app.color,
-            Color::Cyan,
-        )),
+        Paragraph::new(lines.into_iter().skip(top).take(height).collect::<Vec<_>>()).block(panel),
         area,
     );
     if let Some(form) = &app.settings_form {
-        draw_settings_form(f, form, app.color);
+        draw_settings_form(f, form, app.color, focused);
+    } else if let Some((row, col)) = cursor.filter(|(row, col)| {
+        focused && (top..top + height).contains(row) && *col < usize::from(inner.width)
+    }) {
+        f.set_cursor_position((inner.x + col as u16, inner.y + (row - top) as u16));
     }
 }
 
-fn draw_settings_form(f: &mut Frame, form: &settings::Form, color: bool) {
-    let mut lines = vec![Line::raw("")];
-    let width = f.area().width.saturating_sub(6).min(66).max(1) as usize;
-    for text in &form.review {
-        let chars: Vec<char> = text.chars().collect();
-        for part in chars.chunks(width) {
-            lines.push(Line::raw(part.iter().collect::<String>()));
+/// The normal word wrapper can overhang the last column with a wide
+/// grapheme. Split those rows before painting them inside the form border.
+fn settings_form_rows(line: Line<'_>, width: u16) -> Vec<Line<'static>> {
+    let columns = usize::from(width);
+    let mut rows = Vec::new();
+    for row in review_wrap::window(&line, width, 0, usize::MAX) {
+        if row.width() <= columns {
+            rows.push(row);
+            continue;
+        }
+        let mut chunk = Vec::new();
+        let mut used = 0;
+        // The wrapper emits one complete grapheme per span.
+        for span in row.spans {
+            let span_width = span.width();
+            if used + span_width > columns && !chunk.is_empty() {
+                rows.push(Line::from(std::mem::take(&mut chunk)));
+                used = 0;
+            }
+            used += span_width;
+            chunk.push(span);
+        }
+        if !chunk.is_empty() {
+            rows.push(Line::from(chunk));
         }
     }
+    rows
+}
+
+fn draw_settings_form(f: &mut Frame, form: &settings::Form, color: bool, focused: bool) {
+    use unicode_segmentation::UnicodeSegmentation;
+
+    let area = f.area();
+    if area.width == 0 || area.height == 0 {
+        form.viewport.set(Default::default());
+        return;
+    }
+    // In very narrow terminals use all columns so a two-column grapheme
+    // still fits. A one-column frame can only paint one-column graphemes.
+    let bordered = area.width >= 6 && area.height >= 3;
+    let border = if bordered { 2 } else { 0 };
+    let width = area.width.saturating_sub(border).min(72);
+    let inner_width = width - border;
+    let wrap = |line: Line<'_>| settings_form_rows(line, inner_width);
+    let mut body = vec![Line::raw("")];
+    for text in &form.review {
+        for line in text.split('\n') {
+            body.extend(wrap(Line::raw(line)));
+        }
+    }
+    let mut active_rows = None;
+    let mut cursor = None;
     for (i, field) in form.fields.iter().enumerate() {
         let active = i == form.idx;
-        let text = if field.masked {
-            "•".repeat(field.input.chars().count())
+        let mut text = if field.masked {
+            "•".repeat(field.input.graphemes(true).count())
         } else {
             field.input.to_string()
         };
-        lines.push(Line::from(vec![
-            Span::styled(
-                format!("{} {:<12}", if active { "›" } else { " " }, field.label),
-                if active {
-                    bold_fg(color, Color::Green)
-                } else {
-                    ui::dim(color)
-                },
-            ),
-            Span::raw(if active { format!("{text}▏") } else { text }),
-        ]));
         if active {
-            lines.push(Line::styled(
-                format!("               {}", field.hint),
-                ui::dim(color),
+            text.push('▏');
+        }
+        let start = body.len();
+        if active {
+            let (before, _) = field.input.split_at(field.input.cursor_byte());
+            let before = if field.masked {
+                "•".repeat(before.graphemes(true).count())
+            } else {
+                before.to_owned()
+            };
+            let prefix = format!("› {:<12}{before}", field.label);
+            let rows = wrap(Line::raw(prefix));
+            let last_width = rows.last().map_or(0, Line::width);
+            cursor = Some((
+                start
+                    + rows.len().saturating_sub(1)
+                    + usize::from(last_width == usize::from(inner_width)),
+                last_width % usize::from(inner_width),
             ));
         }
+        for (row, line) in text.split('\n').enumerate() {
+            if row == 0 {
+                body.extend(wrap(Line::from(vec![
+                    Span::styled(
+                        format!("{} {:<12}", if active { "›" } else { " " }, field.label),
+                        if active {
+                            bold_fg(color, Color::Green)
+                        } else {
+                            ui::dim(color)
+                        },
+                    ),
+                    Span::raw(line),
+                ])));
+            } else {
+                body.extend(wrap(Line::raw(line)));
+            }
+        }
+        if active {
+            active_rows = Some(start..body.len());
+            body.extend(wrap(Line::styled(
+                format!("               {}", field.hint),
+                ui::dim(color),
+            )));
+        }
     }
-    if let Some(e) = &form.error {
-        lines.push(Line::raw(""));
-        lines.push(Line::styled(
-            ui::status_text(color, SemanticTone::Bad, format!("  ✗ {e}")),
-            fg(color, Color::Red),
-        ));
+    if let Some(error) = &form.error {
+        body.push(Line::raw(""));
+        let title = ui::status_text(color, SemanticTone::Bad, format!("  ✗ {error}"));
+        for line in title.split('\n') {
+            body.extend(wrap(Line::styled(line, fg(color, Color::Red))));
+        }
     }
-    lines.push(Line::raw(""));
-    lines.push(Line::styled(
+
+    let capacity = usize::from(area.height - border);
+    let mut footer = wrap(Line::styled(
         "  Tab/↑↓ field · Enter next, then save · Esc cancel",
         ui::dim(color),
     ));
-    let area = f.area();
-    let w = 72.min(area.width.saturating_sub(2)).max(1);
-    let h = (lines.len() as u16 + 2).min(area.height);
-    let rect = Rect {
-        x: area.x + area.width.saturating_sub(w) / 2,
-        y: area.y + area.height.saturating_sub(h) / 3,
-        width: w,
-        height: h,
-    };
-    f.render_widget(Clear, rect);
-    f.render_widget(
-        Paragraph::new(lines)
-            .block(ui::panel(format!(" {} ", form.title), color, Color::Cyan))
-            .wrap(Wrap { trim: false }),
-        rect,
+    if footer.len() >= capacity {
+        // Leave room to follow the active field even at one terminal row.
+        // The full footer remains reachable by paging through the body.
+        body.push(Line::raw(""));
+        body.append(&mut footer);
+    } else if body.len() + footer.len() < capacity {
+        footer.insert(0, Line::raw(""));
+    } else {
+        let hint = wrap(Line::styled("  PgUp/PgDn scroll form", ui::dim(color)));
+        if footer.len() + hint.len() + 1 < capacity {
+            footer.extend(hint);
+        }
+    }
+
+    let mut viewport = form.viewport.get();
+    viewport.page = body.len().min(capacity - footer.len());
+    viewport.max_top = body.len() - viewport.page;
+    if !viewport.inspecting {
+        if let Some(active) = active_rows {
+            let first_with_end = active.end.saturating_sub(viewport.page);
+            // Keep the entire active field visible when it fits. Otherwise
+            // keep its trailing editing marker in view.
+            viewport.top = viewport
+                .top
+                .clamp(first_with_end, active.start.max(first_with_end));
+        }
+    }
+    viewport.top = viewport.top.min(viewport.max_top);
+    form.viewport.set(viewport);
+
+    let height = (viewport.page + footer.len()) as u16 + border;
+    let rect = Rect::new(
+        area.x + (area.width - width) / 2,
+        area.y + (area.height - height) / 3,
+        width,
+        height,
     );
+    f.render_widget(Clear, rect);
+    let inner = if bordered {
+        let panel = ui::panel(format!(" {} ", form.title), color, Color::Cyan);
+        let inner = panel.inner(rect);
+        f.render_widget(panel, rect);
+        inner
+    } else {
+        rect
+    };
+    let rows = body
+        .into_iter()
+        .skip(viewport.top)
+        .take(viewport.page)
+        .chain(footer)
+        .collect();
+    f.render_widget(review_wrap::Rows(rows), inner);
+    if let Some((row, col)) = cursor.filter(|(row, col)| {
+        focused
+            && (viewport.top..viewport.top + viewport.page).contains(row)
+            && *col < usize::from(inner.width)
+    }) {
+        f.set_cursor_position((inner.x + col as u16, inner.y + (row - viewport.top) as u16));
+    }
 }
 
 fn draw_search(f: &mut Frame, area: Rect, app: &App) {
@@ -16767,20 +21296,30 @@ fn draw_search(f: &mut Frame, area: Rect, app: &App) {
             .len()
             .min(area.height.saturating_sub(2) as usize),
     );
+    let context = app.search_context.as_ref();
     let items: Vec<ListItem> = if app.search_hits.is_empty() {
+        let budget = usize::from(area.width.saturating_sub(2));
         vec![ListItem::new(Line::styled(
-            "No hits. /search to try again.",
+            search_display::empty(context, budget),
             ui::dim(app.color),
         ))]
     } else {
+        let terms = search_display::Terms::new(context.map_or("", |context| &context.query));
         app.search_hits
             .iter()
             .map(|h| {
-                ListItem::new(Line::from(vec![
-                    Span::styled(h.session_name.clone(), bold_fg(app.color, Color::Cyan)),
-                    Span::styled(format!("  #{} {}  ", h.seq, h.role), ui::dim(app.color)),
-                    Span::raw(h.snippet.clone()),
-                ]))
+                let mut spans = vec![
+                    Span::styled(
+                        search_display::label(&h.session_name),
+                        bold_fg(app.color, Color::Cyan),
+                    ),
+                    Span::styled(
+                        format!("  #{} {}  ", h.seq, search_display::label(&h.role)),
+                        ui::dim(app.color),
+                    ),
+                ];
+                spans.extend(terms.snippet_spans(&h.snippet, Style::default()));
+                ListItem::new(Line::from(spans))
             })
             .collect()
     };
@@ -16791,7 +21330,11 @@ fn draw_search(f: &mut Frame, area: Rect, app: &App) {
     f.render_stateful_widget(
         List::new(items)
             .block(ui::panel(
-                format!(" Search ({} hits) ", app.search_hits.len()),
+                search_display::title(
+                    app.search_hits.len(),
+                    context,
+                    usize::from(area.width.saturating_sub(2)),
+                ),
                 app.color,
                 Color::Magenta,
             ))
@@ -16974,44 +21517,6 @@ fn tool_cells(t: &ToolInfo, color: bool) -> Vec<Cell<'static>> {
     ]
 }
 
-/// Success trend: the last 20 finished calls against the 20 before, when
-/// both have at least 5 (↑/↓ for a 10-point change or more).
-fn tool_trend(recent: &str) -> Option<char> {
-    let outcomes: Vec<bool> = recent.chars().map(|c| c == 's').collect();
-    let split = outcomes.len().saturating_sub(20);
-    let (before, now) = outcomes.split_at(split);
-    if before.len() < 5 || now.len() < 5 {
-        return None;
-    }
-    let rate = |w: &[bool]| w.iter().filter(|s| **s).count() as f64 / w.len() as f64;
-    match rate(now) - rate(before) {
-        d if d >= 0.1 => Some('↑'),
-        d if d <= -0.1 => Some('↓'),
-        _ => None,
-    }
-}
-
-/// The last 20 finished calls, one bar each (tall green success, short
-/// red failure), then the trend arrow.
-fn tool_spark(t: &ToolInfo, color: bool) -> Line<'static> {
-    let skip = t.recent.chars().count().saturating_sub(20);
-    let mut spans: Vec<Span> = t
-        .recent
-        .chars()
-        .skip(skip)
-        .map(|c| match c {
-            's' => Span::styled("▆", fg(color, Color::Green)),
-            _ => Span::styled("▂", bold_fg(color, Color::Red)),
-        })
-        .collect();
-    match tool_trend(&t.recent) {
-        Some('↑') => spans.push(Span::styled(" ↑", bold_fg(color, Color::Green))),
-        Some(_) => spans.push(Span::styled(" ↓", bold_fg(color, Color::Red))),
-        None => {}
-    }
-    Line::from(spans)
-}
-
 fn table_header(cols: &[&'static str], color: bool) -> Row<'static> {
     Row::new(cols.iter().map(|c| Cell::from(*c))).style(ui::dim(color).add_modifier(Modifier::BOLD))
 }
@@ -17063,6 +21568,7 @@ fn model_metrics_pager(stats: &[formless_protocol::ModelStatInfo], color: bool) 
         lines,
         top: 0,
         left: 0,
+        viewport: Default::default(),
         styled: Vec::new(),
     }
 }
@@ -17399,10 +21905,9 @@ fn proposal_status_style(color: bool, status: &str) -> Style {
 
 fn draw_proposals(f: &mut Frame, area: Rect, app: &App) {
     let visible = app.visible_proposals();
-    app.record_list_capacity(
-        View::Proposals,
-        visible.len().min(area.height.saturating_sub(3) as usize),
-    );
+    let rows = visible.len().min(area.height.saturating_sub(3) as usize);
+    app.record_list_capacity(View::Proposals, rows);
+    app.record_list_wheel_region(View::Proposals, area, rows);
     let mut title = app.proposal_filter.title(
         "Prompt proposals",
         visible.len(),
@@ -17542,6 +22047,12 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                             Span::raw(format!("  {}", d.tool.description)),
                         ]),
                         Line::from(versions),
+                        Line::from(vec![
+                            label("Last used"),
+                            Span::raw(d.tool.last_used_at.as_deref()
+                                .map(|ts| ui::relative_time(ts, now))
+                                .unwrap_or_else(|| "—".into())),
+                        ]),
                         Line::from(vec![
                             label("uses"),
                             Span::raw(dependency_text(&d.uses, &d.modules)),
@@ -17955,7 +22466,6 @@ fn draw_tools(f: &mut Frame, area: Rect, app: &App) {
                 let t = &app.tools[visible[*p]];
                 {
                     let mut cells = tool_cells(t, app.color);
-                    cells.push(Cell::from(tool_spark(t, app.color)));
                     cells.push(Cell::from(tool_status(t, app.color)));
                     cells.push(Cell::from(Span::styled(
                         if t.capabilities.is_empty() {
@@ -17977,21 +22487,12 @@ fn draw_tools(f: &mut Frame, area: Rect, app: &App) {
                     Constraint::Length(5),
                     Constraint::Length(7),
                     Constraint::Length(ui::rate_width(app.color)),
-                    Constraint::Length(22),
                     Constraint::Length(if theme::redundant(app.color) { 16 } else { 9 }),
                     Constraint::Min(10),
                 ],
             )
             .header(table_header(
-                &[
-                    "TOOL",
-                    "VER",
-                    "CALLS",
-                    "SUCCESS",
-                    "LAST 20 (▆ok ▂fail)",
-                    "STATUS",
-                    "CAPABILITIES",
-                ],
+                &["TOOL", "VER", "CALLS", "SUCCESS", "STATUS", "CAPABILITIES"],
                 app.color,
             ))
             .column_spacing(2)
@@ -18004,15 +22505,14 @@ fn draw_tools(f: &mut Frame, area: Rect, app: &App) {
         // Clicks select Tools; headers between them take rows too.
         let top = parts[0].y + 2;
         let height = parts[0].height.saturating_sub(3) as usize;
-        app.record_list_capacity(
-            View::Tools,
-            layout
-                .iter()
-                .skip(state.offset())
-                .take(height)
-                .filter(|row| row.is_ok())
-                .count(),
-        );
+        let rows = layout
+            .iter()
+            .skip(state.offset())
+            .take(height)
+            .filter(|row| row.is_ok())
+            .count();
+        app.record_list_capacity(View::Tools, rows);
+        app.record_list_wheel_region(View::Tools, parts[0], rows);
         for (k, r) in layout.iter().enumerate().skip(state.offset()).take(height) {
             if let Ok(p) = r {
                 clickable(
@@ -18065,6 +22565,8 @@ fn draw_approval(
     explain: bool,
     first_time: bool,
 ) {
+    use text::escape_approval_controls as approval_text;
+
     let mut lines = match &req.detail {
         // A non-Tool approval (e.g. the agent adding an MCP server).
         // Long payloads (an MCP call's `input:` JSON) are cut short here;
@@ -18075,7 +22577,7 @@ fn draw_approval(
                 .take(APPROVAL_DETAIL_LINES)
                 .map(|d| {
                     Line::styled(
-                        truncate_chars(d, APPROVAL_DETAIL_CHARS),
+                        approval_text(&truncate_chars(d, APPROVAL_DETAIL_CHARS)).into_owned(),
                         bold_fg(color, Color::Yellow),
                     )
                 })
@@ -18091,9 +22593,9 @@ fn draw_approval(
                 Span::raw("Tool "),
                 Span::styled(
                     if title.is_empty() {
-                        req.tool_name.clone()
+                        approval_text(&req.tool_name).into_owned()
                     } else {
-                        title.to_string()
+                        approval_text(title).into_owned()
                     },
                     bold_fg(color, Color::Yellow),
                 ),
@@ -18101,7 +22603,7 @@ fn draw_approval(
                     if title.is_empty() {
                         String::new()
                     } else {
-                        format!(" ({})", req.tool_name)
+                        format!(" ({})", approval_text(&req.tool_name))
                     },
                     fg(color, Color::DarkGray),
                 ),
@@ -18124,9 +22626,13 @@ fn draw_approval(
             Line::raw(format!(
                 "Tool {} v{} wants sensitive capabilities:",
                 if title.is_empty() {
-                    req.tool_name.clone()
+                    approval_text(&req.tool_name).into_owned()
                 } else {
-                    format!("{title} ({})", req.tool_name)
+                    format!(
+                        "{} ({})",
+                        approval_text(title),
+                        approval_text(&req.tool_name)
+                    )
                 },
                 req.version
             )),
@@ -18160,7 +22666,11 @@ fn draw_approval(
                 ui::dim(color)
             };
             head.push(Line::styled(
-                format!("  {state}  {n}. {}  {caps}", call.tool_name),
+                format!(
+                    "  {state}  {n}. {}  {}",
+                    approval_text(&call.tool_name),
+                    approval_text(&caps)
+                ),
                 style,
             ));
         }
@@ -18184,7 +22694,7 @@ fn draw_approval(
     if let Some(context) = &req.context {
         for warning in &context.scope_warnings {
             lines.push(Line::styled(
-                format!("⚠ {warning}"),
+                format!("⚠ {}", approval_text(warning)),
                 bold_fg(color, Color::Yellow),
             ));
         }
@@ -18196,9 +22706,9 @@ fn draw_approval(
             for source in context.sources.iter().take(3) {
                 lines.push(Line::raw(format!(
                     "  {} ({}): {}",
-                    source.tool,
-                    source.kind,
-                    truncate_chars(&source.origin, 100)
+                    approval_text(&source.tool),
+                    approval_text(&source.kind),
+                    approval_text(&truncate_chars(&source.origin, 100))
                 )));
             }
             if context.sources.len() > 3 {
@@ -18215,8 +22725,8 @@ fn draw_approval(
             for url in call.urls.iter().take(2) {
                 lines.push(Line::raw(format!(
                     "  {} {}",
-                    url.method.as_deref().unwrap_or("method unresolved"),
-                    url.url
+                    approval_text(url.method.as_deref().unwrap_or("method unresolved")),
+                    approval_text(&url.url)
                 )));
                 if let Some(bytes) = url.body_bytes {
                     lines.push(Line::raw(format!("  Supplied body: {bytes} bytes")));
@@ -18224,15 +22734,17 @@ fn draw_approval(
                 if let Some(body) = &url.body_preview {
                     lines.push(Line::raw(format!(
                         "  Body preview (redacted): {}",
-                        truncate_chars(body, 160)
+                        approval_text(&truncate_chars(body, 160))
                     )));
                 }
             }
             for path in call.paths.iter().take(2) {
-                lines.push(Line::raw(format!("  Path: {path}")));
+                lines.push(Line::raw(format!("  Path: {}", approval_text(path))));
             }
             if call.urls.is_empty() && call.paths.is_empty() {
-                lines.push(Line::raw(truncate_chars(&call.arguments.to_string(), 160)));
+                lines.push(Line::raw(
+                    approval_text(&truncate_chars(&call.arguments.to_string(), 160)).into_owned(),
+                ));
             }
             if call.truncated {
                 lines.push(Line::styled(
@@ -18247,9 +22759,10 @@ fn draw_approval(
         lines.push(Line::styled("  • (no capabilities)", ui::dim(color)));
     }
     for cap in &req.capabilities {
+        let shown = approval_text(cap);
         if req.already_allowed.contains(cap) {
             lines.push(Line::styled(
-                format!("  • {cap}  (already allowed)"),
+                format!("  • {shown}  (already allowed)"),
                 ui::dim(color),
             ));
             continue;
@@ -18257,17 +22770,21 @@ fn draw_approval(
         // Unusually broad grants stand out (§10.3).
         if let Some(why) = broad_capability(cap) {
             lines.push(Line::from(vec![
-                ui::status_span(color, SemanticTone::Warn, format!("  • {cap}")),
+                ui::status_span(color, SemanticTone::Warn, format!("  • {shown}")),
                 ui::status_span(color, SemanticTone::Warn, format!("  broad access: {why}")),
             ]));
         } else {
-            lines.push(Line::raw(format!("  • {cap}")));
+            lines.push(Line::raw(format!("  • {shown}")));
         }
         // Where a path lies: outside the working folder, or a secrets
         // folder, warns (§10.3).
         if let Some((warn, note)) = path_note(cap, cwd) {
             lines.push(Line::styled(
-                format!("      {}{note}", if warn { "⚠ " } else { "" }),
+                format!(
+                    "      {}{}",
+                    if warn { "⚠ " } else { "" },
+                    approval_text(&note)
+                ),
                 if warn {
                     fg(color, Color::Red)
                 } else {
@@ -18307,6 +22824,7 @@ fn draw_approval(
             )];
             for (i, c) in o.choices.iter().enumerate() {
                 let label = scope_label(c);
+                let label = approval_text(&label);
                 spans.push(if i == *pick {
                     Span::styled(format!("[{label}]"), bold_fg(color, Color::Cyan))
                 } else {
@@ -18328,7 +22846,7 @@ fn draw_approval(
         }
         if explain {
             lines.push(Line::styled(
-                format!("      {}", ui::explain_capability(cap)),
+                format!("      {}", approval_text(&ui::explain_capability(cap))),
                 ui::dim(color),
             ));
         }
@@ -18341,7 +22859,7 @@ fn draw_approval(
         lines.push(Line::styled("Code (first lines):", ui::dim(color)));
         for l in code.lines().take(15) {
             lines.push(Line::styled(
-                format!("  {}", truncate_chars(l, 100)),
+                format!("  {}", approval_text(&truncate_chars(l, 100))),
                 ui::dim(color),
             ));
         }
@@ -18358,10 +22876,10 @@ fn draw_approval(
     // The first approval ever: what this is and how to undo it (#394).
     if first_time && !promotion {
         for l in [
-            "First approval? Tools run in a sandbox with no access at all; each capability above",
-            "(files, network, programs…) is something this Tool asks to use. y lets it keep using",
-            "them, o allows just this call, s for this Session, n says no. Change your mind any",
-            "time: /approvals lists what you allowed, /revoke takes it back.",
+            tr("First approval? Tools run in a sandbox with no access at all; each capability above"),
+            tr("(files, network, programs…) is something this Tool asks to use. y lets it keep using"),
+            tr("them, o allows just this call, s for this Session, n says no. Change your mind any"),
+            tr("time: /approvals lists what you allowed, /revoke takes it back."),
         ] {
             lines.push(Line::styled(l.to_string(), fg(color, Color::Cyan)));
         }
@@ -18377,7 +22895,7 @@ fn draw_approval(
         Span::raw(if promotion {
             " approve    "
         } else {
-            " always    "
+            tr(" always    ")
         }),
     ];
     if !promotion {
@@ -18385,12 +22903,12 @@ fn draw_approval(
             " o ",
             bold_fg(color, Color::Yellow).add_modifier(Modifier::REVERSED),
         ));
-        keys.push(Span::raw(" once    "));
+        keys.push(Span::raw(tr(" once    ")));
         keys.push(Span::styled(
             " s ",
             bold_fg(color, Color::Yellow).add_modifier(Modifier::REVERSED),
         ));
-        keys.push(Span::raw(" this Session    "));
+        keys.push(Span::raw(tr(" this Session    ")));
         keys.push(Span::styled(
             " 1 ",
             bold_fg(color, Color::Yellow).add_modifier(Modifier::REVERSED),
@@ -18402,7 +22920,7 @@ fn draw_approval(
             " n ",
             bold_fg(color, Color::Red).add_modifier(Modifier::REVERSED),
         ),
-        Span::raw(" deny  "),
+        Span::raw(tr(" deny  ")),
     ]);
     if !promotion {
         keys.extend([
@@ -18461,7 +22979,7 @@ fn draw_approval(
             signals.push(Line::styled(
                 format!(
                     "This Run read external content: {}{} (i sources)",
-                    truncate_chars(&source.tool, 40),
+                    approval_text(&truncate_chars(&source.tool, 40)),
                     if context.sources.len() > 1 {
                         format!(" +{}", context.sources.len() - 1)
                     } else {
@@ -18477,8 +22995,7 @@ fn draw_approval(
         lines.splice(0..0, signals);
     }
     let area = f.area();
-    // Names, paths and summaries come from Tools and models: their bidi
-    // controls are shown, never obeyed (#791).
+    // Prose still shows bidi controls while preserving natural script shaping.
     let lines: Vec<Line<'static>> = lines.into_iter().map(text::escape_bidi_line).collect();
     let content_w = lines
         .iter()
@@ -18648,7 +23165,7 @@ fn draw_editor(f: &mut Frame, ed: &EditorState, app: &App) {
     for (i, row) in text.split('\n').enumerate() {
         if i >= scroll_y && i < scroll_y + height {
             draft_row_hits(
-                app,
+                &mut app.draft_hits.borrow_mut(),
                 row,
                 byte,
                 Rect::new(
@@ -18837,7 +23354,7 @@ fn draw_editor_review(
     );
 }
 
-fn draw_panes(f: &mut Frame, area: Rect, app: &mut App) {
+fn draw_panes(f: &mut Frame, area: Rect, app: &mut App) -> Option<keys::ChatFocus> {
     // Side panes at their set widths (0 hides one; zero-size areas draw
     // nothing); the chat takes the rest.
     let (l, r) = app.pane_widths;
@@ -18918,7 +23435,7 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App) {
             left[1],
         );
     }
-    draw_chat(f, cols[1], app);
+    let focus = draw_chat(f, cols[1], app);
     let right = Layout::vertical([Constraint::Length(5), Constraint::Min(3)]).split(cols[2]);
     let total: i64 = app.tools.iter().map(|t| t.invocations).sum();
     let attention = app.tools.iter().filter(|t| t.needs_attention).count();
@@ -19000,17 +23517,27 @@ fn draw_panes(f: &mut Frame, area: Rect, app: &mut App) {
             .scroll((offset.min(u16::MAX as usize) as u16, 0)),
         inner,
     );
+    focus
 }
 
 mod wizard_layout;
 
+fn local_model_count(count: usize) -> String {
+    let count_value = count.to_string();
+    if count == 1 {
+        tr_format("{} model", &[&count_value])
+    } else {
+        tr_format("{} models", &[&count_value])
+    }
+}
+
 fn draw_wizard(f: &mut Frame, w: &Wizard, color: bool) {
     let (step_no, step_name) = match w.step {
-        WizardStep::PickPreset | WizardStep::BaseUrl => (1, "Provider"),
-        WizardStep::ApiKey | WizardStep::FetchModels => (2, "API key"),
-        WizardStep::PickModel => (3, "Model"),
-        WizardStep::PickEffort => (4, "Reasoning effort"),
-        WizardStep::Probing | WizardStep::Failed => (5, "Tool-calling check"),
+        WizardStep::PickPreset | WizardStep::BaseUrl => (1, tr("Provider")),
+        WizardStep::ApiKey | WizardStep::FetchModels => (2, tr("API key")),
+        WizardStep::PickModel => (3, tr("Model")),
+        WizardStep::PickEffort => (4, tr("Reasoning effort")),
+        WizardStep::Probing | WizardStep::Failed => (5, tr("Tool-calling check")),
     };
     let status_style = if w.step == WizardStep::Failed {
         bold_fg(color, Color::Red)
@@ -19031,7 +23558,7 @@ fn draw_wizard(f: &mut Frame, w: &Wizard, color: bool) {
         Line::from(vec![
             Span::styled(progress, fg(color, Color::Cyan)),
             Span::styled(
-                format!("   step {step_no} of 5 · {step_name}"),
+                tr_format("   step {} of 5 · {}", &[&step_no.to_string(), step_name]),
                 ui::dim(color),
             ),
         ]),
@@ -19056,7 +23583,7 @@ fn draw_wizard(f: &mut Frame, w: &Wizard, color: bool) {
         if budget > 0 {
             let mut rows = wizard_layout::hint_rows(hint, width);
             if rows.len() > budget {
-                let more = wizard_layout::hint_rows("More: formless profiles list", width);
+                let more = wizard_layout::hint_rows(tr("More: formless profiles list"), width);
                 rows.truncate(budget.saturating_sub(more.len()));
                 rows.extend(more.into_iter().take(budget));
             }
@@ -19103,33 +23630,29 @@ fn draw_wizard(f: &mut Frame, w: &Wizard, color: bool) {
                 .enumerate()
                 .map(|(i, p)| {
                     let env = formless_core::presets::env_key(p)
-                        .map(|(var, _)| format!("  (${var} found)"))
+                        .map(|(var, _)| tr_format("  (${} found)", &[var]))
                         .unwrap_or_default();
                     let found = w
                         .local_offer_for(p.id)
                         .map(|offer| {
-                            format!(
-                                "  (found: {} model{})",
-                                offer.models,
-                                if offer.models == 1 { "" } else { "s" }
-                            )
+                            tr_format("  (found: {})", &[&local_model_count(offer.models)])
                         })
                         .unwrap_or_default();
                     format!("{}. {}{env}{found}", i + 1, p.name)
                 })
                 .collect();
-            rows.push(format!("{}. Custom URL…", rows.len() + 1));
+            rows.push(format!("{}. {}", rows.len() + 1, tr("Custom URL…")));
             text.extend(pick(rows, w.preset_idx));
         }
-        WizardStep::BaseUrl => text.push(field("Base URL", format!("{}▏", w.base_url))),
+        WizardStep::BaseUrl => text.push(field(tr("Base URL"), format!("{}▏", w.base_url))),
         WizardStep::ApiKey | WizardStep::FetchModels => {
-            text.push(field("Base URL", w.base_url.clone()));
-            text.push(field("API key", format!("{}▏", w.shown_key())));
+            text.push(field(tr("Base URL"), w.base_url.clone()));
+            text.push(field(tr("API key"), format!("{}▏", w.shown_key())));
             text.push(Line::styled(
                 if w.reveal_key {
-                    "          Ctrl+R hide · paste works"
+                    tr("          Ctrl+R hide · paste works")
                 } else {
-                    "          Ctrl+R show · paste works"
+                    tr("          Ctrl+R show · paste works")
                 },
                 ui::dim(color),
             ));
@@ -19138,26 +23661,26 @@ fn draw_wizard(f: &mut Frame, w: &Wizard, color: bool) {
             text.extend(picker_lines(&w.picker, max_items, color));
         }
         WizardStep::PickEffort => {
-            text.push(field("Model", w.model()));
+            text.push(field(tr("Model"), w.model()));
             text.push(Line::raw(""));
             text.extend(pick(
                 EFFORTS
                     .iter()
-                    .map(|e| e.unwrap_or("default (provider)").to_string())
+                    .map(|e| e.unwrap_or(tr("default (provider)")).to_string())
                     .collect(),
                 w.effort_idx,
             ));
         }
         WizardStep::Probing | WizardStep::Failed => {
-            text.push(field("Model", w.model()));
+            text.push(field(tr("Model"), w.model()));
         }
     }
     text.push(Line::raw(""));
     let footer = Line::styled(
         if w.can_cancel {
-            "Enter continue · Esc back (at Provider: cancel) · Ctrl+C quit"
+            tr("Enter continue · Esc back (at Provider: cancel) · Ctrl+C quit")
         } else {
-            "Enter continue · Esc back · Ctrl+C quit"
+            tr("Enter continue · Esc back · Ctrl+C quit")
         },
         ui::dim(color),
     );
@@ -19165,12 +23688,16 @@ fn draw_wizard(f: &mut Frame, w: &Wizard, color: bool) {
         f,
         text,
         footer,
-        format!(" ◇ Formless setup · profile: {} ", w.profile),
+        tr_format(" ◇ Formless setup · profile: {} ", &[&w.profile]),
         color,
     );
 }
 
-pub use theme::{colorblind_rgb, tone_marker, SemanticTone};
+pub use theme::{
+    colorblind_rgb, colorblind_rgb_on_background, terminal_has_light_background, tone_marker,
+    SemanticTone,
+};
+pub use ui::{local_timestamp, local_timestamp_seconds};
 
 /// Canonical reserved slash roots, shared by template discovery and the CLI.
 /// Subcommands reserve their leading root rather than a separate namespace.
@@ -19197,10 +23724,12 @@ pub fn run(paths: Paths) -> Result<()> {
 /// [`run`], opening `start` ("last", "new" or "picker") instead of
 /// `tui.on_start` (SPEC §10.1): `formless --continue` / `--new`.
 pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
+    let _console = console_encoding::ConsoleEncoding::enable();
     // Screen readers get the line-oriented mode (SPEC §10.5).
     if Config::load(&paths).is_ok_and(|c| c.tui.screen_reader) {
         return plain::run(paths);
     }
+    let _ = Config::persist_naming_download_migration(&paths);
     let mut app = App::new(paths)?;
     if let Some(s) = start {
         app.on_start = s.to_string();
@@ -19214,7 +23743,7 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
         && std::env::var_os("COLORFGBG").is_none()
     {
         if let Some(bg) = theme::query_background(Duration::from_millis(150)) {
-            theme::set_kind(theme::kind_for_background(bg));
+            theme::set_background(theme::kind_for_background(bg));
         }
     }
     let mut out = stdout();
@@ -19239,11 +23768,15 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
         while !app.should_quit {
             painted_links.recover_terminal(&mut stdout())?;
             app.tick = app.tick.wrapping_add(1);
+            app.expire_retry_activity_at(Instant::now());
             app.drain_daemon();
             app.user_commands_tick();
             app.forecast_tick();
             app.try_reconnect();
             app.wizard_poll();
+            if let Err(error) = app.clipboard_write.poll() {
+                app.notes.push(format!("system clipboard: {error}"));
+            }
             // SettingsChanged may have arrived through any connected client.
             let _ = motion_cursor.sync(&mut stdout(), app.animations);
             if std::mem::take(&mut app.force_redraw) {
@@ -19279,7 +23812,14 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
                         .clone()
                 };
                 app.chat_area
-                    .map(|a| links::scan(frame.buffer, a, &mut resolve))
+                    .map(|a| {
+                        links::scan_with_layout_links(
+                            frame.buffer,
+                            a,
+                            &app.chat_markdown_links,
+                            &mut resolve,
+                        )
+                    })
                     .unwrap_or_default()
             } else {
                 Vec::new()
@@ -19288,19 +23828,7 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
                 .update(&mut stdout(), frame.buffer, found)
                 .is_ok();
             // Defer new thumbnails when a link repaint will retry on their cells.
-            if let Some(proto) = app.image_proto.filter(|_| links_ready) {
-                if app.image_placed != app.painted_images {
-                    if app.painted_images.is_empty() {
-                        let _ = images::paint(&mut stdout(), proto, &app.image_placed);
-                        app.painted_images = app.image_placed.clone();
-                    } else {
-                        // Old thumbnails stay on screen until cleared:
-                        // redraw from scratch, then paint the new ones.
-                        app.painted_images.clear();
-                        app.force_redraw = true;
-                    }
-                }
-            }
+            paint_inline_images(&mut app, &mut stdout(), links_ready);
             // Handle everything queued before the next draw, so a burst of
             // scroll events costs one frame, not one frame each.
             let mut wait = Duration::from_millis(50);
@@ -19312,7 +23840,7 @@ pub fn run_with(paths: Paths, start: Option<&str>) -> Result<()> {
                     CtEvent::Paste(text) => app.paste(&text),
                     CtEvent::FocusGained => app.focused = true,
                     CtEvent::FocusLost => app.focused = false,
-                    CtEvent::Resize(_, _) => app.invalidate_rollback_viewport(),
+                    CtEvent::Resize(_, _) => app.resized(),
                 }
                 wait = Duration::ZERO;
                 if started.elapsed() > Duration::from_millis(100) {
@@ -19420,6 +23948,610 @@ mod credential_env;
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mcp_import_parser_rejects_unknown_flags_and_preserves_known_flags() {
+        let error = parse_mcp_import_pick("docs --replcae").unwrap_err();
+        assert!(error.contains("--replcae"));
+
+        let pick =
+            parse_mcp_import_pick("docs --copy-secrets --allow-unresolved --replace").unwrap();
+        assert_eq!(pick.name, "docs");
+        assert!(pick.copy_secrets);
+        assert!(pick.allow_unresolved);
+        assert!(pick.replace);
+    }
+
+    #[test]
+    fn mcp_tool_listing_reports_prefix_search_and_delayed_savings() {
+        assert_eq!(
+            mcp_tool_access_label(&serde_json::json!({
+                "enabled": true,
+                "listed_in_new_session_prefix": true,
+                "reachable_via_find_tools": true,
+            })),
+            "fresh Session"
+        );
+        assert_eq!(
+            mcp_tool_access_label(&serde_json::json!({
+                "enabled": true,
+                "listed_in_new_session_prefix": false,
+                "reachable_via_find_tools": true,
+            })),
+            "find_tools"
+        );
+        assert_eq!(
+            mcp_tool_access_label(&serde_json::json!({"enabled": true})),
+            "unknown"
+        );
+        assert_eq!(
+            mcp_tool_cost_summary(
+                &serde_json::json!({
+                    "enabled_tokens": 21,
+                    "find_tools_tokens": 34,
+                    "tools": [{
+                        "enabled": true,
+                        "listed_in_new_session_prefix": true,
+                        "reachable_via_find_tools": true
+                    }],
+                }),
+                "docs"
+            ),
+            "Fresh Session MCP prefix: ~21 tokens; ~34 tokens are reachable via find_tools but not listed in that prefix. Costs use the stored registry definition when available; otherwise the live definition. /mcp tool docs TOOL on|off"
+        );
+        assert_eq!(
+            mcp_tool_cost_summary(&serde_json::json!({"enabled_tokens": 21}), "docs"),
+            "MCP prefix and find_tools token totals: not reported by this daemon. Cost source: not reported by this daemon. /mcp tool docs TOOL on|off"
+        );
+        assert_eq!(
+            mcp_tool_cost_summary(
+                &serde_json::json!({
+                    "enabled_tokens": 21,
+                    "find_tools_tokens": 34,
+                    "tools": [{"enabled": true}],
+                }),
+                "docs"
+            ),
+            "MCP prefix and find_tools token totals: not reported by this daemon. Cost source: not reported by this daemon. /mcp tool docs TOOL on|off"
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({
+                "sync_pending": false,
+                "affected_sessions": [{"id":"s1", "name":"Draft", "tokens":55}],
+            })),
+            ["Session 'Draft' (s1) retains ~55 tokens of this Tool's pinned definition until its next compaction. New Sessions reflect the availability change now; replacement filler may offset the prefix change."]
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({"enabled": false})),
+            ["MCP sync and affected-Session status not reported by this daemon."]
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({
+                "sync_pending": false,
+                "affected_sessions": []
+            })),
+            ["No active Session has this Tool pinned; new Sessions reflect the availability change now."]
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({
+                "sync_pending": true,
+                "affected_sessions": []
+            })),
+            ["No active Session has this Tool pinned; availability changes for new Sessions after a successful MCP server sync."]
+        );
+    }
+
+    mod render_snapshots {
+        include!("render_snapshots.rs");
+    }
+
+    #[test]
+    fn memory_activity_note_escapes_controls_in_stored_fields() {
+        let memory = serde_json::from_value(serde_json::json!({
+            "id":"fixture", "scope":"project:test\u{202e}", "text":"note\r\n\u{1b}\u{9b}",
+            "author":"agent\u{9b}", "session_id":null, "enabled":false, "created_at":"", "updated_at":"",
+        })).unwrap();
+        let note = memory_activity_note(&memory);
+        assert_eq!(
+            note,
+            "memory fixture [project:test\\u{202e}, off] note\\r\\n\\u{1b}\\u{9b} · agent\\u{9b}"
+        );
+    }
+
+    fn memory_fixture(id: &str, text: &str) -> serde_json::Value {
+        serde_json::json!({
+            "id": id,
+            "text": text,
+            "scope": "global",
+            "author": "user",
+            "session_id": null,
+            "enabled": true,
+            "created_at": "",
+            "updated_at": "",
+            "last_used": null,
+        })
+    }
+
+    fn list_memories_request(sent: &std::sync::mpsc::Receiver<String>) -> RequestEnvelope {
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(request.request, Request::ListMemories));
+        request
+    }
+
+    fn respond_with_memories(
+        app: &mut App,
+        reply: &std::sync::mpsc::Sender<ServerMessage>,
+        request: &RequestEnvelope,
+        memories: Vec<serde_json::Value>,
+    ) {
+        reply
+            .send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                result: Some(serde_json::Value::Array(memories)),
+                error: None,
+            })
+            .unwrap();
+        app.drain_daemon();
+    }
+
+    fn reply_with_memories(
+        app: &mut App,
+        sent: &std::sync::mpsc::Receiver<String>,
+        reply: &std::sync::mpsc::Sender<ServerMessage>,
+        memories: Vec<serde_json::Value>,
+    ) -> RequestEnvelope {
+        let request = list_memories_request(sent);
+        respond_with_memories(app, reply, &request, memories);
+        request
+    }
+
+    #[test]
+    fn forget_confirmation_deletes_only_the_originally_listed_ids() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        let listed_memory = memory_fixture("listed", "marker note");
+        app.slash("forget marker");
+        reply_with_memories(&mut app, &sent, &reply, vec![listed_memory.clone()]);
+        let current_memories = [
+            listed_memory,
+            memory_fixture("added-after-listing", "marker note added after listing"),
+        ];
+
+        app.slash("forget marker");
+        let deletion: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let Request::DeleteMemory { id } = deletion.request else {
+            panic!("expected deletion of the originally listed memory");
+        };
+        assert_eq!(id, "listed");
+        assert_eq!(
+            current_memories
+                .iter()
+                .map(|memory| memory["id"].as_str().unwrap())
+                .collect::<Vec<_>>(),
+            vec!["listed", "added-after-listing"]
+        );
+        assert!(
+            sent.try_recv().is_err(),
+            "confirmation must not re-list memories"
+        );
+    }
+
+    #[test]
+    fn leading_space_forget_command_confirms_through_submitted_input() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        reply_with_memories(
+            &mut app,
+            &sent,
+            &reply,
+            vec![memory_fixture("listed", "marker note")],
+        );
+        app.input.set(" /forget marker");
+        app.submit_chat(false);
+
+        let deletion: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(deletion.request, Request::DeleteMemory { id } if id == "listed"));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn typed_forget_confirmation_bypasses_run_forecast() {
+        let mut app = test_app();
+        let mut config = Config::default();
+        config.limits.forecast_confirm_usd = Some(0.0);
+        config.save(&app.paths).unwrap();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let memories = (0..6)
+            .map(|index| memory_fixture(&format!("memory-{index}"), "marker note"))
+            .collect();
+
+        app.slash("forget marker");
+        reply_with_memories(&mut app, &sent, &reply, memories);
+        app.slash("forget marker");
+        assert!(matches!(
+            app.bulk.as_ref(),
+            Some((BulkAction::Forget { .. }, _))
+        ));
+
+        app.input.set("delete");
+        app.submit_chat(false);
+
+        let mut deleted = Vec::new();
+        while let Ok(message) = sent.try_recv() {
+            let request: RequestEnvelope = serde_json::from_str(&message).unwrap();
+            assert!(
+                !matches!(&request.request, Request::ForecastRun { .. }),
+                "bulk memory confirmation must not request a Run forecast"
+            );
+            if let Request::DeleteMemory { id } = request.request {
+                deleted.push(id);
+            }
+        }
+        assert_eq!(
+            deleted,
+            (0..6)
+                .map(|index| format!("memory-{index}"))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn an_intervening_command_expires_the_forget_arm() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        reply_with_memories(
+            &mut app,
+            &sent,
+            &reply,
+            vec![memory_fixture("listed", "marker note")],
+        );
+        app.slash("thinking");
+        app.slash("forget marker");
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(request.request, Request::ListMemories));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_late_forget_reply_after_an_intervening_command_is_ignored() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        let request = list_memories_request(&sent);
+        app.slash("thinking");
+        respond_with_memories(
+            &mut app,
+            &reply,
+            &request,
+            vec![memory_fixture("listed", "marker note")],
+        );
+
+        assert!(app.forget_arm.is_none());
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn submitting_chat_cancels_an_armed_forget_confirmation() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        reply_with_memories(
+            &mut app,
+            &sent,
+            &reply,
+            vec![memory_fixture("listed", "marker note")],
+        );
+        app.input.set("ordinary chat message");
+        app.submit_chat(false);
+
+        assert!(app.forget_arm.is_none());
+    }
+
+    #[test]
+    fn a_late_forget_reply_after_chat_submission_is_ignored() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        let request = list_memories_request(&sent);
+        app.input.set("ordinary chat message");
+        app.submit_chat(false);
+        respond_with_memories(
+            &mut app,
+            &reply,
+            &request,
+            vec![memory_fixture("listed", "marker note")],
+        );
+
+        assert!(app.forget_arm.is_none());
+        let submitted: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            submitted.request,
+            Request::SendMessage { content, .. } if content == "ordinary chat message"
+        ));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn an_expired_forget_arm_does_not_delete() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        reply_with_memories(
+            &mut app,
+            &sent,
+            &reply,
+            vec![memory_fixture("listed", "marker note")],
+        );
+        app.forget_arm.as_mut().unwrap().expires_at = Instant::now() - Duration::from_secs(1);
+        app.slash("forget marker");
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(request.request, Request::ListMemories));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn switching_sessions_expires_the_forget_arm() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        reply_with_memories(
+            &mut app,
+            &sent,
+            &reply,
+            vec![memory_fixture("listed", "marker note")],
+        );
+        app.switch_session("s2".into());
+        while sent.try_recv().is_ok() {}
+        app.slash("forget marker");
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(request.request, Request::ListMemories));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn a_late_forget_reply_after_a_session_switch_is_ignored() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+
+        app.slash("forget marker");
+        let request = list_memories_request(&sent);
+        app.switch_session("s2".into());
+        respond_with_memories(
+            &mut app,
+            &reply,
+            &request,
+            vec![memory_fixture("listed", "marker note")],
+        );
+
+        assert_eq!(app.current.as_deref(), Some("s2"));
+        assert!(app.forget_arm.is_none());
+    }
+
+    #[test]
+    fn switching_sessions_cancels_typed_forget_confirmation() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let memories = (0..6)
+            .map(|index| memory_fixture(&format!("memory-{index}"), "marker note"))
+            .collect();
+
+        app.slash("forget marker");
+        reply_with_memories(&mut app, &sent, &reply, memories);
+        app.slash("forget marker");
+        assert!(matches!(
+            app.bulk.as_ref(),
+            Some((BulkAction::Forget { .. }, _))
+        ));
+
+        app.switch_session("s2".into());
+
+        assert!(app.bulk.is_none());
+    }
+
+    #[test]
+    fn forgetting_more_than_five_memories_requires_typed_confirmation() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let memories = (0..6)
+            .map(|index| memory_fixture(&format!("memory-{index}"), "marker note"))
+            .collect();
+
+        app.slash("forget marker");
+        reply_with_memories(&mut app, &sent, &reply, memories);
+        app.slash("forget marker");
+
+        let Some((BulkAction::Forget { .. }, ids)) = app.bulk.as_ref() else {
+            panic!("larger deletions must use the typed-confirmation path");
+        };
+        assert_eq!(ids.len(), 6);
+        assert!(
+            sent.try_recv().is_err(),
+            "no deletion before typed confirmation"
+        );
+
+        app.input.set("delete");
+        app.submit_chat(false);
+        let mut deleted = Vec::new();
+        while let Ok(message) = sent.try_recv() {
+            let request: RequestEnvelope = serde_json::from_str(&message).unwrap();
+            if let Request::DeleteMemory { id } = request.request {
+                deleted.push(id);
+            }
+        }
+        assert_eq!(
+            deleted,
+            (0..6).map(|i| format!("memory-{i}")).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn typed_forget_confirmation_expires_at_the_original_deadline() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let memories = (0..6)
+            .map(|index| memory_fixture(&format!("memory-{index}"), "marker note"))
+            .collect();
+
+        app.slash("forget marker");
+        reply_with_memories(&mut app, &sent, &reply, memories);
+        let original_deadline = app.forget_arm.as_ref().unwrap().expires_at;
+        assert!(Instant::now() < original_deadline);
+        app.slash("forget marker");
+
+        let Some((BulkAction::Forget { expires_at }, ids)) = app.bulk.take() else {
+            panic!("larger deletions must use the typed-confirmation path");
+        };
+        assert_eq!(expires_at, original_deadline);
+        app.finish_bulk_at(
+            BulkAction::Forget { expires_at },
+            ids,
+            "delete",
+            original_deadline + Duration::from_nanos(1),
+        );
+
+        assert!(
+            sent.try_recv().is_err(),
+            "expired confirmation must not delete"
+        );
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("forget confirmation expired")));
+    }
+
+    #[test]
+    fn remembering_a_disabled_memory_reports_that_it_remains_off() {
+        let notice = memory_remember_notice(&serde_json::json!({
+            "text":"User prefers concise answers.", "enabled":false
+        }));
+        assert_eq!(
+            notice,
+            "already remembered (disabled): User prefers concise answers. — it remains off until you explicitly enable it"
+        );
+    }
+
+    #[test]
+    fn rejected_step_edit_preserves_draft_for_retry() {
+        let mut app = test_app();
+        app.step = Some(PendingStep {
+            step_id: "step-1".into(),
+            tool_name: "echo".into(),
+            arguments: r#"{"value":1}"#.into(),
+            draft: None,
+            index: 0,
+            count: 1,
+        });
+
+        let draft = r#"{"value":"invalid"}"#;
+        app.step_decide("edit", Some(draft.into()));
+        assert_eq!(
+            app.step.as_ref().unwrap().arguments,
+            r#"{"value":1}"#,
+            "the preview keeps the arguments Enter runs"
+        );
+
+        app.input.clear();
+        app.key(key(KeyCode::Char('e')));
+        assert_eq!(app.input.expanded(), pretty_json(draft));
+
+        let corrected = r#"{"value":2}"#;
+        app.input.set(corrected);
+        app.key(key(KeyCode::Enter));
+        assert!(!app.editing_step);
+        assert_eq!(
+            app.step.as_ref().unwrap().draft.as_deref(),
+            Some(corrected),
+            "Enter in the step editor sends the typed arguments"
+        );
+    }
+
+    #[test]
+    fn canvas_pager_can_prefill_a_version_pinned_annotation() {
+        let mut app = test_app();
+        app.canvas_version = Some(formless_protocol::CanvasVersionInfo {
+            version_id: "version-2".into(),
+            canvas_id: "canvas-1".into(),
+            name: "Plan".into(),
+            kind: "markdown".into(),
+            language: None,
+            version: 2,
+            author: "agent".into(),
+            parent_version_id: Some("version-1".into()),
+            restored_from_version_id: None,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        });
+        app.pager = Some(Pager {
+            title: "Canvas · Plan · v2".into(),
+            lines: vec!["Plan content".into()],
+            top: 0,
+            left: 0,
+            styled: Vec::new(),
+            viewport: Default::default(),
+        });
+
+        app.key(key(KeyCode::Char('a')));
+
+        assert!(app.pager.is_none());
+        assert!(app.canvas_version.is_none());
+        assert_eq!(
+            app.input.expanded(),
+            "Canvas annotation for 'Plan' at version version-2: "
+        );
+    }
+
     include!("hunk_tests.rs");
     include!("run_file_coverage_tests.rs");
     include!("invocation_progress_tests.rs");
@@ -19431,6 +24563,30 @@ mod tests {
 
     fn key(code: KeyCode) -> KeyEvent {
         KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    #[test]
+    fn attachment_preflight_uses_advertised_count_and_total_limits() {
+        let mut app = test_app();
+        let limits = AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 6,
+            max_file_bytes: 6,
+            inline_image_bytes: 4,
+        };
+        app.attachment_limits = Some(limits);
+        app.attachments = vec![("one.txt".into(), vec![0; 4])];
+        assert_eq!(
+            app.attachment_preflight(3).unwrap_err(),
+            limits.budget_error()
+        );
+        app.attachments = vec![("one.txt".into(), vec![0; 2])];
+        assert_eq!(app.attachment_preflight(1).unwrap().1, 4);
+        app.attachments = vec![("one.txt".into(), vec![0]), ("two.txt".into(), vec![0])];
+        assert_eq!(
+            app.attachment_preflight(0).unwrap_err(),
+            limits.budget_error()
+        );
     }
 
     pub(super) fn test_app() -> App {
@@ -19449,7 +24605,13 @@ mod tests {
             wizard: None,
             client: None,
             inbox: None,
+            clipboard_write: Default::default(),
             sessions: Vec::new(),
+            topic: topic::State::default(),
+            topic_main_generation: 0,
+            topic_list_generation: 0,
+            topic_epoch: 0,
+            pending_topic_actions: HashSet::new(),
             session_idx: 0,
             session_filter: lists::ListFilter::default(),
             session_comparison_revision: 0,
@@ -19458,6 +24620,7 @@ mod tests {
             editor_generation: 0,
             current: Some("s1".into()),
             messages: Vec::new(),
+            canvas_version: None,
             streaming: String::new(),
             thinking: String::new(),
             show_timestamps: true,
@@ -19489,6 +24652,8 @@ mod tests {
             pending: HashMap::new(),
             pending_since: HashMap::new(),
             daemon_secure: None,
+            attachment_limits: Some(formless_core::daemon::attachment_limits()),
+            shares_approval_help: false,
             revoking: String::new(),
             tools: Vec::new(),
             tool_idx: 0,
@@ -19519,11 +24684,13 @@ mod tests {
             import_description_preview: None,
             import_description_requested: None,
             attachments: Vec::new(),
+            attachment_temp_dir: None,
             user_commands: Default::default(),
             palette_sel: 0,
             palette_hidden: None,
             settings_sel: 0,
             settings_edit: None,
+            settings_download_armed: false,
             settings_saving: None,
             settings_error: None,
             settings_form: None,
@@ -19538,6 +24705,7 @@ mod tests {
             conn: None,
             others: Vec::new(),
             questions: Vec::new(),
+            questions_awaiting_close: HashMap::new(),
             run_usage: HashMap::new(),
             context_fill: HashMap::new(),
             session_runs: Vec::new(),
@@ -19545,16 +24713,22 @@ mod tests {
             last_error: None,
             call_focus: None,
             expanded_calls: HashSet::new(),
+            expanded_calls_revision: 0,
             scroll_to_focus: false,
             user_rows: Vec::new(),
+            user_rows_generation: 0,
+            chat_index: Default::default(),
+            reference_chat_render: false,
             find: None,
             edit_armed: false,
             fork_prefill: None,
             drafts: HashMap::new(),
             target_flash: None,
             chat_area: None,
+            chat_markdown_links: Vec::new(),
             path_cache: HashMap::new(),
             image_proto: None,
+            kitty_images_suppressed: false,
             pane_widths: (22, 26),
             input_focus: false,
             approval_explain: false,
@@ -19591,8 +24765,7 @@ mod tests {
             approval_scopes: HashMap::new(),
             scope_focus: HashMap::new(),
             forget_arm: None,
-            forget_query: String::new(),
-            forget_confirm: false,
+            forget_generation: 0,
             grants_family: None,
             broad_arm: None,
             batch_answers: HashMap::new(),
@@ -19605,6 +24778,8 @@ mod tests {
             editor: None,
             editor_review: None,
             search_hits: Vec::new(),
+            search_context: None,
+            search_serial: 0,
             search_jump: None,
             search_idx: 0,
             search_mode: false,
@@ -19616,11 +24791,14 @@ mod tests {
             recap_run_id: None,
             run_state_revision: 0,
             run_state_reads: HashMap::new(),
+            retry_activity_revision: 0,
+            retry_activity_reads: HashMap::new(),
             plan: Vec::new(),
             plan_state: None,
             mcp_import_pick: None,
             offline: None,
             reconnect_request: None,
+            reconnect_retry_revision: 0,
             reconnect_events: Vec::new(),
             seen: Seen::default(),
             tour: None,
@@ -19631,6 +24809,7 @@ mod tests {
             should_quit: false,
             md_cache: Default::default(),
             click_targets: Default::default(),
+            list_wheel_region: Default::default(),
             draft_hits: Default::default(),
             selecting_draft: false,
             last_click: None,
@@ -19928,6 +25107,24 @@ mod tests {
     }
 
     #[test]
+    fn answering_activity_translation_uses_event_status() {
+        i18n::with_lang(i18n::Lang::Th, || {
+            let mut app = test_app();
+            let label = "sub-agent step 2: answering";
+            app.set_activity_with_answering(label, true);
+            assert!(app
+                .activity_text()
+                .unwrap()
+                .contains("ตัวแทนย่อย ขั้นที่ 2: กำลังตอบ"));
+            app.set_activity_with_answering(label, false);
+            assert!(app
+                .activity_text()
+                .unwrap()
+                .contains("ตัวแทนย่อย ขั้นที่ 2: answering"));
+        });
+    }
+
+    #[test]
     fn provider_retries_count_down_in_the_activity_line() {
         let mut app = test_app();
         app.on_event(Event::RunStarted {
@@ -19938,15 +25135,58 @@ mod tests {
             session_id: "s1".into(),
             run_id: "r1".into(),
             reason: "rate limited".into(),
-            wait_secs: 8,
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
             attempt: 2,
             max_attempts: 5,
         });
+        app.on_event(Event::ProviderStalled {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            idle_secs: 30,
+        });
         let text = app.activity_text().unwrap();
+        assert!(text.contains("rate limited · retrying in "), "{text}");
+        let retry_in = app
+            .activity
+            .as_ref()
+            .unwrap()
+            .retry
+            .as_ref()
+            .unwrap()
+            .at
+            .saturating_duration_since(Instant::now());
+        assert!(retry_in < Duration::from_secs(6), "{retry_in:?}");
         assert!(
-            text.contains("rate limited · retrying in 8s (2/5) · Esc to stop"),
+            text.contains("(2/5) · failed model alternate-model · Esc to stop"),
             "{text}"
         );
+        i18n::with_lang(i18n::Lang::Th, || {
+            let text = app.activity_text().unwrap();
+            assert!(text.contains("ถูกจำกัดอัตราการเรียกใช้ · ลองใหม่ใน "));
+            assert!(text.contains(" วินาที (2/5) · โมเดลที่ล้มเหลว alternate-model · Esc เพื่อหยุด"));
+        });
+        if let Some(retry) = app
+            .activity
+            .as_mut()
+            .and_then(|activity| activity.retry.as_mut())
+        {
+            retry.at = Instant::now() - Duration::from_secs(1);
+        }
+        assert!(app.activity_text().unwrap().contains(
+            "rate limited · retrying… (2/5) · failed model alternate-model · Esc to stop"
+        ));
+        i18n::with_lang(i18n::Lang::Th, || {
+            let text = app.activity_text().unwrap();
+            assert!(text.contains(
+                "ถูกจำกัดอัตราการเรียกใช้ · ลองใหม่… (2/5) · โมเดลที่ล้มเหลว alternate-model · Esc เพื่อหยุด"
+            ));
+        });
         // The next delta replaces the countdown.
         app.on_event(Event::MessageDelta {
             session_id: "s1".into(),
@@ -19954,11 +25194,138 @@ mod tests {
             delta: "hi".into(),
         });
         assert!(app.activity_text().unwrap().contains("responding"));
+
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 5,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
+            attempt: 1,
+            max_attempts: 5,
+        });
+        app.on_event(Event::MessageComplete {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            message: msg("assistant", "complete without a delta"),
+        });
+        assert!(app.activity_text().is_none());
+    }
+
+    #[test]
+    fn compaction_notice_clears_only_its_run_retry_activity() {
+        let mut app = test_app();
+        app.on_event(Event::RunStarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        });
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: None,
+            summary_preview: "summary".into(),
+        });
+        assert!(app.activity_text().unwrap().contains("retrying in "));
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("other-run".into()),
+            summary_preview: "summary".into(),
+        });
+        assert!(app.activity_text().unwrap().contains("retrying in "));
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
+            summary_preview: "summary".into(),
+        });
+        assert!(app.activity_text().is_none());
+    }
+
+    #[test]
+    fn stream_restart_clears_provider_retry_activity() {
+        let mut app = test_app();
+        app.on_event(Event::RunStarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        });
+        app.on_event(Event::StreamRestarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        assert!(app.activity_text().is_none());
+    }
+
+    #[test]
+    fn expired_provider_retry_activity_clears_without_a_following_delta() {
+        let mut app = test_app();
+        app.on_event(Event::RunStarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 0,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                - 1_000,
+            model: "alternate-model".into(),
+            attempt: 1,
+            max_attempts: 5,
+        });
+        assert!(app.activity_text().unwrap().contains("retrying… (1/5)"));
+        let retry_clear_at = app
+            .activity
+            .as_ref()
+            .unwrap()
+            .retry
+            .as_ref()
+            .unwrap()
+            .clear_at;
+
+        app.expire_retry_activity_at(retry_clear_at);
+
+        assert!(app.activity_text().is_none());
     }
 
     #[test]
     fn steering_messages_are_marked_with_their_step() {
         let msg = |meta: Option<&str>| MessageInfo {
+            generated_by: None,
             id: "m".into(),
             session_id: "s1".into(),
             seq: 1,
@@ -19967,21 +25334,47 @@ mod tests {
             created_at: String::new(),
             meta: meta.map(str::to_string),
         };
-        assert_eq!(steer_step(&msg(Some(r#"{"steer":{"step":4}}"#))), Some(4));
+        assert_eq!(
+            steer_step(&msg(Some(
+                r#"{"steer":{"step":4,"context_included":true}}"#
+            ))),
+            Some(4)
+        );
+        assert_eq!(
+            steer_step(&msg(Some(r#"{"steer":{"step":0,"run_id":"r"}}"#))),
+            None
+        );
+        assert!(is_steer(&msg(Some(r#"{"steer":{"run_id":"r"}}"#))));
+        assert_eq!(
+            steer_mark(&msg(Some(r#"{"steer":{"run_id":"r"}}"#))).as_deref(),
+            Some("↳ steer sent during a Run")
+        );
+        assert_eq!(
+            steer_mark(&msg(Some(
+                r#"{"steer":{"run_id":"r","step":4,"context_included":true}}"#
+            )))
+            .as_deref(),
+            Some("↳ steer joined at step 4")
+        );
         assert_eq!(
             steer_step(&msg(Some(r#"{"client":{"label":"web"}}"#))),
+            None
+        );
+        assert_eq!(
+            steer_mark(&msg(Some(r#"{"client":{"label":"web"}}"#))),
             None
         );
         assert_eq!(steer_step(&msg(None)), None);
     }
 
     #[test]
-    fn the_queue_follows_events_and_drops_a_sent_edit() {
+    fn the_queue_follows_events_and_keeps_a_stale_draft_from_being_sent() {
         use formless_protocol::QueuedMessage;
         let mut app = test_app();
         let q = |id: i64, t: &str| QueuedMessage {
             id,
             content: t.into(),
+            revision: Some(0),
         };
         app.on_event(Event::QueueChanged {
             session_id: "s1".into(),
@@ -19989,20 +25382,94 @@ mod tests {
         });
         assert_eq!(app.queued.len(), 2);
         app.queue_command("queue edit 2");
-        assert_eq!(app.editing_queued, Some(2));
+        assert_eq!(app.editing_queued.map(|edit| edit.id), Some(2));
         assert_eq!(app.input.expanded(), "second");
-        // It is sent meanwhile: the edit is dropped.
+        // It is sent meanwhile. The previous draft cannot become a chat send.
         app.on_event(Event::QueueChanged {
             session_id: "s1".into(),
             queued: vec![q(1, "first")],
         });
-        assert_eq!(app.editing_queued, None);
+        assert!(app.editing_queued.unwrap().stale);
+        app.submit_chat(false);
+        assert_eq!(app.input.expanded(), "second");
         // Another Session's queue is not shown here.
         app.on_event(Event::QueueChanged {
             session_id: "s2".into(),
             queued: vec![],
         });
         assert_eq!(app.queued.len(), 1);
+    }
+
+    #[test]
+    fn queued_save_uses_opened_revision_and_preserves_a_rejected_draft() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        let item = QueuedMessage {
+            id: 9,
+            content: "original".into(),
+            revision: Some(1),
+        };
+        app.on_event(Event::QueueChanged {
+            session_id: "s1".into(),
+            queued: vec![item.clone()],
+        });
+        app.queue_command("queue edit 1");
+        app.input.set("edit from this client");
+        app.submit_chat(false);
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(
+            matches!(request.request, Request::EditQueuedIfCurrent { id:9, revision:1, ref content, .. } if content == "edit from this client")
+        );
+        reply
+            .send(ServerMessage::Response {
+                id: request.id,
+                ok: false,
+                result: None,
+                error: Some("queued message moved".into()),
+            })
+            .unwrap();
+        app.drain_daemon();
+        assert!(app.editing_queued.unwrap().stale);
+        assert_eq!(app.input.expanded(), "edit from this client");
+        assert!(app.notes.last().unwrap().contains("queued message moved"));
+        app.submit_chat(false);
+        assert!(sent.try_recv().is_err());
+
+        app.on_event(Event::QueueChanged {
+            session_id: "s1".into(),
+            queued: vec![QueuedMessage {
+                revision: Some(2),
+                ..item
+            }],
+        });
+        app.queue_command("queue edit 1");
+        app.submit_chat(false);
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::EditQueuedIfCurrent {
+                id: 9,
+                revision: 2,
+                ..
+            }
+        ));
+        app.on_event(Event::QueueChanged {
+            session_id: "s1".into(),
+            queued: vec![],
+        });
+        reply
+            .send(ServerMessage::Response {
+                id: request.id,
+                ok: true,
+                result: Some(serde_json::json!({"ok":true})),
+                error: None,
+            })
+            .unwrap();
+        app.drain_daemon();
+        assert!(app.editing_queued.is_none() && app.input.is_empty());
     }
 
     #[test]
@@ -20189,6 +25656,9 @@ mod tests {
             memory_mb: 64,
         });
         app.on_event(Event::UserQuestion {
+            user_only: false,
+            topic_id: None,
+            attempt_id: None,
             question_id: "old-question".into(),
             session_id: "s1".into(),
             question: "Old question?".into(),
@@ -20248,7 +25718,7 @@ mod tests {
         }
     }
 
-    fn reconnect_approval(id: &str, session: &str) -> Event {
+    pub(super) fn reconnect_approval(id: &str, session: &str) -> Event {
         Event::ApprovalRequested {
             context: None,
             session_id: session.into(),
@@ -20271,6 +25741,171 @@ mod tests {
             "messages": [], "running": running, "pending_events": attention,
             "queued_items": [], "plan": [], "step_mode": false, "unfinished_run": null,
         })
+    }
+
+    #[test]
+    fn reconnect_restores_active_provider_retry_from_the_session_snapshot() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.reconnect_request = Some((77, "s1".into()));
+        app.reconnect_retry_revision = app.retry_activity_revision;
+        let mut snapshot = reconnect_snapshot(true, vec![]);
+        snapshot["provider_retrying"] = serde_json::to_value(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        })
+        .unwrap();
+        app.apply_reconnect_snapshot(77, snapshot);
+        let text = app.activity_text().unwrap();
+        assert!(text.contains("retrying in "), "{text}");
+        assert!(text.contains("model alternate-model"), "{text}");
+
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.reconnect_request = Some((78, "s1".into()));
+        app.reconnect_retry_revision = app.retry_activity_revision;
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_millis() as u64
+                + 5_000,
+            model: "latest-model".into(),
+            attempt: 3,
+            max_attempts: 5,
+        });
+        let mut stale_snapshot = reconnect_snapshot(true, vec![]);
+        stale_snapshot["provider_retrying"] = serde_json::to_value(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: 2_000_000_005_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        })
+        .unwrap();
+        app.apply_reconnect_snapshot(78, stale_snapshot);
+        let text = app.activity_text().unwrap();
+        assert!(text.contains("model latest-model"), "{text}");
+        assert!(!text.contains("model alternate-model"), "{text}");
+    }
+
+    #[test]
+    fn reconnect_snapshot_filters_compaction_completed_retry_and_keeps_newer_retry() {
+        let begin_reconnect = |app: &mut App| {
+            let (client, _) = DaemonClient::recording();
+            app.current = Some("s1".into());
+            app.client = Some(client);
+            app.offline = Some((Instant::now(), Instant::now()));
+            app.begin_reconnect_snapshot();
+            app.reconnect_request.as_ref().unwrap().0
+        };
+
+        let mut app = test_app();
+        let request = begin_reconnect(&mut app);
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
+            summary_preview: "done".into(),
+        });
+        let mut snapshot = reconnect_snapshot(true, vec![]);
+        snapshot["provider_retrying"] = serde_json::to_value(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: 2_000_000_005_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        })
+        .unwrap();
+        app.apply_reconnect_snapshot(request, snapshot);
+        assert!(app
+            .activity
+            .as_ref()
+            .is_none_or(|activity| activity.retry.is_none()));
+
+        let mut app = test_app();
+        let request = begin_reconnect(&mut app);
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
+            summary_preview: "done".into(),
+        });
+        app.on_event(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r2".into(),
+            reason: "temporary error".into(),
+            wait_secs: 20,
+            retry_at_ms: 2_000_000_005_000,
+            model: "latest-model".into(),
+            attempt: 1,
+            max_attempts: 5,
+        });
+        let mut snapshot = reconnect_snapshot(true, vec![]);
+        snapshot["provider_retrying"] = serde_json::to_value(Event::ProviderRetrying {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+            reason: "rate limited".into(),
+            wait_secs: 20,
+            retry_at_ms: 2_000_000_005_000,
+            model: "alternate-model".into(),
+            attempt: 2,
+            max_attempts: 5,
+        })
+        .unwrap();
+        app.apply_reconnect_snapshot(request, snapshot);
+        let text = app.activity_text().unwrap();
+        assert!(text.contains("model latest-model"), "{text}");
+        assert!(!text.contains("model alternate-model"), "{text}");
+    }
+
+    #[test]
+    fn compaction_completion_is_retained_for_pending_session_snapshot_reads() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        let (client, _) = DaemonClient::recording();
+        app.client = Some(client);
+        app.request(Pending::GetSession, Request::GetSession { id: "s1".into() });
+        let request_id = *app.retry_activity_reads.keys().next().unwrap();
+        app.on_event(Event::CompactionNotice {
+            session_id: "s1".into(),
+            run_id: Some("r1".into()),
+            summary_preview: "done".into(),
+        });
+        let completed_runs = app.retry_activity_reads[&request_id].2.clone();
+        let snapshot = serde_json::json!({
+            "running": true,
+            "provider_retrying": Event::ProviderRetrying {
+                session_id: "s1".into(),
+                run_id: "r1".into(),
+                reason: "rate limited".into(),
+                wait_secs: 20,
+                retry_at_ms: 2_000_000_005_000,
+                model: "alternate-model".into(),
+                attempt: 2,
+                max_attempts: 5,
+            },
+        });
+        app.restore_retry_snapshot(&snapshot, "s1", &completed_runs);
+        assert!(app.activity.is_none());
     }
 
     #[test]
@@ -20300,6 +25935,9 @@ mod tests {
             vec![
                 reconnect_approval("current-approval", "background-session"),
                 Event::UserQuestion {
+                    user_only: false,
+                    topic_id: None,
+                    attempt_id: None,
                     question_id: "current-question".into(),
                     session_id: "s1".into(),
                     question: "Current question?".into(),
@@ -20380,6 +26018,7 @@ mod tests {
                 promotion_id: "resolved-promotion".into(),
             },
             Event::UserQuestionClosed {
+                answered_by: None,
                 question_id: "closed-question".into(),
             },
             reconnect_approval("new-approval", "s1"),
@@ -20388,6 +26027,7 @@ mod tests {
                 queued: vec![QueuedMessage {
                     id: 8,
                     content: "new queue".into(),
+                    revision: Some(0),
                 }],
             },
             Event::PlanUpdated {
@@ -20413,6 +26053,9 @@ mod tests {
                     memory_mb: 64,
                 },
                 Event::UserQuestion {
+                    user_only: false,
+                    topic_id: None,
+                    attempt_id: None,
                     question_id: "closed-question".into(),
                     session_id: "s1".into(),
                     question: "stale".into(),
@@ -20741,6 +26384,7 @@ mod tests {
                 ("one.bin".into(), vec![1, 2]),
                 ("two.bin".into(), vec![3, 4]),
             ];
+            let unaccepted_files = original_files[1..].to_vec();
             app.attachments = original_files.clone();
             app.input.set("send these files");
             app.submit_chat(false);
@@ -20779,14 +26423,14 @@ mod tests {
                 assert_eq!(app.input.expanded(), "a newer draft");
                 assert_eq!(app.attachments, vec![("new.bin".into(), vec![9])]);
                 assert_eq!(app.drafts["s1"].input.expanded(), "send these files");
-                assert_eq!(app.drafts["s1"].attachments, original_files);
+                assert_eq!(app.drafts["s1"].attachments, unaccepted_files);
             } else if newer_input {
                 assert_eq!(app.input.expanded(), "a newer draft");
                 assert_eq!(app.interrupted_attachment_sends.len(), 1);
                 app.input.clear();
                 app.drain_daemon(); // Restore for review, not as a send action.
                 assert_eq!(app.input.expanded(), "send these files");
-                assert!(app.attachments.starts_with(&original_files));
+                assert!(app.attachments.starts_with(&unaccepted_files));
                 assert_eq!(
                     app.attachments.last().unwrap(),
                     &("new.bin".into(), vec![9])
@@ -20794,13 +26438,56 @@ mod tests {
                 assert!(app.interrupted_attachment_sends.is_empty());
             } else {
                 assert_eq!(app.input.expanded(), "send these files");
-                assert_eq!(app.attachments, original_files);
+                assert_eq!(app.attachments, unaccepted_files);
             }
             assert!(sent
                 .try_iter()
                 .map(|line| serde_json::from_str::<RequestEnvelope>(&line).unwrap())
                 .all(|request| !matches!(request.request, Request::SendMessage { .. })));
         }
+    }
+
+    #[test]
+    fn accepted_held_attachment_is_not_restored_when_later_mention_fails() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        app.attachments = vec![("accepted.bin".into(), vec![1, 2])];
+        app.input.set("please review @Cargo.toml");
+        app.submit_chat(false);
+        let requests: Vec<RequestEnvelope> = sent
+            .try_iter()
+            .map(|line| serde_json::from_str(&line).unwrap())
+            .collect();
+        assert_eq!(requests.len(), 2);
+        assert!(matches!(requests[0].request, Request::AttachFile { .. }));
+        assert!(matches!(requests[1].request, Request::AttachPath { .. }));
+
+        tx.send(ServerMessage::Response {
+            id: requests[0].id,
+            ok: true,
+            result: Some(serde_json::json!({"name":"accepted.bin","bytes":2})),
+            error: None,
+        })
+        .unwrap();
+        tx.send(ServerMessage::Response {
+            id: requests[1].id,
+            ok: false,
+            result: None,
+            error: Some("attachment budget exceeded: synthetic test budget".into()),
+        })
+        .unwrap();
+        app.drain_daemon();
+
+        assert!(app.pending_send.is_none());
+        assert_eq!(app.input.expanded(), "please review @Cargo.toml");
+        assert!(app.attachments.is_empty());
+        assert!(sent
+            .try_iter()
+            .map(|line| serde_json::from_str::<RequestEnvelope>(&line).unwrap())
+            .all(|request| !matches!(request.request, Request::SendMessage { .. })));
     }
 
     #[test]
@@ -20902,10 +26589,10 @@ mod tests {
             .try_iter()
             .map(|line| serde_json::from_str(&line).unwrap())
             .collect();
-        assert_eq!(retried.len(), 2);
+        assert_eq!(retried.len(), 3);
         assert!(retried.iter().all(|request| matches!(
             request.request,
-            Request::Subscribe { .. } | Request::GetSession { .. }
+            Request::Subscribe { .. } | Request::PendingApprovals | Request::GetSession { .. }
         )));
         let (next, _) = app.reconnect_request.clone().unwrap();
         assert_ne!(next, id);
@@ -21143,6 +26830,38 @@ mod tests {
     }
 
     #[test]
+    fn manual_skill_load_reports_only_confirmed_success() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (reply, inbox) = std::sync::mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(inbox);
+        for ok in [false, true] {
+            app.notes.clear();
+            app.slash("skill:foo");
+            assert!(app.notes.is_empty());
+            let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+            reply
+                .send(ServerMessage::Response {
+                    id: request.id,
+                    ok,
+                    result: ok.then(|| serde_json::json!({"loaded":"foo"})),
+                    error: (!ok).then(|| "skill 'foo' is retired".into()),
+                })
+                .unwrap();
+            app.drain_daemon();
+            assert_eq!(
+                app.notes.last().map(String::as_str),
+                Some(if ok {
+                    "loaded skill foo"
+                } else {
+                    "daemon: skill 'foo' is retired"
+                })
+            );
+        }
+    }
+
+    #[test]
     fn skill_command_prefixes_dispatch_to_their_distinct_requests() {
         let mut app = test_app();
         let (client, sent) = DaemonClient::recording();
@@ -21196,8 +26915,9 @@ mod tests {
     #[test]
     fn compare_answers_sit_side_by_side_or_stack_when_narrow() {
         use formless_protocol::ComparisonResult;
-        let r = |m: &str, a: &str| ComparisonResult {
+        let r = |m: &str, a: &str, served_model| ComparisonResult {
             model: m.into(),
+            served_model,
             session_id: format!("s-{m}"),
             status: "completed".into(),
             answer: a.into(),
@@ -21206,9 +26926,20 @@ mod tests {
             cost: Some(0.0012),
             steps: 1,
         };
-        let results = vec![r("alpha", "short"), r("beta", "a longer answer here")];
+        let results = vec![
+            r(
+                "alpha",
+                "short",
+                Some(formless_protocol::ServedModelInfo {
+                    name: "alpha-fallback".into(),
+                    via: "fallback".into(),
+                    requested: "alpha".into(),
+                }),
+            ),
+            r("beta", "a longer answer here", None),
+        ];
         let wide = compare_lines(&results, 100);
-        assert!(wide[0].contains("alpha · completed · 1.5s · 42 tokens · 1 steps · $0.0012"));
+        assert!(wide[0].contains("alpha → alpha-fallback (via fallback) · completed · 1.5s · 42 tokens · 1 steps · $0.0012"));
         assert!(
             wide.iter()
                 .any(|l| l.contains("short") && l.contains("│ a longer answer here")),
@@ -21216,7 +26947,35 @@ mod tests {
         );
         let narrow = compare_lines(&results, 40);
         assert!(narrow.iter().any(|l| l == "── beta ──"));
+        assert!(narrow
+            .iter()
+            .any(|l| l == "── alpha → alpha-fallback (via fallback) ──"));
         assert!(!narrow.iter().any(|l| l.contains('│')));
+    }
+
+    #[test]
+    fn thai_onboarding_localizes_wizard_resume_and_preserves_endpoint_text() {
+        i18n::with_lang(i18n::Lang::Th, || {
+            let address = "http://localhost:11434";
+            let mut config = Config::default();
+            config.provider.base_url.clear();
+            let mut wizard = Wizard::new(&config);
+            assert!(wizard.status.contains("ยินดีต้อนรับสู่ Formless"));
+            wizard.resume(&serde_json::json!({"step":"api_key","base_url":address,"custom":true}));
+            assert!(wizard.status.contains("ยินดีต้อนรับกลับมา"));
+            assert!(wizard.status.contains(address));
+
+            let local = formless_core::local_servers::LocalServer {
+                preset_id: "ollama",
+                base_url: address.into(),
+                models: 2,
+            };
+            let offer = local.offer_with(tr_format);
+            assert!(offer.contains(address) && offer.contains("มี 2 โมเดล"));
+            assert!(tour::sample_prompt(false).starts_with("สร้างเครื่องมือ"));
+            assert!(tour::sample_prompt(false).contains("The quick brown fox"));
+            assert_eq!(tr_format("Found {}. {}", &["{}", "ค่า"]), "พบ {} ค่า");
+        });
     }
 
     #[test]
@@ -21340,6 +27099,114 @@ mod tests {
     }
 
     #[test]
+    fn awaiting_answer_footer_tracks_submitted_questions_until_their_close() {
+        let question = |question_id: &str, session_id: &str| Event::UserQuestion {
+            user_only: false,
+            topic_id: None,
+            attempt_id: None,
+            question_id: question_id.into(),
+            session_id: session_id.into(),
+            question: String::new(),
+            options: Vec::new(),
+            questions: vec![Question {
+                question: format!("Question {question_id}?"),
+                header: None,
+                options: vec![QuestionOption {
+                    label: "Done".into(),
+                    description: None,
+                }],
+                multi_select: false,
+            }],
+        };
+        let close = |question_id: &str| Event::UserQuestionClosed {
+            question_id: question_id.into(),
+            answered_by: None,
+        };
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        let (client, requests) = DaemonClient::recording();
+        app.client = Some(client);
+        app.on_event(question("q1", "s1"));
+        app.on_event(question("q2", "s1"));
+        app.on_event(question("other-session", "s2"));
+
+        assert!(render(&mut app, 120, 30).contains("awaiting your answer"));
+        app.key(key(KeyCode::Enter));
+        app.key(key(KeyCode::Enter));
+        assert!(
+            app.current_question().is_none(),
+            "submitted prompts are not active"
+        );
+        assert!(app
+            .questions
+            .iter()
+            .any(|question| question.id == "other-session"));
+        assert!(render(&mut app, 120, 30).contains("awaiting your answer"));
+
+        let answered_ids = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .filter_map(|envelope| match envelope.request {
+                Request::AnswerQuestion { question_id, .. } => Some(question_id),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(answered_ids, ["q1", "q2"]);
+
+        app.on_event(close("unknown"));
+        assert!(render(&mut app, 120, 30).contains("awaiting your answer"));
+        app.on_event(close("q1"));
+        assert!(render(&mut app, 120, 30).contains("awaiting your answer"));
+
+        app.on_event(close("q2"));
+        assert!(app.activity_text().is_none());
+        let screen = render(&mut app, 120, 30);
+        assert!(!screen.contains("awaiting your answer"), "{screen}");
+        assert!(app
+            .questions
+            .iter()
+            .any(|question| question.id == "other-session"));
+
+        app.on_event(question("q3", "s1"));
+        app.key(key(KeyCode::Enter));
+        app.set_activity("working");
+        app.on_event(close("q3"));
+        assert!(app
+            .activity_text()
+            .as_deref()
+            .is_some_and(|activity| activity.contains("working")));
+    }
+
+    #[test]
+    fn elapsed_rolls_minutes_into_hours() {
+        for (seconds, expected) in [
+            (0, "0s"),
+            (59, "59s"),
+            (60, "1m00s"),
+            (65, "1m05s"),
+            (3599, "59m59s"),
+            (3600, "1h00m00s"),
+            (3601, "1h00m01s"),
+            (3661, "1h01m01s"),
+            (5400, "1h30m00s"),
+            (86399, "23h59m59s"),
+            (86400, "24h00m00s"),
+            (3_600_000, "1000h00m00s"),
+        ] {
+            assert_eq!(format_live_elapsed(Duration::from_secs(seconds)), expected);
+        }
+        assert_eq!(
+            format_live_elapsed(Duration::from_millis(3_599_999)),
+            "59m59s"
+        );
+        assert_eq!(
+            format_live_elapsed(Duration::from_millis(3_600_999)),
+            "1h00m00s"
+        );
+        assert_eq!(format_elapsed(Duration::from_secs(3600)), "60m00s");
+    }
+
+    #[test]
     fn thinking_toggle_and_elapsed_and_spinner() {
         let mut app = test_app();
         app.slash("thinking");
@@ -21371,6 +27238,37 @@ mod tests {
     }
 
     #[test]
+    fn metadata_only_session_refresh_preserves_chat_position() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, inbox) = mpsc::channel();
+        app.attach_daemon(client, inbox);
+        let _: Vec<_> = sent.try_iter().collect();
+        app.chat_scroll_top = Some(37);
+
+        app.on_event(Event::MessagesEdited {
+            session_id: "s1".into(),
+            metadata_only: Some(true),
+        });
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(&request.request, Request::GetSession { id } if id == "s1"));
+        let mut snapshot = reconnect_snapshot(false, vec![]);
+        snapshot["messages"] = serde_json::json!([msg("user", "attachment expired")]);
+        tx.send(ServerMessage::Response {
+            id: request.id,
+            ok: true,
+            result: Some(snapshot),
+            error: None,
+        })
+        .unwrap();
+
+        app.drain_daemon();
+
+        assert_eq!(app.chat_scroll_top, Some(37));
+    }
+
+    #[test]
     fn persisted_tool_calls_render_from_meta() {
         let meta = serde_json::json!({"tool_calls": [
             {"id": "1", "type": "function", "function": {"name": "create_tool", "arguments": "{\"name\":\"w\"}"}},
@@ -21391,6 +27289,7 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let msg =
             |id: &str, role: &str, content: &str, meta: Option<serde_json::Value>| MessageInfo {
+                generated_by: None,
                 id: id.into(),
                 session_id: "s".into(),
                 seq: 0,
@@ -21451,6 +27350,260 @@ mod tests {
         app.key(key(KeyCode::Char('h')));
         assert!(app.call_focus.is_none());
         assert_eq!(app.input, "h");
+    }
+
+    fn stored_call_fixture(name: &str, input: &str, result: &str) -> App {
+        let mut app = test_app();
+        let mut assistant = msg("assistant", "starting");
+        assistant.meta = Some(
+            serde_json::json!({"tool_calls":[
+                {"id":"focused-fixture", "function":{"name":name, "arguments":input}}
+            ]})
+            .to_string(),
+        );
+        let mut output = msg("tool", result);
+        output.meta = Some(serde_json::json!({"tool_call_id":"focused-fixture"}).to_string());
+        app.messages = vec![assistant, output];
+        app.call_focus = Some("focused-fixture".into());
+        app.scroll_to_focus = true;
+        app
+    }
+
+    #[test]
+    fn focused_call_opens_stored_pager_and_returns_to_focus() {
+        let mut app = stored_call_fixture("fixture", "private input", "private result");
+        let screen = render(&mut app, 140, 24);
+        assert!(screen.contains("F6 full call"), "{screen}");
+        assert!(screen.contains("Enter toggle call"), "{screen}");
+        assert!(!screen.contains("Enter send"), "{screen}");
+        app.key(key(KeyCode::F(6)));
+        let pager = app.pager.as_ref().expect("F6 opens focused stored call");
+        assert_eq!(
+            pager.lines,
+            ["Input:", "private input", "", "Result:", "private result"]
+        );
+        app.key(key(KeyCode::Esc));
+        assert!(app.pager.is_none());
+        assert_eq!(app.call_focus.as_deref(), Some("focused-fixture"));
+        app.key(key(KeyCode::Enter));
+        assert!(app.expanded_calls.contains("focused-fixture"));
+    }
+
+    #[test]
+    fn focused_call_keeps_chat_caps_and_pages_through_the_full_text() {
+        let input = (0..240)
+            .map(|i| format!("input row {i}\n"))
+            .collect::<String>();
+        let result = (0..340)
+            .map(|i| format!("output row {i}\n"))
+            .collect::<String>();
+        let mut app = stored_call_fixture("fixture", &input, &result);
+        app.expanded_calls.insert("focused-fixture".into());
+        let screen = render(&mut app, 140, 24);
+        assert!(screen.contains("F6 full call"), "{screen}");
+        let chat = chat_lines(&mut app, 120, 20);
+        let preview: Vec<_> = chat.lines.iter().map(ToString::to_string).collect();
+        assert_eq!(
+            preview
+                .iter()
+                .filter(|line| line.contains("40 more lines"))
+                .count(),
+            2
+        );
+        assert!(preview
+            .iter()
+            .all(|line| !line.contains("input row 239") && !line.contains("output row 339")));
+
+        app.key(key(KeyCode::F(6)));
+        let pager = app.pager.as_ref().unwrap();
+        let result_header = pager
+            .lines
+            .iter()
+            .position(|line| line == "Result:")
+            .unwrap();
+        assert_eq!(pager.lines[1..result_header - 1].join("\n"), input);
+        assert_eq!(pager.lines[result_header + 1..].join("\n"), result);
+        app.key(key(KeyCode::End));
+        assert!(render(&mut app, 100, 12).contains("output row 339"));
+    }
+
+    #[test]
+    fn focused_call_displays_controls_safely_and_retains_all_json_fields() {
+        let mut app = stored_call_fixture(
+            "fixture\u{1b}\u{202e}",
+            "input\t\u{009b}\r\nnext line",
+            "result\u{1b}\u{0007}\u{2066}",
+        );
+        app.key(key(KeyCode::F(6)));
+        let pager = app.pager.as_ref().unwrap();
+        assert_eq!(pager.title, r"fixture\u{1b}⟨U+202E⟩ call");
+        assert_eq!(pager.lines[1], r"input\t\u{9b}\r");
+        assert_eq!(pager.lines[2], "next line");
+        assert_eq!(pager.lines.last().unwrap(), r"result\u{1b}\u{7}⟨U+2066⟩");
+        let screen = render(&mut app, 140, 24);
+        assert!(screen.contains(r"result\u{1b}\u{7}⟨U+2066⟩"), "{screen}");
+        assert!(!screen
+            .chars()
+            .any(|c| c == '\u{1b}' || text::is_bidi_control(c)));
+        app.key(key(KeyCode::Esc));
+
+        let json = serde_json::json!({
+            "diff": "diff --git a/fixture b/fixture\n--- a/fixture\n+++ b/fixture\n@@ -1 +1 @@\n-old\n+new\n",
+            "other": "retained field",
+        })
+        .to_string();
+        assert!(result_diff(&json).is_some());
+        app.messages[1].content = json.clone();
+        app.key(key(KeyCode::F(6)));
+        assert_eq!(app.pager.as_ref().unwrap().lines.last().unwrap(), &json);
+        render(&mut app, 44, 12);
+        for _ in 0..=json.len() / 8 {
+            app.key(key(KeyCode::Right));
+        }
+        assert!(render(&mut app, 44, 12).contains("retained field"));
+        app.key(key(KeyCode::Esc));
+        app.messages.pop();
+        app.key(key(KeyCode::F(6)));
+        assert_eq!(
+            app.pager.as_ref().unwrap().lines.last().unwrap(),
+            "Result unavailable."
+        );
+    }
+
+    #[test]
+    fn focused_call_hints_and_f6_follow_current_chat_ownership() {
+        let mut app = stored_call_fixture("fixture", "input", "result");
+        app.call_focus = Some(format!("msg:{}", app.messages[0].id));
+        let screen = render(&mut app, 140, 24);
+        assert!(screen.contains("Enter show focus"), "{screen}");
+        assert!(
+            !screen.contains("Enter send") && !screen.contains("F6 full call"),
+            "{screen}"
+        );
+        app.key(key(KeyCode::F(6)));
+        assert!(app.pager.is_none());
+        app.call_focus = Some("stale-call".into());
+        let screen = render(&mut app, 140, 24);
+        assert!(
+            !screen.contains("Enter toggle call")
+                && !screen.contains("Enter send")
+                && !screen.contains("F6 full call"),
+            "{screen}"
+        );
+        app.key(key(KeyCode::F(6)));
+        assert!(app.pager.is_none());
+
+        app.call_focus = Some("focused-fixture".into());
+        app.input.set("draft");
+        let screen = render(&mut app, 140, 24);
+        assert!(
+            screen.contains("Enter send") && !screen.contains("F6 full call"),
+            "{screen}"
+        );
+        app.key(key(KeyCode::F(6)));
+        assert!(app.pager.is_none());
+        assert_eq!(app.input, "draft");
+        app.input.clear();
+        app.input.search_older(&[] as &[&str]);
+        assert!(app.input.searching().is_some());
+        app.key(key(KeyCode::F(6)));
+        assert!(app.pager.is_none());
+
+        app.call_focus = Some("focused-fixture".into());
+        app.quit_confirm = true;
+        app.key(key(KeyCode::F(6)));
+        assert!(app.pager.is_none());
+        assert!(app.quit_confirm);
+        app.quit_confirm = false;
+        app.vim_mode = true;
+        app.vim_input.mode = vim::Mode::Insert;
+        app.key(key(KeyCode::F(6)));
+        assert!(app.pager.is_none());
+        assert_eq!(app.vim_input.mode, vim::Mode::Insert);
+        app.vim_input.mode = vim::Mode::Normal;
+        app.call_focus = Some("focused-fixture".into());
+        app.key(key(KeyCode::F(6)));
+        assert!(app.pager.is_some());
+    }
+
+    #[test]
+    fn focused_call_does_not_advertise_send_when_approval_remains_open() {
+        let mut app = stored_call_fixture("fixture", "input", "result");
+        app.vim_mode = true;
+        app.vim_input.mode = vim::Mode::Normal;
+        app.on_event(Event::PromotionApprovalRequested {
+            promotion_id: "synthetic-choice".into(),
+            tool_name: "fixture".into(),
+            reason: "Pending promotion".into(),
+            capabilities: vec![],
+            memory_mb: 64,
+        });
+        app.key(key(KeyCode::Tab));
+        assert!(app.input_focus);
+        let screen = render(&mut app, 140, 36);
+        assert!(
+            !screen.contains("Enter send") && !screen.contains("F6 full call"),
+            "{screen}"
+        );
+        app.key(key(KeyCode::Enter));
+        assert!(app.expanded_calls.contains("focused-fixture"));
+        app.key(key(KeyCode::F(6)));
+        assert!(app.pager.is_none());
+        assert_eq!(app.promotions.len(), 1);
+    }
+
+    #[test]
+    fn focused_call_waits_for_existing_proposal_or_branch_summary_review() {
+        let mut app = stored_call_fixture("fixture", "input", "result");
+        let (tx, rx) = mpsc::channel();
+        app.inbox = Some(rx);
+        app.pending.insert(9, Pending::ProposalDiff);
+        app.reviewing = Some("synthetic-proposal".into());
+        app.key(key(KeyCode::F(6)));
+        assert!(app.pager.is_none());
+        assert_eq!(app.reviewing.as_deref(), Some("synthetic-proposal"));
+        tx.send(ServerMessage::err(9, "synthetic unavailable diff".into()))
+            .unwrap();
+        app.drain_daemon();
+        assert!(!app.pending.contains_key(&9));
+        app.call_focus = Some("focused-fixture".into());
+        app.key(key(KeyCode::F(6)));
+        assert!(app.pager.is_some());
+        assert!(app.reviewing.is_none());
+        app.key(key(KeyCode::Char('a')));
+        app.key(key(KeyCode::Char('r')));
+        assert!(app.pager.is_some());
+        assert!(app.pending.is_empty());
+        app.key(key(KeyCode::Esc));
+
+        app.call_focus = Some("focused-fixture".into());
+        app.branch_summary.intent = Some(("source".into(), "target".into()));
+        app.key(key(KeyCode::F(6)));
+        assert!(app.pager.is_none());
+        app.key(key(KeyCode::Esc));
+        assert!(app.branch_summary.intent.is_none());
+        app.call_focus = Some("focused-fixture".into());
+        app.key(key(KeyCode::F(6)));
+        assert!(app.pager.is_some());
+    }
+
+    #[test]
+    fn focused_call_pairs_the_latest_occurrence_with_its_later_result() {
+        let mut app = stored_call_fixture("fixture", "earlier input", "earlier result");
+        let later = stored_call_fixture("fixture", "later input", "later result");
+        app.messages.push(later.messages[0].clone());
+        app.key(key(KeyCode::F(6)));
+        assert_eq!(
+            app.pager.as_ref().unwrap().lines,
+            ["Input:", "later input", "", "Result unavailable."]
+        );
+        app.messages.push(later.messages[1].clone());
+        app.key(key(KeyCode::Esc));
+        app.key(key(KeyCode::F(6)));
+        assert_eq!(
+            app.pager.as_ref().unwrap().lines,
+            ["Input:", "later input", "", "Result:", "later result"]
+        );
     }
 
     /// A rejected key goes back to the key step with the reason; an
@@ -21621,7 +27774,8 @@ mod tests {
     #[tokio::test(flavor = "multi_thread")]
     async fn empty_key_enter_reuses_a_saved_key_only_for_its_endpoint() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let _env = credential_env::EnvGuard::isolated();
+        let env = credential_env::EnvGuard::isolated();
+        env.set("FORMLESS_API_KEY", "synthetic-runtime-key");
         for changed_endpoint in [false, true] {
             let mut app = test_app();
             let saved_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -21672,6 +27826,7 @@ mod tests {
             app.wizard_key(key(KeyCode::Enter));
             let headers = server.await.unwrap();
             assert!(headers.starts_with("get /v1/models "));
+            assert!(!headers.contains("synthetic-runtime-key"));
             assert_eq!(
                 headers.contains("authorization: bearer synthetic-saved-key"),
                 !changed_endpoint,
@@ -21880,6 +28035,116 @@ mod tests {
     }
 
     #[test]
+    fn wizard_setup_does_not_persist_runtime_defaults() {
+        const FILE_URL: &str = "https://file-provider.example.invalid/v1";
+        const RUNTIME_URL: &str = "https://runtime-provider.example.invalid/v1";
+        const RUNTIME_MODEL: &str = "runtime-model";
+        const FILE_MODEL: &str = "file-model";
+        const CHOSEN_MODEL: &str = "chosen-model";
+        // Exercise the real environment loader without changing other tests' environment.
+        if std::env::var("FORMLESS_BASE_URL").as_deref() != Ok(RUNTIME_URL)
+            || std::env::var("FORMLESS_MODEL").as_deref() != Ok(RUNTIME_MODEL)
+            || std::env::var("FORMLESS_SECURE").as_deref() != Ok("1")
+        {
+            let mut child = std::process::Command::new(std::env::current_exe().unwrap());
+            child.env_clear();
+            for name in ["PATH", "SystemRoot", "WINDIR", "TEMP", "TMP", "TMPDIR"] {
+                if let Some(value) = std::env::var_os(name) {
+                    child.env(name, value);
+                }
+            }
+            let output = child
+                .args([
+                    "--exact",
+                    "tests::wizard_setup_does_not_persist_runtime_defaults",
+                ])
+                .env("FORMLESS_BASE_URL", RUNTIME_URL)
+                .env("FORMLESS_MODEL", RUNTIME_MODEL)
+                .env("FORMLESS_SECURE", "1")
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success()
+                    && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+                "{}\n{}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr),
+            );
+            return;
+        }
+
+        for (reopen, expected_model) in [(false, FILE_MODEL), (true, CHOSEN_MODEL)] {
+            let mut app = test_app();
+            app.paths.profile = format!("test-{}", uuid::Uuid::new_v4().simple());
+            let mut file = Config::default();
+            file.provider.base_url = FILE_URL.into();
+            file.provider.model = FILE_MODEL.into();
+            file.security.secure = false;
+            file.daemon.start_timeout_secs = 1;
+            file.save(&app.paths).unwrap();
+            // The real completion path may reconnect, but must not launch services.
+            let owner = formless_core::profile_lock::ProfileLock::owner(&app.paths).unwrap();
+            if reopen {
+                app.slash("setup");
+            } else {
+                app = App::new(app.paths.clone()).unwrap();
+                assert_eq!(app.model_label, RUNTIME_MODEL);
+            }
+            let wizard = app.wizard.as_mut().unwrap();
+            wizard.step = WizardStep::FetchModels;
+            wizard
+                .job_tx
+                .send(WizardJob::Models(
+                    wizard.generation,
+                    Ok(vec![
+                        RUNTIME_MODEL.into(),
+                        CHOSEN_MODEL.into(),
+                        FILE_MODEL.into(),
+                    ]),
+                ))
+                .unwrap();
+            app.wizard_poll();
+            if reopen {
+                assert_eq!(app.wizard.as_ref().unwrap().model(), FILE_MODEL);
+                for ch in CHOSEN_MODEL.chars() {
+                    app.wizard_key(key(KeyCode::Char(ch)));
+                }
+            }
+            app.wizard_key(key(KeyCode::Enter));
+            let wizard = app.wizard.as_mut().unwrap();
+            assert_eq!(wizard.step, WizardStep::PickEffort);
+            wizard.step = WizardStep::Probing;
+            wizard
+                .job_tx
+                .send(WizardJob::Probe(
+                    wizard.generation,
+                    Ok(ProbeResult {
+                        models: vec![],
+                        streaming: true,
+                        tool_calling: true,
+                        prompt_fallback: false,
+                    }),
+                ))
+                .unwrap();
+            app.wizard_poll();
+            assert!(
+                app.wizard.is_none(),
+                "the synthetic probe must complete setup"
+            );
+            let persisted = Config::load_file_only(&app.paths).unwrap();
+            assert_eq!(persisted.provider.base_url, FILE_URL);
+            assert_eq!(persisted.provider.model, expected_model);
+            assert!(!persisted.security.secure);
+            let effective = Config::load(&app.paths).unwrap();
+            assert_eq!(effective.provider.base_url, RUNTIME_URL);
+            assert_eq!(effective.provider.model, RUNTIME_MODEL);
+            assert!(effective.security.secure);
+            drop(owner);
+            std::fs::remove_dir_all(app.paths.data_dir.parent().unwrap()).unwrap();
+        }
+    }
+
+    #[test]
     fn wizard_remembers_saved_startup_options() {
         let mut cfg = Config::default();
         cfg.provider.base_url = "https://api.deepseek.com".into();
@@ -21915,6 +28180,7 @@ mod tests {
                 needs_attention: false,
                 created_at: String::new(),
                 updated_at: String::new(),
+                last_used_at: None,
                 recent: String::new(),
                 author: "agent".into(),
             },
@@ -21935,6 +28201,7 @@ mod tests {
                 needs_attention: true,
                 created_at: String::new(),
                 updated_at: String::new(),
+                last_used_at: None,
                 recent: String::new(),
                 author: "agent".into(),
             },
@@ -21950,6 +28217,7 @@ mod tests {
     fn edit_slash_prefills_last_user_message() {
         let mut app = test_app();
         let mk = |id: &str, role: &str, content: &str| MessageInfo {
+            generated_by: None,
             id: id.into(),
             session_id: "s1".into(),
             seq: 1,
@@ -22321,6 +28589,7 @@ mod tests {
     fn msg(role: &str, content: &str) -> MessageInfo {
         static NEXT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
         MessageInfo {
+            generated_by: None,
             id: format!(
                 "m{}",
                 NEXT.fetch_add(1, std::sync::atomic::Ordering::SeqCst)
@@ -22335,12 +28604,531 @@ mod tests {
     }
 
     #[test]
+    fn cached_timestamp_headers_refresh_only_when_visible() {
+        let mut app = test_app();
+        app.show_timestamps = true;
+        let created = chrono::DateTime::parse_from_rfc3339("2025-01-01T00:00:00Z")
+            .unwrap()
+            .with_timezone(&chrono::Utc);
+        let created_at = created.to_rfc3339();
+        app.messages = vec![msg("user", "first"), msg("assistant", "second")];
+        for message in &mut app.messages {
+            message.created_at.clone_from(&created_at);
+        }
+
+        let before = created + chrono::Duration::seconds(45);
+        let after = created + chrono::Duration::seconds(63);
+        let mut index = ChatIndex::default();
+        index.sync_at(&app, 80, before);
+        assert_eq!(index.render.timestamp_headers.len(), 2);
+        let header_text = |index: &ChatIndex, n: usize| {
+            index.render.lines[index.render.timestamp_headers[n].line]
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>()
+        };
+        assert!(header_text(&index, 0).contains("now"));
+        assert!(header_text(&index, 1).contains("now"));
+        let builds = index.message_builds;
+
+        assert_eq!(
+            index.refresh_visible_timestamps_at(&app, 0, 1, 80, after),
+            0
+        );
+        assert!(header_text(&index, 0).contains("1m"));
+        assert!(header_text(&index, 1).contains("now"));
+        assert_eq!(index.message_builds, builds);
+
+        let second_row = index.line_rows[index.render.timestamp_headers[1].line];
+        index.refresh_visible_timestamps_at(&app, second_row, 1, 80, after);
+        assert!(header_text(&index, 1).contains("1m"));
+        assert_eq!(index.message_builds, builds);
+    }
+
+    #[test]
+    fn long_transcript_streaming_frame_measurement() {
+        for history_size in [1_000, 5_000, 10_000] {
+            let app_with_history = || {
+                let mut app = test_app();
+                app.messages = (0..history_size)
+                    .map(|seq| {
+                        let mut message = msg(
+                            if seq % 2 == 0 { "user" } else { "assistant" },
+                            "A settled transcript line for the synthetic long-session fixture.",
+                        );
+                        message.seq = seq as i64;
+                        message.created_at = "2026-01-01T00:00:00Z".into();
+                        message
+                    })
+                    .collect();
+                app
+            };
+
+            let mut reference = app_with_history();
+            reference.reference_chat_render = true;
+            let reference_start = Instant::now();
+            reference.streaming.push_str("token0 ");
+            std::hint::black_box(render(&mut reference, 120, 30));
+            let reference_cold = reference_start.elapsed();
+            let reference_warm_start = Instant::now();
+            for token in 1..100 {
+                reference.streaming.push_str(&format!("token{token} "));
+                std::hint::black_box(render(&mut reference, 120, 30));
+            }
+            let reference_warm = reference_warm_start.elapsed();
+            let reference_total = reference_start.elapsed();
+
+            let mut indexed = app_with_history();
+            let indexed_start = Instant::now();
+            indexed.streaming.push_str("token0 ");
+            std::hint::black_box(render(&mut indexed, 120, 30));
+            let first_frame = indexed_start.elapsed();
+            let builds_after_initial_frame = indexed.chat_index.borrow().message_builds;
+            let parses_after_initial_frame = indexed.chat_index.borrow().metadata_parses;
+            assert_eq!(builds_after_initial_frame, history_size);
+            assert_eq!(parses_after_initial_frame, history_size);
+            let indexed_warm_start = Instant::now();
+            for token in 1..100 {
+                indexed.streaming.push_str(&format!("token{token} "));
+                std::hint::black_box(render(&mut indexed, 120, 30));
+            }
+            let indexed_warm = indexed_warm_start.elapsed();
+            let index = indexed.chat_index.borrow();
+            assert_eq!(index.message_builds, builds_after_initial_frame);
+            assert_eq!(index.metadata_parses, parses_after_initial_frame);
+            eprintln!(
+                "long-chat {history_size}/100-token full frames: reference-cold={reference_cold:?}, reference-warm-99={reference_warm:?}, reference-total={reference_total:?}, indexed-cold={first_frame:?}, indexed-warm-99={indexed_warm:?}, indexed-total={:?}",
+                indexed_start.elapsed()
+            );
+        }
+    }
+
+    #[test]
+    fn empty_markdown_renders_do_not_accumulate_cache_keys() {
+        let empty = markdown::render_with_links("", false, "  ", 80);
+        assert_eq!(rendered_size(&empty), 0);
+        let mut cache = MarkdownCache::default();
+        for width in 1..=64 {
+            for message in 0..32 {
+                cache.insert(
+                    MarkdownKey {
+                        id: format!("empty-{message}"),
+                        content_len: 0,
+                        width,
+                    },
+                    empty.clone(),
+                );
+            }
+        }
+        assert!(cache.entries.is_empty());
+        assert!(cache.lru.is_empty());
+        assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn chat_markdown_cache_is_byte_bounded_lru() {
+        let rendered = |byte: u8| markdown::Rendered {
+            lines: vec![Line::raw(String::from_utf8(vec![byte; 3_000_000]).unwrap())],
+            links: Vec::new(),
+        };
+        let key = |id: &str| MarkdownKey {
+            id: id.into(),
+            content_len: 3_000_000,
+            width: 80,
+        };
+        let (first, second, third) = (key("first"), key("second"), key("third"));
+        let mut cache = MarkdownCache::default();
+        cache.insert(first.clone(), rendered(b'a'));
+        cache.insert(second.clone(), rendered(b'b'));
+        assert!(cache.get(&first).is_some());
+        cache.insert(third.clone(), rendered(b'c'));
+        assert!(cache.entries.contains_key(&first));
+        assert!(!cache.entries.contains_key(&second));
+        assert!(cache.entries.contains_key(&third));
+        assert!(cache.bytes <= MARKDOWN_CACHE_BYTES);
+        cache.clear();
+        assert!(cache.entries.is_empty());
+        assert_eq!(cache.bytes, 0);
+    }
+
+    #[test]
+    fn chat_markdown_cache_accepts_exact_budget_and_skips_oversized_entry() {
+        let sample = markdown::Rendered {
+            lines: vec![Line::raw("x")],
+            links: Vec::new(),
+        };
+        let overhead = rendered_size(&sample) - 1;
+        let rendered = |size: usize| markdown::Rendered {
+            lines: vec![Line::raw("x".repeat(size - overhead))],
+            links: Vec::new(),
+        };
+        let exact = rendered(MARKDOWN_CACHE_BYTES);
+        assert_eq!(rendered_size(&exact), MARKDOWN_CACHE_BYTES);
+        let oversized = rendered(MARKDOWN_CACHE_BYTES + 1);
+        assert_eq!(rendered_size(&oversized), MARKDOWN_CACHE_BYTES + 1);
+
+        let exact_key = MarkdownKey {
+            id: "exact".into(),
+            content_len: 1,
+            width: 80,
+        };
+        let oversized_key = MarkdownKey {
+            id: "oversized".into(),
+            content_len: 2,
+            width: 80,
+        };
+        let mut cache = MarkdownCache::default();
+        cache.insert(exact_key.clone(), exact);
+        assert_eq!(cache.bytes, MARKDOWN_CACHE_BYTES);
+        assert!(cache.entries.contains_key(&exact_key));
+        cache.insert(oversized_key.clone(), oversized);
+        assert_eq!(cache.bytes, MARKDOWN_CACHE_BYTES);
+        assert!(cache.entries.contains_key(&exact_key));
+        assert!(!cache.entries.contains_key(&oversized_key));
+    }
+
+    #[test]
+    fn chat_index_matches_full_render_for_message_and_stream_content() {
+        let mut app = test_app();
+        let mut user = msg("user", "question");
+        user.seq = 1;
+        user.created_at = "2026-01-01T00:00:00Z".into();
+        let mut assistant = msg("assistant", "**answer** with [link](https://example.com)");
+        assistant.seq = 2;
+        assistant.created_at = "2026-01-02T00:00:00Z".into();
+        app.messages = vec![user, assistant];
+        app.show_timestamps = true;
+        app.streaming = "live answer".into();
+
+        let cached = chat_lines(&mut app, 100, 20);
+        let full = chat_lines_uncached(&app, 100, 20);
+        assert_eq!(cached.lines, full.lines);
+        assert_eq!(cached.markdown_links, full.markdown_links);
+        assert_eq!(cached.user_lines, full.user_lines);
+        assert_eq!(cached.image_lines, full.image_lines);
+        assert_eq!(cached.call_lines, full.call_lines);
+        assert_eq!(cached.search_line, full.search_line);
+        let index = app.chat_index.borrow();
+        assert_eq!(index.layouts.len(), 2);
+        assert_eq!(index.layouts[0].seq, 1);
+        assert_eq!(index.layouts[1].seq, 2);
+        assert!(index.layouts.iter().all(|layout| layout.width == 100));
+    }
+
+    #[test]
+    fn same_count_message_reload_and_width_change_refresh_the_index() {
+        let mut app = test_app();
+        let mut original = msg("assistant", "old answer");
+        original.meta = Some(
+            serde_json::json!({"tool_calls":[{"id":"old-call","function":{"name":"read","arguments":"{}"}}]})
+                .to_string(),
+        );
+        app.replace_messages(vec![original.clone()]);
+        render(&mut app, 120, 30);
+        let first_parses = app.chat_index.borrow().metadata_parses;
+
+        original.content = "reloaded answer".into();
+        original.meta = Some(
+            serde_json::json!({"tool_calls":[{"id":"new-call","function":{"name":"write","arguments":"{}"}}]})
+                .to_string(),
+        );
+        app.replace_messages(vec![original]);
+        let screen = render(&mut app, 120, 30);
+        assert!(screen.contains("reloaded answer"), "{screen}");
+        {
+            let index = app.chat_index.borrow();
+            assert_eq!(index.metadata_parses, first_parses + 1);
+            assert!(!index.called.contains("old-call"));
+            assert!(index.called.contains("new-call"));
+        }
+
+        let first_width_builds = app.chat_index.borrow().message_builds;
+        let first_width_parses = app.chat_index.borrow().metadata_parses;
+        render(&mut app, 80, 24);
+        let width = usize::from(app.chat_area.unwrap().width);
+        let height = usize::from(app.chat_area.unwrap().height);
+        let indexed = chat_lines(&mut app, width, height);
+        let full = chat_lines_uncached(&app, width, height);
+        assert_eq!(indexed.lines, full.lines);
+        let index = app.chat_index.borrow();
+        assert_eq!(index.layouts[0].width, width);
+        assert_eq!(index.message_builds, first_width_builds + 1);
+        assert_eq!(index.metadata_parses, first_width_parses + 1);
+    }
+
+    #[test]
+    fn focus_and_expansion_changes_reuse_incremental_metadata_indexes() {
+        let mut app = test_app();
+        app.messages = (0..80)
+            .map(|seq| {
+                let mut message = msg("assistant", &format!("history {seq}"));
+                message.seq = seq as i64;
+                message.created_at = "2026-01-01T00:00:00Z".into();
+                if seq == 30 {
+                    message.meta = Some(
+                        serde_json::json!({"tool_calls":[{"id":"focus-call","function":{"name":"read","arguments":"{}"}}]})
+                            .to_string(),
+                    );
+                }
+                message
+            })
+            .collect();
+        render(&mut app, 120, 30);
+        let (initial_builds, initial_parses) = {
+            let index = app.chat_index.borrow();
+            (index.message_builds, index.metadata_parses)
+        };
+
+        app.call_focus = Some("focus-call".into());
+        render(&mut app, 120, 30);
+        assert_eq!(
+            app.chat_index.borrow().message_builds,
+            initial_builds + (80 - 30)
+        );
+        assert_eq!(app.chat_index.borrow().metadata_parses, initial_parses);
+        assert!(app.chat_index.borrow().render.focus_line.is_some());
+
+        app.toggle_expanded_call("focus-call");
+        render(&mut app, 120, 30);
+        assert_eq!(
+            app.chat_index.borrow().message_builds,
+            initial_builds + 2 * (80 - 30)
+        );
+        assert_eq!(app.chat_index.borrow().metadata_parses, initial_parses);
+        assert!(chat_lines(&mut app, 118, 28)
+            .lines
+            .iter()
+            .any(|line| line.to_string().contains("input")));
+    }
+
+    #[test]
+    fn scrolled_visible_rows_and_links_match_uncached_renderer() {
+        let mut app = test_app();
+        app.messages = (0..50)
+            .map(|seq| {
+                let mut message = msg(
+                    "assistant",
+                    &format!("answer {seq} with [link {seq}](https://example.com/{seq})"),
+                );
+                message.seq = seq as i64;
+                message.created_at = "2026-01-01T00:00:00Z".into();
+                message
+            })
+            .collect();
+        app.chat_scroll_top = Some(0);
+        render(&mut app, 100, 14);
+        let area = app.chat_area.unwrap();
+        let width = area.width;
+        let height = usize::from(area.height);
+        let full = chat_lines_uncached(&app, usize::from(width), height);
+        let (full_starts, full_rows) = wrapped_line_rows(&full.lines, width);
+        let scroll_top = app
+            .chat_scroll_top
+            .unwrap_or_else(|| full_rows.saturating_sub(height));
+        let (expected_visible, expected_offset) = visible_chat_lines(
+            &full.lines,
+            &full_starts,
+            full_rows,
+            &[],
+            &[],
+            scroll_top,
+            height,
+        );
+        let mut expected_links = Vec::new();
+        let outer_x = area.x.saturating_sub(1);
+        let outer_y = area.y.saturating_sub(1);
+        for link in &full.markdown_links {
+            let Some(&row) = full_starts.get(link.row) else {
+                continue;
+            };
+            if row < scroll_top
+                || row >= scroll_top + height
+                || full.lines[link.row].width() > usize::from(width)
+            {
+                continue;
+            }
+            expected_links.push(links::Painted {
+                y: outer_y + 1 + (row - scroll_top) as u16,
+                x0: outer_x + 1 + link.columns.start as u16,
+                x1: outer_x + link.columns.end as u16,
+                url: link.target.to_string(),
+            });
+        }
+
+        let index = app.chat_index.borrow();
+        let mut tail = ChatRender::default();
+        append_chat_tail(
+            &app,
+            usize::from(width),
+            height,
+            &mut tail,
+            index.group.clone(),
+        );
+        let (tail_starts, _) = wrapped_line_rows(&tail.lines, width);
+        let (indexed_visible, indexed_offset) = visible_chat_lines(
+            &index.render.lines,
+            &index.line_rows,
+            index.total_rows,
+            &tail.lines,
+            &tail_starts,
+            scroll_top,
+            height,
+        );
+        assert_eq!(indexed_visible, expected_visible);
+        assert_eq!(indexed_offset, expected_offset);
+        assert_eq!(app.chat_markdown_links, expected_links);
+        assert!(expected_links.len() < full.markdown_links.len());
+    }
+
+    #[test]
+    fn run_usage_and_session_runs_refresh_cached_footers() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        let mut answer = msg("assistant", "completed answer");
+        answer.created_at = "2026-01-01T00:00:30Z".into();
+        app.replace_messages(vec![answer]);
+        let run = RunMetricsInfo {
+            run_id: "run-1".into(),
+            session_id: "s1".into(),
+            status: "completed".into(),
+            outcome: "completed".into(),
+            rating: String::new(),
+            steps: 1,
+            tool_calls: 0,
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            duration_ms: 1_000,
+            created_at: "2026-01-01T00:00:00Z".into(),
+        };
+        app.replace_session_runs(vec![run.clone()]);
+        app.run_usage.insert(
+            "s1".into(),
+            formless_protocol::UsageInfo {
+                cost: Some(0.04),
+                ..Default::default()
+            },
+        );
+        assert!(render(&mut app, 120, 30).contains("$0.04"));
+        let first_parses = app.chat_index.borrow().metadata_parses;
+
+        app.on_event(Event::RunUsage {
+            session_id: "s1".into(),
+            run_id: "run-1".into(),
+            usage: formless_protocol::UsageInfo {
+                cost: Some(0.45),
+                ..Default::default()
+            },
+        });
+        assert!(render(&mut app, 120, 30).contains("$0.45"));
+        assert_eq!(app.chat_index.borrow().metadata_parses, first_parses + 1);
+
+        let mut updated_run = run;
+        updated_run.status = "interrupted".into();
+        app.replace_session_runs(vec![updated_run]);
+        assert!(render(&mut app, 120, 30).contains("interrupted after 1s"));
+        assert_eq!(app.chat_index.borrow().metadata_parses, first_parses + 2);
+    }
+
+    #[test]
+    fn markdown_cache_keeps_entries_and_chat_work_flat_past_1024_messages() {
+        let mut app = test_app();
+        app.messages = (0..1_024)
+            .map(|seq| {
+                let mut message = msg("assistant", &format!("message {seq}"));
+                message.seq = seq as i64;
+                message.created_at = "2026-01-01T00:00:00Z".into();
+                message
+            })
+            .collect();
+        let initial_start = Instant::now();
+        render(&mut app, 120, 30);
+        let initial_time = initial_start.elapsed();
+        let initial_builds = app.chat_index.borrow().message_builds;
+        let initial_entries = app.md_cache.borrow().entries.len();
+        assert_eq!(initial_builds, 1_024);
+        assert_eq!(initial_entries, 1_024);
+
+        let mut timings = Vec::new();
+        let mut entry_counts = vec![initial_entries];
+        for seq in 1_024..1_026 {
+            let mut message = msg("assistant", &format!("message {seq}"));
+            message.seq = seq as i64;
+            message.created_at = "2026-01-01T00:00:00Z".into();
+            app.messages.push(message);
+            let start = Instant::now();
+            render(&mut app, 120, 30);
+            timings.push(start.elapsed());
+            entry_counts.push(app.md_cache.borrow().entries.len());
+            assert_eq!(
+                app.chat_index.borrow().message_builds,
+                initial_builds + (seq - 1_023) as usize
+            );
+            assert!(app.md_cache.borrow().bytes <= MARKDOWN_CACHE_BYTES);
+        }
+        let warm_start = Instant::now();
+        render(&mut app, 120, 30);
+        let subsequent_warm = warm_start.elapsed();
+        entry_counts.push(app.md_cache.borrow().entries.len());
+        assert_eq!(app.md_cache.borrow().entries.len(), 1_026);
+        let index = app.chat_index.borrow();
+        assert_eq!(index.layouts[1_025].seq, 1_025);
+        assert_eq!(index.layouts[1_025].width, 118);
+        assert_eq!(entry_counts, [1_024, 1_025, 1_026, 1_026]);
+        eprintln!(
+            "indexed cache boundary 1024/1025/1026/subsequent: entries={entry_counts:?}, cold-1024={initial_time:?}, appends-1025/1026={timings:?}, warm-subsequent={subsequent_warm:?}"
+        );
+    }
+
+    #[test]
+    fn chat_call_and_result_indexes_update_incrementally() {
+        let mut app = test_app();
+        let mut assistant = msg("assistant", "Checking the result.");
+        assistant.meta = Some(
+            serde_json::json!({
+                "tool_calls": [{
+                    "id": "call-1",
+                    "function": {"name": "read", "arguments": "{}"}
+                }]
+            })
+            .to_string(),
+        );
+        assistant.seq = 1;
+        assistant.created_at = "2026-01-01T00:00:00Z".into();
+        app.messages.push(assistant);
+        render(&mut app, 120, 30);
+        let initial_builds = app.chat_index.borrow().message_builds;
+        assert!(app.chat_index.borrow().called.contains("call-1"));
+        assert!(!app.chat_index.borrow().results.contains_key("call-1"));
+
+        let mut result = msg("tool", "finished successfully");
+        result.meta = Some(serde_json::json!({"tool_call_id": "call-1"}).to_string());
+        result.seq = 2;
+        result.created_at = "2026-01-01T00:00:01Z".into();
+        app.messages.push(result);
+        let screen = render(&mut app, 120, 30);
+        let index = app.chat_index.borrow();
+        assert_eq!(index.message_builds, initial_builds + 2);
+        assert_eq!(index.results.get("call-1"), Some(&1));
+        assert!(screen.contains("finished successfully"), "{screen}");
+        assert_eq!(index.render.call_lines.len(), 1);
+    }
+
+    fn workflow_kickoff_content() -> String {
+        format!(
+            "Run each selected feature in an isolated harness.\n{}\nFinal instruction \u{1b}[31m",
+            "Detailed workflow instruction. ".repeat(100)
+        )
+    }
+
+    #[test]
     fn stored_stops_remain_visible_when_history_is_opened() {
         let mut app = test_app();
         let mut partial = msg("assistant", "A partial answer");
         partial.meta =
             Some(r#"{"stop_reason":"model_context_window_exceeded","truncated":true}"#.into());
         app.messages = vec![partial.clone()];
+        app.invalidate_chat_index();
         let screen = render(&mut app, 120, 30);
         assert!(screen.contains("A partial answer"), "{screen}");
         assert!(
@@ -22349,10 +29137,12 @@ mod tests {
         );
         partial.meta = Some(r#"{"truncated":true}"#.into());
         app.messages = vec![partial.clone()];
+        app.invalidate_chat_index();
         assert!(render(&mut app, 120, 30)
             .contains("The answer was cut off at the model's output token limit."));
         partial.meta = None;
         app.messages = vec![partial];
+        app.invalidate_chat_index();
         let screen = render(&mut app, 120, 30);
         assert!(
             !screen.contains("The answer stopped") && !screen.contains("The answer was cut off"),
@@ -22395,11 +29185,11 @@ mod tests {
     fn incremental_streaming_render_matches_a_full_render() {
         let doc = "# Title\n\nSome **bold** text and `code`.\n\n- one\n- two\n\n\
                    1. first\n2. second\n\n```rust\nfn main() {\n\n    println!(\"hi\");\n}\n```\n\n\
-                   > quoted\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nThe end.";
+                   > quoted\n\n| a | b |\n|---|---|\n| 1 | 2 |\n\nThe [ending](https://example.com/end.).";
         let mut app = test_app();
         for cut in (0..=doc.len()).filter(|i| doc.is_char_boundary(*i)) {
             app.streaming = doc[..cut].to_string();
-            let full = markdown::render(&app.streaming, app.color, "  ", 60);
+            let full = markdown::render_with_links(&app.streaming, app.color, "  ", 60);
             assert_eq!(app.streaming_markdown(60), full, "cut at {cut}");
         }
     }
@@ -22909,6 +29699,144 @@ mod tests {
     }
 
     #[test]
+    fn settings_form_paging_reads_the_body_without_submitting_or_revealing_masked_text() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.view = View::Settings;
+        let mut form = settings::Form::provider(None);
+        form.review = (0..16).map(|i| format!("review row {i:02}")).collect();
+        form.error = Some("fixture error at end".into());
+        form.fields[0].masked = true;
+        let masked = "ab界e\u{301}";
+        form.fields[0].input.set(masked);
+        app.settings_form = Some(form);
+
+        let first = render(&mut app, 65, 9);
+        assert!(first.contains("••••▏"), "{first}");
+        assert!(first.contains("Enter next, then save"), "{first}");
+        assert!(first.contains("PgUp/PgDn scroll form"), "{first}");
+        assert!(!first.contains("ab界"), "{first}");
+        let form = app.settings_form.as_ref().unwrap();
+        let original_index = form.idx;
+        let original_cursor = form.fields[original_index].input.cursor_byte();
+        let original_top = form.viewport.get().top;
+
+        app.key(KeyEvent::new(KeyCode::PageDown, KeyModifiers::CONTROL));
+        assert_eq!(
+            app.settings_form.as_ref().unwrap().viewport.get().top,
+            original_top
+        );
+        for _ in 0..32 {
+            app.key(key(KeyCode::PageUp));
+        }
+        let intro = render(&mut app, 65, 9);
+        assert!(intro.contains("review row 00"), "{intro}");
+        for _ in 0..32 {
+            app.key(key(KeyCode::PageDown));
+        }
+        let tail = render(&mut app, 65, 9);
+        assert!(tail.contains("fixture error at end"), "{tail}");
+        assert!(tail.contains("Enter next, then save"), "{tail}");
+        let form = app.settings_form.as_ref().unwrap();
+        assert_eq!(form.idx, original_index);
+        assert_eq!(
+            form.fields[original_index].input.cursor_byte(),
+            original_cursor
+        );
+        assert_eq!(form.fields[original_index].input, masked);
+        assert_eq!(form.error.as_deref(), Some("fixture error at end"));
+        assert!(sent.try_recv().is_err());
+
+        app.key(key(KeyCode::Left));
+        let followed = render(&mut app, 65, 9);
+        assert!(followed.contains("••••▏"), "{followed}");
+        assert!(!followed.contains("ab界"), "{followed}");
+        app.paste("X");
+        let edited = render(&mut app, 65, 9);
+        assert!(edited.contains("•••••▏"), "{edited}");
+        assert!(!edited.contains("ab界"), "{edited}");
+        app.key(key(KeyCode::Tab));
+        let next_field = render(&mut app, 65, 9);
+        assert_eq!(app.settings_form.as_ref().unwrap().idx, original_index + 1);
+        assert!(next_field.contains("› base_url"), "{next_field}");
+        assert!(sent.try_recv().is_err());
+    }
+
+    fn render_only_settings_form(form: &settings::Form, width: u16, height: u16) -> String {
+        let backend = ratatui::backend::TestBackend::new(width, height);
+        let mut terminal = Terminal::new(backend).unwrap();
+        terminal
+            .draw(|frame| draw_settings_form(frame, form, false, true))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        (0..height)
+            .map(|y| {
+                (0..width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+                    + "\n"
+            })
+            .collect()
+    }
+
+    #[test]
+    fn settings_form_reflows_wide_graphemes_and_keeps_the_tiny_footer_reachable() {
+        let mut form = settings::Form::provider(None);
+        let value = format!("{} end", "界e\u{301}".repeat(65));
+        form.fields[0].input.set(&value);
+        for (width, height) in [(60, 18), (27, 8), (1, 1), (15, 2), (60, 20)] {
+            let screen = render_only_settings_form(&form, width, height);
+            let viewport = form.viewport.get();
+            assert!(viewport.top <= viewport.max_top);
+            assert!(viewport.page > 0 && viewport.page <= usize::from(height));
+            assert!(screen.contains('▏'), "{width}x{height}: {screen}");
+        }
+        let screen = render_only_settings_form(&form, 60, 20);
+        assert!(
+            screen.contains("e\u{301}") && screen.contains("end▏"),
+            "{screen}"
+        );
+        assert!(screen.contains("Enter next, then save"), "{screen}");
+        render_only_settings_form(&form, 15, 2);
+        let mut viewport = form.viewport.get();
+        for _ in 0..viewport.max_top {
+            viewport.page(true);
+        }
+        form.viewport.set(viewport);
+        let tail = render_only_settings_form(&form, 15, 2);
+        assert!(
+            tail.split_whitespace()
+                .collect::<Vec<_>>()
+                .join(" ")
+                .contains("Esc cancel"),
+            "{tail}"
+        );
+        assert_eq!(form.fields[0].input, value.as_str());
+        assert_eq!(form.idx, 0);
+    }
+
+    #[test]
+    fn settings_form_preserves_wide_text_at_narrow_and_right_edges() {
+        for width in 2..=5 {
+            let mut form = settings::Form::provider(None);
+            form.fields[0].input.set("a界");
+            let screen = render_only_settings_form(&form, width, 16);
+            assert!(screen.contains('界'), "{width} columns: {screen}");
+        }
+        for width in 2..=8 {
+            let value = format!("{}界", "a".repeat(usize::from(width - 1)));
+            let rows = settings_form_rows(Line::raw(&value), width);
+            assert_eq!(
+                rows.iter().map(ToString::to_string).collect::<String>(),
+                value,
+                "{width} columns"
+            );
+            assert!(rows.iter().all(|row| row.width() <= usize::from(width)));
+        }
+    }
+
+    #[test]
     fn active_settings_form_owns_tabs_after_overlays_without_hidden_form_capture() {
         let mut app = test_app();
         let (client, sent) = DaemonClient::recording();
@@ -22958,16 +29886,24 @@ mod tests {
                 .collect::<Vec<_>>(),
             cursors
         );
+        render(&mut app, 65, 9);
+        let form_top = app.settings_form.as_ref().unwrap().viewport.get().top;
         app.pager = Some(Pager {
             title: "overlay".into(),
             lines: vec!["first".into()],
             top: 0,
             left: 0,
+            viewport: Default::default(),
             styled: Vec::new(),
         });
         app.key(key(KeyCode::Tab));
         app.key(key(KeyCode::BackTab));
+        app.key(key(KeyCode::PageDown));
         assert_eq!(app.settings_form.as_ref().unwrap().idx, 0);
+        assert_eq!(
+            app.settings_form.as_ref().unwrap().viewport.get().top,
+            form_top
+        );
         assert!(app.pager.is_some());
         assert_eq!(app.view, View::Settings);
         assert!(
@@ -23059,6 +29995,7 @@ mod tests {
             .iter()
             .enumerate()
             .map(|(i, c)| MessageInfo {
+                generated_by: None,
                 id: format!("m{i}"),
                 session_id: "s1".into(),
                 seq: i as i64,
@@ -23169,6 +30106,83 @@ mod tests {
     }
 
     #[test]
+    fn settings_editors_place_the_hardware_cursor_in_the_focused_field() {
+        use ratatui::backend::{Backend, TestBackend};
+        let mut app = test_app();
+        Config::default().save(&app.paths).unwrap();
+        app.view = View::Settings;
+        let setting = "provider.stall_notice_secs";
+        app.settings_sel = app
+            .settings_rows()
+            .iter()
+            .position(|row| row.key == setting)
+            .unwrap();
+        app.settings_edit = Some((setting.into(), input::InputLine::from("abc")));
+        app.key(key(KeyCode::Left));
+        app.key(key(KeyCode::Left));
+        let mut terminal = Terminal::new(TestBackend::new(80, 25)).unwrap();
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let caret = terminal.backend_mut().get_cursor_position().unwrap();
+        assert_eq!(
+            terminal.backend().buffer()[(caret.x - 1, caret.y)].symbol(),
+            "a"
+        );
+        assert_eq!(
+            terminal.backend().buffer()[(caret.x, caret.y)].symbol(),
+            "b"
+        );
+        app.key(key(KeyCode::Char('X')));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        terminal
+            .backend_mut()
+            .assert_cursor_position((caret.x + 1, caret.y));
+        assert_eq!(
+            terminal.backend().buffer()[(caret.x, caret.y)].symbol(),
+            "X"
+        );
+
+        app.slash("mcp add postgres");
+        let form = app.settings_form.as_mut().unwrap();
+        form.idx = 1;
+        form.fields[1].input = input::InputLine::from("界e\u{301}S");
+        app.key(key(KeyCode::Left));
+        app.key(key(KeyCode::Left));
+        terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+        let masked = terminal.backend_mut().get_cursor_position().unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(masked.x - 1, masked.y)].symbol(), "•");
+        assert_eq!(buffer[(masked.x, masked.y)].symbol(), "•");
+        assert_eq!(buffer[(masked.x + 1, masked.y)].symbol(), "•");
+        assert_ne!(buffer[(masked.x + 2, masked.y)].symbol(), "•");
+        assert!(!render(&mut app, 80, 25).contains("界e\u{301}S"));
+
+        app.paste(&"a".repeat(30));
+        let mut narrow = Terminal::new(TestBackend::new(16, 9)).unwrap();
+        narrow.draw(|frame| draw(frame, &mut app)).unwrap();
+        let scrolled = narrow.backend_mut().get_cursor_position().unwrap();
+        assert!(scrolled.x > 0 && scrolled.x < 15 && scrolled.y > 0 && scrolled.y < 8);
+        app.pager = Some(Pager {
+            title: "Topmost pager".into(),
+            lines: vec!["visible".into()],
+            top: 0,
+            left: 0,
+            viewport: Default::default(),
+            styled: Vec::new(),
+        });
+        narrow.backend_mut().set_cursor_position((0, 0)).unwrap();
+        narrow.draw(|frame| draw(frame, &mut app)).unwrap();
+        narrow.backend_mut().assert_cursor_position((0, 0));
+        app.pager = None;
+        for size in [1, 2, 3] {
+            let mut tiny = Terminal::new(TestBackend::new(size, size)).unwrap();
+            tiny.draw(|frame| draw_settings(frame, frame.area(), &app))
+                .unwrap();
+            let pos = tiny.backend_mut().get_cursor_position().unwrap();
+            assert!(pos.x < size && pos.y < size);
+        }
+    }
+
+    #[test]
     fn settings_selected_help_wraps_and_file_pointers_cannot_save() {
         let mut app = test_app();
         let mut cfg = Config::default();
@@ -23212,9 +30226,10 @@ mod tests {
         assert!(all.contains("Configuredvalue:matchesdefault"));
         assert!(all.contains("Everytextcolour"));
         app.key(KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        render(&mut app, 80, 10);
         assert_eq!(
             app.pager.as_ref().unwrap().top,
-            app.pager.as_ref().unwrap().lines.len() - 1
+            app.pager.as_ref().unwrap().lines.len().saturating_sub(8)
         );
         app.key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
         assert!(app.pager.is_none());
@@ -23341,6 +30356,164 @@ mod tests {
     }
 
     #[test]
+    fn naming_auto_download_requires_tui_confirmation() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut app = test_app();
+        app.open_view(View::Settings);
+        let row = app
+            .settings_rows()
+            .iter()
+            .position(|row| row.key == "naming.auto_download")
+            .unwrap();
+        app.settings_sel = row;
+        assert_eq!(app.settings_rows()[row].value, "off");
+
+        app.key(key(KeyCode::Enter));
+        assert!(app.settings_download_armed);
+        assert!(app.settings_saving.is_none());
+        let screen = render(&mut app, 80, 24);
+        assert!(screen.contains("409 MiB"), "{screen}");
+        assert!(screen.contains("heuristic"), "{screen}");
+        assert!(screen.contains("Type y to allow"), "{screen}");
+
+        for code in [KeyCode::Enter, KeyCode::Char(' ')] {
+            app.key(key(code));
+            assert!(app.settings_download_armed);
+            assert!(app.settings_saving.is_none());
+        }
+
+        app.key(key(KeyCode::Esc));
+        assert!(!app.settings_download_armed);
+        assert!(app.settings_saving.is_none());
+        assert_eq!(
+            app.settings_rows()
+                .iter()
+                .find(|row| row.key == "naming.auto_download")
+                .unwrap()
+                .value,
+            "off"
+        );
+
+        app.open_view(View::Settings);
+        assert_eq!(app.view, View::Settings);
+        assert!(!app.settings_download_armed);
+        let row = app
+            .settings_rows()
+            .iter()
+            .position(|row| row.key == "naming.auto_download")
+            .unwrap();
+        app.settings_sel = row;
+        app.key(key(KeyCode::Enter));
+        assert!(app.settings_download_armed);
+        app.open_view(View::Chat);
+        assert_eq!(app.view, View::Chat);
+        assert!(!app.settings_download_armed);
+        app.open_view(View::Settings);
+        assert_eq!(app.view, View::Settings);
+        assert!(!app.settings_download_armed);
+        app.settings_sel = row;
+        app.key(key(KeyCode::Enter));
+        assert!(app.settings_download_armed);
+        app.key(key(KeyCode::Char('y')));
+        assert_eq!(app.settings_saving.as_deref(), Some("naming.auto_download"));
+        assert!(!app.settings_download_armed);
+    }
+
+    #[test]
+    fn naming_auto_download_confirmation_precedes_pending_approval_decision() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut app = test_app();
+        app.open_view(View::Settings);
+        let row = app
+            .settings_rows()
+            .iter()
+            .position(|row| row.key == "naming.auto_download")
+            .unwrap();
+        app.settings_sel = row;
+        app.key(key(KeyCode::Enter));
+        assert!(app.settings_download_armed);
+
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.on_event(Event::ApprovalRequested {
+            context: None,
+            approval_id: "pending-approval".into(),
+            session_id: "s1".into(),
+            tool_name: "create_tool".into(),
+            version: 1,
+            capabilities: Vec::new(),
+            memory_mb: 256,
+            detail: None,
+            already_allowed: Vec::new(),
+            code_preview: None,
+            tool_id: Some("tool-1".into()),
+            batch: None,
+            path_options: Vec::new(),
+        });
+        assert_eq!(app.view, View::Settings);
+        assert!(app.settings_download_armed);
+        assert_eq!(app.approvals.len(), 1);
+
+        app.key(key(KeyCode::Char('y')));
+
+        assert_eq!(app.settings_saving.as_deref(), Some("naming.auto_download"));
+        assert!(!app.settings_download_armed);
+        assert_eq!(
+            app.approvals.front().unwrap().approval_id,
+            "pending-approval"
+        );
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::SetSetting { key, value }
+                if key == "naming.auto_download" && value == serde_json::json!(true)
+        ));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn naming_auto_download_cannot_be_enabled_without_a_supported_model() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut app = test_app();
+        let mut cfg = Config::default();
+        cfg.naming.model.clear();
+        cfg.save(&app.paths).unwrap();
+        app.open_view(View::Settings);
+
+        let rows = app.settings_rows();
+        assert_eq!(
+            rows.iter()
+                .find(|row| row.key == "naming.model_size")
+                .unwrap()
+                .value,
+            "—"
+        );
+        let row = rows
+            .iter()
+            .position(|row| row.key == "naming.auto_download")
+            .unwrap();
+        app.settings_sel = row;
+        app.key(key(KeyCode::Enter));
+
+        assert!(!app.settings_download_armed);
+        assert!(app.settings_saving.is_none());
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note.contains("downloads are unavailable")));
+        app.key(key(KeyCode::Char('y')));
+        assert!(app.settings_saving.is_none());
+        assert_eq!(
+            app.settings_rows()
+                .iter()
+                .find(|row| row.key == "naming.auto_download")
+                .unwrap()
+                .value,
+            "off"
+        );
+    }
+
+    #[test]
     fn question_panel_answers_with_arrow_keys_and_goes_back() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let opt = |l: &str, d: Option<&str>| QuestionOption {
@@ -23350,6 +30523,9 @@ mod tests {
         let mut app = test_app();
         app.current = Some("s".into());
         app.on_event(Event::UserQuestion {
+            user_only: false,
+            topic_id: None,
+            attempt_id: None,
             question_id: "q".into(),
             session_id: "s".into(),
             question: String::new(),
@@ -23393,6 +30569,329 @@ mod tests {
         app.key(key(KeyCode::Enter));
         assert!(app.questions.is_empty(), "all answered and sent");
         assert!(app.notes.iter().any(|n| n == "answered: just auth"));
+    }
+
+    #[test]
+    fn question_answers_require_the_advertised_ask_user_feature() {
+        let (client, requests) = DaemonClient::recording_with_features(&[]);
+        let mut app = test_app();
+        app.client = Some(client);
+        app.on_event(Event::UserQuestion {
+            user_only: false,
+            topic_id: None,
+            attempt_id: None,
+            question_id: "q".into(),
+            session_id: "s1".into(),
+            question: "Continue?".into(),
+            options: Vec::new(),
+            questions: Vec::new(),
+        });
+
+        app.answer_question(
+            0,
+            QuestionAnswer {
+                selected: Vec::new(),
+                text: Some("yes".into()),
+            },
+        );
+
+        assert_eq!(app.questions[0].answers.len(), 0);
+        assert!(requests.try_iter().next().is_none());
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note == "Update the daemon to answer: ask_user is unavailable."));
+    }
+
+    #[test]
+    fn active_question_owns_enter_and_hides_kickoff_focus_hint() {
+        let mut app = test_app();
+        let mut kickoff = msg("user", "raw workflow instructions");
+        kickoff.id = "kickoff".into();
+        kickoff.generated_by = Some("topic_kickoff".into());
+        app.messages = vec![kickoff];
+        app.call_focus = Some("msg:kickoff".into());
+        app.on_event(Event::UserQuestion {
+            user_only: false,
+            topic_id: None,
+            attempt_id: None,
+            question_id: "q1".into(),
+            session_id: "s1".into(),
+            question: String::new(),
+            options: Vec::new(),
+            questions: vec![Question {
+                question: "Which approach?".into(),
+                header: None,
+                options: vec![QuestionOption {
+                    label: "Continue".into(),
+                    description: None,
+                }],
+                multi_select: false,
+            }],
+        });
+
+        let chat = chat_lines(&mut app, 120, 24);
+        let chat_text = chat
+            .lines
+            .iter()
+            .map(|line| {
+                line.spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(chat_text.contains("Workflow kickoff for this topic."));
+        assert!(!chat_text.contains("Enter view raw instructions"));
+        assert!(!app.call_focus_key(&KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE)));
+
+        let screen = render(&mut app, 120, 30);
+        assert!(screen.contains("Which approach?"), "{screen}");
+        assert!(!screen.contains("Enter view raw instructions"), "{screen}");
+        let (client, requests) = DaemonClient::recording();
+        app.client = Some(client);
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+        assert!(app.pager.is_none());
+        assert!(app.questions.is_empty());
+        assert!(requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .any(|envelope| matches!(&envelope.request, Request::AnswerQuestion { .. })));
+    }
+
+    #[test]
+    fn rejected_free_text_answer_restores_the_question_prompt() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let (client, requests) = DaemonClient::recording();
+        let (incoming_tx, incoming_rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.client = Some(client);
+        app.inbox = Some(incoming_rx);
+        app.on_event(Event::UserQuestion {
+            user_only: true,
+            topic_id: Some("topic".into()),
+            attempt_id: Some("attempt".into()),
+            question_id: "q1".into(),
+            session_id: "s1".into(),
+            question: String::new(),
+            options: Vec::new(),
+            questions: vec![Question {
+                question: "Choose an offered option".into(),
+                header: None,
+                options: vec![
+                    QuestionOption {
+                        label: "Allow".into(),
+                        description: None,
+                    },
+                    QuestionOption {
+                        label: "Deny".into(),
+                        description: None,
+                    },
+                ],
+                multi_select: false,
+            }],
+        });
+
+        for c in "please allow this".chars() {
+            app.key(key(KeyCode::Char(c)));
+        }
+        app.key(key(KeyCode::Enter));
+
+        assert!(app.questions.is_empty());
+        assert!(app.questions_awaiting_close.contains_key("q1"));
+        let request = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .find(|envelope| matches!(&envelope.request, Request::AnswerQuestion { .. }))
+            .expect("answer request");
+        assert!(matches!(
+            &request.request,
+            Request::AnswerQuestion { answers, .. }
+                if answers[0].text.as_deref() == Some("please allow this")
+        ));
+
+        incoming_tx
+            .send(ServerMessage::Response {
+                id: request.id,
+                ok: false,
+                result: None,
+                error: Some("select one offered option".into()),
+            })
+            .unwrap();
+        app.drain_daemon();
+
+        let open = &app.questions[app.current_question().unwrap()];
+        assert_eq!(
+            open.questions[open.answers.len()].question,
+            "Choose an offered option"
+        );
+        assert!(app.questions[0].answers.is_empty());
+        assert!(!app.questions_awaiting_close.contains_key("q1"));
+        assert!(app.input.is_empty());
+        assert!(render(&mut app, 100, 30).contains("Choose an offered option"));
+        assert!(app
+            .notes
+            .iter()
+            .any(|note| note == "daemon: select one offered option"));
+    }
+
+    #[test]
+    fn rejected_answer_does_not_restore_a_prompt_closed_before_the_reply() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let (client, requests) = DaemonClient::recording();
+        let (incoming_tx, incoming_rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.client = Some(client);
+        app.inbox = Some(incoming_rx);
+        app.on_event(Event::UserQuestion {
+            user_only: true,
+            topic_id: Some("topic".into()),
+            attempt_id: Some("attempt".into()),
+            question_id: "q1".into(),
+            session_id: "s1".into(),
+            question: String::new(),
+            options: Vec::new(),
+            questions: vec![Question {
+                question: "Choose an offered option".into(),
+                header: None,
+                options: vec![QuestionOption {
+                    label: "Allow".into(),
+                    description: None,
+                }],
+                multi_select: false,
+            }],
+        });
+        for c in "free answer".chars() {
+            app.key(key(KeyCode::Char(c)));
+        }
+        app.key(key(KeyCode::Enter));
+        let request_id = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .find_map(|envelope| {
+                matches!(envelope.request, Request::AnswerQuestion { .. }).then_some(envelope.id)
+            })
+            .expect("answer request");
+
+        app.on_event(Event::UserQuestionClosed {
+            question_id: "q1".into(),
+            answered_by: None,
+        });
+        incoming_tx
+            .send(ServerMessage::Response {
+                id: request_id,
+                ok: false,
+                result: None,
+                error: Some("select one offered option".into()),
+            })
+            .unwrap();
+        app.drain_daemon();
+
+        assert!(app.questions.is_empty());
+        assert!(!app.questions_awaiting_close.contains_key("q1"));
+        assert!(app.activity_text().is_none());
+    }
+
+    #[test]
+    fn escape_leaves_chat_focus_without_interrupting_during_question() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.on_event(Event::RunStarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        let mut assistant = msg("assistant", "The run is waiting for your answer.");
+        assistant.id = "assistant".into();
+        app.messages = vec![assistant];
+        app.call_focus = Some("msg:assistant".into());
+        app.on_event(Event::UserQuestion {
+            user_only: false,
+            topic_id: None,
+            attempt_id: None,
+            question_id: "q1".into(),
+            session_id: "s1".into(),
+            question: String::new(),
+            options: Vec::new(),
+            questions: vec![Question {
+                question: "Continue?".into(),
+                header: None,
+                options: vec![QuestionOption {
+                    label: "Yes".into(),
+                    description: None,
+                }],
+                multi_select: false,
+            }],
+        });
+        let (client, requests) = DaemonClient::recording();
+        app.client = Some(client);
+
+        app.key(key(KeyCode::Esc));
+
+        assert!(app.call_focus.is_none());
+        assert!(app.current_question().is_some());
+        assert!(app.running());
+        assert!(!requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .any(|envelope| matches!(&envelope.request, Request::InterruptRun { .. })));
+    }
+
+    #[test]
+    fn vim_normal_escape_leaves_chat_focus_without_interrupting_during_question() {
+        let mut app = test_app();
+        app.current = Some("s1".into());
+        app.vim_mode = true;
+        app.vim_input.mode = vim::Mode::Normal;
+        app.on_event(Event::RunStarted {
+            session_id: "s1".into(),
+            run_id: "r1".into(),
+        });
+        app.call_focus = Some("msg:assistant".into());
+        app.on_event(Event::UserQuestion {
+            user_only: false,
+            topic_id: None,
+            attempt_id: None,
+            question_id: "q1".into(),
+            session_id: "s1".into(),
+            question: String::new(),
+            options: Vec::new(),
+            questions: vec![Question {
+                question: "Continue?".into(),
+                header: None,
+                options: vec![QuestionOption {
+                    label: "Yes".into(),
+                    description: None,
+                }],
+                multi_select: false,
+            }],
+        });
+        let (client, requests) = DaemonClient::recording();
+        app.client = Some(client);
+
+        app.key(key(KeyCode::Esc));
+
+        assert!(app.call_focus.is_none());
+        assert!(app.current_question().is_some());
+        assert!(app.running());
+        assert!(requests.try_recv().is_err());
+
+        app.key(key(KeyCode::Enter));
+
+        assert!(app.current_question().is_none());
+        assert!(app.questions_awaiting_close.contains_key("q1"));
+        let requests = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .collect::<Vec<_>>();
+        assert!(requests
+            .iter()
+            .any(|envelope| matches!(&envelope.request, Request::AnswerQuestion { .. })));
+        assert!(!requests
+            .iter()
+            .any(|envelope| matches!(&envelope.request, Request::InterruptRun { .. })));
     }
 
     #[test]
@@ -23497,6 +30996,7 @@ mod tests {
                 needs_attention: false,
                 created_at: String::new(),
                 updated_at: String::new(),
+                last_used_at: None,
                 recent: String::new(),
                 author: "agent".into(),
             })
@@ -23652,6 +31152,67 @@ mod tests {
                 !vision
             );
         }
+        for (model, resolved, per_model_vision, provider_vision, warns) in [
+            ("o3-alias", "o3-mini", true, Some(false), false),
+            ("gpt-5", "gpt-5", false, Some(true), true),
+        ] {
+            let mut cfg = Config::default();
+            cfg.provider.model = model.into();
+            cfg.provider.vision = provider_vision;
+            cfg.provider.model_meta.insert(
+                resolved.into(),
+                formless_core::config::ModelMetaCfg {
+                    vision: Some(per_model_vision),
+                    ..Default::default()
+                },
+            );
+            if model == "o3-alias" {
+                cfg.provider.aliases.insert(model.into(), resolved.into());
+            }
+            cfg.save(&app.paths).unwrap();
+            app.notes.clear();
+            app.add_attachment("fixture.png".into(), vec![1]);
+            assert_eq!(
+                app.notes
+                    .iter()
+                    .any(|note| note.contains("may not read images")),
+                warns,
+                "per-model vision override for {model}"
+            );
+        }
+        for (api_style, warns) in [("chat", true), ("anthropic", false)] {
+            let mut cfg = Config::default();
+            cfg.provider.model = "gpt-5".into();
+            cfg.provider.vision = Some(true);
+            cfg.provider.tool_mode = "prompt".into();
+            cfg.provider.api_style = api_style.into();
+            cfg.save(&app.paths).unwrap();
+            app.notes.clear();
+            app.attachments.clear();
+            app.add_attachment("fixture.png".into(), vec![1]);
+            assert_eq!(
+                formless_core::provider::model_sends_images(&cfg.provider, "gpt-5"),
+                !warns,
+                "provider image gate for {api_style} prompt tools"
+            );
+            assert_eq!(
+                app.notes
+                    .iter()
+                    .any(|note| note.contains("may not read images")),
+                warns,
+                "TUI attachment warning for {api_style} prompt tools"
+            );
+        }
+    }
+
+    #[test]
+    fn unsupported_binary_attachment_warns_that_only_name_and_size_are_available() {
+        let _env = credential_env::EnvGuard::isolated();
+        let mut app = test_app();
+        app.add_attachment("fixture.zip".into(), b"PK\x03\x04".to_vec());
+        assert!(app.notes.iter().any(|note| {
+            note.contains("fixture.zip") && note.contains("only the attachment name and size")
+        }));
     }
 
     #[test]
@@ -24165,6 +31726,17 @@ mod tests {
                 && all[1].contains("web")
         );
         assert!(all[2].contains("env:HOME") && all[2].contains("hour"));
+        let when = chrono::DateTime::parse_from_rfc3339("2026-10-24T13:43:00+00:00")
+            .unwrap()
+            .with_timezone(&chrono::Local)
+            .format("%Y-%m-%d %H:%M %:z")
+            .to_string();
+        let by = all[0].find("BY").unwrap();
+        let granted = all[0].find("GRANTED").unwrap();
+        let ends = all[0].find("ENDS").unwrap();
+        assert_eq!(all[1][granted..by].trim_end(), when);
+        assert_eq!(&all[1][by..by + 3], "web");
+        assert_eq!(&all[1][ends..ends + 1], "-");
         let env = approval_lines(&grants, Some("env"));
         assert_eq!(env.iter().filter(|l| l.contains("netty")).count(), 1);
         assert_eq!(
@@ -24246,6 +31818,7 @@ mod tests {
             needs_attention: false,
             created_at: String::new(),
             updated_at: String::new(),
+            last_used_at: None,
             recent: String::new(),
             author: "agent".into(),
         };
@@ -24348,6 +31921,7 @@ mod tests {
                 .to_rfc3339()
         };
         let msg = |id: &str, role: &str, when: String| MessageInfo {
+            generated_by: None,
             id: id.into(),
             session_id: "s".into(),
             seq: 0,
@@ -24376,6 +31950,7 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = test_app();
         let msg = |i: usize, role: &str, content: String| MessageInfo {
+            generated_by: None,
             id: format!("m{i}"),
             session_id: "s".into(),
             seq: i as i64,
@@ -24384,7 +31959,7 @@ mod tests {
             created_at: String::new(),
             meta: None,
         };
-        app.messages = (0..6)
+        let mut messages: Vec<_> = (0..6)
             .map(|i| {
                 if i % 2 == 0 {
                     msg(i, "user", format!("question {}", i / 2 + 1))
@@ -24393,6 +31968,10 @@ mod tests {
                 }
             })
             .collect();
+        let mut kickoff = msg(6, "user", "Generated kickoff".into());
+        kickoff.generated_by = Some("topic_kickoff".into());
+        messages.insert(1, kickoff);
+        app.messages = messages;
         render(&mut app, 80, 20);
         assert_eq!(app.user_rows.len(), 3);
         // From the live bottom, { goes to the last question, then earlier.
@@ -24412,6 +31991,432 @@ mod tests {
         app.key(key(KeyCode::Char('}')));
         app.key(key(KeyCode::Char('}')));
         assert_eq!(app.chat_scroll_top, None);
+    }
+
+    #[test]
+    fn find_draw_invalidates_user_rows_for_the_next_fast_frame() {
+        let mut app = test_app();
+        app.messages = vec![
+            msg("user", "first question"),
+            msg("assistant", "answer"),
+            msg("user", "second question"),
+        ];
+        render(&mut app, 80, 20);
+        let expected = app.user_rows.clone();
+
+        app.find = Some(FindBar::default());
+        render(&mut app, 80, 20);
+        let generation = app.chat_index.borrow().generation;
+        assert_ne!(app.user_rows_generation, generation);
+
+        app.user_rows = vec![usize::MAX];
+        app.find = None;
+        render(&mut app, 80, 20);
+        assert_eq!(app.user_rows, expected);
+    }
+
+    #[test]
+    fn grouped_result_search_prefers_owning_call_over_preceding_line() {
+        let message_indices = HashMap::from([("result".to_owned(), 0)]);
+        let layouts = vec![MessageLayout {
+            seq: 1,
+            width: 80,
+            start_line: 21,
+            end_line: 21,
+            group_after: None,
+            day_after: None,
+            attachment_files: Vec::new(),
+        }];
+        let call_lines = vec![(4, "first-call".to_owned()), (18, "later-call".to_owned())];
+        assert_eq!(
+            search_jump_line(
+                "result",
+                Some("first-call"),
+                &message_indices,
+                &layouts,
+                &call_lines
+            ),
+            (Some(4), true)
+        );
+    }
+
+    #[test]
+    fn composer_height_uses_the_drawn_prompt_and_keeps_exact_edge_rows() {
+        let mut app = test_app();
+        let width = 16;
+        app.input.set("ab界cd");
+        assert_eq!(composer_prompt(&app).0, "› ");
+        assert_eq!(input_height(&app, width), 3);
+
+        app.instructing = Some("fixture".into());
+        assert_eq!(composer_prompt(&app).0, "instructions › ");
+        let text_width = input_text_width(width, "instructions › ");
+        let rows = app.input.layout(text_width).0.len();
+        assert!(rows > 2);
+        assert_eq!(input_height(&app, width), rows as u16 + 2);
+
+        app.instructing = None;
+        let text_width = input_text_width(width, "› ");
+        app.input.set(&format!("{}界", "x".repeat(text_width - 2)));
+        assert_eq!(input_height(&app, width), 4);
+    }
+
+    #[test]
+    fn paste_routes_to_find_and_switcher_without_editing_the_draft() {
+        let payload = "กิ中\r\nnext\rline\nlast\t\u{1b}";
+        let normalized = "กิ中 next line last";
+        let mut app = test_app();
+        app.input.set("private draft");
+        app.messages.push(msg("user", normalized));
+        app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+        app.paste(payload);
+        let find = app.find.as_ref().unwrap();
+        assert_eq!(find.query, normalized);
+        assert_eq!(find.current, usize::MAX);
+        assert!(find.scroll);
+        render(&mut app, 100, 24);
+        assert!(!app.find.as_ref().unwrap().rows.is_empty());
+        assert_eq!(app.input.expanded(), "private draft");
+        assert!(app.attachments.is_empty());
+        app.sessions = vec![
+            serde_json::from_value(serde_json::json!({
+                "id": "first",
+                "name": format!("prefix {normalized}"),
+                "created_at": "",
+                "updated_at": ""
+            }))
+            .unwrap(),
+            serde_json::from_value(serde_json::json!({
+                "id": "second",
+                "name": "prefix unrelated",
+                "created_at": "",
+                "updated_at": ""
+            }))
+            .unwrap(),
+        ];
+        for view in [View::Chat, View::Sessions] {
+            app.view = view;
+            app.key(KeyEvent::new(KeyCode::Char('k'), KeyModifiers::CONTROL));
+            app.paste("prefix ");
+            app.switcher.as_mut().unwrap().1 = 1;
+            app.paste(payload);
+            let query = format!("prefix {normalized}");
+            assert_eq!(app.switcher, Some((query.clone(), 0)));
+            assert_eq!(app.switcher_matches(&query), vec![0]);
+            assert_eq!(app.find.as_ref().unwrap().query, normalized);
+            assert_eq!(app.input.expanded(), "private draft");
+            assert!(app.attachments.is_empty());
+        }
+    }
+
+    #[test]
+    fn paste_routes_to_each_editing_list_filter_only() {
+        for view in [View::Sessions, View::Tools, View::Proposals] {
+            let mut app = test_app();
+            app.view = view;
+            app.input.set("private draft");
+            app.session_filter.editing = true;
+            app.tool_filter.editing = true;
+            app.proposal_filter.editing = true;
+            app.session_idx = 7;
+            app.tool_idx = 7;
+            app.proposal_idx = 7;
+            app.paste("ไทย\r\n中文");
+            let (query, selected) = match view {
+                View::Sessions => (&app.session_filter.query, app.session_idx),
+                View::Tools => (&app.tool_filter.query, app.tool_idx),
+                View::Proposals => (&app.proposal_filter.query, app.proposal_idx),
+                _ => unreachable!(),
+            };
+            assert_eq!(query, "ไทย 中文");
+            assert_eq!(selected, 0);
+            assert_eq!(app.input.expanded(), "private draft");
+            assert!(app.attachments.is_empty());
+            assert_eq!(
+                [&app.session_filter, &app.tool_filter, &app.proposal_filter]
+                    .iter()
+                    .filter(|filter| !filter.query.is_empty())
+                    .count(),
+                1
+            );
+        }
+    }
+
+    #[test]
+    fn paste_is_consumed_by_read_only_overlays_before_hidden_inputs() {
+        for overlay in ["pager", "quit", "rollback", "forecast", "approval"] {
+            let mut app = test_app();
+            app.input.set("private draft");
+            app.find = Some(FindBar::default());
+            match overlay {
+                "pager" => {
+                    app.pager = Some(code_pager("Read only", "text", app.color));
+                    app.switcher = Some(("hidden query".into(), 3));
+                }
+                "quit" => app.quit_confirm = true,
+                "rollback" => {
+                    app.rollback_pick = Some(RollbackPick {
+                        tool_id: "tool".into(),
+                        idx: 0,
+                        armed_version: None,
+                    });
+                }
+                "forecast" => {
+                    app.forecast.modal = Some((
+                        app.forecast_generation(),
+                        forecast_reply("preview", true),
+                        ForecastAction::Send { queued: false },
+                    ));
+                }
+                "approval" => app.on_event(reconnect_approval("fixture", "s1")),
+                _ => unreachable!(),
+            }
+            let (client, sent) = DaemonClient::recording();
+            app.client = Some(client);
+            let file = app.paths.data_dir.join("paste-routing.txt");
+            std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+            std::fs::write(&file, "attachment fixture").unwrap();
+            let path = format!("'{}'", file.display());
+            assert!(clipimg::dropped_file(&path).is_some());
+            app.paste(&path);
+            app.paste("ynq");
+            assert_eq!(app.input.expanded(), "private draft");
+            assert!(app.find.as_ref().unwrap().query.is_empty());
+            assert!(app.attachments.is_empty());
+            assert!(sent.try_recv().is_err());
+            assert!(!app.should_quit);
+            match overlay {
+                "pager" => {
+                    assert!(app.pager.is_some());
+                    assert_eq!(app.switcher, Some(("hidden query".into(), 3)));
+                }
+                "quit" => assert!(app.quit_confirm),
+                "rollback" => assert!(app.rollback_pick.is_some()),
+                "forecast" => assert!(app.forecast.modal.is_some()),
+                "approval" => assert_eq!(app.approvals.len(), 1),
+                _ => unreachable!(),
+            }
+            std::fs::remove_file(file).unwrap();
+        }
+        let mut app = test_app();
+        app.input.set("visible ");
+        app.paste("ordinary text");
+        assert_eq!(app.input.expanded(), "visible ordinary text");
+    }
+
+    #[test]
+    fn paste_respects_settings_visibility_and_history_search() {
+        let mut app = test_app();
+        app.input.set("draft");
+        let mut form = settings::Form::provider(None);
+        form.fields[0].input.set("provider");
+        app.settings_form = Some(form);
+        app.view = View::Chat;
+        app.paste(" edit");
+        assert_eq!(app.input.expanded(), "draft edit");
+        assert_eq!(
+            app.settings_form.as_ref().unwrap().fields[0]
+                .input
+                .expanded(),
+            "provider"
+        );
+        app.view = View::Settings;
+        app.paste(" name");
+        assert_eq!(
+            app.settings_form.as_ref().unwrap().fields[0]
+                .input
+                .expanded(),
+            "providername"
+        );
+        assert_eq!(app.input.expanded(), "draft edit");
+
+        app.view = View::Chat;
+        app.messages = vec![msg("user", "some ไทย 中 text")];
+        app.key(KeyEvent::new(KeyCode::Char('r'), KeyModifiers::CONTROL));
+        app.paste("ไทย\r\n中");
+        assert_eq!(app.input.searching(), Some(("ไทย 中", Some(0))));
+        assert_eq!(app.input.expanded(), "draft edit");
+        assert!(app.attachments.is_empty());
+    }
+
+    #[test]
+    fn paste_treats_a_path_as_text_in_non_message_chat_prompts() {
+        let mut app = test_app();
+        let file = app.paths.data_dir.join("query-fixture.txt");
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        std::fs::write(&file, "search fixture").unwrap();
+        let path = format!("'{}'", file.display());
+        assert!(clipimg::dropped_file(&path).is_some());
+        app.search_mode = true;
+        app.paste(&path);
+        assert_eq!(app.input.expanded(), path);
+        assert!(app.attachments.is_empty());
+        app.search_mode = false;
+
+        app.input.clear();
+        app.editing_step = true;
+        app.paste(&path);
+        assert_eq!(app.input.expanded(), path);
+        assert!(app.attachments.is_empty());
+        app.editing_step = false;
+
+        app.input.clear();
+        app.on_event(Event::UserQuestion {
+            user_only: false,
+            topic_id: None,
+            attempt_id: None,
+            question_id: "question-fixture".into(),
+            session_id: "s1".into(),
+            question: "Which path?".into(),
+            options: vec![],
+            questions: vec![],
+        });
+        assert!(app.current_question().is_some());
+        app.paste(&path);
+        assert_eq!(app.input.expanded(), path);
+        assert!(app.attachments.is_empty());
+        std::fs::remove_file(file).unwrap();
+    }
+
+    #[test]
+    fn paste_reaches_model_and_wizard_text_without_using_picker_shortcuts() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.input.set("draft");
+        app.model_overlay = Some(ModelOverlay {
+            picker: picker::ModelPicker::new(Vec::new()),
+            meta: serde_json::Value::Null,
+            selected_effort: None,
+            default_only: false,
+        });
+        app.paste("literal\nmodel");
+        assert_eq!(
+            app.model_overlay.as_ref().unwrap().picker.query,
+            "literalmodel"
+        );
+
+        app.quit_confirm = true;
+        app.paste("hidden");
+        assert!(app.quit_confirm);
+        assert_eq!(
+            app.model_overlay.as_ref().unwrap().picker.query,
+            "literalmodel"
+        );
+        app.quit_confirm = false;
+        app.model_overlay = None;
+
+        let mut wizard = Wizard::new(&Config::default());
+        wizard.step = WizardStep::PickPreset;
+        app.wizard = Some(wizard);
+        app.paste("1");
+        assert_eq!(app.wizard.as_ref().unwrap().step, WizardStep::PickPreset);
+        let wizard = app.wizard.as_mut().unwrap();
+        wizard.step = WizardStep::BaseUrl;
+        wizard.base_url.clear();
+        app.paste("synthetic\nendpoint");
+        assert_eq!(app.wizard.as_ref().unwrap().base_url, "syntheticendpoint");
+        assert_eq!(app.input.expanded(), "draft");
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn paste_reaches_focused_composer_when_approval_covers_model_picker() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.model_overlay = Some(ModelOverlay {
+            picker: picker::ModelPicker::new(Vec::new()),
+            meta: serde_json::Value::Null,
+            selected_effort: None,
+            default_only: false,
+        });
+        app.on_event(reconnect_approval("fixture", "s1"));
+        app.input.set("draft");
+        app.input_focus = true;
+        let screen = render(&mut app, 100, 24);
+        assert!(screen.contains("draft"));
+        app.paste(" y");
+        assert_eq!(app.input.expanded(), "draft y");
+        assert!(app.model_overlay.as_ref().unwrap().picker.query.is_empty());
+        assert_eq!(app.approvals.len(), 1);
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn paste_consumes_editor_review_and_confirmations_before_editing_code() {
+        let mut app = test_app();
+        app.input.set("draft");
+        app.editor = Some(EditorState {
+            viewport: Default::default(),
+            draft: None,
+            original: None,
+            confirm_exit: true,
+            review_base_version: None,
+            vim: vim::Vim::default(),
+            tool_id: "test-tool".into(),
+            name: "fixture".into(),
+            chars: "code".chars().collect(),
+            cursor: 4,
+            mode: EditMode::Code,
+        });
+        app.paste("ynq");
+        assert!(app.editor.as_ref().unwrap().confirm_exit);
+        app.editor.as_mut().unwrap().confirm_exit = false;
+        app.editor_review = Some(EditorReview {
+            scroll: Default::default(),
+            diff: "fixture review".into(),
+            verdict: "checked".into(),
+            ok: true,
+        });
+        app.paste("hidden");
+        assert!(app.editor_review.is_some());
+        app.editor_review = None;
+        app.vim_help = true;
+        app.paste("hidden");
+        assert_eq!(app.editor.as_ref().unwrap().text(), "code");
+        assert_eq!(app.editor_generation, 0);
+        app.vim_help = false;
+        app.switcher = Some(("covered".into(), 2));
+        app.pager = Some(code_pager("Hidden pager", "text", app.color));
+        assert!(render(&mut app, 100, 24).contains("Edit fixture"));
+        app.paste(" edit\r\nline");
+        assert_eq!(app.switcher, Some(("covered".into(), 2)));
+        assert_eq!(app.editor.as_ref().unwrap().text(), "code edit\nline");
+        assert_eq!(app.input.expanded(), "draft");
+    }
+
+    #[test]
+    fn composer_height_ignores_hidden_drafts_in_visible_search_bars() {
+        let mut app = test_app();
+        let (width, height) = (40, 24);
+        // The content row sits just above the bottom border and status bar.
+        let search_row = (height - 3) as usize;
+        let draft = "draft\n".repeat(12);
+        app.input.set(&draft);
+        assert_eq!(input_height(&app, width), 10);
+
+        app.find = Some(FindBar::default());
+        assert_eq!(input_height(&app, width), 3);
+        let screen = render(&mut app, width, height);
+        assert!(screen.lines().nth(search_row).unwrap().contains("find ›"));
+        app.view = View::Sessions;
+        assert_eq!(input_height(&app, width), 10);
+        app.view = View::Chat;
+        app.find = None;
+
+        app.input.search_older(&["past message"]);
+        assert!(app.input.searching().is_some());
+        assert_eq!(input_height(&app, width), 3);
+        let screen = render(&mut app, width, height);
+        assert!(screen
+            .lines()
+            .nth(search_row)
+            .unwrap()
+            .contains("(history search)"));
+        app.input.search_cancel();
+        assert_eq!(input_height(&app, width), 10);
+        assert_eq!(app.input.expanded(), draft);
     }
 
     #[test]
@@ -24467,6 +32472,7 @@ mod tests {
         let mut app = test_app();
         app.messages = (0..8)
             .map(|i| MessageInfo {
+                generated_by: None,
                 id: format!("m{i}"),
                 session_id: "s".into(),
                 seq: i,
@@ -24603,6 +32609,7 @@ mod tests {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
         let mut app = test_app();
         let msg = |i: i64| MessageInfo {
+            generated_by: None,
             id: format!("m{i}"),
             session_id: "s".into(),
             seq: i,
@@ -24634,6 +32641,7 @@ mod tests {
         let mut app = test_app();
         app.messages = (0..4)
             .map(|i| MessageInfo {
+                generated_by: None,
                 id: format!("m{i}"),
                 session_id: "s".into(),
                 seq: i,
@@ -24678,6 +32686,7 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = test_app();
         let msg = |id: &str, role: &str, content: &str| MessageInfo {
+            generated_by: None,
             id: id.into(),
             session_id: "s".into(),
             seq: 0,
@@ -24696,7 +32705,10 @@ mod tests {
         assert_eq!(app.call_focus.as_deref(), Some("msg:a2"));
         assert!(render(&mut app, 100, 30).contains("c copy · C copy as Markdown"));
         app.key(key(KeyCode::Char('c')));
-        assert_eq!(app.notes.last().unwrap(), "copied the answer (17 chars)");
+        assert_eq!(
+            app.notes.last().unwrap(),
+            "sent the answer to the terminal clipboard (17 chars)"
+        );
         app.key(key(KeyCode::Char('[')));
         app.key(key(KeyCode::Char('C')));
         assert_eq!(
@@ -24720,11 +32732,476 @@ mod tests {
     }
 
     #[test]
+    fn generated_workflow_kickoff_is_summarized_and_opens_raw_instructions() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let raw = workflow_kickoff_content();
+        let mut kickoff = msg("user", &raw);
+        kickoff.id = "kickoff".into();
+        kickoff.generated_by = Some("topic_kickoff".into());
+        let mut other_generated = msg("user", "Other generated text stays visible.");
+        other_generated.generated_by = Some("other_marker".into());
+        let mut assistant = msg("assistant", "Assistant text stays visible.");
+        assistant.generated_by = Some("topic_kickoff".into());
+
+        let mut app = test_app();
+        app.messages = vec![kickoff.clone(), other_generated, assistant];
+        let screen = render(&mut app, 120, 30);
+        assert!(screen.contains("Formless · workflow kickoff"), "{screen}");
+        assert!(
+            screen.contains("Workflow kickoff for this topic."),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("[ ] select · Enter view raw instructions"),
+            "{screen}"
+        );
+        assert!(!screen.contains("Run each selected feature"), "{screen}");
+        assert!(
+            screen.contains("Other generated text stays visible."),
+            "{screen}"
+        );
+        assert!(screen.contains("Assistant text stays visible."), "{screen}");
+        assert!(app.focus_items().contains(&"msg:kickoff".into()));
+
+        app.call_focus = Some("msg:kickoff".into());
+        let focused = render(&mut app, 120, 30);
+        assert!(focused.contains("Enter view raw instructions"), "{focused}");
+        assert!(focused.contains("C copy as Markdown"), "{focused}");
+        assert!(!focused.contains("e edit & re-run"), "{focused}");
+        assert!(!focused.contains("f fork from here"), "{focused}");
+        assert!(app.focused_user_message().is_none());
+        assert_eq!(
+            app.focused_text(true).unwrap().0,
+            format!("**Formless · workflow kickoff:**\n\n{raw}")
+        );
+
+        let (client, requests) = DaemonClient::recording();
+        app.client = Some(client);
+        app.key(key(KeyCode::Char('e')));
+        assert!(app.editing_id.is_none() && app.input.is_empty());
+        app.key(key(KeyCode::Char('f')));
+        assert!(app.fork_prefill.is_none());
+        assert!(requests.try_recv().is_err());
+
+        app.key(key(KeyCode::Enter));
+        let pager = app.pager.as_ref().expect("kickoff instruction pager");
+        assert_eq!(pager.title, "Workflow kickoff instructions");
+        assert_eq!(
+            pager.lines,
+            raw.split('\n')
+                .map(text::escape_terminal_line)
+                .collect::<Vec<_>>()
+        );
+        assert!(pager.lines[1].len() > 2000);
+        assert_eq!(app.messages[0].content, raw);
+    }
+
+    #[test]
+    fn empty_workflow_kickoff_opens_an_empty_raw_pager() {
+        let mut kickoff = msg("user", "");
+        kickoff.id = "empty-kickoff".into();
+        kickoff.generated_by = Some("topic_kickoff".into());
+        let mut app = test_app();
+        app.messages = vec![kickoff];
+        app.call_focus = Some("msg:empty-kickoff".into());
+
+        let screen = render(&mut app, 120, 30);
+        assert!(
+            screen.contains("Workflow kickoff for this topic."),
+            "{screen}"
+        );
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        let pager = app.pager.as_ref().expect("empty kickoff instruction pager");
+        assert_eq!(pager.title, "Workflow kickoff instructions");
+        assert_eq!(pager.lines, [""]);
+        assert!(app.messages[0].content.is_empty());
+    }
+
+    #[test]
+    fn generated_topic_attempt_instructions_are_summarized_and_open_raw() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let raw = "Topic: Checkout\nFeature: inspect safely\nAccess: ReadOnly\nUse scoped Formless MCP for questions.";
+        let mut generated = msg("user", raw);
+        generated.id = "generated-attempt".into();
+        generated.generated_by = Some("topic_attempt_instructions".into());
+        let mut app = test_app();
+        app.messages = vec![generated];
+
+        let screen = render(&mut app, 120, 30);
+        assert!(
+            screen.contains("Formless · topic attempt instructions"),
+            "{screen}"
+        );
+        assert!(
+            screen.contains("Instructions for this topic attempt."),
+            "{screen}"
+        );
+        assert!(!screen.contains("Topic: Checkout"), "{screen}");
+        assert!(app.focus_items().contains(&"msg:generated-attempt".into()));
+
+        app.call_focus = Some("msg:generated-attempt".into());
+        let focused = render(&mut app, 120, 30);
+        assert!(focused.contains("Enter view raw instructions"), "{focused}");
+        assert!(focused.contains("C copy as Markdown"), "{focused}");
+        assert!(!focused.contains("e edit & re-run"), "{focused}");
+        assert!(!focused.contains("f fork from here"), "{focused}");
+        assert!(app.focused_user_message().is_none());
+        assert_eq!(
+            app.focused_text(true).unwrap().0,
+            format!("**Formless · topic attempt instructions:**\n\n{raw}")
+        );
+
+        let (client, requests) = DaemonClient::recording();
+        app.client = Some(client);
+        app.key(key(KeyCode::Char('e')));
+        assert!(app.editing_id.is_none() && app.input.is_empty());
+        app.key(key(KeyCode::Char('f')));
+        assert!(app.fork_prefill.is_none());
+        assert!(requests.try_recv().is_err());
+        app.key(key(KeyCode::Enter));
+
+        let pager = app.pager.as_ref().expect("attempt instruction pager");
+        assert_eq!(pager.title, "Topic attempt instructions");
+        assert_eq!(
+            pager.lines,
+            raw.split('\n')
+                .map(text::escape_terminal_line)
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(app.messages[0].content, raw);
+
+        let mut genuine = msg("user", raw);
+        genuine.id = "genuine-identical".into();
+        let mut genuine_app = test_app();
+        genuine_app.messages = vec![genuine.clone()];
+        let screen = render(&mut genuine_app, 120, 30);
+        assert!(screen.contains("You"), "{screen}");
+        assert!(screen.contains("Topic: Checkout"), "{screen}");
+        assert!(
+            !screen.contains("Instructions for this topic attempt."),
+            "{screen}"
+        );
+        genuine_app.call_focus = Some("msg:genuine-identical".into());
+        assert_eq!(genuine_app.focused_user_message().unwrap().id, genuine.id);
+        assert_eq!(
+            genuine_app.focused_text(true).unwrap().0,
+            format!("**You:**\n\n{raw}")
+        );
+
+        let mut edit_app = test_app();
+        edit_app.messages = vec![genuine.clone()];
+        edit_app.call_focus = Some("msg:genuine-identical".into());
+        edit_app.key(key(KeyCode::Char('e')));
+        assert_eq!(edit_app.editing_id.as_deref(), Some("genuine-identical"));
+
+        let mut fork_app = test_app();
+        fork_app.current = Some("s1".into());
+        fork_app.messages = vec![genuine];
+        fork_app.call_focus = Some("msg:genuine-identical".into());
+        fork_app.key(key(KeyCode::Char('f')));
+        assert_eq!(fork_app.fork_prefill.as_deref(), Some(raw));
+    }
+
+    #[test]
+    fn empty_topic_attempt_instructions_open_an_empty_raw_pager() {
+        let mut instructions = msg("user", "");
+        instructions.id = "empty-attempt".into();
+        instructions.generated_by = Some("topic_attempt_instructions".into());
+        let mut app = test_app();
+        app.messages = vec![instructions];
+        app.call_focus = Some("msg:empty-attempt".into());
+
+        let screen = render(&mut app, 120, 30);
+        assert!(
+            screen.contains("Instructions for this topic attempt."),
+            "{screen}"
+        );
+        app.key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+
+        let pager = app.pager.as_ref().expect("empty attempt instruction pager");
+        assert_eq!(pager.title, "Topic attempt instructions");
+        assert_eq!(pager.lines, [""]);
+        assert!(app.messages[0].content.is_empty());
+    }
+
+    #[test]
+    fn pending_harness_permissions_restore_from_snapshot_without_resurrecting_closed_requests() {
+        let event = Event::HarnessPermissionRequested {
+            permission_id: "c0ac0268-db77-4a49-b669-bac028f35207".into(),
+            session_id: "52593398-66c0-4f10-9cd0-bdc5ebac9f28".into(),
+            topic_id: "f6156346-5a5b-4861-8c72-fc170c69a920".into(),
+            attempt_id: "f543861a-b7bd-4945-94af-bfc5ab256318".into(),
+            harness: HarnessKind::Claude,
+            acp_agent: None,
+            title: "Fixture simulated write".into(),
+            kind: "write".into(),
+            raw_input: Some(serde_json::json!({
+                "operation": "simulated_write",
+                "path": "fixture.txt"
+            })),
+            options: vec![
+                HarnessPermissionOption {
+                    option_id: "allow".into(),
+                    name: "Allow once".into(),
+                    kind: HarnessPermissionOptionKind::AllowOnce,
+                },
+                HarnessPermissionOption {
+                    option_id: "deny".into(),
+                    name: "Deny".into(),
+                    kind: HarnessPermissionOptionKind::RejectOnce,
+                },
+            ],
+        };
+        let (client, outbound) = DaemonClient::recording();
+        let (incoming_tx, incoming_rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.current = Some("52593398-66c0-4f10-9cd0-bdc5ebac9f28".into());
+        app.client = Some(client);
+        app.inbox = Some(incoming_rx);
+
+        let send_wire = |message: ServerMessage| {
+            let encoded = serde_json::to_string(&message).unwrap();
+            let decoded = serde_json::from_str::<ServerMessage>(&encoded).unwrap();
+            incoming_tx.send(decoded).unwrap();
+        };
+        let pending_request_id = |lines: Vec<String>| {
+            lines
+                .into_iter()
+                .map(|line| {
+                    serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap()
+                })
+                .find_map(|envelope| {
+                    matches!(envelope.request, Request::PendingApprovals).then_some(envelope.id)
+                })
+                .expect("PendingApprovals request")
+        };
+
+        app.switch_session("52593398-66c0-4f10-9cd0-bdc5ebac9f28".into());
+        let initial_lines = outbound.try_iter().collect::<Vec<_>>();
+        let initial_requests = initial_lines
+            .iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(line).unwrap())
+            .collect::<Vec<_>>();
+        let subscribe_at = initial_requests
+            .iter()
+            .position(|request| matches!(&request.request, Request::Subscribe { .. }))
+            .expect("current-session subscription");
+        let pending_at = initial_requests
+            .iter()
+            .position(|request| matches!(&request.request, Request::PendingApprovals))
+            .expect("pending-permissions snapshot request");
+        assert!(subscribe_at < pending_at);
+        let initial_query = pending_request_id(initial_lines);
+
+        send_wire(ServerMessage::Event(event.clone()));
+        app.drain_daemon();
+        assert!(
+            app.topic.has_permission(),
+            "live wire event reaches the queue"
+        );
+
+        send_wire(ServerMessage::Response {
+            id: initial_query,
+            ok: true,
+            result: Some(serde_json::to_value(vec![event.clone()]).unwrap()),
+            error: None,
+        });
+        app.drain_daemon();
+        assert!(
+            app.topic.has_permission(),
+            "snapshot response keeps prompt visible"
+        );
+
+        app.clear_attention();
+        assert!(!app.topic.has_permission());
+        app.offline = Some((Instant::now(), Instant::now()));
+        app.begin_reconnect_snapshot();
+        let reconnect_query = pending_request_id(outbound.try_iter().collect());
+        send_wire(ServerMessage::Response {
+            id: reconnect_query,
+            ok: true,
+            result: Some(serde_json::to_value(vec![event.clone()]).unwrap()),
+            error: None,
+        });
+        app.drain_daemon();
+
+        assert!(
+            app.topic.has_permission(),
+            "pending prompt restored after reconnect"
+        );
+        let screen = render(&mut app, 100, 40);
+        assert!(screen.contains("Fixture simulated write"), "{screen}");
+        assert!(screen.contains("1. Allow once"), "{screen}");
+
+        app.clear_attention();
+        app.begin_reconnect_snapshot();
+        let close_race_query = pending_request_id(outbound.try_iter().collect());
+        send_wire(ServerMessage::Event(Event::HarnessPermissionClosed {
+            permission_id: "c0ac0268-db77-4a49-b669-bac028f35207".into(),
+            option_id: None,
+            by: None,
+        }));
+        app.drain_daemon();
+        send_wire(ServerMessage::Response {
+            id: close_race_query,
+            ok: true,
+            result: Some(serde_json::to_value(vec![event]).unwrap()),
+            error: None,
+        });
+        app.drain_daemon();
+        assert!(
+            !app.topic.has_permission(),
+            "a closed permission from an older snapshot is not restored"
+        );
+    }
+
+    #[test]
+    fn reconnecting_permission_waits_for_snapshot_before_accepting_decisions() {
+        let event = Event::HarnessPermissionRequested {
+            permission_id: "permission-reconnect".into(),
+            session_id: "session-reconnect".into(),
+            topic_id: "topic-reconnect".into(),
+            attempt_id: "attempt-reconnect".into(),
+            harness: HarnessKind::Claude,
+            acp_agent: None,
+            title: "Fixture permission".into(),
+            kind: "write".into(),
+            raw_input: None,
+            options: vec![HarnessPermissionOption {
+                option_id: "allow".into(),
+                name: "Allow once".into(),
+                kind: HarnessPermissionOptionKind::AllowOnce,
+            }],
+        };
+        let (client, outbound) = DaemonClient::recording();
+        let (incoming_tx, incoming_rx) = std::sync::mpsc::channel();
+        let mut app = test_app();
+        app.current = Some("session-reconnect".into());
+        app.client = Some(client);
+        app.inbox = Some(incoming_rx);
+        app.offline = Some((Instant::now(), Instant::now()));
+        let send_wire = |message: ServerMessage| {
+            let encoded = serde_json::to_string(&message).unwrap();
+            incoming_tx
+                .send(serde_json::from_str::<ServerMessage>(&encoded).unwrap())
+                .unwrap();
+        };
+
+        app.begin_reconnect_snapshot();
+        let requests = outbound
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .collect::<Vec<_>>();
+        let pending_id = requests
+            .iter()
+            .find_map(|envelope| {
+                matches!(&envelope.request, Request::PendingApprovals).then_some(envelope.id)
+            })
+            .expect("PendingApprovals request");
+        let session_id = requests
+            .iter()
+            .find_map(|envelope| {
+                matches!(
+                    &envelope.request,
+                    Request::GetSession { id } if id == "session-reconnect"
+                )
+                .then_some(envelope.id)
+            })
+            .expect("reconnect GetSession request");
+
+        send_wire(ServerMessage::Response {
+            id: pending_id,
+            ok: true,
+            result: Some(serde_json::to_value(vec![event.clone()]).unwrap()),
+            error: None,
+        });
+        app.drain_daemon();
+        assert!(app.offline.is_some());
+        assert!(app.topic.has_permission());
+        assert!(render(&mut app, 100, 40).contains("1. Allow once"));
+
+        app.key(key(KeyCode::Esc));
+        assert!(app.topic.has_permission(), "offline denial stays pending");
+        app.key(key(KeyCode::Char('1')));
+        assert!(app.topic.has_permission(), "offline decision stays pending");
+        assert!(!outbound.try_iter().any(|line| {
+            let envelope =
+                serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap();
+            matches!(envelope.request, Request::HarnessPermissionDecision { .. })
+        }));
+
+        send_wire(ServerMessage::Response {
+            id: session_id,
+            ok: true,
+            result: Some(reconnect_snapshot(false, vec![event.clone()])),
+            error: None,
+        });
+        app.drain_daemon();
+        assert!(
+            app.offline.is_none(),
+            "the authoritative snapshot completed"
+        );
+        assert!(app.topic.has_permission());
+        render(&mut app, 100, 40);
+
+        app.key(key(KeyCode::Char('1')));
+        assert!(!app.topic.has_permission());
+        assert!(outbound.try_iter().any(|line| {
+            let envelope =
+                serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap();
+            matches!(
+                envelope.request,
+                Request::HarnessPermissionDecision {
+                    permission_id,
+                    option_id: Some(option_id),
+                } if permission_id == "permission-reconnect" && option_id == "allow"
+            )
+        }));
+    }
+
+    #[test]
+    fn matching_genuine_user_text_stays_raw_and_editable_and_forkable() {
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let raw = workflow_kickoff_content();
+        let mut genuine = msg("user", &raw);
+        genuine.id = "genuine".into();
+        let mut app = test_app();
+        app.messages = vec![genuine.clone()];
+        let screen = render(&mut app, 120, 30);
+        assert!(screen.contains("You"), "{screen}");
+        assert!(screen.contains("Run each selected feature"), "{screen}");
+        assert!(
+            !screen.contains("Workflow kickoff for this topic."),
+            "{screen}"
+        );
+        app.call_focus = Some("msg:genuine".into());
+        assert!(app.focused_user_message().is_some());
+        assert_eq!(
+            app.focused_text(true).unwrap().0,
+            format!("**You:**\n\n{raw}")
+        );
+        app.key(key(KeyCode::Char('e')));
+        assert_eq!(app.editing_id.as_deref(), Some("genuine"));
+        assert_eq!(&*app.input, raw);
+
+        let mut fork_app = test_app();
+        fork_app.messages = vec![genuine];
+        fork_app.call_focus = Some("msg:genuine".into());
+        let (client, requests) = DaemonClient::recording();
+        fork_app.client = Some(client);
+        fork_app.key(key(KeyCode::Char('f')));
+        assert_eq!(fork_app.fork_prefill.as_deref(), Some(raw.as_str()));
+        assert!(requests.try_recv().is_ok());
+    }
+
+    #[test]
     fn edit_or_fork_from_any_user_message() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = test_app();
         app.current = Some("s".into());
         let msg = |id: &str, seq: i64, role: &str, content: &str| MessageInfo {
+            generated_by: None,
             id: id.into(),
             session_id: "s".into(),
             seq,
@@ -24823,6 +33300,7 @@ mod tests {
     fn table_command_uses_parsed_order_and_the_last_nonblank_answer() {
         let mut app = test_app();
         let message = |id: &str, role: &str, content: &str| MessageInfo {
+            generated_by: None,
             id: id.into(),
             session_id: "s".into(),
             seq: 1,
@@ -24864,6 +33342,345 @@ mod tests {
     }
 
     #[test]
+    fn pager_search_finds_help_and_cycles_matching_lines() {
+        let mut app = test_app();
+        app.slash("help");
+        assert!(render(&mut app, 64, 8).contains("/ find"));
+        app.key(key(KeyCode::Char('/')));
+        app.paste("/mcp");
+        app.key(key(KeyCode::Enter));
+        let screen = render(&mut app, 64, 8);
+        assert!(screen.contains("match 1/") && screen.contains("/mcp"));
+
+        app.pager = Some(Pager {
+            title: "fixture".into(),
+            lines: (0..24)
+                .map(|i| {
+                    if [3, 11, 21].contains(&i) {
+                        format!("needle {i:02} needle")
+                    } else {
+                        format!("row {i:02}")
+                    }
+                })
+                .collect(),
+            top: 0,
+            left: 0,
+            viewport: Default::default(),
+            styled: vec![],
+        });
+        app.key(key(KeyCode::Char('/')));
+        app.paste("needle");
+        app.key(key(KeyCode::Enter));
+        let enter = key(KeyCode::Enter);
+        let shift_enter = KeyEvent::new(KeyCode::Enter, KeyModifiers::SHIFT);
+        for (movement, index, row) in [
+            (None, 1, 3),
+            (Some(enter), 2, 11),
+            (Some(shift_enter), 1, 3),
+            (Some(shift_enter), 3, 21),
+            (Some(key(KeyCode::Char('n'))), 1, 3),
+            (Some(key(KeyCode::Char('n'))), 2, 11),
+            (Some(key(KeyCode::Char('N'))), 1, 3),
+            (Some(key(KeyCode::Char('N'))), 3, 21),
+        ] {
+            if let Some(movement) = movement {
+                app.key(movement);
+            }
+            let screen = render(&mut app, 52, 6);
+            assert!(screen.contains(&format!("match {index}/3")), "{screen}");
+            assert!(screen.contains(&format!("needle {row:02}")), "{screen}");
+            let footer = screen.lines().last().unwrap();
+            assert!(footer.contains("needle") && footer.contains("Enter/Shift+Enter"));
+        }
+    }
+
+    #[test]
+    fn pager_search_owns_literal_keys_and_paste_in_each_review() {
+        for branch in [false, true] {
+            let mut app = test_app();
+            let (client, sent) = DaemonClient::recording();
+            app.client = Some(client);
+            app.input.set("unsent fixture");
+            let (title, lines, needle) = if branch {
+                let (basis, preview) = branch_summary::fixture();
+                let lines = branch_summary::review_lines(&basis, &preview);
+                app.current = Some(preview.target_id.clone());
+                app.branch_summary.intent =
+                    Some((basis.source_id.clone(), basis.target_id.clone()));
+                app.branch_summary.basis = Some(basis);
+                app.branch_summary.review = Some(preview);
+                (
+                    "Branch summary · review exact note",
+                    lines,
+                    "Exact candidate note",
+                )
+            } else {
+                app.reviewing = Some("proposal-fixture".into());
+                (
+                    "proposal review",
+                    vec!["fixture match".into()],
+                    "fixture match",
+                )
+            };
+            app.pager = Some(Pager {
+                title: title.into(),
+                lines,
+                top: 0,
+                left: 0,
+                viewport: Default::default(),
+                styled: vec![],
+            });
+            assert_eq!(app.branch_summary_review_is_visible(), branch);
+            app.key(key(KeyCode::Char('/')));
+            app.paste(needle);
+            app.key(key(KeyCode::Enter));
+            assert!(render(&mut app, 62, 8).contains("match 1/1"));
+            let top = app.pager.as_ref().unwrap().top;
+
+            app.key(KeyEvent::new(KeyCode::Char('f'), KeyModifiers::CONTROL));
+            app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+            for letter in "qgjarin".chars() {
+                app.key(key(KeyCode::Char(letter)));
+            }
+            app.paste("arqi\r\nไทย");
+            app.paste("e\u{301}");
+            app.key(key(KeyCode::Backspace));
+            let screen = render(&mut app, 62, 8);
+            assert!(screen.contains("Enter find · Esc cancel"), "{screen}");
+            assert!(screen.contains("qgjarinarqi ไทย▏"), "{screen}");
+            assert_eq!(app.pager.as_ref().unwrap().top, top);
+            assert!(
+                sent.try_recv().is_err(),
+                "query keys and paste must emit no requests"
+            );
+
+            app.key(key(KeyCode::Esc));
+            assert!(render(&mut app, 62, 8).contains("match 1/1"));
+            assert_eq!(app.branch_summary_review_is_visible(), branch);
+            assert_eq!(app.reviewing.is_some(), !branch);
+            app.paste("arqi");
+            assert!(sent.try_recv().is_err());
+            app.key(key(KeyCode::Esc));
+            assert!(app.pager.is_none() && app.reviewing.is_none());
+            assert!(app.branch_summary.review.is_none() && app.branch_summary.intent.is_none());
+            assert_eq!(app.input, "unsent fixture");
+        }
+    }
+
+    #[test]
+    fn pager_search_reveals_a_styled_unicode_match_after_resize() {
+        let mut app = test_app();
+        let prefix = "x".repeat(45);
+        let styled = Line::from(vec![
+            Span::styled("1 │ ", Style::default().fg(Color::Blue)),
+            Span::styled(prefix.clone(), Style::default().fg(Color::Cyan)),
+            Span::styled("Stra", Style::default().fg(Color::Red)),
+            Span::styled("ße ไทย", Style::default().fg(Color::Green)),
+            Span::styled(" tail", Style::default().fg(Color::Yellow)),
+        ]);
+        app.pager = Some(Pager {
+            title: "code fixture".into(),
+            lines: vec![styled.to_string()],
+            top: 0,
+            left: 0,
+            viewport: pager_view::View::with_gutter(4),
+            styled: vec![styled],
+        });
+        app.key(key(KeyCode::Char('/')));
+        app.paste("STRASSE\r\nไทย");
+        app.key(key(KeyCode::Enter));
+        let screen = render(&mut app, 80, 8);
+        assert!(screen.contains("match 1/1") && screen.contains("Straße ไทย"));
+        assert_eq!(app.pager.as_ref().unwrap().left, 0);
+
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(24, 8)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = term.backend().buffer();
+        assert_eq!(buffer[(1, 1)].symbol(), "1");
+        assert!(!buffer[(1, 1)].modifier.contains(Modifier::REVERSED));
+        for (symbol, color) in [("S", Color::Red), ("ß", Color::Green)] {
+            let cell = (5..23)
+                .map(|x| &buffer[(x, 1)])
+                .find(|cell| cell.symbol() == symbol)
+                .unwrap();
+            assert_eq!(cell.fg, color);
+            assert!(cell
+                .modifier
+                .contains(Modifier::UNDERLINED | Modifier::REVERSED));
+        }
+        let tail = (5..23)
+            .map(|x| &buffer[(x, 1)])
+            .find(|cell| cell.fg == Color::Yellow && cell.symbol() == "t")
+            .unwrap();
+        assert!(!tail.modifier.contains(Modifier::REVERSED));
+        let revealed = app.pager.as_ref().unwrap().left;
+        assert!(revealed > 0);
+        app.key(key(KeyCode::Left));
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.pager.as_ref().unwrap().left, revealed - 8);
+        assert!(!term.backend().buffer()[(1, 1)]
+            .modifier
+            .contains(Modifier::REVERSED));
+
+        app.key(key(KeyCode::Char('/')));
+        app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
+        app.paste("missing");
+        app.key(key(KeyCode::Enter));
+        assert!(render(&mut app, 24, 8).contains("no match"));
+        app.key(key(KeyCode::Char('n')));
+        assert!(render(&mut app, 24, 8).contains("no match"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "run only by the owned synthetic PTY driver"]
+    fn pager_search_owned_pty_fixture() {
+        use std::io::IsTerminal;
+
+        assert_eq!(std::env::var("PAGER_PTY_FIXTURE").as_deref(), Ok("1"));
+        assert!(std::io::stdin().is_terminal() && std::io::stdout().is_terminal());
+        struct RawMode;
+        impl Drop for RawMode {
+            fn drop(&mut self) {
+                let _ = crossterm::terminal::disable_raw_mode();
+            }
+        }
+        crossterm::terminal::enable_raw_mode().unwrap();
+        let _raw = RawMode;
+        let mut app = test_app();
+        let prefix = "x".repeat(45);
+        let content = format!(
+            "{prefix}ไทย first\n{}{prefix}ไทย second",
+            "fixture row\n".repeat(12)
+        );
+        app.pager = Some(code_pager("PTY search fixture", &content, false));
+        let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout())).unwrap();
+        for phase in 0..=9 {
+            terminal.clear().unwrap();
+            terminal.draw(|frame| draw(frame, &mut app)).unwrap();
+            print!("\r\nPAGER-FRAME-{phase}\r\n");
+            std::io::stdout().flush().unwrap();
+            if app.pager.is_none() {
+                assert_eq!(phase, 9);
+                return;
+            }
+            assert!(
+                event::poll(Duration::from_secs(5)).unwrap(),
+                "phase {phase}"
+            );
+            match event::read().unwrap() {
+                CtEvent::Key(key) => app.key(key),
+                CtEvent::Paste(text) => app.paste(&text),
+                CtEvent::Resize(_, _) => app.resized(),
+                event => panic!("unexpected event in phase {phase}: {event:?}"),
+            }
+        }
+        panic!("pager did not close");
+    }
+
+    #[test]
+    fn pager_moves_by_visible_rows_and_clamps_the_bottom_after_resize() {
+        let mut app = test_app();
+        app.pager = Some(Pager {
+            title: "pager fixture".into(),
+            lines: (0..40).map(|n| format!("pager row {n:02}")).collect(),
+            top: 0,
+            left: 0,
+            viewport: Default::default(),
+            styled: vec![],
+        });
+        app.key(key(KeyCode::PageDown));
+        let screen = render(&mut app, 60, 10);
+        assert_eq!(app.pager.as_ref().unwrap().top, 8);
+        assert!(screen.contains("line 9/40") && screen.contains("pager row 08"));
+
+        app.key(key(KeyCode::Char(' ')));
+        assert!(render(&mut app, 60, 16).contains("pager row 22"));
+        assert_eq!(app.pager.as_ref().unwrap().top, 22);
+        app.key(key(KeyCode::PageUp));
+        render(&mut app, 60, 16);
+        assert_eq!(app.pager.as_ref().unwrap().top, 8);
+
+        app.key(key(KeyCode::End));
+        app.key(key(KeyCode::Down));
+        app.key(key(KeyCode::PageDown));
+        let screen = render(&mut app, 60, 20);
+        assert_eq!(app.pager.as_ref().unwrap().top, 22);
+        assert!(screen.contains("line 23/40") && screen.contains("pager row 39"));
+        let screen = render(&mut app, 60, 26);
+        assert_eq!(app.pager.as_ref().unwrap().top, 16);
+        assert!(screen.contains("pager row 16") && screen.contains("pager row 39"));
+        app.key(key(KeyCode::Char('g')));
+        render(&mut app, 1, 1);
+        assert_eq!(app.pager.as_ref().unwrap().top, 0);
+    }
+
+    #[test]
+    fn pager_horizontal_scrolling_keeps_diff_styles_and_code_gutter() {
+        let mut app = test_app();
+        let lines = vec![
+            format!("+{} tail", "a".repeat(120)),
+            format!("-{} tail", "b".repeat(120)),
+        ];
+        app.pager = Some(Pager {
+            title: "proposal diff".into(),
+            styled: vec![
+                Line::styled(lines[0].clone(), Style::default().fg(Color::Green)),
+                Line::styled(lines[1].clone(), Style::default().fg(Color::Red)),
+            ],
+            lines,
+            top: 0,
+            left: 0,
+            viewport: Default::default(),
+        });
+        for _ in 0..30 {
+            app.key(key(KeyCode::Right));
+        }
+        let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(60, 10)).unwrap();
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(1, 1)].fg, Color::Green);
+        assert_eq!(buffer[(1, 2)].fg, Color::Red);
+        assert_eq!(buffer[(58, 1)].symbol(), "l");
+        let left = app.pager.as_ref().unwrap().left;
+        app.key(key(KeyCode::Right));
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(app.pager.as_ref().unwrap().left, left);
+
+        let code = code_pager(
+            "Tool source",
+            &format!("{}return 42;", " ".repeat(120)),
+            true,
+        );
+        let keyword_color = code.styled[0]
+            .spans
+            .iter()
+            .find(|span| span.content == "return")
+            .and_then(|span| span.style.fg)
+            .unwrap();
+        app.pager = Some(code);
+        for _ in 0..30 {
+            app.key(key(KeyCode::Right));
+        }
+        terminal.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = terminal.backend().buffer();
+        assert_eq!(buffer[(1, 1)].symbol(), "1");
+        assert_eq!(buffer[(3, 1)].symbol(), "│");
+        let keyword = (5..59).find(|&x| buffer[(x, 1)].symbol() == "r").unwrap();
+        assert_eq!(buffer[(keyword, 1)].fg, keyword_color);
+        assert_eq!(buffer[(58, 1)].symbol(), ";");
+
+        app.pager = Some(code_pager("Tool source", "界x", false));
+        let mut tiny = Terminal::new(ratatui::backend::TestBackend::new(7, 8)).unwrap();
+        tiny.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(tiny.backend().buffer()[(5, 1)].symbol(), " ");
+        app.key(key(KeyCode::Right));
+        tiny.draw(|f| draw(f, &mut app)).unwrap();
+        assert_eq!(tiny.backend().buffer()[(1, 1)].symbol(), "1");
+        assert_eq!(tiny.backend().buffer()[(5, 1)].symbol(), "x");
+    }
+
+    #[test]
     fn tables_open_full_width_in_the_pager() {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let mut app = test_app();
@@ -24872,6 +33689,7 @@ mod tests {
             "word ".repeat(40)
         );
         app.messages = vec![MessageInfo {
+            generated_by: None,
             id: "a".into(),
             session_id: "s".into(),
             seq: 1,
@@ -24886,8 +33704,8 @@ mod tests {
         assert_eq!(p.title, "table 1 of 2");
         assert!(p.lines.iter().any(|l| l.chars().count() > 200), "unshrunk");
         app.key(key(KeyCode::Right));
-        assert_eq!(app.pager.as_ref().unwrap().left, 8);
         assert!(render(&mut app, 60, 20).contains("←→"));
+        assert_eq!(app.pager.as_ref().unwrap().left, 8);
         app.key(key(KeyCode::Esc));
         app.slash("table 3");
         assert!(app.notes.last().unwrap().contains("2 table(s)"));
@@ -24897,6 +33715,7 @@ mod tests {
     fn open_links_from_the_last_answer() {
         let mut app = test_app();
         app.messages = vec![MessageInfo {
+            generated_by: None,
             id: "a".into(),
             session_id: "s".into(),
             seq: 1,
@@ -24917,6 +33736,63 @@ mod tests {
         // The chat area is recorded for the OSC 8 pass.
         render(&mut app, 80, 20);
         assert!(app.chat_area.is_some());
+    }
+
+    #[test]
+    fn chat_paints_exact_markdown_destinations_and_keeps_bare_url_trimming() {
+        let mut app = test_app();
+        let report = "https://example.com/report.";
+        let balanced = "https://example.com/thing_(x)!";
+        let bare = "https://example.com/bare";
+        app.messages = vec![msg(
+            "assistant",
+            &format!("See [report]({report}), [{balanced}]({balanced}) and {bare}."),
+        )];
+        let text_for = |buffer: &ratatui::buffer::Buffer, link: &links::Painted| -> String {
+            (link.x0..=link.x1)
+                .map(|x| buffer[(x, link.y)].symbol())
+                .collect()
+        };
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(120, 24)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = term.backend().buffer();
+        let found = links::scan_with_layout_links(
+            buffer,
+            app.chat_area.unwrap(),
+            &app.chat_markdown_links,
+            &mut |_| None,
+        );
+        for target in [report, balanced, bare] {
+            let matches: Vec<_> = found.iter().filter(|link| link.url == target).collect();
+            assert_eq!(matches.len(), 1, "{found:?}");
+            assert_eq!(text_for(buffer, matches[0]), target);
+        }
+        let link = found.iter().find(|link| link.url == report).unwrap();
+        assert_eq!(buffer[(link.x0 - 1, link.y)].symbol(), "(");
+        assert_eq!(buffer[(link.x1 + 1, link.y)].symbol(), ")");
+    }
+
+    #[test]
+    fn scrolled_markdown_destination_fragments_keep_the_full_target() {
+        let mut app = test_app();
+        let url = format!("https://example.com/{}.?", "abc".repeat(38));
+        app.messages = vec![msg("assistant", &format!("Before. [destination]({url})"))];
+        let mut term = Terminal::new(ratatui::backend::TestBackend::new(28, 9)).unwrap();
+        term.draw(|f| draw(f, &mut app)).unwrap();
+        let buffer = term.backend().buffer();
+        let found = links::scan_with_layout_links(
+            buffer,
+            app.chat_area.unwrap(),
+            &app.chat_markdown_links,
+            &mut |_| None,
+        );
+        assert!(found.len() >= 2, "{found:?}");
+        assert!(found.iter().all(|link| link.url == url), "{found:?}");
+        assert!(found
+            .iter()
+            .all(|link| (link.x0..=link.x1)
+                .all(|x| !matches!(buffer[(x, link.y)].symbol(), "(" | ")"))));
+        assert!(app.chat_line_count > app.chat_view_height);
     }
 
     #[test]
@@ -24986,6 +33862,7 @@ mod tests {
     fn parsed_code_blocks_preserve_pager_ordinals_and_latest_answer() {
         let mut app = test_app();
         let message = |id: &str, role: &str, content: &str| MessageInfo {
+            generated_by: None,
             id: id.into(),
             session_id: "s".into(),
             seq: 1,
@@ -25027,6 +33904,7 @@ mod tests {
     fn code_blocks_open_unwrapped_in_the_pager() {
         let mut app = test_app();
         app.messages = vec![MessageInfo {
+            generated_by: None,
             id: "a".into(),
             session_id: "s".into(),
             seq: 1,
@@ -25049,6 +33927,7 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         let diff = "--- a/x.rs\n+++ b/x.rs\n@@ -1 +1,2 @@\n-old\n+new\n+more";
         let msg = |id: &str, role: &str, content: String, meta: serde_json::Value| MessageInfo {
+            generated_by: None,
             id: id.into(),
             session_id: "s".into(),
             seq: 0,
@@ -25070,7 +33949,7 @@ mod tests {
                 "t",
                 "tool",
                 serde_json::json!({"diff": diff, "ok": true}).to_string(),
-                serde_json::json!({"tool_call_id": "c1"}),
+                serde_json::json!({"tool_call_id": "c1", "is_error": false}),
             ),
         ];
         let screen = render(&mut app, 100, 20);
@@ -25097,6 +33976,7 @@ mod tests {
             .save_with_format(&png, image::ImageFormat::Png)
             .unwrap();
         app.messages = vec![MessageInfo {
+            generated_by: None,
             id: "u".into(),
             session_id: "s".into(),
             seq: 1,
@@ -25105,19 +33985,32 @@ mod tests {
             created_at: String::new(),
             meta: Some(
                 serde_json::json!({"attachments": [
-                    {"name": "shot.png", "mime": "image/png", "path": png.to_string_lossy()},
-                    {"name": "notes.txt", "mime": "text/plain", "path": png.to_string_lossy()}
+                    {"name": "shot.png", "mime": "image/png", "bytes": 1500, "path": png.to_string_lossy()},
+                    {"name": "notes.txt", "mime": "text/plain", "bytes": 500, "path": png.to_string_lossy()},
+                    {"name": "old.bin", "mime": "application/octet-stream", "bytes": 7, "expired": true}
                 ]})
                 .to_string(),
             ),
         }];
         // Without a protocol nothing is reserved.
-        render(&mut app, 100, 40);
+        let plain = render(&mut app, 100, 40);
         assert!(app.image_placed.is_empty());
+        assert!(
+            plain.contains("shot.png · image/png · 1500 bytes"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("notes.txt · text/plain · 500 bytes"),
+            "{plain}"
+        );
+        assert!(
+            plain.contains("old.bin · expired (removed by artifact retention) · application/octet-stream · 7 bytes"),
+            "{plain}"
+        );
         for proto in [images::Protocol::ITerm, images::Protocol::Kitty] {
             app.image_proto = Some(proto);
             let screen = render(&mut app, 100, 40);
-            assert!(screen.contains("🖼 shot.png") && !screen.contains("notes.txt"));
+            assert!(screen.contains("🖼 shot.png") && screen.contains("notes.txt"));
             assert_eq!(app.image_placed.len(), 1);
             let p = &app.image_placed[0];
             assert_eq!((p.cols, p.path.as_str()), (40, png.to_str().unwrap()));
@@ -25125,6 +34018,686 @@ mod tests {
             render(&mut app, 100, 12);
             assert!(app.image_placed.is_empty());
         }
+    }
+
+    #[test]
+    fn focused_attachment_open_uses_the_daemon_checked_request() {
+        let mut app = test_app();
+        let (client, requests) = DaemonClient::recording();
+        app.client = Some(client);
+        app.current = Some("s".into());
+        let mut user = msg("user", "sent a file");
+        user.id = "u1".into();
+        user.session_id = "s".into();
+        user.meta = Some(
+            serde_json::json!({"attachments": [{
+                "id": "artifact-1", "name": "report.pdf", "mime": "application/pdf", "bytes": 42
+            }]})
+            .to_string(),
+        );
+        app.messages = vec![user];
+        app.call_focus = Some("msg:u1".into());
+        assert!(app.call_focus_key(&KeyEvent::new(KeyCode::Char('o'), KeyModifiers::NONE)));
+        let envelope = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .find(|envelope| matches!(&envelope.request, Request::GetAttachment { .. }))
+            .expect("opening an attachment requests it from the daemon");
+        assert!(
+            matches!(envelope.request, Request::GetAttachment { session_id, id, offset: Some(0), .. }
+            if session_id == "s" && id == "artifact-1")
+        );
+    }
+
+    #[test]
+    fn attachment_open_file_is_private_and_keeps_a_safe_filename() {
+        let dir = create_attachment_temp_dir().unwrap();
+        let path = write_attachment_file(&dir, "../fixture/report.pdf", b"local fixture").unwrap();
+        assert!(path
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .ends_with("-report.pdf"));
+        assert_eq!(std::fs::read(&path).unwrap(), b"local fixture");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+                0o600
+            );
+        }
+        std::fs::remove_file(path).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn attachment_temp_files_are_removed_when_the_app_drops() {
+        let mut app = test_app();
+        let dir = create_attachment_temp_dir().unwrap();
+        let path = write_attachment_file(&dir, "report.pdf", b"local fixture").unwrap();
+        app.attachment_temp_dir = Some(dir.clone());
+        drop(app);
+        assert!(!path.exists());
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    fn open_selects_attachment_names_with_spaces_and_keeps_tool_artifact_opening() {
+        let mut app = test_app();
+        let (client, requests) = DaemonClient::recording();
+        app.client = Some(client);
+        app.current = Some("s".into());
+        let mut user = msg("user", "sent files");
+        user.id = "u1".into();
+        user.session_id = "s".into();
+        user.meta = Some(
+            serde_json::json!({"attachments": [
+                {"id":"11111111-aaaa-4111-8111-111111111111", "name":"monthly report.pdf", "mime":"application/pdf", "bytes":12},
+                {"id":"22222222-bbbb-4222-8222-222222222222", "name":"monthly report.pdf", "mime":"application/pdf", "bytes":14},
+                {"id":"33333333-cccc-4333-8333-333333333333", "name":"archive report.pdf", "mime":"application/pdf", "bytes":24}
+            ]})
+            .to_string(),
+        );
+        let artifact_id = "10000000-0000-4000-8000-000000000001";
+        let tool = msg(
+            "tool",
+            &format!("full output (3 bytes) stored as artifact {artifact_id}; read it with read_artifact"),
+        );
+        app.messages = vec![user, tool];
+        let screen = render(&mut app, 100, 40);
+        assert!(
+            screen.contains("id 11111111") && screen.contains("id 22222222"),
+            "{screen}"
+        );
+
+        app.slash("open archive report.pdf");
+        let attachment = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .next()
+            .expect("filename with spaces selects the matching attachment");
+        assert!(
+            matches!(attachment.request, Request::GetAttachment { id, session_id, .. }
+            if id == "33333333-cccc-4333-8333-333333333333" && session_id == "s")
+        );
+
+        app.slash("open monthly report.pdf");
+        assert!(app.notes.last().unwrap().contains("ambiguous"));
+        assert_eq!(requests.try_iter().count(), 0);
+
+        app.slash("open 22222222");
+        let selected = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .next()
+            .expect("visible ID prefix selects a same-name attachment");
+        assert!(matches!(selected.request, Request::GetAttachment { id, .. }
+            if id == "22222222-bbbb-4222-8222-222222222222"));
+
+        app.slash("open");
+        let artifact = requests
+            .try_iter()
+            .map(|line| serde_json::from_str::<formless_protocol::RequestEnvelope>(&line).unwrap())
+            .next()
+            .expect("bare /open still selects the latest stored tool artifact");
+        assert!(matches!(artifact.request, Request::GetArtifact { id, .. } if id == artifact_id));
+    }
+
+    #[test]
+    fn cached_attachment_expiry_updates_on_same_session_redraw() {
+        let mut app = test_app();
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        let png = app.paths.data_dir.join("retention-redraw.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 30, 30, 128]))
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        app.image_proto = Some(images::Protocol::Kitty);
+        app.messages = (0..64)
+            .map(|seq| {
+                let mut message = msg("assistant", "A prior response.");
+                message.seq = seq;
+                message
+            })
+            .collect();
+        let mut user = msg("user", "What's in this image?");
+        user.seq = 64;
+        user.meta = Some(
+            serde_json::json!({"attachments": [
+                {"name": "retention-redraw.png", "mime": "image/png", "path": png.to_string_lossy()}
+            ]})
+            .to_string(),
+        );
+        app.messages.push(user);
+
+        let before = render(&mut app, 100, 40);
+        assert!(before.contains("🖼 retention-redraw.png"), "{before}");
+        assert_eq!(app.image_placed.len(), 1);
+        let mut before_paint = Vec::new();
+        paint_inline_images(&mut app, &mut before_paint, true);
+        assert!(String::from_utf8(before_paint)
+            .unwrap()
+            .contains("\x1b_Ga=T"));
+        let before_rows = app.chat_line_count;
+        let before_builds = app.chat_index.borrow().message_builds;
+
+        std::fs::remove_file(&png).unwrap();
+        let after = render(&mut app, 100, 40);
+        assert!(after.contains("retention-redraw.png · expired"), "{after}");
+        assert!(!after.contains("🖼 retention-redraw.png"), "{after}");
+        assert!(app.image_placed.is_empty());
+        let mut after_paint = Vec::new();
+        paint_inline_images(&mut app, &mut after_paint, true);
+        let after_paint = String::from_utf8(after_paint).unwrap();
+        assert!(after_paint.contains("\x1b_Ga=d,d=a,q=2\x1b\\"));
+        assert!(!after_paint.contains("\x1b_Ga=T"));
+        assert_eq!(app.chat_line_count, before_rows - images::ROWS as usize);
+        assert_eq!(
+            app.chat_index.borrow().message_builds,
+            before_builds + 1,
+            "only the changed last message should be rendered again"
+        );
+
+        render(&mut app, 100, 40);
+        assert_eq!(app.chat_index.borrow().message_builds, before_builds + 1);
+    }
+
+    #[test]
+    fn scrolling_back_into_expired_thumbnail_keeps_notice_visible() {
+        for find_active in [false, true] {
+            let mut app = test_app();
+            app.show_timestamps = false;
+            if find_active {
+                app.find = Some(FindBar::default());
+            }
+            let attachment_name = if find_active {
+                "scroll-anchor-find.png"
+            } else {
+                "scroll-anchor.png"
+            };
+            std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+            let png = app.paths.data_dir.join(attachment_name);
+            image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 30, 30, 128]))
+                .save_with_format(&png, image::ImageFormat::Png)
+                .unwrap();
+            app.image_proto = Some(images::Protocol::Kitty);
+            let mut user = msg("user", "Scroll to this attachment.");
+            user.meta = Some(
+                serde_json::json!({"attachments": [{
+                    "name": attachment_name,
+                    "mime": "image/png",
+                    "path": png.to_string_lossy(),
+                }]})
+                .to_string(),
+            );
+            let image_id = user.id.clone();
+            app.messages = vec![user];
+
+            let with_thumbnail = render(&mut app, 100, 40);
+            assert!(
+                with_thumbnail.contains(&format!("🖼 {attachment_name}")),
+                "{with_thumbnail}"
+            );
+            assert_eq!(app.image_placed.len(), 1);
+
+            app.messages.extend((0..44).map(|seq| {
+                let mut message = msg(
+                    "assistant",
+                    &format!("Later turn {seq}.\nMore detail {seq}."),
+                );
+                message.seq = seq + 1;
+                message
+            }));
+            render(&mut app, 100, 40);
+            let image_message = app
+                .messages
+                .iter()
+                .position(|message| message.id == image_id)
+                .unwrap();
+            let index = app.chat_index.borrow();
+            let layout = &index.layouts[image_message];
+            let message_end_row = index
+                .line_rows
+                .get(layout.end_line)
+                .copied()
+                .unwrap_or(index.total_rows);
+            drop(index);
+
+            let top_below_thumbnail = message_end_row + 1;
+            assert!(
+                top_below_thumbnail < app.chat_max_top(),
+                "fixture needs enough later content to keep the anchor away from the bottom: top={top_below_thumbnail}, max_top={}",
+                app.chat_max_top()
+            );
+            app.chat_scroll_top = Some(top_below_thumbnail);
+            render(&mut app, 100, 40);
+            app.scroll_chat_up(3);
+            assert_eq!(app.chat_scroll_top, Some(message_end_row - 2));
+            assert!(
+                message_end_row - 2 < app.chat_max_top().saturating_sub(images::ROWS as usize),
+                "fixture must keep the scroll anchor below the post-expiry bottom limit"
+            );
+            let scroll_top_before_expiry = app.chat_scroll_top.unwrap();
+            let rows_before_expiry = app.chat_line_count;
+
+            std::fs::remove_file(&png).unwrap();
+            let after_expiry = render(&mut app, 100, 40);
+            assert!(
+                after_expiry.contains(&format!("{attachment_name} · expired")),
+                "expired notice should remain in the viewport after a three-row backward step; find_active={find_active}, scroll_top={:?}\n{after_expiry}",
+                app.chat_scroll_top
+            );
+            assert!(!after_expiry.contains(&format!("🖼 {attachment_name}")));
+            assert!(
+                app.chat_scroll_top.unwrap() < scroll_top_before_expiry,
+                "scroll position should be remapped to the surviving message rows"
+            );
+            assert_eq!(
+                app.chat_line_count,
+                rows_before_expiry - images::ROWS as usize,
+                "expiration removes only the thumbnail rows"
+            );
+            assert_eq!(app.chat_line_count, app.chat_index.borrow().total_rows);
+        }
+    }
+
+    #[test]
+    fn attachment_expiry_refreshes_while_find_is_open_and_after_close() {
+        let mut app = test_app();
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        let png = app.paths.data_dir.join("find-retention.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 30, 30, 128]))
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        app.image_proto = Some(images::Protocol::Kitty);
+        let mut user = msg("user", "Find attachment expiry");
+        user.meta = Some(
+            serde_json::json!({"attachments": [{
+                "name": "find-retention.png",
+                "mime": "image/png",
+                "path": png.to_string_lossy(),
+            }]})
+            .to_string(),
+        );
+        app.messages = vec![user];
+
+        let before = render(&mut app, 100, 40);
+        assert!(before.contains("find-retention.png"), "{before}");
+        let before_rows = app.chat_line_count;
+        let before_builds = app.chat_index.borrow().message_builds;
+        std::fs::remove_file(&png).unwrap();
+
+        app.find = Some(FindBar::default());
+        let while_finding = render(&mut app, 100, 40);
+        assert!(
+            while_finding.contains("find-retention.png · expired"),
+            "{while_finding}"
+        );
+        assert!(!while_finding.contains("🖼 find-retention.png"));
+        assert!(app.image_placed.is_empty());
+        assert_eq!(app.chat_line_count, before_rows - images::ROWS as usize);
+        assert_eq!(app.chat_index.borrow().message_builds, before_builds + 1);
+
+        app.find = None;
+        let after_close = render(&mut app, 100, 40);
+        assert!(
+            after_close.contains("find-retention.png · expired"),
+            "{after_close}"
+        );
+        assert!(!after_close.contains("🖼 find-retention.png"));
+        assert_eq!(app.chat_index.borrow().message_builds, before_builds + 1);
+    }
+
+    #[test]
+    fn non_user_attachment_metadata_is_not_polled_for_file_changes() {
+        let mut app = test_app();
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        let attachment = app.paths.data_dir.join("hidden-assistant-attachment.png");
+        std::fs::write(&attachment, b"not rendered").unwrap();
+        app.image_proto = Some(images::Protocol::Kitty);
+        let mut assistant = msg("assistant", "Assistant response");
+        assistant.meta = Some(
+            serde_json::json!({"attachments": [{
+                "name": "hidden-assistant-attachment.png",
+                "mime": "image/png",
+                "path": attachment.to_string_lossy(),
+            }]})
+            .to_string(),
+        );
+        app.messages = vec![assistant];
+
+        render(&mut app, 100, 20);
+        let builds = app.chat_index.borrow().message_builds;
+        assert_eq!(builds, 1);
+        app.find = Some(FindBar::default());
+        render(&mut app, 100, 20);
+        assert_eq!(app.chat_index.borrow().message_builds, builds);
+        std::fs::remove_file(&attachment).unwrap();
+        render(&mut app, 100, 20);
+        assert_eq!(app.chat_index.borrow().message_builds, builds);
+    }
+
+    #[test]
+    fn offscreen_search_and_focus_jumps_refresh_final_viewport_state() {
+        let mut app = test_app();
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        app.image_proto = Some(images::Protocol::Kitty);
+        app.chat_scroll_top = Some(0);
+        let created_at = (chrono::Utc::now() - chrono::Duration::seconds(58)).to_rfc3339();
+        app.messages = (0..64)
+            .map(|seq| {
+                let mut message = msg("assistant", "An earlier response.");
+                message.seq = seq;
+                message
+            })
+            .collect();
+
+        let focus_png = app.paths.data_dir.join("focus-expired.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 30, 30, 128]))
+            .save_with_format(&focus_png, image::ImageFormat::Png)
+            .unwrap();
+        let mut focus_message = msg("user", "Focus target");
+        focus_message.seq = 64;
+        focus_message.created_at.clone_from(&created_at);
+        focus_message.meta = Some(
+            serde_json::json!({"attachments": [{
+                "name": "focus-expired.png",
+                "mime": "image/png",
+                "path": focus_png.to_string_lossy(),
+            }]})
+            .to_string(),
+        );
+        let focus_id = focus_message.id.clone();
+        let focus_index = app.messages.len();
+        app.messages.push(focus_message);
+        app.call_focus = Some(format!("msg:{focus_id}"));
+
+        app.messages.extend((65..125).map(|seq| {
+            let mut message = msg("assistant", "A spacer response.");
+            message.seq = seq;
+            message
+        }));
+        let search_png = app.paths.data_dir.join("search-expired.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([30, 30, 200, 128]))
+            .save_with_format(&search_png, image::ImageFormat::Png)
+            .unwrap();
+        let mut search_message = msg("user", "Search target");
+        search_message.seq = 125;
+        search_message.created_at.clone_from(&created_at);
+        search_message.meta = Some(
+            serde_json::json!({"attachments": [{
+                "name": "search-expired.png",
+                "mime": "image/png",
+                "path": search_png.to_string_lossy(),
+            }]})
+            .to_string(),
+        );
+        let search_id = search_message.id.clone();
+        let search_index = app.messages.len();
+        app.messages.push(search_message);
+
+        let initial = render(&mut app, 100, 20);
+        assert!(!initial.contains("focus-expired.png"));
+        assert!(!initial.contains("search-expired.png"));
+        {
+            let index = app.chat_index.borrow();
+            let header_text = |message: usize| {
+                let header = index
+                    .render
+                    .timestamp_headers
+                    .iter()
+                    .find(|header| header.message == message)
+                    .unwrap();
+                index.render.lines[header.line]
+                    .spans
+                    .iter()
+                    .map(|span| span.content.as_ref())
+                    .collect::<String>()
+            };
+            assert!(header_text(focus_index).contains("now"));
+            assert!(header_text(search_index).contains("now"));
+            assert!(index.layouts[focus_index].attachment_files[0].exists);
+            assert!(index.layouts[search_index].attachment_files[0].exists);
+        }
+
+        std::fs::remove_file(&focus_png).unwrap();
+        std::fs::remove_file(&search_png).unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(3));
+        app.start_search_jump(SearchHit {
+            session_id: "s1".into(),
+            session_name: "Test session".into(),
+            message_id: search_id,
+            seq: 125,
+            role: "user".into(),
+            snippet: "Search target".into(),
+            created_at: created_at.clone(),
+        });
+        app.search_jump.as_mut().unwrap().ready = true;
+        let search_screen = render(&mut app, 100, 20);
+        assert!(search_screen.contains("search-expired.png · expired"));
+        assert!(search_screen.contains("You  1m"));
+        assert!(!search_screen.contains("🖼 search-expired.png"));
+        {
+            let index = app.chat_index.borrow();
+            let header = index
+                .render
+                .timestamp_headers
+                .iter()
+                .find(|header| header.message == focus_index)
+                .unwrap();
+            let text = index.render.lines[header.line]
+                .spans
+                .iter()
+                .map(|span| span.content.as_ref())
+                .collect::<String>();
+            assert!(
+                text.contains("now"),
+                "offscreen focus header refreshed early: {text}"
+            );
+            assert!(index.layouts[focus_index].attachment_files[0].exists);
+        }
+
+        app.chat_scroll_top = Some(0);
+        app.scroll_to_focus = true;
+        let focus_screen = render(&mut app, 100, 20);
+        assert!(focus_screen.contains("focus-expired.png · expired"));
+        assert!(focus_screen.contains("You  1m"));
+        assert!(!focus_screen.contains("🖼 focus-expired.png"));
+        assert!(app.image_placed.is_empty());
+    }
+
+    #[test]
+    fn kitty_thumbnails_are_cleared_while_permission_prompt_is_visible() {
+        let mut app = test_app();
+        app.image_proto = Some(images::Protocol::Kitty);
+        app.topic.push_permission(topic::HarnessPermission {
+            permission_id: "p1".into(),
+            session_id: "harness-session".into(),
+            topic_id: "t1".into(),
+            attempt_id: "a1".into(),
+            harness: HarnessKind::Claude,
+            acp_agent: None,
+            title: "Run a command".into(),
+            kind: "execute".into(),
+            raw_input: None,
+            options: vec![HarnessPermissionOption {
+                option_id: "allow".into(),
+                name: "Allow once".into(),
+                kind: HarnessPermissionOptionKind::AllowOnce,
+            }],
+        });
+
+        let screen = render(&mut app, 30, 16);
+        assert!(screen.contains("1. Allow once"), "{screen}");
+        let thumbnail = images::Placed {
+            x: 4,
+            y: 5,
+            cols: 20,
+            path: "/missing/thumbnail.png".into(),
+        };
+        app.image_placed = vec![thumbnail.clone()];
+        app.painted_images = vec![thumbnail];
+
+        let mut output = Vec::new();
+        paint_inline_images(&mut app, &mut output, false);
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("\x1b_Ga=d,d=a,q=2\x1b\\"));
+        assert!(app.painted_images.is_empty());
+        assert!(app.kitty_images_suppressed);
+
+        let mut repeated = Vec::new();
+        paint_inline_images(&mut app, &mut repeated, false);
+        assert!(repeated.is_empty(), "don't resend deletes every frame");
+        assert_eq!(
+            app.topic
+                .key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE)),
+            topic::Action::PermissionDecision {
+                permission_id: "p1".into(),
+                option_id: Some("allow".into()),
+            }
+        );
+    }
+
+    #[test]
+    fn kitty_placements_follow_chat_after_permission_closes_over_settings() {
+        let mut app = test_app();
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        let png = app.paths.data_dir.join("shot.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 30, 30, 255]))
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        app.image_proto = Some(images::Protocol::Kitty);
+        app.messages = vec![MessageInfo {
+            generated_by: None,
+            id: "u1".into(),
+            session_id: "s1".into(),
+            seq: 1,
+            role: "user".into(),
+            content: "image".into(),
+            created_at: String::new(),
+            meta: Some(
+                serde_json::json!({"attachments": [{
+                    "name": "shot.png",
+                    "mime": "image/png",
+                    "path": png.to_string_lossy(),
+                }]})
+                .to_string(),
+            ),
+        }];
+
+        let chat = render(&mut app, 100, 40);
+        assert!(chat.contains("🖼 shot.png"), "{chat}");
+        assert_eq!(app.image_placed.len(), 1);
+        let placed = app.image_placed.clone();
+        let mut initial_paint = Vec::new();
+        paint_inline_images(&mut app, &mut initial_paint, true);
+        assert!(String::from_utf8(initial_paint)
+            .unwrap()
+            .contains("\x1b_Ga=T"));
+
+        app.topic.push_permission(topic::HarnessPermission {
+            permission_id: "p1".into(),
+            session_id: "harness-session".into(),
+            topic_id: "t1".into(),
+            attempt_id: "a1".into(),
+            harness: HarnessKind::Claude,
+            acp_agent: None,
+            title: "Run a command".into(),
+            kind: "execute".into(),
+            raw_input: None,
+            options: vec![HarnessPermissionOption {
+                option_id: "allow".into(),
+                name: "Allow once".into(),
+                kind: HarnessPermissionOptionKind::AllowOnce,
+            }],
+        });
+        app.view = View::Settings;
+        let settings = render(&mut app, 100, 40);
+        assert!(settings.contains("1. Allow once"), "{settings}");
+        assert!(app.image_placed.is_empty());
+        let mut hidden = Vec::new();
+        paint_inline_images(&mut app, &mut hidden, false);
+        assert!(String::from_utf8(hidden)
+            .unwrap()
+            .contains("\x1b_Ga=d,d=a,q=2\x1b\\"));
+        assert!(app.painted_images.is_empty());
+
+        assert_eq!(
+            app.topic
+                .key(KeyEvent::new(KeyCode::Char('1'), KeyModifiers::NONE)),
+            topic::Action::PermissionDecision {
+                permission_id: "p1".into(),
+                option_id: Some("allow".into()),
+            }
+        );
+        render(&mut app, 100, 40);
+        assert!(app.image_placed.is_empty());
+        let mut dismissed = Vec::new();
+        paint_inline_images(&mut app, &mut dismissed, true);
+        assert!(!String::from_utf8(dismissed).unwrap().contains("\x1b_Ga=T"));
+        assert!(app.painted_images.is_empty());
+
+        app.view = View::Chat;
+        let chat = render(&mut app, 100, 40);
+        assert!(chat.contains("🖼 shot.png"), "{chat}");
+        assert_eq!(app.image_placed, placed);
+        let mut restored = Vec::new();
+        paint_inline_images(&mut app, &mut restored, true);
+        assert!(String::from_utf8(restored).unwrap().contains("\x1b_Ga=T"));
+        assert_eq!(app.painted_images, placed);
+    }
+
+    #[test]
+    fn kitty_inline_images_are_suppressed_until_raw_pager_closes() {
+        let mut app = test_app();
+        std::fs::create_dir_all(&app.paths.data_dir).unwrap();
+        let png = app.paths.data_dir.join("pager-shot.png");
+        image::RgbaImage::from_pixel(20, 10, image::Rgba([200, 30, 30, 255]))
+            .save_with_format(&png, image::ImageFormat::Png)
+            .unwrap();
+        app.image_proto = Some(images::Protocol::Kitty);
+        let mut image_message = msg("user", "image");
+        image_message.meta = Some(
+            serde_json::json!({"attachments": [{
+                "name": "pager-shot.png",
+                "mime": "image/png",
+                "path": png.to_string_lossy(),
+            }]})
+            .to_string(),
+        );
+        app.messages = vec![image_message];
+
+        render(&mut app, 100, 40);
+        let placed = app.image_placed.clone();
+        assert_eq!(placed.len(), 1);
+        let mut initial = Vec::new();
+        paint_inline_images(&mut app, &mut initial, true);
+        assert!(String::from_utf8(initial).unwrap().contains("\x1b_Ga=T"));
+
+        app.pager = Some(Pager {
+            title: "Workflow kickoff instructions".into(),
+            lines: vec!["raw instructions".into()],
+            top: 0,
+            left: 0,
+            viewport: Default::default(),
+            styled: Vec::new(),
+        });
+        let screen = render(&mut app, 100, 40);
+        assert!(screen.contains("Workflow kickoff instructions"), "{screen}");
+        assert_eq!(app.image_placed, placed);
+        let mut hidden = Vec::new();
+        paint_inline_images(&mut app, &mut hidden, true);
+        let hidden = String::from_utf8(hidden).unwrap();
+        assert!(hidden.contains("\x1b_Ga=d,d=a,q=2\x1b\\"));
+        assert!(!hidden.contains("\x1b_Ga=T"));
+        assert!(app.painted_images.is_empty());
+
+        app.pager = None;
+        render(&mut app, 100, 40);
+        let mut restored = Vec::new();
+        paint_inline_images(&mut app, &mut restored, true);
+        assert!(String::from_utf8(restored).unwrap().contains("\x1b_Ga=T"));
+        assert_eq!(app.painted_images, placed);
     }
 
     #[test]
@@ -25209,7 +34782,9 @@ mod tests {
         let mut terminal =
             Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
         terminal
-            .draw(|frame| draw_panes(frame, frame.area(), app))
+            .draw(|frame| {
+                draw_panes(frame, frame.area(), app);
+            })
             .unwrap();
         let buffer = terminal.backend().buffer();
         let rows = |start, end| {
@@ -25342,6 +34917,170 @@ mod tests {
         assert!(app.notes.last().unwrap().starts_with("usage: /panes"));
     }
 
+    fn list_wheel(app: &mut App, column: u16, row: u16, down: bool) {
+        use crossterm::event::{MouseEvent, MouseEventKind};
+        app.mouse(MouseEvent {
+            kind: if down {
+                MouseEventKind::ScrollDown
+            } else {
+                MouseEventKind::ScrollUp
+            },
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        });
+    }
+
+    fn wheel_fixture_sessions(count: usize) -> Vec<SessionInfo> {
+        (0..count)
+            .map(|i| {
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("s{i}"),
+                    "name": format!("Session {i}"),
+                    "archived": i % 2 == 0,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-01T00:00:00Z"
+                }))
+                .unwrap()
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wheel_moves_filtered_sessions_and_reveals_selection_without_opening() {
+        let mut app = test_app();
+        app.view = View::Sessions;
+        app.sessions = wheel_fixture_sessions(9);
+        app.input_focus = true;
+        assert_eq!(app.visible_sessions().len(), 4);
+        let current = app.current.clone();
+        let pending = app.pending.len();
+        render(&mut app, 100, 9);
+        let region = {
+            let targets = app.click_targets.borrow();
+            assert!(!targets.iter().any(|(_, hit)| hit == &Click::Session(3)));
+            targets
+                .iter()
+                .find_map(|(r, hit)| (hit == &Click::Session(0)).then_some(*r))
+                .unwrap()
+        };
+        list_wheel(&mut app, region.x, region.y, true);
+        assert_eq!(app.session_idx, 3);
+        list_wheel(&mut app, region.x, region.y, true);
+        assert_eq!(app.session_idx, 3);
+        render(&mut app, 100, 9);
+        assert!(app
+            .click_targets
+            .borrow()
+            .iter()
+            .any(|(_, hit)| hit == &Click::Session(3)));
+        list_wheel(&mut app, region.x, region.y, false);
+        assert_eq!(app.session_idx, 0);
+        assert_eq!(app.current, current);
+        assert_eq!(app.pending.len(), pending);
+        assert!(app.input_focus);
+    }
+
+    fn wheel_fixture_proposals() -> Vec<PromptProposalInfo> {
+        (0..2)
+            .map(|i| PromptProposalInfo {
+                id: format!("p{i}"),
+                kind: "prompt".into(),
+                content: "synthetic".into(),
+                rationale: String::new(),
+                status: "measured".into(),
+                baseline_score: None,
+                candidate_score: None,
+                eval_total: 0,
+                est_tokens: 0,
+                created_at: String::new(),
+                applied_at: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn wheel_clamps_short_and_empty_proposals_without_review() {
+        let mut app = test_app();
+        app.view = View::Proposals;
+        render(&mut app, 100, 16);
+        assert!(app.list_wheel_region.get().is_none());
+        list_wheel(&mut app, 5, 5, true);
+        assert_eq!(app.proposal_idx, 0);
+        app.proposals = wheel_fixture_proposals();
+        render(&mut app, 100, 16);
+        let (_, area) = app.list_wheel_region.get().unwrap();
+        let pending = app.pending.len();
+        list_wheel(&mut app, area.x + 1, area.bottom(), true);
+        assert_eq!(app.proposal_idx, 0);
+        list_wheel(&mut app, area.x + 1, area.y + 2, true);
+        assert_eq!(app.proposal_idx, 1);
+        list_wheel(&mut app, area.x + 1, area.y + 2, false);
+        assert_eq!(app.proposal_idx, 0);
+        assert!(app.reviewing.is_none());
+        assert!(app.pager.is_none());
+        assert_eq!(app.pending.len(), pending);
+    }
+
+    #[test]
+    fn wheel_rejects_stale_regions_during_modal_view_and_size_changes() {
+        let mut app = test_app();
+        app.view = View::Sessions;
+        app.sessions = wheel_fixture_sessions(9);
+        app.proposals = wheel_fixture_proposals();
+        render(&mut app, 100, 16);
+        let (_, area) = app.list_wheel_region.get().unwrap();
+        let (column, row) = (area.x + 1, area.y + 2);
+        app.quit_confirm = true;
+        list_wheel(&mut app, column, row, true);
+        assert_eq!(app.session_idx, 0, "modal opened before redraw");
+        render(&mut app, 100, 16);
+        app.quit_confirm = false;
+        list_wheel(&mut app, column, row, true);
+        assert_eq!(app.session_idx, 0, "modal dismissed before redraw");
+        render(&mut app, 100, 16);
+        app.view = View::Proposals;
+        list_wheel(&mut app, column, row, true);
+        assert_eq!(app.proposal_idx, 0, "tab switched before redraw");
+        render(&mut app, 100, 16);
+        app.resized();
+        list_wheel(&mut app, column, row, true);
+        assert_eq!(app.proposal_idx, 0, "terminal resized before redraw");
+        render(&mut app, 100, 16);
+        list_wheel(&mut app, column, row, true);
+        assert_eq!(app.proposal_idx, 1, "fresh unobscured frame");
+    }
+
+    #[test]
+    fn wheel_ignores_lists_without_room_for_a_rendered_row() {
+        let mut app = test_app();
+        app.sessions = wheel_fixture_sessions(9);
+        app.proposals = wheel_fixture_proposals();
+        app.tools = ["one", "two"]
+            .into_iter()
+            .map(|name| {
+                let mut tool = description_fixture_detail().tool;
+                tool.id = name.into();
+                tool.name = name.into();
+                tool
+            })
+            .collect();
+        for view in [View::Sessions, View::Tools, View::Proposals] {
+            app.view = view;
+            for (width, height) in [(1, 1), (2, 16), (100, 5)] {
+                render(&mut app, width, height);
+                assert!(
+                    app.list_wheel_region.get().is_none(),
+                    "{view:?} at {width}x{height}"
+                );
+                for row in 0..height {
+                    list_wheel(&mut app, width / 2, row, true);
+                }
+                assert_eq!((app.session_idx, app.tool_idx, app.proposal_idx), (0, 0, 0));
+            }
+        }
+    }
+
     #[test]
     fn mouse_clicks_switch_tabs_select_rows_and_toggle_calls() {
         use crossterm::event::{MouseButton, MouseEvent, MouseEventKind};
@@ -25381,6 +35120,7 @@ mod tests {
                 needs_attention: false,
                 created_at: String::new(),
                 updated_at: String::new(),
+                last_used_at: None,
                 recent: String::new(),
                 author: "agent".into(),
             })
@@ -25396,6 +35136,7 @@ mod tests {
         // A tool call in the chat toggles on click.
         app.view = View::Chat;
         app.messages = vec![MessageInfo {
+            generated_by: None,
             id: "a".into(),
             session_id: "s".into(),
             seq: 1,
@@ -25441,6 +35182,7 @@ mod tests {
         let mut app = test_app();
         app.current = Some("s".into());
         let msg = |id: &str, role: &str, at: &str| MessageInfo {
+            generated_by: None,
             id: id.into(),
             session_id: "s".into(),
             seq: 0,
@@ -25502,6 +35244,7 @@ mod tests {
         let content = format!("```py\nx = 1\n```\n\n```mermaid\n{src}\n```");
         assert_eq!(fenced_blocks(&content)[1].0, "mermaid");
         app.messages = vec![MessageInfo {
+            generated_by: None,
             id: "a".into(),
             session_id: "s".into(),
             seq: 1,
@@ -25560,6 +35303,7 @@ mod tests {
                 needs_attention: false,
                 created_at: String::new(),
                 updated_at: String::new(),
+                last_used_at: None,
                 recent: String::new(),
                 author: "agent".into(),
             })
@@ -25658,6 +35402,351 @@ mod tests {
         assert_eq!(short_dir("/a/b"), "/a/b");
         #[cfg(unix)]
         assert_eq!(short_dir("/a/folder\\name/leaf"), "/a/folder\\name/leaf");
+    }
+
+    #[test]
+    fn home_mentions_and_explicit_attachments_use_the_native_home() {
+        let base = directories::BaseDirs::new().unwrap();
+        let leaf = format!("fl-mention-{}.txt", uuid::Uuid::new_v4().simple());
+        let file = base.home_dir().join(&leaf);
+        std::fs::write(&file, "fixture").unwrap();
+        struct RemoveFile(std::path::PathBuf);
+        impl Drop for RemoveFile {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+        let _cleanup = RemoveFile(file.clone());
+        let path = format!("~{}{leaf}", std::path::MAIN_SEPARATOR);
+        let mut app = test_app();
+        assert_eq!(mention_path_in(&app.work_dir(), &path).unwrap(), file);
+        assert_eq!(
+            resolve_path_in(&app.work_dir(), &path).unwrap(),
+            file.canonicalize().unwrap()
+        );
+        app.input.set(&format!("@{path}"));
+        assert!(render(&mut app, 140, 24)
+            .contains(&format!("[@~{}fl-mention-", std::path::MAIN_SEPARATOR)));
+        let forecast = app.forecast_input();
+        assert_eq!(forecast.attachments.len(), 1);
+        assert_eq!(forecast.attachments[0].name, leaf);
+        app.slash(&format!("attach {path}"));
+        assert_eq!(app.attachments, [(leaf, b"fixture".to_vec())]);
+    }
+
+    #[test]
+    fn list_help_lists_real_bindings_and_preserves_the_view_and_draft() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.input.set("synthetic draft");
+        app.input.prepare_selection(true);
+        app.input.left();
+        let cursor = app.input.cursor_byte();
+        let selection = app.input.selection();
+        app.session_idx = 2;
+        app.tool_idx = 3;
+        app.search_idx = 4;
+        app.proposal_idx = 5;
+        app.click_targets
+            .borrow_mut()
+            .push((Rect::new(0, 0, 8, 1), Click::View(View::Chat)));
+        for (view, title, expected) in [
+            (View::Sessions, "Sessions keys", "T  session tree"),
+            (
+                View::Tools,
+                "Tools keys",
+                "z/Z  fold selected group / unfold all",
+            ),
+            (View::Metrics, "Metrics keys", "f  forecast versus actual"),
+            (View::Proposals, "Proposals keys", "Enter  review"),
+            (View::Search, "Search keys", "Enter  open"),
+        ] {
+            app.view = view;
+            app.key(KeyEvent::new(KeyCode::Char('?'), KeyModifiers::SHIFT));
+            let pager = app.pager.as_ref().unwrap();
+            assert_eq!(pager.title, title);
+            assert!(pager.lines.iter().any(|line| line == expected));
+            for hint in keys::table(view) {
+                assert!(pager
+                    .lines
+                    .contains(&format!("{}  {}", hint.keys, hint.action)));
+            }
+            app.mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            });
+            app.selecting_draft = true;
+            app.mouse(crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Up(crossterm::event::MouseButton::Left),
+                column: 0,
+                row: 0,
+                modifiers: KeyModifiers::NONE,
+            });
+            assert!(!app.selecting_draft);
+            assert_eq!(app.view, view);
+            app.key(key(KeyCode::Char('?')));
+            assert_eq!(app.pager.as_ref().unwrap().title, title);
+            app.key(key(if view == View::Sessions {
+                KeyCode::Char('q')
+            } else {
+                KeyCode::Esc
+            }));
+            assert!(app.pager.is_none());
+            assert_eq!(app.view, view);
+            assert_eq!(
+                (
+                    app.session_idx,
+                    app.tool_idx,
+                    app.search_idx,
+                    app.proposal_idx
+                ),
+                (2, 3, 4, 5)
+            );
+            assert_eq!(app.current.as_deref(), Some("s1"));
+            assert_eq!(app.input, "synthetic draft");
+            assert_eq!(app.input.cursor_byte(), cursor);
+            assert_eq!(app.input.selection(), selection);
+        }
+        assert!(sent.try_recv().is_err(), "context help sends no requests");
+    }
+
+    #[test]
+    fn list_help_respects_filters_and_existing_overlay_keys() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        for view in [View::Sessions, View::Tools, View::Proposals] {
+            app.view = view;
+            app.key(key(KeyCode::Char('/')));
+            app.key(key(KeyCode::Char('?')));
+            let filter = match view {
+                View::Sessions => &app.session_filter,
+                View::Tools => &app.tool_filter,
+                _ => &app.proposal_filter,
+            };
+            assert_eq!(filter.query, "?");
+            assert!(filter.editing && app.pager.is_none());
+            app.key(key(KeyCode::Esc));
+        }
+        let (tx, rx) = mpsc::channel();
+        app.inbox = Some(rx);
+        app.reviewing = Some("awaiting-proposal".into());
+        app.request(
+            Pending::ProposalDiff,
+            Request::ProposalDiff {
+                id: "awaiting-proposal".into(),
+            },
+        );
+        let diff: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        app.key(key(KeyCode::Char('?')));
+        assert!(app.pager.is_none());
+        assert_eq!(app.reviewing.as_deref(), Some("awaiting-proposal"));
+
+        tx.send(ServerMessage::err(diff.id, "synthetic diff failure".into()))
+            .unwrap();
+        app.drain_daemon();
+        app.key(key(KeyCode::Char('?')));
+        assert!(app.pager.is_some() && app.reviewing.is_none());
+        app.key(key(KeyCode::Char('a')));
+        app.key(key(KeyCode::Char('r')));
+        assert!(app.pager.is_some());
+        app.key(key(KeyCode::Esc));
+
+        app.view = View::Sessions;
+        app.delete_arm = Some("s1".into());
+        app.key(key(KeyCode::Char('?')));
+        assert!(app.delete_arm.is_none() && app.pager.is_none());
+        assert_eq!(app.notes.last().unwrap(), "delete cancelled");
+
+        app.on_event(reconnect_approval("fixture", "s1"));
+        let explanation = app.approval_explain;
+        app.key(key(KeyCode::Char('?')));
+        assert_ne!(app.approval_explain, explanation);
+        assert!(app.pager.is_none());
+        assert_eq!(app.approvals.len(), 1);
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn list_help_marker_survives_a_busy_narrow_status_row() {
+        let mut app = test_app();
+        app.view = View::Tools;
+        app.model_label.clear();
+        let screen = render(&mut app, 40, 16);
+        let footer = screen.lines().last().unwrap();
+        assert!(
+            footer.contains("Enter detail") && footer.contains("? more"),
+            "{footer}"
+        );
+
+        app.model_label = "synthetic-model-label".repeat(5);
+        app.context_fill.insert("s1".into(), (70, 100));
+        for view in [
+            View::Sessions,
+            View::Tools,
+            View::Metrics,
+            View::Proposals,
+            View::Search,
+        ] {
+            app.view = view;
+            for width in [40, 60, 80] {
+                let screen = render(&mut app, width, 16);
+                let footer = screen.lines().last().unwrap();
+                assert!(
+                    footer.contains("? more") && footer.contains("ctx 70%"),
+                    "{view:?} {width}: {footer}"
+                );
+            }
+        }
+    }
+
+    fn send_fixture_search(app: &mut App, sent: &mpsc::Receiver<String>, query: &str) -> u64 {
+        app.slash("search");
+        app.input.set(query);
+        app.submit_chat(false);
+        let envelope: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            envelope.request,
+            Request::SearchSessionsWithScope { query: text, limit: Some(50) } if text == query
+        ));
+        envelope.id
+    }
+
+    fn fixture_search_hit(seq: i64) -> SearchHit {
+        SearchHit {
+            session_id: "synthetic".into(),
+            session_name: "Fixture".into(),
+            message_id: format!("m{seq}"),
+            seq,
+            role: "user".into(),
+            snippet: "capped fixture text".into(),
+            created_at: String::new(),
+        }
+    }
+
+    #[test]
+    fn search_results_follow_the_matching_reply_and_preserve_daemon_order() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, rx) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(rx);
+
+        let first = send_fixture_search(&mut app, &sent, "first query");
+        let second = send_fixture_search(&mut app, &sent, "??");
+        branch_summary_reply(
+            &tx,
+            second,
+            serde_json::json!({"hits":[],"searched_latest":10000}),
+        );
+        branch_summary_reply(
+            &tx,
+            first,
+            serde_json::json!({"hits":[fixture_search_hit(93)]}),
+        );
+        app.drain_daemon();
+        assert_eq!(app.view, View::Search);
+        assert!(app.search_hits.is_empty());
+        let screen = render(&mut app, 85, 18);
+        assert!(screen.contains("No hits for “??”"), "{screen}");
+        assert!(
+            screen.contains("Searched latest 10000 messages"),
+            "{screen}"
+        );
+        assert!(!screen.contains("first query"), "{screen}");
+        assert!(!screen.contains("more may exist"), "{screen}");
+
+        for count in [2, 50] {
+            app.key(key(KeyCode::Esc));
+            let current = send_fixture_search(&mut app, &sent, "capped fixture");
+            assert_eq!(app.search_context.as_ref().unwrap().limit, 50);
+            let hits: Vec<_> = (0..count).rev().map(fixture_search_hit).collect();
+            branch_summary_reply(&tx, current, serde_json::json!({"hits":hits}));
+            app.drain_daemon();
+            assert_eq!(app.view, View::Search);
+            assert_eq!(app.search_hits, hits);
+            assert_eq!(app.search_idx, 0);
+            let screen = render(&mut app, 85, 18);
+            assert!(
+                screen.contains(&format!("Search ({count} hits)")),
+                "{screen}"
+            );
+            assert_eq!(screen.contains("more may exist"), count == 50, "{screen}");
+            assert!(screen.contains("capped fixture"), "{screen}");
+            render(&mut app, 14, 9);
+        }
+
+        app.key(key(KeyCode::Esc));
+        let malformed = send_fixture_search(&mut app, &sent, "malformed");
+        branch_summary_reply(&tx, malformed, serde_json::json!({"query":"wrong shape"}));
+        app.drain_daemon();
+        assert_eq!(app.view, View::Chat);
+        assert_eq!(app.search_context.as_ref().unwrap().query, "capped fixture");
+        assert_eq!(app.search_hits.len(), 50);
+    }
+
+    #[test]
+    fn search_replies_and_timeouts_do_not_interrupt_newer_views_or_sessions() {
+        let mut app = test_app();
+        let (client, sent) = DaemonClient::recording();
+        let (tx, rx) = mpsc::channel();
+        app.client = Some(client);
+        app.inbox = Some(rx);
+
+        let requests: Vec<_> = ["before move", "stale error", "stale timeout"]
+            .into_iter()
+            .map(|query| send_fixture_search(&mut app, &sent, query))
+            .collect();
+        app.open_view(View::Sessions);
+        let list: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(list.request, Request::ListSessions));
+        branch_summary_reply(&tx, list.id, serde_json::json!([]));
+        app.open_view(View::Chat);
+        app.pending_since.insert(
+            requests[2],
+            Instant::now() - REQUEST_DEADLINE - Duration::from_secs(1),
+        );
+        let notes_before = app.notes.clone();
+        branch_summary_reply(&tx, requests[0], serde_json::json!({"hits":[]}));
+        tx.send(ServerMessage::Response {
+            id: requests[1],
+            ok: false,
+            result: None,
+            error: Some("obsolete fixture error".into()),
+        })
+        .unwrap();
+        app.drain_daemon();
+        assert_eq!(app.view, View::Chat);
+        assert!(app.search_context.is_none());
+        assert_eq!(app.notes, notes_before);
+
+        let before_suggestion = send_fixture_search(&mut app, &sent, "before suggestion");
+        app.slash("rename auto");
+        let suggest: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(suggest.request, Request::SuggestSessionName { id } if id == "s1"));
+        branch_summary_reply(&tx, before_suggestion, serde_json::json!({"hits":[]}));
+        branch_summary_reply(
+            &tx,
+            suggest.id,
+            serde_json::json!({"name":"Synthetic suggestion"}),
+        );
+        app.drain_daemon();
+        assert_eq!(app.view, View::Chat);
+        assert!(render(&mut app, 85, 18).contains("Synthetic suggestion"));
+        assert!(app.search_context.is_none());
+        app.key(key(KeyCode::Esc));
+
+        let before_switch = send_fixture_search(&mut app, &sent, "before switch");
+        app.switch_session("other".into());
+        app.switch_session("s1".into());
+        branch_summary_reply(&tx, before_switch, serde_json::json!({"hits":[]}));
+        app.drain_daemon();
+        assert_eq!(app.view, View::Chat);
+        assert!(app.search_context.is_none());
+        assert_eq!(app.current.as_deref(), Some("s1"));
     }
 
     fn branch_summary_test_app() -> (
@@ -25792,6 +35881,7 @@ mod tests {
         let prepare = branch_summary_begin_prepare(&mut app, &tx, &sent, &basis);
         app.on_event(Event::MessagesEdited {
             session_id: "source".into(),
+            metadata_only: None,
         });
         branch_summary_reply(&tx, prepare.id, serde_json::to_value(&preview).unwrap());
         app.drain_daemon();
@@ -25851,6 +35941,7 @@ mod tests {
             lines: vec!["Different content".into()],
             top: 0,
             left: 0,
+            viewport: Default::default(),
             styled: vec![],
         });
         app.key(key(KeyCode::Char('i')));
@@ -26245,6 +36336,86 @@ mod tests {
     }
 
     #[test]
+    fn session_list_bounds_names_and_lineage_without_losing_row_targets() {
+        let mut app = test_app();
+        let long_name = "研究👩‍💻e\u{301} plus a very long session name";
+        app.view = View::Sessions;
+        app.session_filter.tree = true;
+        app.sessions = (0..=9)
+            .map(|depth| {
+                serde_json::from_value(serde_json::json!({
+                    "id": format!("s{depth}"),
+                    "name": if depth == 9 { long_name } else { "short" },
+                    "forked_from": (depth > 0).then(|| format!("s{}", depth - 1)),
+                    "fork_point_seq": (depth > 0).then_some(3),
+                    "message_count": 12,
+                    "created_at": "2000-01-01T00:00:00Z",
+                    "updated_at": "2099-01-01T00:00:00Z"
+                }))
+                .unwrap()
+            })
+            .collect();
+        app.session_idx = 9;
+        let before = app.session_rows();
+        assert_eq!(before[9].depth, 9);
+        let screen = render(&mut app, 48, 18);
+        let row = screen.lines().find(|row| row.contains('研')).unwrap();
+        assert!(row.replace(' ', "").contains("↳研究👩‍💻e\u{301}…"), "{row}");
+        assert!(row.contains("just now · 12 msgs"), "{row}");
+        assert!(screen
+            .lines()
+            .any(|row| row.contains("short") && row.contains("12 msgs")));
+
+        for width in [1, 7, 11, 12, 13, 20, 48, 80] {
+            let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(80, 18)).unwrap();
+            app.click_targets.borrow_mut().clear();
+            terminal
+                .draw(|frame| draw_sessions(frame, Rect::new(0, 0, width, 18), &app))
+                .unwrap();
+            let targets = app.click_targets.borrow();
+            assert_eq!(targets.len(), 10);
+            assert_eq!(
+                targets[9],
+                (
+                    Rect::new(1, 10, width.saturating_sub(2), 1),
+                    Click::Session(9)
+                )
+            );
+        }
+        assert_eq!(app.session_rows(), before);
+        assert_eq!(app.session_idx, 9);
+        assert_eq!(app.sessions[9].name, long_name);
+
+        app.sessions[0].name = "لا".repeat(9);
+        let screen = render(&mut app, 48, 18);
+        let row = screen.lines().find(|row| row.contains('ل')).unwrap();
+        assert!(row.contains("لالالالالال… just now · 12 msgs"), "{row}");
+    }
+
+    #[test]
+    fn session_name_column_measures_the_graphemes_the_list_paints() {
+        use unicode_segmentation::UnicodeSegmentation;
+
+        let arabic = "لا".repeat(9);
+        assert_eq!(session_ui::name_cell(&arabic, 0, 12), "لالالالالال…");
+        for name in [arabic.as_str(), "研究👩‍💻e\u{301} sample", "short"] {
+            for depth in [0, 1, 9, 12] {
+                for width in 0..=40 {
+                    let cell = session_ui::name_cell(name, depth, width);
+                    assert_eq!(
+                        cell.graphemes(true).map(text::width).sum::<usize>(),
+                        width,
+                        "{name}, depth {depth}: {cell}"
+                    );
+                    if depth > 0 && width > 0 {
+                        assert!(cell.contains('↳'));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
     fn pinned_sessions_sort_first() {
         let mut app = test_app();
         let session = |id: &str, at: &str, pinned: bool| SessionInfo {
@@ -26486,56 +36657,40 @@ mod tests {
     }
 
     #[test]
-    fn rename_starts_from_the_current_name() {
-        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+    fn cancel_session_rename_preserves_the_existing_draft_and_cursor() {
         let mut app = test_app();
-        app.sessions = vec![SessionInfo {
-            forked_from: None,
-            fork_point_seq: None,
-            id: "a".into(),
-            name: "Refactor auth".into(),
-            model: None,
-            reasoning_effort: None,
-            created_at: "2026-01-01".into(),
-            updated_at: "2026-01-01".into(),
-            cwd: None,
-            message_count: 0,
-            preview: None,
-            last_run_status: None,
-            pinned: false,
-            archived: false,
-            tags: vec![],
-            instructions: None,
-        }];
-        app.view = View::Sessions;
+        app.sessions = vec![serde_json::from_value(serde_json::json!({
+            "id": "other",
+            "name": "Other Session",
+            "created_at": "2026-01-01",
+            "updated_at": "2026-01-01",
+        }))
+        .unwrap()];
+        app.input.set("draft for the current Session");
+        app.input.left();
+        let cursor = app.input.cursor_byte();
+        app.open_view(View::Sessions);
         app.key(key(KeyCode::Char('r')));
-        assert_eq!(app.view, View::Chat);
-        assert_eq!(&*app.input, "Refactor auth");
         assert!(render(&mut app, 80, 20).contains("rename ›"));
         app.key(key(KeyCode::Esc));
-        assert!(app.renaming.is_none());
-        assert_eq!(&*app.input, "");
-        // `/rename auto` offers the daemon's suggestion for editing.
-        app.current = Some("a".into());
-        app.slash("rename auto");
-        let (tx, rx) = mpsc::channel();
-        app.inbox = Some(rx);
-        app.pending.insert(7, Pending::SuggestName);
-        tx.send(ServerMessage::Response {
-            id: 7,
-            ok: true,
-            result: Some(serde_json::json!({"name": "Token code split"})),
-            error: None,
-        })
-        .unwrap();
-        app.drain_daemon();
-        assert_eq!(app.renaming.as_deref(), Some("a"));
-        assert_eq!(&*app.input, "Token code split");
-        // `/instructions` edits them the same way.
-        app.renaming = None;
+        assert_eq!(app.current.as_deref(), Some("s1"));
+        assert_eq!(app.input.expanded(), "draft for the current Session");
+        assert_eq!(app.input.cursor_byte(), cursor);
+    }
+
+    #[test]
+    fn instructions_start_from_the_current_session() {
+        let mut app = test_app();
+        app.sessions = vec![serde_json::from_value(serde_json::json!({
+            "id": "s1",
+            "name": "Current Session",
+            "created_at": "",
+            "updated_at": "",
+        }))
+        .unwrap()];
         app.sessions[0].instructions = Some("answer in Thai".into());
         app.slash("instructions");
-        assert_eq!(app.instructing.as_deref(), Some("a"));
+        assert_eq!(app.instructing.as_deref(), Some("s1"));
         assert_eq!(&*app.input, "answer in Thai");
         assert!(render(&mut app, 80, 20).contains("instructions ›"));
         app.key(key(KeyCode::Esc));
@@ -26588,6 +36743,7 @@ mod tests {
         // Messages from the web, or from another attached TUI, say so;
         // this TUI's own (even from an earlier run) don't.
         let msg = |seq, conn, label: &str| MessageInfo {
+            generated_by: None,
             id: format!("m{seq}"),
             session_id: "s1".into(),
             seq,
@@ -26648,12 +36804,7 @@ mod tests {
     }
 
     #[test]
-    fn tools_show_recent_calls_and_their_trend() {
-        // 20 good, then 20 mostly failing: trending down.
-        let falling = format!("{}{}", "s".repeat(20), "sfff".repeat(5));
-        assert_eq!(tool_trend(&falling), Some('↓'));
-        assert_eq!(tool_trend(&"s".repeat(40)), None);
-        assert_eq!(tool_trend("ffffff"), None, "no earlier window");
+    fn tools_list_omits_recent_outcome_metrics() {
         let mut app = test_app();
         app.tools = vec![ToolInfo {
             id: "t".into(),
@@ -26672,14 +36823,15 @@ mod tests {
             needs_attention: false,
             created_at: String::new(),
             updated_at: String::new(),
-            recent: falling,
+            last_used_at: None,
+            recent: "s".repeat(40),
             author: "agent".into(),
         }];
         app.view = View::Tools;
         let screen = render(&mut app, 140, 20);
-        assert!(screen.contains("LAST 20"), "{screen}");
-        assert!(screen.contains("▆▂▂▂▆▂▂▂"), "{screen}");
-        assert!(screen.contains("↓"), "{screen}");
+        assert!(screen.contains("SUCCESS"), "{screen}");
+        assert!(!screen.contains("LAST 20"), "{screen}");
+        assert!(!screen.contains("▆"), "{screen}");
     }
 
     #[test]
@@ -26702,6 +36854,7 @@ mod tests {
             needs_attention: false,
             created_at: String::new(),
             updated_at: String::new(),
+            last_used_at: None,
             recent: String::new(),
             author: "agent".into(),
         };
@@ -27023,6 +37176,7 @@ mod tests {
             needs_attention: false,
             created_at: String::new(),
             updated_at: String::new(),
+            last_used_at: None,
             recent: String::new(),
             author: "agent".into(),
         }];
@@ -27084,7 +37238,7 @@ mod tests {
         app.run_usage.insert("s1".into(), usage.clone());
         let mut terminal = Terminal::new(ratatui::backend::TestBackend::new(300, 1)).unwrap();
         terminal
-            .draw(|frame| draw_status(frame, frame.area(), &app))
+            .draw(|frame| draw_status(frame, frame.area(), &app, None))
             .unwrap();
         let status = terminal
             .backend()
@@ -27182,6 +37336,7 @@ mod tests {
             needs_attention: false,
             created_at: String::new(),
             updated_at: String::new(),
+            last_used_at: None,
             recent: String::new(),
             author: "agent".into(),
         };
@@ -27199,6 +37354,16 @@ mod tests {
             screen.contains("▾ fs (1)") && screen.contains("▾ net (1)"),
             "{screen}"
         );
+        let (_, area) = app.list_wheel_region.get().unwrap();
+        let pending = app.pending.len();
+        list_wheel(&mut app, area.x + 1, area.bottom(), true);
+        assert_eq!(app.tool_idx, 0, "details pane does not move selection");
+        list_wheel(&mut app, area.x + 1, area.y + 2, true);
+        assert_eq!(app.selected_tool().unwrap().name, "http_get");
+        assert!(app.tool_detail.is_none());
+        assert_eq!(app.pending.len(), pending);
+        list_wheel(&mut app, area.x + 1, area.y + 2, false);
+        assert_eq!(app.selected_tool().unwrap().name, "read_file");
         // The first Tool (fs) is selected; z folds its group.
         app.key(key('z'));
         let screen = render(&mut app, 140, 30);
@@ -27229,6 +37394,7 @@ mod tests {
             needs_attention: true,
             created_at: String::new(),
             updated_at: String::new(),
+            last_used_at: None,
             recent: "sf".into(),
             author: "agent".into(),
         };
@@ -27261,6 +37427,7 @@ mod tests {
             error: error.into(),
             duration_ms: 120,
             created_at: at.into(),
+            served_models: vec![],
         };
         app.tool_detail = Some(ToolDetail {
             description_review: Default::default(),
@@ -27277,7 +37444,14 @@ mod tests {
             used_by: vec![],
             example: None,
             recent_calls: vec![
-                call("i2", "failure", "timeout after 30s", "2026-01-01T10:05:00Z"),
+                ToolCallInfo {
+                    served_models: vec![formless_protocol::ServedModelInfo {
+                        name: "actual-model".into(),
+                        via: "fallback".into(),
+                        requested: "auto".into(),
+                    }],
+                    ..call("i2", "failure", "timeout after 30s", "2026-01-01T10:05:00Z")
+                },
                 call("i1", "success", "", "2026-01-01T10:00:00Z"),
             ],
             attention: vec!["the last 3 calls failed: timeout after 30s".into()],
@@ -27293,6 +37467,10 @@ mod tests {
         assert_eq!(app.call_idx, Some(0));
         app.key(key(KeyCode::Enter));
         let pager = app.pager.take().expect("pager");
+        assert!(pager
+            .lines
+            .iter()
+            .any(|line| line == "Served model: via actual-model (fallback)"));
         assert!(pager.lines.iter().any(|l| l == "Error:"));
         assert!(pager
             .lines
@@ -27303,6 +37481,7 @@ mod tests {
         assert_eq!(app.view, View::Chat);
         assert_eq!(app.current.as_deref(), Some("s1"));
         app.messages = vec![MessageInfo {
+            generated_by: None,
             id: "m1".into(),
             session_id: "s1".into(),
             seq: 1,
@@ -27619,6 +37798,16 @@ mod tests {
         app.current = Some("mention-session".into());
         let (client, sent) = DaemonClient::recording();
         app.client = Some(client);
+        std::fs::write(root.join(".psql_history"), "synthetic fixture").unwrap();
+        app.input.set("read @.psql_history");
+        assert!(render(&mut app, 180, 24).contains("[@.psql_history · not sent: credential]"));
+        assert!(app.forecast_input().attachments.is_empty());
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("my", root.join("psql_history")).unwrap();
+            app.input.set("read @psql_history");
+            assert!(app.forecast_input().attachments.is_empty());
+        }
         app.input.set("read @\"my notes/report.md\"");
         assert!(render(&mut app, 180, 24).contains("[@my notes/report.md]"));
         let input = app.forecast_input();
@@ -27668,6 +37857,152 @@ mod tests {
             "{requests:?}"
         );
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn cited_file_mentions_preview_the_file_and_submit_the_citation() {
+        let mut app = test_app();
+        let root = app
+            .paths
+            .data_dir
+            .join(uuid::Uuid::new_v4().simple().to_string());
+        std::fs::create_dir_all(&root).unwrap();
+        let root = root.canonicalize().unwrap();
+        std::fs::write(root.join("report.md"), "fixture").unwrap();
+        app.sessions = vec![serde_json::from_value(serde_json::json!({"id":"mention-session","name":"mentions","created_at":"","updated_at":"","cwd":root.to_string_lossy()})).unwrap()];
+        app.current = Some("mention-session".into());
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.input.set("read @report.md:42:8");
+        assert!(render(&mut app, 140, 24).contains("[@report.md:42:8]"));
+        assert_eq!(app.forecast_input().attachments[0].name, "report.md");
+        app.submit_chat(false);
+        let attached = std::iter::from_fn(|| sent.try_recv().ok())
+            .map(|line| serde_json::from_str::<RequestEnvelope>(&line).unwrap().request)
+            .any(|request| matches!(request, Request::AttachPath { path, .. } if path == "report.md:42:8"));
+        assert!(attached);
+        assert_eq!(app.pending_send.as_ref().unwrap().waiting, 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn mention_popup_keeps_every_selection_in_short_viewports() {
+        use formless_core::files::FileEntry;
+        use ratatui::backend::TestBackend;
+
+        let mut popup = MentionPopup {
+            query: "file".into(),
+            files: (0..8)
+                .map(|i| FileEntry {
+                    path: format!("file-{i:02}.rs"),
+                    dir: false,
+                    bytes: 0,
+                })
+                .collect(),
+            sel: 0,
+            dismissed: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(40, 12)).unwrap();
+        for y in [3, 4, 6, 10] {
+            for sel in (0..8).chain((0..7).rev()) {
+                popup.sel = sel;
+                terminal
+                    .draw(|frame| draw_mention_popup(frame, Rect::new(2, y, 36, 2), &popup, false))
+                    .unwrap();
+                let shown: String = terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .map(|cell| cell.symbol())
+                    .collect();
+                assert!(
+                    shown.contains(&format!("› file-{sel:02}.rs")),
+                    "{y}: {shown}"
+                );
+                assert_eq!(shown.matches("file-").count(), usize::from(y - 2));
+            }
+        }
+    }
+
+    #[test]
+    fn mention_popup_ellipsizes_paths_at_grapheme_boundaries() {
+        use formless_core::files::FileEntry;
+        use ratatui::backend::TestBackend;
+
+        let mixed = "long parent path/資料/e\u{301}👩‍💻.rs";
+        for (path, dir, width, expected) in [
+            (mixed, true, 12, "│›…e\u{301}👩‍💻.rs/│"),
+            (mixed, true, 10, "│›….rs/│"),
+            ("لالالا", false, 8, "│›…الا│"),
+        ] {
+            let popup = MentionPopup {
+                query: "path".into(),
+                files: vec![FileEntry {
+                    path: path.into(),
+                    dir,
+                    bytes: 0,
+                }],
+                sel: 0,
+                dismissed: false,
+            };
+            let mut terminal = Terminal::new(TestBackend::new(width, 4)).unwrap();
+            terminal
+                .draw(|frame| draw_mention_popup(frame, Rect::new(0, 3, width, 1), &popup, false))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let row: String = (0..width).map(|x| buffer[(x, 1)].symbol()).collect();
+            assert_eq!(row.replace(' ', ""), expected);
+            assert_eq!(popup.files[0].path, path);
+            assert_eq!(popup.files[0].dir, dir);
+        }
+    }
+
+    #[test]
+    fn mention_popup_handles_tiny_or_clipped_geometry() {
+        use formless_core::files::FileEntry;
+        use ratatui::backend::TestBackend;
+
+        let popup = MentionPopup {
+            query: "path".into(),
+            files: vec![FileEntry {
+                path: "document.txt".into(),
+                dir: false,
+                bytes: 0,
+            }],
+            sel: 0,
+            dismissed: false,
+        };
+        let mut terminal = Terminal::new(TestBackend::new(8, 6)).unwrap();
+        for rect in [
+            Rect::new(0, 3, 0, 1),
+            Rect::new(0, 3, 1, 1),
+            Rect::new(0, 3, 2, 1),
+            Rect::new(0, 0, 8, 1),
+            Rect::new(0, 2, 8, 1),
+            Rect::new(6, 3, 5, 1),
+        ] {
+            terminal
+                .draw(|frame| draw_mention_popup(frame, rect, &popup, false))
+                .unwrap();
+            assert!(
+                terminal
+                    .backend()
+                    .buffer()
+                    .content
+                    .iter()
+                    .all(|cell| cell.symbol() == " "),
+                "{rect}"
+            );
+        }
+        for (width, expected) in [(3, "│›│"), (4, "│›…│")] {
+            terminal
+                .draw(|frame| draw_mention_popup(frame, Rect::new(0, 3, width, 1), &popup, false))
+                .unwrap();
+            let buffer = terminal.backend().buffer();
+            let row: String = (0..width).map(|x| buffer[(x, 1)].symbol()).collect();
+            assert_eq!(row, expected);
+        }
     }
 
     #[test]
@@ -27722,9 +38057,9 @@ mod tests {
             waiting: 2,
             attachments: Vec::new(),
         });
-        app.mention_attached();
+        app.mention_attached(None);
         assert_eq!(app.pending_send.as_ref().unwrap().waiting, 1);
-        app.mention_attached();
+        app.mention_attached(None);
         assert!(app.pending_send.is_none());
     }
 
@@ -27755,7 +38090,7 @@ mod tests {
         let overlay = ModelOverlay {
             picker,
             meta: serde_json::json!({}),
-            effort_idx: 0,
+            selected_effort: None,
             default_only: false,
         };
         let render_overlay = |width, height| {
@@ -27838,13 +38173,66 @@ mod tests {
             o.picker.choice().as_deref(),
             Some("anthropic/claude-sonnet-4")
         );
-        assert_eq!(EFFORTS[o.effort_idx], Some("low"));
+        assert_eq!(o.selected_effort.as_deref(), Some("low"));
         for (w, h) in [(1, 1), (12, 4), (80, 24)] {
             render(&mut app, w, h);
         }
         assert!(render(&mut app, 80, 24).contains("Effort"));
         app.key(key(KeyCode::Esc));
         assert!(app.model_overlay.is_none());
+    }
+
+    #[test]
+    fn model_overlay_keeps_custom_effort_options() {
+        let mut picker = picker::ModelPicker::loading();
+        picker.set_items(
+            vec![picker::ModelItem {
+                id: "custom-model".into(),
+                source: None,
+                recent: false,
+                detail: None,
+            }],
+            "custom-model",
+        );
+        let overlay = ModelOverlay {
+            picker,
+            meta: serde_json::json!({"custom-model":{"efforts":["ultra"]}}),
+            selected_effort: Some("ultra".into()),
+            default_only: false,
+        };
+
+        assert_eq!(overlay.efforts(), vec![None, Some("ultra".into())]);
+        assert_eq!(overlay.effort().as_deref(), Some("ultra"));
+    }
+
+    #[test]
+    fn model_overlay_preserves_saved_effort_by_value() {
+        for (saved, listed) in [
+            ("xhigh", vec!["low", "xhigh"]),
+            ("low", vec!["high", "low"]),
+        ] {
+            let mut app = test_app();
+            app.view = View::Settings;
+            let mut cfg = Config::default();
+            cfg.provider.reasoning_effort = Some(saved.into());
+            cfg.save(&app.paths).unwrap();
+            let (client, _) = DaemonClient::recording();
+            app.client = Some(client);
+            app.open_model_picker();
+
+            let overlay = app.model_overlay.as_mut().unwrap();
+            overlay.picker.set_items(
+                vec![picker::ModelItem {
+                    id: "custom-model".into(),
+                    source: None,
+                    recent: false,
+                    detail: None,
+                }],
+                "custom-model",
+            );
+            overlay.meta = serde_json::json!({"custom-model":{"efforts":listed}});
+            assert_eq!(overlay.effort().as_deref(), Some(saved));
+        }
     }
 
     #[test]
@@ -28008,7 +38396,7 @@ mod tests {
             "keeps the latest rows"
         );
     }
-    fn forecast_reply(hint: &str, required: bool) -> RunForecast {
+    pub(super) fn forecast_reply(hint: &str, required: bool) -> RunForecast {
         let st = formless_core::Store::open_in_memory().unwrap();
         let mut cfg = Config::default();
         cfg.provider.model = "model".into();
@@ -28026,6 +38414,20 @@ mod tests {
         f.confirmation_id = required.then(|| "preview-consent".into());
         f
     }
+    #[test]
+    fn backend_change_invalidates_the_draft_forecast() {
+        let mut app = test_app();
+        let generation = app.forecast_generation();
+        app.forecast.hint = Some(forecast_reply("previous backend", false));
+        app.forecast.approved = Some(generation.clone());
+        app.on_event(Event::MainChatBackendChanged {
+            backend: formless_protocol::MainChatBackend::Inherit,
+        });
+        assert_ne!(generation, app.forecast_generation());
+        assert!(app.forecast.hint.is_none());
+        assert!(app.forecast.approved.is_none());
+    }
+
     #[test]
     fn forecast_hint_debounces_and_rejects_stale_draft_model_session_and_files() {
         for change in 0..4 {
@@ -28179,6 +38581,7 @@ mod tests {
         let generation = app.forecast_generation();
         app.on_event(Event::MessagesEdited {
             session_id: "s1".into(),
+            metadata_only: None,
         });
         assert_ne!(generation, app.forecast_generation());
         tx.send(ServerMessage::Response {
@@ -28266,6 +38669,52 @@ mod tests {
         app.editing_id = None;
         assert!(app.forecast_input().edit_message_id.is_none());
     }
+
+    #[test]
+    fn forecast_is_requested_for_leading_space_slash_message_edits() {
+        let mut app = test_app();
+        let mut config = Config::default();
+        config.limits.forecast_confirm_usd = Some(0.0);
+        config.save(&app.paths).unwrap();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.editing_id = Some("message-1".into());
+        app.input.set(" /memory");
+
+        app.submit_chat(false);
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        let Request::ForecastRun {
+            input,
+            for_send: true,
+        } = request.request
+        else {
+            panic!("slash-prefixed edit should be forecast before dispatch");
+        };
+        assert_eq!(input.edit_message_id.as_deref(), Some("message-1"));
+        assert_eq!(input.draft, "/memory");
+        assert_eq!(app.input.expanded(), " /memory");
+        assert_eq!(app.editing_id.as_deref(), Some("message-1"));
+        assert!(sent.try_recv().is_err());
+    }
+
+    #[test]
+    fn forecast_is_skipped_for_actual_leading_space_slash_commands() {
+        let mut app = test_app();
+        let mut config = Config::default();
+        config.limits.forecast_confirm_usd = Some(0.0);
+        config.save(&app.paths).unwrap();
+        let (client, sent) = DaemonClient::recording();
+        app.client = Some(client);
+        app.input.set(" /memory");
+
+        app.submit_chat(false);
+
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(request.request, Request::ListMemories));
+        assert!(sent.try_recv().is_err());
+    }
+
     #[test]
     fn later_control_preparation_rejects_old_response_with_unchanged_composer() {
         let mut app = test_app();
@@ -28428,21 +38877,18 @@ mod tests {
             assert!(lines[i * 3 + 1].contains("AVG 308ms"));
             assert!(lines[i * 3 + 1].contains(&cache_hit_text(model)));
         }
-        for i in 0..lines.len() {
-            let p = app.pager.as_ref().unwrap();
-            assert_eq!(p.top, i);
-            assert_eq!(p.lines[p.top], lines[i]);
-            app.key(key(KeyCode::Down));
-        }
         app.key(key(KeyCode::Right));
+        render(&mut app, 80, 24);
         assert_eq!(app.pager.as_ref().unwrap().left, 8);
         for size in [(80, 24), (40, 12), (120, 40)] {
             let _ = render(&mut app, size.0, size.1);
         }
         app.key(key(KeyCode::Home));
+        render(&mut app, 120, 40);
         assert_eq!(app.pager.as_ref().unwrap().top, 0);
         app.key(key(KeyCode::End));
-        assert_eq!(app.pager.as_ref().unwrap().top, lines.len() - 1);
+        render(&mut app, 120, 40);
+        assert_eq!(app.pager.as_ref().unwrap().top, lines.len() - 38);
         app.key(key(KeyCode::Esc));
         assert!(app.pager.is_none());
         assert_eq!(app.tool_idx, index);
@@ -28464,6 +38910,29 @@ mod tests {
         assert!(screen.contains("24h (r)"), "{screen}");
         assert!(screen.contains("forecast vs actual (f"), "{screen}");
     }
+    #[test]
+    fn tool_detail_shows_retained_use_or_a_dash_for_missing_history() {
+        let mut app = test_app();
+        let stamp = "2020-06-15T12:00:00+00:00";
+        let mut detail = description_fixture_detail();
+        detail.tool.updated_at = "2025-07-01T12:00:00+00:00".into();
+        detail.tool.last_used_at = Some(stamp.into());
+        app.tool_detail = Some(detail);
+        let last_use_line = |app: &App| {
+            tool_detail_lines(app)
+                .iter()
+                .map(ToString::to_string)
+                .find(|line| line.starts_with("Last used "))
+                .unwrap()
+        };
+        assert_eq!(
+            last_use_line(&app),
+            format!("Last used {}", ui::relative_time(stamp, chrono::Utc::now()))
+        );
+        app.tool_detail.as_mut().unwrap().tool.last_used_at = None;
+        assert_eq!(last_use_line(&app), "Last used —");
+    }
+
     pub(super) fn description_fixture_detail() -> ToolDetail {
         ToolDetail {
             description_review: formless_core::descriptions::screen("Plain inventory reader"),
@@ -28485,6 +38954,7 @@ mod tests {
                 needs_attention: false,
                 created_at: String::new(),
                 updated_at: String::new(),
+                last_used_at: None,
                 recent: String::new(),
                 author: "user".into(),
             },
@@ -29062,6 +39532,49 @@ mod tests {
     }
 
     #[test]
+    fn approval_control_markers_do_not_mutate_decision_data() {
+        let mut app = test_app();
+        let path = "/fixture/config\u{200b}.toml";
+        let prose = "می\u{200c}خواهم 👩\u{200d}💻";
+        let req = ApprovalReq {
+            context: Some(formless_protocol::ApprovalContext {
+                call: Some(formless_protocol::ApprovalCallPreview {
+                    arguments: serde_json::json!({ "path": path, "tag": "\u{e0061}" }),
+                    urls: vec![],
+                    paths: vec![path.into()],
+                    truncated: false,
+                    note: "Synthetic evidence".into(),
+                }),
+                ..Default::default()
+            }),
+            approval_id: "fixture".into(),
+            tool_name: "read\u{ad}tool".into(),
+            version: 1,
+            capabilities: vec![format!("fs:read:{path}")],
+            memory_mb: 64,
+            detail: Some("Command: inspect\u{2060}".into()),
+            already_allowed: vec![],
+            code_preview: Some("const label = '\u{e007f}';".into()),
+            tool_id: Some("fixture-tool".into()),
+            session_id: None,
+        };
+        app.approval_summaries
+            .insert(req.approval_id.clone(), prose.into());
+        app.approvals.push_back(req.clone());
+        let screen = render(&mut app, 180, 70);
+        for marker in ["⟨U+00AD⟩", "⟨U+200B⟩", "⟨U+2060⟩", "⟨U+E007F⟩"] {
+            assert!(screen.contains(marker), "missing {marker}: {screen}");
+        }
+        let evidence = approval_inspection_lines(&app.approvals[0], Some(prose)).join("\n");
+        assert!(evidence.contains(prose));
+        assert!(evidence.contains("⟨U+E0061⟩"));
+        assert_eq!(app.approvals[0].tool_name, req.tool_name);
+        assert_eq!(app.approvals[0].capabilities, req.capabilities);
+        assert_eq!(app.approvals[0].context, req.context);
+        assert_eq!(app.approvals[0].code_preview, req.code_preview);
+    }
+
+    #[test]
     fn call_evidence_survives_reconnect_and_terminal_inspection_without_approving() {
         let _env = credential_env::EnvGuard::isolated();
         let mut app = test_app();
@@ -29311,6 +39824,7 @@ mod tests {
                 lines: vec!["Different visible data".into()],
                 top: 0,
                 left: 0,
+                viewport: Default::default(),
                 styled: vec![],
             });
             app.key(key(KeyCode::Char('i')));
@@ -29366,7 +39880,7 @@ mod tests {
             .try_iter()
             .map(|line| serde_json::from_str(&line).unwrap())
             .collect();
-        assert_eq!(requests.len(), 3);
+        assert_eq!(requests.len(), 4);
         for request in requests {
             match request.request {
                 Request::Subscribe {
@@ -29378,6 +39892,7 @@ mod tests {
                     session_id: Some(id),
                     ..
                 } => assert_eq!(id, "source"),
+                Request::PendingApprovals => {}
                 other => panic!("switching must not commit, send or generate: {other:?}"),
             }
         }
@@ -29472,6 +39987,7 @@ mod tests {
             lines: vec!["private data".into()],
             top: 0,
             left: 0,
+            viewport: Default::default(),
             styled: vec![],
         });
         app.key(key(KeyCode::Esc));
@@ -30114,7 +40630,7 @@ mod tests {
                 sent.try_recv().is_err(),
                 "send waits for attachment acknowledgement"
             );
-            app.mention_attached();
+            app.mention_attached(None);
             let send: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
             assert!(
                 matches!(send.request,Request::SendMessage{ref content,mode:actual,..} if content == "Review <alpha  beta> first=<alpha> @report.txt" && actual == mode),
@@ -30498,7 +41014,16 @@ mod tests {
         app.color = true;
         let call = ("call".into(), "edit_file".into(), "{}".into());
         let diff = "--- a/file\n+++ b/file\n@@ -1 +1 @@\n-old\n+new\n";
-        let result = serde_json::json!({"diff":diff}).to_string();
+        let result = MessageInfo {
+            generated_by: None,
+            id: "result".into(),
+            session_id: "session".into(),
+            seq: 1,
+            role: "tool".into(),
+            content: serde_json::json!({"diff":diff}).to_string(),
+            created_at: String::new(),
+            meta: Some(serde_json::json!({"is_error":false}).to_string()),
+        };
         let rows = tool_call_block(&app, &call, Some(&result));
         let text = rows
             .iter()
@@ -30517,7 +41042,12 @@ mod tests {
                 .unwrap();
             assert!(span.style.add_modifier.contains(Modifier::BOLD));
         }
-        let failed = tool_call_block(&app, &call, Some("error: private fixture"));
+        let failed_result = MessageInfo {
+            content: "private fixture".into(),
+            meta: Some(serde_json::json!({"is_error":true}).to_string()),
+            ..result.clone()
+        };
+        let failed = tool_call_block(&app, &call, Some(&failed_result));
         assert!(failed[0].to_string().contains("fail ✗"));
         app.color = false;
         let plain = tool_call_block(&app, &call, Some(&result));
@@ -30530,6 +41060,92 @@ mod tests {
             text
         );
     }
+
+    #[test]
+    fn stored_tool_outcomes_drive_grouped_and_standalone_results() {
+        use serde_json::json;
+
+        let _theme = theme::test_theme("colorblind");
+        let mut app = test_app();
+        app.color = true;
+        app.expanded_calls.insert("call".into());
+        let assistant = MessageInfo {
+            generated_by: None,
+            id: "assistant".into(),
+            session_id: "session".into(),
+            seq: 1,
+            role: "assistant".into(),
+            content: String::new(),
+            created_at: String::new(),
+            meta: Some(
+                json!({"tool_calls":[
+                    {"id":"call","function":{"name":"fixture_tool","arguments":"{}"}}
+                ]})
+                .to_string(),
+            ),
+        };
+        for (content, flag, failed) in [
+            ("validation rejected", Some(json!(true)), true),
+            (
+                "Error is the title of the report",
+                Some(json!(false)),
+                false,
+            ),
+            (r#"{"body":{"ok":false}}"#, Some(json!(false)), false),
+            (r#"{"ok":false}"#, Some(json!(false)), false),
+            (r#"{"ok":false}"#, Some(json!(null)), false),
+            (r#" { "ok" : false } "#, None, true),
+            (r#"{"body":{"ok":false}}"#, None, false),
+            ("  ERROR: legacy failure", None, true),
+        ] {
+            let mut meta = json!({"tool_call_id":"call"});
+            if let Some(flag) = flag {
+                meta["is_error"] = flag;
+            }
+            let grouped = MessageInfo {
+                id: "grouped".into(),
+                seq: 2,
+                role: "tool".into(),
+                content: content.into(),
+                meta: Some(meta.to_string()),
+                ..assistant.clone()
+            };
+            meta["tool_call_id"] = json!("orphan");
+            let orphan = MessageInfo {
+                id: "orphan".into(),
+                seq: 3,
+                meta: Some(meta.to_string()),
+                ..grouped.clone()
+            };
+            app.messages = vec![assistant.clone(), grouped, orphan];
+            app.invalidate_chat_index();
+
+            let chat = chat_lines(&mut app, 100, 40);
+            let header = chat.lines[chat.call_lines[0].0].to_string();
+            assert!(
+                header.contains(if failed { "fail ✗" } else { "ok ✓" }),
+                "{content} {meta}: {header}"
+            );
+            let heading = if failed { "    error" } else { "    result" };
+            assert!(
+                chat.lines.iter().any(|line| line.to_string() == heading),
+                "{content} {meta}: missing expanded {heading} label"
+            );
+            let arrow = chat
+                .lines
+                .iter()
+                .flat_map(|line| &line.spans)
+                .find(|span| span.content == "  ↳ ")
+                .unwrap();
+            let style = if failed {
+                bold_fg(true, Color::Red)
+            } else {
+                fg(true, Color::Yellow)
+            };
+            assert_eq!(arrow.style, style, "{content} {meta}");
+        }
+    }
+
     #[test]
     fn colorblind_approval_broad_warning_keeps_identity_and_keys_without_color() {
         let _theme = theme::test_theme("colorblind");

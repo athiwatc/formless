@@ -8,9 +8,11 @@ from pathlib import Path
 import threading
 from playwright.sync_api import sync_playwright
 
+from browser_fixture import artifact_dir, chromium_executable
+
 ROOT = Path(__file__).resolve().parent
 parser = argparse.ArgumentParser()
-parser.add_argument('--out', type=Path, default=Path('/tmp/formless-tool-chip-1519'))
+parser.add_argument('--out', type=Path, default=artifact_dir('/tmp/formless-tool-chip-1519'))
 args = parser.parse_args()
 args.out.mkdir(parents=True, exist_ok=True)
 
@@ -37,7 +39,7 @@ server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), functools.partial(Qui
 threading.Thread(target=server.serve_forever, daemon=True).start()
 try:
     with sync_playwright() as p:
-        browser = p.chromium.launch(executable_path='/usr/bin/chromium', headless=True, args=['--no-sandbox'])
+        browser = p.chromium.launch(executable_path=chromium_executable(p), headless=True, args=['--no-sandbox'])
         for width, font in [(320,16),(320,32),(900,16)]:
             page = browser.new_page(viewport={'width':width,'height':1600}, has_touch=width == 320)
             page.set_default_timeout(5000)
@@ -58,21 +60,28 @@ try:
                 assert preview[0]>0 and preview[1]>preview[0],preview
                 assert preview[2:]==['ellipsis','nowrap'],preview
                 summary.focus()
+                closed_marker = summary.evaluate("""el=>{const marker=getComputedStyle(el,'::before');return [marker.content,marker.clipPath]}""")
+                assert closed_marker[0] == '""', closed_marker
+                assert closed_marker[1] != 'none', closed_marker
                 summary.press('Enter')
                 assert chip.evaluate('el=>el.open')
                 assert chip.locator('pre').text_content()==arguments
                 overflow = chip.locator('pre').evaluate('el=>getComputedStyle(el).overflowY')
                 assert overflow=='auto',overflow
+                open_marker = summary.evaluate("""el=>{const marker=getComputedStyle(el,'::before');return [marker.content,marker.clipPath]}""")
+                assert open_marker[0] == closed_marker[0], open_marker
+                assert open_marker[1] != closed_marker[1], (closed_marker, open_marker)
                 summary.press('Space')
                 assert not chip.evaluate('el=>el.open')
-                assert '▸' in summary.evaluate("el=>getComputedStyle(el,'::before').content")
+                assert summary.evaluate("el=>getComputedStyle(el,'::before').clipPath") == closed_marker[1]
                 page.screenshot(path=str(args.out/f'chip-{width}-{font}-{index}.png'))
             page.evaluate('()=>__chip1519("read","{\\"x\\":1}")')
             name = page.locator('#fixture-chip .tname')
             assert name.text_content()=='⚙ read'
             metrics = name.evaluate('el=>[el.getBoundingClientRect().height,parseFloat(getComputedStyle(el).lineHeight)]')
             assert metrics[0] <= metrics[1]+1,metrics
-            assert page.locator('#result-control .tname').evaluate('el=>getComputedStyle(el).whiteSpace')=='nowrap'
+            assert page.locator('#result-control .tname').evaluate('el=>getComputedStyle(el).whiteSpace')=='normal'
+            assert page.locator('#result-control summary').evaluate('el=>getComputedStyle(el).flexWrap')=='wrap'
             assert page.locator('#live-control .tname').evaluate('el=>getComputedStyle(el).whiteSpace')=='normal'
             assert page.locator('#live-control summary').evaluate('el=>getComputedStyle(el).flexWrap')=='wrap'
             print(f'PASS historical names/argument clipping/disclosure/control styles {width}px / {font}px',flush=True)

@@ -2,9 +2,21 @@
 
 use anyhow::{anyhow, Result};
 use serde_json::{json, Value};
+use unicode_segmentation::UnicodeSegmentation;
 
-use crate::storage::Store;
+use crate::main_topic_suggestions::{self, PROPOSE_TOPIC, READ_TOPIC_CONTEXT};
+use crate::storage::{RegistryToolSummary, Store};
 use formless_protocol::ToolInfo;
+
+pub const TOPIC_RUN_STEP: &str = "topic_run_step";
+pub const TOPIC_REQUEST_HARNESS_SUBSTITUTE: &str = "topic_request_harness_substitute";
+pub const TOPIC_ANSWER_QUESTION: &str = "topic_answer_question";
+pub const TOPIC_WAIT: &str = "topic_wait";
+pub const TOPIC_LIST_CONVERSATIONS: &str = "topic_list_conversations";
+pub const TOPIC_READ_CONVERSATION: &str = "topic_read_conversation";
+pub const TOPIC_SEARCH_CONVERSATIONS: &str = "topic_search_conversations";
+pub const TOPIC_COMPLETE_FEATURE: &str = "topic_complete_feature";
+pub const TOPIC_FAIL_FEATURE: &str = "topic_fail_feature";
 
 pub const CREATE_TOOL: &str = "create_tool";
 pub const CREATE_MODULE: &str = "create_module";
@@ -21,6 +33,8 @@ pub const TEST_TOOL: &str = "test_tool";
 pub const UNLOAD_TOOLS: &str = "unload_tools";
 pub const READ_MODULE: &str = "read_module";
 pub const READ_ARTIFACT: &str = "read_artifact";
+pub const OPEN_CANVAS: &str = "open_canvas";
+pub const UPDATE_CANVAS: &str = "update_canvas";
 pub const ADD_MCP_SERVER: &str = "add_mcp_server";
 pub const REMOVE_MCP_SERVER: &str = "remove_mcp_server";
 pub const LIST_MCP_RESOURCES: &str = "list_mcp_resources";
@@ -39,7 +53,12 @@ pub const UPDATE_PLAN: &str = "update_plan";
 /// Most steps a plan may have, and longest step text.
 pub const MAX_PLAN_ITEMS: usize = 20;
 pub const MAX_PLAN_TEXT: usize = 200;
-pub const RESERVED: [&str; 26] = [
+pub const RESERVED: [&str; 39] = [
+    TOPIC_REQUEST_HARNESS_SUBSTITUTE,
+    TOPIC_WAIT,
+    TOPIC_LIST_CONVERSATIONS,
+    TOPIC_READ_CONVERSATION,
+    TOPIC_SEARCH_CONVERSATIONS,
     CREATE_TOOL,
     CREATE_MODULE,
     SPAWN_SUBAGENT,
@@ -53,6 +72,8 @@ pub const RESERVED: [&str; 26] = [
     UNLOAD_TOOLS,
     READ_MODULE,
     READ_ARTIFACT,
+    OPEN_CANVAS,
+    UPDATE_CANVAS,
     ADD_MCP_SERVER,
     REMOVE_MCP_SERVER,
     LIST_MCP_RESOURCES,
@@ -66,6 +87,12 @@ pub const RESERVED: [&str; 26] = [
     READ_METRICS,
     RUN_SCRIPT,
     UPDATE_PLAN,
+    READ_TOPIC_CONTEXT,
+    PROPOSE_TOPIC,
+    TOPIC_RUN_STEP,
+    TOPIC_ANSWER_QUESTION,
+    TOPIC_COMPLETE_FEATURE,
+    TOPIC_FAIL_FEATURE,
 ];
 
 /// Built-in (non-registry) tools, dispatched by the daemon itself.
@@ -106,6 +133,216 @@ pub fn compile_schema(schema: &Value) -> Result<jsonschema::Validator> {
     jsonschema::validator_for(schema).map_err(|e| anyhow!("invalid JSON Schema: {e}"))
 }
 
+pub fn validate_object_input_schema(schema: &Value) -> Result<()> {
+    let ref_siblings_apply = draft_ref_siblings_apply(schema, true);
+    let mut state = SchemaCheckState::default();
+    if schema.is_object()
+        && schema_can_describe_object(schema, schema, ref_siblings_apply, &mut state)
+    {
+        Ok(())
+    } else {
+        Err(anyhow!("input_schema must describe object inputs; provider function parameters must accept object inputs"))
+    }
+}
+
+#[derive(Default)]
+struct SchemaCheckState {
+    active_refs: std::collections::HashSet<(usize, usize)>,
+    completed_refs: std::collections::HashMap<(usize, usize), bool>,
+    cycle_count: usize,
+}
+
+fn draft_ref_siblings_apply(schema: &Value, inherited: bool) -> bool {
+    let Some(draft) = schema.get("$schema").and_then(Value::as_str) else {
+        return inherited;
+    };
+    let draft = draft.to_ascii_lowercase();
+    !["draft-03", "draft-04", "draft-06", "draft-07"]
+        .iter()
+        .any(|older_draft| draft.contains(older_draft))
+}
+
+fn schema_can_describe_object(
+    resource_root: &Value,
+    schema: &Value,
+    ref_siblings_apply: bool,
+    state: &mut SchemaCheckState,
+) -> bool {
+    let (resource_root, ref_siblings_apply) = if schema.get("$id").and_then(Value::as_str).is_some()
+    {
+        (schema, draft_ref_siblings_apply(schema, ref_siblings_apply))
+    } else {
+        (resource_root, ref_siblings_apply)
+    };
+    let schema = match schema {
+        Value::Bool(allowed) => return *allowed,
+        Value::Object(schema) => schema,
+        _ => return false,
+    };
+
+    if let Some(reference) = schema.get("$ref").and_then(Value::as_str) {
+        let target = if reference == "#" {
+            Some(resource_root)
+        } else if let Some(fragment) = reference.strip_prefix('#') {
+            let Some(pointer) = decode_uri_fragment(fragment) else {
+                return false;
+            };
+            pointer
+                .starts_with('/')
+                .then(|| resource_root.pointer(&pointer))
+                .flatten()
+        } else {
+            None
+        };
+        if let Some(target) = target {
+            let key = (
+                resource_root as *const Value as usize,
+                target as *const Value as usize,
+            );
+            let allows_objects = if let Some(allows_objects) =
+                state.completed_refs.get(&key).copied()
+            {
+                allows_objects
+            } else if state.active_refs.insert(key) {
+                let cycle_count = state.cycle_count;
+                let allows_objects =
+                    schema_can_describe_object(resource_root, target, ref_siblings_apply, state);
+                state.active_refs.remove(&key);
+                if state.cycle_count == cycle_count {
+                    state.completed_refs.insert(key, allows_objects);
+                }
+                allows_objects
+            } else {
+                state.cycle_count += 1;
+                true
+            };
+            if !allows_objects {
+                return false;
+            }
+        }
+        if !ref_siblings_apply {
+            return true;
+        }
+    }
+
+    if let Some(instance_type) = schema.get("type") {
+        let includes_object = match instance_type {
+            Value::String(instance_type) => instance_type == "object",
+            Value::Array(instance_types) => instance_types
+                .iter()
+                .any(|instance_type| instance_type.as_str() == Some("object")),
+            _ => false,
+        };
+        if !includes_object {
+            return false;
+        }
+    }
+    if schema
+        .get("const")
+        .is_some_and(|constant| !constant.is_object())
+    {
+        return false;
+    }
+    if schema.get("enum").is_some_and(|values| {
+        !values
+            .as_array()
+            .is_some_and(|values| values.iter().any(Value::is_object))
+    }) {
+        return false;
+    }
+    if schema.get("not").is_some_and(schema_matches_every_object) {
+        return false;
+    }
+
+    for key in ["anyOf", "oneOf"] {
+        if let Some(branches) = schema.get(key) {
+            let Some(branches) = branches.as_array() else {
+                return false;
+            };
+            if key == "oneOf"
+                && branches
+                    .iter()
+                    .filter(|branch| schema_matches_every_object(branch))
+                    .count()
+                    > 1
+            {
+                return false;
+            }
+            if !branches.iter().any(|branch| {
+                schema_can_describe_object(resource_root, branch, ref_siblings_apply, state)
+            }) {
+                return false;
+            }
+        }
+    }
+    if let Some(branches) = schema.get("allOf") {
+        let Some(branches) = branches.as_array() else {
+            return false;
+        };
+        if branches.iter().any(|branch| {
+            !schema_can_describe_object(resource_root, branch, ref_siblings_apply, state)
+        }) {
+            return false;
+        }
+    }
+    true
+}
+
+fn decode_uri_fragment(fragment: &str) -> Option<String> {
+    let bytes = fragment.as_bytes();
+    let mut decoded = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' {
+            let hex = std::str::from_utf8(bytes.get(index + 1..index + 3)?).ok()?;
+            decoded.push(u8::from_str_radix(hex, 16).ok()?);
+            index += 3;
+        } else {
+            decoded.push(bytes[index]);
+            index += 1;
+        }
+    }
+    String::from_utf8(decoded).ok()
+}
+
+fn schema_matches_every_object(schema: &Value) -> bool {
+    match schema {
+        Value::Bool(allowed) => *allowed,
+        Value::Object(schema) => {
+            let includes_object = match schema.get("type") {
+                None => true,
+                Some(Value::String(instance_type)) => instance_type == "object",
+                Some(Value::Array(instance_types)) => instance_types
+                    .iter()
+                    .any(|instance_type| instance_type.as_str() == Some("object")),
+                Some(_) => false,
+            };
+            includes_object
+                && schema.keys().all(|key| {
+                    matches!(
+                        key.as_str(),
+                        "type"
+                            | "$schema"
+                            | "$id"
+                            | "$anchor"
+                            | "$dynamicAnchor"
+                            | "$comment"
+                            | "$defs"
+                            | "definitions"
+                            | "title"
+                            | "description"
+                            | "default"
+                            | "examples"
+                            | "deprecated"
+                            | "readOnly"
+                            | "writeOnly"
+                    )
+                })
+        }
+        _ => false,
+    }
+}
+
 pub fn validate_against(
     validator: &jsonschema::Validator,
     value: &Value,
@@ -133,28 +370,29 @@ pub fn validate_against(
     }
 }
 
-/// Schema-minimal smoke input (SPEC §7.1, §16): required fields with
-/// type-appropriate empties.
+/// Schema-aware smoke input (SPEC §7.1, §16): required fields and safe values.
 pub fn minimal_input(schema: &Value) -> Value {
-    match schema["type"].as_str() {
-        Some("string") => json!(""),
-        Some("number") | Some("integer") => json!(0),
-        Some("boolean") => json!(false),
-        Some("array") => json!([]),
-        Some("object") | None => {
-            let mut obj = serde_json::Map::new();
-            if let Some(req) = schema["required"].as_array() {
-                for r in req {
-                    if let Some(key) = r.as_str() {
-                        let sub = &schema["properties"][key];
-                        obj.insert(key.to_string(), minimal_input(sub));
-                    }
-                }
-            }
-            Value::Object(obj)
-        }
-        _ => Value::Null,
+    if schema.as_object().is_some_and(serde_json::Map::is_empty) {
+        return json!({});
     }
+    let mut work = MAX_SKELETON_WORK;
+    schema_skeleton(schema, schema, false, &mut Vec::new(), &mut work, 0)
+}
+
+/// Generate a smoke input and make sure it satisfies the Tool's own schema.
+pub fn smoke_input(schema: &Value) -> Result<Value> {
+    let input = minimal_input(schema);
+    let validator = compile_schema(schema)?;
+    validate_against(&validator, &input)
+        .map_err(|error| anyhow!("generated input does not match input_schema: {error}"))?;
+    Ok(input)
+}
+
+/// Validate a smoke result using the same full JSON Schema validator as Tool calls.
+pub fn validate_smoke_output(schema: &Value, output: &Value) -> Result<()> {
+    let validator = compile_schema(schema)?;
+    validate_against(&validator, output)
+        .map_err(|error| anyhow!("output does not match output_schema: {error}"))
 }
 
 /// Basic secret redaction for recorded payloads (SPEC §15).
@@ -329,6 +567,46 @@ fn read_artifact_definition() -> Value {
     })
 }
 
+fn open_canvas_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": OPEN_CANVAS,
+            "description": "Create or reopen a named, versioned document beside this Session. Kinds: markdown, code, html, mermaid, csv. Returns the exact current version_id; read that version with read_artifact before continuing.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "name": {"type": "string", "minLength": 1, "maxLength": 100},
+                    "kind": {"type": "string", "enum": ["markdown", "code", "html", "mermaid", "csv"]},
+                    "language": {"type": "string", "maxLength": 40, "description": "Optional syntax-highlighting label for code."}
+                },
+                "required": ["name", "kind"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
+fn update_canvas_definition() -> Value {
+    json!({
+        "type": "function",
+        "function": {
+            "name": UPDATE_CANVAS,
+            "description": "Append a new agent-authored version to a Canvas. Never overwrites an earlier version. Pass the version_id returned by open_canvas as base_version_id when available; a stale base returns the current head for review. The result's version_id is pinned in this transcript event and can be read with read_artifact.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "canvas_id": {"type": "string"},
+                    "content": {"type": "string", "maxLength": 1000000},
+                    "base_version_id": {"type": "string"}
+                },
+                "required": ["canvas_id", "content"],
+                "additionalProperties": false
+            }
+        }
+    })
+}
+
 fn add_mcp_server_definition() -> Value {
     json!({
         "type": "function",
@@ -430,12 +708,17 @@ fn update_plan_definition() -> Value {
 
 fn ask_user_definition() -> Value {
     let option = json!({
-        "type": "object",
-        "properties": {
-            "label": {"type": "string", "description": "1–5 words"},
-            "description": {"type": "string", "description": "What picking it means"}
-        },
-        "required": ["label"]
+        "anyOf": [
+            {"type": "string"},
+            {
+                "type": "object",
+                "properties": {
+                    "label": {"type": "string", "description": "1–5 words"},
+                    "description": {"type": "string", "description": "What picking it means"}
+                },
+                "required": ["label"]
+            }
+        ]
     });
     json!({
         "type": "function",
@@ -668,10 +951,101 @@ fn tokens(s: &str) -> Vec<String> {
         .collect()
 }
 
+fn is_spaceless_script(c: char) -> bool {
+    matches!(
+        c as u32,
+        0x0E00..=0x0E7F // Thai
+            | 0x0E80..=0x0EFF // Lao
+            | 0x1000..=0x109F // Myanmar
+            | 0x1780..=0x17FF // Khmer
+            | 0x1100..=0x11FF // Hangul Jamo
+            | 0x3040..=0x30FF // Hiragana and Katakana
+            | 0x31F0..=0x31FF // Katakana extensions
+            | 0x3130..=0x318F // Hangul compatibility Jamo
+            | 0x3400..=0x4DBF // CJK Unified Ideographs Extension A
+            | 0x4E00..=0x9FFF // CJK Unified Ideographs
+            | 0xA960..=0xA97F // Hangul Jamo Extended-A
+            | 0xAC00..=0xD7FF // Hangul syllables and Extended-B
+            | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+            | 0xFF65..=0xFF9F // Halfwidth Katakana
+            | 0x20000..=0x323AF // CJK Unified Ideographs extensions
+    )
+}
+
+fn bm25_tokens(s: &str) -> Vec<String> {
+    bm25_tokens_with_script_unigrams(s, false)
+}
+
+fn bm25_tokens_with_script_unigrams(s: &str, include_script_unigrams: bool) -> Vec<String> {
+    fn append_script_terms(
+        tokens: &mut Vec<String>,
+        run: &mut Vec<&str>,
+        include_script_unigrams: bool,
+        whole_token: &str,
+    ) {
+        if include_script_unigrams {
+            for grapheme in run.iter().copied() {
+                if grapheme != whole_token {
+                    tokens.push(grapheme.to_string());
+                }
+            }
+        }
+        for pair in run.windows(2) {
+            let term = format!("{}{}", pair[0], pair[1]);
+            if term != whole_token {
+                tokens.push(term);
+            }
+        }
+        run.clear();
+    }
+
+    fn append_word(tokens: &mut Vec<String>, word: &mut String, include_script_unigrams: bool) {
+        if word.is_empty() {
+            return;
+        }
+
+        let token = word.to_lowercase();
+        tokens.push(token.clone());
+        let mut run = Vec::new();
+        for grapheme in UnicodeSegmentation::graphemes(token.as_str(), true) {
+            if grapheme.chars().any(is_spaceless_script) {
+                run.push(grapheme);
+            } else {
+                append_script_terms(tokens, &mut run, include_script_unigrams, &token);
+            }
+        }
+        append_script_terms(tokens, &mut run, include_script_unigrams, &token);
+        word.clear();
+    }
+
+    let mut out = Vec::new();
+    let mut word = String::new();
+    for grapheme in UnicodeSegmentation::graphemes(s, true) {
+        if grapheme.chars().any(char::is_alphanumeric) {
+            word.push_str(grapheme);
+        } else {
+            append_word(&mut out, &mut word, include_script_unigrams);
+        }
+    }
+    append_word(&mut out, &mut word, include_script_unigrams);
+    out
+}
+
+fn is_single_script_grapheme(s: &str) -> bool {
+    let mut graphemes = UnicodeSegmentation::graphemes(s, true);
+    let Some(grapheme) = graphemes.next() else {
+        return false;
+    };
+    grapheme.chars().any(is_spaceless_script) && graphemes.next().is_none()
+}
+
 /// Loose word match: equal, or one is a prefix of the other (both at least
 /// 3 chars), so "files" finds "file" and "parse" finds "parser".
 fn word_match(a: &str, b: &str) -> bool {
-    a == b || (a.len() >= 3 && b.len() >= 3 && (a.starts_with(b) || b.starts_with(a)))
+    a == b
+        || (a.chars().count() >= 3
+            && b.chars().count() >= 3
+            && (a.starts_with(b) || b.starts_with(a)))
 }
 
 /// What a Tool's code depends on: the Tools it calls (`tools.call("x")`,
@@ -739,10 +1113,31 @@ pub fn normalize_tags<'a>(raw: impl IntoIterator<Item = &'a str>) -> Vec<String>
 }
 
 /// The Tools the agent may see: neither retired nor switched off.
-fn agent_tools(store: &Store) -> Result<Vec<ToolInfo>> {
-    let mut tools = store.list_tools(false)?;
-    tools.retain(|t| !t.disabled);
-    Ok(tools)
+fn agent_tools(store: &Store) -> Result<Vec<RegistryToolSummary>> {
+    Ok(active_agent_tools(store.registry_tool_summaries(false)?))
+}
+
+fn active_agent_tools(mut tools: Vec<RegistryToolSummary>) -> Vec<RegistryToolSummary> {
+    tools.retain(|t| {
+        t.has_current_version
+            && !t.disabled
+            && !t.retired
+            && !main_topic_suggestions::is_topic_tool(&t.name.to_ascii_lowercase())
+    });
+    tools
+}
+
+fn provider_compatible_tools(store: &Store) -> Result<Vec<RegistryToolSummary>> {
+    let tools = agent_tools(store)?;
+    let mut compatible = Vec::new();
+    for info in tools {
+        if let Err(error) = validate_stored_input_schema(&info.input_schema) {
+            warn_omitted_tool_schema(&info.id, &info.name, &error);
+            continue;
+        }
+        compatible.push(info);
+    }
+    Ok(compatible)
 }
 
 /// Search active Tools with the configured ranking (`tools.search`).
@@ -752,11 +1147,28 @@ pub fn search_tools_with(
     limit: usize,
     method: &str,
 ) -> Result<Vec<ToolInfo>> {
+    Ok(search_tool_summaries_with(store, query, limit, method)?
+        .into_iter()
+        .map(registry_summary_as_tool_info)
+        .collect())
+}
+
+fn search_tool_summaries_with(
+    store: &Store,
+    query: &str,
+    limit: usize,
+    method: &str,
+) -> Result<Vec<RegistryToolSummary>> {
+    let tools = provider_compatible_tools(store)?;
     if method.eq_ignore_ascii_case("keyword") {
-        search_tools(store, query, limit)
+        search_tools_from(tools, query, limit)
     } else {
-        search_tools_bm25(store, query, limit)
+        search_tools_bm25_from(tools, query, limit)
     }
+}
+
+fn registry_summary_as_tool_info(summary: RegistryToolSummary) -> ToolInfo {
+    formless_protocol::ToolSummary::from(&summary).into()
 }
 
 /// Word groups treated as related when searching ("download web page"
@@ -782,11 +1194,20 @@ const SYNONYMS: &[&[&str]] = &[
 /// Lowercase, split, and strip common English suffixes so "files",
 /// "filed" and "filing" meet "file".
 fn stems(s: &str) -> Vec<String> {
-    tokens(s)
+    stems_with_script_unigrams(s, false)
+}
+
+fn stems_with_script_unigrams(s: &str, include_script_unigrams: bool) -> Vec<String> {
+    let tokens = if include_script_unigrams {
+        bm25_tokens_with_script_unigrams(s, true)
+    } else {
+        bm25_tokens(s)
+    };
+    tokens
         .into_iter()
         .map(|t| {
             for suffix in ["ing", "ies", "es", "ed", "s"] {
-                if t.len() > suffix.len() + 2 {
+                if t.chars().count() > suffix.chars().count() + 2 {
                     if let Some(stem) = t.strip_suffix(suffix) {
                         return if suffix == "ies" {
                             format!("{stem}y")
@@ -806,25 +1227,46 @@ fn stems(s: &str) -> Vec<String> {
 /// matches and the [`SYNONYMS`] groups at reduced weight. Ties go to the
 /// more used, more reliable Tool.
 pub fn search_tools_bm25(store: &Store, query: &str, limit: usize) -> Result<Vec<ToolInfo>> {
-    let tools = agent_tools(store)?;
+    Ok(search_tools_bm25_from(agent_tools(store)?, query, limit)?
+        .into_iter()
+        .map(registry_summary_as_tool_info)
+        .collect())
+}
+
+fn search_tools_bm25_from(
+    tools: Vec<RegistryToolSummary>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<RegistryToolSummary>> {
+    let query_terms = stems(query);
+    // Only singleton queries use unigrams, preserving longer-query rankings.
+    let include_script_unigrams =
+        query_terms.len() == 1 && is_single_script_grapheme(&query_terms[0]);
     let docs: Vec<Vec<String>> = tools
         .iter()
         .map(|t| {
-            let name = stems(&t.name);
+            let name = stems_with_script_unigrams(&t.name, include_script_unigrams);
             let mut doc: Vec<String> = name.iter().chain(&name).chain(&name).cloned().collect();
             // Tags weigh like the name; the title like the description.
             for tag in &t.tags {
-                let tag = stems(tag);
+                let tag = stems_with_script_unigrams(tag, include_script_unigrams);
                 doc.extend(tag.iter().chain(&tag).chain(&tag).cloned());
             }
-            doc.extend(stems(&t.title));
-            doc.extend(stems(&t.description));
-            if let Ok(Some((_, v))) = store.get_tool_current(&t.id) {
-                if let Ok(schema) = serde_json::from_str::<Value>(&v.input_schema) {
-                    for (prop, def) in schema["properties"].as_object().into_iter().flatten() {
-                        doc.extend(stems(prop));
-                        doc.extend(stems(def["description"].as_str().unwrap_or_default()));
-                    }
+            doc.extend(stems_with_script_unigrams(
+                &t.title,
+                include_script_unigrams,
+            ));
+            doc.extend(stems_with_script_unigrams(
+                &t.description,
+                include_script_unigrams,
+            ));
+            if let Ok(schema) = serde_json::from_str::<Value>(&t.input_schema) {
+                for (prop, def) in schema["properties"].as_object().into_iter().flatten() {
+                    doc.extend(stems_with_script_unigrams(prop, include_script_unigrams));
+                    doc.extend(stems_with_script_unigrams(
+                        def["description"].as_str().unwrap_or_default(),
+                        include_script_unigrams,
+                    ));
                 }
             }
             doc
@@ -832,7 +1274,7 @@ pub fn search_tools_bm25(store: &Store, query: &str, limit: usize) -> Result<Vec
         .collect();
     // Query terms with weights: the words themselves, then their synonyms.
     let mut terms: Vec<(String, f64)> = Vec::new();
-    for w in stems(query) {
+    for w in query_terms {
         for group in SYNONYMS
             .iter()
             .filter(|g| g.iter().any(|s| word_match(s, &w)))
@@ -865,7 +1307,7 @@ pub fn search_tools_bm25(store: &Store, query: &str, limit: usize) -> Result<Vec
             })
             .sum()
     };
-    let mut scored: Vec<(f64, ToolInfo)> = tools
+    let mut scored: Vec<(f64, RegistryToolSummary)> = tools
         .into_iter()
         .zip(&docs)
         .filter_map(|(t, doc)| {
@@ -894,8 +1336,19 @@ pub fn search_tools_bm25(store: &Store, query: &str, limit: usize) -> Result<Vec
 /// Keyword search over active Tools (SPEC §7.1). Name hits outrank
 /// description hits; ties go to the more used, more reliable Tool.
 pub fn search_tools(store: &Store, query: &str, limit: usize) -> Result<Vec<ToolInfo>> {
+    Ok(search_tools_from(agent_tools(store)?, query, limit)?
+        .into_iter()
+        .map(registry_summary_as_tool_info)
+        .collect())
+}
+
+fn search_tools_from(
+    tools: Vec<RegistryToolSummary>,
+    query: &str,
+    limit: usize,
+) -> Result<Vec<RegistryToolSummary>> {
     let q = tokens(query);
-    let mut scored: Vec<(f64, ToolInfo)> = agent_tools(store)?
+    let mut scored: Vec<(f64, RegistryToolSummary)> = tools
         .into_iter()
         .filter_map(|t| {
             let name = tokens(&t.name);
@@ -923,17 +1376,77 @@ pub fn search_tools(store: &Store, query: &str, limit: usize) -> Result<Vec<Tool
 
 /// The function definition a registry Tool is listed to the model with.
 pub fn registry_definition(info: &ToolInfo, v: &formless_protocol::ToolVersionInfo) -> Value {
+    registry_definition_with_input_schema(&info.name, &info.description, &v.input_schema)
+}
+
+pub(crate) fn registry_definition_with_input_schema(
+    name: &str,
+    description: &str,
+    input_schema: &str,
+) -> Value {
     let params: Value =
-        serde_json::from_str(&v.input_schema).unwrap_or_else(|_| json!({"type": "object"}));
+        serde_json::from_str(input_schema).unwrap_or_else(|_| json!({"type": "object"}));
     json!({
         "type": "function",
-        "function": {"name": info.name, "description": crate::descriptions::model_text(&info.description), "parameters": params}
+        "function": {"name": name, "description": crate::descriptions::model_text(description), "parameters": params}
     })
 }
 
+pub(crate) fn validate_stored_input_schema(input_schema: &str) -> Result<()> {
+    let schema: Value = serde_json::from_str(input_schema)
+        .map_err(|error| anyhow!("invalid stored input_schema JSON: {error}"))?;
+    validate_object_input_schema(&schema)
+}
+
+fn validate_definition_input_schema(definition: &Value) -> Result<()> {
+    let schema = definition
+        .pointer("/function/parameters")
+        .ok_or_else(|| anyhow!("Tool definition has no input schema"))?;
+    validate_object_input_schema(schema)
+}
+
+fn warn_omitted_tool_schema(tool_id: &str, tool_name: &str, error: &anyhow::Error) {
+    tracing::warn!(
+        tool_id = %tool_id,
+        tool_name = %tool_name,
+        error = %error,
+        "omitting Tool with provider-incompatible input schema"
+    );
+}
+
 /// The built-in tools' definitions, as listed to the model.
+fn topic_step_definition() -> Value {
+    json!({"type":"function","function":{"name":TOPIC_RUN_STEP,"description":"Launch one isolated harness step asynchronously; returns attempt_id and conversation_session_id immediately. Use topic_wait for results and pending interactions. One step per feature may run at a time, with concurrent writes in separate workspaces. Inputs must be exact artifacts from finalized outputs of any feature in this topic. All selected inputs are supplied, allowing an explicitly requested combining step. Never push or change the source workspace or its branch.","parameters":{
+        "type":"object","properties":{"feature_id":{"type":"string"},"title":{"type":"string"},"instructions":{"type":"string"},"harness":{"type":"string","enum":["claude","codex","pi","opencode","antigravity","acp","muse"]},"acp_agent":{"type":"string"},"model":{"type":"string"},"access":{"type":"string","enum":["read_only","write"]},"inputs":{"type":"array","items":{"type":"object"}}},
+        "required":["feature_id","title","instructions","harness","access"],"additionalProperties":false}}})
+}
+fn topic_feature_definition(name: &str, field: &str) -> Value {
+    json!({"type":"function","function":{"name":name,"description":"Finish a topic feature explicitly after considering the step results. No merge or push is performed.","parameters":{
+        "type":"object","properties":{"feature_id":{"type":"string"},(field):{"type":"string"}},"required":["feature_id",field],"additionalProperties":false}}})
+}
+fn topic_context_definition(name: &str, field: Option<&str>) -> Value {
+    let parameters = match field {
+        Some(field) => {
+            json!({"type":"object","properties":{(field):{"type":"string"}},"required":[field],"additionalProperties":false})
+        }
+        None => json!({"type":"object","properties":{},"additionalProperties":false}),
+    };
+    json!({"type":"function","function":{"name":name,"description":"Read or search the topic branch's canonical conversations. Other contexts require the user's explicit context-access setting.","parameters":parameters}})
+}
 pub fn builtin_definitions() -> Vec<Value> {
     vec![
+        json!({"type":"function","function":{"name":TOPIC_WAIT,"description":"Wait for the next finished attempt, harness question or informational user-only permission notice. Answer a harness question only with exact storage-verified evidence through topic_answer_question; basis text alone is not proof. Unsupported or ambiguous evidence must remain pending for direct user response; do not create a duplicate ask_user prompt. Permissions cannot be decided by the model. With no active work, or after a timeout, returns a status snapshot.","parameters":{"type":"object","properties":{"attempt_ids":{"type":"array","items":{"type":"string"}},"timeout_secs":{"type":"integer","minimum":1,"maximum":600,"default":600}},"additionalProperties":false}}}),
+        json!({"type":"function","function":{"name":TOPIC_ANSWER_QUESTION,"description":"Answer only when evidence is an exact whole-message quote from this feature's approved request in the narrow form '<stem>: <one offered option>' (optional one final period on source), or a prior human-answer receipt for this same attempt with identical questions and answers. Request stems and option labels allow only ASCII letters, digits, spaces, hyphens and underscores; punctuation/quotes within either atom and nonempty option descriptions are unsupported. Conditional, negation, conjunction and uncertainty tokens (maybe, perhaps, might, could, possibly, probably) are rejected. No paraphrase or general semantic matching: ambiguous, changed or unsupported evidence must remain pending for direct user response; do not create a duplicate ask_user prompt. basis is explanation, not proof. User-only questions and permissions cannot be answered by the model.","parameters":{"type":"object","properties":{"question_id":{"type":"string"},"answers":{"type":"array","items":{"type":"object","properties":{"selected":{"type":"array","items":{"type":"string"}},"text":{"type":"string"}}}},"basis":{"type":"string","minLength":1},"evidence":{"type":"object","properties":{"message_id":{"type":"string","minLength":1},"quote":{"type":"string","minLength":1}},"required":["message_id","quote"],"additionalProperties":false}},"required":["question_id","answers","basis","evidence"],"additionalProperties":false}}}),
+        topic_step_definition(),
+        json!({"type":"function","function":{"name":TOPIC_REQUEST_HARNESS_SUBSTITUTE,"description":"Ask the user to approve a different harness for this exact feature and step. Never substitute without approval. The user may sign in and retry, use the substitute, or skip. The model cannot answer this user-only question.","parameters":{"type":"object","properties":{
+            "feature_id":{"type":"string"},"step_title":{"type":"string"},"wanted":{"type":"object","properties":{"harness":{"type":"string"},"acp_agent":{"type":"string"}},"required":["harness"],"additionalProperties":false},
+            "substitute":{"type":"object","properties":{"harness":{"type":"string"},"acp_agent":{"type":"string"},"model":{"type":"string"}},"required":["harness"],"additionalProperties":false},"reason":{"type":"string","minLength":1,"maxLength":8192}
+        },"required":["feature_id","step_title","wanted","substitute","reason"],"additionalProperties":false}}}),
+        topic_context_definition(TOPIC_LIST_CONVERSATIONS,None),
+        topic_context_definition(TOPIC_READ_CONVERSATION,Some("session_id")),
+        topic_context_definition(TOPIC_SEARCH_CONVERSATIONS,Some("query")),
+        topic_feature_definition(TOPIC_COMPLETE_FEATURE,"summary"),
+        topic_feature_definition(TOPIC_FAIL_FEATURE,"reason"),
         create_tool_definition(),
         create_module_definition(),
         retire_tool_definition(),
@@ -942,6 +1455,8 @@ pub fn builtin_definitions() -> Vec<Value> {
         unload_tools_definition(),
         read_module_definition(),
         read_artifact_definition(),
+        open_canvas_definition(),
+        update_canvas_definition(),
         add_mcp_server_definition(),
         remove_mcp_server_definition(),
         load_skill_definition(),
@@ -971,6 +1486,7 @@ pub fn builtin_schema(name: &str) -> Option<Value> {
         .get_or_init(|| {
             builtin_definitions()
                 .into_iter()
+                .chain(main_topic_suggestions::definitions())
                 .filter_map(|d| {
                     let name = d["function"]["name"].as_str()?.to_string();
                     Some((name, d["function"]["parameters"].clone()))
@@ -1154,17 +1670,63 @@ fn definitions(
     inline_limit: usize,
     persist: bool,
 ) -> Result<Vec<Value>> {
-    let tools = agent_tools(store)?;
+    let (all_tools, pinned_names) = if session_id.is_some() {
+        let summaries = store.registry_tool_summaries(true)?;
+        let pinned_names = summaries
+            .iter()
+            .filter(|tool| tool.pinned)
+            .map(|tool| tool.name.to_lowercase())
+            .collect::<std::collections::HashSet<_>>();
+        (active_agent_tools(summaries), pinned_names)
+    } else {
+        (agent_tools(store)?, Default::default())
+    };
+    let loaded_tool_ids = match session_id {
+        Some(session) => store.session_tool_ids(session)?,
+        None => Default::default(),
+    };
+    let mut cached_pins = session_id.and_then(|session| {
+        let ids: Vec<&str> = all_tools
+            .iter()
+            .filter(|tool| loaded_tool_ids.contains(&tool.id))
+            .map(|tool| tool.id.as_str())
+            .collect();
+        store.pinned_definitions_for(session, &ids).ok()
+    });
+    let mut tools = Vec::new();
+    for info in all_tools {
+        let pinned = if loaded_tool_ids.contains(&info.id) {
+            match cached_pins.as_mut().and_then(|pins| pins.remove(&info.id)) {
+                Some(pinned) => Some(pinned),
+                None => match session_id {
+                    Some(session) => store.pinned_definition(session, &info.id)?,
+                    None => None,
+                },
+            }
+        } else {
+            None
+        };
+        let pinned_check = pinned
+            .as_ref()
+            .and_then(|(_, definition)| serde_json::from_str::<Value>(definition).ok())
+            .map(|definition| validate_definition_input_schema(&definition));
+        let validation = match pinned_check {
+            Some(validation) => validation,
+            None => validate_stored_input_schema(&info.input_schema),
+        };
+        if let Err(error) = validation {
+            warn_omitted_tool_schema(&info.id, &info.name, &error);
+            continue;
+        }
+        tools.push(info);
+    }
     // Every Session's listing is frozen at its first step (in small and
     // large registries alike): Tool definitions are part of the cached
     // prompt prefix, so a Tool created or used in another Session must not
     // change this one's. A Session's own creations and `find_tools` results
     // are added to it; everything else is reached through `find_tools`.
-    let shown: Vec<ToolInfo> = {
-        let mut loaded: std::collections::HashSet<String> = match session_id {
-            Some(s) => store.session_tool_ids(s)?,
-            None => Default::default(),
-        };
+    let shown: Vec<RegistryToolSummary> = {
+        let mut loaded = loaded_tool_ids.clone();
         let active_ids: std::collections::HashSet<&str> =
             tools.iter().map(|tool| tool.id.as_str()).collect();
         loaded.retain(|id| active_ids.contains(id.as_str()));
@@ -1184,7 +1746,7 @@ fn definitions(
                 store.load_session_tools(s, &pinned, "pinned")?;
             }
             loaded.extend(pinned);
-            let mut rest: Vec<&ToolInfo> =
+            let mut rest: Vec<&RegistryToolSummary> =
                 tools.iter().filter(|t| !loaded.contains(&t.id)).collect();
             rest.sort_by_key(|t| std::cmp::Reverse(t.invocations));
             let filler: Vec<String> = rest
@@ -1198,20 +1760,42 @@ fn definitions(
             loaded.extend(filler);
         }
         // Pinned Tools first, then the rest; each group by name.
-        let mut shown: Vec<ToolInfo> = tools
+        let mut shown: Vec<RegistryToolSummary> = tools
             .iter()
             .filter(|t| loaded.contains(&t.id))
             .cloned()
             .collect();
-        shown.sort_by_key(|t| !t.pinned);
+        shown.sort_by_cached_key(|t| (!t.pinned, t.name.to_lowercase()));
         shown
     };
-    let pinned_names: std::collections::HashSet<String> = tools
-        .iter()
-        .filter(|t| t.pinned)
-        .map(|t| t.name.to_lowercase())
-        .collect();
     let mut defs = builtin_definitions();
+    if let Some(session_id) = session_id {
+        if store.topic_suggestion_source(session_id)?.is_some() {
+            defs.extend(main_topic_suggestions::definitions());
+        }
+    }
+    if !session_id
+        .map(|id| store.is_topic_orchestrator(id))
+        .transpose()?
+        .unwrap_or(false)
+    {
+        defs.retain(|definition| {
+            !matches!(
+                definition["function"]["name"].as_str(),
+                Some(
+                    TOPIC_RUN_STEP
+                        | TOPIC_REQUEST_HARNESS_SUBSTITUTE
+                        | TOPIC_WAIT
+                        | TOPIC_ANSWER_QUESTION
+                        | TOPIC_COMPLETE_FEATURE
+                        | TOPIC_FAIL_FEATURE
+                        | TOPIC_LIST_CONVERSATIONS
+                        | TOPIC_READ_CONVERSATION
+                        | TOPIC_SEARCH_CONVERSATIONS
+                )
+            )
+        });
+    }
     let trusted_builtins = defs.len();
     // Read after membership writes, and use keyed lookup only: shown still
     // controls order. A failed batch must not make every snapshot look absent.
@@ -1230,32 +1814,45 @@ fn definitions(
             };
             if let Some((_, def)) = pinned {
                 if let Ok(def) = serde_json::from_str(&def) {
+                    if let Err(error) = validate_definition_input_schema(&def) {
+                        warn_omitted_tool_schema(&info.id, &info.name, &error);
+                        continue;
+                    }
                     defs.push(def);
                     continue;
                 }
             }
         }
-        if let Some((_i, v)) = store.get_tool_current(&info.id)? {
-            let def = registry_definition(&info, &v);
-            if let Some(s) = session_id.filter(|_| persist) {
-                store.pin_definition(s, &info.id, v.version, &def.to_string())?;
-                // Preserve legacy read/write ordering, including triggers or
-                // refreshes caused by a missing/invalid pin's fallback write.
-                // Fully pinned listings keep the bounded batch fast path.
-                pins = None;
-            }
-            defs.push(def);
+        let def = registry_definition_with_input_schema(
+            &info.name,
+            &info.description,
+            &info.input_schema,
+        );
+        if let Some(s) = session_id.filter(|_| persist) {
+            store.pin_definition(s, &info.id, info.current_version, &def.to_string())?;
+            // Preserve legacy read/write ordering, including triggers or
+            // refreshes caused by a missing/invalid pin's fallback write.
+            // Fully pinned listings keep the bounded batch fast path.
+            pins = None;
         }
+        defs.push(def);
     }
     // A Tool retired since the Session listed it (an MCP server dropped
     // it, or a user retired it) stays listed, as pinned, until the next
     // refresh point (compaction): removing it would rewrite the cached
     // prefix. Calling it reports that it is retired.
     if let Some(s) = session_id {
-        let builtins = defs.iter().take_while(|d| is_builtin(fn_name(d))).count();
-        let mut registry: Vec<Value> = defs.split_off(builtins);
-        for (_, def) in store.pinned_inactive(s)? {
+        let mut registry: Vec<Value> = defs.split_off(trusted_builtins);
+        for (tool_id, def) in store.pinned_inactive(s)? {
             if let Ok(def) = serde_json::from_str::<Value>(&def) {
+                let name = fn_name(&def);
+                if main_topic_suggestions::is_topic_tool(&name.to_ascii_lowercase()) {
+                    continue;
+                }
+                if let Err(error) = validate_definition_input_schema(&def) {
+                    warn_omitted_tool_schema(&tool_id, name, &error);
+                    continue;
+                }
                 registry.push(def);
             }
         }
@@ -1287,43 +1884,846 @@ fn fn_name(def: &Value) -> &str {
     def["function"]["name"].as_str().unwrap_or_default()
 }
 
-/// A starting input for running a Tool by hand (SPEC §10.4): every
-/// property of its input schema, filled with its default, first example or
-/// enum value, else an empty value of its type.
+/// A starting input for running a Tool by hand (SPEC §10.4): properties filled
+/// with schema hints or values that satisfy their basic shape constraints.
 pub fn input_skeleton(schema: &Value) -> Value {
-    if let Some(v) = schema
-        .get("default")
-        .or_else(|| schema["examples"].get(0))
-        .or_else(|| schema["enum"].get(0))
-    {
-        return v.clone();
+    if let Some(hint) = manual_explicit_skeleton_hint(schema) {
+        return hint;
     }
-    let ty = match &schema["type"] {
-        Value::Array(types) => types
-            .iter()
-            .filter_map(Value::as_str)
-            .find(|t| *t != "null")
-            .unwrap_or("null"),
-        t => t.as_str().unwrap_or(if schema.get("properties").is_some() {
-            "object"
-        } else {
-            "null"
-        }),
+    let mut work = MAX_SKELETON_WORK;
+    schema_skeleton(schema, schema, true, &mut Vec::new(), &mut work, 0)
+}
+
+fn manual_explicit_skeleton_hint(schema: &Value) -> Option<Value> {
+    schema
+        .get("default")
+        .or_else(|| schema.get("examples").and_then(|values| values.get(0)))
+        .or_else(|| schema.get("enum").and_then(|values| values.get(0)))
+        .cloned()
+}
+
+const MAX_SKELETON_DEPTH: usize = 64;
+const MAX_SKELETON_ITEMS: usize = 128;
+const MAX_SKELETON_STRING_LENGTH: usize = 4096;
+const MAX_SKELETON_WORK: usize = 4096;
+const SKELETON_OBJECT_HINT_PRIORITY: u8 = 1;
+const SKELETON_ENUM_PRIORITY: u8 = 2;
+const SKELETON_CONST_PRIORITY: u8 = 3;
+
+fn schema_skeleton(
+    schema: &Value,
+    root: &Value,
+    include_optional: bool,
+    active_refs: &mut Vec<String>,
+    work: &mut usize,
+    depth: usize,
+) -> Value {
+    if depth >= MAX_SKELETON_DEPTH || *work == 0 {
+        return Value::Null;
+    }
+    *work -= 1;
+    if include_optional {
+        if let Some(hint) = manual_explicit_skeleton_hint(schema) {
+            return hint;
+        }
+    }
+    let Some(object) = schema.as_object() else {
+        return Value::Null;
     };
-    match ty {
-        "object" => Value::Object(
-            schema["properties"]
-                .as_object()
+    let ref_siblings_apply = draft_ref_siblings_apply(schema, true);
+    let mut value = Value::Null;
+    let mut has_ref = false;
+    if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
+        has_ref = true;
+        if let Some(fragment) = reference.strip_prefix('#') {
+            if let Some(pointer) = decode_uri_fragment(fragment) {
+                let target = if pointer.is_empty() {
+                    Some(root)
+                } else if pointer.starts_with('/') {
+                    root.pointer(&pointer)
+                } else {
+                    None
+                };
+                if let Some(target) = target {
+                    if !active_refs.iter().any(|active| active == reference) {
+                        active_refs.push(reference.to_string());
+                        value = schema_skeleton(
+                            target,
+                            root,
+                            include_optional,
+                            active_refs,
+                            work,
+                            depth + 1,
+                        );
+                        active_refs.pop();
+                    }
+                }
+            }
+        }
+    }
+    if has_ref && !ref_siblings_apply {
+        return value;
+    }
+    if has_ref
+        || ["allOf", "anyOf", "oneOf"]
+            .iter()
+            .any(|key| object.contains_key(*key))
+    {
+        if let Some((priority, candidate)) =
+            schema_fixed_candidate(schema, root, include_optional, active_refs, work, depth + 1)
+        {
+            return if priority == SKELETON_OBJECT_HINT_PRIORITY && !include_optional {
+                complete_object_hint(schema, root, candidate, active_refs, work, depth + 1)
+            } else {
+                candidate
+            };
+        }
+    }
+
+    let mut local =
+        schema_local_skeleton(schema, root, include_optional, active_refs, work, depth + 1);
+    let fixed_value = object.contains_key("const") || object.contains_key("enum");
+    if !fixed_value {
+        if let Some(branch) = object
+            .get("anyOf")
+            .or_else(|| object.get("oneOf"))
+            .and_then(Value::as_array)
+            .and_then(|branches| branches.first())
+        {
+            local = merge_skeletons(
+                local,
+                schema_skeleton(branch, root, include_optional, active_refs, work, depth + 1),
+                work,
+            );
+        }
+        if let Some(branches) = object.get("allOf").and_then(Value::as_array) {
+            for branch in branches {
+                if *work == 0 {
+                    break;
+                }
+                local = merge_skeletons(
+                    local,
+                    schema_skeleton(branch, root, include_optional, active_refs, work, depth + 1),
+                    work,
+                );
+            }
+        }
+    }
+    value = if fixed_value {
+        local
+    } else {
+        merge_skeletons(value, local, work)
+    };
+    apply_skeleton_constraints(
+        schema,
+        value,
+        root,
+        include_optional,
+        active_refs,
+        work,
+        depth + 1,
+    )
+}
+
+fn local_fixed_skeleton_candidate(schema: &Value) -> Option<(u8, Value)> {
+    let object = schema.as_object()?;
+    if let Some(constant) = object.get("const") {
+        return Some((SKELETON_CONST_PRIORITY, constant.clone()));
+    }
+    let values = object.get("enum").and_then(Value::as_array)?;
+    let preferred = object.get("default");
+    let example = object
+        .get("examples")
+        .and_then(Value::as_array)
+        .and_then(|values| values.first());
+    let candidate = [preferred, example]
+        .into_iter()
+        .flatten()
+        .find(|candidate| {
+            values.contains(candidate) && matches_simple_skeleton_constraints(schema, candidate)
+        })
+        .cloned()
+        .or_else(|| {
+            values
+                .iter()
+                .find(|value| matches_simple_skeleton_constraints(schema, value))
+                .or_else(|| values.first())
+                .cloned()
+        })?;
+    Some((SKELETON_ENUM_PRIORITY, candidate))
+}
+
+fn prefer_fixed_skeleton_candidate(
+    candidate: &mut Option<(u8, Value)>,
+    found: Option<(u8, Value)>,
+) -> bool {
+    if let Some(found) = found {
+        if candidate
+            .as_ref()
+            .map_or(true, |(priority, _)| found.0 > *priority)
+        {
+            *candidate = Some(found);
+        }
+    }
+    candidate
+        .as_ref()
+        .is_some_and(|(priority, _)| *priority == SKELETON_CONST_PRIORITY)
+}
+
+fn schema_fixed_candidate(
+    schema: &Value,
+    root: &Value,
+    include_optional: bool,
+    active_refs: &mut Vec<String>,
+    work: &mut usize,
+    depth: usize,
+) -> Option<(u8, Value)> {
+    if depth >= MAX_SKELETON_DEPTH || *work == 0 {
+        return None;
+    }
+    *work -= 1;
+    let object = schema.as_object()?;
+    let mut candidate = local_fixed_skeleton_candidate(schema);
+    if candidate.is_none() && !include_optional {
+        let hint = object
+            .get("default")
+            .filter(|value| value.is_object())
+            .or_else(|| {
+                object
+                    .get("examples")
+                    .and_then(Value::as_array)
+                    .and_then(|values| values.first())
+                    .filter(|value| value.is_object())
+            });
+        candidate = hint
+            .cloned()
+            .map(|value| (SKELETON_OBJECT_HINT_PRIORITY, value));
+    }
+    if candidate
+        .as_ref()
+        .is_some_and(|(priority, _)| *priority == SKELETON_CONST_PRIORITY)
+    {
+        return candidate;
+    }
+
+    if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
+        if !active_refs.iter().any(|active| active == reference) {
+            if let Some(fragment) = reference.strip_prefix('#') {
+                if let Some(pointer) = decode_uri_fragment(fragment) {
+                    let target = if pointer.is_empty() {
+                        Some(root)
+                    } else if pointer.starts_with('/') {
+                        root.pointer(&pointer)
+                    } else {
+                        None
+                    };
+                    if let Some(target) = target {
+                        active_refs.push(reference.to_string());
+                        let referenced = schema_fixed_candidate(
+                            target,
+                            root,
+                            include_optional,
+                            active_refs,
+                            work,
+                            depth + 1,
+                        );
+                        active_refs.pop();
+                        if prefer_fixed_skeleton_candidate(&mut candidate, referenced) {
+                            return candidate;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for branch in object
+        .get("allOf")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+    {
+        if *work == 0 {
+            return candidate;
+        }
+        let found =
+            schema_fixed_candidate(branch, root, include_optional, active_refs, work, depth + 1);
+        if prefer_fixed_skeleton_candidate(&mut candidate, found) {
+            return candidate;
+        }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if *work == 0 {
+            return candidate;
+        }
+        if let Some(branch) = object
+            .get(key)
+            .and_then(Value::as_array)
+            .and_then(|branches| branches.first())
+        {
+            let found = schema_fixed_candidate(
+                branch,
+                root,
+                include_optional,
+                active_refs,
+                work,
+                depth + 1,
+            );
+            if prefer_fixed_skeleton_candidate(&mut candidate, found) {
+                return candidate;
+            }
+        }
+    }
+    candidate
+}
+
+fn complete_object_hint(
+    schema: &Value,
+    root: &Value,
+    hint: Value,
+    active_refs: &mut Vec<String>,
+    work: &mut usize,
+    depth: usize,
+) -> Value {
+    let Value::Object(mut fields) = hint else {
+        return hint;
+    };
+    let hint = Value::Object(fields.clone());
+    if validate_schema_fragment_in_root(schema, root, &hint) != Some(false) {
+        return hint;
+    }
+    fill_required_object_fields(schema, root, &mut fields, active_refs, work, depth + 1);
+    Value::Object(fields)
+}
+
+fn validate_schema_fragment_in_root(schema: &Value, root: &Value, value: &Value) -> Option<bool> {
+    let pointer = schema_pointer(root, schema)?;
+    let root_uri = "urn:formless:tool-smoke-root";
+    let registry = jsonschema::Registry::new()
+        .add(root_uri, jsonschema::Resource::from_contents(root.clone()))
+        .ok()?
+        .prepare()
+        .ok()?;
+    let reference = format!("{root_uri}#{}", encode_pointer_fragment(&pointer));
+    let probe_schema = json!({"$ref": reference});
+    let validator = jsonschema::options()
+        .with_registry(&registry)
+        .build(&probe_schema)
+        .ok()?;
+    Some(validate_against(&validator, value).is_ok())
+}
+
+fn schema_pointer(root: &Value, schema: &Value) -> Option<String> {
+    fn find(current: &Value, target: &Value, parts: &mut Vec<String>, depth: usize) -> bool {
+        if std::ptr::eq(current, target) {
+            return true;
+        }
+        if depth >= MAX_SKELETON_DEPTH {
+            return false;
+        }
+        match current {
+            Value::Array(values) => {
+                for (index, value) in values.iter().enumerate() {
+                    parts.push(index.to_string());
+                    if find(value, target, parts, depth + 1) {
+                        return true;
+                    }
+                    parts.pop();
+                }
+            }
+            Value::Object(values) => {
+                for (key, value) in values {
+                    parts.push(key.replace('~', "~0").replace('/', "~1"));
+                    if find(value, target, parts, depth + 1) {
+                        return true;
+                    }
+                    parts.pop();
+                }
+            }
+            _ => {}
+        }
+        false
+    }
+
+    let mut parts = Vec::new();
+    if find(root, schema, &mut parts, 0) {
+        if parts.is_empty() {
+            Some(String::new())
+        } else {
+            Some(format!("/{}", parts.join("/")))
+        }
+    } else {
+        None
+    }
+}
+
+fn encode_pointer_fragment(pointer: &str) -> String {
+    let mut fragment = String::with_capacity(pointer.len());
+    for byte in pointer.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~' | b'/') {
+            fragment.push(char::from(byte));
+        } else {
+            fragment.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    fragment
+}
+
+fn fill_required_object_fields(
+    schema: &Value,
+    root: &Value,
+    fields: &mut serde_json::Map<String, Value>,
+    active_refs: &mut Vec<String>,
+    work: &mut usize,
+    depth: usize,
+) {
+    if depth >= MAX_SKELETON_DEPTH || *work == 0 {
+        return;
+    }
+    *work -= 1;
+    let Some(object) = schema.as_object() else {
+        return;
+    };
+    let ref_siblings_apply = draft_ref_siblings_apply(schema, true);
+    if let Some(reference) = object.get("$ref").and_then(Value::as_str) {
+        if !active_refs.iter().any(|active| active == reference) {
+            if let Some(fragment) = reference.strip_prefix('#') {
+                if let Some(pointer) = decode_uri_fragment(fragment) {
+                    let target = if pointer.is_empty() {
+                        Some(root)
+                    } else if pointer.starts_with('/') {
+                        root.pointer(&pointer)
+                    } else {
+                        None
+                    };
+                    if let Some(target) = target {
+                        active_refs.push(reference.to_string());
+                        fill_required_object_fields(
+                            target,
+                            root,
+                            fields,
+                            active_refs,
+                            work,
+                            depth + 1,
+                        );
+                        active_refs.pop();
+                    }
+                }
+            }
+        }
+        if !ref_siblings_apply {
+            return;
+        }
+    }
+
+    if let Some(required) = object.get("required").and_then(Value::as_array) {
+        for key in required.iter().filter_map(Value::as_str) {
+            if fields.contains_key(key) {
+                continue;
+            }
+            let property_schema = object
+                .get("properties")
+                .and_then(Value::as_object)
+                .and_then(|properties| properties.get(key));
+            let additional = object.get("additionalProperties");
+            if property_schema.is_none() && additional == Some(&Value::Bool(false)) {
+                continue;
+            }
+            if *work == 0 {
+                return;
+            }
+            *work -= 1;
+            let value = property_schema
+                .or(additional)
+                .map_or(Value::Null, |schema| {
+                    schema_skeleton(schema, root, false, active_refs, work, depth + 1)
+                });
+            fields.insert(key.to_string(), value);
+        }
+    }
+
+    if let Some(branches) = object.get("allOf").and_then(Value::as_array) {
+        for branch in branches {
+            if *work == 0 {
+                return;
+            }
+            fill_required_object_fields(branch, root, fields, active_refs, work, depth + 1);
+        }
+    }
+    for key in ["anyOf", "oneOf"] {
+        if *work == 0 {
+            return;
+        }
+        if let Some(branch) = object
+            .get(key)
+            .and_then(Value::as_array)
+            .and_then(|branches| branches.first())
+        {
+            fill_required_object_fields(branch, root, fields, active_refs, work, depth + 1);
+        }
+    }
+}
+
+fn schema_local_skeleton(
+    schema: &Value,
+    root: &Value,
+    include_optional: bool,
+    active_refs: &mut Vec<String>,
+    work: &mut usize,
+    depth: usize,
+) -> Value {
+    let object = schema.as_object().expect("schema object checked by caller");
+    let preferred = object.get("default").cloned();
+    let example = object
+        .get("examples")
+        .and_then(|values| values.get(0))
+        .cloned();
+    let hinted = preferred.clone().or(example.clone());
+    let fixed_value = local_fixed_skeleton_candidate(schema).map(|(_, value)| value);
+    if let Some(fixed_value) = fixed_value {
+        return fixed_value;
+    }
+    if let Some(Value::Object(hint)) = hinted.as_ref() {
+        if !include_optional {
+            return complete_object_hint(
+                schema,
+                root,
+                Value::Object(hint.clone()),
+                active_refs,
+                work,
+                depth + 1,
+            );
+        }
+    }
+    let seed = hinted.clone();
+    let ty = schema_type(schema, seed.as_ref());
+    let mut value = match ty {
+        "object" => {
+            let required: Vec<&str> = object
+                .get("required")
+                .and_then(Value::as_array)
                 .into_iter()
                 .flatten()
-                .map(|(k, v)| (k.clone(), input_skeleton(v)))
-                .collect(),
-        ),
-        "array" => json!([]),
+                .filter_map(Value::as_str)
+                .collect();
+            let mut properties = serde_json::Map::new();
+            if let Some(schema_properties) = object.get("properties").and_then(Value::as_object) {
+                for (key, property_schema) in schema_properties {
+                    if *work == 0 {
+                        break;
+                    }
+                    *work -= 1;
+                    let include = include_optional
+                        || required.contains(&key.as_str())
+                        || has_skeleton_hint(property_schema);
+                    if include {
+                        properties.insert(
+                            key.clone(),
+                            schema_skeleton(
+                                property_schema,
+                                root,
+                                include_optional,
+                                active_refs,
+                                work,
+                                depth + 1,
+                            ),
+                        );
+                    }
+                }
+            }
+            for key in required {
+                if *work == 0 {
+                    break;
+                }
+                *work -= 1;
+                if properties.contains_key(key)
+                    || object.get("additionalProperties") == Some(&Value::Bool(false))
+                {
+                    continue;
+                }
+                let value = object
+                    .get("additionalProperties")
+                    .map_or(Value::Null, |additional| {
+                        schema_skeleton(
+                            additional,
+                            root,
+                            include_optional,
+                            active_refs,
+                            work,
+                            depth + 1,
+                        )
+                    });
+                properties.insert(key.to_string(), value);
+            }
+            Value::Object(properties)
+        }
+        "array" => {
+            let mut items = Vec::new();
+            let minimum = object
+                .get("minItems")
+                .and_then(Value::as_u64)
+                .unwrap_or_default()
+                .min(MAX_SKELETON_ITEMS as u64) as usize;
+            let item_schema = object.get("items").unwrap_or(&Value::Null);
+            for _ in 0..minimum {
+                if *work == 0 {
+                    break;
+                }
+                items.push(schema_skeleton(
+                    item_schema,
+                    root,
+                    include_optional,
+                    active_refs,
+                    work,
+                    depth + 1,
+                ));
+            }
+            Value::Array(items)
+        }
         "string" => json!(""),
         "integer" | "number" => json!(0),
         "boolean" => json!(false),
         _ => Value::Null,
+    };
+    if let Some(preferred) = hinted {
+        value = preferred;
+    }
+    apply_skeleton_constraints(
+        schema,
+        value,
+        root,
+        include_optional,
+        active_refs,
+        work,
+        depth + 1,
+    )
+}
+
+fn schema_type<'a>(schema: &'a Value, seed: Option<&'a Value>) -> &'a str {
+    if let Some(types) = schema.get("type") {
+        return match types {
+            Value::Array(types) => types
+                .iter()
+                .filter_map(Value::as_str)
+                .find(|ty| *ty != "null")
+                .or_else(|| types.iter().find_map(Value::as_str))
+                .unwrap_or("null"),
+            Value::String(ty) => ty,
+            _ => "null",
+        };
+    }
+    if schema.get("properties").is_some() || schema.get("required").is_some() {
+        return "object";
+    }
+    match seed {
+        Some(Value::Object(_)) => "object",
+        Some(Value::Array(_)) => "array",
+        Some(Value::String(_)) => "string",
+        Some(Value::Number(number)) if number.is_i64() || number.is_u64() => "integer",
+        Some(Value::Number(_)) => "number",
+        Some(Value::Bool(_)) => "boolean",
+        _ => "null",
+    }
+}
+
+fn has_skeleton_hint(schema: &Value) -> bool {
+    ["const", "default", "examples", "enum"]
+        .iter()
+        .any(|key| schema.get(key).is_some())
+}
+
+fn apply_skeleton_constraints(
+    schema: &Value,
+    mut value: Value,
+    root: &Value,
+    include_optional: bool,
+    active_refs: &mut Vec<String>,
+    work: &mut usize,
+    depth: usize,
+) -> Value {
+    let Some(object) = schema.as_object() else {
+        return value;
+    };
+    if object.contains_key("const") || object.contains_key("enum") {
+        return value;
+    }
+    if let Value::String(string) = &value {
+        value = Value::String(schema_string_skeleton(object, string));
+    } else if let Value::Number(number) = &value {
+        value = schema_number_skeleton(
+            object,
+            number,
+            schema_type(schema, Some(&value)) == "integer",
+        );
+    } else if let Value::Array(items) = &mut value {
+        let minimum = object
+            .get("minItems")
+            .and_then(Value::as_u64)
+            .unwrap_or_default()
+            .min(MAX_SKELETON_ITEMS as u64) as usize;
+        if let Some(item_schema) = object.get("items") {
+            while items.len() < minimum && *work > 0 {
+                items.push(schema_skeleton(
+                    item_schema,
+                    root,
+                    include_optional,
+                    active_refs,
+                    work,
+                    depth + 1,
+                ));
+            }
+        } else {
+            let additional = minimum.saturating_sub(items.len()).min(*work);
+            items.resize(items.len() + additional, Value::Null);
+            *work -= additional;
+        }
+    }
+    value
+}
+
+fn schema_string_skeleton(schema: &serde_json::Map<String, Value>, seed: &str) -> String {
+    let minimum = schema
+        .get("minLength")
+        .and_then(Value::as_u64)
+        .unwrap_or_default()
+        .min(MAX_SKELETON_STRING_LENGTH as u64) as usize;
+    if seed.chars().count() >= minimum {
+        seed.to_string()
+    } else {
+        "x".repeat(minimum)
+    }
+}
+
+fn schema_number_skeleton(
+    schema: &serde_json::Map<String, Value>,
+    seed: &serde_json::Number,
+    integer: bool,
+) -> Value {
+    let mut candidate = if integer && !number_is_integer(seed) {
+        serde_json::Number::from(0)
+    } else {
+        seed.clone()
+    };
+    if let Some(minimum) = schema.get("minimum").and_then(Value::as_number) {
+        if number_is_less_than(&candidate, minimum) {
+            candidate = if integer {
+                integer_ceiling(minimum).unwrap_or_else(|| serde_json::Number::from(0))
+            } else {
+                minimum.clone()
+            };
+        }
+    }
+    Value::Number(candidate)
+}
+
+fn exact_integer(number: &serde_json::Number) -> Option<i128> {
+    number
+        .as_i64()
+        .map(i128::from)
+        .or_else(|| number.as_u64().map(i128::from))
+}
+
+fn number_is_integer(number: &serde_json::Number) -> bool {
+    exact_integer(number).is_some()
+        || number
+            .as_f64()
+            .is_some_and(|value| value.is_finite() && value.fract() == 0.0)
+}
+
+fn number_is_less_than(left: &serde_json::Number, right: &serde_json::Number) -> bool {
+    match (exact_integer(left), exact_integer(right)) {
+        (Some(left), Some(right)) => left < right,
+        _ => left
+            .as_f64()
+            .zip(right.as_f64())
+            .is_some_and(|(left, right)| left < right),
+    }
+}
+
+fn integer_ceiling(number: &serde_json::Number) -> Option<serde_json::Number> {
+    if number_is_integer(number) {
+        return Some(number.clone());
+    }
+    serde_json::Number::from_f64(number.as_f64()?.ceil())
+}
+
+fn matches_simple_skeleton_constraints(schema: &Value, value: &Value) -> bool {
+    let Some(object) = schema.as_object() else {
+        return true;
+    };
+    if let Value::String(string) = value {
+        if object
+            .get("minLength")
+            .and_then(Value::as_u64)
+            .is_some_and(|minimum| string.chars().count() < minimum as usize)
+        {
+            return false;
+        }
+    }
+    if let (Some(number), Some(minimum)) = (
+        value.as_number(),
+        object.get("minimum").and_then(Value::as_number),
+    ) {
+        if number_is_less_than(number, minimum) {
+            return false;
+        }
+    }
+    if let Value::Array(items) = value {
+        if object
+            .get("minItems")
+            .and_then(Value::as_u64)
+            .is_some_and(|minimum| items.len() < minimum as usize)
+        {
+            return false;
+        }
+    }
+    true
+}
+
+fn merge_skeletons(base: Value, overlay: Value, work: &mut usize) -> Value {
+    if *work == 0 {
+        return base;
+    }
+    *work -= 1;
+    match (base, overlay) {
+        (base, Value::Null) => base,
+        (Value::Object(mut base), Value::Object(overlay)) => {
+            for (key, value) in overlay {
+                if let Some(existing) = base.remove(&key) {
+                    base.insert(key, merge_skeletons(existing, value, work));
+                } else {
+                    base.insert(key, value);
+                }
+            }
+            Value::Object(base)
+        }
+        (Value::Array(mut base), Value::Array(overlay)) => {
+            for (index, value) in overlay.into_iter().enumerate() {
+                if index < base.len() {
+                    let existing = std::mem::replace(&mut base[index], Value::Null);
+                    base[index] = merge_skeletons(existing, value, work);
+                } else {
+                    base.push(value);
+                }
+            }
+            Value::Array(base)
+        }
+        (Value::Number(base), Value::Number(overlay)) => {
+            if number_is_less_than(&base, &overlay) {
+                Value::Number(overlay)
+            } else {
+                Value::Number(base)
+            }
+        }
+        (Value::String(base), Value::String(overlay)) => {
+            if base.chars().count() < overlay.chars().count() {
+                Value::String(overlay)
+            } else {
+                Value::String(base)
+            }
+        }
+        (Value::Null, overlay) => overlay,
+        (_, overlay) => overlay,
     }
 }
 
@@ -1349,12 +2749,931 @@ mod skeleton_tests {
             json!({"url": "", "limit": 5, "mode": "fast", "tags": [], "deep": false, "opts": {"retry": 0}})
         );
         assert_eq!(input_skeleton(&json!({})), Value::Null);
+        assert_eq!(minimal_input(&json!({})), json!({}));
+    }
+
+    #[test]
+    fn nested_manual_hints_consume_generation_work() {
+        let schema = json!({
+            "type": "array",
+            "minItems": 6,
+            "items": {"default": "hint"}
+        });
+        let mut work = 3;
+
+        let input = schema_local_skeleton(&schema, &schema, true, &mut Vec::new(), &mut work, 0);
+
+        assert_eq!(input, json!(["hint", "hint", "hint"]));
+        assert_eq!(work, 0);
+    }
+
+    #[test]
+    fn smoke_inputs_follow_refs_compositions_and_constraints() {
+        let schema = json!({
+            "type": "object",
+            "required": ["mode", "constant", "defaulted", "sample", "union", "choice", "number", "text", "tags", "typed", "nested", "extra"],
+            "properties": {
+                "mode": {"enum": ["fast", "full"]},
+                "constant": {"const": 7},
+                "defaulted": {"type": "integer", "default": 8, "minimum": 4},
+                "sample": {"type": "string", "examples": ["sample"]},
+                "union": {"anyOf": [{"type": "string", "const": "first"}, {"type": "string", "const": "second"}]},
+                "choice": {"oneOf": [{"type": "string", "const": "first"}, {"type": "string", "const": "second"}]},
+                "number": {"type": "integer", "minimum": 3},
+                "text": {"type": "string", "minLength": 3},
+                "tags": {"type": "array", "minItems": 2, "items": {"type": "integer", "minimum": 1}},
+                "typed": {"type": ["string", "null"], "minLength": 2},
+                "nested": {"$ref": "#/$defs/nested"}
+            },
+            "allOf": [{
+                "required": ["extra"],
+                "properties": {"extra": {"type": "integer", "minimum": 2}}
+            }],
+            "$defs": {
+                "nested": {
+                    "type": "object",
+                    "required": ["key"],
+                    "properties": {"key": {"type": "string", "minLength": 2}}
+                }
+            }
+        });
+        let input = smoke_input(&schema).unwrap();
+        assert_eq!(input["mode"], "fast");
+        assert_eq!(input["constant"], 7);
+        assert_eq!(input["defaulted"], 8);
+        assert_eq!(input["sample"], "sample");
+        assert_eq!(input["union"], "first");
+        assert_eq!(input["choice"], "first");
+        assert_eq!(input["number"], 3);
+        assert_eq!(input["text"].as_str().unwrap().chars().count(), 3);
+        assert_eq!(input["tags"], json!([1, 1]));
+        assert_eq!(input["typed"].as_str().unwrap().chars().count(), 2);
+        assert_eq!(input["nested"]["key"].as_str().unwrap().chars().count(), 2);
+        assert_eq!(input["extra"], 2);
+    }
+
+    #[test]
+    fn smoke_inputs_prefer_compatible_hints_and_keep_large_integers_exact() {
+        let largest = u64::MAX;
+        let schema = json!({
+            "type": "object",
+            "required": ["default", "example", "fallback", "constant", "enumerated", "large_default"],
+            "properties": {
+                "default": {"type": "string", "default": "chosen", "enum": ["first", "chosen"]},
+                "example": {"type": "string", "examples": ["sample"], "enum": ["first", "sample"]},
+                "fallback": {"type": "string", "default": "not-listed", "examples": ["sample"], "enum": ["first", "sample"]},
+                "constant": {"type": "integer", "const": largest},
+                "enumerated": {"type": "integer", "default": largest, "enum": [largest, 1]},
+                "large_default": {"type": "integer", "default": largest, "minimum": largest - 1}
+            }
+        });
+
+        let input = smoke_input(&schema).unwrap();
+        assert_eq!(input["default"], "chosen");
+        assert_eq!(input["example"], "sample");
+        assert_eq!(input["fallback"], "sample");
+        assert_eq!(input["constant"], json!(largest));
+        assert_eq!(input["enumerated"], json!(largest));
+        assert_eq!(input["large_default"], json!(largest));
+    }
+
+    #[test]
+    fn object_defaults_and_examples_override_generated_property_values() {
+        let schema = json!({
+            "type": "object",
+            "required": ["defaulted", "sampled"],
+            "properties": {
+                "defaulted": {
+                    "type": "object",
+                    "default": {"count": -5, "text": "a"},
+                    "required": ["count", "text"],
+                    "properties": {
+                        "count": {"type": "integer"},
+                        "text": {"type": "string", "default": "longer"}
+                    }
+                },
+                "sampled": {
+                    "type": "object",
+                    "examples": [{"count": -7, "text": "b"}],
+                    "required": ["count", "text"],
+                    "properties": {
+                        "count": {"type": "integer"},
+                        "text": {"type": "string", "default": "longer"}
+                    }
+                }
+            }
+        });
+
+        let input = smoke_input(&schema).unwrap();
+        assert_eq!(input["defaulted"], json!({"count": -5, "text": "a"}));
+        assert_eq!(input["sampled"], json!({"count": -7, "text": "b"}));
+    }
+
+    #[test]
+    fn object_hints_do_not_gain_optional_generated_properties() {
+        let schema = json!({
+            "type": "object",
+            "required": ["defaulted", "sampled"],
+            "properties": {
+                "defaulted": {
+                    "type": "object",
+                    "default": {"a": 1},
+                    "maxProperties": 1,
+                    "properties": {
+                        "a": {"type": "integer", "default": 1},
+                        "b": {"type": "integer", "default": 2}
+                    }
+                },
+                "sampled": {
+                    "type": "object",
+                    "examples": [{"a": 1}],
+                    "maxProperties": 1,
+                    "properties": {
+                        "a": {"type": "integer", "default": 1},
+                        "b": {"type": "integer", "default": 2}
+                    }
+                }
+            }
+        });
+
+        let input = smoke_input(&schema).unwrap();
+        assert_eq!(input["defaulted"], json!({"a": 1}));
+        assert_eq!(input["sampled"], json!({"a": 1}));
+
+        let manual = input_skeleton(&schema);
+        assert_eq!(manual["defaulted"], json!({"a": 1}));
+        assert_eq!(manual["sampled"], json!({"a": 1}));
+    }
+
+    #[test]
+    fn manual_input_skeleton_returns_explicit_hints_before_generation() {
+        for (schema, expected) in [
+            (
+                json!({
+                    "default": {"a": 1},
+                    "examples": [{"a": 2}],
+                    "enum": [{"a": 3}],
+                    "properties": {"b": {"type": "integer"}}
+                }),
+                json!({"a": 1}),
+            ),
+            (
+                json!({"examples": [{"a": 2}, {"a": 3}], "enum": [{"a": 4}]}),
+                json!({"a": 2}),
+            ),
+            (json!({"enum": [{"a": 4}, {"a": 5}]}), json!({"a": 4})),
+        ] {
+            assert_eq!(input_skeleton(&schema), expected);
+        }
+    }
+
+    #[test]
+    fn object_hints_fill_missing_required_fields_without_optional_fields() {
+        let schema = json!({
+            "type": "object",
+            "required": ["defaulted", "sampled"],
+            "properties": {
+                "defaulted": {
+                    "type": "object",
+                    "default": {"a": 1},
+                    "required": ["a", "b"],
+                    "maxProperties": 2,
+                    "properties": {
+                        "a": {"type": "integer"},
+                        "b": {"type": "string", "default": "required"},
+                        "optional": {"type": "string", "default": "skip"}
+                    }
+                },
+                "sampled": {
+                    "type": "object",
+                    "examples": [{"a": 2}],
+                    "required": ["a", "b"],
+                    "maxProperties": 2,
+                    "properties": {
+                        "a": {"type": "integer"},
+                        "b": {"type": "integer", "default": 3},
+                        "optional": {"type": "integer", "default": 4}
+                    }
+                }
+            }
+        });
+
+        let input = smoke_input(&schema).unwrap();
+        assert_eq!(input["defaulted"], json!({"a": 1, "b": "required"}));
+        assert_eq!(input["sampled"], json!({"a": 2, "b": 3}));
+    }
+
+    #[test]
+    fn object_hints_fill_missing_required_fields_through_root_local_refs() {
+        let schema = json!({
+            "type": "object",
+            "required": ["nested"],
+            "properties": {
+                "nested": {
+                    "$ref": "#/$defs/payload",
+                    "default": {"name": "kept"}
+                }
+            },
+            "$defs": {
+                "payload": {
+                    "type": "object",
+                    "required": ["name", "count"],
+                    "properties": {
+                        "name": {"type": "string"},
+                        "count": {"type": "integer", "default": 7}
+                    }
+                }
+            }
+        });
+
+        assert_eq!(
+            smoke_input(&schema).unwrap(),
+            json!({"nested": {"name": "kept", "count": 7}})
+        );
+    }
+
+    #[test]
+    fn valid_object_hint_matching_later_one_of_branch_stays_exact() {
+        let schema = json!({
+            "type": "object",
+            "required": ["choice"],
+            "properties": {
+                "choice": {
+                    "default": {"right": "kept"},
+                    "oneOf": [
+                        {
+                            "type": "object",
+                            "required": ["left"],
+                            "properties": {"left": {"type": "string"}}
+                        },
+                        {
+                            "type": "object",
+                            "required": ["right"],
+                            "properties": {"right": {"type": "string"}}
+                        }
+                    ]
+                }
+            }
+        });
+
+        assert_eq!(
+            smoke_input(&schema).unwrap(),
+            json!({"choice": {"right": "kept"}})
+        );
+    }
+
+    #[test]
+    fn all_of_scalar_constraints_are_merged_independent_of_order() {
+        for branches in [
+            json!([{"type": "integer", "minimum": 3}, {"type": "integer", "minimum": 1}]),
+            json!([{"type": "integer", "minimum": 1}, {"type": "integer", "minimum": 3}]),
+        ] {
+            let schema = json!({"allOf": branches});
+            assert_eq!(smoke_input(&schema).unwrap(), json!(3));
+        }
+    }
+
+    #[test]
+    fn all_of_fixed_candidates_precede_type_heuristics_in_either_order() {
+        for branches in [
+            json!([{"const": -5}, {"type": "integer"}]),
+            json!([{"type": "integer"}, {"const": -5}]),
+        ] {
+            assert_eq!(smoke_input(&json!({"allOf": branches})).unwrap(), json!(-5));
+        }
+    }
+
+    #[test]
+    fn any_of_and_one_of_candidate_search_use_only_the_first_branch() {
+        for schema in [
+            json!({"anyOf": [{"type": "string"}, {"const": 5}]}),
+            json!({"oneOf": [{"type": "string"}, {"const": 5}]}),
+        ] {
+            assert_eq!(smoke_input(&schema).unwrap(), json!(""));
+        }
+    }
+
+    #[test]
+    fn cyclic_local_refs_make_smoke_input_inconclusive() {
+        let schema = json!({
+            "type": "object",
+            "required": ["node"],
+            "properties": {"node": {"$ref": "#/$defs/node"}},
+            "$defs": {
+                "node": {
+                    "type": "object",
+                    "required": ["next"],
+                    "properties": {"next": {"$ref": "#/$defs/node"}}
+                }
+            }
+        });
+        assert!(smoke_input(&schema).is_err());
+    }
+
+    #[test]
+    fn shared_local_refs_stop_at_the_global_work_budget() {
+        let depth = 14;
+        let mut definitions = serde_json::Map::new();
+        definitions.insert(
+            "level_0".to_string(),
+            json!({"type": "object", "required": ["leaf"], "properties": {"leaf": {"type": "string"}}}),
+        );
+        for level in 1..=depth {
+            let child = format!("#/$defs/level_{}", level - 1);
+            definitions.insert(
+                format!("level_{level}"),
+                json!({
+                    "type": "object",
+                    "required": ["left", "right"],
+                    "properties": {"left": {"$ref": child}, "right": {"$ref": child}}
+                }),
+            );
+        }
+        let schema = json!({
+            "type": "object",
+            "required": ["tree"],
+            "properties": {"tree": {"$ref": format!("#/$defs/level_{depth}")}},
+            "$defs": definitions
+        });
+        let mut work = MAX_SKELETON_WORK;
+
+        let _generated = schema_skeleton(&schema, &schema, false, &mut Vec::new(), &mut work, 0);
+        assert_eq!(work, 0);
+    }
+
+    #[test]
+    fn smoke_input_reports_when_constraints_cannot_be_satisfied() {
+        let schema = json!({
+            "type": "object",
+            "required": ["value"],
+            "properties": {"value": {"type": "string", "minLength": 3, "maxLength": 2}}
+        });
+        assert!(smoke_input(&schema)
+            .unwrap_err()
+            .to_string()
+            .contains("generated input does not match input_schema"));
+    }
+
+    #[test]
+    fn smoke_outputs_are_checked_against_the_full_output_schema() {
+        let schema = json!({
+            "type": "object",
+            "required": ["result"],
+            "properties": {"result": {"type": "integer", "minimum": 0}},
+            "additionalProperties": false
+        });
+        validate_smoke_output(&schema, &json!({"result": 1})).unwrap();
+        assert!(validate_smoke_output(&schema, &json!({"resutl": 1}))
+            .unwrap_err()
+            .to_string()
+            .contains("output does not match output_schema"));
+    }
+
+    #[test]
+    fn smoke_outputs_reject_nested_ref_composition_and_constraint_violations() {
+        let schema = json!({
+            "type": "object",
+            "required": ["payload"],
+            "properties": {"payload": {"$ref": "#/$defs/payload"}},
+            "$defs": {
+                "payload": {
+                    "allOf": [
+                        {
+                            "type": "object",
+                            "required": ["name", "count", "details"],
+                            "properties": {
+                                "name": {"type": "string", "minLength": 2},
+                                "count": {"type": "integer", "minimum": 3},
+                                "details": {"$ref": "#/$defs/details"}
+                            }
+                        },
+                        {"properties": {"count": {"type": "integer", "minimum": 1}}}
+                    ]
+                },
+                "details": {
+                    "oneOf": [{
+                        "type": "object",
+                        "required": ["status"],
+                        "properties": {"status": {"enum": ["ok", "ready"]}}
+                    }]
+                }
+            }
+        });
+        validate_smoke_output(
+            &schema,
+            &json!({"payload": {"name": "ok", "count": 3, "details": {"status": "ok"}}}),
+        )
+        .unwrap();
+        assert!(validate_smoke_output(
+            &schema,
+            &json!({"payload": {"name": "x", "count": 2, "details": {"status": "bad"}}}),
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("output does not match output_schema"));
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bm25_searches_thai_chinese_and_english_fixture_descriptions() {
+        let store = Store::open_in_memory().unwrap();
+        let capabilities = formless_runtime::Capabilities::default();
+        let add_tool = |name: &str, description: &str| {
+            store
+                .create_tool_version(
+                    name,
+                    description,
+                    "{}",
+                    "{}",
+                    "function run(input){}",
+                    &capabilities,
+                    64,
+                    "test",
+                )
+                .unwrap();
+        };
+        add_tool("thai_pdf_summary", "สรุปเนื้อหาจากไฟล์ PDF");
+        add_tool("thai_meeting_notes", "สรุปการประชุมและเนื้อเรื่อง");
+        add_tool("chinese_page_summary", "读取并总结网页内容");
+        add_tool("chinese_report_summary", "总结报告");
+        add_tool(
+            "english_report_downloader",
+            "Download the latest report file",
+        );
+        add_tool("english_report_archiver", "Archive the report");
+
+        for (query, expected_name, distractor_name) in [
+            ("สรุปไฟล์", "thai_pdf_summary", "thai_meeting_notes"),
+            ("เนื้อหา", "thai_pdf_summary", "thai_meeting_notes"),
+            ("总结网页", "chinese_page_summary", "chinese_report_summary"),
+            (
+                "download report",
+                "english_report_downloader",
+                "english_report_archiver",
+            ),
+        ] {
+            let results = search_tools_bm25(&store, query, 10).unwrap();
+            let target_rank = results
+                .iter()
+                .position(|tool| tool.name == expected_name)
+                .unwrap_or_else(|| {
+                    panic!("query {query:?} did not find {expected_name}: {results:?}")
+                });
+            let distractor_rank = results
+                .iter()
+                .position(|tool| tool.name == distractor_name)
+                .unwrap_or_else(|| {
+                    panic!("query {query:?} did not find distractor {distractor_name}: {results:?}")
+                });
+            assert!(
+                target_rank < distractor_rank,
+                "query {query:?} ranked {distractor_name} ahead of {expected_name}: {results:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn bm25_searches_single_grapheme_thai_fragment_with_unrelated_controls() {
+        let store = Store::open_in_memory().unwrap();
+        let capabilities = formless_runtime::Capabilities::default();
+        let add_tool = |name: &str, description: &str| {
+            store
+                .create_tool_version(
+                    name,
+                    description,
+                    "{}",
+                    "{}",
+                    "function run(input){}",
+                    &capabilities,
+                    64,
+                    "test",
+                )
+                .unwrap();
+        };
+        add_tool("thai_water_reminder", "เตือนดื่มน้ำ");
+        add_tool("thai_tea_reminder", "เตือนดื่มชา");
+        add_tool("thai_meeting_notes", "บันทึกการประชุม");
+        add_tool("chinese_tax_lookup", "税率查询");
+        add_tool(
+            "english_report_downloader",
+            "Download the latest report file",
+        );
+
+        let results = search_tools_bm25(&store, "น้ำ", 10).unwrap();
+        assert_eq!(
+            results
+                .iter()
+                .map(|tool| tool.name.as_str())
+                .collect::<Vec<_>>(),
+            vec!["thai_water_reminder"],
+            "unexpected results for one-grapheme Thai query: {results:?}"
+        );
+    }
+
+    #[test]
+    fn bm25_ranks_repeated_graphemes_above_singleton_duplicate() {
+        let store = Store::open_in_memory().unwrap();
+        let capabilities = formless_runtime::Capabilities::default();
+        let add_tool = |name: &str, description: &str| {
+            store
+                .create_tool_version(
+                    name,
+                    description,
+                    "{}",
+                    "{}",
+                    "function run(input){}",
+                    &capabilities,
+                    64,
+                    "test",
+                )
+                .unwrap();
+        };
+        add_tool("water_single", "水");
+        add_tool("water_repeated", "水水");
+
+        let results = search_tools_bm25(&store, "水", 10).unwrap();
+        let repeated_rank = results
+            .iter()
+            .position(|tool| tool.name == "water_repeated")
+            .unwrap_or_else(|| panic!("repeated grapheme result missing: {results:?}"));
+        let single_rank = results
+            .iter()
+            .position(|tool| tool.name == "water_single")
+            .unwrap_or_else(|| panic!("single grapheme result missing: {results:?}"));
+        assert!(
+            repeated_rank < single_rank,
+            "single-occurrence result outranked repeated graphemes: {results:?}"
+        );
+    }
+
+    #[test]
+    fn bm25_avoids_duplicate_root_terms_but_keeps_repeated_grams() {
+        assert_eq!(bm25_tokens_with_script_unigrams("水", true), ["水"]);
+        assert_eq!(bm25_tokens("水库"), ["水库"]);
+        assert_eq!(
+            bm25_tokens_with_script_unigrams("水水", true),
+            ["水水", "水", "水"]
+        );
+        assert_eq!(
+            bm25_tokens("水库水库"),
+            ["水库水库", "水库", "库水", "水库"]
+        );
+    }
+
+    #[test]
+    fn bm25_prefix_and_stemming_gates_count_characters() {
+        assert!(!word_match("ก", "กำลัง"));
+        assert!(word_match("file", "files"));
+        assert!(!word_match("甲乙", "甲乙丙"));
+        assert!(word_match("甲乙丙", "甲乙丙丁"));
+        assert_eq!(stems("cats"), ["cat"]);
+        assert_eq!(stems("gas"), ["gas"]);
+        assert_eq!(stems("猫s"), ["猫s"]);
+        assert_eq!(bm25_tokens("นื้"), ["นื้"]);
+        let thai_grams = bm25_tokens("เนื้อหา");
+        assert!(thai_grams.contains(&"นื้อ".to_string()));
+        assert!(!thai_grams.contains(&"นื".to_string()));
+    }
+
+    #[test]
+    fn ask_user_schema_accepts_plain_string_options() {
+        let schema = builtin_schema(ASK_USER).unwrap();
+        let validator = compile_schema(&schema).unwrap();
+        for input in [
+            json!({"question": "Pick one", "options": ["A", "B"]}),
+            json!({"questions": [{"question": "Pick one", "options": ["A", "B"]}]}),
+        ] {
+            validate_against(&validator, &input).unwrap();
+        }
+    }
+
+    #[test]
+    fn object_input_schema_semantics_follow_instance_types_and_combinators() {
+        let accepted = [
+            json!({"type": "object"}),
+            json!({"properties": {"name": {"type": "string"}}}),
+            json!({
+                "allOf": [{
+                    "type": "object",
+                    "properties": {"name": {"type": "string"}}
+                }]
+            }),
+            json!({"$defs": {"Object": {"type": "object"}}, "$ref": "#/$defs/Object"}),
+            json!({"not": {"type": "string"}}),
+        ];
+        for schema in accepted {
+            compile_schema(&schema).unwrap();
+            validate_object_input_schema(&schema).unwrap();
+        }
+
+        let rejected = [
+            json!({"type": "string"}),
+            json!({"type": "array", "items": {"type": "string"}}),
+            json!({"anyOf": [{"type": "string"}, {"type": "array"}]}),
+            json!({"oneOf": [{"type": "object"}, {"type": "object"}]}),
+            json!({"$defs": {"String": {"type": "string"}}, "$ref": "#/$defs/String"}),
+            json!({"$defs": {"Scalar Input": {"type": "string"}}, "$ref": "#/$defs/Scalar%20Input"}),
+            json!({"not": {"type": "object"}}),
+        ];
+        for schema in rejected {
+            compile_schema(&schema).unwrap();
+            let error = validate_object_input_schema(&schema)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("input_schema"), "{error}");
+            assert!(error.contains("provider function parameters"), "{error}");
+        }
+    }
+
+    #[test]
+    fn object_input_schema_resolves_local_refs_within_nested_id_resources() {
+        let schema = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "$defs": {
+                "leaf": {"type": "string"},
+                "nested": {
+                    "$id": "https://example.test/nested.json",
+                    "type": "object",
+                    "$defs": {"leaf": {"type": "object"}},
+                    "allOf": [{"$ref": "#/$defs/leaf"}]
+                }
+            },
+            "allOf": [{"$ref": "#/$defs/nested"}]
+        });
+        compile_schema(&schema).unwrap();
+        validate_object_input_schema(&schema).unwrap();
+    }
+
+    #[test]
+    fn draft_7_ref_siblings_do_not_constrain_object_inputs() {
+        let legacy = json!({
+            "$schema": "http://json-schema.org/draft-07/schema#",
+            "$defs": {"object": {"type": "object"}},
+            "$ref": "#/$defs/object",
+            "not": {"type": "object"}
+        });
+        compile_schema(&legacy).unwrap();
+        validate_object_input_schema(&legacy).unwrap();
+
+        let current = json!({
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "$defs": {"object": {"type": "object"}},
+            "$ref": "#/$defs/object",
+            "not": {"type": "object"}
+        });
+        assert!(validate_object_input_schema(&current).is_err());
+    }
+
+    #[test]
+    fn repeated_shared_schema_refs_use_completed_results() {
+        let depth = 16;
+        let mut definitions = serde_json::Map::new();
+        for index in (0..depth).rev() {
+            let schema = if index + 1 == depth {
+                json!({"type": "object"})
+            } else {
+                let reference = format!("#/$defs/node{}", index + 1);
+                json!({
+                    "type": "object",
+                    "allOf": [{"$ref": reference}, {"$ref": reference}]
+                })
+            };
+            definitions.insert(format!("node{index}"), schema);
+        }
+        let schema = json!({
+            "type": "object",
+            "$defs": definitions,
+            "allOf": [{"$ref": "#/$defs/node0"}]
+        });
+        let mut state = SchemaCheckState::default();
+        assert!(schema_can_describe_object(
+            &schema, &schema, true, &mut state
+        ));
+        assert_eq!(state.completed_refs.len(), depth);
+        assert_eq!(state.cycle_count, 0);
+    }
+
+    #[test]
+    fn joined_current_input_schema_drives_search_documents() {
+        let store = Store::open_in_memory().unwrap();
+        let initial_schema = r#"{"type":"object","properties":{"oldneedle":{"type":"string"}}}"#;
+        let current_schema =
+            r#"{"type":"object","properties":{"currentneedle":{"type":"string"}}}"#;
+        let (tool, _) = store
+            .create_tool_version(
+                "schema_batch_search",
+                "schema batch fixture",
+                initial_schema,
+                "{}",
+                "function run(input){return input;}",
+                &formless_runtime::Capabilities::default(),
+                64,
+                "agent",
+            )
+            .unwrap();
+        let (_, current_version) = store
+            .create_tool_version_with_schema_policy(
+                &tool.name,
+                "schema batch fixture",
+                current_schema,
+                "{}",
+                "function run(input){return input;}",
+                &formless_runtime::Capabilities::default(),
+                64,
+                "agent",
+                crate::tool_compatibility::SchemaWritePolicy::Agent {
+                    allow_breaking: true,
+                },
+            )
+            .unwrap();
+
+        let summaries = store.registry_tool_summaries(false).unwrap();
+        let current_entry = summaries
+            .iter()
+            .find(|summary| summary.id == tool.id)
+            .unwrap();
+        assert_eq!(current_entry.current_version, current_version);
+        assert_eq!(current_entry.input_schema, current_schema);
+        assert!(search_tools_bm25(&store, "currentneedle", 10)
+            .unwrap()
+            .iter()
+            .any(|result| result.id == tool.id));
+        assert!(!search_tools_bm25(&store, "oldneedle", 10)
+            .unwrap()
+            .iter()
+            .any(|result| result.id == tool.id));
+    }
+
+    #[test]
+    fn listing_and_definition_query_counts_do_not_scale_with_registry_size() {
+        let store = Store::open_in_memory().unwrap();
+        let caps = formless_runtime::Capabilities::default();
+        let add_tool = |index: usize| {
+            store
+                .create_tool_version(
+                    &format!("query_count_{index:03}"),
+                    "query count fixture",
+                    r#"{"type":"object"}"#,
+                    "{}",
+                    "function run(){}",
+                    &caps,
+                    64,
+                    "test",
+                )
+                .unwrap();
+        };
+        add_tool(0);
+
+        let (_, one_list_query) =
+            store.count_forecast_statements(|| store.list_tool_summaries(false).unwrap());
+        let (_, one_definition_query) =
+            store.count_forecast_statements(|| tool_definitions(&store, None, 40).unwrap());
+
+        for index in 1..50 {
+            add_tool(index);
+        }
+
+        let (_, many_list_queries) =
+            store.count_forecast_statements(|| store.list_tool_summaries(false).unwrap());
+        let (_, many_definition_queries) =
+            store.count_forecast_statements(|| tool_definitions(&store, None, 40).unwrap());
+
+        assert_eq!(one_list_query, 1);
+        assert_eq!(many_list_queries, one_list_query);
+        assert_eq!(one_definition_query, 1);
+        assert_eq!(many_definition_queries, one_definition_query);
+    }
+
+    #[test]
+    fn warm_session_definition_query_count_does_not_scale_with_registry_size() {
+        let warm_query_count = |tool_count: usize| {
+            let store = Store::open_in_memory().unwrap();
+            let caps = formless_runtime::Capabilities::default();
+            for index in 0..tool_count {
+                store
+                    .create_tool_version(
+                        &format!("warm_query_count_{index:03}"),
+                        "warm query count fixture",
+                        r#"{"type":"object"}"#,
+                        "{}",
+                        "function run(){}",
+                        &caps,
+                        64,
+                        "test",
+                    )
+                    .unwrap();
+            }
+            let session = store
+                .create_session(Some("warm query count".into()))
+                .unwrap()
+                .id;
+            // The cold call loads membership and writes one pin per shown Tool; preserve that behavior.
+            tool_definitions(&store, Some(&session), 40).unwrap();
+            let (_, statements) = store.count_forecast_statements(|| {
+                tool_definitions(&store, Some(&session), 40).unwrap()
+            });
+            statements
+        };
+
+        assert_eq!(warm_query_count(1), warm_query_count(50));
+    }
+
+    #[test]
+    fn invocation_rollups_track_lifecycle_and_distinct_sessions() {
+        let store = Store::open_in_memory().unwrap();
+        let first_session = store.create_session(Some("first".into())).unwrap().id;
+        let second_session = store.create_session(Some("second".into())).unwrap().id;
+        let (tool, version) = store
+            .create_tool_version(
+                "invocation_rollup_fixture",
+                "invocation rollup fixture",
+                r#"{"type":"object"}"#,
+                "{}",
+                "function run(){}",
+                &formless_runtime::Capabilities::default(),
+                64,
+                "agent",
+            )
+            .unwrap();
+        for (session, status, tag) in [
+            (first_session.as_str(), "success", ""),
+            (first_session.as_str(), "failure", "validation"),
+            (second_session.as_str(), "denied", ""),
+        ] {
+            store
+                .record_invocation(
+                    &tool.id,
+                    version,
+                    Some(session),
+                    None,
+                    None,
+                    status,
+                    tag,
+                    "{}",
+                    "",
+                    "",
+                    1,
+                    100,
+                )
+                .unwrap();
+        }
+
+        let summary = |store: &Store| {
+            store
+                .registry_tool_summaries(false)
+                .unwrap()
+                .into_iter()
+                .find(|summary| summary.id == tool.id)
+                .unwrap()
+        };
+        let recorded = summary(&store);
+        assert_eq!(recorded.invocations, 3);
+        assert_eq!(recorded.success, 1);
+        assert_eq!(recorded.failure, 1);
+        assert_eq!(recorded.validation_failures, 1);
+        assert_eq!(recorded.denied, 1);
+        assert_eq!(recorded.sessions, 2);
+
+        let running_id = store
+            .start_invocation(&tool.id, version, Some(&first_session), None, None, "{}")
+            .unwrap();
+        assert_eq!(summary(&store).invocations, 4);
+        store
+            .finish_invocation(&running_id, &tool.id, "success", "", "", "", 1, 100)
+            .unwrap();
+        assert_eq!(summary(&store).success, 2);
+        store.set_invocation_tag(&running_id, "validation").unwrap();
+        assert_eq!(summary(&store).validation_failures, 2);
+
+        store
+            .record_invocation(
+                &tool.id,
+                version,
+                Some(&second_session),
+                None,
+                None,
+                "failure",
+                "",
+                "{}",
+                "",
+                "",
+                1,
+                1,
+            )
+            .unwrap();
+        let retained = summary(&store);
+        assert_eq!(retained.invocations, 1);
+        assert_eq!(retained.success, 0);
+        assert_eq!(retained.failure, 1);
+        assert_eq!(retained.validation_failures, 0);
+        assert_eq!(retained.denied, 0);
+        assert_eq!(retained.sessions, 1);
+    }
 
     #[test]
     fn json_string_arguments_are_parsed_where_objects_are_expected() {
