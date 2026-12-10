@@ -124,8 +124,9 @@ def viewport(page,state):
 def palette_check(page,text,label):
     page.locator('#input').fill(text);page.locator('#input').focus()
     selector='.compose-popup[aria-label="Commands"]' if text.startswith('/') else '.compose-popup[aria-label="Files"]'
-    page.wait_for_selector(selector);settle(page,40)
-    check(fits(rect(page,selector),page.evaluate('__vv815.snapshot()')),label+' palette fits visible viewport')
+    page.wait_for_selector(selector)
+    box, bounds = rect(page,selector), page.evaluate('__vv815.snapshot()')
+    check(fits(box,bounds),label+' palette fits visible viewport: '+json.dumps({'rect':box,'viewport':bounds}))
     page.evaluate('__mobile815.closePalette();__mobile815.closeMentions()')
 
 

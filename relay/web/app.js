@@ -1836,6 +1836,7 @@
       const rect = popup.getBoundingClientRect();
       const top = preferAbove ? anchor.top - fontSize * .25 - rect.height : anchor.bottom + fontSize * .25;
       positionFixedBox(popup, Math.max(bounds.left, Math.min(anchor.left, bounds.right - rect.width)), Math.max(bounds.top, Math.min(top, bounds.bottom - rect.height)));
+      popup.style.visibility = "visible";
       const selected = popup.querySelector(".sel");
       if (selected) revealViewportControl(selected, popup, bounds);
     }

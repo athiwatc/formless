@@ -961,6 +961,8 @@ mark.find { background: var(--accent-soft); color: inherit; border-radius: 0.187
     max-height: min(13.75rem, var(--composer-input-limit, 13.75rem));
   }
   :root[data-visual-viewport] .compose-popup {
+    /* Wait for the first viewport-relative placement before painting the list. */
+    visibility: hidden;
     position: fixed; inset: auto; left: 0; top: 0;
     width: 35rem; min-height: 0; max-height: var(--visual-height, 40dvh);
   }
@@ -984,6 +986,9 @@ mark.find { background: var(--accent-soft); color: inherit; border-radius: 0.187
     max-height: calc(var(--visual-height, 100dvh) - var(--safe-top) - var(--safe-bottom) - 2rem);
     overflow: auto;
   }
+  /* Narrow floating composers wrap their actions onto additional rows.
+     Keep the navigation scrollable within its share of the visible viewport. */
+  :root[data-viewport-zoomed] .topbar { max-height: calc(var(--visual-height) * .15); }
   :root[data-viewport-zoomed] #composer { position: fixed; z-index: 15; }
   :root[data-viewport-zoomed] #view-chat { padding-bottom: var(--floating-composer-height, 0px); }
   /* On a short focused keyboard viewport, use the space for the draft and
