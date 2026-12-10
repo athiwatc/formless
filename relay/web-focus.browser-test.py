@@ -577,8 +577,11 @@ def run():
             check(page.locator('#tabs button[aria-current="page"]').evaluate('(e)=>e===document.activeElement'),'removed invoking session uses active view focus fallback')
             page.evaluate('''() => {const d=__focus817;if(d.removedSessionForTest)d.S.sessions.push(d.removedSessionForTest);delete d.removedSessionForTest;d.renderSessions();}''')
             inactive_session_menu='#sessions [data-session-id="focus-second"] .menu'
-            page.locator('#sessions [data-session-id="focus-second"] .session-open').focus()
-            page.keyboard.press('Tab')
+            row_open = page.locator('#sessions [data-session-id="focus-second"] .session-open')
+            row_open.focus()
+            page.locator(inactive_session_menu).wait_for(state='visible')
+            row_open.press('Tab')
+            page.wait_for_function('selector => document.querySelector(selector) === document.activeElement', arg=inactive_session_menu)
             check(page.locator(inactive_session_menu).evaluate('(e)=>e===document.activeElement'),'keyboard reaches an inactive session menu')
             page.evaluate('() => {__focus817.modal("Inactive session fixture",__focus817.h("p",null,"Keyboard focus return"));}')
             page.evaluate('__focus817.renderSessions()')
