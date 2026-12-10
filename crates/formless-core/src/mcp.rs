@@ -2359,6 +2359,18 @@ fn sync_registry_tool(
     Ok(())
 }
 
+pub(crate) fn retire_registry_tools_for_server(store: &Store, server: &str) -> Result<usize> {
+    let capability = format!("mcp:{server}");
+    let mut retired = 0;
+    for tool in store.registry_tool_summaries(false)? {
+        if tool.author == "mcp" && tool.capabilities.iter().any(|cap| cap == &capability) {
+            store.set_tool_retired(&tool.id, true)?;
+            retired += 1;
+        }
+    }
+    Ok(retired)
+}
+
 /// The server's own name for a registry MCP tool (from its version code).
 pub fn server_tool_name(code: &str) -> Option<&str> {
     code.lines().next()?.strip_prefix("// MCP tool ")

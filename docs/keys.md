@@ -106,7 +106,7 @@ Type `/` in the TUI or the web composer; the same commands work in both (a few a
 | `/stop` | stop the current Run (Esc) |
 | `/cancel` | cancel the stalled or pending Tool call |
 | `/resend` | re-send a stalled provider request |
-| `/compare-models A B [prompt]` | the same prompt on two models, side by side with time and cost |
+| `/compare-models A B [prompt]` | the same prompt on two models; each can run tools in the shared working directory |
 | `/step` | step mode: pause before each Tool call (Enter run, e edit, s skip) |
 | `/good [comment]` | rate the last answer 👍 (feeds Run metrics and routing) |
 | `/bad [comment]` | rate the last answer 👎 (feeds Run metrics and routing) |

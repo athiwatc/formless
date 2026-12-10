@@ -1362,6 +1362,12 @@ enum McpAction {
         /// Copy env/header values to plaintext config.toml; default skips secrets.
         #[arg(long)]
         copy_secrets: bool,
+        /// Explicitly allow importing servers with unresolved placeholders.
+        #[arg(long)]
+        allow_unresolved: bool,
+        /// Explicitly replace servers whose sanitized name is already configured.
+        #[arg(long)]
+        replace: bool,
     },
     /// The end of a stdio server's stderr log
     Log {
@@ -6537,6 +6543,24 @@ fn print_bundle_description_preview(paths: &Paths, bundle: &Value) -> Result<()>
     Ok(())
 }
 
+fn print_skill_script_flags(flags: &Value) {
+    let Some(flags) = flags.as_array().filter(|flags| !flags.is_empty()) else {
+        return;
+    };
+    println!("flagged executable/script-like files (never run on the host):");
+    for flag in flags {
+        let path = flag["path"].as_str().unwrap_or_default();
+        let reasons = flag["reasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("; ");
+        println!("  {path:?}: {reasons}");
+    }
+}
+
 fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
     let daemon = |req: Request| -> Result<serde_json::Value> {
         formless_core::daemon::ensure_daemon(&paths)?;
@@ -6576,9 +6600,7 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
                 info["description"].as_str().unwrap_or_default()
             );
             print_description_evidence(&info);
-            if info["has_scripts"] == true {
-                println!("note: it bundles scripts; Formless never runs them on the host (port them to a Tool).");
-            }
+            print_skill_script_flags(&info["script_flags"]);
             if enable {
                 set(name, true)?;
             } else {
@@ -6622,8 +6644,10 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
                             .join("; ")
                     ));
                 }
-                if s["has_scripts"] == true {
-                    desc.push_str(" [scripts]");
+                if s["script_classification_error"].is_string() {
+                    desc.push_str(" [executable-content classification unavailable]");
+                } else if s["has_scripts"] == true {
+                    desc.push_str(" [executable content]");
                 }
                 if s["author"] == "auto" {
                     desc.push_str(" [auto]");
@@ -6650,14 +6674,7 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
             let r = daemon(Request::GetSkill { name })?;
             print_description_evidence(&r["skill"]);
             println!("{}", r["body"].as_str().unwrap_or_default());
-            if let Some(scripts) = r["scripts"].as_array().filter(|s| !s.is_empty()) {
-                println!(
-                    "\nscripts (never run on the host; the agent ports them to sandboxed Tools):"
-                );
-                for s in scripts {
-                    println!("  {}", s.as_str().unwrap_or_default());
-                }
-            }
+            print_skill_script_flags(&r["script_flags"]);
             println!("\nfiles:");
             for f in r["files"].as_array().into_iter().flatten() {
                 println!("  {}", f.as_str().unwrap_or_default());
@@ -6699,9 +6716,7 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
                 for f in r["files"].as_array().into_iter().flatten() {
                     println!("  {}", f.as_str().unwrap_or_default());
                 }
-                if info["has_scripts"] == true {
-                    println!("note: it bundles scripts; Formless never runs them on the host.");
-                }
+                print_skill_script_flags(&r["script_flags"]);
                 println!("enable it with `formless skills enable {name}`\n");
             }
         }
@@ -7517,7 +7532,7 @@ enum ConfigAction {
         #[arg(long)]
         replace: bool,
     },
-    /// Edit config.toml in $EDITOR; it is replaced only if it still parses
+    /// Edit config.toml in $EDITOR; it is replaced only if it remains valid
     Edit,
 }
 
@@ -7628,7 +7643,7 @@ fn config_cmd(paths: Paths, action: ConfigAction) -> Result<()> {
     Ok(())
 }
 
-/// `config edit`: edit a copy, check it parses as a Config, then replace
+/// `config edit`: edit a copy, validate it as a Config, then replace
 /// config.toml (a broken edit never lands; you can edit again).
 fn config_edit(paths: &Paths) -> Result<()> {
     use std::io::{BufRead, IsTerminal, Write};
@@ -7707,7 +7722,7 @@ fn config_edit(paths: &Paths) -> Result<()> {
                 return Ok(());
             }
             Err(e) => {
-                eprintln!("config.toml would not parse:\n{e:#}");
+                eprintln!("config.toml is invalid:\n{e:#}");
                 if !std::io::stdin().is_terminal() {
                     let _ = std::fs::remove_file(&draft);
                     anyhow::bail!("config.toml unchanged");
@@ -8515,17 +8530,7 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                 j["id"].as_str().unwrap_or_default(),
                 j["cron"].as_str().unwrap_or("once")
             );
-            // The next runs, to check the schedule reads as meant.
-            let next = match j["cron"].as_str() {
-                Some(c) => daemon(Request::PreviewSchedule {
-                    schedule: c.to_string(),
-                })?["next"]
-                    .clone(),
-                None => serde_json::json!([j["next_run"]]),
-            };
-            for t in next.as_array().into_iter().flatten() {
-                println!("  next: {}", t.as_str().unwrap_or("-"));
-            }
+            println!("  next: {}", j["next_run"].as_str().unwrap_or("-"));
             if let Some(w) = j["warning"].as_str() {
                 eprintln!("warning: {w}");
             }
@@ -8759,6 +8764,48 @@ fn memory_cmd(paths: Paths, action: MemoryAction) -> Result<()> {
         })?),
     }
     Ok(())
+}
+
+fn ensure_safe_mcp_import(
+    response: &Value,
+    candidates: &[Value],
+    output: &mut impl std::io::Write,
+) -> Result<()> {
+    if response["safe_import"] == true || candidates.is_empty() {
+        return Ok(());
+    }
+    for candidate in candidates {
+        writeln!(
+            output,
+            "{}  (from {})\n  {}",
+            candidate["name"].as_str().unwrap_or_default(),
+            candidate["source"].as_str().unwrap_or_default(),
+            candidate["target"].as_str().unwrap_or_default()
+        )?;
+    }
+    bail!("safe MCP import support is unavailable; update the daemon before importing")
+}
+
+#[cfg(test)]
+mod mcp_import_compat_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_candidate_array_is_listed_and_refused() {
+        let response = serde_json::json!([{
+            "name": "fixture-server",
+            "source": "Cursor project",
+            "target": "fixture-command"
+        }]);
+        let candidates = response.as_array().unwrap();
+        let mut output = Vec::new();
+        let error = ensure_safe_mcp_import(&response, candidates, &mut output).unwrap_err();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("fixture-server"));
+        assert!(output.contains("Cursor project"));
+        assert!(output.contains("fixture-command"));
+        assert!(error.to_string().contains("update the daemon"));
+    }
 }
 
 fn mcp_tool_access_label(tool: &Value) -> &'static str {
@@ -9170,14 +9217,41 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             }
             println!("add one with: formless mcp add ID [--param key=value]");
         }
-        McpAction::Import { yes, copy_secrets } => {
+        McpAction::Import {
+            yes,
+            copy_secrets,
+            allow_unresolved,
+            replace,
+        } => {
             let cwd = std::env::current_dir()
                 .ok()
                 .map(|d| d.to_string_lossy().into_owned());
-            let list = daemon(Request::McpImportCandidates { cwd })?;
-            let found = list.as_array().cloned().unwrap_or_default();
+            let list = daemon(Request::McpImportCandidates {
+                cwd,
+                include_errors: true,
+            })?;
+            for error in list["errors"].as_array().into_iter().flatten() {
+                println!(
+                    "{}: {}",
+                    error["source"].as_str().unwrap_or_default(),
+                    error["message"].as_str().unwrap_or_default()
+                );
+            }
+            let mut found = list["candidates"]
+                .as_array()
+                .cloned()
+                .or_else(|| list.as_array().cloned())
+                .unwrap_or_default();
+            for candidate in &mut found {
+                if candidate.get("unresolved").is_none() {
+                    candidate["unresolved"] = candidate["missing_env"].clone();
+                }
+            }
+            ensure_safe_mcp_import(&list, &found, &mut std::io::stdout().lock())?;
             if found.is_empty() {
-                println!("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
+                if list["errors"].as_array().is_none_or(Vec::is_empty) {
+                    println!("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
+                }
                 return Ok(());
             }
             use std::io::{BufRead, IsTerminal, Write};
@@ -9210,14 +9284,40 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                         "Skipping secret values; set env/header values yourself. Use --copy-secrets only to accept plaintext config.toml storage."
                     }
                 );
-                for m in cand["missing_env"].as_array().into_iter().flatten() {
+                let unresolved: Vec<&str> = cand["unresolved"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| value.as_str())
+                    .collect();
+                let allow_this = if unresolved.is_empty() {
+                    allow_unresolved
+                } else {
                     println!(
-                        "  not imported: {} (a placeholder; set it yourself)",
-                        m.as_str().unwrap_or_default()
+                        "  unresolved placeholders: {} (this server may not work until they are resolved)",
+                        unresolved.join(", ")
                     );
+                    if allow_unresolved {
+                        true
+                    } else if interactive && !yes {
+                        print!("  add despite unresolved placeholders? [y/N] ");
+                        std::io::stdout().flush()?;
+                        let mut line = String::new();
+                        std::io::stdin().lock().read_line(&mut line)?;
+                        matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+                    } else {
+                        println!("  skipped: pass --allow-unresolved to explicitly import it");
+                        false
+                    }
+                };
+                if !allow_this && !unresolved.is_empty() {
+                    if interactive && !yes {
+                        println!("  skipped: unresolved placeholders were not confirmed");
+                    }
+                    continue;
                 }
-                if cand["exists"] == true {
-                    println!("  skipped: a server named {name} is already configured");
+                if cand["exists"] == true && !replace {
+                    println!("  skipped: a server named {name} is already configured (pass --replace to replace it)");
                     continue;
                 }
                 let add = if yes {
@@ -9239,6 +9339,8 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                             .context("missing candidate reference")?
                             .into(),
                         skip_secrets: !copy_secrets,
+                        allow_unresolved: allow_this,
+                        replace,
                     })?;
                     println!("  added:   {name}");
                     println!(

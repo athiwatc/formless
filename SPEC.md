@@ -1401,9 +1401,12 @@ pasting paths.
   including after restart or pricing changes. Provider-reported USD wins;
   reported and estimated rows remain separate cost bases before aggregation.
 - **Retention.** Attachments are artifacts, so `artifacts.*` retention
-  removes them too. A removed one is marked expired where it was sent:
-  clients show "name · expired" and the model's history says it is no
-  longer available instead of pointing at `read_artifact`.
+  removes them too. A removed one is marked expired in every surviving
+  message that references it, including fork copies: clients show
+  "name · expired" and the model's history says it is no longer available
+  instead of pointing at `read_artifact`. A client already viewing an
+  affected surviving Session is notified to refresh its history, so it shows
+  the expired state without reopening the Session.
 
 - **Clients:** in the TUI, files wait in the input as chips
   (`[image 1 · 240 KB]`) until the message is sent, then upload before
@@ -1634,6 +1637,30 @@ pasting paths.
   `provider.vision`, or a guess from the model name when unset. This works on
   Chat Completions with native tool calling; elsewhere the reference line
   alone is sent.
+
+- **History, opening, and export.** Every sent attachment remains named in
+  the user message's metadata. Web and TUI history list each attachment's
+  name, type, size, and availability, regardless of file type or terminal
+  image support. Markdown and HTML exports include a line for each attachment
+  and mark expired files. Web audio/video rows use native players; other files
+  download for the browser's normal opener. In the TUI, `o` opens the focused
+  attachment and `/open NAME` selects a message attachment by its exact name
+  (including spaces); `/open ID-prefix` also selects one. Multiple matching
+  attachments are reported as ambiguous. Opening writes to a private temporary
+  file and invokes the OS handler; the TUI removes those copies on normal exit.
+  `/open` without a selector and unmatched selectors retain stored Tool
+  artifact behavior.
+- **Attachment reads.** The wire request
+  `{"type":"get_attachment","session_id":"…","id":"…","offset":0,"length":262144}`
+  (`offset` and `length` may be omitted for the first page) returns
+  `{id, offset, total_bytes, data_b64}`: a bounded base64 byte range, never a
+  filesystem path. The daemon
+  requires the requested Session to reference the live attachment (including
+  verified fork ancestry) and reads only a regular file beneath the profile's
+  artifact directory through rooted no-follow access. Missing, expired,
+  unreferenced, changed-size, outside-root, and symbolic-link paths are denied.
+  Transfers are capped at 20 MiB and delivered in ranges no larger than
+  256 KiB; the clients assemble these ranges locally.
 
 ### 5.7 What a Run changed
 
@@ -1949,8 +1976,13 @@ pasting paths.
 - `/compare MODEL_A MODEL_B [prompt]` (`CompareModels {session_id,
   models, prompt?}`, 2–4 models) forks the Session once per model, sets
   each fork's model, and asks the prompt there, or, without one, the
-  Session's last message again (forked just before it). The original
-  Session is left as it was.
+  last standalone user turn again (forked just before it); steer messages
+  are not prompts. Comparisons are refused while the original Session has
+  an active Run, and snapshots end at the last completed assistant turn,
+  excluding an unfinished turn and everything after it.
+  Each fork starts a full Run with tools against the original Session's
+  shared working directory, so tool side effects can happen once per model.
+  The original Session is left as it was.
 - When every fork's Run has ended, `ComparisonReady {session_id,
   comparison_id, results}` goes to the original Session: per model its
   answer, status, duration, tokens, steps and cost (when priced), and the
@@ -2877,18 +2909,35 @@ None ship by default (principle 1).
   catalog adds require `--yes`; broad path exposure has a separate
   `--confirm-exposure` confirmation. The TUI review form requires `ADD`, or
   `EXPOSE <canonical folder>` for broad folder exposure.
-- **Import.** `McpImportCandidates {cwd?}` reads Claude Desktop's
-  `claude_desktop_config.json`, Cursor's `~/.cursor/mcp.json` and the
-  project's `.cursor/mcp.json` and `.vscode/mcp.json` (comments allowed),
-  and returns each server with its source, command or URL, env names and
-  any `${…}` placeholder values it could not import, flagged when a
-  server of that name exists. Candidate JSON never contains env/header values.
-  Adding uses a ten-minute opaque daemon-side candidate reference, re-reading
-  its source file and original name and rejecting changes since review.
+- **Import.** `McpImportCandidates {cwd?, include_errors?}` reads Claude
+  Desktop's `claude_desktop_config.json`, Cursor's `~/.cursor/mcp.json`
+  and the candidate cwd's `.cursor/mcp.json` and `.vscode/mcp.json`
+  (JSONC comments and trailing commas allowed). The supplied cwd resolves
+  `${workspaceFolder}` in candidates from global and project sources.
+  Candidates expose fields containing unresolved placeholders in
+  `unresolved`; `missing_env` remains a legacy alias. The default response
+  remains the legacy candidate array; clients opt into
+  `{safe_import: true, candidates: [...], errors: [{source, message}]}`
+  with `include_errors: true`. New clients can still list a legacy array,
+  but only import when `safe_import` is true; older daemons return the array
+  and require an update before import. The default array remains compatible
+  with old clients, whose import requests default to refusing unresolved
+  placeholders and replacement. Absent expected config files are ignored,
+  while other read failures and parse failures are reported per source.
+  Sanitized-name collisions receive unique numeric suffixes.
+  Candidate JSON never contains env/header values. Adding uses a ten-minute
+  opaque daemon-side candidate reference, re-reading its source file and
+  original name and rejecting changes since review. Importing unresolved
+  placeholders or replacing an existing server is refused by default;
+  `allow_unresolved: true` or `replace: true` must be explicit.
+  Replacing or removing a server clears its stored resource approval, and
+  disabled servers retire their registered tools.
   Clients disclose each env/header key with a value and explain plaintext
   `config.toml` storage; skipping values is the default and leaves env names
-  available for manual setup. CLI `formless mcp import [--yes] [--copy-secrets]`
-  shows this notice even with `--yes`; TUI `/mcp import NAME [--copy-secrets]`
+  available for manual setup. CLI
+  `formless mcp import [--yes] [--copy-secrets] [--allow-unresolved] [--replace]`
+  shows this notice even with `--yes`; TUI
+  `/mcp import NAME [--copy-secrets] [--allow-unresolved] [--replace]`
   and the web Import dialog offer the same choice. Imported servers start
   disabled and untrusted, including import-all bundles; review their commands
   before enabling them in config. Import-all reports server review targets
@@ -2950,8 +2999,14 @@ Tools fill capability gaps; skills say how to use them well.
   when they stay inside it, and `git clone` is stopped after 120 s.
   Every install, including a new
   version, starts **disabled**: the user reviews the body and files
-  (`GetSkill`, `formless skills show`) and enables it. Skills that bundle
-  scripts are flagged.
+  (`GetSkill`, `formless skills show`) and enables it. Files are flagged when
+  their extension or name indicates a script, their first line has a shebang,
+  executable permission bits are set, or their content has ELF, Mach-O, PE or
+  WebAssembly magic; each flagged file shows the reason. ZIP Unix-mode execute
+  bits are retained as review evidence only and are never applied to extracted
+  file permissions. The `CAFEBABE` prefix can identify either a Mach-O universal
+  binary or a Java class, and the `MZ` prefix is a DOS/PE signature, not proof of
+  a PE file. These conservative signals are not proof that other files are safe.
 - **Source selection:** existing local folders always copy working files,
   even when their name ends in `.git`; use an explicit `file://` URL to clone
   a local repository. Existing local ZIP files are extracted. Git URL schemes
@@ -2967,8 +3022,9 @@ Tools fill capability gaps; skills say how to use them well.
   built-in `load_skill(name)` (recorded as a load, for metrics), extra
   files with `read_skill_file(name, path)` (confined to the skill's
   folder); `find_tools` also lists matching skills.
-- **Scripts never run on the host.** Bundled scripts are flagged at
-  install and review, and `load_skill` lists them with a note: to use one,
+- **Scripts never run on the host.** Bundled script-like or executable files
+  are flagged at install and review with their detection reasons, and
+  `load_skill` lists them with a note: to use one,
   the agent reads it and ports it to a Tool with `create_tool` (sandboxed,
   approval applies), or creates a Tool that runs it via `process.run` with
   a `process:` capability the user approves.
@@ -3421,6 +3477,14 @@ safety bounds are stated explicitly.
 A guidance proposal is measured on **what the agent does**, not on what
 it says.
 
+- Proposal generation caps each recorded error at 300 characters (including
+  a truncation marker when shortened), Tool signals at 4,000, and all signals
+  at 12,000, preserving UTF-8 boundaries and room for recurring scripts, Run
+  outcomes, and earlier proposals. Both the initial request and the one
+  duplicate-proposal retry check the complete rendered message text, including
+  structured-output framing, against an estimated 16,384-token budget at four
+  UTF-8 bytes per token. The retry keeps the original signals and includes at
+  most 300 characters of rationale and 800 of the matching earlier proposal.
 - Each scenario is a scripted conversation (a task, sometimes with an
   earlier `find_tools` result) sent with the real built-in Tool
   definitions, plus any registry Tools the scenario has loaded.
@@ -3733,25 +3797,28 @@ such as `read_file`, `read_text_file` and `file_read`.
 - **Compatibility.** `Ping` and `Status` report `min_protocol`,
   `max_protocol` and `features` (named optional capabilities); peers use
   the highest version both speak, and the daemon accepts any envelope
-  version in its range. Additive changes (an optional field, a new
+  version in its range. Rust clients fetch `Ping` metadata on connect and
+  send subsequent envelopes at the selected version; if the first probe is
+  rejected, they use the daemon's reported range to retry at the highest
+  common version. Additive changes (an optional field, a new
   request or event type) keep the version: peers ignore unknown fields,
   clients skip events they can't parse, and the daemon answers a request
   type it doesn't know with an `unsupported:` error carrying the request
   id and a `{"code": "unsupported", "type": …}` result. A request that
   fails to parse keeps its id when the id is readable. Removing or
   renaming anything is a new protocol version (rules in
-  `formless-protocol`).
-- A client whose protocol version is outside the daemon's range **refuses to
-  attach** with a clear message (no silent incompatibility) that points to
+  `formless-protocol`). Clients check advertised feature flags before using
+  optional behavior; without `ask_user`, the TUI leaves the question open,
+  explains the missing capability, and sends no answer request.
+- A client whose protocol range does not overlap the daemon's **refuses to
+  attach** with a clear message naming both ranges and pointing to
   `formless daemon restart`. Restart uses protocol shutdown. If an incompatible
   daemon cannot authenticate that request, it directs the user to its service
   manager or original binary and refuses to signal a PID marker that may be stale.
-- On connect, the TUI and `formless run` compare their version with the
-  daemon's (`Status.version`; a daemon that predates it counts as older).
-  If they differ but the protocol matches, for example an old daemon left
-  running after an upgrade, they warn and suggest `formless daemon
-  restart`; in the TUI, `/restart-daemon` restarts it and reconnects.
-  `daemon status` warns too.
+- When protocol ranges overlap, a different `Status.version` alone does not
+  demand a daemon restart. The TUI, `formless run` and `daemon status` still
+  warn about a stale or different daemon build; in the TUI,
+  `/restart-daemon` restarts it and reconnects.
 - **Rebuilds.** A rebuild keeps the version, so the daemon records its
   binary's identity at start (`build`: modification time, size and
   inode) and `Status` reports it with `stale` (the binary on disk has
@@ -4097,6 +4164,11 @@ daemon answers Status. Reopening an upgraded profile needs no new snapshot.
   - Web: the result gets an "Open full output" button that opens a viewer
     with "Load more" and Download, which fetches the rest and saves it as
     a file.
+- **Opening an attachment:** unlike `GetArtifact`'s text slices,
+  `GetAttachment {session_id, id, offset?, length?}` serves binary ranges only
+  to a Session authorized by its message reference and artifact lineage.
+  Responses contain base64 bytes, never a host path; each read is rooted under
+  the artifact directory and rejects symbolic links and non-regular files.
 
 ### 9.7 Scheduled jobs
 
@@ -4131,11 +4203,15 @@ refresh a cache, nightly cleanup.
     intervals must divide 60 minutes or 24 hours evenly. Use explicit cron
     to schedule uneven gaps at particular clock times.
     `PreviewSchedule {schedule}` returns the cron and up to three projected
-    recurring times from the daemon's current local time. `jobs add` prints
-    them after creation. `formless jobs preview SCHEDULE [--json]` requests
-    the same preview without creating or updating a Job. An empty preview
-    means no upcoming times were returned. Adding a Job performs its own
-    validation.
+    recurring times from the daemon's current local time, as RFC3339 timestamps
+    with their offsets. A cron with no next occurrence returns the same
+    `cron never matches` error as `AddJob`. The web custom-schedule field
+    displays these daemon timestamps unchanged or its error.
+    `formless jobs add` prints the `next_run` returned with the stored Job,
+    rather than making a second time-dependent preview. `formless jobs preview
+    SCHEDULE [--json]` requests the same read-only preview without creating or
+    updating a Job. A successful preview does not guarantee that `jobs add`
+    will accept the prompt or target, or that a Job will fire.
   - Both entry points require a nonblank prompt and a one-shot time strictly
     after now. Relative offsets use checked arithmetic and may be at most
     366 days; zero, past and overflowing times return errors without saving
@@ -4435,6 +4511,12 @@ run_tool = "network_policy"     # a registry Tool, or…
   When thumbnails move, the screen is redrawn first so none linger. Other
   terminals, tmux, and `tui.inline_images = "off"` keep just the
   reference line.
+- **Attachment history (TUI).** Every sent attachment has a history row with
+  its name, type, byte size, and expired/reference/imported state, even when
+  the terminal cannot display images. A short ID prefix is shown so files
+  with the same name remain selectable. Focus a user message and press `o`
+  to open its single attachment; use `/open NAME` or `/open ID-prefix` to
+  select one when the message has multiple attachments.
 - **Mermaid diagrams (TUI).** Flowcharts, state, sequence and pie
   diagrams are drawn in the chat; anything the renderer can't draw
   faithfully shows its source instead of a wrong picture: other diagram
@@ -6644,6 +6726,22 @@ platform APIs leave the feature inactive and do not retry automatically.
   hooks are never settable this way, locally or over the relay. The TUI
   (`/panes`) and the web Settings view (Edit) use `SetSetting`.
 
+- **Configuration value validation:** every file load, `config edit` save gate,
+  and `SetSetting` validates the complete resulting configuration with the same
+  rules. Errors identify the setting, its bad value and the accepted range or
+  choices. Fractions and rates are finite and in `[0, 1]`, except
+  `compaction.trigger_fraction`, which is in `(0, 1]`. Spend limits and each
+  model-price component are finite and nonnegative; `context_tokens` and each
+  `model_context_tokens` value are at least 1; `optimiser.promotion_margin_points`
+  is at most 100; and `tools.default_memory_mb` cannot exceed
+  `tools.max_memory_mb`. Replay bounds are `replay_pool_limit` and
+  `replay_min_holdout` in `2..=512`, `replay_holdout_percent` in `10..=90`,
+  and `replay_significance` in `(0, 0.05]`. String choices are shared by file
+  and setting edits, matched case-insensitively and stored in canonical
+  lowercase; supported regional `tui.language` values keep their original
+  spelling. This includes API style, auth mode, tool search, hook events,
+  and the known naming models (or an empty naming model for heuristic titles).
+
 This table is also the help text clients show. The daemon parses it at
 build time (`config::setting_docs`) and serves `{key: {description,
 default}}` as `GetSettings.docs`, taking defaults from the config types
@@ -7573,13 +7671,15 @@ file identity, operation and expiry is flushed before creating a retained link o
 moving a created file into the store. An incomplete intent never authorizes
 recreating a file with guessed security metadata. Existing file objects keep
 their exact security descriptors; no security-descriptor setter or privilege
-change is used. Original authorized readers keep their original rights to the
-retained payload: neither its locator nor the payload is claimed secret or
+change is used. New manifests bind the available kernel security descriptor read
+through the exact file handle, independent of the link's reported ACL inheritance.
+Original authorized readers keep their original rights to the retained payload:
+neither its locator nor the payload is claimed secret or
 owner-only. New manifest JSON and its directory have explicit owner-only ACLs.
 Retained hard links share later content writes, so the separate immutable bytes,
 not the retained object's current contents, define the before-image.
 
-Store namespace creation/open/link/rename is relative to pinned directory
+Store namespace creation/open/link/unlink is relative to pinned directory
 handles. Cross-volume, unknown identity/security, untracked aliases, unsupported
 filesystems or uncertain I/O refuse mutations. Every native hard link waived by
 review is accounted for by a verified store manifest and exact object identity;
@@ -7597,11 +7697,17 @@ charges the actual observed size without reading an oversized body; admission
 refuses excess use. Cleanup can reclaim an inactive verified retained alias as
 soon as it becomes oversized, without waiting seven days or touching its public
 name. Active Run/review leases still protect their owned objects.
-Receipts publish after a private staging file has been flushed. Recovery can
-remove verified private staging files and legacy truncated receipts with
-absent objects. Other corrupt token entries remain charged to the store for
-manual recovery. Affected tokens cannot authorize review or deletion, and
-verified tokens can still expire. Unknown filenames fail closed.
+Receipts publish by linking a flushed private staging file without replacement,
+then unlinking just the staging name. A created-file move first acquires a
+no-replace retained link and publishes a separate proof bound to the versioned
+intent before unlinking the exact public name. If acquisition is uncertain or
+its proof is missing, an object at the retained name does not authorize adoption,
+deletion, or retry, even if its identity matches. Legacy move objects without
+such proof remain for manual recovery. Recovery can remove verified private
+staging files and legacy truncated receipts with absent objects. Other corrupt
+token entries remain charged to the store for manual recovery. Affected tokens
+cannot authorize review or deletion, and verified tokens can still expire.
+Unknown filenames fail closed.
 Already-deleted legacy files without a captured original object remain read-only.
 
 

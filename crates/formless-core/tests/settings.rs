@@ -223,11 +223,33 @@ fn set_key_validates_types_keys_and_the_allow_list() {
     assert!(c
         .set_key("provider.api_style", serde_json::json!(1))
         .is_err());
-    assert!(
-        c.set_key("tools.inline_limitt", serde_json::json!(3))
-            .is_err(),
-        "typo caught"
-    );
+    let unknown = c
+        .set_key("tools.inline_limitt", serde_json::json!(3))
+        .unwrap_err()
+        .to_string();
+    let unknown_null = c
+        .set_key("tools.inline_limitt", serde_json::Value::Null)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(unknown_null, unknown);
+    c.set_key(
+        "provider.model_context_tokens.unused",
+        serde_json::Value::Null,
+    )
+    .unwrap();
+    assert!(c
+        .setting_value("provider.model_context_tokens.unused")
+        .unwrap()
+        .is_none());
+    c.set_key("provider.api_style", serde_json::json!("Responses"))
+        .unwrap();
+    assert_eq!(c.provider.api_style, "responses");
+    c.set_key("tools.search", serde_json::json!("KEYWORD"))
+        .unwrap();
+    assert_eq!(c.tools.search, "keyword");
+    c.set_key("naming.model", serde_json::json!("LFM2.5-350M"))
+        .unwrap();
+    assert_eq!(c.naming.model, "lfm2.5-350m");
     for blocked in [
         "provider.base_url",
         "provider.extra_headers",

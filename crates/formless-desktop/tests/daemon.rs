@@ -403,10 +403,42 @@ async fn until(client: &Client, stage: &'static str, mut predicate: impl FnMut(U
     }
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn real_daemon_provider_send_navigation_resources_and_reconnect() {
+#[test]
+fn real_daemon_provider_send_navigation_resources_and_reconnect() {
     let env = credential_env::EnvGuard::isolated();
     env.set("FORMLESS_API_KEY", "private-desktop-fixture-key");
+    let root = std::env::temp_dir().join(format!(
+        "fl-desk-{}",
+        &uuid::Uuid::new_v4().to_string()[..8]
+    ));
+    let runtime = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    runtime.block_on(exercise_daemon_reconnect(&root));
+    // A zero Arc count can precede the daemon's field destructors. Join the
+    // fixture's runtime before deleting files that Windows still has open.
+    drop(runtime);
+    // Keep private fixture evidence on panic; remove only this test's tree.
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        match std::fs::remove_dir_all(&root) {
+            Ok(()) => break,
+            Err(error) if cfg!(windows) && error.raw_os_error() == Some(32) => {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "Windows fixture handles did not close before cleanup: {}: {error}",
+                    root.display()
+                );
+                std::thread::sleep(Duration::from_millis(100));
+            }
+            Err(error) => panic!("cannot remove fixture {}: {error}", root.display()),
+        }
+    }
+}
+
+async fn exercise_daemon_reconnect(root: &std::path::Path) {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let requests: Arc<Mutex<Vec<Value>>> = Arc::default();
@@ -453,10 +485,6 @@ async fn real_daemon_provider_send_navigation_resources_and_reconnect() {
         }));
     let provider = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
 
-    let root = std::env::temp_dir().join(format!(
-        "fl-desk-{}",
-        &uuid::Uuid::new_v4().to_string()[..8]
-    ));
     let paths = Paths::from_dirs(root.join("d"), root.join("c")).unwrap();
     let mut config = Config::default();
     config.provider.base_url = base_url;
@@ -1465,21 +1493,6 @@ async fn real_daemon_provider_send_navigation_resources_and_reconnect() {
     })
     .await
     .expect("fixture tasks retained the Profile lease during cleanup");
-    // The last Arc can start dropping before its Profile handles close.
-    // Only retry a Windows sharing violation on this private fixture.
-    tokio::time::timeout(Duration::from_secs(5), async {
-        loop {
-            match std::fs::remove_dir_all(&root) {
-                Ok(()) => break,
-                Err(error) if cfg!(windows) && error.raw_os_error() == Some(32) => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                }
-                Err(error) => panic!("cannot remove fixture {}: {error}", root.display()),
-            }
-        }
-    })
-    .await
-    .expect("Windows fixture handles did not close before cleanup");
 }
 
 #[cfg(unix)]
