@@ -316,18 +316,18 @@ fn command_help_man_and_all_completion_dialects_include_discovery_without_profil
 #[test]
 fn human_listing_escapes_terminal_metadata_while_json_keeps_the_original_paths() {
     let mut f = Fixture::new();
-    f.config = f.root.join("config-\u{001b}[31m-\u{202e}ไทย");
-    f.project = f.root.join("project-\u{007f}-\u{2066}ไทย");
+    f.config = f.root.join("config-\u{007f}-\u{2066}ไทย");
+    f.project = f.root.join("project-\u{001b}[31m-\u{202e}ไทย");
     std::fs::create_dir_all(&f.project).unwrap();
     let description =
-        serde_json::to_string("ไทย project description\u{001b}[2J\u{202e}end").unwrap();
-    f.file(
-        false,
-        "workflow.md",
-        "---\ndescription: Global ไทย description\n---\nBODY MUST STAY PRIVATE",
-    );
+        serde_json::to_string("ไทย profile description\u{001b}[2J\u{202e}end").unwrap();
     f.file(
         true,
+        "workflow.md",
+        "---\ndescription: Project ไทย description\n---\nBODY MUST STAY PRIVATE",
+    );
+    f.file(
+        false,
         "workflow.md",
         &format!("---\ndescription: {description}\n---\nPRIVATE BODY"),
     );
@@ -345,7 +345,7 @@ fn human_listing_escapes_terminal_metadata_while_json_keeps_the_original_paths()
     let raw = f.json(&["commands", "list", "--json"]);
     assert_eq!(
         raw["commands"][0]["description"],
-        "ไทย project description [2J end"
+        "ไทย profile description [2J end"
     );
     assert!(raw["commands"][0]["path"]
         .as_str()
