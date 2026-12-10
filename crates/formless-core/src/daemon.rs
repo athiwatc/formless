@@ -18750,10 +18750,12 @@ impl Daemon {
                                     Some(std::collections::HashSet::from([session_id.clone()]));
                                 f.deltas = false;
                                 f.transcript_attempts = true;
+                                f.can_decide_steps = false;
                                 before
                             };
                             let now = filter.locked().sessions.clone().unwrap_or_default();
                             self.broadcast_clients(before.union(&now));
+                            self.resolve_unattended_step_waiters();
                             ServerMessage::ok(
                                 env.id,
                                 json!({"subscribed":true,"conn":conn,"mode":"future_attempts_only_v1"}),

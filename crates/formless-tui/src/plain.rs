@@ -899,9 +899,11 @@ fn queue_step_prompt(
 
 fn restored_step_text(tool_name: &str, arguments: &str, index: usize, count: usize) -> String {
     format!(
-        "Restored step {} of {}: Tool {tool_name} arguments (bounded preview): {arguments}. Type Enter or continue, edit <JSON>, skip, or all.",
+        "Restored step {} of {}: Tool {} arguments (bounded preview): {}. Type Enter or continue, edit <JSON>, skip, or all.",
         index + 1,
-        count
+        count,
+        display_text(tool_name),
+        display_text(arguments)
     )
 }
 
