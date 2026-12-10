@@ -1012,6 +1012,7 @@ mark.find { background: var(--accent-soft); color: inherit; border-radius: 0.187
   #status-model { min-width: 2.75rem; min-height: 2.75rem; }
 }
 @media (pointer: coarse) and (orientation: landscape) and (max-height: 26rem) {
+  :root:not([data-viewport-composing]) #composer textarea { max-height: max(44px, calc(1lh + 1.25rem + 2px)); }
   #transcript > .turn:has(.stream-tail) { margin-bottom: 0; }
 }
 @media (hover: none) {
