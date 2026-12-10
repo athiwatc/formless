@@ -109,8 +109,13 @@ impl Fixture {
         let fail_invocations = invocation_error.clone();
         let tool_run_reply = Arc::new(Mutex::new(None::<ToolRunReply>));
         let tool_result = tool_run_reply.clone();
+        let request_connection_ids = Arc::new(AtomicUsize::new(0));
+        let next_request_connection_id = request_connection_ids.clone();
+        let pending_pings = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        let per_connection_pings = pending_pings.clone();
         let thread = std::thread::spawn(move || {
             let serve = |socket| {
+                let connection_id = next_request_connection_id.fetch_add(1, Ordering::SeqCst);
                 let mut socket = FixtureStream::new(
                     socket,
                     stopped.clone(),
@@ -123,6 +128,24 @@ impl Fixture {
                 let mut awaiting_tool_approval = None;
                 while reader.read_line(&mut line).unwrap_or(0) > 0 {
                     let envelope: RequestEnvelope = serde_json::from_str(&line).unwrap();
+                    {
+                        let mut pending = per_connection_pings.lock().unwrap();
+                        let mut requests = seen.lock().unwrap();
+                        if matches!(&envelope.request, Request::Ping) {
+                            let index = requests.len();
+                            requests.push(Request::Ping);
+                            pending.insert(connection_id, index);
+                        } else if let Some(index) = pending.remove(&connection_id) {
+                            if matches!(requests.get(index), Some(Request::Ping)) {
+                                requests.remove(index);
+                                for pending_index in pending.values_mut() {
+                                    if *pending_index > index {
+                                        *pending_index -= 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
                     if fail_organization.load(Ordering::SeqCst)
                         && matches!(
                             &envelope.request,
@@ -426,6 +449,9 @@ impl Fixture {
                         Request::CancelRunId { run_id } => cancellation_reply(run_id),
                         Request::Ping => json!({
                             "pong":true,
+                            "protocol":formless_protocol::PROTOCOL_VERSION,
+                            "min_protocol":formless_protocol::MIN_PROTOCOL_VERSION,
+                            "max_protocol":formless_protocol::PROTOCOL_VERSION,
                             "features":[formless_protocol::USAGE_BY_DAY_UTC_OFFSET_FEATURE]
                         }),
                         Request::UsageByDay { .. } => grouped_usage(),
@@ -504,12 +530,15 @@ impl Fixture {
                     } else {
                         json!({"kind":"response", "id":envelope.id, "ok":true, "result":result})
                     };
-                    seen.lock().unwrap().push(envelope.request);
+                    if !matches!(&envelope.request, Request::Ping) {
+                        seen.lock().unwrap().push(envelope.request);
+                    }
                     if writeln!(socket, "{reply}").is_err() {
                         break;
                     }
                     line.clear();
                 }
+                per_connection_pings.lock().unwrap().remove(&connection_id);
             };
             plain_cli_fixture_workers::serve(&listener, &stopped, &connected, serve);
         });
@@ -916,7 +945,7 @@ fn shipped_sessions_explain_archive_emptiness_and_present_stored_metadata() {
         for expected in [
             "Unicode transcript 日本語\nsecond line",
             "tool result: tool first",
-            "Run paused\nResume this Session in the TUI or web after reviewing the cause.",
+            "Run paused\nResume this Session by pressing Enter on an empty line in plain mode, or in the TUI/web, after reviewing the cause.",
         ] {
             assert!(text.contains(expected), "{text}");
         }
@@ -1467,7 +1496,7 @@ fn schedule_preview_fixture(schedule: &str) -> anyhow::Result<Value> {
             "2026-11-25T09:00:00+07:00",
         ],
         "0 0 29 2 *" => &["2096-02-29T00:00:00+07:00"],
-        "0 0 31 2 *" => &[],
+        "0 0 31 2 *" => anyhow::bail!("cron never matches"),
         _ => panic!("unexpected preview cron: {cron}"),
     };
     Ok(json!({"cron":cron,"next":next,"future":"日本語 · เวลา"}))
@@ -1480,7 +1509,6 @@ fn shipped_jobs_preview_requests_only_the_daemons_schedule_preview() {
         ("every weekday at 9am", 3),
         ("0 9 * * 1-5", 3),
         ("0 0 29 2 *", 1),
-        ("0 0 31 2 *", 0),
     ] {
         let expected = schedule_preview_fixture(schedule).unwrap();
         let next = expected["next"].as_array().unwrap();
@@ -1505,21 +1533,16 @@ fn shipped_jobs_preview_requests_only_the_daemons_schedule_preview() {
                 let mut lines = stdout.lines();
                 let cron = expected["cron"].as_str().unwrap();
                 assert_eq!(lines.next(), Some(format!("Cron: {cron}").as_str()));
-                if count == 0 {
-                    assert_eq!(lines.next(), Some("No upcoming times were returned."));
-                    assert!(lines.next().is_none());
-                } else {
-                    assert_eq!(
-                        lines.next(),
-                        Some("Projected from the daemon's current local time:")
-                    );
-                    assert_eq!(
-                        lines.map(str::trim).collect::<Vec<_>>(),
-                        next.iter()
-                            .map(|time| time.as_str().unwrap())
-                            .collect::<Vec<_>>()
-                    );
-                }
+                assert_eq!(
+                    lines.next(),
+                    Some("Projected from the daemon's current local time:")
+                );
+                assert_eq!(
+                    lines.map(str::trim).collect::<Vec<_>>(),
+                    next.iter()
+                        .map(|time| time.as_str().unwrap())
+                        .collect::<Vec<_>>()
+                );
             }
             assert!(matches!(
                 &fixture.requests.lock().unwrap()[..],
@@ -1530,7 +1553,7 @@ fn shipped_jobs_preview_requests_only_the_daemons_schedule_preview() {
 }
 
 #[test]
-fn shipped_jobs_preview_help_and_parser_errors_leave_jobs_untouched() {
+fn shipped_jobs_preview_help_and_schedule_errors_leave_jobs_untouched() {
     let fixture = Fixture::new();
     let help = fixture.run(&["jobs", "preview", "--help"]);
     assert!(help.status.success());
@@ -1547,10 +1570,14 @@ fn shipped_jobs_preview_help_and_parser_errors_leave_jobs_untouched() {
     assert!(!invalid_flag.status.success() && invalid_flag.stdout.is_empty());
     assert!(fixture.requests.lock().unwrap().is_empty());
 
-    for schedule in ["60 9 * * *", "in 30m"] {
-        let expected_error = formless_core::jobs::to_cron(schedule)
-            .unwrap_err()
-            .to_string();
+    for schedule in ["60 9 * * *", "in 30m", "0 0 31 2 *"] {
+        let expected_error = if schedule == "0 0 31 2 *" {
+            "cron never matches".to_string()
+        } else {
+            formless_core::jobs::to_cron(schedule)
+                .unwrap_err()
+                .to_string()
+        };
         for extra in [&[][..], &["--json"]] {
             fixture.requests.lock().unwrap().clear();
             let mut args = vec!["jobs", "preview", schedule];
