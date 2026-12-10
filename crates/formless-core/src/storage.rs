@@ -42,6 +42,13 @@ pub type GroupedUsage = (
     bool,
 );
 
+pub(crate) type ImportedChatMessage = (String, String, Option<String>);
+
+pub struct ImportedChat {
+    pub(crate) name: String,
+    pub(crate) messages: Vec<ImportedChatMessage>,
+}
+
 #[path = "storage_forecast.rs"]
 mod forecast_storage;
 
@@ -96,6 +103,40 @@ pub struct Store {
     _forecast_snapshot: Option<forecast_snapshot::SnapshotDir>,
     pub(super) artifact_root: Option<PathBuf>,
     description_notifications: std::sync::Mutex<(Vec<formless_protocol::DescriptionReview>, bool)>,
+}
+
+#[derive(Default)]
+pub(crate) struct DatabaseMaintenanceStats {
+    pub checkpointed_pages: i64,
+    pub page_size: i64,
+    pub freelist_pages: i64,
+    pub maintenance_busy: bool,
+    pub truncate_attempted: bool,
+    pub truncate_busy: bool,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct CanvasArtifactRecord {
+    pub id: String,
+    pub path: String,
+    pub preview: String,
+    pub bytes: i64,
+    pub created_at: String,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) enum ProfilePathRebase {
+    Artifact {
+        id: String,
+        old_path: String,
+        new_path: String,
+    },
+    Skill {
+        skill_id: String,
+        version: i64,
+        old_path: String,
+        new_path: String,
+    },
 }
 
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize, PartialEq)]
@@ -2296,6 +2337,55 @@ PRAGMA foreign_keys=ON;\
 PRAGMA temp_store=MEMORY;\
 PRAGMA cache_size=-32000;";
 
+struct ScopedBusyTimeout<'a> {
+    connection: &'a Connection,
+    previous: std::time::Duration,
+    restore_on_drop: bool,
+}
+
+impl<'a> ScopedBusyTimeout<'a> {
+    fn nonblocking(connection: &'a Connection) -> Result<Self> {
+        let timeout_ms =
+            connection.query_row("PRAGMA busy_timeout", [], |row| row.get::<_, i64>(0))?;
+        let timeout = Self {
+            connection,
+            previous: std::time::Duration::from_millis(timeout_ms.max(0) as u64),
+            restore_on_drop: true,
+        };
+        connection.busy_timeout(std::time::Duration::ZERO)?;
+        Ok(timeout)
+    }
+
+    fn restore(&mut self) -> Result<()> {
+        if self.restore_on_drop {
+            self.connection.busy_timeout(self.previous)?;
+            self.restore_on_drop = false;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for ScopedBusyTimeout<'_> {
+    fn drop(&mut self) {
+        if self.restore_on_drop {
+            if let Err(error) = self.connection.busy_timeout(self.previous) {
+                tracing::warn!("restore SQLite busy timeout after maintenance: {error}");
+            }
+        }
+    }
+}
+
+fn is_sqlite_busy_or_locked(error: &rusqlite::Error) -> bool {
+    matches!(
+        error,
+        rusqlite::Error::SqliteFailure(error, _)
+            if matches!(
+                error.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+    )
+}
+
 /// Keep the newest `retention` finished Invocations of a Tool. The old
 /// `rowid NOT IN (… ORDER BY rowid DESC LIMIT n)` form made SQLite read the
 /// Tool's whole index range on every call; finding the cutoff rowid once
@@ -2837,6 +2927,133 @@ impl Store {
         })
     }
 
+    /// Remove every Session and its owned artifacts from this stored profile.
+    pub fn delete_all_sessions(&self) -> Result<usize> {
+        let mut statement = self.conn.prepare("SELECT id FROM sessions ORDER BY id")?;
+        let ids = statement
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let mut removed = 0;
+        for id in ids {
+            crate::artifacts::remove_for_session(self, &id)?;
+            if self.delete_session(&id)? {
+                removed += 1;
+            }
+        }
+        Ok(removed)
+    }
+
+    pub(crate) fn plan_profile_path_rebases(
+        &self,
+        source_data_root: &Path,
+        destination_data_root: &Path,
+    ) -> Result<Vec<ProfilePathRebase>> {
+        match std::fs::symlink_metadata(source_data_root) {
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(error) => return Err(error).context("inspect source profile data directory"),
+            Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+                anyhow::bail!(
+                    "source profile data path is not a real directory: {source_data_root:?}"
+                )
+            }
+            Ok(_) => {}
+        }
+        let root = crate::artifact_delete::Root::open(source_data_root)
+            .context("open source profile data directory")?;
+        let destination_root = std::path::absolute(destination_data_root)?;
+        let mut rebases = Vec::new();
+        for (id, old_path, _, _) in self.list_artifacts()? {
+            let relative = match root.relative(Path::new(&old_path)) {
+                Ok(relative) if relative.starts_with("artifacts") => relative,
+                Ok(_) => continue,
+                Err(error) if crate::artifact_delete::rejection(&error).is_some() => continue,
+                Err(error) => return Err(error).context("plan profile artifact paths"),
+            };
+            let new_path = destination_root
+                .join(relative)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("transferred artifact path is not valid UTF-8"))?;
+            if new_path != old_path {
+                rebases.push(ProfilePathRebase::Artifact {
+                    id,
+                    old_path,
+                    new_path,
+                });
+            }
+        }
+        let skill_versions = self
+            .conn
+            .prepare("SELECT skill_id, version, path FROM skill_versions")?
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        for (skill_id, version, old_path) in skill_versions {
+            let relative = match root.relative(Path::new(&old_path)) {
+                Ok(relative) if relative.starts_with("skills") => relative,
+                Ok(_) => continue,
+                Err(error) if crate::artifact_delete::rejection(&error).is_some() => continue,
+                Err(error) => return Err(error).context("plan profile skill paths"),
+            };
+            let new_path = destination_root
+                .join(relative)
+                .into_os_string()
+                .into_string()
+                .map_err(|_| anyhow::anyhow!("transferred skill path is not valid UTF-8"))?;
+            if new_path != old_path {
+                rebases.push(ProfilePathRebase::Skill {
+                    skill_id,
+                    version,
+                    old_path,
+                    new_path,
+                });
+            }
+        }
+        Ok(rebases)
+    }
+
+    pub(crate) fn apply_profile_path_rebases(
+        &self,
+        rebases: &[ProfilePathRebase],
+    ) -> Result<usize> {
+        if rebases.is_empty() {
+            return Ok(0);
+        }
+        self.transaction(|store| {
+            for rebase in rebases {
+                let updated = match rebase {
+                    ProfilePathRebase::Artifact {
+                        id,
+                        old_path,
+                        new_path,
+                    } => store.conn.execute(
+                        "UPDATE artifacts SET path=?3 WHERE id=?1 AND path=?2",
+                        params![id, old_path, new_path],
+                    )?,
+                    ProfilePathRebase::Skill {
+                        skill_id,
+                        version,
+                        old_path,
+                        new_path,
+                    } => store.conn.execute(
+                        "UPDATE skill_versions SET path=?4 WHERE skill_id=?1 AND version=?2 AND path=?3",
+                        params![skill_id, version, old_path, new_path],
+                    )?,
+                };
+                anyhow::ensure!(
+                    updated == 1,
+                    "profile path record changed while profile was being transferred"
+                );
+            }
+            Ok(rebases.len())
+        })
+    }
+
     pub(crate) fn read_transaction<T>(&self, action: impl FnOnce(&Self) -> Result<T>) -> Result<T> {
         if !self.conn.is_autocommit() {
             return action(self);
@@ -3168,6 +3385,139 @@ impl Store {
             .optional()?)
     }
 
+    pub(crate) fn model_comparison_context(
+        &self,
+        session_id: &str,
+    ) -> Result<(i64, Option<(i64, String)>)> {
+        let messages = self.list_messages(session_id)?;
+        let snapshot_up_to = Self::completed_turn_boundary(&messages)?;
+        let last_standalone_user = messages
+            .iter()
+            .rev()
+            .find(|message| Self::is_standalone_user_message(message))
+            .map(|message| (message.seq, message.content.clone()));
+        Ok((snapshot_up_to, last_standalone_user))
+    }
+
+    fn is_standalone_user_message(message: &MessageInfo) -> bool {
+        Self::is_comparison_turn_start(message) && message.generated_by.is_none()
+    }
+
+    fn is_comparison_turn_start(message: &MessageInfo) -> bool {
+        message.role == "user" && !Self::is_steer_message(message)
+    }
+
+    fn is_steer_message(message: &MessageInfo) -> bool {
+        message
+            .meta
+            .as_deref()
+            .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+            .is_some_and(|meta| meta.get("steer").is_some_and(|steer| !steer.is_null()))
+    }
+
+    fn comparison_tool_call_ids(message: &MessageInfo) -> Result<Option<Vec<String>>> {
+        if message.role != "assistant"
+            || !message
+                .meta
+                .as_deref()
+                .is_some_and(|meta| meta.contains("\"tool_calls\""))
+        {
+            return Ok(None);
+        }
+        let meta: Value = serde_json::from_str(message.meta.as_deref().unwrap_or("{}"))?;
+        let Some(calls) = meta["tool_calls"]
+            .as_array()
+            .filter(|calls| !calls.is_empty())
+        else {
+            return Ok(None);
+        };
+        let ids = calls
+            .iter()
+            .map(|call| call["id"].as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .context("comparison snapshot found a tool call without an id")?;
+        Ok(Some(ids))
+    }
+
+    fn assistant_response_was_truncated(message: &MessageInfo) -> bool {
+        message.role == "assistant"
+            && message
+                .meta
+                .as_deref()
+                .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                .is_some_and(|meta| {
+                    meta["truncated"] == true
+                        || meta["stop_reason"] == "model_context_window_exceeded"
+                        || meta["stop_reason"] == "max_tokens"
+                })
+    }
+
+    fn completed_turn_boundary(messages: &[MessageInfo]) -> Result<i64> {
+        let mut safe_up_to = 0;
+        let mut turn_open = false;
+        let mut pending_tool_calls = BTreeSet::new();
+
+        for message in messages {
+            if Self::assistant_response_was_truncated(message) {
+                return Ok(safe_up_to);
+            }
+
+            if Self::is_comparison_turn_start(message) {
+                if turn_open {
+                    return Ok(safe_up_to);
+                }
+                turn_open = true;
+            }
+
+            if let Some(call_ids) = Self::comparison_tool_call_ids(message)? {
+                if !pending_tool_calls.is_empty() {
+                    return Ok(safe_up_to);
+                }
+                turn_open = true;
+                pending_tool_calls.extend(call_ids);
+                continue;
+            }
+
+            if message.role == "tool" {
+                if let Some(call_id) = message
+                    .meta
+                    .as_deref()
+                    .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                    .and_then(|meta| meta["tool_call_id"].as_str().map(str::to_owned))
+                {
+                    pending_tool_calls.remove(&call_id);
+                }
+                continue;
+            }
+
+            if message.role == "system-note" {
+                if !turn_open && pending_tool_calls.is_empty() {
+                    safe_up_to = message.seq;
+                }
+                continue;
+            }
+
+            if message.role == "assistant" {
+                let paused = message
+                    .meta
+                    .as_deref()
+                    .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                    .is_some_and(|meta| meta["stop_reason"].as_str() == Some("pause_turn"));
+                if paused {
+                    turn_open = true;
+                    continue;
+                }
+                if !pending_tool_calls.is_empty() {
+                    return Ok(safe_up_to);
+                }
+                safe_up_to = message.seq;
+                turn_open = false;
+            }
+        }
+
+        Ok(safe_up_to)
+    }
+
     /// Suggest-name prompt: the latest four nonblank user rows, in transcript
     /// order. Step through a single SQL snapshot rather than materializing
     /// unrelated messages or retaining unbounded user text.
@@ -3347,6 +3697,24 @@ impl Store {
             self.save_checkpoint(&s.id, summary, *up_to)?;
         }
         self.get_session(&s.id).map(|o| o.unwrap_or(s))
+    }
+
+    pub fn import_chats(&self, tag: &str, chats: &[ImportedChat]) -> Result<Vec<SessionInfo>> {
+        self.transaction(|store| {
+            let tags = [tag.to_owned()];
+            chats
+                .iter()
+                .map(|chat| {
+                    let session = store.create_session(Some(chat.name.clone()))?;
+                    for (role, content, meta) in &chat.messages {
+                        store.append_message_meta(&session.id, role, content, meta.clone())?;
+                    }
+                    store
+                        .set_session_tags(&session.id, &tags)?
+                        .context("imported Session vanished")
+                })
+                .collect()
+        })
     }
 
     pub(crate) fn imported_session_for_fingerprint(
@@ -3801,6 +4169,16 @@ impl Store {
                 |r| r.get::<_, String>(0),
             )
             .ok())
+    }
+
+    pub(crate) fn running_run_ids(&self) -> Result<std::collections::HashSet<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id FROM runs WHERE status='running'")?;
+        let ids = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        Ok(ids)
     }
     /// Record a built-in call: outcome and a short kind, never its input
     /// or output.
@@ -4736,6 +5114,7 @@ impl Store {
             "invocations": sum("SELECT SUM(length(input) + length(output) + length(error) + length(served_models)) FROM invocations")?,
             "tool_versions": sum("SELECT SUM(length(code) + length(input_schema) + length(output_schema)) FROM tool_versions")?,
             "run_files": sum("SELECT SUM(COALESCE(length(before),0)) FROM run_files")?,
+            "routing": self.routing_receipt_usage()?,
         }))
     }
 
@@ -4746,6 +5125,127 @@ impl Store {
             .query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
         let size: i64 = self.conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
         Ok((free * size).max(0) as u64)
+    }
+
+    pub(crate) fn maintenance_checkpoint(
+        &self,
+        truncate_when_idle: bool,
+    ) -> Result<DatabaseMaintenanceStats> {
+        self.maintenance_checkpoint_inner(truncate_when_idle, |_| Ok(()))
+    }
+
+    #[cfg(test)]
+    pub(crate) fn maintenance_checkpoint_with_hook(
+        &self,
+        truncate_when_idle: bool,
+        before_maintenance: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<DatabaseMaintenanceStats> {
+        self.maintenance_checkpoint_inner(truncate_when_idle, before_maintenance)
+    }
+
+    fn maintenance_checkpoint_inner(
+        &self,
+        truncate_when_idle: bool,
+        before_maintenance: impl FnOnce(&Connection) -> Result<()>,
+    ) -> Result<DatabaseMaintenanceStats> {
+        let mut timeout = ScopedBusyTimeout::nonblocking(&self.conn)?;
+        let maintenance_result = (|| {
+            before_maintenance(&self.conn)?;
+            let mut stats = DatabaseMaintenanceStats::default();
+            match self
+                .conn
+                .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, i64>(1)?,
+                        row.get::<_, i64>(2)?,
+                    ))
+                }) {
+                Ok((busy, _, checkpointed)) => {
+                    stats.checkpointed_pages = checkpointed.max(0);
+                    stats.maintenance_busy = busy != 0;
+                }
+                Err(error) if is_sqlite_busy_or_locked(&error) => {
+                    stats.maintenance_busy = true;
+                }
+                Err(error) => return Err(error.into()),
+            }
+
+            let mut optimize_error = None;
+            if truncate_when_idle && !stats.maintenance_busy {
+                match self.conn.execute_batch("PRAGMA optimize;") {
+                    Ok(()) => {}
+                    Err(error) if is_sqlite_busy_or_locked(&error) => {
+                        stats.maintenance_busy = true;
+                    }
+                    Err(error) => optimize_error = Some(error),
+                }
+                if !stats.maintenance_busy {
+                    stats.truncate_attempted = true;
+                    match self
+                        .conn
+                        .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+                            Ok((
+                                row.get::<_, i64>(0)?,
+                                row.get::<_, i64>(1)?,
+                                row.get::<_, i64>(2)?,
+                            ))
+                        }) {
+                        Ok((busy, _, truncated)) => {
+                            stats.truncate_busy = busy != 0;
+                            stats.maintenance_busy = busy != 0;
+                            stats.checkpointed_pages += truncated.max(0);
+                        }
+                        Err(error) if is_sqlite_busy_or_locked(&error) => {
+                            stats.truncate_busy = true;
+                            stats.maintenance_busy = true;
+                        }
+                        Err(error) => return Err(error.into()),
+                    }
+                }
+            }
+
+            match self
+                .conn
+                .query_row("PRAGMA page_size", [], |row| row.get::<_, i64>(0))
+            {
+                Ok(page_size) => stats.page_size = page_size,
+                Err(error) if is_sqlite_busy_or_locked(&error) => {
+                    stats.maintenance_busy = true;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            match self
+                .conn
+                .query_row("PRAGMA freelist_count", [], |row| row.get::<_, i64>(0))
+            {
+                Ok(freelist_pages) => stats.freelist_pages = freelist_pages,
+                Err(error) if is_sqlite_busy_or_locked(&error) => {
+                    stats.maintenance_busy = true;
+                }
+                Err(error) => return Err(error.into()),
+            }
+            if let Some(error) = optimize_error {
+                return Err(error.into());
+            }
+            Ok(stats)
+        })();
+        timeout.restore()?;
+        maintenance_result
+    }
+
+    #[cfg(test)]
+    pub(crate) fn busy_timeout_millis(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("PRAGMA busy_timeout", [], |row| row.get(0))?)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_busy_timeout_millis(&self, timeout_ms: u64) -> Result<()> {
+        self.conn
+            .busy_timeout(std::time::Duration::from_millis(timeout_ms))?;
+        Ok(())
     }
 
     pub fn vacuum(&self) -> Result<()> {
@@ -4765,6 +5265,54 @@ impl Store {
         self.conn
             .execute("VACUUM INTO ?1", params![dest.to_string_lossy()])
             .with_context(|| format!("back up database to {}", dest.display()))?;
+        Ok(())
+    }
+
+    pub(crate) fn backup_incrementally_into(
+        &self,
+        dest: &Path,
+        compact: impl FnOnce(&Path) -> Result<()>,
+    ) -> Result<()> {
+        if dest.exists() {
+            return Err(anyhow!(
+                "backup destination already exists: {}",
+                dest.display()
+            ));
+        }
+        let copied = (|| -> Result<()> {
+            {
+                let mut target = Connection::open(dest)
+                    .with_context(|| format!("open backup {}", dest.display()))?;
+                let backup = rusqlite::backup::Backup::new(&self.conn, &mut target)
+                    .context("start incremental database backup")?;
+                backup
+                    .run_to_completion(128, std::time::Duration::from_millis(10), None)
+                    .context("copy incremental database backup")?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = copied {
+            let _ = std::fs::remove_file(dest);
+            for suffix in ["-wal", "-shm", "-journal"] {
+                let sidecar = PathBuf::from(format!("{}{suffix}", dest.display()));
+                let _ = std::fs::remove_file(sidecar);
+            }
+            return Err(error);
+        }
+        if let Err(error) = compact(dest).context("compact incremental database backup") {
+            tracing::warn!(
+                "could not compact incremental database backup {}; retaining copied snapshot: {error:#}",
+                dest.display()
+            );
+        }
+        Ok(())
+    }
+
+    pub(crate) fn vacuum_database(file: &Path) -> Result<()> {
+        let conn = Connection::open(file).with_context(|| format!("open db {}", file.display()))?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        conn.execute_batch("VACUUM")
+            .with_context(|| format!("vacuum database {}", file.display()))?;
         Ok(())
     }
 
@@ -5488,6 +6036,10 @@ impl Store {
     /// result (the Run stopped mid-batch), as (call id, tool name).
     pub fn dangling_tool_calls(&self, session_id: &str) -> Result<Vec<(String, String)>> {
         let msgs = self.list_messages(session_id)?;
+        Self::dangling_tool_calls_in_messages(&msgs)
+    }
+
+    fn dangling_tool_calls_in_messages(msgs: &[MessageInfo]) -> Result<Vec<(String, String)>> {
         let Some(pos) = msgs.iter().rposition(|m| {
             m.role == "assistant"
                 && m.meta
@@ -5782,8 +6334,8 @@ impl Store {
         // Look-up and insert under one write lock: two connections (the
         // daemon and a CLI import) creating one name must serialise into
         // versions of one Tool, not race on the unique name (SPEC §16).
-        if !self.conn.is_autocommit() {
-            return self.create_tool_version_locked(
+        let create = |store: &Self| {
+            store.create_tool_version_locked(
                 name,
                 description,
                 input_schema,
@@ -5793,27 +6345,14 @@ impl Store {
                 memory_mb,
                 author,
                 policy,
-            );
+            )
+        };
+        if self.conn.is_autocommit() {
+            // The guard rolls back even if SQLite rejects COMMIT.
+            self.transaction(create)
+        } else {
+            create(self)
         }
-        self.conn.execute_batch("BEGIN IMMEDIATE")?;
-        let out = self.create_tool_version_locked(
-            name,
-            description,
-            input_schema,
-            output_schema,
-            code,
-            caps,
-            memory_mb,
-            author,
-            policy,
-        );
-        match &out {
-            Ok(_) => self.conn.execute_batch("COMMIT")?,
-            Err(_) => {
-                let _ = self.conn.execute_batch("ROLLBACK");
-            }
-        }
-        out
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -5904,6 +6443,21 @@ impl Store {
         ))
     }
 
+    pub(crate) fn tool_info_by_name(&self, name: &str) -> Result<Option<ToolInfo>> {
+        let id: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT id FROM tools WHERE name_lower=?1",
+                params![name.to_lowercase()],
+                |r| r.get(0),
+            )
+            .optional()?;
+        match id {
+            Some(id) => self.tool_info(&id),
+            None => Ok(None),
+        }
+    }
+
     pub fn get_tool_by_name(&self, name: &str) -> Result<Option<(ToolInfo, ToolVersionInfo)>> {
         let id: Option<String> = self
             .conn
@@ -5938,7 +6492,10 @@ impl Store {
                     code: r.get(7)?,
                 })
             },
-        )?;
+        ).optional()?;
+        let Some(v) = v else {
+            return Ok(None);
+        };
         Ok(Some((info, v)))
     }
 
@@ -6387,25 +6944,87 @@ impl Store {
             if let Some(p) = p.as_ref().filter(|p| p.kind == "memory") {
                 match status {
                     "applied" => {
-                        let (m, created) =
-                            st.add_memory(&p.content, "global", "optimiser", None)?;
-                        if !created && !m.enabled {
+                        crate::memory::validate_len(
+                            &p.content,
+                            crate::memory::MAX_OPTIMISER_CHARS,
+                        )?;
+                        let dedup_key = crate::memory::dedup_key(&p.content);
+                        let notes = {
+                            let mut stmt = st
+                                .conn
+                                .prepare("SELECT text,enabled FROM memories WHERE scope='global'")?;
+                            let rows = stmt.query_map([], |row| {
+                                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+                            })?;
+                            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                        };
+                        let matches_disabled = notes
+                            .iter()
+                            .any(|(text, enabled)| {
+                                !enabled && crate::memory::dedup_key(text) == dedup_key
+                            });
+                        if matches_disabled {
                             anyhow::bail!(
                                 "memory proposal matches an existing disabled note; enable or edit that note before applying the proposal"
                             );
                         }
-                        if created {
-                            st.ex(
-                                "UPDATE memories SET proposal_id=?2 WHERE id=?1",
-                                params![m.id, p.id],
-                            )?;
+                        let exists = notes
+                            .iter()
+                            .any(|(text, _)| crate::memory::dedup_key(text) == dedup_key);
+                        if !exists {
+                            let (m, created) =
+                                st.add_memory(&p.content, "global", "optimiser", None)?;
+                            if created {
+                                st.ex(
+                                    "UPDATE memories SET proposal_id=?2 WHERE id=?1",
+                                    params![m.id, p.id],
+                                )?;
+                            }
                         }
                     }
                     "rolled_back" => {
-                        st.conn.execute(
-                            "DELETE FROM memories WHERE proposal_id=?1",
-                            params![p.id],
-                        )?;
+                        let dedup_key = crate::memory::dedup_key(&p.content);
+                        let applied_keys = {
+                            let mut stmt = st.conn.prepare(
+                                "SELECT content FROM prompt_proposals WHERE kind='memory' AND status='applied'",
+                            )?;
+                            let contents = stmt
+                                .query_map([], |row| row.get::<_, String>(0))?
+                                .collect::<rusqlite::Result<Vec<_>>>()?;
+                            contents
+                                .iter()
+                                .map(|content| crate::memory::dedup_key(content))
+                                .collect::<Vec<_>>()
+                        };
+                        let proposal_memories = {
+                            let mut stmt = st.conn.prepare(
+                                "SELECT m.id,m.text,p.content FROM memories m
+                                 JOIN prompt_proposals p ON p.id=m.proposal_id
+                                 WHERE m.scope='global' AND m.author='optimiser'
+                                   AND m.proposal_id IS NOT NULL",
+                            )?;
+                            let rows = stmt.query_map([], |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, String>(1)?,
+                                    row.get::<_, String>(2)?,
+                                ))
+                            })?;
+                            rows.collect::<rusqlite::Result<Vec<_>>>()?
+                        };
+                        for (memory_id, text, owner_content) in proposal_memories {
+                            let memory_key = crate::memory::dedup_key(&text);
+                            if memory_key != dedup_key
+                                || memory_key != crate::memory::dedup_key(&owner_content)
+                                || applied_keys.iter().any(|key| key == &memory_key)
+                            {
+                                continue;
+                            }
+                            st.ex(
+                                "DELETE FROM memories WHERE id=?1 AND scope='global' AND author='optimiser' AND proposal_id IS NOT NULL",
+                                params![memory_id],
+                            )?;
+                        }
                     }
                     _ => {}
                 }
@@ -7444,9 +8063,11 @@ impl Store {
     /// Store a grant for the Tool's current version: it holds only while
     /// that code runs (#704).
     pub fn set_approval(&self, tool_id: &str, caps: &Capabilities, memory_mb: u32) -> Result<()> {
-        let hash = self
-            .get_tool_current(tool_id)?
-            .map(|(_, v)| crate::daemon::code_hash(&v));
+        let current = self.get_tool_current(tool_id)?;
+        if current.is_none() && self.tool_info(tool_id)?.is_some() {
+            return Err(anyhow!("Tool '{tool_id}' has no current version"));
+        }
+        let hash = current.map(|(_, v)| crate::daemon::code_hash(&v));
         self.ex(
             "INSERT INTO approvals(tool_id,capabilities,memory_mb,approved_at,code_hash) VALUES(?1,?2,?3,?4,?5) ON CONFLICT(tool_id) DO UPDATE SET capabilities=excluded.capabilities, memory_mb=excluded.memory_mb, approved_at=excluded.approved_at, code_hash=excluded.code_hash",
             params![tool_id, serde_json::to_string(&caps.to_specs())?, memory_mb, now(), hash],
@@ -7561,6 +8182,8 @@ impl Store {
             source: r.get("source")?,
             author: r.get("author")?,
             has_scripts: r.get::<_, i64>("has_scripts")? != 0,
+            script_flags: Vec::new(),
+            script_classification_error: None,
             retired: r.get::<_, i64>("retired")? != 0,
             loads: r.get("loads")?,
             runs: r.get("runs")?,
@@ -7794,6 +8417,32 @@ impl Store {
         })
     }
 
+    /// Older databases can contain spelling variants of the same project scope.
+    fn duplicate_memory(
+        &self,
+        scope: &str,
+        key: &str,
+        exclude: Option<&str>,
+    ) -> Result<Option<String>> {
+        let exact = self.conn.query_row(
+            "SELECT id FROM memories WHERE scope=?1 AND dedup_key=?2 AND (?3 IS NULL OR id<>?3)",
+            params![scope, key, exclude],
+            |row| row.get(0),
+        ).optional()?;
+        if exact.is_some() || scope == "global" {
+            return Ok(exact);
+        }
+        let mut stmt = self.ps("SELECT id,scope FROM memories WHERE dedup_key=?1 AND (?2 IS NULL OR id<>?2) ORDER BY rowid")?;
+        let mut rows = stmt.query(params![key, exclude])?;
+        while let Some(row) = rows.next()? {
+            let stored: String = row.get(1)?;
+            if crate::memory::normalize_scope(&stored).as_deref().ok() == Some(scope) {
+                return Ok(Some(row.get(0)?));
+            }
+        }
+        Ok(None)
+    }
+
     /// Save a memory note; a duplicate (same scope, same text ignoring
     /// case and spacing) refreshes the existing note instead. Returns the
     /// note and whether it is new.
@@ -7804,27 +8453,20 @@ impl Store {
         author: &str,
         session_id: Option<&str>,
     ) -> Result<(formless_protocol::MemoryInfo, bool)> {
-        if author == "optimiser" {
-            crate::memory::validate_len(text, crate::memory::MAX_OPTIMISER_CHARS)?;
-            crate::memory::validate_scope(scope)?;
+        let max = if author == "optimiser" {
+            crate::memory::MAX_OPTIMISER_CHARS
         } else {
-            crate::memory::validate(text, scope)?;
-        }
+            crate::memory::MAX_CHARS
+        };
+        crate::memory::validate_len(text, max)?;
+        let scope = crate::memory::normalize_scope(scope)?;
         let key = crate::memory::dedup_key(text);
         let t = now();
         self.transaction(|st| {
-            let existing: Option<String> = st
-                .conn
-                .query_row(
-                    "SELECT id FROM memories WHERE scope=?1 AND dedup_key=?2",
-                    params![scope, key],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if let Some(id) = existing {
+            if let Some(id) = st.duplicate_memory(&scope, &key, None)? {
                 st.ex(
-                    "UPDATE memories SET updated_at=?2 WHERE id=?1",
-                    params![id, t],
+                    "UPDATE memories SET scope=?3,updated_at=?2 WHERE id=?1",
+                    params![id, t, scope],
                 )?;
                 return Ok((st.get_memory(&id)?.context("memory vanished")?, false));
             }
@@ -7855,9 +8497,14 @@ impl Store {
         let mut stmt = self
             .conn
             .prepare("SELECT * FROM memories ORDER BY scope, created_at, rowid")?;
-        let rows = stmt
+        let mut rows: Vec<formless_protocol::MemoryInfo> = stmt
             .query_map([], Self::row_memory)?
             .collect::<rusqlite::Result<_>>()?;
+        for memory in &mut rows {
+            if let Ok(scope) = crate::memory::normalize_scope(&memory.scope) {
+                memory.scope = scope;
+            }
+        }
         Ok(rows)
     }
 
@@ -7876,44 +8523,42 @@ impl Store {
         let text_was_provided = text.is_some();
         let text = text.unwrap_or(&cur.text);
         let scope = scope.unwrap_or(&cur.scope);
-        if revalidate_text_and_scope {
+        let scope = if revalidate_text_and_scope {
             let max_chars = if cur.author == "optimiser" {
                 crate::memory::MAX_OPTIMISER_CHARS
             } else {
                 crate::memory::MAX_CHARS
             };
             crate::memory::validate_len(text, max_chars)?;
-            crate::memory::validate_scope(scope)?;
-        }
+            crate::memory::normalize_scope(scope)?
+        } else {
+            scope.to_owned()
+        };
         let dedup_key = crate::memory::dedup_key(text);
         let stored_text = if text_was_provided {
             crate::memory::clean(text)
         } else {
             cur.text.clone()
         };
+        let detach_proposal = stored_text != cur.text
+            || scope != cur.scope
+            || enabled.unwrap_or(cur.enabled) != cur.enabled;
         self.transaction(|st| {
-            let duplicate: Option<String> = st
-                .conn
-                .query_row(
-                    "SELECT id FROM memories WHERE scope=?1 AND dedup_key=?2 AND id<>?3",
-                    params![scope, dedup_key, id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            if duplicate.is_some() {
+            if revalidate_text_and_scope && st.duplicate_memory(&scope, &dedup_key, Some(id))?.is_some() {
                 anyhow::bail!(
                     "memory duplicate: another note already has this text in the selected scope; edit that note instead"
                 );
             }
             st.ex(
-                "UPDATE memories SET text=?2, dedup_key=?3, scope=?4, enabled=?5, updated_at=?6 WHERE id=?1",
+                "UPDATE memories SET text=?2, dedup_key=?3, scope=?4, enabled=?5, updated_at=?6, proposal_id=CASE WHEN ?7 THEN NULL ELSE proposal_id END WHERE id=?1",
                 params![
                     id,
                     stored_text,
                     dedup_key,
                     scope,
                     enabled.unwrap_or(cur.enabled),
-                    now()
+                    now(),
+                    detach_proposal
                 ],
             )?;
             st.get_memory(id)
@@ -7976,6 +8621,14 @@ impl Store {
         self.ex(
             "INSERT OR REPLACE INTO mcp_server_grants(server, approved_at) VALUES(?1, ?2)",
             params![server, now()],
+        )?;
+        Ok(())
+    }
+
+    pub fn revoke_mcp_server(&self, server: &str) -> Result<()> {
+        self.ex(
+            "DELETE FROM mcp_server_grants WHERE server=?1",
+            params![server],
         )?;
         Ok(())
     }
@@ -8513,13 +9166,52 @@ impl Store {
         Ok(id)
     }
 
+    pub(crate) fn canvas_artifacts(&self, session_id: &str) -> Result<Vec<CanvasArtifactRecord>> {
+        let mut stmt = self.ps("SELECT id,path,preview,bytes,created_at FROM artifacts
+             WHERE session_id=?1 AND preview LIKE 'canvas:v1:%'
+             ORDER BY created_at,rowid")?;
+        let mut rows = stmt
+            .query_map([session_id], |row| {
+                Ok(CanvasArtifactRecord {
+                    id: row.get(0)?,
+                    path: row.get(1)?,
+                    preview: row.get(2)?,
+                    bytes: row.get(3)?,
+                    created_at: row.get(4)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        rows.retain(|artifact| {
+            let path = std::path::Path::new(&artifact.path);
+            if self
+                .artifact_root
+                .as_deref()
+                .is_some_and(|root| path.parent() != Some(root))
+            {
+                return false;
+            }
+            let Some(filename) = path.file_name().and_then(|name| name.to_str()) else {
+                return false;
+            };
+            let Some(stem) = filename.strip_prefix("canvas-") else {
+                return false;
+            };
+            let Some((id, extension)) = stem.rsplit_once('.') else {
+                return false;
+            };
+            uuid::Uuid::parse_str(id).is_ok()
+                && matches!(extension, "md" | "html" | "mmd" | "csv" | "txt")
+        });
+        Ok(rows)
+    }
+
     // --- Optimiser state (SPEC §8) ---
 
     /// Success rate over the last `window` executed invocations
     /// (success+failure only). Returns (sample, rate).
     pub fn windowed_success(&self, tool_id: &str, window: usize) -> Result<(i64, Option<f64>)> {
         let (sample, succ): (i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(status='success'),0) FROM (SELECT status FROM invocations WHERE tool_id=?1 AND status IN ('success','failure') ORDER BY rowid DESC LIMIT ?2)",
+            "SELECT COUNT(*), COALESCE(SUM(status='success'),0) FROM (SELECT status FROM invocations WHERE tool_id=?1 AND version=(SELECT current_version FROM tools WHERE id=?1) AND status IN ('success','failure') ORDER BY created_at DESC,rowid DESC LIMIT ?2)",
             params![tool_id, window as i64],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -8537,9 +9229,9 @@ impl Store {
         let mut stmt = self.ps("SELECT tool_id,COUNT(*),COALESCE(SUM(status='success'),0)
              FROM (
                  SELECT i.tool_id,i.status,
-                        ROW_NUMBER() OVER (PARTITION BY i.tool_id ORDER BY i.rowid DESC) AS position
+                        ROW_NUMBER() OVER (PARTITION BY i.tool_id ORDER BY i.created_at DESC,i.rowid DESC) AS position
                  FROM invocations i JOIN tools t ON t.id=i.tool_id
-                 WHERE i.status IN ('success','failure') AND t.retired=0 AND t.needs_attention=0
+                 WHERE i.version=t.current_version AND i.status IN ('success','failure') AND t.retired=0 AND t.needs_attention=0
              )
              WHERE position<=?1
              GROUP BY tool_id")?;
@@ -8555,8 +9247,32 @@ impl Store {
 
     /// Bounded recent terminal inputs, selected without balancing outcomes.
     pub fn replay_set(&self, tool_id: &str) -> Result<Vec<ReplayItem>> {
+        let version: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT current_version FROM tools WHERE id=?1",
+                [tool_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match version {
+            Some(version) => self.replay_set_for_version(
+                tool_id,
+                version,
+                crate::config::OptimiserCfg::default().replay_pool_limit,
+            ),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub(crate) fn replay_set_for_version(
+        &self,
+        tool_id: &str,
+        version: i64,
+        limit: usize,
+    ) -> Result<Vec<ReplayItem>> {
         Ok(self
-            .replay_pool(tool_id, 200)?
+            .replay_pool(tool_id, version, limit)?
             .0
             .into_iter()
             .map(|group| {
@@ -9751,9 +10467,21 @@ pub fn provider_message(m: &MessageInfo) -> Value {
                     ));
                     continue;
                 }
+                let mime = a["mime"].as_str().unwrap_or("application/octet-stream");
+                let warning = a["warning"]
+                    .as_str()
+                    .map(str::to_string)
+                    .or_else(|| {
+                        crate::daemon::attachment_read_warning_for(
+                            a["name"].as_str().unwrap_or_default(),
+                            mime,
+                        )
+                        .map(str::to_string)
+                    })
+                    .map(|warning| format!(" {warning}"))
+                    .unwrap_or_default();
                 content.push_str(&format!(
-                    "\n[attached: {name} ({}, {} bytes), artifact {}; read it with read_artifact]",
-                    a["mime"].as_str().unwrap_or("application/octet-stream"),
+                    "\n[attached: {name} ({mime}, {} bytes), artifact {}; read it with read_artifact.{warning}]",
                     a["bytes"],
                     a["id"].as_str().unwrap_or_default()
                 ));
@@ -11629,6 +12357,9 @@ mod thinking_metadata_tests;
 #[cfg(test)]
 #[path = "applied_proposal_read_tests.rs"]
 mod applied_proposal_read_tests;
+#[cfg(test)]
+#[path = "proposal_memory_tests.rs"]
+mod proposal_memory_tests;
 
 #[cfg(test)]
 #[path = "pending_attachment_inventory_storage_tests.rs"]

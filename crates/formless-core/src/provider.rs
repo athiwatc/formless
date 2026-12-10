@@ -7,7 +7,7 @@ use futures_util::StreamExt;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio_util::sync::CancellationToken;
 
 use crate::config::ProviderCfg;
@@ -105,6 +105,53 @@ excerpt. Use these sections, leaving out any that would be empty:\n\
 ## Facts — identifiers, values, commands, errors and results worth keeping verbatim.\n\
 ## Open — what is unfinished, pending or was asked and not yet answered.\n\
 Keep it under about 600 words. Output only the summary.";
+
+pub(crate) fn summarize_prompt(max_output_tokens: Option<u64>) -> String {
+    match max_output_tokens {
+        Some(limit) => format!(
+            "{SUMMARIZE_PROMPT}\nKeep the summary under {limit} output tokens, preserving the important details without reaching the limit."
+        ),
+        None => SUMMARIZE_PROMPT.to_string(),
+    }
+}
+
+fn summary_output_limit_parameter(cfg: &ProviderCfg, model: &str) -> &'static str {
+    if cfg.anthropic() {
+        "max_tokens"
+    } else if cfg.responses() {
+        "max_output_tokens"
+    } else {
+        let resolved = cfg.resolve_alias(model).to_ascii_lowercase();
+        let family = resolved.rsplit('/').next().unwrap_or(&resolved);
+        if ["gpt-5", "o1", "o3", "o4"]
+            .iter()
+            .any(|prefix| model_family(family, prefix))
+        {
+            "max_completion_tokens"
+        } else {
+            "max_tokens"
+        }
+    }
+}
+
+fn cap_summary_extra_body(cfg: &mut ProviderCfg, model: &str, limit: u64) {
+    let parameter = summary_output_limit_parameter(cfg, model);
+    if parameter == "max_completion_tokens" {
+        cfg.extra_body.remove("max_tokens");
+    }
+    let fields: &[&str] = if cfg.responses() {
+        &["max_output_tokens"]
+    } else if cfg.anthropic() || parameter == "max_completion_tokens" {
+        &[parameter]
+    } else {
+        &["max_tokens", "max_completion_tokens"]
+    };
+    for field in fields {
+        if let Some(value) = cfg.extra_body.get_mut(*field) {
+            *value = json!(value.as_u64().unwrap_or(limit).min(limit));
+        }
+    }
+}
 
 fn url(base: &str, path: &str) -> String {
     format!("{}/{path}", base.trim_end_matches('/'))
@@ -342,6 +389,7 @@ pub struct CompletionResult {
     pub usage: Option<Usage>,
     pub output_limited: bool,
     pub model_used: String,
+    pub accounting_model: String,
     pub used_fallback: bool,
 }
 
@@ -905,14 +953,26 @@ impl ChatTerminal {
     }
 }
 
+fn response_served_model(value: &Value) -> Option<&str> {
+    value
+        .get("model")
+        .and_then(Value::as_str)
+        .filter(|model| !model.trim().is_empty())
+}
+
 async fn completed_json(
     resp: reqwest::Response,
-    permit: BreakerPermit,
+    mut permit: BreakerPermit,
     context: &'static str,
 ) -> Result<Value> {
     match resp.json::<Value>().await {
         Ok(value) => {
             permit.success();
+            if let (Some(model), Some(accounting)) =
+                (response_served_model(&value), permit.accounting.as_mut())
+            {
+                accounting.model = model.to_string();
+            }
             if value.get("error").is_none_or(Value::is_null) && value["status"] != "failed" {
                 if let Some(routing) = permit.accounting.as_ref().and_then(|a| a.routing.as_ref()) {
                     routing.returned();
@@ -933,13 +993,18 @@ async fn completed_json(
     }
 }
 
-/// A provider request is about to be retried after `wait`.
+/// A provider attempt failed and will be retried after `wait`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct RetryNotice {
     /// Short reason: "rate limited", "server error 503", "connection
     /// failed", "stream dropped".
     pub reason: String,
+    /// Model whose failed attempt triggered the wait. Failover may select a
+    /// different model for the next logical request.
+    pub model: String,
     pub wait: Duration,
+    /// Absolute retry deadline in Unix milliseconds.
+    pub retry_at_ms: u64,
     /// 1-based number of the retry about to be made.
     pub attempt: usize,
     pub max_attempts: usize,
@@ -1934,7 +1999,10 @@ impl Provider {
         });
         scoped
     }
-    fn completion_messages(messages: &[Value], options: &CompletionOptions) -> Vec<Value> {
+    pub(crate) fn completion_messages(
+        messages: &[Value],
+        options: &CompletionOptions,
+    ) -> Vec<Value> {
         if let Some(schema) = options.output_schema() {
             let mut messages = messages.to_vec();
             // Fixed harness instruction has authority; arbitrary schema strings
@@ -2081,6 +2149,22 @@ impl Provider {
         scoped
     }
 
+    pub(crate) fn without_fallback_models(&self) -> Self {
+        let mut scoped = self.clone();
+        scoped.cfg.fallback_models.clear();
+        scoped
+    }
+
+    pub(crate) fn without_fallback_model(&self, model: &str) -> Self {
+        let excluded = self.cfg.resolve_alias(model);
+        let mut scoped = self.clone();
+        scoped
+            .cfg
+            .fallback_models
+            .retain(|fallback| self.cfg.resolve_alias(fallback) != excluded);
+        scoped
+    }
+
     /// Name this provider as it is configured.
     pub fn with_name(mut self, name: &str) -> Self {
         self.name = name.to_string();
@@ -2198,12 +2282,25 @@ impl Provider {
     }
 
     /// Tell the hook, then wait before retry `attempt` (0-based).
-    async fn retry_wait(&self, attempt: usize, server_wait: Option<Duration>, reason: String) {
+    async fn retry_wait(
+        &self,
+        attempt: usize,
+        model: &str,
+        server_wait: Option<Duration>,
+        reason: String,
+    ) {
         let wait = self.backoff(attempt, server_wait);
         if let Some(hook) = &self.on_retry {
+            let retry_at_ms = SystemTime::now()
+                .checked_add(wait)
+                .and_then(|deadline| deadline.duration_since(UNIX_EPOCH).ok())
+                .map(|duration| duration.as_millis().min(u64::MAX as u128) as u64)
+                .unwrap_or(u64::MAX);
             hook(RetryNotice {
                 reason,
+                model: model.to_string(),
                 wait,
+                retry_at_ms,
                 attempt: attempt + 1,
                 max_attempts: self.cfg.max_retries,
             });
@@ -2466,6 +2563,14 @@ impl Provider {
     pub async fn list_model_prices(&self) -> Result<HashMap<String, crate::config::ModelPrice>> {
         let body = self.models_body().await?;
         Ok(parse_model_prices(&body, &chrono::Utc::now().to_rfc3339()))
+    }
+
+    pub async fn list_models_with_prices(
+        &self,
+    ) -> Result<(Vec<String>, HashMap<String, crate::config::ModelPrice>)> {
+        let body = self.models_body().await?;
+        let prices = parse_model_prices(&body, &chrono::Utc::now().to_rfc3339());
+        Ok((parse_models(&body), prices))
     }
 
     pub async fn list_models_with_windows(&self) -> Result<(Vec<String>, HashMap<String, u32>)> {
@@ -2806,9 +2911,23 @@ impl Provider {
         model: &str,
         effort: Option<&str>,
     ) -> Result<(CompletionResult, Option<StructuredOutputError>)> {
+        self.complete_with_usage_inner_with_output_limit(messages, model, effort, None)
+            .await
+    }
+
+    async fn complete_with_usage_inner_with_output_limit(
+        &self,
+        messages: &[Value],
+        model: &str,
+        effort: Option<&str>,
+        max_output_tokens: Option<u64>,
+    ) -> Result<(CompletionResult, Option<StructuredOutputError>)> {
         let dispatch = self.native_dispatch(messages, model);
         let (v, served, used_fallback, unknown_cost) = if self.cfg.anthropic() {
             let mut body = crate::anthropic::body(model, messages, &[], false, effort, false);
+            if let Some(limit) = max_output_tokens {
+                body["max_tokens"] = json!(limit);
+            }
             let (resp, _, served, used_fallback, permit) =
                 dispatch.post_provider(&mut body, None, true).await?;
             let unknown = permit.accounting.as_ref().is_some_and(|a| a.unknown_cost);
@@ -2824,8 +2943,12 @@ impl Provider {
             } else {
                 json!({"model": model, "messages": messages, "stream": false})
             };
+            if let Some(limit) = max_output_tokens {
+                body[summary_output_limit_parameter(&self.cfg, model)] = json!(limit);
+            }
             dispatch.post_chat_served(&mut body, effort).await?
         };
+        let accounting_model = response_served_model(&v).unwrap_or(&served).to_string();
         self.observe_probe_model(&v);
         let mut usage = Usage::parse(&v["usage"]);
         if let Some(usage) = &mut usage {
@@ -2886,6 +3009,7 @@ impl Provider {
                 usage,
                 output_limited,
                 model_used: served,
+                accounting_model,
                 used_fallback,
             },
             terminal,
@@ -3282,7 +3406,7 @@ impl Provider {
                     break 'attempts;
                 }
                 if attempt < self.cfg.max_retries {
-                    self.retry_wait(attempt, server_wait, reason).await;
+                    self.retry_wait(attempt, model, server_wait, reason).await;
                 }
                 attempt += 1;
             }
@@ -3543,7 +3667,7 @@ impl Provider {
                                 }
                                 tokio::select! {
                                     _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                                    _ = self.retry_wait(attempt, None, "stream dropped".into()) => {}
+                                    _ = self.retry_wait(attempt, &model_used, None, "stream dropped".into()) => {}
                                 }
                                 attempt += 1;
                                 continue 'request;
@@ -3632,7 +3756,7 @@ impl Provider {
                                         if retryable && nothing_streamed && attempt < self.cfg.max_retries {
                                             tokio::select! {
                                                 _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                                                _ = self.retry_wait(attempt, None, "provider error".into()) => {}
+                                                _ = self.retry_wait(attempt, &model_used, None, "provider error".into()) => {}
                                             }
                                             attempt += 1;
                                             continue 'request;
@@ -4014,7 +4138,7 @@ impl Provider {
                     }
                     tokio::select! {
                         _ = cancel.cancelled() => return Err(anyhow!("interrupted")),
-                        _ = self.retry_wait(attempt, None, reason.to_string()) => {}
+                        _ = self.retry_wait(attempt, &model_used, None, reason.to_string()) => {}
                     }
                     attempt += 1;
                     continue;
@@ -4201,6 +4325,37 @@ impl Provider {
             bail!("the model returned an empty summary; nothing was compacted");
         }
         Ok(summary)
+    }
+
+    pub(crate) async fn summarize_with_output_limit(
+        &self,
+        text: &str,
+        model: &str,
+        max_output_tokens: u64,
+    ) -> Result<String> {
+        let messages = [
+            json!({"role": "system", "content": summarize_prompt(Some(max_output_tokens))}),
+            json!({"role": "user", "content": crate::provenance::frame("conversation_history", &[], text)}),
+        ];
+        let options = CompletionOptions::default();
+        let messages = Self::completion_messages(&messages, &options);
+        let mut dispatch = self.completion_dispatch(&options);
+        cap_summary_extra_body(&mut dispatch.cfg, model, max_output_tokens);
+        let (result, _) = dispatch
+            .complete_with_usage_inner_with_output_limit(
+                &messages,
+                model,
+                None,
+                Some(max_output_tokens),
+            )
+            .await?;
+        if result.output_limited {
+            bail!("the summary was cut off at the output limit; nothing was compacted");
+        }
+        if result.text.trim().is_empty() {
+            bail!("the model returned an empty summary; nothing was compacted");
+        }
+        Ok(result.text)
     }
 }
 
@@ -5677,6 +5832,14 @@ pub fn list_models_blocking(cfg: &ProviderCfg, api_key: &str) -> Result<Vec<Stri
     rt.block_on(Provider::new(cfg.clone(), api_key.to_string())?.list_models())
 }
 
+pub fn list_models_with_prices_blocking(
+    cfg: &ProviderCfg,
+    api_key: &str,
+) -> Result<(Vec<String>, HashMap<String, crate::config::ModelPrice>)> {
+    let rt = tokio::runtime::Runtime::new()?;
+    rt.block_on(Provider::new(cfg.clone(), api_key.to_string())?.list_models_with_prices())
+}
+
 /// Whether the endpoint serves repeated prompt prefixes from a cache: the
 /// same long prompt is sent twice and the second answer's reported cached
 /// tokens are returned (None when it reports no usage at all).
@@ -6791,6 +6954,129 @@ mod tests {
         )
         .unwrap();
         (provider, seen, server)
+    }
+
+    async fn summary_provider(
+        api_style: &'static str,
+        model: &str,
+        extra_body: std::collections::BTreeMap<String, Value>,
+    ) -> (
+        Provider,
+        Arc<std::sync::Mutex<Vec<Value>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let seen: Arc<std::sync::Mutex<Vec<Value>>> = Arc::default();
+        let (path, response) = match api_style {
+            "anthropic" => (
+                "/messages",
+                json!({"content":[{"type":"text","text":"summary"}],"stop_reason":"end_turn","usage":{"input_tokens":4,"output_tokens":2}}),
+            ),
+            "responses" => (
+                "/responses",
+                json!({"status":"completed","output":[{"type":"message","content":[{"type":"output_text","text":"summary"}]}],"usage":{"input_tokens":4,"output_tokens":2}}),
+            ),
+            _ => (
+                "/chat/completions",
+                json!({"choices":[{"message":{"content":"summary"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2}}),
+            ),
+        };
+        let app = axum::Router::new().route(
+            path,
+            axum::routing::post({
+                let seen = seen.clone();
+                move |axum::Json(body): axum::Json<Value>| {
+                    let seen = seen.clone();
+                    let response = response.clone();
+                    async move {
+                        seen.lock().unwrap().push(body);
+                        axum::Json(response)
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, app).await.unwrap();
+        });
+        let provider = Provider::new(
+            ProviderCfg {
+                base_url: format!("http://{address}"),
+                model: model.to_string(),
+                api_style: api_style.into(),
+                extra_body,
+                max_retries: 0,
+                ..Default::default()
+            },
+            "test-key".into(),
+        )
+        .unwrap();
+        (provider, seen, server)
+    }
+
+    #[tokio::test]
+    async fn chat_summaries_use_max_completion_tokens_for_gpt5() {
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        let (provider, seen, server) =
+            summary_provider("chat", "gpt-5", std::collections::BTreeMap::new()).await;
+
+        provider
+            .summarize_with_output_limit("history", "gpt-5", 32)
+            .await
+            .unwrap();
+
+        let requests = seen.lock().unwrap();
+        assert_eq!(requests[0]["max_completion_tokens"], 32);
+        assert!(requests[0].get("max_tokens").is_none());
+        drop(requests);
+        server.abort();
+
+        let cfg = ProviderCfg::default();
+        for model in ["o1", "o1-mini", "o3", "o4"] {
+            assert_eq!(
+                summary_output_limit_parameter(&cfg, model),
+                "max_completion_tokens"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn summary_output_limits_cap_extra_body_without_changing_normal_requests() {
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        for (api_style, model, field) in [
+            ("chat", "gpt-5", "max_completion_tokens"),
+            ("responses", "gpt-5", "max_output_tokens"),
+            ("anthropic", "claude-3-7-sonnet", "max_tokens"),
+        ] {
+            let mut extra_body = std::collections::BTreeMap::new();
+            extra_body.insert(field.into(), json!(4096));
+            if api_style == "chat" {
+                extra_body.insert("max_tokens".into(), json!(4096));
+            }
+            let (provider, seen, server) = summary_provider(api_style, model, extra_body).await;
+
+            provider
+                .summarize_with_output_limit("history", model, 32)
+                .await
+                .unwrap();
+            provider
+                .complete_full(&[json!({"role":"user","content":"ordinary"})], model, None)
+                .await
+                .unwrap();
+
+            let requests = seen.lock().unwrap();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(requests[0][field], 32, "{api_style} summary cap");
+            assert_eq!(requests[1][field], 4096, "{api_style} normal request");
+            if api_style == "chat" {
+                assert!(requests[0].get("max_tokens").is_none());
+                assert_eq!(requests[1]["max_tokens"], 4096);
+            }
+            drop(requests);
+            server.abort();
+        }
     }
 
     #[tokio::test]
