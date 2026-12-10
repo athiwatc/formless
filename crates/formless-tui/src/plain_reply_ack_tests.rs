@@ -66,10 +66,12 @@ fn close_events_before_ack_keep_the_next_prompt_and_do_not_discard_confirmation(
         Prompt::Approval {
             id: "submitted".into(),
             promotion: false,
+            path_options: vec![],
         },
         Prompt::Approval {
             id: "next".into(),
             promotion: false,
+            path_options: vec![],
         },
     ]);
     let mut replies = ReplyAcks::default();
@@ -130,14 +132,17 @@ fn cancellation_close_retires_only_matching_approval_without_a_denial() {
         Prompt::Approval {
             id: "cancelled".into(),
             promotion: false,
+            path_options: vec![],
         },
         Prompt::Approval {
             id: "next".into(),
             promotion: false,
+            path_options: vec![],
         },
         Prompt::Approval {
             id: "cancelled".into(),
             promotion: true,
+            path_options: vec![],
         },
     ]);
     let event = Event::ApprovalClosed {

@@ -769,11 +769,11 @@ fn shipped_plain_chat_persists_only_the_offered_folder_grant() {
         .create_session(Some("Plain approval fixture".into()))
         .unwrap()
         .id;
-    let spec = format!("fs:read:{}", file.display());
+    let spec = format!("fs:write:{}", file.display());
     let (tool, _) = store
         .create_tool_version(
             "plain_scope",
-            "Read fixture",
+            "Write fixture",
             "{}",
             "{}",
             "function run(){return {};}",
@@ -810,6 +810,8 @@ fn shipped_plain_chat_persists_only_the_offered_folder_grant() {
         }
     };
     wait_for("Formless, chat.");
+    writeln!(input, "/security").unwrap();
+    wait_for("Approvals:");
     let (client, events) = DaemonClient::connect(&f.paths).unwrap();
     let request = client.send(Request::RunTool {
         id: tool.id.clone(),
@@ -820,12 +822,16 @@ fn shipped_plain_chat_persists_only_the_offered_folder_grant() {
     writeln!(input, "y folder").unwrap();
     let deadline = Instant::now() + Duration::from_secs(20);
     loop {
-        if let formless_protocol::ServerMessage::Response { id, error, .. } = events
+        if let formless_protocol::ServerMessage::Response {
+            id, error, result, ..
+        } = events
             .recv_timeout(deadline.saturating_duration_since(Instant::now()))
             .unwrap()
         {
             if id == request {
                 assert!(error.is_none(), "{error:?}");
+                let result = result.expect("direct tool response");
+                assert_eq!(result["ok"], true, "{result}");
                 break;
             }
         }
@@ -835,7 +841,7 @@ fn shipped_plain_chat_persists_only_the_offered_folder_grant() {
     assert_eq!(
         granted.to_specs(),
         [format!(
-            "fs:read:{}",
+            "fs:write:{}",
             folder.canonicalize().unwrap().display()
         )]
     );
