@@ -2576,6 +2576,9 @@ pub struct McpServerInfo {
     /// The server's own tool names left out (`disabled_tools`).
     #[serde(default)]
     pub disabled_tools: Vec<String>,
+    /// Disabled names absent from the last complete listing on the current connection.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub missing_disabled_tools: Vec<String>,
 }
 
 /// A sub-agent started by `agents.run` (its transcript is stored apart

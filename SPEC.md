@@ -2838,7 +2838,14 @@ None ship by default (principle 1).
   `/mcp tools NAME`, and the web Tools dialog show these distinctions.
 - **Turning tools off.** `SetMcpToolEnabled {name, tool, enabled}` edits
   `disabled_tools` and re-syncs the server, retiring (or restoring) the
-  registry Tool. When disabling, its response includes `sync_pending` and
+  registry Tool. The daemon checks the exact server tool name before saving a
+  preference. While a server is offline a known registry Tool can still be
+  disabled. Calls already admitted may finish. Later calls, including nested
+  calls through `tools.call` and pinned definitions, fail as “switched off by
+  the user” even if registry sync failed. A listing identifies disabled names
+  the server no longer offers. Turning one on forgets that stored preference.
+  The response reports whether registry sync is pending for either toggle.
+  When disabling, its response includes `sync_pending` and
   `affected_sessions` with each non-archived Session's pinned definition cost.
   After successful sync, new Sessions reflect the availability change
   immediately; an existing Session keeps its pinned definition until its
