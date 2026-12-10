@@ -1479,12 +1479,8 @@ mod tests {
 
     #[test]
     fn mcp_prompt_waits_in_composer_until_explicit_send() {
-        let mut running = topic("t1", TopicStatus::Running);
-        running
-            .attempts
-            .push(attempt("t1", "claude-1", HarnessKind::Claude));
-        let (mut app, wire) = connected(vec![running]);
-        app.current = Some("claude-1".into());
+        let (mut app, wire) = connected(vec![]);
+        app.current = Some("main".into());
         app.input.set(r#"/mcp:fixture:prompt "two words" """#);
         app.submit_chat(false);
         let prompt = wire.requests().into_iter().find(|request| {
