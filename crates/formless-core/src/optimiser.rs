@@ -2460,9 +2460,6 @@ mod race_tests {
                 )
             })
             .unwrap();
-        daemon
-            .with_store(|st| st.set_tool_retired(&info.id, true))
-            .unwrap();
         let cand = CandidateData {
             code: "function run(){ return 2; }".into(),
             description: "d".into(),
@@ -2471,7 +2468,18 @@ mod race_tests {
             capabilities: Vec::new(),
             memory_mb: 64,
         };
-        daemon.promote_attempt_with(&info, "a1", &cand, &Config::default());
+        let attempt_id = daemon
+            .with_store(|st| st.create_attempt(&info.id, info.current_version, &cand, 0))
+            .unwrap();
+        daemon
+            .with_store(|st| st.set_tool_retired(&info.id, true))
+            .unwrap();
+        daemon.promote_attempt_with(&info, &attempt_id, &cand, &Config::default());
+        let attempt = daemon
+            .with_store(|st| st.get_attempt(&attempt_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempt.status, "discarded");
         let (now, ver) = daemon
             .with_store(|st| st.get_tool_current(&info.id))
             .unwrap()
