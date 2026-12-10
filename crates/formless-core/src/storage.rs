@@ -6200,8 +6200,8 @@ impl Store {
             .map(|function| ["\"", "'", "`"].map(|q| format!("{function}({q}{lower}{q}")));
         let mut stmt = self.ps("SELECT t.name, v.code FROM tools AS t
              LEFT JOIN tool_versions AS v ON v.tool_id=t.id AND v.version=t.current_version
-             WHERE t.retired=0 ORDER BY t.name_lower")?;
-        let tools = stmt.query_map([], |r| {
+             WHERE t.retired=0 AND t.id<>?1 ORDER BY t.name_lower")?;
+        let tools = stmt.query_map([RUN_SCRIPT_WRAPPER_TOOL_ID], |r| {
             let name: String = r.get(0)?;
             // Keep reporting a missing current version, even for a Tool
             // that would not have matched the module reference.

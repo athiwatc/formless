@@ -254,6 +254,8 @@ async fn scripts_ask_approval_for_their_uses_before_running() {
         serde_json::from_str::<Value>(&wrapper_input).unwrap()["input"]["api_token"],
         "[redacted]"
     );
+    // The internal wrapper has no registry code, so it cannot depend on a module.
+    assert!(store.module_dependents("unused_module").unwrap().is_empty());
     assert_eq!(children, 0);
     assert_eq!(scripts, 0);
 }
