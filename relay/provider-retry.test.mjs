@@ -28,6 +28,6 @@ test('actual Session attach keeps persisted stuck reason visible with Resume gui
   c.request = request => request.type === 'get_session_page' ? c.act({ type: 'get_session', id: request.id }) : Promise.resolve({});
   c.renderWakeLock = () => {};
   vm.runInContext(['sessionPageOptions','mergeMessagePage','mergeSessionPage','loadSessionPage'].map(fn).join('\n')+'\nconst TRANSCRIPT_PAGE_SIZE=100;',c);
-  vm.runInContext(['restoreSessionRunState','renderRunBanner','openSession'].map(fn).join('\n')+'\nlet sessionSeq=0;const attachmentDrafts={};const CLIENT_LABEL="fixture";',c);await c.openSession('s');
+  vm.runInContext(['restoreSessionRunState','renderRunBanner','openSession','snapshotRetryActivity'].map(fn).join('\n')+'\nlet sessionSeq=0;const attachmentDrafts={};const CLIENT_LABEL="fixture";',c);await c.openSession('s');
   const text=node=>typeof node==='string'?node:(node?.children||[]).map(text).join(' ');const banner=text(elements.get('run-banner'));assert.match(banner,/stuck: repeated invalid tool arguments/);assert.match(banner,/Resume/);
 });
