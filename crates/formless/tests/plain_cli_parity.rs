@@ -1454,7 +1454,7 @@ fn schedule_preview_fixture(schedule: &str) -> anyhow::Result<Value> {
             "2026-11-25T09:00:00+07:00",
         ],
         "0 0 29 2 *" => &["2096-02-29T00:00:00+07:00"],
-        "0 0 31 2 *" => &[],
+        "0 0 31 2 *" => anyhow::bail!("cron never matches"),
         _ => panic!("unexpected preview cron: {cron}"),
     };
     Ok(json!({"cron":cron,"next":next,"future":"日本語 · เวลา"}))
@@ -1467,7 +1467,6 @@ fn shipped_jobs_preview_requests_only_the_daemons_schedule_preview() {
         ("every weekday at 9am", 3),
         ("0 9 * * 1-5", 3),
         ("0 0 29 2 *", 1),
-        ("0 0 31 2 *", 0),
     ] {
         let expected = schedule_preview_fixture(schedule).unwrap();
         let next = expected["next"].as_array().unwrap();
@@ -1492,21 +1491,16 @@ fn shipped_jobs_preview_requests_only_the_daemons_schedule_preview() {
                 let mut lines = stdout.lines();
                 let cron = expected["cron"].as_str().unwrap();
                 assert_eq!(lines.next(), Some(format!("Cron: {cron}").as_str()));
-                if count == 0 {
-                    assert_eq!(lines.next(), Some("No upcoming times were returned."));
-                    assert!(lines.next().is_none());
-                } else {
-                    assert_eq!(
-                        lines.next(),
-                        Some("Projected from the daemon's current local time:")
-                    );
-                    assert_eq!(
-                        lines.map(str::trim).collect::<Vec<_>>(),
-                        next.iter()
-                            .map(|time| time.as_str().unwrap())
-                            .collect::<Vec<_>>()
-                    );
-                }
+                assert_eq!(
+                    lines.next(),
+                    Some("Projected from the daemon's current local time:")
+                );
+                assert_eq!(
+                    lines.map(str::trim).collect::<Vec<_>>(),
+                    next.iter()
+                        .map(|time| time.as_str().unwrap())
+                        .collect::<Vec<_>>()
+                );
             }
             assert!(matches!(
                 &fixture.requests.lock().unwrap()[..],
@@ -1517,7 +1511,7 @@ fn shipped_jobs_preview_requests_only_the_daemons_schedule_preview() {
 }
 
 #[test]
-fn shipped_jobs_preview_help_and_parser_errors_leave_jobs_untouched() {
+fn shipped_jobs_preview_help_and_schedule_errors_leave_jobs_untouched() {
     let fixture = Fixture::new();
     let help = fixture.run(&["jobs", "preview", "--help"]);
     assert!(help.status.success());
@@ -1534,10 +1528,14 @@ fn shipped_jobs_preview_help_and_parser_errors_leave_jobs_untouched() {
     assert!(!invalid_flag.status.success() && invalid_flag.stdout.is_empty());
     assert!(fixture.requests.lock().unwrap().is_empty());
 
-    for schedule in ["60 9 * * *", "in 30m"] {
-        let expected_error = formless_core::jobs::to_cron(schedule)
-            .unwrap_err()
-            .to_string();
+    for schedule in ["60 9 * * *", "in 30m", "0 0 31 2 *"] {
+        let expected_error = if schedule == "0 0 31 2 *" {
+            "cron never matches".to_string()
+        } else {
+            formless_core::jobs::to_cron(schedule)
+                .unwrap_err()
+                .to_string()
+        };
         for extra in [&[][..], &["--json"]] {
             fixture.requests.lock().unwrap().clear();
             let mut args = vec!["jobs", "preview", schedule];
