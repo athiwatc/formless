@@ -2311,9 +2311,7 @@ fn backup_before_migration(conn: &Connection, file: &Path, version: i64) -> Resu
     );
     let dest = file.with_file_name(name);
     let needed = migration_backup_bytes(conn)?;
-    match file
-        .canonicalize()
-        .and_then(|path| crate::housekeeping::available_space(&path))
+    match std::path::absolute(&dest).and_then(|path| crate::housekeeping::available_space(&path))
     {
         Ok(available) => require_migration_backup_space(file, needed, available)?,
         Err(error) => {

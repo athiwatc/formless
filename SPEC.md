@@ -3945,7 +3945,7 @@ such as `read_file`, `read_text_file` and `file_read`.
 Schema upgrades snapshot the database before any step, then commit each step
 and its version bump together. Before a fresh snapshot, the daemon estimates
 the space required from live SQLite pages, including changes in the WAL, and
-compares it with free space on the database volume. A shortfall reports the
+compares it with free space on the backup destination volume. A shortfall reports the
 required and available bytes. The log records the estimate and copy duration.
 Startup logs and the Status field `startup_phases_ms` report completed phases,
 including database open, migration backup and steps, orphan recovery,
