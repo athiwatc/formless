@@ -402,8 +402,8 @@ const TH: &[(&str, &str)] = &[
         "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือแต่ละครั้ง (Enter ทำ, e แก้, s ข้าม)",
     ),
     (
-        "the same prompt on two models, side by side with time and cost",
-        "ถามคำถามเดียวกันกับสองโมเดล เทียบคำตอบ เวลา และค่าใช้จ่าย",
+        "the same prompt on two models; each can run tools in the shared working directory",
+        "ส่งคำถามเดียวกันให้สองโมเดล แต่ละโมเดลสามารถเรียกใช้เครื่องมือในไดเรกทอรีทำงานที่ใช้ร่วมกันได้",
     ),
     (
         "the messages queued for after this Run: edit, remove or reorder them",
