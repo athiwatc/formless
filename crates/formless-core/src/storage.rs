@@ -2019,7 +2019,11 @@ pub(crate) fn schema_at(version: i64) -> Result<Connection> {
 /// database is backed up first; each step runs in its own transaction
 /// together with its version bump, so a failure leaves the database at
 /// the last completed version.
-fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
+fn migrate(
+    conn: &Connection,
+    file: Option<&Path>,
+    record_phase: &mut impl FnMut(&'static str, std::time::Instant),
+) -> Result<()> {
     let version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     if unsupported_preview_schema(version) {
         return Err(anyhow!("database schema v{version} is an unsupported preview schema (this build writes v{SCHEMA_VERSION})"));
@@ -2029,12 +2033,16 @@ fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
             "database schema v{version} is newer than this build (v{SCHEMA_VERSION}); upgrade formless"
         ));
     }
+    let backup_started = std::time::Instant::now();
     let backup = if version > 0 && version < SCHEMA_VERSION {
         file.map(|f| backup_before_migration(conn, f, version))
             .transpose()?
     } else {
         None
     };
+    if backup.is_some() {
+        record_phase("migration_backup", backup_started);
+    }
     let started = std::time::Instant::now();
     let result: Result<()> = (|| {
         for (target, step) in MIGRATIONS {
@@ -2059,14 +2067,7 @@ fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
         }
     }
     if version < SCHEMA_VERSION {
-        tracing::info!(
-            phase = "migration_steps",
-            from_version = version,
-            to_version = SCHEMA_VERSION,
-            succeeded = result.is_ok(),
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "daemon startup"
-        );
+        record_phase("migration_steps", started);
     }
     result?;
     conn.execute_batch(DERIVED_INDEXES)
@@ -2469,6 +2470,13 @@ impl Drop for Store {
 
 impl Store {
     pub fn open(file: &Path) -> Result<Self> {
+        Self::open_with_startup_phases(file, |_, _| {})
+    }
+
+    pub(crate) fn open_with_startup_phases(
+        file: &Path,
+        mut record_phase: impl FnMut(&'static str, std::time::Instant),
+    ) -> Result<Self> {
         if let Some(parent) = file.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -2490,7 +2498,7 @@ impl Store {
                 r.get::<_, i64>(0)
             })?;
             conn.set_prepared_statement_cache_capacity(STMT_CACHE);
-            migrate(&conn, Some(file))?;
+            migrate(&conn, Some(file), &mut record_phase)?;
             Ok(conn)
         })();
         let conn = opened.map_err(|e| match corrupt_detail(&e) {
@@ -2565,7 +2573,7 @@ impl Store {
         let conn = Connection::open_in_memory()?;
         conn.execute_batch(MEMORY_PRAGMAS)?;
         conn.set_prepared_statement_cache_capacity(STMT_CACHE);
-        migrate(&conn, None)?;
+        migrate(&conn, None, &mut |_, _| {})?;
         Ok(Self {
             conn,
             rewrites: Default::default(),
@@ -2890,10 +2898,22 @@ impl Store {
 
     /// Hide a Session for its undo window (SPEC §5.1).
     pub fn soft_delete_session(&self, id: &str) -> Result<bool> {
-        Ok(self.ex(
-            "UPDATE sessions SET deleted_at=?2 WHERE id=?1 AND deleted_at IS NULL",
-            params![id, now()],
-        )? > 0)
+        Ok(self.mark_session_deleted(id)?.is_some())
+    }
+
+    pub(crate) fn mark_session_deleted(&self, id: &str) -> Result<Option<String>> {
+        Ok(self.conn.query_row(
+            "UPDATE sessions SET deleted_at=?2 WHERE id=?1 AND deleted_at IS NULL RETURNING deleted_at",
+            params![id, now()], |row| row.get(0),
+        ).optional()?)
+    }
+
+    pub(crate) fn session_deletion_matches(&self, id: &str, stamp: &str) -> Result<bool> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1 AND deleted_at=?2)",
+            params![id, stamp],
+            |row| row.get(0),
+        )?)
     }
 
     /// Undo a soft delete still in its window.
@@ -2922,11 +2942,17 @@ impl Store {
 
     /// Soft-deleted Sessions whose window ended before `cutoff` (RFC 3339).
     pub fn sessions_deleted_before(&self, cutoff: &str) -> Result<Vec<String>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id FROM sessions WHERE deleted_at IS NOT NULL AND deleted_at <= ?1")?;
+        Ok(self
+            .expired_session_deletions(cutoff)?
+            .into_iter()
+            .map(|(id, _)| id)
+            .collect())
+    }
+
+    pub(crate) fn expired_session_deletions(&self, cutoff: &str) -> Result<Vec<(String, String)>> {
+        let mut stmt = self.ps("SELECT id, deleted_at FROM sessions WHERE deleted_at <= ?1")?;
         let rows = stmt
-            .query_map(params![cutoff], |r| r.get(0))?
+            .query_map([cutoff], |row| Ok((row.get(0)?, row.get(1)?)))?
             .collect::<rusqlite::Result<_>>()?;
         Ok(rows)
     }
@@ -5816,7 +5842,7 @@ impl Store {
 
     /// Keep the session's restart notices and the corresponding handle status
     /// changes in the same commit, including when recovery itself is interrupted.
-    pub(crate) fn recover_pending_handle_notes(&self) -> Result<()> {
+    pub(crate) fn restart_handles(&self) -> Result<Vec<(String, String, String)>> {
         let mut query = self.ps(
             "SELECT session_id, handle, tool_name FROM pending_handles WHERE status='pending' ORDER BY session_id, created_at, handle",
         )?;
@@ -5829,7 +5855,15 @@ impl Store {
                 ))
             })?
             .collect::<rusqlite::Result<Vec<_>>>()?;
-        drop(query);
+        Ok(handles)
+    }
+
+    #[cfg(test)]
+    fn recover_pending_handle_notes(&self) -> Result<()> {
+        self.write_restart_notes(&self.restart_handles()?)
+    }
+
+    pub(crate) fn write_restart_notes(&self, handles: &[(String, String, String)]) -> Result<()> {
         for session_handles in handles.chunk_by(|left, right| left.0 == right.0) {
             self.transaction(|st| {
                 for (session_id, handle, tool) in session_handles {
