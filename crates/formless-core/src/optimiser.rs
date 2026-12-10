@@ -114,7 +114,7 @@ fn replay_context(
 }
 fn replay_detail(snapshot: &ReplaySnapshot, evaluation: &TrustedReplay) -> Value {
     json!({"provenance":"frozen_before_generation","snapshot_id":snapshot.id,"snapshot_digest":snapshot.digest,
-        "source_count":snapshot.source_count,"excluded_count":snapshot.excluded_count,"created_at":snapshot.created_at,
+        "base_version":snapshot.base_version,"source_count":snapshot.source_count,"excluded_count":snapshot.excluded_count,"created_at":snapshot.created_at,
         "generation_count":snapshot.generation.len(),"holdout_count":snapshot.holdout.len(),"manifest":snapshot.provenance,
         "paired_counts":evaluation.counts,"paired":evaluation.report,"recorded_success_regressions":evaluation.regressions})
 }
@@ -496,7 +496,13 @@ impl Daemon {
         let mut replay_examples = Vec::new();
         for tool in &ranked {
             if tool.failure > 0 {
-                if let Ok(replay) = self.with_store(|st| st.replay_set(&tool.id)) {
+                if let Ok(replay) = self.with_store(|st| {
+                    st.replay_set_for_version(
+                        &tool.id,
+                        tool.current_version,
+                        cfg.optimiser.replay_pool_limit,
+                    )
+                }) {
                     replay_examples.push((
                         tool.id.clone(),
                         replay
