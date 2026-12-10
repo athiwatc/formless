@@ -39,11 +39,14 @@ test("ready push refusals preserve the connection and keep storage within capaci
   await send(daemon, { relay: "ready", cid: browser.att.cid, g: browser.att.g });
   await ackControls(room, daemon);
   await ackControls(room, browser);
-  const subscribe = sub => send(browser, { relay: "push_subscribe", sub });
+  const subscribe = (sub, errorAck) => send(browser, { relay: "push_subscribe", sub, ...(errorAck ? { errorAck } : {}) });
   const last = () => controls(browser).at(-1);
 
   await subscribe({ ...subscription("invalid"), endpoint: "https://fixture.invalid/push" });
   assert.deepEqual(last(), { relay: "push_refused", reason: "invalid", operation: "subscribe" });
+  await ackControls(room, browser);
+  await subscribe({ ...subscription("invalid-v2"), endpoint: "https://fixture.invalid/push" }, "push_error");
+  assert.deepEqual(last(), { relay: "push_error", reason: "invalid", operation: "subscribe" });
   await ackControls(room, browser);
 
   for (let i = 0; i < 10; i++) {
@@ -51,8 +54,8 @@ test("ready push refusals preserve the connection and keep storage within capaci
     assert.deepEqual(last(), { relay: "push_subscribed" });
     await ackControls(room, browser);
   }
-  await subscribe(subscription(10));
-  assert.deepEqual(last(), { relay: "push_refused", reason: "capacity", operation: "subscribe" });
+  await subscribe(subscription(10), "push_error");
+  assert.deepEqual(last(), { relay: "push_error", reason: "capacity", operation: "subscribe" });
   await ackControls(room, browser);
   assert.equal((await storage.list({ prefix: "push:" })).size, 10);
 
@@ -70,6 +73,141 @@ test("ready push refusals preserve the connection and keep storage within capaci
   assert.deepEqual(last(), { relay: "push_subscribed" });
   assert.equal(browser.closed, null);
   assert.equal(daemon.closed, null);
+});
+
+test("same-device lineage replaces only its old endpoint at the device cap", async t => {
+  const fixture = roomFixture(env);
+  t.after(() => fixture.close());
+  const { room, socket, storage } = fixture;
+  const daemon = socket(), browser = socket();
+  room.admit(daemon, "daemon", true, "", true);
+  await ackControls(room, daemon);
+  room.admit(browser, "client", true, "fixture");
+  await ackControls(room, daemon);
+  await ackControls(room, browser);
+  await room.webSocketMessage(daemon, JSON.stringify({ relay: "ready", cid: browser.att.cid, g: browser.att.g }));
+  await ackControls(room, daemon);
+  await ackControls(room, browser);
+
+  const old = subscription("rotation-old");
+  const next = subscription("rotation-new");
+  const oldKey = await room.subKey(old.endpoint);
+  const nextKey = await room.subKey(next.endpoint);
+  const unrelated = [];
+  await storage.put(oldKey, old);
+  for (let index = 0; index < 9; index++) {
+    const other = subscription("other-" + index);
+    const key = await room.subKey(other.endpoint);
+    unrelated.push([key, other]);
+    await storage.put(key, other);
+  }
+
+  await room.webSocketMessage(browser, JSON.stringify({
+    relay: "push_subscribe",
+    errorAck: "push_error",
+    sub: next,
+  }));
+  assert.deepEqual(controls(browser).at(-1), { relay: "push_error", reason: "capacity", operation: "subscribe" });
+  await ackControls(room, browser);
+  const withoutLineage = await storage.list({ prefix: "push:" });
+  assert.equal(withoutLineage.size, 10);
+  assert.equal(withoutLineage.has(oldKey), true);
+  assert.equal(withoutLineage.has(nextKey), false);
+  for (const [key, other] of unrelated) assert.deepEqual(await storage.get(key), other);
+
+  await room.webSocketMessage(browser, JSON.stringify({
+    relay: "push_subscribe",
+    errorAck: "push_error",
+    previousEndpoint: old.endpoint,
+    sub: next,
+  }));
+  assert.deepEqual(controls(browser).at(-1), { relay: "push_subscribed" });
+  await ackControls(room, browser);
+  const stored = await storage.list({ prefix: "push:" });
+  assert.equal(stored.size, 10);
+  assert.equal(stored.has(oldKey), false);
+  assert.deepEqual(await storage.get(nextKey), next);
+  for (const [key, other] of unrelated) assert.deepEqual(await storage.get(key), other);
+  assert.equal(browser.closed, null);
+});
+
+test("a client without ready ownership cannot replace a subscription by naming its endpoint", async t => {
+  const fixture = roomFixture(env);
+  t.after(() => fixture.close());
+  const { room, socket, storage } = fixture;
+  const daemon = socket(), browser = socket();
+  room.admit(daemon, "daemon", true, "", true);
+  await ackControls(room, daemon);
+  room.admit(browser, "client", true, "fixture");
+  await ackControls(room, daemon);
+  await ackControls(room, browser);
+
+  const old = subscription("owned-old");
+  const next = subscription("unowned-next");
+  const oldKey = await room.subKey(old.endpoint);
+  const nextKey = await room.subKey(next.endpoint);
+  await storage.put(oldKey, old);
+  for (let index = 0; index < 9; index++) {
+    const other = subscription("owned-other-" + index);
+    await storage.put(await room.subKey(other.endpoint), other);
+  }
+  const before = await storage.list({ prefix: "push:" });
+
+  await room.webSocketMessage(browser, JSON.stringify({
+    relay: "push_subscribe",
+    errorAck: "push_error",
+    previousEndpoint: old.endpoint,
+    sub: next,
+  }));
+  const stored = await storage.list({ prefix: "push:" });
+  assert.equal(stored.size, before.size);
+  assert.equal(stored.has(oldKey), true);
+  assert.equal(stored.has(nextKey), false);
+  for (const [key, sub] of before) assert.deepEqual(await storage.get(key), sub);
+});
+
+test("test push reports each service outcome without exposing endpoint tokens", async t => {
+  const fixture = roomFixture(env);
+  t.after(() => fixture.close());
+  const { room, socket, storage } = fixture;
+  const daemon = socket(), browser = socket();
+  room.admit(daemon, "daemon", true, "", true);
+  await ackControls(room, daemon);
+  room.admit(browser, "client", true, "fixture");
+  await ackControls(room, daemon);
+  await ackControls(room, browser);
+  await room.webSocketMessage(daemon, JSON.stringify({ relay: "ready", cid: browser.att.cid, g: browser.att.g }));
+  await ackControls(room, daemon);
+  await ackControls(room, browser);
+  for (const [index, name] of ["delivered", "expired", "rejected", "unavailable"].entries()) {
+    await storage.put(`push:${index}`, subscription(name));
+  }
+  t.mock.method(console, "error", () => {});
+  t.mock.method(globalThis, "fetch", async endpoint => {
+    switch (new URL(endpoint).pathname.split("/").at(-1)) {
+      case "delivered": return new Response(null, { status: 201 });
+      case "expired": return new Response(null, { status: 410 });
+      case "rejected": return new Response(null, { status: 401 });
+      default: throw new Error("synthetic push service failure");
+    }
+  });
+
+  const id = crypto.randomUUID();
+  await room.webSocketMessage(browser, JSON.stringify({ relay: "push_test", id }));
+  const result = controls(browser).at(-1);
+  assert.deepEqual(result, {
+    relay: "push_test_result",
+    id,
+    state: "ok",
+    subscriptions: [
+      { device: 1, service: "fcm.googleapis.com", outcome: "delivered", status: 201 },
+      { device: 2, service: "fcm.googleapis.com", outcome: "expired", status: 410 },
+      { device: 3, service: "fcm.googleapis.com", outcome: "rejected", status: 401 },
+      { device: 4, service: "fcm.googleapis.com", outcome: "failed" },
+    ],
+  });
+  assert.equal(JSON.stringify(result).includes("/fixture/"), false);
+  assert.equal((await storage.list({ prefix: "push:" })).has("push:1"), false);
 });
 
 test("pushes arriving during a fan-out trigger one trailing pass with current subscriptions", { timeout: 3_000 }, async t => {

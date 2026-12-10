@@ -16,7 +16,12 @@ function localConnectionHarness(fetch) {
   const pairError = { textContent: "" };
   const context = vm.createContext({
     S: { relayLink: null, pending: new Map(), channel: null, localConnected: false, userClosed: false },
-    location: { protocol: "http:", host: "localhost", pathname: "/" },
+    AbortController, URL,
+    LOCAL_SIGN_IN_REQUIRED: "Not signed in to the local daemon: run formless web for a new link.",
+    validLocalSession: session => typeof session === "string" && session.length === 64,
+    localSession: () => "a".repeat(64),
+    setLocalSession: () => {},
+    location: { origin: "http://localhost", protocol: "http:", host: "localhost", pathname: "/" },
     history: { replaceState() {} },
     navigator: { onLine: true },
     WebSocket: class { constructor() { socket = this; } },
@@ -67,7 +72,7 @@ test("local connection reports network failures separately from authentication f
   });
   await offline.context.connectLocal(null);
   await offline.socket.onclose({ code: 1006 });
-  assert.equal(probe.url, "auth");
+  assert.equal(probe.url.href, "http://localhost/auth");
   assert.equal(probe.options.method, "GET");
   assert.equal(offline.pairError.textContent, "Could not reach the local daemon.");
   assert.equal(offline.shown, 1);
@@ -78,11 +83,11 @@ test("local connection reports network failures separately from authentication f
   assert.equal(reachable.pairError.textContent, "Not signed in to the local daemon: run formless web for a new link.");
 
   const invalidToken = localConnectionHarness(async (_url, options) => ({
-    ok: false,
+    ok: false, status: 401,
     text: async () => options.method === "POST" ? "this link was already used or is invalid" : "",
   }));
   await invalidToken.context.connectLocal("invalid-token");
-  assert.equal(invalidToken.pairError.textContent, "this link was already used or is invalid");
+  assert.equal(invalidToken.pairError.textContent, "This link was already used or is invalid; run formless web again.");
   assert.equal(invalidToken.socket, undefined);
 });
 

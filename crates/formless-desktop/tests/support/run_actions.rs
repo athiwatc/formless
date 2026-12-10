@@ -533,6 +533,7 @@ fn measured_run_context_survives_estimates_errors_and_resets_for_next_run(cx: &m
                     owner: owner.clone(),
                     event: formless_protocol::Event::CompactionNotice {
                         session_id: owner.session.clone(),
+                        run_id: None,
                         summary_preview: "Compacted history".into(),
                     },
                 },
@@ -650,6 +651,8 @@ fn context_provider_and_compaction_notices_are_live_and_selection_guarded(cx: &m
                         max_attempts: 3,
                         wait_secs: 2,
                         reason: "temporary error".into(),
+                        model: "alternate-model".into(),
+                        retry_at_ms: 0,
                     },
                 },
                 window,
@@ -662,12 +665,63 @@ fn context_provider_and_compaction_notices_are_live_and_selection_guarded(cx: &m
             .value()
             .unwrap()
             .contains("1/3"));
+        assert!(window
+            .find("provider-activity")
+            .value()
+            .unwrap()
+            .contains("failed model alternate-model"));
+        shell.update(cx, |s, cx| {
+            s.apply_client_update(
+                Update::RunActivity {
+                    owner: owner.clone(),
+                    event: formless_protocol::Event::ProviderStalled {
+                        session_id: owner.session.clone(),
+                        run_id: "r".into(),
+                        idle_secs: 120,
+                    },
+                },
+                window,
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        assert!(window
+            .find("provider-activity")
+            .value()
+            .unwrap()
+            .contains("Provider stalled"));
+        shell.update(cx, |s, cx| {
+            s.apply_client_update(
+                Update::RunActivity {
+                    owner: owner.clone(),
+                    event: formless_protocol::Event::ProviderRetrying {
+                        session_id: owner.session.clone(),
+                        run_id: "r".into(),
+                        attempt: 1,
+                        max_attempts: 3,
+                        wait_secs: 2,
+                        reason: "temporary error".into(),
+                        model: "alternate-model".into(),
+                        retry_at_ms: 0,
+                    },
+                },
+                window,
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        assert!(window
+            .find("provider-activity")
+            .value()
+            .unwrap()
+            .contains("failed model alternate-model"));
         shell.update(cx, |s, cx| {
             s.apply_client_update(
                 Update::RunActivity {
                     owner: owner.clone(),
                     event: formless_protocol::Event::CompactionNotice {
                         session_id: owner.session.clone(),
+                        run_id: None,
                         summary_preview: "Checkpoint decisions".into(),
                     },
                 },
@@ -681,6 +735,47 @@ fn context_provider_and_compaction_notices_are_live_and_selection_guarded(cx: &m
             .value()
             .unwrap()
             .contains("Checkpoint decisions"));
+        assert!(window
+            .find("provider-activity")
+            .value()
+            .unwrap()
+            .contains("failed model alternate-model"));
+        shell.update(cx, |s, cx| {
+            s.apply_client_update(
+                Update::RunActivity {
+                    owner: owner.clone(),
+                    event: formless_protocol::Event::CompactionNotice {
+                        session_id: owner.session.clone(),
+                        run_id: Some("other-run".into()),
+                        summary_preview: "Checkpoint decisions".into(),
+                    },
+                },
+                window,
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        assert!(window
+            .find("provider-activity")
+            .value()
+            .unwrap()
+            .contains("failed model alternate-model"));
+        shell.update(cx, |s, cx| {
+            s.apply_client_update(
+                Update::RunActivity {
+                    owner: owner.clone(),
+                    event: formless_protocol::Event::CompactionNotice {
+                        session_id: owner.session.clone(),
+                        run_id: Some("r".into()),
+                        summary_preview: "Checkpoint decisions".into(),
+                    },
+                },
+                window,
+                cx,
+            )
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("provider-activity").is_none());
         assert!(window.try_find("status-context").is_none());
         shell.update(cx, |s, cx| {
             s.apply_client_update(
