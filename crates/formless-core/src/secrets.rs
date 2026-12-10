@@ -10,7 +10,6 @@ use regex::Regex;
 use std::sync::{OnceLock, RwLock};
 
 const PREFIXES: &[(&str, &str)] = &[
-    ("sk-", "API key"),
     ("sk_live_", "API key"),
     ("sk_test_", "API key"),
     ("rk_test_", "API key"),
@@ -76,10 +75,11 @@ fn assignment() -> &'static Regex {
 
 /// Unquoted `is` also introduces ordinary English prose. Require a secret
 /// shape there; explicit delimiters and quotes retain conservative masking.
-/// A leading capital alone is ordinary sentence case.
+/// Keep the full generic `sk-` rule in this credential context.
 fn prose_secret(value: &str) -> bool {
     value.chars().any(char::is_numeric)
         || (value.chars().any(char::is_lowercase) && value.chars().skip(1).any(char::is_uppercase))
+        || generic_sk_payload(value).is_some()
         || word_kind(value).is_some()
 }
 
@@ -178,7 +178,25 @@ pub fn looks_random(w: &str) -> bool {
         && !(w.len() == 36 && uuid::Uuid::parse_str(w).is_ok())
 }
 
+fn generic_sk_payload(w: &str) -> Option<&str> {
+    w.strip_prefix("sk-").filter(|payload| payload.len() >= 16)
+}
+
+fn looks_like_sk_name(payload: &str) -> bool {
+    let Some((first, rest)) = payload.split_once('-') else {
+        return false;
+    };
+    // Keep provider namespaces and opaque runs on the conservative path.
+    !matches!(first, "proj" | "svcacct" | "admin" | "ant")
+        && std::iter::once(first).chain(rest.split('-')).all(|part| {
+            (3..=12).contains(&part.len()) && part.bytes().all(|b| b.is_ascii_lowercase())
+        })
+}
+
 fn known_word_kind(w: &str) -> Option<&'static str> {
+    if generic_sk_payload(w).is_some_and(|payload| !looks_like_sk_name(payload)) {
+        return Some("API key");
+    }
     for (prefix, what) in PREFIXES {
         if w.starts_with(prefix) && w.len() >= prefix.len() + 16 {
             return Some(what);
@@ -192,6 +210,12 @@ fn known_word_kind(w: &str) -> Option<&'static str> {
 
 /// What kind of secret a single word is, if it is one.
 fn word_kind(w: &str) -> Option<&'static str> {
+    if w.strip_suffix(['.', ':', '!'])
+        .and_then(generic_sk_payload)
+        .is_some_and(looks_like_sk_name)
+    {
+        return None;
+    }
     known_word_kind(w)
         .or_else(|| looks_random(w.trim_end_matches(['.', ':'])).then_some("random-looking token"))
 }
@@ -348,6 +372,65 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn ordinary_sk_names_survive_scanning_in_text_and_url_paths() {
+        for text in [
+            "sk-learn",
+            "Use sk-projection-matrix.",
+            "For sk-vertex-shader-code: see the docs.",
+            "Compile `sk-projection-matrix` with (sk-vertex-shader-code).",
+            "https://example.test/assets/sk-projection-matrix/sk-vertex-shader-code",
+        ] {
+            assert_eq!(redact(text), (text.into(), None));
+            assert_eq!(scan(text), None);
+        }
+    }
+
+    #[test]
+    fn ambiguous_sk_values_still_match_the_api_key_rule() {
+        for value in [
+            "sk-abcdefghijklmnopqrstuvwxyz",
+            "sk-0123456789abcdef",
+            "sk-ABCDEFGHijklmnop",
+            "sk-proj-abcdefghijklmnopqrstuvwxyz0123",
+            "sk-proj-synthetic-fixture",
+            "sk_live_abcdefghijklmnop",
+            "sk_test_abcdefghijklmnop",
+        ] {
+            assert_eq!(redact(value), (MARK.into(), Some("API key")), "{value}");
+        }
+    }
+
+    #[test]
+    fn sk_names_are_still_masked_when_used_as_credentials() {
+        let name = "sk-projection-matrix";
+        for (text, expected, kind) in [
+            (
+                format!("api_key={name}"),
+                "api_key=[REDACTED]",
+                "credential",
+            ),
+            (
+                format!("token is {name}"),
+                "token is [REDACTED]",
+                "credential",
+            ),
+            (
+                format!("Bearer {name}"),
+                "Bearer [REDACTED]",
+                "bearer token",
+            ),
+            (
+                format!("https://{name}@example.test/"),
+                "https://[REDACTED]@example.test/",
+                "URL credentials",
+            ),
+        ] {
+            assert_eq!(redact(&text), (expected.into(), Some(kind)));
+        }
+        assert_eq!(redact_known(name, &[name]), MARK);
+    }
 
     #[test]
     fn sendgrid_keys_are_redacted_as_one_dotted_value() {

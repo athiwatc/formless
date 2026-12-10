@@ -28,7 +28,7 @@ const REPLAY_POOL_SQL: &str = "SELECT id,
     CASE WHEN length(CAST(input AS BLOB))<=?2 THEN input ELSE NULL END,
     substr(error,1,2048), substr(tag,1,128), status
     FROM invocations
-    WHERE tool_id=?1 AND status IN ('success','failure') ORDER BY rowid DESC LIMIT ?3";
+    WHERE tool_id=?1 AND version=?4 AND status IN ('success','failure') ORDER BY created_at DESC,rowid DESC LIMIT ?3";
 const MAX_MANIFEST: usize = 8 * 1024 * 1024;
 const MAX_SNAPSHOTS: i64 = 64;
 const MAX_STORED_BYTES: i64 = 64 * 1024 * 1024;
@@ -75,6 +75,7 @@ impl Store {
     pub(super) fn replay_pool(
         &self,
         tool_id: &str,
+        version: i64,
         limit: usize,
     ) -> Result<(Vec<Group>, usize, usize)> {
         if !(2..=512).contains(&limit) {
@@ -85,7 +86,12 @@ impl Store {
         // scanning the same newest-first index within fixed row and byte caps.
         let recent = limit * 4;
         let mut statement = self.ps(REPLAY_POOL_SQL)?;
-        let mut rows = statement.query(params![tool_id, MAX_INPUT as i64, MAX_SCAN_ROWS as i64])?;
+        let mut rows = statement.query(params![
+            tool_id,
+            MAX_INPUT as i64,
+            MAX_SCAN_ROWS as i64,
+            version
+        ])?;
         let mut groups = BTreeMap::<String, Group>::new();
         let mut order = Vec::new();
         let mut source_count = 0;
@@ -173,7 +179,7 @@ impl Store {
             st.prune_replay_snapshots()?;
             let (count, bytes): (i64,i64) = st.conn.query_row("SELECT count(*),coalesce(sum(length(CAST(manifest AS BLOB))),0) FROM optimiser_replay_snapshots", [], |r| Ok((r.get(0)?,r.get(1)?)))?;
             if count >= MAX_SNAPSHOTS { return Err(anyhow!("Replay evidence capacity is full; active evidence was preserved")); }
-            let (mut groups, source_count, excluded_count) = st.replay_pool(tool_id, pool_limit)?;
+            let (mut groups, source_count, excluded_count) = st.replay_pool(tool_id, base_version, pool_limit)?;
             // Hash rank depends on identity and input only, never outcome/error.
             groups.sort_by_key(|group| hash(format!("{tool_id}:{base_version}:{}",group.hash)));
             let holdout_count = groups.len() * holdout_percent as usize / 100;

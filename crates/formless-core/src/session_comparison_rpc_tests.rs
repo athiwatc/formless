@@ -145,3 +145,209 @@ fn comparison_attribution_tracks_the_displayed_answer_after_the_fork_prompt() {
     assert!(answer.is_empty());
     assert!(served_model.is_none());
 }
+
+#[tokio::test]
+async fn compare_models_refuses_an_active_origin_run_without_creating_forks() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let root =
+        Fixture(std::env::temp_dir().join(format!("fl-active-compare-{}", uuid::Uuid::new_v4())));
+    let paths = Paths::from_dirs(root.0.join("data"), root.0.join("config")).unwrap();
+    Config::default().save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths).unwrap());
+    let session = daemon
+        .with_store(|st| {
+            let session = st.create_session(Some("Active".into()))?;
+            st.append_message(&session.id, "user", "in-progress task")?;
+            Ok(session)
+        })
+        .unwrap();
+    let (steer_tx, _steer_rx) = mpsc::unbounded_channel();
+    daemon.runs.locked().insert(
+        session.id.clone(),
+        RunCtl {
+            run_id: "in-flight".into(),
+            cancel: CancellationToken::new(),
+            cancel_flag: Arc::new(AtomicBool::new(false)),
+            steer_tx,
+            steering: Arc::new(Default::default()),
+            retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
+        },
+    );
+
+    let before = daemon
+        .with_reader(|st| Ok((st.list_sessions()?, st.list_messages(&session.id)?)))
+        .unwrap();
+    let error = daemon
+        .handle(Request::CompareModels {
+            session_id: session.id.clone(),
+            models: vec!["alpha".into(), "beta".into()],
+            prompt: Some("compare now".into()),
+        })
+        .await
+        .unwrap_err();
+    assert_eq!(
+        error.downcast_ref::<RequestFailure>().unwrap().code,
+        codes::BUSY
+    );
+    assert!(error.to_string().contains("active Run"));
+    let after = daemon
+        .with_reader(|st| Ok((st.list_sessions()?, st.list_messages(&session.id)?)))
+        .unwrap();
+    assert_eq!(
+        before, after,
+        "a refused comparison creates no forks or messages"
+    );
+}
+
+#[test]
+fn comparison_context_stops_before_an_earlier_incomplete_turn() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(Some("Comparison".into())).unwrap();
+    store
+        .append_message(&session.id, "user", "completed prompt")
+        .unwrap();
+    let completed_answer = store
+        .append_message(&session.id, "assistant", "completed answer")
+        .unwrap();
+    store
+        .append_message(&session.id, "user", "unfinished prompt")
+        .unwrap();
+    store
+        .append_message_meta(
+            &session.id,
+            "assistant",
+            "unfinished tool-call batch",
+            Some(
+                serde_json::json!({"tool_calls":[
+                    {"id":"earlier-missing","type":"function","function":{"name":"reader","arguments":"{}"}}
+                ]})
+                .to_string(),
+            ),
+        )
+        .unwrap();
+    store
+        .append_message_meta(
+            &session.id,
+            "assistant",
+            "later completed tool-call batch",
+            Some(
+                serde_json::json!({"tool_calls":[
+                    {"id":"later-completed","type":"function","function":{"name":"reader","arguments":"{}"}}
+                ]})
+                .to_string(),
+            ),
+        )
+        .unwrap();
+    store
+        .append_message_meta(
+            &session.id,
+            "tool",
+            "later result",
+            Some(serde_json::json!({"tool_call_id":"later-completed"}).to_string()),
+        )
+        .unwrap();
+    store
+        .append_message(&session.id, "assistant", "later answer")
+        .unwrap();
+    let latest_user = store
+        .append_message(&session.id, "user", "latest user")
+        .unwrap();
+
+    let (snapshot_up_to, prompt) = store.model_comparison_context(&session.id).unwrap();
+    assert_eq!(snapshot_up_to, completed_answer.seq);
+    assert_eq!(prompt, Some((latest_user.seq, "latest user".to_owned())));
+    assert!(latest_user.seq - 1 > snapshot_up_to);
+}
+
+#[test]
+fn comparison_context_stops_before_an_output_truncated_assistant() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(Some("Comparison".into())).unwrap();
+    store
+        .append_message(&session.id, "user", "completed prompt")
+        .unwrap();
+    let completed_answer = store
+        .append_message(&session.id, "assistant", "completed answer")
+        .unwrap();
+    store
+        .append_message(&session.id, "user", "cut-off prompt")
+        .unwrap();
+    store
+        .append_message_meta(
+            &session.id,
+            "assistant",
+            "partial answer",
+            Some(serde_json::json!({"truncated":true,"stop_reason":"max_tokens"}).to_string()),
+        )
+        .unwrap();
+    let followup = store
+        .append_message(&session.id, "user", "follow-up prompt")
+        .unwrap();
+    store
+        .append_message(&session.id, "assistant", "follow-up answer")
+        .unwrap();
+
+    let (snapshot_up_to, prompt) = store.model_comparison_context(&session.id).unwrap();
+    assert_eq!(snapshot_up_to, completed_answer.seq);
+    assert_eq!(prompt, Some((followup.seq, "follow-up prompt".to_owned())));
+}
+
+#[test]
+fn comparison_context_treats_generated_topic_kickoff_as_an_incomplete_turn() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(Some("Comparison".into())).unwrap();
+    let kickoff = store
+        .append_message_generated(
+            &session.id,
+            "user",
+            "generated Topic kickoff",
+            None,
+            Some("topic_kickoff"),
+        )
+        .unwrap();
+    let followup = store
+        .append_message(&session.id, "user", "follow-up prompt")
+        .unwrap();
+    store
+        .append_message(&session.id, "assistant", "follow-up answer")
+        .unwrap();
+
+    let (snapshot_up_to, prompt) = store.model_comparison_context(&session.id).unwrap();
+    assert_eq!(snapshot_up_to, 0);
+    assert!(snapshot_up_to < kickoff.seq);
+    assert_eq!(prompt, Some((followup.seq, "follow-up prompt".to_owned())));
+}
+
+#[test]
+fn comparison_context_preserves_confirmed_branch_summary_notes() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(Some("Comparison".into())).unwrap();
+    store
+        .append_message(&session.id, "user", "completed prompt")
+        .unwrap();
+    let completed_answer = store
+        .append_message(&session.id, "assistant", "completed answer")
+        .unwrap();
+    let summary = store
+        .append_message_meta(
+            &session.id,
+            "system-note",
+            "confirmed branch summary",
+            Some(
+                serde_json::json!({
+                    "tool_data":true,
+                    "branch_summary":{"preview_id":"confirmed-preview"}
+                })
+                .to_string(),
+            ),
+        )
+        .unwrap();
+    let latest_user = store
+        .append_message(&session.id, "user", "next prompt")
+        .unwrap();
+
+    let (snapshot_up_to, prompt) = store.model_comparison_context(&session.id).unwrap();
+    assert_eq!(snapshot_up_to, summary.seq);
+    assert!(snapshot_up_to > completed_answer.seq);
+    assert_eq!(prompt, Some((latest_user.seq, "next prompt".to_owned())));
+}
