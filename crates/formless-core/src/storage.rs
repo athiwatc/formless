@@ -10260,7 +10260,7 @@ impl ContextCache {
 
     fn push(&mut self, msg: Value) {
         let projected = crate::provenance::project(std::slice::from_ref(&msg));
-        let tokens = crate::tokens::value(&projected[0]);
+        let tokens = crate::tokens::value(projected.last().expect("projection includes the message"));
         if self.ctx.is_empty() {
             self.system_tokens = tokens;
             self.base_system = msg.clone();
