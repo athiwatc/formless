@@ -37,6 +37,13 @@ fn secret_name(server: &str) -> String {
     format!("mcp-oauth-{server}")
 }
 
+pub(crate) fn server_name_is_safe(server: &str) -> bool {
+    !server.is_empty()
+        && !server
+            .chars()
+            .any(|character| character.is_control() || "/\\:*?\"<>|".contains(character))
+}
+
 /// What a login stores: the tokens plus what refreshing, revoking and
 /// logging in again need, and which server address it is for (#866).
 fn record(tokens: &OAuthTokens, auth: &AuthCfg, about: &LoginAbout) -> Value {
@@ -85,6 +92,18 @@ fn auth_from_record(rec: &Value) -> AuthCfg {
 /// Whether a server has stored OAuth credentials.
 pub fn has_login(paths: &Paths, server: &str) -> bool {
     load_named_secret(paths, &secret_name(server)).is_some()
+}
+
+pub(crate) fn stored_login_record(paths: &Paths, server: &str) -> Option<Value> {
+    load_named_secret(paths, &secret_name(server))
+}
+
+pub(crate) fn save_login_record(paths: &Paths, server: &str, record: &Value) -> Result<()> {
+    save_named_secret(paths, &secret_name(server), record)
+}
+
+pub(crate) fn delete_login_record(paths: &Paths, server: &str) -> Vec<String> {
+    delete_named_secret(paths, &secret_name(server))
 }
 
 /// Synchronous logout for callers outside Tokio.

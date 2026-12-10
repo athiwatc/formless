@@ -804,7 +804,7 @@ fn gc_totals_do_not_double_count_pages_freed_by_snapshot_retention() {
 
     let preview = crate::housekeeping::gc(&paths, &st, &cfg, true).unwrap();
     let (applied, vacuum_needed) =
-        crate::housekeeping::gc_deferred_vacuum(&paths, &st, &cfg, false).unwrap();
+        crate::housekeeping::gc_deferred_vacuum(&paths, &st, &cfg, false, |_| {}).unwrap();
 
     assert_eq!(preview["total_bytes"], applied["total_bytes"]);
     assert_eq!(
