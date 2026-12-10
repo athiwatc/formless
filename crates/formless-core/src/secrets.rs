@@ -22,6 +22,9 @@ const PREFIXES: &[(&str, &str)] = &[
     ("ghr_", "GitHub token"),
     ("github_pat_", "GitHub token"),
     ("npm_", "npm token"),
+    ("hf_", "Hugging Face token"),
+    ("pypi-", "PyPI token"),
+    ("AGE-SECRET-KEY-1", "age secret key"),
     ("glpat-", "GitLab token"),
     ("gldt-", "GitLab token"),
     ("glrt-", "GitLab token"),
@@ -67,7 +70,7 @@ fn assignment() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
         Regex::new(
-            r#"(?i)\b((?:password|passwd|pwd|passphrase|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|cookie|credentials?)"?(\s*[:=]\s*|\s+is\s+)(["']?))([^\s"',;&<>]{4,})"#,
+            r#"(?i)\b((?:[a-z0-9_-]*(?:_key|token(?:[_-][a-z0-9_-]+)?|secret[a-z0-9_-]*|password[a-z0-9_-]*)|password|passwd|pwd|passphrase|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|cookie|credentials?)"?(\s*[:=]\s*|\s+is\s+)(["']?))([^\s"',;&<>]{4,})"#,
         )
         .expect("valid")
     })
@@ -208,6 +211,23 @@ fn known_word_kind(w: &str) -> Option<&'static str> {
     None
 }
 
+fn embedded_token() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| {
+        let prefixes = PREFIXES
+            .iter()
+            .map(|(prefix, _)| *prefix)
+            .chain(["sk-", "eyJ"])
+            .map(regex::escape)
+            .collect::<Vec<_>>()
+            .join("|");
+        Regex::new(&format!(
+            r"[^\p{{L}}\p{{N}}]((?:{prefixes})[a-zA-Z0-9_.+-]+)"
+        ))
+        .expect("valid embedded credential pattern")
+    })
+}
+
 /// What kind of secret a single word is, if it is one.
 fn word_kind(w: &str) -> Option<&'static str> {
     if w.strip_suffix(['.', ':', '!'])
@@ -216,7 +236,24 @@ fn word_kind(w: &str) -> Option<&'static str> {
     {
         return None;
     }
+    // AWS secret access keys are 40 base64 characters and may contain slashes.
+    let aws_shape = w.len() == 40
+        && w.contains('/')
+        && w.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'/' | b'+'))
+        && w.bytes().any(|c| c.is_ascii_lowercase())
+        && w.bytes().any(|c| c.is_ascii_uppercase())
+        && w.bytes().any(|c| c.is_ascii_digit());
+    if aws_shape {
+        return Some("possible AWS secret access key");
+    }
     known_word_kind(w)
+        .or_else(|| {
+            // A pasted credential can follow punctuation inside an otherwise ordinary word.
+            embedded_token()
+                .captures_iter(w)
+                .find_map(|capture| known_word_kind(capture[1].trim_end_matches('.')))
+        })
         .or_else(|| looks_random(w.trim_end_matches(['.', ':'])).then_some("random-looking token"))
 }
 
