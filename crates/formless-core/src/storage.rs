@@ -7626,7 +7626,7 @@ impl Store {
             )?;
             if let Some(writer) = writer {
                 st.ex(
-                    "INSERT OR IGNORE INTO tool_kv_writers(namespace,tool_id) VALUES(?1,?2)",
+                    "INSERT OR IGNORE INTO tool_kv_writers(namespace,tool_id) SELECT ?1,id FROM tools WHERE id=?2",
                     params![namespace, writer],
                 )?;
             }
@@ -12580,6 +12580,28 @@ mod session_selection_store;
 #[cfg(test)]
 mod tool_data_savepoint_tests {
     use super::*;
+
+    #[test]
+    fn draft_tool_data_writes_do_not_require_a_registry_row() {
+        let store = Store::open_in_memory().unwrap();
+        let value = serde_json::json!(42);
+        store
+            .kv_set_by_tool("shared:fixture", "result", &value, Some("test:draft"))
+            .unwrap();
+        assert_eq!(
+            store.kv_get("shared:fixture", "result").unwrap(),
+            Some(value)
+        );
+        let writers: i64 = store
+            .conn
+            .query_row(
+                "SELECT COUNT(*) FROM tool_kv_writers WHERE namespace='shared:fixture'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(writers, 0);
+    }
 
     #[test]
     fn tool_data_write_uses_savepoint_inside_registry_transaction() {
