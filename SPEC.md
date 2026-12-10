@@ -1976,8 +1976,13 @@ pasting paths.
 - `/compare MODEL_A MODEL_B [prompt]` (`CompareModels {session_id,
   models, prompt?}`, 2–4 models) forks the Session once per model, sets
   each fork's model, and asks the prompt there, or, without one, the
-  Session's last message again (forked just before it). The original
-  Session is left as it was.
+  last standalone user turn again (forked just before it); steer messages
+  are not prompts. Comparisons are refused while the original Session has
+  an active Run, and snapshots end at the last completed assistant turn,
+  excluding an unfinished turn and everything after it.
+  Each fork starts a full Run with tools against the original Session's
+  shared working directory, so tool side effects can happen once per model.
+  The original Session is left as it was.
 - When every fork's Run has ended, `ComparisonReady {session_id,
   comparison_id, results}` goes to the original Session: per model its
   answer, status, duration, tokens, steps and cost (when priced), and the
@@ -3054,7 +3059,14 @@ suite cannot measure preferences.
 
 - **Built-ins:** `remember({text, scope?})` saves a note of at most 300
   characters. `scope` is `global` (the default) or
-  `project:<absolute path>`. A duplicate (same scope, same text ignoring
+  `project:<absolute path>`. Project scopes use a native absolute filesystem
+  path and are limited to 4,096 UTF-8 bytes including the prefix. Whitespace,
+  control characters and bidirectional text controls are refused. Local paths
+  are canonicalised when resolvable (including symlinks). Missing paths and
+  Windows UNC shares are normalised lexically; the daemon does not contact a
+  network share to validate a memory label. Normalisation removes redundant
+  separators, dot components and trailing separators except at a root. Legacy
+  scopes that fail validation are excluded from newly rendered prompts. A duplicate (same scope, same text ignoring
   case and spacing) refreshes the existing note without changing its enabled
   state; if it is disabled, the agent and user are told it remains off.
   `forget({id})` deletes one.
@@ -3374,7 +3386,7 @@ safety bounds are stated explicitly.
 ### 8.4 Sandboxed replay (the promotion gate)
 
 - Before contacting the candidate-generation provider, freeze a **server-owned
-  replay manifest** from recent terminal success/failure Invocations. Selection
+  replay manifest** from recent terminal success/failure Invocations of the base version. The trigger window also uses only the current version. Selection
   is independent of outcome: there is no balancing or oversampling of failures.
   `optimiser.replay_pool_limit` defaults to 200 unique inputs (2–512). Scan
   four times that many recent records, then continue if the pool is short of
@@ -3452,6 +3464,14 @@ safety bounds are stated explicitly.
 A guidance proposal is measured on **what the agent does**, not on what
 it says.
 
+- Proposal generation caps each recorded error at 300 characters (including
+  a truncation marker when shortened), Tool signals at 4,000, and all signals
+  at 12,000, preserving UTF-8 boundaries and room for recurring scripts, Run
+  outcomes, and earlier proposals. Both the initial request and the one
+  duplicate-proposal retry check the complete rendered message text, including
+  structured-output framing, against an estimated 16,384-token budget at four
+  UTF-8 bytes per token. The retry keeps the original signals and includes at
+  most 300 characters of rationale and 800 of the matching earlier proposal.
 - Each scenario is a scripted conversation (a task, sometimes with an
   earlier `find_tools` result) sent with the real built-in Tool
   definitions, plus any registry Tools the scenario has loaded.
@@ -3778,25 +3798,28 @@ such as `read_file`, `read_text_file` and `file_read`.
 - **Compatibility.** `Ping` and `Status` report `min_protocol`,
   `max_protocol` and `features` (named optional capabilities); peers use
   the highest version both speak, and the daemon accepts any envelope
-  version in its range. Additive changes (an optional field, a new
+  version in its range. Rust clients fetch `Ping` metadata on connect and
+  send subsequent envelopes at the selected version; if the first probe is
+  rejected, they use the daemon's reported range to retry at the highest
+  common version. Additive changes (an optional field, a new
   request or event type) keep the version: peers ignore unknown fields,
   clients skip events they can't parse, and the daemon answers a request
   type it doesn't know with an `unsupported:` error carrying the request
   id and a `{"code": "unsupported", "type": …}` result. A request that
   fails to parse keeps its id when the id is readable. Removing or
   renaming anything is a new protocol version (rules in
-  `formless-protocol`).
-- A client whose protocol version is outside the daemon's range **refuses to
-  attach** with a clear message (no silent incompatibility) that points to
+  `formless-protocol`). Clients check advertised feature flags before using
+  optional behavior; without `ask_user`, the TUI leaves the question open,
+  explains the missing capability, and sends no answer request.
+- A client whose protocol range does not overlap the daemon's **refuses to
+  attach** with a clear message naming both ranges and pointing to
   `formless daemon restart`. Restart uses protocol shutdown. If an incompatible
   daemon cannot authenticate that request, it directs the user to its service
   manager or original binary and refuses to signal a PID marker that may be stale.
-- On connect, the TUI and `formless run` compare their version with the
-  daemon's (`Status.version`; a daemon that predates it counts as older).
-  If they differ but the protocol matches, for example an old daemon left
-  running after an upgrade, they warn and suggest `formless daemon
-  restart`; in the TUI, `/restart-daemon` restarts it and reconnects.
-  `daemon status` warns too.
+- When protocol ranges overlap, a different `Status.version` alone does not
+  demand a daemon restart. The TUI, `formless run` and `daemon status` still
+  warn about a stale or different daemon build; in the TUI,
+  `/restart-daemon` restarts it and reconnects.
 - **Rebuilds.** A rebuild keeps the version, so the daemon records its
   binary's identity at start (`build`: modification time, size and
   inode) and `Status` reports it with `stale` (the binary on disk has
@@ -4181,11 +4204,15 @@ refresh a cache, nightly cleanup.
     intervals must divide 60 minutes or 24 hours evenly. Use explicit cron
     to schedule uneven gaps at particular clock times.
     `PreviewSchedule {schedule}` returns the cron and up to three projected
-    recurring times from the daemon's current local time. `jobs add` prints
-    them after creation. `formless jobs preview SCHEDULE [--json]` requests
-    the same preview without creating or updating a Job. An empty preview
-    means no upcoming times were returned. Adding a Job performs its own
-    validation.
+    recurring times from the daemon's current local time, as RFC3339 timestamps
+    with their offsets. A cron with no next occurrence returns the same
+    `cron never matches` error as `AddJob`. The web custom-schedule field
+    displays these daemon timestamps unchanged or its error.
+    `formless jobs add` prints the `next_run` returned with the stored Job,
+    rather than making a second time-dependent preview. `formless jobs preview
+    SCHEDULE [--json]` requests the same read-only preview without creating or
+    updating a Job. A successful preview does not guarantee that `jobs add`
+    will accept the prompt or target, or that a Job will fire.
   - Both entry points require a nonblank prompt and a one-shot time strictly
     after now. Relative offsets use checked arithmetic and may be at most
     366 days; zero, past and overflowing times return errors without saving
@@ -6699,6 +6726,22 @@ platform APIs leave the feature inactive and do not retry automatically.
   Credentials, `base_url`, `extra_headers`, auth, the relay, MCP servers and
   hooks are never settable this way, locally or over the relay. The TUI
   (`/panes`) and the web Settings view (Edit) use `SetSetting`.
+
+- **Configuration value validation:** every file load, `config edit` save gate,
+  and `SetSetting` validates the complete resulting configuration with the same
+  rules. Errors identify the setting, its bad value and the accepted range or
+  choices. Fractions and rates are finite and in `[0, 1]`, except
+  `compaction.trigger_fraction`, which is in `(0, 1]`. Spend limits and each
+  model-price component are finite and nonnegative; `context_tokens` and each
+  `model_context_tokens` value are at least 1; `optimiser.promotion_margin_points`
+  is at most 100; and `tools.default_memory_mb` cannot exceed
+  `tools.max_memory_mb`. Replay bounds are `replay_pool_limit` and
+  `replay_min_holdout` in `2..=512`, `replay_holdout_percent` in `10..=90`,
+  and `replay_significance` in `(0, 0.05]`. String choices are shared by file
+  and setting edits, matched case-insensitively and stored in canonical
+  lowercase; supported regional `tui.language` values keep their original
+  spelling. This includes API style, auth mode, tool search, hook events,
+  and the known naming models (or an empty naming model for heuristic titles).
 
 This table is also the help text clients show. The daemon parses it at
 build time (`config::setting_docs`) and serves `{key: {description,

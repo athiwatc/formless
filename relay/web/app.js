@@ -898,7 +898,7 @@
       "continue an interrupted or paused Run": "ทำงานต่อจากที่ถูกขัดจังหวะหรือหยุดไว้",
       "the files the last Run changed, with diffs": "ไฟล์ที่งานล่าสุดแก้ไข พร้อมส่วนที่เปลี่ยน",
       "step mode: pause before each Tool call": "โหมดทีละขั้น: หยุดก่อนเรียกเครื่องมือแต่ละครั้ง",
-      "the same prompt on two models, side by side with time and cost": "ถามคำถามเดียวกันกับสองโมเดล เทียบคำตอบ เวลา และค่าใช้จ่าย",
+      "the same prompt on two models; each can run tools in the shared working directory": "ส่งคำถามเดียวกันให้สองโมเดล แต่ละโมเดลสามารถเรียกใช้เครื่องมือในไดเรกทอรีทำงานที่ใช้ร่วมกันได้",
       "clean up: shows what it frees first": "ล้างข้อมูล: แสดงก่อนว่าจะคืนพื้นที่เท่าไร",
     },
   };
@@ -2183,11 +2183,18 @@
     return lines.join("\n");
   }
   async function compareModelsCommand(arg) {
-    S.sessionCompareGeneration = (S.sessionCompareGeneration || 0) + 1;
+    const generation = S.sessionCompareGeneration = (S.sessionCompareGeneration || 0) + 1;
+    const session_id = S.current, channel = S.channel, conn = S.conn;
     const [a, b, ...rest] = (arg || "").trim().split(/\s+/);
-    if (!a || !b) return note("usage: /compare-models MODEL_A MODEL_B [prompt] (no prompt: your last message again)", true);
-    const r = await act({ type: "compare_models", session_id: S.current, models: [a, b], prompt: rest.join(" ") || null });
-    if (r) { note("comparing " + a + " vs " + b + " in forked Sessions; the answers show here when both finish"); refreshSessions(); }
+    if (!a || !b) return note("usage: /compare-models MODEL_A MODEL_B [prompt] (no prompt: your last standalone user turn again)", true);
+    if (!(await ask({
+      title: "Compare models with tool access?",
+      text: "Each model can run tools in the same working directory. File changes, network sends, and other side effects can happen once per model.",
+      ok: "Run comparison",
+    }))) return;
+    if (generation !== S.sessionCompareGeneration || session_id !== S.current || channel !== S.channel || conn !== S.conn || !S.daemonOnline) return;
+    const r = await act({ type: "compare_models", session_id, models: [a, b], prompt: rest.join(" ") || null });
+    if (r) { note("comparing " + a + " vs " + b + " in forked Sessions; each model runs tools in the shared working directory, so side effects can happen once per model; answers show here when both finish"); refreshSessions(); }
   }
   async function compareSessionsCommand(arg) {
     const trigger = document.activeElement;
@@ -9100,12 +9107,15 @@
     let value;
     if (kind === "bool") value = !(current === "on" || current === true);
     else if (kind === "choice") {
+      const options = settingChoiceValues(key, current, choices);
+      const currentIndex = current == null ? -1 : options.findIndex(choice => String(choice) === String(current));
       const select = h("select", { id: "setting-choice" },
-        h("option", { value: "" }, "default"), settingChoiceValues(key, current, choices).map(choice => h("option", { value: choice }, choice)));
-      select.value = current == null ? "" : String(current);
+        h("option", { value: "" }, "default"), options.map((choice, index) =>
+          h("option", { value: String(index + 1) }, choice === "" ? "heuristic only" : choice)));
+      select.value = currentIndex < 0 ? "" : String(currentIndex + 1);
       const body = h("label", null, "Value ", select);
       if (!await ask({ title: "Set " + key, body, ok: "Save" })) return;
-      value = select.value || null;
+      value = select.value === "" ? null : options[Number(select.value) - 1] ?? null;
     } else {
       const initial = current == null ? "" : kind === "json" || kind === "list" ? JSON.stringify(current) : String(current);
       let draft = initial, error = "";
@@ -9645,7 +9655,9 @@
     const cron = h("input", { type: "text", placeholder: "every weekday at 9am, or 0 9 * * 1-5", spellcheck: "false" });
     const session = h("select", null, h("option", { value: "" }, "A new Session each time"),
       S.sessions.filter((s) => !s.archived).map((s) => h("option", { value: s.id }, s.name)));
-    const preview = h("div", { class: "muted" });
+    const preview = h("div", { class: "muted", role: "status", "aria-live": "polite" });
+    let previewTimer = null;
+    let previewSeq = 0;
     const fields = { time: field("Time", time), day: field("Day", day), at: field("When", at), cron: field("Schedule: plain English or cron (minute hour day month weekday)", cron) };
     const schedule = () => {
       const [hh, mm] = (time.value || "09:00").split(":").map(Number);
@@ -9665,7 +9677,38 @@
       fields.at.classList.toggle("hidden", v !== "once");
       fields.cron.classList.toggle("hidden", v !== "cron");
       const s = schedule();
+      const seq = ++previewSeq;
+      if (previewTimer !== null) clearTimeout(previewTimer);
+      if (v === "cron") {
+        if (!s.cron) {
+          preview.textContent = "";
+          preview.className = "muted";
+          preview.setAttribute("role", "status");
+          return;
+        }
+        preview.textContent = "Previewing schedule…";
+        preview.className = "muted";
+        preview.setAttribute("role", "status");
+        previewTimer = setTimeout(async () => {
+          try {
+            const result = await request({ type: "preview_schedule", schedule: s.cron });
+            if (seq !== previewSeq) return;
+            const next = Array.isArray(result.next) ? result.next : [];
+            preview.textContent = "Runs " + describeCron(result.cron) + " (" + result.cron + ")" + (next.length ? " · Next: " + next.join(", ") : "");
+            preview.className = "muted";
+            preview.setAttribute("role", "status");
+          } catch (e) {
+            if (seq !== previewSeq) return;
+            preview.textContent = "Schedule preview failed: " + (e.message || String(e));
+            preview.className = "error";
+            preview.setAttribute("role", "alert");
+          }
+        }, 250);
+        return;
+      }
       preview.textContent = s.cron ? "Runs " + describeCron(s.cron) + " (" + s.cron + ")" : s.at ? "Runs once at " + s.at : "";
+      preview.className = "muted";
+      preview.setAttribute("role", "status");
     };
     for (const el of [when, time, day, at, cron]) el.addEventListener("input", sync);
     when.addEventListener("change", sync);
@@ -10510,7 +10553,7 @@
     { name: "gc", group: "Settings", desc: "clean up: shows what it frees first", run: () => showGc() },
     { name: "summarise-branch", args: "SOURCE_SESSION", group: "Session", desc: "generate a branch summary for review, then insert one note here", run: summariseBranchCommand },
     { name: "compare", args: "SESSION_A SESSION_B", group: "Session", desc: "compare stored branch messages and recorded usage (no model call)", run: compareSessionsCommand },
-    { name: "compare-models", args: "MODEL_A MODEL_B [PROMPT]", group: "Run control", desc: "the same prompt on two models, side by side with time and cost", run: compareModelsCommand },
+    { name: "compare-models", args: "MODEL_A MODEL_B [PROMPT]", group: "Run control", desc: "the same prompt on two models; each can run tools in the shared working directory", run: compareModelsCommand },
     { name: "step", group: "Run control", desc: "step mode: pause before each Tool call", run: async () => {
       S.stepMode = !S.stepMode;
       if (await act({ type: "set_step_mode", session_id: S.current, on: S.stepMode })) note(S.stepMode ? "step mode on: the agent stops before each Tool call" : "step mode off");

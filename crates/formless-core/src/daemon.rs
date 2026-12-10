@@ -3399,15 +3399,12 @@ impl Daemon {
                 Ok(serde_json::to_value(s)?)
             }
             Request::DeleteSession { id } => {
+                let undo = self.config()?.daemon.delete_undo_secs;
                 self.stop_session_work(&id).await?;
                 // Hidden now, gone after the undo window (SPEC §5.1).
                 let existed = self.with_store(|st| st.soft_delete_session(&id))?;
                 if existed {
                     self.broadcast(Event::SessionDeleted { id: id.clone() });
-                    let undo = self
-                        .config()
-                        .map(|c| c.daemon.delete_undo_secs)
-                        .unwrap_or(30);
                     let this = self.clone();
                     let sid = id.clone();
                     tokio::spawn(async move {
@@ -9991,46 +9988,83 @@ impl Daemon {
         }
         let _admission = self.forecast_admission.locked();
         let _settings = self.config_guard();
+        if self.runs.locked().contains_key(session_id) {
+            return Err(RequestFailure::busy(
+                "cannot compare while the Session has an active Run; wait for it to finish",
+            )
+            .into());
+        }
         let cfg = self.config()?;
         let comparison_id = uuid::Uuid::new_v4().to_string();
-        let prepared=self.with_store(|st| {
+        let prepared = self.with_store(|st| {
             Self::ensure_session_description_trust(st, session_id)?;
-            let session=st.get_session(session_id)?.context(RequestFailure::not_found("session not found"))?;
-            let (up_to,text)=match prompt.map(|p|p.trim().to_string()).filter(|p|!p.is_empty()) {
-                Some(p)=>(None,p),
-                None=>{
-                    let (_, seq, text)=st.last_user_message(session_id)?.context("nothing to compare: give a prompt, or send a message first")?;
-                    (Some(seq-1),text)
+            let session = st
+                .get_session(session_id)?
+                .context(RequestFailure::not_found("session not found"))?;
+            let (snapshot_up_to, last_standalone_user) =
+                st.model_comparison_context(session_id)?;
+            let (up_to, text) = match prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty())
+            {
+                Some(prompt) => (Some(snapshot_up_to), prompt),
+                None => {
+                    let (seq, text) = last_standalone_user.context(
+                        "nothing to compare: give a prompt, or send a message first",
+                    )?;
+                    (Some(seq.saturating_sub(1).min(snapshot_up_to)), text)
                 }
             };
-            let refusal=|f:&RunForecast| anyhow::Error::new(RequestFailure::invalid(format!("Comparison not started: {} requires forecast confirmation. Batch forecast approval is not supported; review and confirm each model in an individual Session before sending. No comparison forks were created.",f.hint)));
+            let refusal = |f: &RunForecast| {
+                anyhow::Error::new(RequestFailure::invalid(format!("Comparison not started: {} requires forecast confirmation. Batch forecast approval is not supported; review and confirm each model in an individual Session before sending. No comparison forks were created.",f.hint)))
+            };
             // Build prospective forks solely in memory BEFORE any source write.
             // Keep the source mutex/config guard until the real atomic admission.
             if cfg.limits.forecast_confirm_usd.is_some() {
-                let copy=st.preview_copy()?;
+                let copy = st.preview_copy()?;
                 for model in &models {
-                    let fork=copy.fork_session(session_id,None,up_to)?.context("session not found")?;
-                    copy.set_session_model(&fork.id,Some(model.clone()),None)?;
-                    copy.append_message(&fork.id,"user",&text)?;
-                    let input=ForecastInput{session_id:Some(fork.id),..Default::default()};
-                    let selected=self.action_model(&copy,&cfg,&input)?;
-                    let f=self.forecast_estimate_selected(&copy,&cfg,&input,Some(&selected))?;
-                    if f.confirmation_required {return Err(refusal(&f));}
+                    let fork = copy
+                        .fork_session(session_id, None, up_to)?
+                        .context("session not found")?;
+                    copy.set_session_model(&fork.id, Some(model.clone()), None)?;
+                    copy.append_message(&fork.id, "user", &text)?;
+                    let input = ForecastInput {
+                        session_id: Some(fork.id),
+                        ..Default::default()
+                    };
+                    let selected = self.action_model(&copy, &cfg, &input)?;
+                    let f = self.forecast_estimate_selected(&copy, &cfg, &input, Some(&selected))?;
+                    if f.confirmation_required {
+                        return Err(refusal(&f));
+                    }
                 }
             }
             st.transaction(|st| {
-                let mut prepared=Vec::new();
+                let mut prepared = Vec::new();
                 for model in &models {
-                    let fork=st.fork_session(session_id,Some(format!("{} · compare {model}",session.name)),up_to)?.context("session not found")?;
-                    let fork=st.set_session_model(&fork.id,Some(model.clone()),None)?.context("fork disappeared")?;
-                    let message=st.append_message(&fork.id,"user",&text)?;
-                    let input=ForecastInput{session_id:Some(fork.id.clone()),..Default::default()};
-                    let selected=self.action_model(st,&cfg,&input)?;
-                    let forecast=self.forecast_estimate_selected(st,&cfg,&input,Some(&selected))?;
-                    if forecast.confirmation_required {return Err(refusal(&forecast));}
+                    let fork = st
+                        .fork_session(
+                            session_id,
+                            Some(format!("{} · compare {model}", session.name)),
+                            up_to,
+                        )?
+                        .context("session not found")?;
+                    let fork = st
+                        .set_session_model(&fork.id, Some(model.clone()), None)?
+                        .context("fork disappeared")?;
+                    let message = st.append_message(&fork.id, "user", &text)?;
+                    let input = ForecastInput {
+                        session_id: Some(fork.id.clone()),
+                        ..Default::default()
+                    };
+                    let selected = self.action_model(st, &cfg, &input)?;
+                    let forecast =
+                        self.forecast_estimate_selected(st, &cfg, &input, Some(&selected))?;
+                    if forecast.confirmation_required {
+                        return Err(refusal(&forecast));
+                    }
                     let admission = self.prepare_run_admission(st, &cfg, &fork.id, &forecast, None)?;
-                    let run=st.create_run(&fork.id)?;st.record_forecast(&run,&forecast)?;
-                    prepared.push((fork,message,run,admission,model.clone()));
+                    let run = st.create_run(&fork.id)?;
+                    st.record_forecast(&run, &forecast)?;
+                    prepared.push((fork, message, run, admission, model.clone()));
                 }
                 Ok(prepared)
             })
@@ -15679,6 +15713,7 @@ impl Daemon {
     ) -> Result<String> {
         let text = args["text"].as_str().context("text required")?;
         let scope = args["scope"].as_str().unwrap_or("global");
+        crate::memory::validate(text, scope)?;
         // Never store Tool output verbatim (SPEC §7.11): it may carry data
         // the user never meant to keep, and it reaches every Session.
         let cleaned = crate::memory::clean(text);
@@ -19436,6 +19471,25 @@ impl Daemon {
         self.shutdown.cancel();
     }
 
+    async fn purge_expired_deleted_sessions(&self) -> Result<()> {
+        let undo = self.config()?.daemon.delete_undo_secs;
+        let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(undo as i64)).to_rfc3339();
+        for id in self
+            .with_store(|st| st.sessions_deleted_before(&cutoff))
+            .unwrap_or_default()
+        {
+            if let Err(error) = self.purge_session(&id).await {
+                self.broadcast(Event::Note {
+                    session_id: Some(id.clone()),
+                    text: format!(
+                        "Session cleanup incomplete; artifact records retained: {error:#}"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub async fn serve(self: Arc<Self>) -> Result<()> {
         // Claim the transport before PID publication or any startup loop.
         let listener = self.claim_listener()?;
@@ -19451,23 +19505,8 @@ impl Daemon {
             }
         }
         // Deletes whose undo window passed while the daemon was down.
-        let undo = self
-            .config()
-            .map(|c| c.daemon.delete_undo_secs)
-            .unwrap_or(30);
-        let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(undo as i64)).to_rfc3339();
-        for id in self
-            .with_store(|st| st.sessions_deleted_before(&cutoff))
-            .unwrap_or_default()
-        {
-            if let Err(error) = self.purge_session(&id).await {
-                self.broadcast(Event::Note {
-                    session_id: Some(id.clone()),
-                    text: format!(
-                        "Session cleanup incomplete; artifact records retained: {error:#}"
-                    ),
-                });
-            }
+        if let Err(error) = self.purge_expired_deleted_sessions().await {
+            tracing::warn!("Skipping deleted-session startup cleanup: {error:#}");
         }
         let watcher = {
             let this = self.clone();
@@ -25646,3 +25685,81 @@ mod session_selection_daemon_tests;
 #[cfg(test)]
 #[path = "status_resource_tests.rs"]
 mod status_resource_tests;
+
+#[cfg(test)]
+mod invalid_config_session_retention_tests {
+    use super::*;
+
+    fn invalidate_context_tokens(paths: &Paths) {
+        let text = std::fs::read_to_string(paths.config_file()).unwrap();
+        let mut config: toml::Value = toml::from_str(&text).unwrap();
+        config["provider"]["context_tokens"] = toml::Value::Integer(0);
+        std::fs::write(paths.config_file(), toml::to_string(&config).unwrap()).unwrap();
+    }
+
+    fn temp_paths(tag: &str) -> (std::path::PathBuf, Paths) {
+        let base = std::env::temp_dir().join(format!("fl-{tag}-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        (base, paths)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_config_skips_startup_purge_of_sessions_with_a_longer_undo_window() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let (base, paths) = temp_paths("invalid-session-retention");
+        let mut config = Config::default();
+        config.daemon.delete_undo_secs = 3600;
+        config.save(&paths).unwrap();
+        let store = Store::open(&paths.db_file()).unwrap();
+        let id = store.create_session(Some("Undoable".into())).unwrap().id;
+        assert!(store.soft_delete_session(&id).unwrap());
+        drop(store);
+
+        let deleted_at = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
+        let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+        db.execute(
+            "UPDATE sessions SET deleted_at=?1 WHERE id=?2",
+            rusqlite::params![deleted_at, id],
+        )
+        .unwrap();
+        drop(db);
+        invalidate_context_tokens(&paths);
+
+        let daemon = Daemon::new(paths.clone()).unwrap();
+        let store = Store::open(&paths.db_file()).unwrap();
+        assert!(daemon.purge_expired_deleted_sessions().await.is_err());
+        assert!(store.session_deleted(&id).unwrap());
+
+        drop(daemon);
+        drop(store);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_config_refuses_delete_without_soft_deleting_the_session() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let (base, paths) = temp_paths("invalid-session-delete");
+        Config::default().save(&paths).unwrap();
+        let store = Store::open(&paths.db_file()).unwrap();
+        let id = store
+            .create_session(Some("Still active".into()))
+            .unwrap()
+            .id;
+        invalidate_context_tokens(&paths);
+
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let error = daemon
+            .handle(Request::DeleteSession { id: id.clone() })
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("provider.context_tokens"),
+            "{error:#}"
+        );
+        assert!(!store.session_deleted(&id).unwrap());
+
+        drop(daemon);
+        drop(store);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}
