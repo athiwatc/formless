@@ -305,6 +305,57 @@ inspection before retrying; no destructive replacement fallback is used.
 Existing symbolic links keep writing through to their targets,
 and descriptor/device streams retain their existing direct-write behavior.
 
+#### Bring chats from another app
+
+Use an already-exported file on disk. These imports never start a daemon,
+sign in, call a provider, or fetch attachments. If Formless is running, use
+`formless daemon stop` before saving the import. Omit `--from` to import a
+native Formless Session bundle as before.
+
+```bash
+formless sessions import --from chatgpt --dry-run conversations.json
+formless sessions import --from chatgpt conversations.json
+formless sessions import --from claude ./unpacked-claude-export
+formless sessions import --from jsonl chats.jsonl
+formless sessions list --tag import:chatgpt
+```
+
+ChatGPT and Claude accept a conversation object or an array of conversations
+in a JSON file. For a directory, unpack the export first: Formless reads
+`conversations.json` and `conversations-*.json` / `conversations_*.json` in
+filename order if present (ignoring account and project files). Otherwise it
+reads all top-level JSON files. JSONL directories use top-level `.jsonl`
+files. JSONL takes one conversation per nonblank line, for example:
+
+```jsonl
+{"title":"Garden plan","messages":[{"role":"user","content":"Plant mint?"},{"role":"assistant","content":"Use a pot.","created_at":"2026-01-01T12:00:00Z"}]}
+```
+
+JSONL messages accept plain text or typed content parts (for example,
+`{"type":"text","text":"Use a pot."}`). Each format keeps the original title
+and available conversation/message timestamps in message `meta.import`
+(the stored message timestamp itself is the time of import). New Sessions are
+tagged `import:chatgpt`, `import:claude` or `import:jsonl` and their text is
+immediately searchable. A later import creates new Sessions; it does not
+overwrite an earlier import.
+Terminal controls in imported text and visible titles are escaped, not run.
+
+Human/user and ordinary assistant turns stay conversational. System,
+developer, tool/function and unknown roles, and ChatGPT assistant tool
+calls, are stored as labeled notes rather than instructions or executable
+calls. Unsupported parts, including images, files, and canvas artifacts,
+appear as bracketed notes in the transcript. ChatGPT preserves only the
+path ending at `current_node`; the report counts abandoned branch tips and
+their discarded messages separately.
+
+`--dry-run` counts conversations and messages that would be imported and
+those skipped, without creating a profile or changing any files. Empty
+conversations and blank messages with no note are skipped; messages on
+abandoned branches are included in the skipped-message count. Errors name
+the filename and 1-based conversation index (plus the physical line for
+JSONL). The whole input is validated before saving any Sessions.
+A conversation too large to open in one Session must be split before import.
+
 ### Reporting a bug
 
 ```bash
@@ -478,7 +529,7 @@ Tokens are kept in the keychain (plus a `0600` fallback file) and refreshed auto
 
 ### Profiles and environment variables
 
-`--profile <name>` is a global flag: it gives an isolated daemon, data dir and config dir, which is the safe way to try dangerous Tools.
+`--profile <name>` is a global flag: it gives an isolated daemon, data dir and config dir, which is the safe way to try dangerous Tools. `profiles list` reports each profile's owned data and config size in bytes, including in JSON as `size_bytes`; the default profile's size excludes discovered named-profile directories.
 
 Names use 1–64 ASCII letters, digits, `-` or `_`, starting with a letter or digit.
 Default-owned names such as `commands`, `artifacts`, `backups`, `mcp`, `models`,
@@ -490,9 +541,27 @@ roots and recover them manually before reset/uninstall; no legacy folder is
 automatically moved or deleted. Your ordinary `commands/*.md` templates remain
 part of the default profile, never a removable profile named `commands`.
 
+Clone a profile to experiment without hand-copying its state. The source daemon
+is stopped and allowed to release its profile before data is copied. Stored
+default and named-provider API keys and OAuth tokens are saved under the new
+profile's keychain name; environment-provided credentials are not copied. The
+clone receives a new relay pairing secret, and cloning the default profile does
+not include discovered named profiles. `--config-only` omits profile data;
+`--without-sessions` keeps profile data such as Tools but removes Sessions from
+the copied database. Artifact and skill paths under the profile's data tree are
+rebased for the clone or rename; paths to external files are preserved. Renaming
+moves a profile's data and config and re-keys its
+stored API, named-provider, OAuth and relay credentials; the profile daemon must
+already be stopped.
+
 ```bash
 formless --profile sandbox
-formless profiles list           # every profile, whether its daemon runs, where its data is
+formless profiles list           # every profile, daemon status, data size and location
+formless profiles list --json    # includes size_bytes for each profile
+formless profiles clone default scratch
+formless profiles clone scratch config-copy --config-only
+formless profiles clone scratch tools-copy --without-sessions
+formless profiles rename work2 work
 formless profiles rm sandbox     # stops its daemon, deletes its data, config and secrets
 ```
 
