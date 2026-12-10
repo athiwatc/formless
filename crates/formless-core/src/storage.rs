@@ -4400,6 +4400,9 @@ impl Store {
         overlap: Option<&str>,
         deliver: Option<&serde_json::Value>,
     ) -> Result<()> {
+        if let Some(targets) = deliver {
+            crate::jobs::validate_delivery(targets)?;
+        }
         if let Some(o) = overlap {
             self.ex("UPDATE jobs SET overlap=?2 WHERE id=?1", params![id, o])?;
         }
@@ -4448,6 +4451,15 @@ impl Store {
         self.ex(
             "UPDATE job_runs SET status=?2, detail=CASE WHEN ?3='' THEN detail ELSE ?3 END, cost=?4, finished_at=?5 WHERE id=?1",
             params![id, status, detail, cost, now()],
+        )?;
+        Ok(())
+    }
+
+    /// Delivery can finish after the Run. Preserve its duration and scheduling notes.
+    pub(crate) fn append_job_delivery_detail(&self, id: &str, detail: &str) -> Result<()> {
+        self.ex(
+            "UPDATE job_runs SET detail=CASE WHEN detail='' THEN ?2 ELSE detail || '; ' || ?2 END WHERE id=?1",
+            params![id, detail],
         )?;
         Ok(())
     }

@@ -15509,19 +15509,29 @@ impl Daemon {
         let Some(target) = job.deliver.clone() else {
             return;
         };
-        let answer = self
-            .with_reader(|st| st.list_messages(session_id))
-            .ok()
-            .and_then(|m| m.into_iter().rev().find(|m| m.role == "assistant"))
-            .map(|m| m.content)
-            .unwrap_or_default();
-        let (this, status) = (self.clone(), status.to_string());
+        let answer = if status == "completed" {
+            self.with_reader(|st| st.list_messages(session_id))
+                .ok()
+                .and_then(|m| m.into_iter().rev().find(|m| m.role == "assistant"))
+                .map(|m| m.content)
+                .unwrap_or_default()
+        } else {
+            String::new()
+        };
+        let (this, status, session_id) = (self.clone(), status.to_string(), session_id.to_string());
         tokio::spawn(async move {
-            let lines = crate::jobs::deliver(&target, &this.http, &job, &status, &answer).await;
+            let lines = crate::jobs::deliver_for_session(
+                &target,
+                &job,
+                Some(&session_id),
+                &status,
+                &answer,
+            )
+            .await;
             if !lines.is_empty() {
                 let detail = lines.join("; ");
                 let _ = this.with_store(|st| {
-                    st.job_run_finish(&row, &status, &detail, cost)?;
+                    st.append_job_delivery_detail(&row, &detail)?;
                     st.audit("daemon", "job.deliver", &format!("{}: {detail}", job.id))
                 });
                 this.broadcast(Event::JobsChanged);
@@ -19646,6 +19656,9 @@ fn patch_job_delivery(
         delivery.clear();
     } else {
         for (target, value) in patch {
+            if !matches!(target.as_str(), "notify" | "file" | "webhook") {
+                anyhow::bail!("unknown job delivery field");
+            }
             if value.is_null() {
                 delivery.remove(target);
             } else {

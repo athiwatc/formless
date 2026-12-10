@@ -4262,6 +4262,12 @@ refresh a cache, nightly cleanup.
   --to-file PATH --webhook URL`) sends the answer when the firing's Run
   ends: a desktop notification, a Markdown entry appended to a file,
   and/or a JSON POST (`job_id, prompt, status, answer, session_id`).
+  A webhook receives the actual firing Session ID. Webhook requests require
+  HTTPS and public addresses, connect only to the validated addresses, use
+  no proxies or redirects, and cap serialized JSON at 64 KiB. Delivery
+  history and audit entries record the webhook host. File destinations must
+  be absolute regular-file paths. File and notification deliveries execute
+  on bounded blocking workers with a 15-second deadline.
   Desktop delivery runs off the daemon executor and gives the notifier
   five seconds to submit the message. On Windows, Jobs and Tool notifications
   use the BurntToast module in Windows PowerShell under an interactive login.

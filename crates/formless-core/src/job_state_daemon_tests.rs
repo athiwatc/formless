@@ -562,13 +562,13 @@ async fn set_job_options_replaces_delivery_targets() {
         .handle(Request::SetJobOptions {
             id: job.id.clone(),
             overlap: None,
-            deliver: Some(json!({"file": "/tmp/replacement.md"})),
+            deliver: Some(json!({"file": std::env::temp_dir().join("replacement.md")})),
         })
         .await
         .unwrap();
     assert_eq!(
         f.job(&job.id).deliver,
-        Some(json!({"file": "/tmp/replacement.md"}))
+        Some(json!({"file": std::env::temp_dir().join("replacement.md")}))
     );
 
     f.daemon()
