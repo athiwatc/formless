@@ -1,0 +1,55 @@
+---
+source: crates/formless-tui/src/render_snapshots.rs
+expression: "format!(\"{buffer:?}\")"
+---
+Buffer {
+    area: Rect { x: 0, y: 0, width: 80, height: 24 },
+    content: [
+        " ◇ Formless  Chat  Sessions  Tools  Metrics  Proposals  Settings          Tab ⇥ ",
+        "╭ Chat ────────────────────────────────────────────────────────────────────────╮",
+        "│▍You                                                                          │",
+        "│  Summarize the release notes.                                                │",
+        "│                                                                              │",
+        "│▍Formless                                                                     │",
+        "│  The release includes:                                                       │",
+        "│                                                                              │",
+        "│  • Faster search                                                             │",
+        "│  • Unicode labels: 東京                                                      │", // hidden by multi-width symbols: [(22, " "), (24, " ")]
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "│                                                                              │",
+        "╰──────────────────────────────────────────────────────────────────────────────╯",
+        "╭ Message › to: Release notes ────────── Enter steer · Ctrl+J queue · Esc stop ╮",
+        "│steer › Add an example.                                                       │",
+        "╰──────────────────────────────────────────────────────────────────────────────╯",
+        " ● running │ Release notes │ test-model     Enter send · / commands · Tab views ",
+    ],
+    styles: [
+        x: 0, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 12, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD | REVERSED,
+        x: 18, y: 0, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 0, y: 1, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 2, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 5, y: 2, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 5, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 10, y: 5, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 7, y: 6, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 14, y: 6, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 40, y: 20, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 79, y: 20, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 21, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 9, y: 21, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 1, y: 23, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 10, y: 23, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 13, y: 23, fg: Reset, bg: Reset, underline: Reset, modifier: BOLD,
+        x: 26, y: 23, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+        x: 39, y: 23, fg: Reset, bg: Reset, underline: Reset, modifier: NONE,
+        x: 44, y: 23, fg: Reset, bg: Reset, underline: Reset, modifier: DIM,
+    ]
+}

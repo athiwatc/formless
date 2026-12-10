@@ -820,6 +820,7 @@ pub struct Shell {
     resource_controls: Vec<FocusHandle>,
     resource_anchors: Vec<gpui_kit::ScrollAnchor>,
     resource_confirm: Option<(Destination, u64, Option<usize>, usize)>,
+    resource_job_preview: Option<crate::manage::JobSchedulePreview>,
     resource_input: Entity<InputState>,
     resource_schedule: Entity<InputState>,
     resource_error: Option<String>,
@@ -1096,6 +1097,7 @@ impl Shell {
                 .map(|_| gpui_kit::ScrollAnchor::for_handle(resource_body.clone()))
                 .collect(),
             resource_confirm: None,
+            resource_job_preview: None,
             resource_input,
             resource_schedule,
             resource_error: None,
@@ -2036,6 +2038,7 @@ impl Shell {
         self.topic_ui.reset_connection();
         self.resource_pages.clear();
         self.resource_confirm = None;
+        self.resource_job_preview = None;
         self.resource_error = None;
         self.resource_result = None;
         *self.blocks.borrow_mut() = Timeline::new(Vec::new());
@@ -2830,6 +2833,7 @@ impl Shell {
                     && self.resource_input.read(cx).value().trim() == text
                     && self.resource_schedule.read(cx).value().trim() == schedule
                 {
+                    self.resource_job_preview = None;
                     self.resource_input
                         .update(cx, |input, cx| input.set_value("", window, cx));
                     self.resource_schedule
@@ -2842,6 +2846,30 @@ impl Shell {
             } => {
                 if self.destination == destination {
                     self.resource_result = Some(notice);
+                }
+            }
+            ClientUpdate::JobSchedulePreview {
+                prompt,
+                schedule,
+                result,
+            } => {
+                if self.destination == Destination::Jobs
+                    && self.resource_input.read(cx).value().trim() == prompt
+                    && self.resource_schedule.read(cx).value().trim() == schedule
+                {
+                    match result.and_then(|value| {
+                        crate::manage::JobSchedulePreview::from_response(prompt, schedule, value)
+                    }) {
+                        Ok(preview) => {
+                            self.resource_job_preview = Some(preview);
+                            self.resource_error = None;
+                        }
+                        Err(error) => {
+                            self.resource_job_preview = None;
+                            self.resource_error =
+                                Some(format!("Could not preview schedule: {error}"));
+                        }
+                    }
                 }
             }
             ClientUpdate::AttachmentStaged(outcome) => {
@@ -4114,6 +4142,7 @@ impl Shell {
         let previous = self.destination;
         if previous != destination {
             self.resource_confirm = None;
+            self.resource_job_preview = None;
             self.resource_error = None;
             self.resource_result = None;
             self.resource_input = cx.new(|cx| {
@@ -6197,12 +6226,24 @@ impl Shell {
             .composer
             .secondary
             .map(|_| button("composer-secondary", Command::SendSecondary, cx).outline());
+        let attach_tooltip = self
+            .attachments
+            .pending
+            .as_ref()
+            .and_then(|report| report.attachment_limits())
+            .map(|limits| {
+                let max_file_bytes = usize::try_from(limits.max_file_bytes)
+                    .map(format_bytes)
+                    .unwrap_or_else(|_| format!("{} bytes", limits.max_file_bytes));
+                format!("Attach files (up to {max_file_bytes} each)")
+            })
+            .unwrap_or_else(|| "Attach files".into());
         let attach = Button::new("composer-attach")
             .small()
             .outline()
             .icon(attachments::icon(gpui_kit::assets::IconName::Paperclip))
             .accessibility_label("Attach files")
-            .tooltip("Attach files (up to 20 MiB each)")
+            .tooltip(attach_tooltip)
             .disabled(
                 inert
                     || !self.client_connected

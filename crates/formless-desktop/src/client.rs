@@ -238,6 +238,11 @@ pub enum Update {
         destination: Destination,
         notice: String,
     },
+    JobSchedulePreview {
+        prompt: String,
+        schedule: String,
+        result: Result<Value, String>,
+    },
 }
 
 pub enum Command {
@@ -250,6 +255,10 @@ pub enum Command {
         destination: Destination,
         request: Request,
         label: String,
+    },
+    PreviewJobSchedule {
+        prompt: String,
+        schedule: String,
     },
     StageAttachments(attachments::Operation),
     UndoDelete(uuid::Uuid),
@@ -861,6 +870,10 @@ enum Pending {
         run_job: bool,
         add: Option<(String, String)>,
     },
+    JobSchedulePreview {
+        prompt: String,
+        schedule: String,
+    },
     Attachment(Box<attachments::Work>),
     RunReconcile(Box<run_actions::Recovery>),
     RestoreSession(crate::run_actions::DeleteUndo),
@@ -947,7 +960,10 @@ enum Pending {
         operation: uuid::Uuid,
         query: String,
     },
-    Ping,
+    Ping {
+        protocol: u32,
+        retry: bool,
+    },
     MainBackendSubscription,
     Subscribe,
     Sessions,
@@ -1065,6 +1081,8 @@ struct Engine {
     epoch: u64,
     prepared: Option<Box<Preparation>>,
     next_id: u64,
+    negotiated_protocol: Option<u32>,
+    protocol_range_override: Option<(u32, u32)>,
     ready: bool,
     active: Option<String>,
     generation: u64,
@@ -1076,7 +1094,36 @@ struct Engine {
     dirty_list: bool,
 }
 
+fn daemon_protocol_range_from_mismatch(error: &str) -> Option<(u32, u32)> {
+    let range = error.split_once("daemon ")?.1.split_whitespace().next()?;
+    if let Some((min, max)) = range.split_once("..=") {
+        Some((min.parse().ok()?, max.parse().ok()?))
+    } else {
+        let version = range.parse().ok()?;
+        Some((version, version))
+    }
+}
+
+fn incompatible_protocol_error(client: (u32, u32), daemon: (u32, u32)) -> String {
+    format!(
+        "Incompatible daemon protocol: Desktop supports {}..={}, daemon supports {}..={}. Update the desktop and daemon together.",
+        client.0, client.1, daemon.0, daemon.1
+    )
+}
+
+fn rejected_protocol_error(client: (u32, u32), protocol: u32, daemon: (u32, u32)) -> String {
+    format!(
+        "The daemon rejected negotiated protocol {protocol} despite overlapping ranges: Desktop supports {}..={}, daemon supports {}..={}",
+        client.0, client.1, daemon.0, daemon.1
+    )
+}
+
 impl Engine {
+    fn protocol_range(&self) -> (u32, u32) {
+        self.protocol_range_override
+            .unwrap_or((formless_protocol::MIN_PROTOCOL_VERSION, PROTOCOL_VERSION))
+    }
+
     fn topic_command(&mut self, operation: Option<uuid::Uuid>, action: crate::topics::Action) {
         if operation.is_some() {
             self.topics_revision = self.topics_revision.saturating_add(1);
@@ -1513,13 +1560,22 @@ impl Engine {
         self.pending.insert(self.next_id, pending);
         self.outgoing.push_back(RequestEnvelope {
             id: self.next_id,
-            protocol: PROTOCOL_VERSION,
+            protocol: self
+                .negotiated_protocol
+                .unwrap_or_else(|| self.protocol_range().1),
             request,
         });
     }
 
     fn begin(&mut self) {
-        self.request(Request::Ping, Pending::Ping);
+        let protocol = self.protocol_range().1;
+        self.request(
+            Request::Ping,
+            Pending::Ping {
+                protocol,
+                retry: false,
+            },
+        );
     }
 
     fn subscribe(&mut self) {
@@ -2296,6 +2352,22 @@ impl Engine {
                     });
                 }
             }
+            Command::PreviewJobSchedule { prompt, schedule } => {
+                if self.ready {
+                    self.request(
+                        Request::PreviewSchedule {
+                            schedule: schedule.clone(),
+                        },
+                        Pending::JobSchedulePreview { prompt, schedule },
+                    );
+                } else {
+                    self.updates.push(Update::JobSchedulePreview {
+                        prompt,
+                        schedule,
+                        result: Err("Not connected; nothing was sent.".into()),
+                    });
+                }
+            }
             Command::Refresh => {
                 self.recover_run_actions();
                 self.stream_reload();
@@ -2579,6 +2651,7 @@ impl Engine {
 
     fn receive(&mut self, message: ServerMessage) -> Result<(), String> {
         let definite_rejection = run_actions::definite_rejection(&message);
+        let error_code = message.error_code().map(str::to_owned);
         let (id, result, response_ok) = match message {
             ServerMessage::Event(event) => {
                 if let Some(destination) = self.page {
@@ -2899,8 +2972,48 @@ impl Engine {
                 questions_revision,
                 status_revision,
             } => self.stream_status(owner, questions_revision, status_revision, result),
-            Pending::Ping => {
-                let result = result?;
+            Pending::Ping { protocol, retry } => {
+                let client_range = self.protocol_range();
+                let result = match result {
+                    Ok(result) => result,
+                    Err(error)
+                        if error_code.as_deref()
+                            == Some(formless_protocol::codes::PROTOCOL_MISMATCH)
+                            || error.starts_with("protocol mismatch") =>
+                    {
+                        let Some(daemon_range) = daemon_protocol_range_from_mismatch(&error) else {
+                            return Err(format!(
+                                "The daemon rejected protocol {protocol}; Desktop supports {}..={}, but the daemon did not report its protocol range.",
+                                client_range.0, client_range.1
+                            ));
+                        };
+                        let Some(selected) = formless_protocol::negotiate_ranges(
+                            client_range.0,
+                            client_range.1,
+                            daemon_range.0,
+                            daemon_range.1,
+                        ) else {
+                            return Err(incompatible_protocol_error(client_range, daemon_range));
+                        };
+                        if retry || selected == protocol {
+                            return Err(rejected_protocol_error(
+                                client_range,
+                                protocol,
+                                daemon_range,
+                            ));
+                        }
+                        self.negotiated_protocol = Some(selected);
+                        self.request(
+                            Request::Ping,
+                            Pending::Ping {
+                                protocol: selected,
+                                retry: true,
+                            },
+                        );
+                        return Ok(());
+                    }
+                    Err(error) => return Err(error),
+                };
                 let min = result["min_protocol"]
                     .as_u64()
                     .and_then(|v| u32::try_from(v).ok())
@@ -2909,12 +3022,34 @@ impl Engine {
                     .as_u64()
                     .and_then(|v| u32::try_from(v).ok())
                     .ok_or("The daemon did not advertise its maximum protocol.")?;
-                if formless_protocol::negotiate(min, max).is_none() {
-                    return Err(
-                        "Incompatible daemon protocol. Update the desktop and daemon together."
-                            .into(),
+                let daemon_range = (min, max);
+                let Some(selected) = formless_protocol::negotiate_ranges(
+                    client_range.0,
+                    client_range.1,
+                    daemon_range.0,
+                    daemon_range.1,
+                ) else {
+                    return Err(incompatible_protocol_error(client_range, daemon_range));
+                };
+                if selected != protocol {
+                    if retry {
+                        return Err(rejected_protocol_error(
+                            client_range,
+                            protocol,
+                            daemon_range,
+                        ));
+                    }
+                    self.negotiated_protocol = Some(selected);
+                    self.request(
+                        Request::Ping,
+                        Pending::Ping {
+                            protocol: selected,
+                            retry: true,
+                        },
                     );
+                    return Ok(());
                 }
+                self.negotiated_protocol = Some(selected);
                 self.topics_available = result["features"]
                     .as_array()
                     .is_some_and(|features| features.iter().any(|f| f == "topic_orchestration_v2"));
@@ -3390,6 +3525,13 @@ impl Engine {
                 if self.page == Some(destination) {
                     self.invalidate_page(destination);
                 }
+            }
+            Pending::JobSchedulePreview { prompt, schedule } => {
+                self.updates.push(Update::JobSchedulePreview {
+                    prompt,
+                    schedule,
+                    result,
+                });
             }
             Pending::Page {
                 destination,
@@ -5636,6 +5778,84 @@ mod tests {
     }
 
     #[test]
+    fn desktop_selects_and_retries_at_the_common_protocol() {
+        let mut old_client = Engine {
+            protocol_range_override: Some((41, 41)),
+            ..Engine::default()
+        };
+        old_client.begin();
+        let probe = old_client.outgoing.pop_front().unwrap();
+        assert_eq!(probe.protocol, 41);
+        assert!(matches!(&probe.request, Request::Ping));
+        old_client
+            .receive(ServerMessage::ok(
+                probe.id,
+                json!({"min_protocol":41,"max_protocol":42,"features":[]}),
+            ))
+            .unwrap();
+        assert_eq!(old_client.negotiated_protocol, Some(41));
+        let subscribe = old_client.outgoing.pop_front().unwrap();
+        assert_eq!(subscribe.protocol, 41);
+        assert!(matches!(&subscribe.request, Request::Subscribe { .. }));
+
+        let mut new_client = Engine {
+            protocol_range_override: Some((41, 42)),
+            ..Engine::default()
+        };
+        new_client.begin();
+        let probe = new_client.outgoing.pop_front().unwrap();
+        assert_eq!(probe.protocol, 42);
+        new_client
+            .receive(ServerMessage::err_code(
+                probe.id,
+                formless_protocol::codes::PROTOCOL_MISMATCH,
+                "protocol mismatch: client 42 daemon 41..=41".into(),
+            ))
+            .unwrap();
+        let retry = new_client.outgoing.pop_front().unwrap();
+        assert_eq!(retry.protocol, 41);
+        assert!(matches!(&retry.request, Request::Ping));
+        new_client
+            .receive(ServerMessage::ok(
+                retry.id,
+                json!({"min_protocol":41,"max_protocol":41,"features":[]}),
+            ))
+            .unwrap();
+        assert_eq!(new_client.negotiated_protocol, Some(41));
+        let subscribe = new_client.outgoing.pop_front().unwrap();
+        assert_eq!(subscribe.protocol, 41);
+        assert!(matches!(&subscribe.request, Request::Subscribe { .. }));
+    }
+
+    #[test]
+    fn nonoverlapping_protocol_ranges_fail_before_subscribing_or_retrying_other_errors() {
+        let mut engine = Engine {
+            protocol_range_override: Some((41, 42)),
+            ..Engine::default()
+        };
+        engine.begin();
+        let probe = engine.outgoing.pop_front().unwrap();
+        let error = engine
+            .receive(ServerMessage::err_code(
+                probe.id,
+                formless_protocol::codes::PROTOCOL_MISMATCH,
+                "protocol mismatch: client 42 daemon 43..=44".into(),
+            ))
+            .unwrap_err();
+        assert!(error.contains("41..=42"), "{error}");
+        assert!(error.contains("43..=44"), "{error}");
+        assert!(engine.outgoing.is_empty());
+
+        let mut denied = Engine::default();
+        denied.begin();
+        let probe = denied.outgoing.pop_front().unwrap();
+        assert!(denied
+            .receive(ServerMessage::err(probe.id, "permission denied".into()))
+            .is_err());
+        assert!(denied.outgoing.is_empty());
+    }
+
+    #[test]
     fn rejects_incompatible_or_malformed_protocol_before_subscribing_or_mutating() {
         for value in [
             json!({"min_protocol":2,"max_protocol":2}),
@@ -5878,6 +6098,37 @@ mod tests {
                 matches!(engine.updates.last(), Some(Update::Page { destination: d, result: Ok(_), .. }) if *d == destination)
             );
         }
+    }
+
+    #[test]
+    fn job_schedule_preview_is_read_only_until_the_user_confirms() {
+        let mut engine = ready();
+        engine.command(Command::PreviewJobSchedule {
+            prompt: "synthetic task".into(),
+            schedule: "weekly".into(),
+        });
+        let request = engine.outgoing.pop_front().unwrap();
+        assert!(
+            matches!(request.request, Request::PreviewSchedule { schedule } if schedule == "weekly")
+        );
+        respond(
+            &mut engine,
+            request.id,
+            json!({
+                "schedule":"weekly",
+                "cron":"0 0 * * 1",
+                "assumptions":["weekly defaults to Monday"],
+                "next":["2027-01-04T00:00:00Z"]
+            }),
+        );
+        assert!(matches!(
+            engine.updates.last(),
+            Some(Update::JobSchedulePreview { prompt, schedule, result: Ok(value) })
+                if prompt == "synthetic task"
+                    && schedule == "weekly"
+                    && value["assumptions"][0] == "weekly defaults to Monday"
+        ));
+        assert!(engine.outgoing.is_empty(), "preview must not add a Job");
     }
 
     #[test]

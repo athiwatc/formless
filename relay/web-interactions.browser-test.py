@@ -105,7 +105,7 @@ HOOK = r"""
   };
   F.push = (mode) => {
     F.reveal("settings");
-    S.local=false; S.relayReady=mode !== "offline";
+    S.room="fixture-room"; S.local=false; S.relayReady=mode !== "offline";
     let subscription={endpoint:"https://push-fixture.invalid/only",toJSON(){return {endpoint:this.endpoint};},async unsubscribe(){
       F.localStarted = true;
       await window.recordInteraction("local");
@@ -113,7 +113,17 @@ HOOK = r"""
       subscription=null;
       return true;
     }};
-    Object.defineProperty(navigator,"serviceWorker",{value:{getRegistration:async()=>({pushManager:{getSubscription:async()=>subscription}})}});
+    Object.defineProperty(navigator,"serviceWorker",{value:{getRegistration:async()=>({
+      active:{postMessage:async(message,ports=[])=>{
+        await window.recordInteraction(message.type);
+        const record=message.type==="formless-push-rotation-request"?{state:"none"}
+          :message.type==="formless-push-rotation-cancel"?{state:"disabled",relayEndpoint:null,sourceEndpoint:null,currentEndpoint:subscription?subscription.endpoint:null,revision:"fixture-disabled"}
+          :message.type==="formless-push-rotation-cancel-complete"?{state:"disabled",relayEndpoint:null,sourceEndpoint:null,currentEndpoint:null,revision:"fixture-cleared"}
+          :null;
+        if(record) ports[0]?.postMessage(record);
+      }},
+      pushManager:{getSubscription:async()=>subscription}
+    })}});
     class FixtureSocket extends EventTarget {
       readyState = mode==="offline" ? 3 : 1;
       send(text) {
@@ -350,6 +360,48 @@ def records(page):
     expect(dialog).to_be_hidden()
     assert len(calls(page, "add_job")) == 3
 
+    page.evaluate('void __interaction.draft("job")')
+    task.fill("Keep this recurring task")
+    page.locator("#ask-body label").filter(has=page.get_by_text("Schedule", exact=True)).locator("select").select_option("cron")
+    custom = page.get_by_label("Schedule: plain English or cron (minute hour day month weekday)", exact=True)
+    custom.fill("weekly")
+    page.evaluate('''__interaction.reply("preview_schedule", {
+      schedule:"weekly", cron:"0 0 * * 1",
+      assumptions:["weekly defaults to Monday", "no time specified; using 00:00"],
+      next:["2027-01-04T00:00:00Z"]
+    })''')
+    ok.click()
+    expect(page.locator("#ask-title")).to_have_text("Confirm job schedule")
+    expect(page.locator("#ask-text")).to_contain_text("weekly defaults to Monday")
+    expect(page.locator("#ask-text")).to_contain_text("Resolved cron: 0 0 * * 1")
+    assert len(calls(page, "add_job")) == 3
+    page.locator("#ask-cancel").click()
+    expect(dialog).to_be_hidden()
+    assert len(calls(page, "add_job")) == 3
+
+    page.evaluate('void __interaction.draft("job")')
+    task.fill("Keep this recurring task")
+    page.locator("#ask-body label").filter(has=page.get_by_text("Schedule", exact=True)).locator("select").select_option("cron")
+    page.get_by_label("Schedule: plain English or cron (minute hour day month weekday)", exact=True).fill("weekly")
+    page.evaluate('''__interaction.reply("preview_schedule", {
+      schedule:"weekly", cron:"0 0 * * 1",
+      assumptions:["weekly defaults to Monday", "no time specified; using 00:00"],
+      next:["2027-01-04T00:00:00Z"]
+    })''')
+    ok.click()
+    expect(page.locator("#ask-title")).to_have_text("Confirm job schedule")
+    page.evaluate('''__interaction.reply("add_job", {
+      id:"synthetic-job", next_run:"2027-01-04T00:00:00Z"
+    })''')
+    ok.click()
+    expect(dialog).to_be_hidden()
+    jobs = calls(page, "add_job")
+    assert len(jobs) == 4
+    assert jobs[-1]["cron"] == "weekly"
+    previews = calls(page, "preview_schedule")
+    assert len(previews) == 2
+    assert all(r["schedule"] == "weekly" for r in previews)
+
     page.evaluate('void __interaction.draft("provider")')
     page.get_by_label("Name", exact=True).fill("fixture")
     page.get_by_label("Base URL", exact=True).fill("https://provider.invalid/")
@@ -436,6 +488,9 @@ def push(page, mode):
     assert page.evaluate("sessionStorage.getItem('formless_secret')") is None
     feedback = page.locator("#pair-error")
     assert "local" in actions and (mode == "offline" or "closed" in actions), actions
+    assert "formless-push-rotation-cancel" in actions, actions
+    if mode.startswith("registration-"):
+        assert "formless-push-rotation-request" in actions, actions
     if mode in ("offline", "timeout", "registration-close", "registration-timeout"):
         expect(feedback).to_contain_text("relay did not confirm removal")
         if mode == "timeout":

@@ -1090,3 +1090,47 @@ fn bundled_docs_text_conflicts_with_url_and_keys_modes() {
         assert_eq!(error.kind(), ErrorKind::ArgumentConflict);
     }
 }
+
+#[test]
+fn job_schedule_defaults_are_echoed_before_confirmation_and_editing_is_parseable() {
+    let preview = serde_json::json!({
+        "cron": "0 0 * * 1",
+        "assumptions": ["weekly defaults to Monday", "no time specified; using 00:00"],
+        "next": ["2026-12-07T00:00:00Z"]
+    });
+    let mut input = std::io::Cursor::new(b"y\n".as_slice());
+    let mut output = Vec::new();
+    assert!(
+        super::confirm_schedule_preview("weekly", &preview, false, &mut input, &mut output)
+            .unwrap()
+    );
+    let output = String::from_utf8(output).unwrap();
+    assert!(
+        output.find("Schedule: weekly").unwrap() < output.find("Store this schedule?").unwrap()
+    );
+    assert!(output.contains("Cron: 0 0 * * 1"));
+    assert!(output.contains("Assumption: weekly defaults to Monday"));
+    assert!(output.contains("next: 2026-12-07T00:00:00Z"));
+
+    let cli = super::Cli::try_parse_from([
+        "formless",
+        "jobs",
+        "edit-schedule",
+        "job-id",
+        "every weekday at 9am",
+        "--yes",
+    ])
+    .unwrap();
+    assert!(matches!(
+        cli.cmd,
+        Some(super::Cmd::Jobs {
+            action: super::JobsAction::EditSchedule { id, yes: true, .. }
+        }) if id == "job-id"
+    ));
+
+    let mut empty = std::io::Cursor::new(b"".as_slice());
+    let mut output = Vec::new();
+    assert!(
+        super::confirm_schedule_preview("weekly", &preview, true, &mut empty, &mut output).unwrap()
+    );
+}
