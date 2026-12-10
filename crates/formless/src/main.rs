@@ -20,6 +20,7 @@ mod cli_run_memories;
 mod cli_run_report;
 #[cfg(test)]
 mod cli_runs_filter_tests;
+mod cli_session_import;
 mod cli_session_lookup;
 mod cli_session_org;
 mod cli_session_report;
@@ -45,6 +46,7 @@ mod update_http;
 
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
+use formless_core::capability::cap_family;
 use formless_core::daemon::{daemon_reachable, Daemon};
 use formless_core::provider::probe_blocking;
 use formless_core::{Config, Paths};
@@ -335,8 +337,10 @@ enum Cmd {
         #[command(subcommand)]
         action: PricesAction,
     },
-    /// List or remove profiles (isolated data dirs made with --profile)
-    #[command(after_help = "Examples:\n  formless profiles list\n  formless profiles list --json")]
+    /// List, clone, rename or remove isolated profiles
+    #[command(
+        after_help = "Examples:\n  formless profiles list\n  formless profiles clone default scratch\n  formless profiles rename work2 work\n  formless profiles list --json"
+    )]
     Profiles {
         #[command(subcommand)]
         action: ProfilesAction,
@@ -1422,6 +1426,9 @@ enum McpAction {
     Login {
         /// Configured remote MCP server name
         server: String,
+        /// Print the authorization URL without opening a browser
+        #[arg(long)]
+        no_browser: bool,
     },
     /// Delete a server's stored OAuth tokens
     Logout {
@@ -1439,6 +1446,12 @@ enum McpAction {
         /// Copy env/header values to plaintext config.toml; default skips secrets.
         #[arg(long)]
         copy_secrets: bool,
+        /// Explicitly allow importing servers with unresolved placeholders.
+        #[arg(long)]
+        allow_unresolved: bool,
+        /// Explicitly replace servers whose sanitized name is already configured.
+        #[arg(long)]
+        replace: bool,
     },
     /// The end of a stdio server's stderr log
     Log {
@@ -1596,11 +1609,6 @@ enum ApprovalsAction {
         #[arg(long)]
         json: bool,
     },
-}
-
-/// A Capability's family: "fs" for fs:read:/x, "net" for net:host.
-fn cap_family(cap: &str) -> &str {
-    cap.split(':').next().unwrap_or(cap)
 }
 
 fn approvals_cmd(paths: &Paths, action: ApprovalsAction) -> Result<()> {
@@ -1825,6 +1833,30 @@ enum ProfilesAction {
         #[arg(long)]
         json: bool,
     },
+    /// Copy a profile into a new isolated profile
+    Clone {
+        /// Name of the profile to copy
+        #[arg(value_parser = parse_profile_name)]
+        source: String,
+        /// Name for the new profile
+        #[arg(value_parser = parse_profile_name)]
+        destination: String,
+        /// Copy configuration only, without profile data
+        #[arg(long, conflicts_with = "without_sessions")]
+        config_only: bool,
+        /// Copy profile data but omit Sessions
+        #[arg(long)]
+        without_sessions: bool,
+    },
+    /// Move a stopped profile to a new name
+    Rename {
+        /// Current profile name
+        #[arg(value_parser = parse_profile_name)]
+        old: String,
+        /// New profile name
+        #[arg(value_parser = parse_profile_name)]
+        new: String,
+    },
     /// Delete a profile's data, config and stored secrets
     Rm {
         /// Name of the non-default profile to remove
@@ -1834,6 +1866,79 @@ enum ProfilesAction {
         #[arg(long, visible_alias = "yes")]
         force: bool,
     },
+}
+
+fn profile_owned_path_bytes(path: &std::path::Path, excluded_profiles: &[String]) -> u64 {
+    if excluded_profiles.is_empty() {
+        return formless_core::housekeeping::path_bytes(path);
+    }
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_dir() => std::fs::read_dir(path)
+            .map(|entries| {
+                entries
+                    .flatten()
+                    .filter(|entry| {
+                        let excluded = entry.file_name().to_str().is_some_and(|name| {
+                            excluded_profiles.iter().any(|profile| profile == name)
+                        });
+                        !excluded || !entry.file_type().is_ok_and(|kind| kind.is_dir())
+                    })
+                    .map(|entry| formless_core::housekeeping::path_bytes(&entry.path()))
+                    .sum()
+            })
+            .unwrap_or(0),
+        _ => formless_core::housekeeping::path_bytes(path),
+    }
+}
+
+fn profile_size_bytes(paths: &Paths) -> u64 {
+    let excluded_profiles = if paths.profile == "default" {
+        let mut excluded = vec!["profiles".to_owned()];
+        excluded.extend(
+            paths
+                .list_profiles()
+                .into_iter()
+                .filter(|profile| profile.profile != "default")
+                .map(|profile| profile.profile),
+        );
+        excluded
+    } else {
+        Vec::new()
+    };
+    let data = profile_owned_path_bytes(&paths.data_dir, &excluded_profiles);
+    if paths.data_dir == paths.config_dir {
+        data
+    } else {
+        data.saturating_add(profile_owned_path_bytes(
+            &paths.config_dir,
+            &excluded_profiles,
+        ))
+    }
+}
+
+fn profile_list_row(paths: &Paths, current_profile: &str) -> Value {
+    let last_used = std::fs::metadata(paths.db_file())
+        .and_then(|metadata| metadata.modified())
+        .ok()
+        .map(|modified| {
+            chrono::DateTime::<chrono::Local>::from(modified)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        });
+    serde_json::json!({
+        "name": paths.profile,
+        "current": paths.profile == current_profile,
+        "daemon_running": daemon_reachable(paths),
+        "backup_bytes": formless_core::backup_verification::copies(paths)
+            .iter()
+            .map(|file| formless_core::housekeeping::path_bytes(file))
+            .sum::<u64>(),
+        "size_bytes": profile_size_bytes(paths),
+        "backups": formless_core::backup_verification::list(paths),
+        "last_used": last_used,
+        "data_dir": paths.data_dir,
+        "config_dir": paths.config_dir,
+    })
 }
 
 /// Pure preflight: no daemon, service, keychain or destructive callbacks.
@@ -1862,36 +1967,23 @@ fn profiles_cmd(paths: &Paths, action: ProfilesAction) -> Result<()> {
             for diagnostic in &inventory.diagnostics {
                 eprintln!("warning: {diagnostic}");
             }
-            let rows: Vec<Value> = inventory.profiles
+            let rows: Vec<Value> = inventory
+                .profiles
                 .iter()
-                .map(|p| {
-                    let running = daemon_reachable(p);
-                    let last_used = std::fs::metadata(p.db_file())
-                        .and_then(|m| m.modified())
-                        .ok()
-                        .map(|t| {
-                            chrono::DateTime::<chrono::Local>::from(t)
-                                .format("%Y-%m-%d %H:%M")
-                                .to_string()
-                        });
-                    serde_json::json!({
-                        "name": p.profile,
-                        "current": p.profile == paths.profile,
-                        "daemon_running": running,
-                        "backup_bytes": formless_core::backup_verification::copies(p).iter().map(|f|formless_core::housekeeping::path_bytes(f)).sum::<u64>(),
-                        "backups": formless_core::backup_verification::list(p),
-                        "last_used": last_used,
-                        "data_dir": p.data_dir,
-                        "config_dir": p.config_dir,
-                    })
-                })
+                .map(|profile| profile_list_row(profile, &paths.profile))
                 .collect();
             if json {
                 println!("{}", serde_json::to_string_pretty(&rows)?);
                 return Ok(());
             }
-            let mut tbl =
-                Table::new(&["PROFILE", "DAEMON", "LAST USED", "BACKUP BYTES", "DATA DIR"]);
+            let mut tbl = Table::new(&[
+                "PROFILE",
+                "DAEMON",
+                "LAST USED",
+                "BACKUP BYTES",
+                "SIZE BYTES",
+                "DATA DIR",
+            ]);
             for r in &rows {
                 let mut name = r["name"].as_str().unwrap_or_default().to_string();
                 if r["current"] == true {
@@ -1906,10 +1998,26 @@ fn profiles_cmd(paths: &Paths, action: ProfilesAction) -> Result<()> {
                     },
                     c(r["last_used"].as_str().unwrap_or("never")),
                     c(r["backup_bytes"].to_string()),
+                    c(r["size_bytes"].to_string()),
                     c(r["data_dir"].as_str().unwrap_or_default()),
                 ]);
             }
             tbl.print();
+            Ok(())
+        }
+        ProfilesAction::Clone {
+            source,
+            destination,
+            config_only,
+            without_sessions,
+        } => {
+            clone_profile(paths, &source, &destination, config_only, without_sessions)?;
+            println!("cloned profile '{source}' to '{destination}'");
+            Ok(())
+        }
+        ProfilesAction::Rename { old, new } => {
+            rename_profile(paths, &old, &new)?;
+            println!("renamed profile '{old}' to '{new}'");
             Ok(())
         }
         ProfilesAction::Rm { name, force } => {
@@ -1934,6 +2042,158 @@ fn profiles_cmd(paths: &Paths, action: ProfilesAction) -> Result<()> {
             Ok(())
         }
     }
+}
+
+fn profile_source(paths: &Paths, name: &str) -> Result<Paths> {
+    let source = paths.named(name)?;
+    if name != "default"
+        && !paths
+            .list_profiles()
+            .iter()
+            .any(|profile| profile.profile == name)
+    {
+        return Err(usage(format!(
+            "no profile named {name:?} (see `formless profiles list`)"
+        )));
+    }
+    Ok(source)
+}
+
+fn profile_destination(paths: &Paths, name: &str) -> Result<Paths> {
+    if name == "default" {
+        anyhow::bail!("the default profile can't be replaced or renamed");
+    }
+    let destination = paths.named(name)?;
+    let mut roots = std::collections::HashSet::new();
+    for path in [&destination.data_dir, &destination.config_dir] {
+        if !roots.insert(path.clone()) {
+            continue;
+        }
+        match std::fs::symlink_metadata(path) {
+            Ok(_) => anyhow::bail!(
+                "profile destination already exists at {path:?}; existing files are preserved"
+            ),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+            Err(error) => return Err(error).context("inspect profile destination"),
+        }
+    }
+    Ok(destination)
+}
+
+fn profile_maintenance_pair<T>(
+    source: &Paths,
+    destination: &Paths,
+    prepare: impl FnOnce() -> Result<()>,
+    stop: impl FnOnce() -> Result<()>,
+    change: impl FnOnce(
+        &formless_core::profile_lock::MaintenanceGuard,
+        &formless_core::profile_lock::MaintenanceGuard,
+    ) -> Result<T>,
+) -> Result<T> {
+    source.validate_cleanup_namespace()?;
+    destination.validate_profile_namespace()?;
+    if source.profile == "default" {
+        return profile_maintenance(source, prepare, stop, |source_guard| {
+            if !source_guard.covers(destination)? {
+                anyhow::bail!("profile destination is outside the protected profile namespace");
+            }
+            if formless_core::daemon::endpoint_occupied(destination)? {
+                anyhow::bail!("profile destination became active; no profile data was changed");
+            }
+            change(source_guard, source_guard)
+        });
+    }
+
+    let (source_gate, destination_gate) =
+        formless_core::profile_lock::ProfileLock::maintenance_pair(
+            source,
+            destination,
+            std::time::Duration::from_secs(30),
+        )?;
+    prepare()?;
+    stop()?;
+    let guard = source_gate.freeze_pair(destination_gate)?;
+    if !guard.covers(source)? || !guard.covers(destination)? {
+        anyhow::bail!("profile namespace changed during maintenance; no profile data was changed");
+    }
+    if formless_core::daemon::endpoint_occupied(source)?
+        || formless_core::daemon::endpoint_occupied(destination)?
+    {
+        anyhow::bail!("a profile daemon became reachable; profile data was not changed");
+    }
+    change(&guard, &guard)
+}
+
+fn clone_profile(
+    paths: &Paths,
+    source_name: &str,
+    destination_name: &str,
+    config_only: bool,
+    without_sessions: bool,
+) -> Result<()> {
+    if source_name == destination_name {
+        anyhow::bail!("source and destination profiles must be different");
+    }
+    let source = profile_source(paths, source_name)?;
+    let destination = profile_destination(paths, destination_name)?;
+
+    profile_maintenance_pair(
+        &source,
+        &destination,
+        || {
+            profile_source(paths, source_name)?;
+            profile_destination(paths, destination_name)?;
+            Ok(())
+        },
+        || stop_daemon(&source),
+        |source_guard, destination_guard| {
+            formless_core::profile_transfer::clone_profile(
+                &source,
+                &destination,
+                formless_core::profile_transfer::CloneOptions {
+                    config_only,
+                    without_sessions,
+                },
+                source_guard,
+                destination_guard,
+            )
+        },
+    )
+}
+
+fn rename_profile(paths: &Paths, old_name: &str, new_name: &str) -> Result<()> {
+    if old_name == new_name {
+        anyhow::bail!("old and new profile names must be different");
+    }
+    if old_name == "default" {
+        anyhow::bail!("the default profile can't be renamed");
+    }
+    let source = profile_source(paths, old_name)?;
+    let destination = profile_destination(paths, new_name)?;
+
+    profile_maintenance_pair(
+        &source,
+        &destination,
+        || {
+            profile_source(paths, old_name)?;
+            profile_destination(paths, new_name)?;
+            if formless_core::daemon::daemon_reachable(&source)
+                || formless_core::profile_lock::owner_held(&source)?
+            {
+                anyhow::bail!("cannot rename a running profile; stop its daemon and retry");
+            }
+            Ok(())
+        },
+        || Ok(()),
+        |source_guard, destination_guard| {
+            formless_core::profile_transfer::rename_profile(
+                &source,
+                &destination,
+                source_guard,
+                destination_guard,
+            )
+        },
+    )
 }
 
 #[derive(Subcommand)]
@@ -2235,18 +2495,28 @@ fn exit_cli(code: i32) -> ! {
 
 fn main() {
     let _console = formless_tui::console_encoding::ConsoleEncoding::enable();
-    let cli = match Cli::try_parse() {
+    let code = cli_entry(std::env::args_os());
+    if code != 0 {
+        exit_cli(code);
+    }
+}
+
+fn cli_entry(args: impl IntoIterator<Item = impl Into<std::ffi::OsString> + Clone>) -> i32 {
+    let cli = match Cli::try_parse_from(args) {
         Ok(cli) => cli,
         Err(error) => {
             let _ = error.print();
-            exit_cli(error.exit_code());
+            return error.exit_code();
         }
     };
-    if let Err(e) = run_cli(cli) {
-        if !e.is::<DoctorProblems>() {
-            eprintln!("error: {e:#}");
+    match run_cli(cli) {
+        Ok(()) => 0,
+        Err(e) => {
+            if !e.is::<DoctorProblems>() {
+                eprintln!("error: {e:#}");
+            }
+            exit_code(&e)
         }
-        exit_cli(exit_code(&e));
     }
 }
 
@@ -2368,6 +2638,17 @@ fn run_cli(mut cli: Cli) -> Result<()> {
         let paths = Paths::resolve_read_only(cli.profile.as_deref())?;
         return sessions_compare_cmd(&paths, left, right, *json);
     }
+    if let Some(Cmd::Sessions {
+        action:
+            SessionsAction::Import {
+                file,
+                from: Some(from),
+                dry_run,
+            },
+    }) = &cli.cmd
+    {
+        return cli_session_import::run(file, from.parse()?, *dry_run, cli.profile.as_deref());
+    }
     if let Some(Cmd::Run {
         estimate: true,
         task,
@@ -2432,27 +2713,33 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             None
         };
         use std::io::{IsTerminal, Read};
-        if task.as_str() == "-" && pipeline.schema.as_deref() == Some(std::path::Path::new("-")) {
+        let stdin = std::io::stdin();
+        let schema_stdin = pipeline.schema.as_deref() == Some(std::path::Path::new("-"));
+        let task_stdin = task.as_str() == "-";
+        if task_stdin && schema_stdin {
             return Err(usage("--schema - and task '-' cannot both consume stdin"));
         }
-        let piped = if std::io::stdin().is_terminal()
-            && pipeline.schema.as_deref() != Some(std::path::Path::new("-"))
-        {
+        let ((limits, current_count, current_bytes), piped_attachment) = read_run_attachment_input(
+            attach,
+            attachment_stdin(&stdin, task_stdin || schema_stdin)?,
+            || attachment_budget_state(&paths, session.as_deref()),
+        )?;
+        let piped = if stdin.is_terminal() && !schema_stdin {
             None
-        } else {
+        } else if schema_stdin || task_stdin {
             let mut bytes = Vec::new();
-            let limit = if pipeline.schema.as_deref() == Some(std::path::Path::new("-")) {
+            let limit = if schema_stdin {
                 formless_core::pipeline::MAX_SCHEMA_BYTES
             } else {
-                formless_core::daemon::MAX_ATTACHMENT_BYTES
+                usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX - 1)
             };
-            std::io::stdin()
-                .take((limit + 1) as u64)
-                .read_to_end(&mut bytes)?;
+            stdin.take((limit + 1) as u64).read_to_end(&mut bytes)?;
             if bytes.len() > limit {
                 return Err(usage("piped Run input exceeds its byte limit"));
             }
             Some(bytes)
+        } else {
+            piped_attachment
         };
         let mut prepared = pipeline
             .prepare(task.clone(), piped)
@@ -2467,7 +2754,17 @@ fn run_cli(mut cli: Cli) -> Result<()> {
         }
         let task = prepared.task;
         let stdin = prepared.attachment;
-        let mut files = read_attachments(attach).map_err(usage)?;
+        let extra_count = usize::from(stdin.is_some());
+        let extra_bytes = stdin.as_ref().map_or(0, |bytes| bytes.len() as u64);
+        let mut files = read_attachments(
+            attach,
+            limits,
+            current_count,
+            current_bytes,
+            extra_count,
+            extra_bytes,
+        )
+        .map_err(usage)?;
         if let Some(bytes) = stdin {
             files.push(("stdin.txt".into(), bytes));
         }
@@ -2577,7 +2874,9 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             Cmd::Reset { .. }
                 | Cmd::Uninstall { .. }
                 | Cmd::Profiles {
-                    action: ProfilesAction::Rm { .. }
+                    action: ProfilesAction::Clone { .. }
+                        | ProfilesAction::Rename { .. }
+                        | ProfilesAction::Rm { .. }
                 }
         )
     );
@@ -2907,51 +3206,6 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             pipeline,
         }) => {
             let output = if json { RunOutput::JsonlEvents } else { output };
-            // Piped input: the task itself (`-`) or an attachment.
-            use std::io::{IsTerminal, Read};
-            if task.as_str() == "-" && pipeline.schema.as_deref() == Some(std::path::Path::new("-"))
-            {
-                return Err(usage("--schema - and task '-' cannot both consume stdin"));
-            }
-            let piped = if std::io::stdin().is_terminal()
-                && pipeline.schema.as_deref() != Some(std::path::Path::new("-"))
-            {
-                None
-            } else {
-                let mut buf = Vec::new();
-                let limit = if pipeline.schema.as_deref() == Some(std::path::Path::new("-")) {
-                    formless_core::pipeline::MAX_SCHEMA_BYTES
-                } else {
-                    formless_core::daemon::MAX_ATTACHMENT_BYTES
-                };
-                std::io::stdin()
-                    .take((limit + 1) as u64)
-                    .read_to_end(&mut buf)?;
-                if buf.len() > limit {
-                    return Err(usage("piped Run input exceeds its byte limit"));
-                }
-                Some(buf)
-            };
-            let mut prepared = match pipeline.prepare(task, piped) {
-                Ok(v) => v,
-                Err(e) => {
-                    eprintln!("{e}");
-                    exit_cli(2);
-                }
-            };
-            let task = prepared.task;
-            let attachment = prepared.attachment;
-            // `--attach` files, read and checked before anything starts.
-            let mut files = match read_attachments(&attach) {
-                Ok(f) => f,
-                Err(e) => {
-                    eprintln!("{e}");
-                    exit_cli(2);
-                }
-            };
-            if let Some(bytes) = attachment {
-                files.push(("stdin.txt".into(), bytes));
-            }
             let session = if continue_last || session.as_deref() == Some("last") {
                 match last_run_session(&paths) {
                     Ok(id) => Some(id),
@@ -2963,6 +3217,73 @@ fn run_cli(mut cli: Cli) -> Result<()> {
             } else {
                 session
             };
+            use std::io::{IsTerminal, Read};
+            let stdin = std::io::stdin();
+            let schema_stdin = pipeline.schema.as_deref() == Some(std::path::Path::new("-"));
+            let task_stdin = task.as_str() == "-";
+            if task_stdin && schema_stdin {
+                return Err(usage("--schema - and task '-' cannot both consume stdin"));
+            }
+            let ((limits, current_count, current_bytes), piped_attachment) =
+                match read_run_attachment_input(
+                    &attach,
+                    attachment_stdin(&stdin, task_stdin || schema_stdin)?,
+                    || attachment_budget_state(&paths, session.as_deref()),
+                ) {
+                    Ok(input) => input,
+                    Err(error) if error.is::<Usage>() => {
+                        eprintln!("{error:#}");
+                        exit_cli(2);
+                    }
+                    Err(error) => return Err(error),
+                };
+            // Piped input: the task itself (`-`) or an attachment.
+            let piped = if stdin.is_terminal() && !schema_stdin {
+                None
+            } else if schema_stdin || task_stdin {
+                let mut buf = Vec::new();
+                let limit = if schema_stdin {
+                    formless_core::pipeline::MAX_SCHEMA_BYTES
+                } else {
+                    usize::try_from(limits.max_file_bytes).unwrap_or(usize::MAX - 1)
+                };
+                stdin.take((limit + 1) as u64).read_to_end(&mut buf)?;
+                if buf.len() > limit {
+                    return Err(usage("piped Run input exceeds its byte limit"));
+                }
+                Some(buf)
+            } else {
+                piped_attachment
+            };
+            let mut prepared = match pipeline.prepare(task, piped) {
+                Ok(v) => v,
+                Err(e) => {
+                    eprintln!("{e}");
+                    exit_cli(2);
+                }
+            };
+            let task = prepared.task;
+            let attachment = prepared.attachment;
+            // `--attach` files, read and checked before anything starts.
+            let extra_count = usize::from(attachment.is_some());
+            let extra_bytes = attachment.as_ref().map_or(0, |bytes| bytes.len() as u64);
+            let mut files = match read_attachments(
+                &attach,
+                limits.clone(),
+                current_count,
+                current_bytes,
+                extra_count,
+                extra_bytes,
+            ) {
+                Ok(f) => f,
+                Err(e) => {
+                    eprintln!("{e}");
+                    exit_cli(2);
+                }
+            };
+            if let Some(bytes) = attachment {
+                files.push(("stdin.txt".into(), bytes));
+            }
             let pick = match run_model(&paths, model, effort, role) {
                 Ok(p) => p,
                 Err(e) => {
@@ -3002,6 +3323,7 @@ fn run_cli(mut cli: Cli) -> Result<()> {
                 paths.clone(),
                 task,
                 files,
+                limits,
                 session,
                 pick,
                 dir,
@@ -3250,9 +3572,9 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
         delete_relay_secret, ensure_relay_secret, generate_relay_secret, load_relay_secret,
         save_relay_secret,
     };
-    let mut cfg = Config::load(&paths)?;
     match action {
         RelayAction::Enable { url, rotate } => {
+            let mut cfg = Config::load_file_only(&paths)?;
             let secret = if rotate {
                 let s = generate_relay_secret();
                 save_relay_secret(&paths, &s)?;
@@ -3282,6 +3604,7 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
             Ok(())
         }
         RelayAction::Disable { forget } => {
+            let mut cfg = Config::load_file_only(&paths)?;
             cfg.relay.enabled = false;
             cfg.save(&paths)?;
             if forget {
@@ -3298,6 +3621,7 @@ fn relay_cmd(paths: Paths, action: RelayAction) -> Result<()> {
             Ok(())
         }
         RelayAction::Status { qr, json } => {
+            let cfg = Config::load(&paths)?;
             if json {
                 let running = daemon_reachable(&paths);
                 let devices = if running {
@@ -3551,39 +3875,53 @@ fn print_daemon_status(v: &serde_json::Value) {
     );
 }
 
-#[cfg(target_os = "macos")]
 fn open_browser(url: &str) -> bool {
-    std::process::Command::new("open")
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
+    formless_core::url_opener::open_url(url).is_ok()
 }
 
-#[cfg(target_os = "windows")]
-fn open_browser(url: &str) -> bool {
-    std::process::Command::new("cmd")
-        .args(["/C", "start", "", url])
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
+fn auth_login_browser_message(
+    url: &str,
+    no_browser: bool,
+    login_command: &str,
+    open: impl FnOnce(&str) -> bool,
+) -> String {
+    if no_browser {
+        format!("Open this URL to authorize Formless:\n{url}\nWaiting for the browser callback...")
+    } else if open(url) {
+        format!(
+            "Browser launch requested; waiting for the callback. If it does not open, press Ctrl+C to cancel this login, then rerun `{login_command} --no-browser` to display the authorization URL for manual use."
+        )
+    } else {
+        format!(
+            "Could not open a browser automatically; press Ctrl+C to cancel this login, then rerun `{login_command} --no-browser` to display the authorization URL for manual use."
+        )
+    }
 }
 
-#[cfg(all(unix, not(target_os = "macos")))]
-fn open_browser(url: &str) -> bool {
-    std::process::Command::new("xdg-open")
-        .arg(url)
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .spawn()
-        .is_ok()
+fn mcp_login_browser_message(
+    url: &str,
+    no_browser: bool,
+    open: impl FnOnce(&str) -> bool,
+) -> String {
+    if no_browser {
+        format!(
+            "Open this URL to authorize Formless with the MCP server:\n{url}\nWaiting for the MCP authorization callback..."
+        )
+    } else if open(url) {
+        "Browser launch requested; waiting for the MCP authorization callback. If it does not open, press Ctrl+C to cancel this login, then rerun this command with `--no-browser` to display the authorization URL for manual use.".into()
+    } else {
+        "Could not open a browser automatically; press Ctrl+C to cancel this login, then rerun this command with `--no-browser` to display the authorization URL for manual use.".into()
+    }
 }
 
-#[cfg(not(any(unix, target_os = "windows")))]
-fn open_browser(_url: &str) -> bool {
-    false
+fn web_ui_browser_message(url: &str, no_open: bool, open: impl FnOnce(&str) -> bool) -> String {
+    if no_open {
+        format!("One-time link (works once):\n{url}")
+    } else if open(url) {
+        "Browser launch requested. If it does not open, rerun this command with `--no-open` to print the one-time link.".into()
+    } else {
+        "Could not open a browser automatically; rerun this command with `--no-open` to print the one-time link.".into()
+    }
 }
 
 const OAUTH_CONFIG_EXAMPLE: &str = "\
@@ -3639,15 +3977,10 @@ fn auth_cmd(paths: Paths, action: AuthAction) -> Result<()> {
                 return Err(error.context(OAUTH_CONFIG_EXAMPLE.to_string()));
             }
             let tokens = formless_core::auth::login_with_callback(&paths, &pcfg, |url| {
-                println!("Open this URL to authorize Formless:");
-                println!("{url}");
-                if no_browser {
-                    println!("Waiting for the browser callback...");
-                } else if open_browser(url) {
-                    println!("Browser opened; waiting for the callback...");
-                } else {
-                    println!("Could not open a browser automatically; open the URL manually.");
-                }
+                println!(
+                    "{}",
+                    auth_login_browser_message(url, no_browser, &login, open_browser)
+                );
             })?;
             println!("OAuth login complete.");
             println!(
@@ -4332,14 +4665,24 @@ fn storage_cmd(paths: &Paths, json: bool) -> Result<()> {
     Ok(())
 }
 
+fn with_offline_profile_owner<T>(
+    paths: &Paths,
+    operation: impl FnOnce() -> Result<T>,
+) -> Result<T> {
+    let _owner = formless_core::profile_lock::ProfileLock::owner(paths)?;
+    operation()
+}
+
 /// `formless gc [--dry-run] [--json]`.
 fn gc_cmd(paths: &Paths, dry_run: bool, json: bool) -> Result<()> {
     use formless_core::housekeeping::human_bytes;
     let r = if daemon_reachable(paths) {
         formless_tui::client::request_once(paths, Request::Gc { dry_run })?
     } else {
-        let store = formless_core::Store::open(&paths.db_file())?;
-        formless_core::housekeeping::gc(paths, &store, &Config::load(paths)?, dry_run)?
+        with_offline_profile_owner(paths, || {
+            let store = formless_core::Store::open(&paths.db_file())?;
+            formless_core::housekeeping::gc(paths, &store, &Config::load(paths)?, dry_run)
+        })?
     };
     if json {
         println!("{}", serde_json::to_string_pretty(&r)?);
@@ -4401,10 +4744,15 @@ fn backup_cmd(paths: &Paths) -> Result<()> {
     let r = if daemon_reachable(paths) {
         formless_tui::client::request_once(paths, Request::Backup)?
     } else {
-        let store = formless_core::Store::open(&paths.db_file())?;
-        let keep = Config::load(paths)?.daemon.backups_keep.max(1);
-        let f = formless_core::housekeeping::backup(paths, &store, keep)?;
-        serde_json::json!({"file": f.display().to_string(), "bytes": formless_core::housekeeping::path_bytes(&f)})
+        with_offline_profile_owner(paths, || {
+            let store = formless_core::Store::open(&paths.db_file())?;
+            let keep = Config::load(paths)?.daemon.backups_keep.max(1);
+            let f = formless_core::housekeeping::backup(paths, &store, keep)?;
+            Ok(serde_json::json!({
+                "file": f.display().to_string(),
+                "bytes": formless_core::housekeeping::path_bytes(&f)
+            }))
+        })?
     };
     println!(
         "backed up: {} ({})",
@@ -4490,6 +4838,37 @@ fn doctor_auto_routing_ignores_all_time_counters_and_matches_the_live_selector()
     assert!(lines.contains("historical-fast: 0 samples"), "{lines}");
 }
 
+fn doctor_model_alias_problem(
+    name: &str,
+    provider: &formless_core::config::ProviderCfg,
+    listed_models: &[String],
+) -> Option<Problem> {
+    let error = provider.validate_aliases(listed_models).err()?;
+    Some(Problem {
+        what: format!("provider {name:?} has invalid model aliases: {error:#}"),
+        next: Some("edit provider.aliases in config.toml".into()),
+        fix: None,
+    })
+}
+
+fn doctor_utility_model_recommendation(
+    name: &str,
+    provider: &formless_core::config::ProviderCfg,
+) -> Option<(String, String)> {
+    if provider.utility_model.is_some() {
+        return None;
+    }
+    let listed_models: Vec<String> = provider.prices.keys().cloned().collect();
+    let model =
+        provider.utility_model_suggestion(&provider.model, &listed_models, &provider.prices)?;
+    let setting = if name == "default" {
+        "provider.utility_model".to_string()
+    } else {
+        format!("providers.{name:?}.utility_model")
+    };
+    Some((setting, model))
+}
+
 fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
     // `quiet`: only the problems (for --json and bug reports).
     macro_rules! say {
@@ -4527,6 +4906,26 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
         say!("keychain:   unavailable: file-only fallback in use (0600 files in the config dir)");
     }
     let cfg = Config::load(&paths)?;
+    for (name, provider) in std::iter::once(("default", &cfg.provider)).chain(
+        cfg.providers
+            .iter()
+            .map(|(name, provider)| (name.as_str(), provider)),
+    ) {
+        if let Some(problem) = doctor_model_alias_problem(name, provider, &[]) {
+            problems.push(problem);
+        }
+        if let Some(model) = provider.utility_model.as_deref() {
+            let model = crate::table::cell_text(model);
+            say!(
+                "background utility model ({name}): {model} serves compaction, approval summaries, skill distillation and prompt proposals unless a task-specific model is set"
+            );
+        } else if let Some((setting, model)) = doctor_utility_model_recommendation(name, provider) {
+            let model = crate::table::cell_text(&model);
+            say!(
+                "utility model suggestion ({name}): {model} is at least 50% cheaper for input and output than the main model in cached endpoint prices; set {setting} to use it for compaction, approval summaries, skill distillation and prompt proposals unless a task-specific model is set"
+            );
+        }
+    }
     for (name, role) in &cfg.roles {
         if cfg.provider_cfg(role.provider.as_deref()).is_err() {
             problems.push(Problem {
@@ -4854,6 +5253,15 @@ fn doctor_report(paths: &Paths, quiet: bool) -> Result<Vec<Problem>> {
             (Some(probe_model), Ok(credential)) => {
                 match probe_blocking(&cfg.provider, credential, &probe_model) {
                     Ok(r) => {
+                        if cfg.provider.validate_aliases(&[]).is_ok() {
+                            if let Some(problem) = doctor_model_alias_problem(
+                                formless_core::config::DEFAULT_PROVIDER,
+                                &cfg.provider,
+                                &r.models,
+                            ) {
+                                problems.push(problem);
+                            }
+                        }
                         say!(
                             "probe:      models={} streaming={} tool_calling={} prompt_fallback={}",
                             r.models.len(),
@@ -5007,29 +5415,291 @@ enum RunOutput {
     JsonlEvents,
 }
 
-/// The `--attach` files as (name, bytes); a missing, unreadable or too
-/// large file is an error before anything runs.
-fn read_attachments(paths: &[std::path::PathBuf]) -> Result<Vec<(String, Vec<u8>)>, String> {
-    let max = formless_core::daemon::MAX_ATTACHMENT_BYTES;
-    paths
+fn headless_progress_enabled(output: RunOutput, quiet: bool, stderr_is_terminal: bool) -> bool {
+    !quiet
+        && match output {
+            RunOutput::Text => true,
+            RunOutput::Final => stderr_is_terminal,
+            _ => false,
+        }
+}
+
+type AttachmentBudgetState = (formless_protocol::AttachmentLimits, usize, u64);
+
+fn attachment_budget_state(
+    paths: &Paths,
+    session_id: Option<&str>,
+) -> Result<AttachmentBudgetState> {
+    let live = formless_core::daemon::daemon_reachable(paths);
+    let limits = if live {
+        let status = formless_tui::client::request_once(paths, Request::Status)?;
+        serde_json::from_value(status["attachment_limits"].clone())
+            .map_err(|_| anyhow::anyhow!("daemon did not advertise attachment limits"))?
+    } else {
+        formless_core::daemon::attachment_limits()
+    };
+    let pending = if let Some(selector) = session_id {
+        if live {
+            let sessions: Vec<SessionInfo> = serde_json::from_value(
+                formless_tui::client::request_once(paths, Request::ListSessions)?,
+            )?;
+            let session_id = find_session_in(&sessions, selector)?.id;
+            let inventory = formless_tui::client::request_once(
+                paths,
+                Request::ListPendingAttachments { session_id },
+            )?;
+            inventory["attachments"]
+                .as_array()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("daemon did not return pending attachments"))?
+        } else if let Some(store) = formless_core::Store::open_forecast_snapshot(paths)? {
+            let sessions = store.list_sessions()?;
+            let session_id = find_session_in(&sessions, selector)?.id;
+            store.pending_attachment_inventory(&session_id)?
+        } else {
+            Vec::new()
+        }
+    } else {
+        Vec::new()
+    };
+    let pending_bytes = pending
         .iter()
-        .map(|p| {
-            let bytes =
-                std::fs::read(p).map_err(|e| format!("cannot attach {}: {e}", p.display()))?;
-            if bytes.len() > max {
-                return Err(format!(
-                    "cannot attach {}: larger than {} MB",
-                    p.display(),
-                    max / 1024 / 1024
-                ));
-            }
-            let name = p
-                .file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "attachment".into());
-            Ok((name, bytes))
+        .try_fold(0u64, |total, attachment| {
+            total.checked_add(attachment["bytes"].as_u64()?)
         })
-        .collect()
+        .ok_or_else(|| anyhow::anyhow!("could not determine pending attachment sizes"))?;
+    Ok((limits, pending.len(), pending_bytes))
+}
+
+fn attachment_stdin(
+    stdin: &std::io::Stdin,
+    reserved: bool,
+) -> std::io::Result<Option<std::fs::File>> {
+    use std::io::IsTerminal;
+
+    if reserved || stdin.is_terminal() {
+        return Ok(None);
+    }
+    // Stdin's internal buffer can read ahead even with Read::take.
+    #[cfg(unix)]
+    let handle = std::os::fd::AsFd::as_fd(stdin).try_clone_to_owned()?;
+    #[cfg(windows)]
+    let handle = {
+        use std::os::windows::io::{AsHandle, AsRawHandle};
+
+        let handle = stdin.as_handle();
+        if handle.as_raw_handle().is_null() {
+            return Ok(None);
+        }
+        handle.try_clone_to_owned()?
+    };
+    Ok(Some(std::fs::File::from(handle)))
+}
+
+fn read_run_attachment_input(
+    paths: &[std::path::PathBuf],
+    mut stdin: Option<impl std::io::Read>,
+    get_budget: impl FnOnce() -> Result<AttachmentBudgetState>,
+) -> Result<(AttachmentBudgetState, Option<Vec<u8>>)> {
+    let default_budget = || (formless_core::daemon::attachment_limits(), 0, 0);
+    if paths.is_empty() && stdin.is_none() {
+        return Ok((default_budget(), None));
+    }
+    let (limits, count, bytes) = match get_budget() {
+        Ok(budget) => budget,
+        Err(error) => {
+            // Empty redirected stdin isn't an attachment, even on an older daemon.
+            if paths.is_empty() {
+                if let Some(reader) = &mut stdin {
+                    match reader.read_exact(&mut [0]) {
+                        Err(e) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
+                            return Ok((default_budget(), None));
+                        }
+                        Err(e) => return Err(e.into()),
+                        Ok(()) => {}
+                    }
+                }
+            }
+            return Err(usage(format!("{error:#}")));
+        }
+    };
+    let path_bytes = if paths.is_empty() {
+        0
+    } else {
+        preflight_attachment_metadata(paths, limits, count, bytes, 0).map_err(usage)?
+    };
+    let piped = stdin
+        .map(|reader| read_piped_attachment(reader, limits, count, bytes, paths.len(), path_bytes))
+        .transpose()
+        .map_err(usage)?;
+    Ok(((limits, count, bytes), piped))
+}
+
+/// Check all file metadata before reading any of their bytes.
+fn preflight_attachment_metadata(
+    paths: &[std::path::PathBuf],
+    limits: formless_protocol::AttachmentLimits,
+    current_count: usize,
+    current_bytes: u64,
+    extra_count: usize,
+) -> Result<u64, String> {
+    let additional_count = paths
+        .len()
+        .checked_add(extra_count)
+        .ok_or_else(|| limits.budget_error())?;
+    if limits.exceeds_budget(current_count, current_bytes, additional_count, 0) {
+        return Err(limits.budget_error());
+    }
+    let mut metadata_bytes = 0u64;
+    for path in paths {
+        let file = std::fs::metadata(path)
+            .map_err(|error| format!("cannot attach {}: {error}", path.display()))?;
+        if !file.is_file() {
+            return Err(format!("cannot attach {}: not a file", path.display()));
+        }
+        if file.len() > limits.max_file_bytes {
+            return Err(format!(
+                "cannot attach {}: larger than {} MB",
+                path.display(),
+                limits.max_file_bytes / 1024 / 1024
+            ));
+        }
+        metadata_bytes = metadata_bytes
+            .checked_add(file.len())
+            .ok_or_else(|| limits.budget_error())?;
+    }
+    if limits.exceeds_budget(
+        current_count,
+        current_bytes,
+        additional_count,
+        metadata_bytes,
+    ) {
+        return Err(limits.budget_error());
+    }
+    Ok(metadata_bytes)
+}
+
+fn read_piped_attachment<R: std::io::Read>(
+    mut reader: R,
+    limits: formless_protocol::AttachmentLimits,
+    current_count: usize,
+    current_bytes: u64,
+    path_count: usize,
+    path_bytes: u64,
+) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+
+    let existing_count = current_count
+        .checked_add(path_count)
+        .ok_or_else(|| limits.budget_error())?;
+    let count_room = existing_count < limits.max_count;
+    let remaining_bytes = limits
+        .max_total_bytes
+        .saturating_sub(current_bytes)
+        .saturating_sub(path_bytes);
+    let allowed = if count_room {
+        remaining_bytes.min(limits.max_file_bytes)
+    } else {
+        0
+    };
+    let mut bytes = Vec::new();
+    (&mut reader)
+        .take(allowed.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|error| format!("could not read piped Run input: {error}"))?;
+    if bytes.len() as u64 > allowed {
+        // A blank stream isn't an attachment. If the part we retained is
+        // blank, check the rest using fixed space and the normal input cap.
+        if allowed < limits.max_file_bytes && bytes.iter().all(u8::is_ascii_whitespace) {
+            let mut scratch = [0; 4096];
+            let mut rest = reader.take(limits.max_file_bytes - allowed);
+            while rest.limit() > 0 {
+                let len = rest
+                    .read(&mut scratch)
+                    .map_err(|error| format!("could not read piped Run input: {error}"))?;
+                if len == 0 {
+                    return Ok(Vec::new());
+                }
+                if !scratch[..len].iter().all(u8::is_ascii_whitespace) {
+                    break;
+                }
+            }
+        }
+        return Err(if !count_room || allowed < limits.max_file_bytes {
+            limits.budget_error()
+        } else {
+            "piped Run input exceeds its byte limit".into()
+        });
+    }
+    Ok(bytes)
+}
+
+fn read_attachments(
+    paths: &[std::path::PathBuf],
+    limits: formless_protocol::AttachmentLimits,
+    current_count: usize,
+    current_bytes: u64,
+    extra_count: usize,
+    extra_bytes: u64,
+) -> Result<Vec<(String, Vec<u8>)>, String> {
+    if paths.is_empty() && extra_count == 0 {
+        return Ok(Vec::new());
+    }
+    let additional_count = paths
+        .len()
+        .checked_add(extra_count)
+        .ok_or_else(|| limits.budget_error())?;
+    let metadata_bytes =
+        preflight_attachment_metadata(paths, limits, current_count, current_bytes, extra_count)?;
+    let additional_bytes = metadata_bytes
+        .checked_add(extra_bytes)
+        .ok_or_else(|| limits.budget_error())?;
+    if limits.exceeds_budget(
+        current_count,
+        current_bytes,
+        additional_count,
+        additional_bytes,
+    ) {
+        return Err(limits.budget_error());
+    }
+
+    use std::io::Read;
+    let mut files = Vec::with_capacity(paths.len());
+    let mut read_bytes = 0u64;
+    for path in paths {
+        let allowed = limits
+            .max_total_bytes
+            .saturating_sub(current_bytes)
+            .saturating_sub(extra_bytes)
+            .saturating_sub(read_bytes)
+            .min(limits.max_file_bytes);
+        let file = std::fs::File::open(path)
+            .map_err(|error| format!("cannot attach {}: {error}", path.display()))?;
+        let mut bytes = Vec::new();
+        file.take(allowed.saturating_add(1))
+            .read_to_end(&mut bytes)
+            .map_err(|error| format!("cannot attach {}: {error}", path.display()))?;
+        if bytes.len() as u64 > allowed {
+            return Err(if allowed < limits.max_file_bytes {
+                limits.budget_error()
+            } else {
+                format!(
+                    "cannot attach {}: larger than {} MB",
+                    path.display(),
+                    limits.max_file_bytes / 1024 / 1024
+                )
+            });
+        }
+        read_bytes = read_bytes
+            .checked_add(bytes.len() as u64)
+            .ok_or_else(|| limits.budget_error())?;
+        let name = path
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "attachment".into());
+        files.push((name, bytes));
+    }
+    Ok(files)
 }
 
 /// A model and effort to set on a Run's Session.
@@ -5094,6 +5764,10 @@ fn check_last_run_session(paths: &Paths, id: String) -> Result<String, String> {
     }
 }
 
+fn headless_retry_progress_enabled(output: RunOutput, quiet: bool) -> bool {
+    !quiet && matches!(output, RunOutput::Text | RunOutput::Final)
+}
+
 fn prepare_existing_headless_session(
     session: SessionInfo,
     pick: &mut Option<ModelPick>,
@@ -5124,6 +5798,7 @@ fn run_headless(
     paths: Paths,
     task: String,
     files: Vec<(String, Vec<u8>)>,
+    limits: formless_protocol::AttachmentLimits,
     session: Option<String>,
     mut pick: Option<ModelPick>,
     dir: Option<std::path::PathBuf>,
@@ -5146,12 +5821,8 @@ fn run_headless(
     let mut live_feedback = formless_tui::plain::LiveFeedback::default();
     let mut event_output = Vec::new();
     let mut target = cli_run_identity::Target::default();
-    let progress = !quiet
-        && match output {
-            RunOutput::Text => true,
-            RunOutput::Final => std::io::stderr().is_terminal(),
-            _ => false,
-        };
+    let progress = headless_progress_enabled(output, quiet, std::io::stderr().is_terminal());
+    let retry_progress = headless_retry_progress_enabled(output, quiet);
     let interactive = matches!(output, RunOutput::Text | RunOutput::Final);
     let mut final_answer: Option<String> = None;
     let mut validated_result: Option<Value> = None;
@@ -5243,6 +5914,15 @@ fn run_headless(
     }
     for (name, bytes) in files {
         use base64::Engine;
+        let mime = formless_core::daemon::resolve_mime(None, &name, &bytes);
+        if let Some(warning) = formless_core::daemon::attachment_read_warning(&mime) {
+            eprintln!("warning: {name}: {warning}");
+        }
+        if let Some(warning) =
+            formless_core::daemon::attachment_inline_warning(&mime, bytes.len() as u64, &limits)
+        {
+            eprintln!("warning: {name}: {warning}");
+        }
         // The daemon guesses the type from the name (images go to vision
         // models inline), as for /attach.
         critical.insert(client.send(Request::AttachFile {
@@ -5366,7 +6046,7 @@ fn run_headless(
                 if !target.accepts(&ev)? {
                     continue;
                 }
-                if progress {
+                if progress || (retry_progress && matches!(&ev, Event::ProviderRetrying { .. })) {
                     if let Some(text) = live_feedback.event(&ev) {
                         eprintln!("{text}");
                     }
@@ -5947,6 +6627,24 @@ fn print_bundle_description_preview(paths: &Paths, bundle: &Value) -> Result<()>
     Ok(())
 }
 
+fn print_skill_script_flags(flags: &Value) {
+    let Some(flags) = flags.as_array().filter(|flags| !flags.is_empty()) else {
+        return;
+    };
+    println!("flagged executable/script-like files (never run on the host):");
+    for flag in flags {
+        let path = flag["path"].as_str().unwrap_or_default();
+        let reasons = flag["reasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .collect::<Vec<_>>()
+            .join("; ");
+        println!("  {path:?}: {reasons}");
+    }
+}
+
 fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
     let daemon = |req: Request| -> Result<serde_json::Value> {
         formless_core::daemon::ensure_daemon(&paths)?;
@@ -5986,9 +6684,7 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
                 info["description"].as_str().unwrap_or_default()
             );
             print_description_evidence(&info);
-            if info["has_scripts"] == true {
-                println!("note: it bundles scripts; Formless never runs them on the host (port them to a Tool).");
-            }
+            print_skill_script_flags(&info["script_flags"]);
             if enable {
                 set(name, true)?;
             } else {
@@ -6032,8 +6728,10 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
                             .join("; ")
                     ));
                 }
-                if s["has_scripts"] == true {
-                    desc.push_str(" [scripts]");
+                if s["script_classification_error"].is_string() {
+                    desc.push_str(" [executable-content classification unavailable]");
+                } else if s["has_scripts"] == true {
+                    desc.push_str(" [executable content]");
                 }
                 if s["author"] == "auto" {
                     desc.push_str(" [auto]");
@@ -6060,14 +6758,7 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
             let r = daemon(Request::GetSkill { name })?;
             print_description_evidence(&r["skill"]);
             println!("{}", r["body"].as_str().unwrap_or_default());
-            if let Some(scripts) = r["scripts"].as_array().filter(|s| !s.is_empty()) {
-                println!(
-                    "\nscripts (never run on the host; the agent ports them to sandboxed Tools):"
-                );
-                for s in scripts {
-                    println!("  {}", s.as_str().unwrap_or_default());
-                }
-            }
+            print_skill_script_flags(&r["script_flags"]);
             println!("\nfiles:");
             for f in r["files"].as_array().into_iter().flatten() {
                 println!("  {}", f.as_str().unwrap_or_default());
@@ -6109,9 +6800,7 @@ fn skills_cmd(paths: Paths, action: SkillsAction) -> Result<()> {
                 for f in r["files"].as_array().into_iter().flatten() {
                     println!("  {}", f.as_str().unwrap_or_default());
                 }
-                if info["has_scripts"] == true {
-                    println!("note: it bundles scripts; Formless never runs them on the host.");
-                }
+                print_skill_script_flags(&r["script_flags"]);
                 println!("enable it with `formless skills enable {name}`\n");
             }
         }
@@ -6128,11 +6817,11 @@ fn web_cmd(paths: Paths, port: Option<u16>, no_open: bool, stop: bool) -> Result
     }
     let r = formless_tui::client::request_once(&paths, Request::StartWebUi { port })?;
     let url = r["url"].as_str().unwrap_or_default().to_string();
-    println!("Web UI on 127.0.0.1:{} (this link works once):", r["port"]);
-    println!("{url}");
-    if !no_open && !formless_core::docs::open_url(&url) {
-        println!("(could not open a browser; open the link above)");
-    }
+    println!("Web UI on 127.0.0.1:{}:", r["port"]);
+    println!(
+        "{}",
+        web_ui_browser_message(&url, no_open, formless_core::docs::open_url)
+    );
     Ok(())
 }
 
@@ -6566,10 +7255,16 @@ enum SessionsAction {
         #[arg(value_parser = clap::builder::NonEmptyStringValueParser::new())]
         id: String,
     },
-    /// Import a Session bundle (from `sessions export --format json`)
+    /// Import a Formless Session bundle or an external chat export
     Import {
-        /// Path to an exported JSON Session bundle
+        /// Path to a bundle, or a file or directory of external exports
         file: std::path::PathBuf,
+        /// External export format; omit for a Formless Session bundle
+        #[arg(long, value_parser = ["chatgpt", "claude", "jsonl"])]
+        from: Option<String>,
+        /// Count external conversations, messages, and skips without writing
+        #[arg(long, requires = "from")]
+        dry_run: bool,
     },
     /// Search every Session's messages
     Search {
@@ -6828,11 +7523,16 @@ fn sessions_cmd(paths: Paths, action: SessionsAction) -> Result<()> {
             let s: SessionInfo = serde_json::from_value(daemon(Request::RestoreSession { id })?)?;
             println!("restored {}", s.name);
         }
-        SessionsAction::Import { file } => {
+        SessionsAction::Import {
+            file, from: None, ..
+        } => {
             let bundle = formless_core::bundle_json::read(&file)?;
             let s: SessionInfo =
                 serde_json::from_value(daemon(Request::ImportSession { bundle })?)?;
             println!("imported {}  ({})", s.name, s.id);
+        }
+        SessionsAction::Import { from: Some(_), .. } => {
+            unreachable!("handled before profile setup")
         }
         SessionsAction::Subagents { id, json } => {
             let session = find_session(&paths, &id)?;
@@ -6916,7 +7616,7 @@ enum ConfigAction {
         #[arg(long)]
         replace: bool,
     },
-    /// Edit config.toml in $EDITOR; it is replaced only if it still parses
+    /// Edit config.toml in $EDITOR; it is replaced only if it remains valid
     Edit,
 }
 
@@ -7027,7 +7727,7 @@ fn config_cmd(paths: Paths, action: ConfigAction) -> Result<()> {
     Ok(())
 }
 
-/// `config edit`: edit a copy, check it parses as a Config, then replace
+/// `config edit`: edit a copy, validate it as a Config, then replace
 /// config.toml (a broken edit never lands; you can edit again).
 fn config_edit(paths: &Paths) -> Result<()> {
     use std::io::{BufRead, IsTerminal, Write};
@@ -7106,7 +7806,7 @@ fn config_edit(paths: &Paths) -> Result<()> {
                 return Ok(());
             }
             Err(e) => {
-                eprintln!("config.toml would not parse:\n{e:#}");
+                eprintln!("config.toml is invalid:\n{e:#}");
                 if !std::io::stdin().is_terminal() {
                     let _ = std::fs::remove_file(&draft);
                     anyhow::bail!("config.toml unchanged");
@@ -7436,6 +8136,18 @@ fn set_archived(paths: &Paths, id: &str, archived: bool) -> Result<()> {
 
 /// `formless prices import` (#809): the endpoint's own prices, dated, so
 /// dollar limits can count the models in use.
+fn configured_price_models(
+    pcfg: &formless_core::config::ProviderCfg,
+) -> std::collections::BTreeSet<String> {
+    let mut wanted = std::collections::BTreeSet::new();
+    wanted.insert(pcfg.model.clone());
+    wanted.extend(pcfg.fallback_models.iter().cloned());
+    if let Some(utility) = pcfg.utility_model.as_deref() {
+        wanted.insert(pcfg.resolve_alias(utility));
+    }
+    wanted
+}
+
 fn prices_import_cmd(
     paths: Paths,
     provider: Option<String>,
@@ -7461,11 +8173,9 @@ fn prices_import_cmd(
             "{name}'s /models listing has no prices; add them to provider.prices by hand"
         ));
     }
-    // The models in use: the provider's model and fallbacks, Roles on it,
-    // and any it has served (from usage).
-    let mut wanted: std::collections::BTreeSet<String> = Default::default();
-    wanted.insert(pcfg.model.clone());
-    wanted.extend(pcfg.fallback_models.iter().cloned());
+    // The models in use: configured models, Roles on this provider, and any
+    // it has served (from usage).
+    let mut wanted = configured_price_models(&pcfg);
     for r in live.roles.values() {
         if r.provider.as_deref().unwrap_or("default") == name {
             if !r.model.is_empty() {
@@ -7517,6 +8227,27 @@ fn prices_import_cmd(
         println!("saved {} price(s) to provider.prices", changed.len());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod price_import_tests {
+    use super::*;
+
+    #[test]
+    fn configured_utility_is_selected_before_any_usage_exists() {
+        let mut cfg = Config::default();
+        cfg.provider.model = "main".into();
+        cfg.provider.utility_model = Some("utility-alias".into());
+        cfg.provider
+            .aliases
+            .insert("utility-alias".into(), "utility-model".into());
+
+        let wanted = configured_price_models(&cfg.provider);
+
+        assert!(wanted.contains("main"));
+        assert!(wanted.contains("utility-model"));
+        assert!(!wanted.contains("unrelated"));
+    }
 }
 
 fn providers_cmd(paths: Paths, action: ProvidersAction) -> Result<()> {
@@ -7883,17 +8614,7 @@ fn jobs_cmd(paths: Paths, action: JobsAction) -> Result<()> {
                 j["id"].as_str().unwrap_or_default(),
                 j["cron"].as_str().unwrap_or("once")
             );
-            // The next runs, to check the schedule reads as meant.
-            let next = match j["cron"].as_str() {
-                Some(c) => daemon(Request::PreviewSchedule {
-                    schedule: c.to_string(),
-                })?["next"]
-                    .clone(),
-                None => serde_json::json!([j["next_run"]]),
-            };
-            for t in next.as_array().into_iter().flatten() {
-                println!("  next: {}", t.as_str().unwrap_or("-"));
-            }
+            println!("  next: {}", j["next_run"].as_str().unwrap_or("-"));
             if let Some(w) = j["warning"].as_str() {
                 eprintln!("warning: {w}");
             }
@@ -8127,6 +8848,201 @@ fn memory_cmd(paths: Paths, action: MemoryAction) -> Result<()> {
         })?),
     }
     Ok(())
+}
+
+fn ensure_safe_mcp_import(
+    response: &Value,
+    candidates: &[Value],
+    output: &mut impl std::io::Write,
+) -> Result<()> {
+    if response["safe_import"] == true || candidates.is_empty() {
+        return Ok(());
+    }
+    for candidate in candidates {
+        writeln!(
+            output,
+            "{}  (from {})\n  {}",
+            candidate["name"].as_str().unwrap_or_default(),
+            candidate["source"].as_str().unwrap_or_default(),
+            candidate["target"].as_str().unwrap_or_default()
+        )?;
+    }
+    bail!("safe MCP import support is unavailable; update the daemon before importing")
+}
+
+#[cfg(test)]
+mod mcp_import_compat_tests {
+    use super::*;
+
+    #[test]
+    fn legacy_candidate_array_is_listed_and_refused() {
+        let response = serde_json::json!([{
+            "name": "fixture-server",
+            "source": "Cursor project",
+            "target": "fixture-command"
+        }]);
+        let candidates = response.as_array().unwrap();
+        let mut output = Vec::new();
+        let error = ensure_safe_mcp_import(&response, candidates, &mut output).unwrap_err();
+        let output = String::from_utf8(output).unwrap();
+        assert!(output.contains("fixture-server"));
+        assert!(output.contains("Cursor project"));
+        assert!(output.contains("fixture-command"));
+        assert!(error.to_string().contains("update the daemon"));
+    }
+}
+
+fn mcp_tool_access_label(tool: &Value) -> &'static str {
+    let Some(enabled) = tool["enabled"].as_bool() else {
+        return "unknown";
+    };
+    match (
+        tool["listed_in_new_session_prefix"].as_bool(),
+        tool["reachable_via_find_tools"].as_bool(),
+    ) {
+        (Some(true), _) => "fresh Session",
+        (Some(false), Some(true)) => "find_tools",
+        (Some(false), Some(false)) if enabled => "unavailable",
+        (Some(false), Some(false)) => "off",
+        _ => "unknown",
+    }
+}
+
+fn mcp_tool_listing_reported(listing: &Value) -> bool {
+    let (Some(_prefix), Some(_search), Some(tools)) = (
+        listing["enabled_tokens"].as_u64(),
+        listing["find_tools_tokens"].as_u64(),
+        listing["tools"].as_array(),
+    ) else {
+        return false;
+    };
+    tools.iter().all(|tool| {
+        tool["enabled"].as_bool().is_some()
+            && tool["listed_in_new_session_prefix"].as_bool().is_some()
+            && tool["reachable_via_find_tools"].as_bool().is_some()
+    })
+}
+
+fn mcp_tool_cost_summary(listing: &Value) -> String {
+    if !mcp_tool_listing_reported(listing) {
+        return "MCP prefix and find_tools token totals: not reported by this daemon. Cost source: not reported by this daemon.".into();
+    }
+    format!(
+        "Fresh Session MCP prefix: ~{} tokens; ~{} tokens are reachable via find_tools but not listed in that prefix. Costs use the stored registry definition when available; otherwise the live definition.",
+        listing["enabled_tokens"], listing["find_tools_tokens"]
+    )
+}
+
+fn mcp_tool_disable_messages(result: &Value) -> Vec<String> {
+    let (Some(sync_pending), Some(sessions)) = (
+        result["sync_pending"].as_bool(),
+        result["affected_sessions"].as_array(),
+    ) else {
+        return vec!["MCP sync and affected-Session status not reported by this daemon.".into()];
+    };
+    if sessions.is_empty() {
+        return vec![if sync_pending {
+            "No active Session has this Tool pinned; availability changes for new Sessions after a successful MCP server sync.".into()
+        } else {
+            "No active Session has this Tool pinned; new Sessions reflect the availability change now."
+                .into()
+        }];
+    }
+    sessions
+        .iter()
+        .map(|session| {
+            let name = session["name"].as_str().unwrap_or("unnamed");
+            let id = session["id"].as_str().unwrap_or("unknown");
+            let tokens = session["tokens"].as_u64().unwrap_or(0);
+            if sync_pending {
+                format!(
+                    "Session '{name}' ({id}) retains ~{tokens} tokens of this Tool's pinned definition until its next compaction after a successful server sync. Replacement filler may offset the prefix change."
+                )
+            } else {
+                format!(
+                    "Session '{name}' ({id}) retains ~{tokens} tokens of this Tool's pinned definition until its next compaction. New Sessions reflect the availability change now; replacement filler may offset the prefix change."
+                )
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod mcp_tool_listing_output_tests {
+    use super::*;
+
+    #[test]
+    fn output_distinguishes_prefix_tools_from_find_tools_and_delayed_savings() {
+        assert_eq!(
+            mcp_tool_access_label(&serde_json::json!({
+                "enabled": true,
+                "listed_in_new_session_prefix": true,
+                "reachable_via_find_tools": true,
+            })),
+            "fresh Session"
+        );
+        assert_eq!(
+            mcp_tool_access_label(&serde_json::json!({
+                "enabled": true,
+                "listed_in_new_session_prefix": false,
+                "reachable_via_find_tools": true,
+            })),
+            "find_tools"
+        );
+        assert_eq!(
+            mcp_tool_access_label(&serde_json::json!({"enabled": true})),
+            "unknown"
+        );
+        assert_eq!(
+            mcp_tool_cost_summary(&serde_json::json!({
+                "enabled_tokens": 21,
+                "find_tools_tokens": 34,
+                "tools": [{
+                    "enabled": true,
+                    "listed_in_new_session_prefix": true,
+                    "reachable_via_find_tools": true
+                }],
+            })),
+            "Fresh Session MCP prefix: ~21 tokens; ~34 tokens are reachable via find_tools but not listed in that prefix. Costs use the stored registry definition when available; otherwise the live definition."
+        );
+        assert_eq!(
+            mcp_tool_cost_summary(&serde_json::json!({"enabled_tokens": 21})),
+            "MCP prefix and find_tools token totals: not reported by this daemon. Cost source: not reported by this daemon."
+        );
+        assert_eq!(
+            mcp_tool_cost_summary(&serde_json::json!({
+                "enabled_tokens": 21,
+                "find_tools_tokens": 34,
+                "tools": [{"enabled": true}],
+            })),
+            "MCP prefix and find_tools token totals: not reported by this daemon. Cost source: not reported by this daemon."
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({
+                "sync_pending": false,
+                "affected_sessions": [{"id":"s1", "name":"Draft", "tokens":55}],
+            })),
+            ["Session 'Draft' (s1) retains ~55 tokens of this Tool's pinned definition until its next compaction. New Sessions reflect the availability change now; replacement filler may offset the prefix change."]
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({"enabled": false})),
+            ["MCP sync and affected-Session status not reported by this daemon."]
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({
+                "sync_pending": false,
+                "affected_sessions": []
+            })),
+            ["No active Session has this Tool pinned; new Sessions reflect the availability change now."]
+        );
+        assert_eq!(
+            mcp_tool_disable_messages(&serde_json::json!({
+                "sync_pending": true,
+                "affected_sessions": []
+            })),
+            ["No active Session has this Tool pinned; availability changes for new Sessions after a successful MCP server sync."]
+        );
+    }
 }
 
 fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
@@ -8385,14 +9301,41 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             }
             println!("add one with: formless mcp add ID [--param key=value]");
         }
-        McpAction::Import { yes, copy_secrets } => {
+        McpAction::Import {
+            yes,
+            copy_secrets,
+            allow_unresolved,
+            replace,
+        } => {
             let cwd = std::env::current_dir()
                 .ok()
                 .map(|d| d.to_string_lossy().into_owned());
-            let list = daemon(Request::McpImportCandidates { cwd })?;
-            let found = list.as_array().cloned().unwrap_or_default();
+            let list = daemon(Request::McpImportCandidates {
+                cwd,
+                include_errors: true,
+            })?;
+            for error in list["errors"].as_array().into_iter().flatten() {
+                println!(
+                    "{}: {}",
+                    error["source"].as_str().unwrap_or_default(),
+                    error["message"].as_str().unwrap_or_default()
+                );
+            }
+            let mut found = list["candidates"]
+                .as_array()
+                .cloned()
+                .or_else(|| list.as_array().cloned())
+                .unwrap_or_default();
+            for candidate in &mut found {
+                if candidate.get("unresolved").is_none() {
+                    candidate["unresolved"] = candidate["missing_env"].clone();
+                }
+            }
+            ensure_safe_mcp_import(&list, &found, &mut std::io::stdout().lock())?;
             if found.is_empty() {
-                println!("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
+                if list["errors"].as_array().is_none_or(Vec::is_empty) {
+                    println!("no MCP servers found in Claude Desktop, Cursor or VS Code configs");
+                }
                 return Ok(());
             }
             use std::io::{BufRead, IsTerminal, Write};
@@ -8425,14 +9368,40 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                         "Skipping secret values; set env/header values yourself. Use --copy-secrets only to accept plaintext config.toml storage."
                     }
                 );
-                for m in cand["missing_env"].as_array().into_iter().flatten() {
+                let unresolved: Vec<&str> = cand["unresolved"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|value| value.as_str())
+                    .collect();
+                let allow_this = if unresolved.is_empty() {
+                    allow_unresolved
+                } else {
                     println!(
-                        "  not imported: {} (a placeholder; set it yourself)",
-                        m.as_str().unwrap_or_default()
+                        "  unresolved placeholders: {} (this server may not work until they are resolved)",
+                        unresolved.join(", ")
                     );
+                    if allow_unresolved {
+                        true
+                    } else if interactive && !yes {
+                        print!("  add despite unresolved placeholders? [y/N] ");
+                        std::io::stdout().flush()?;
+                        let mut line = String::new();
+                        std::io::stdin().lock().read_line(&mut line)?;
+                        matches!(line.trim().to_lowercase().as_str(), "y" | "yes")
+                    } else {
+                        println!("  skipped: pass --allow-unresolved to explicitly import it");
+                        false
+                    }
+                };
+                if !allow_this && !unresolved.is_empty() {
+                    if interactive && !yes {
+                        println!("  skipped: unresolved placeholders were not confirmed");
+                    }
+                    continue;
                 }
-                if cand["exists"] == true {
-                    println!("  skipped: a server named {name} is already configured");
+                if cand["exists"] == true && !replace {
+                    println!("  skipped: a server named {name} is already configured (pass --replace to replace it)");
                     continue;
                 }
                 let add = if yes {
@@ -8454,6 +9423,8 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                             .context("missing candidate reference")?
                             .into(),
                         skip_secrets: !copy_secrets,
+                        allow_unresolved: allow_this,
+                        replace,
                     })?;
                     println!("  added:   {name}");
                     println!(
@@ -8478,7 +9449,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
         }
         McpAction::Tools { name } => {
             let r = daemon(Request::ListMcpTools { name: name.clone() })?;
-            let mut tbl = Table::new(&["TOOL", "ON", "TOKENS", "DESCRIPTION"]);
+            let mut tbl = Table::new(&["TOOL", "ON", "ACCESS", "TOKENS", "DESCRIPTION"]);
             for tool in r["tools"].as_array().into_iter().flatten() {
                 let on = tool["enabled"] == true;
                 tbl.row(vec![
@@ -8491,6 +9462,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                     } else {
                         t("off", Tone::Dim)
                     },
+                    t(mcp_tool_access_label(tool), Tone::Dim),
                     c(tool["tokens"].to_string()),
                     t(
                         tool["description"]
@@ -8507,10 +9479,7 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             for tool in r["tools"].as_array().into_iter().flatten() {
                 print_description_evidence(tool);
             }
-            println!(
-                "tool list cost: ~{} tokens per request (enabled tools)",
-                r["enabled_tokens"]
-            );
+            println!("{}", mcp_tool_cost_summary(&r));
         }
         McpAction::Tool {
             name,
@@ -8521,27 +9490,34 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
             if on == off {
                 return Err(usage("pass --on or --off"));
             }
-            daemon(Request::SetMcpToolEnabled {
+            let r = daemon(Request::SetMcpToolEnabled {
                 name: name.clone(),
                 tool: tool.clone(),
                 enabled: on,
             })?;
             println!("{name}: {tool} is {}", if on { "on" } else { "off" });
+            if !on {
+                for message in mcp_tool_disable_messages(&r) {
+                    println!("{message}");
+                }
+            }
         }
         McpAction::Test { name, json } => {
             if !cli_mcp_test::run(&name, json, daemon, &mut std::io::stdout().lock())? {
                 exit_cli(1);
             }
         }
-        McpAction::Login { server } => {
+        McpAction::Login { server, no_browser } => {
             let scfg = cfg
                 .mcp
                 .servers
                 .get(&server)
                 .with_context(|| format!("no MCP server '{server}' in config.toml"))?;
             formless_core::mcp_auth::login(&paths, &server, scfg, |url| {
-                println!("Open this URL in a browser on this machine to authorize Formless:\n\n  {url}\n");
-                let _ = open_browser(url);
+                println!(
+                    "{}",
+                    mcp_login_browser_message(url, no_browser, open_browser)
+                );
             })?;
             println!("Logged in to '{server}'.");
         }
@@ -10218,6 +11194,276 @@ mod cli_doctor_tests;
 
 #[cfg(test)]
 mod tests {
+    #[derive(Default)]
+    struct SharedMockBuilder(
+        std::sync::Mutex<
+            std::collections::HashMap<
+                (Option<String>, String, String),
+                std::sync::Arc<keyring::mock::MockCredential>,
+            >,
+        >,
+    );
+
+    struct SharedMockCredential(std::sync::Arc<keyring::mock::MockCredential>);
+
+    impl keyring::credential::CredentialApi for SharedMockCredential {
+        fn set_secret(&self, secret: &[u8]) -> keyring::Result<()> {
+            keyring::credential::CredentialApi::set_secret(self.0.as_ref(), secret)
+        }
+
+        fn get_secret(&self) -> keyring::Result<Vec<u8>> {
+            keyring::credential::CredentialApi::get_secret(self.0.as_ref())
+        }
+
+        fn delete_credential(&self) -> keyring::Result<()> {
+            keyring::credential::CredentialApi::delete_credential(self.0.as_ref())
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    impl keyring::credential::CredentialBuilderApi for SharedMockBuilder {
+        fn build(
+            &self,
+            target: Option<&str>,
+            service: &str,
+            user: &str,
+        ) -> keyring::Result<Box<keyring::credential::Credential>> {
+            let credential = self
+                .0
+                .lock()
+                .unwrap()
+                .entry((target.map(str::to_string), service.into(), user.into()))
+                .or_default()
+                .clone();
+            Ok(Box::new(SharedMockCredential(credential)))
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+
+        fn persistence(&self) -> keyring::credential::CredentialPersistence {
+            keyring::credential::CredentialPersistence::UntilDelete
+        }
+    }
+
+    fn install_profile_test_keyring() {
+        static MOCK: std::sync::Once = std::sync::Once::new();
+        MOCK.call_once(|| {
+            keyring::set_default_credential_builder(Box::<SharedMockBuilder>::default())
+        });
+    }
+
+    #[test]
+    fn headless_progress_is_quiet_and_json_safe() {
+        assert!(super::headless_progress_enabled(
+            super::RunOutput::Text,
+            false,
+            false
+        ));
+        assert!(super::headless_progress_enabled(
+            super::RunOutput::Final,
+            false,
+            true
+        ));
+        assert!(!super::headless_progress_enabled(
+            super::RunOutput::Text,
+            true,
+            true
+        ));
+        assert!(!super::headless_progress_enabled(
+            super::RunOutput::Final,
+            false,
+            false
+        ));
+        assert!(!super::headless_progress_enabled(
+            super::RunOutput::Json,
+            false,
+            true
+        ));
+        assert!(!super::headless_progress_enabled(
+            super::RunOutput::JsonlEvents,
+            false,
+            true
+        ));
+    }
+
+    #[test]
+    fn headless_retry_progress_includes_scripted_final_but_not_quiet_or_json() {
+        assert!(super::headless_retry_progress_enabled(
+            super::RunOutput::Text,
+            false
+        ));
+        assert!(super::headless_retry_progress_enabled(
+            super::RunOutput::Final,
+            false
+        ));
+        assert!(!super::headless_retry_progress_enabled(
+            super::RunOutput::Final,
+            true
+        ));
+        assert!(!super::headless_retry_progress_enabled(
+            super::RunOutput::Json,
+            false
+        ));
+        assert!(!super::headless_retry_progress_enabled(
+            super::RunOutput::JsonlEvents,
+            false
+        ));
+    }
+
+    #[test]
+    fn automatic_auth_browser_failure_withholds_authorization_url() {
+        let url = "https://provider.example/authorize?state=fixture-secret&client_id=fixture";
+        let message = super::auth_login_browser_message(
+            url,
+            false,
+            "formless auth login --provider fixture",
+            |_| false,
+        );
+        assert_eq!(
+            message,
+            "Could not open a browser automatically; press Ctrl+C to cancel this login, then rerun `formless auth login --provider fixture --no-browser` to display the authorization URL for manual use."
+        );
+        assert!(!message.contains(url));
+        assert!(!message.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn automatic_auth_browser_success_does_not_claim_browser_opened() {
+        let url = "https://provider.example/authorize?state=fixture-secret";
+        let message = super::auth_login_browser_message(
+            url,
+            false,
+            "formless auth login --provider fixture",
+            |_| true,
+        );
+        assert_eq!(
+            message,
+            "Browser launch requested; waiting for the callback. If it does not open, press Ctrl+C to cancel this login, then rerun `formless auth login --provider fixture --no-browser` to display the authorization URL for manual use."
+        );
+        assert!(!message.contains(url));
+        assert!(!message.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn explicit_auth_no_browser_message_still_includes_authorization_url() {
+        let url = "https://provider.example/authorize?state=fixture-secret";
+        let mut opened = false;
+        let message = super::auth_login_browser_message(
+            url,
+            true,
+            "formless auth login --provider fixture",
+            |_| {
+                opened = true;
+                true
+            },
+        );
+        assert_eq!(
+            message,
+            format!(
+                "Open this URL to authorize Formless:\n{url}\nWaiting for the browser callback..."
+            )
+        );
+        assert!(!opened);
+    }
+
+    #[test]
+    fn automatic_mcp_browser_failure_withholds_authorization_url() {
+        let url = "https://mcp.example/authorize?state=fixture-secret&client_id=fixture";
+        let message = super::mcp_login_browser_message(url, false, |_| false);
+        assert_eq!(
+            message,
+            "Could not open a browser automatically; press Ctrl+C to cancel this login, then rerun this command with `--no-browser` to display the authorization URL for manual use."
+        );
+        assert!(!message.contains(url));
+        assert!(!message.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn automatic_mcp_browser_success_does_not_claim_browser_opened() {
+        let url = "https://mcp.example/authorize?state=fixture-secret";
+        let message = super::mcp_login_browser_message(url, false, |_| true);
+        assert_eq!(
+            message,
+            "Browser launch requested; waiting for the MCP authorization callback. If it does not open, press Ctrl+C to cancel this login, then rerun this command with `--no-browser` to display the authorization URL for manual use."
+        );
+        assert!(!message.contains(url));
+        assert!(!message.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn explicit_mcp_no_browser_message_includes_authorization_url() {
+        let url = "https://mcp.example/authorize?state=fixture-secret";
+        let mut opened = false;
+        let message = super::mcp_login_browser_message(url, true, |_| {
+            opened = true;
+            true
+        });
+        assert_eq!(
+            message,
+            format!("Open this URL to authorize Formless with the MCP server:\n{url}\nWaiting for the MCP authorization callback...")
+        );
+        assert!(!opened);
+    }
+
+    #[test]
+    fn mcp_login_no_browser_flag_is_supported() {
+        use clap::Parser;
+
+        let cli =
+            super::Cli::try_parse_from(["formless", "mcp", "login", "fixture", "--no-browser"])
+                .unwrap();
+        assert!(matches!(
+            cli.cmd,
+            Some(super::Cmd::Mcp {
+                action: super::McpAction::Login {
+                    server,
+                    no_browser: true
+                }
+            }) if server == "fixture"
+        ));
+    }
+
+    #[test]
+    fn automatic_web_ui_browser_failure_withholds_one_time_link() {
+        let url = "http://127.0.0.1:43123/#local=fixture-secret";
+        let message = super::web_ui_browser_message(url, false, |_| false);
+        assert_eq!(
+            message,
+            "Could not open a browser automatically; rerun this command with `--no-open` to print the one-time link."
+        );
+        assert!(!message.contains(url));
+        assert!(!message.contains("fixture-secret"));
+    }
+
+    #[test]
+    fn explicit_web_ui_no_open_message_still_includes_one_time_link() {
+        let url = "http://127.0.0.1:43123/#local=fixture-secret";
+        let mut opened = false;
+        let message = super::web_ui_browser_message(url, true, |_| {
+            opened = true;
+            true
+        });
+        assert_eq!(message, format!("One-time link (works once):\n{url}"));
+        assert!(!opened);
+    }
+
+    #[test]
+    fn automatic_web_ui_browser_success_does_not_print_one_time_link() {
+        let url = "http://127.0.0.1:43123/#local=fixture-secret";
+        let message = super::web_ui_browser_message(url, false, |_| true);
+        assert_eq!(
+            message,
+            "Browser launch requested. If it does not open, rerun this command with `--no-open` to print the one-time link."
+        );
+        assert!(!message.contains(url));
+        assert!(!message.contains("fixture-secret"));
+    }
+
     fn override_fixture(id: &str, name: &str) -> super::SessionInfo {
         serde_json::from_value(serde_json::json!({
             "id": id,
@@ -10387,6 +11633,402 @@ mod tests {
             "list"
         ])
         .is_ok());
+        assert!(super::Cli::try_parse_from([
+            "formless",
+            "profiles",
+            "clone",
+            "default",
+            "scratch",
+            "--config-only"
+        ])
+        .is_ok());
+        assert!(super::Cli::try_parse_from([
+            "formless",
+            "profiles",
+            "clone",
+            "default",
+            "scratch",
+            "--config-only",
+            "--without-sessions"
+        ])
+        .is_err());
+        for name in ["../outside", "a/b", ".hidden"] {
+            assert!(
+                super::Cli::try_parse_from(["formless", "profiles", "clone", "default", name])
+                    .is_err()
+            );
+            assert!(
+                super::Cli::try_parse_from(["formless", "profiles", "rename", "work", name])
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn profile_clone_copies_tools_and_sessions_and_rekeys_only_stored_credentials() {
+        isolated_maintenance_assertions("clone");
+    }
+
+    fn profile_clone_assertions() {
+        install_profile_test_keyring();
+        let (_fixture, base) = MaintenanceFixture::new();
+        let suffix = std::process::id().to_string();
+        let source_name = format!("clone-source-{suffix}");
+        let source = base.named(&source_name).unwrap();
+        std::fs::create_dir_all(&source.data_dir).unwrap();
+        std::fs::create_dir_all(&source.config_dir).unwrap();
+        std::fs::write(source.config_file(), "fixture = true\n").unwrap();
+
+        let store = formless_core::Store::open(&source.db_file()).unwrap();
+        store
+            .create_session(Some("fixture session".into()))
+            .unwrap();
+        store
+            .create_tool_version(
+                "fixture-tool",
+                "synthetic profile clone fixture",
+                r#"{"type":"object"}"#,
+                "{}",
+                "function run(input){return input;}",
+                &formless_runtime::caps::Capabilities::default(),
+                64,
+                "test",
+            )
+            .unwrap();
+        drop(store);
+        formless_core::config::save_api_key(&source, "synthetic-profile-api-key").unwrap();
+        formless_core::config::save_relay_secret(&source, "synthetic-source-relay-secret").unwrap();
+
+        let clone_name = format!("clone-full-{suffix}");
+        super::clone_profile(&base, &source_name, &clone_name, false, false).unwrap();
+        let cloned = base.named(&clone_name).unwrap();
+        let cloned_store = formless_core::Store::open(&cloned.db_file()).unwrap();
+        assert_eq!(cloned_store.list_sessions().unwrap().len(), 1);
+        assert!(cloned_store
+            .list_tools(false)
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == "fixture-tool"));
+        drop(cloned_store);
+        std::fs::remove_file(cloned.key_fallback_file()).unwrap();
+        assert_eq!(
+            formless_core::config::stored_api_key(&cloned).as_deref(),
+            Some("synthetic-profile-api-key")
+        );
+        assert_ne!(
+            formless_core::config::stored_relay_secret(&cloned),
+            formless_core::config::stored_relay_secret(&source)
+        );
+
+        let without_sessions_name = format!("clone-tools-{suffix}");
+        super::clone_profile(&base, &source_name, &without_sessions_name, false, true).unwrap();
+        let without_sessions = base.named(&without_sessions_name).unwrap();
+        let without_sessions_store =
+            formless_core::Store::open(&without_sessions.db_file()).unwrap();
+        assert!(without_sessions_store.list_sessions().unwrap().is_empty());
+        assert!(without_sessions_store
+            .list_tools(false)
+            .unwrap()
+            .iter()
+            .any(|tool| tool.name == "fixture-tool"));
+        drop(without_sessions_store);
+
+        let config_only_name = format!("clone-config-{suffix}");
+        super::clone_profile(&base, &source_name, &config_only_name, true, false).unwrap();
+        let config_only = base.named(&config_only_name).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(config_only.config_file()).unwrap(),
+            "fixture = true\n"
+        );
+        assert!(!config_only.data_dir.exists());
+    }
+
+    #[test]
+    fn profile_rename_refuses_owned_profiles_and_rekeys_stored_secrets() {
+        isolated_maintenance_assertions("rename");
+    }
+
+    fn profile_rename_assertions() {
+        install_profile_test_keyring();
+        let (_fixture, base) = MaintenanceFixture::new();
+        let suffix = std::process::id().to_string();
+        let source_name = format!("rename-source-{suffix}");
+        let destination_name = format!("rename-target-{suffix}");
+        let source = base.named(&source_name).unwrap();
+        std::fs::create_dir_all(&source.data_dir).unwrap();
+        std::fs::create_dir_all(&source.config_dir).unwrap();
+        std::fs::write(source.config_file(), "fixture = true\n").unwrap();
+
+        let owner = formless_core::profile_lock::ProfileLock::owner(&source).unwrap();
+        let error = super::rename_profile(&base, &source_name, &destination_name).unwrap_err();
+        assert!(
+            format!("{error:#}").contains("running profile"),
+            "{error:#}"
+        );
+        assert!(source.config_file().exists());
+        drop(owner);
+
+        formless_core::config::save_api_key(&source, "synthetic-rename-api-key").unwrap();
+        formless_core::config::save_relay_secret(&source, "synthetic-rename-relay-secret").unwrap();
+        super::rename_profile(&base, &source_name, &destination_name).unwrap();
+        let destination = base.named(&destination_name).unwrap();
+        assert!(!source.config_dir.exists());
+        assert!(destination.config_file().exists());
+        std::fs::remove_file(destination.key_fallback_file()).unwrap();
+        std::fs::remove_file(destination.relay_secret_file()).unwrap();
+        assert_eq!(
+            formless_core::config::stored_api_key(&destination).as_deref(),
+            Some("synthetic-rename-api-key")
+        );
+        assert_eq!(
+            formless_core::config::stored_relay_secret(&destination).as_deref(),
+            Some("synthetic-rename-relay-secret")
+        );
+        assert_eq!(formless_core::config::stored_api_key(&source), None);
+        assert_eq!(formless_core::config::stored_relay_secret(&source), None);
+    }
+
+    #[test]
+    fn profile_clone_cli_can_clone_default() {
+        isolated_maintenance_assertions("clone-cli");
+    }
+
+    #[test]
+    fn profile_clone_cli_creates_missing_config_ancestors() {
+        isolated_maintenance_assertions("clone-cli-missing-config");
+    }
+
+    fn profile_clone_cli_missing_config_ancestors_assertions() {
+        let env = super::oauth_credential_env::EnvGuard::isolated();
+        install_profile_test_keyring();
+        let (_fixture, base) = MaintenanceFixture::new();
+        let missing_parent = base.config_dir.join("missing");
+        let config_dir = missing_parent.join("config");
+        env.set("FORMLESS_DATA_DIR", &base.data_dir);
+        env.set("FORMLESS_CONFIG_DIR", &config_dir);
+        drop(formless_core::Store::open(&base.db_file()).unwrap());
+        assert!(!missing_parent.exists());
+
+        assert_eq!(
+            super::cli_entry(["formless", "profiles", "clone", "default", "scratch"]),
+            0
+        );
+        assert!(config_dir.join("scratch/config.toml").is_file());
+        assert!(base.data_dir.join("scratch/formless.db").is_file());
+    }
+
+    #[test]
+    fn profile_rename_cli_can_rename_selected_source() {
+        isolated_maintenance_assertions("rename-cli");
+    }
+
+    #[test]
+    fn profile_rename_cli_refuses_running_daemon_and_case_collision() {
+        use std::process::{Command, Stdio};
+        use std::time::{Duration, Instant};
+
+        let (fixture, base) = MaintenanceFixture::new();
+        let source = base.named("scratch").unwrap();
+        let occupied = base.named("work").unwrap();
+        let source_config = "[relay]\nenabled = false\n[naming]\nenabled = false\n";
+        let occupied_config = "# Existing profile\n";
+        for (profile, config, data) in [
+            (&source, source_config, "source data"),
+            (&occupied, occupied_config, "existing data"),
+        ] {
+            std::fs::create_dir_all(&profile.config_dir).unwrap();
+            std::fs::create_dir_all(&profile.data_dir).unwrap();
+            std::fs::write(profile.config_file(), config).unwrap();
+            std::fs::write(profile.data_dir.join("sentinel"), data).unwrap();
+        }
+
+        let command = |args: &[&str]| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            for (key, _) in std::env::vars_os() {
+                if key
+                    .to_string_lossy()
+                    .to_ascii_uppercase()
+                    .starts_with("FORMLESS_")
+                {
+                    cmd.env_remove(key);
+                }
+            }
+            cmd.args([
+                "--exact",
+                "tests::profile_rename_cli_process_fixture",
+                "--ignored",
+                "--nocapture",
+            ])
+            .current_dir(&fixture.0)
+            .env("FORMLESS_DATA_DIR", &base.data_dir)
+            .env("FORMLESS_CONFIG_DIR", &base.config_dir)
+            .env(
+                "FORMLESS_TEST_PROFILE_CLI_ARGS",
+                serde_json::to_string(args).unwrap(),
+            )
+            .stdin(Stdio::null());
+            cmd
+        };
+        let mut daemon = IsolatedMaintenanceProcess(
+            command(&["--profile", "scratch", "daemon", "serve", "--stay"])
+                .stdout(Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            assert!(
+                daemon.0.try_wait().unwrap().is_none(),
+                "daemon exited at startup"
+            );
+            if let Ok(status) = formless_tui::client::request_once_within(
+                &source,
+                super::Request::Status,
+                Duration::from_millis(200),
+            ) {
+                assert_eq!(status["pid"].as_u64(), Some(u64::from(daemon.0.id())));
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "fixture daemon never became ready"
+            );
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        let snapshot = || {
+            let files = [&source, &occupied].map(|profile| {
+                (
+                    std::fs::read(profile.config_file()).unwrap(),
+                    std::fs::read(profile.data_dir.join("sentinel")).unwrap(),
+                )
+            });
+            let roots = [&base.data_dir, &base.config_dir].map(|dir| {
+                let mut names: Vec<_> = std::fs::read_dir(dir)
+                    .unwrap()
+                    .map(|entry| entry.unwrap().file_name())
+                    .collect();
+                names.sort();
+                names
+            });
+            (files, roots)
+        };
+        let assert_refusal = |name: &str, reason: &str| {
+            let before = snapshot();
+            let output = command(&[
+                "--profile",
+                "scratch",
+                "profiles",
+                "rename",
+                "scratch",
+                name,
+            ])
+            .output()
+            .unwrap();
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            assert_eq!(output.status.code(), Some(1), "{stderr}");
+            assert!(stderr.contains(reason), "{stderr}");
+            assert_eq!(snapshot(), before, "rename changed profile files or names");
+        };
+
+        assert_refusal("renamed", "cannot rename a running profile");
+        assert!(
+            daemon.0.try_wait().unwrap().is_none(),
+            "rename stopped the daemon"
+        );
+        super::stop_daemon(&source).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(status) = daemon.0.try_wait().unwrap() {
+                assert!(status.success(), "{status}");
+                break;
+            }
+            assert!(Instant::now() < deadline, "fixture daemon did not exit");
+            std::thread::sleep(Duration::from_millis(25));
+        }
+
+        assert_refusal("WORK", "collides case-insensitively");
+    }
+
+    #[test]
+    #[ignore = "private CLI subprocess with an in-memory credential store"]
+    fn profile_rename_cli_process_fixture() {
+        install_profile_test_keyring();
+        let args: Vec<String> =
+            serde_json::from_str(&std::env::var("FORMLESS_TEST_PROFILE_CLI_ARGS").unwrap())
+                .unwrap();
+        super::exit_cli(super::cli_entry(
+            std::iter::once("formless".to_owned()).chain(args),
+        ));
+    }
+
+    fn profile_transfer_cli_assertions(source_name: &str, destination_name: &str, args: &[&str]) {
+        let env = super::oauth_credential_env::EnvGuard::isolated();
+        install_profile_test_keyring();
+        let (_fixture, base) = MaintenanceFixture::new();
+        env.set("FORMLESS_DATA_DIR", &base.data_dir);
+        env.set("FORMLESS_CONFIG_DIR", &base.config_dir);
+        let source = base.named(source_name).unwrap();
+        std::fs::create_dir_all(&source.data_dir).unwrap();
+        std::fs::create_dir_all(&source.config_dir).unwrap();
+        let config = "# Synthetic profile configuration\n";
+        std::fs::write(source.config_file(), config).unwrap();
+        let store = formless_core::Store::open(&source.db_file()).unwrap();
+        store
+            .create_session(Some("synthetic session".into()))
+            .unwrap();
+        drop(store);
+        let key = "synthetic-transfer-cli-key";
+        formless_core::config::save_api_key(&source, key).unwrap();
+        std::fs::remove_file(source.key_fallback_file()).unwrap();
+
+        assert_eq!(super::cli_entry(args.iter().copied()), 0);
+
+        assert_eq!(source.config_file().is_file(), source_name == "default");
+        assert_eq!(source.db_file().is_file(), source_name == "default");
+        let destination = base.named(destination_name).unwrap();
+        assert_eq!(
+            std::fs::read_to_string(destination.config_file()).unwrap(),
+            config
+        );
+        let store = formless_core::Store::open(&destination.db_file()).unwrap();
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+        std::fs::remove_file(destination.key_fallback_file()).unwrap();
+        assert_eq!(
+            formless_core::config::stored_api_key(&destination).as_deref(),
+            Some(key)
+        );
+    }
+
+    #[test]
+    fn profile_size_counts_data_and_config_once_each() {
+        let (_fixture, base) = MaintenanceFixture::new();
+        let profile = base.named("size-fixture").unwrap();
+        std::fs::create_dir_all(&profile.data_dir).unwrap();
+        std::fs::create_dir_all(&profile.config_dir).unwrap();
+        std::fs::write(profile.data_dir.join("data.bin"), b"1234").unwrap();
+        std::fs::write(profile.config_dir.join("config.toml"), b"abc").unwrap();
+        assert_eq!(super::profile_size_bytes(&profile), 7);
+        assert_eq!(
+            super::profile_list_row(&profile, "default")["size_bytes"],
+            7
+        );
+    }
+
+    #[test]
+    fn default_profile_size_excludes_nested_named_profile_bytes() {
+        let (_fixture, base) = MaintenanceFixture::new();
+        std::fs::write(base.data_dir.join("owned.bin"), b"data").unwrap();
+        std::fs::write(base.config_dir.join("config.toml"), b"cfg").unwrap();
+        let nested = base.named("nested-size").unwrap();
+        std::fs::create_dir_all(&nested.data_dir).unwrap();
+        std::fs::create_dir_all(&nested.config_dir).unwrap();
+        std::fs::write(nested.data_dir.join("data.bin"), b"nested data").unwrap();
+        std::fs::write(nested.config_dir.join("config.toml"), b"nested config").unwrap();
+
+        assert_eq!(super::profile_size_bytes(&base), 7);
+        assert_eq!(super::profile_list_row(&base, "default")["size_bytes"], 7);
+        assert_eq!(super::profile_size_bytes(&nested), 24);
     }
 
     #[test]
@@ -10553,7 +12195,7 @@ mod tests {
         // Diagnostics still try the keyring before falling back to files.
         // This test binary uses only private in-memory entries; never restore
         // an OS backend after the serialized fixture has finished.
-        keyring::set_default_credential_builder(keyring::mock::default_credential_builder());
+        install_profile_test_keyring();
         let (_fixture, mut paths) = MaintenanceFixture::new();
         paths.profile = format!("oauth-status-{}", std::process::id());
         std::fs::create_dir_all(&paths.config_dir).unwrap();
@@ -10678,6 +12320,10 @@ mod tests {
 
     #[test]
     fn uninstall_inventory_change_preserves_default_and_new_child_before_any_erase() {
+        isolated_maintenance_assertions("inventory");
+    }
+
+    fn uninstall_inventory_change_assertions() {
         let (_fixture, base) = MaintenanceFixture::new();
         std::fs::write(base.db_file(), "default sentinel").unwrap();
         let initial = base.list_profiles();
@@ -10698,10 +12344,11 @@ mod tests {
                 })
             },
         );
-        assert!(result
-            .unwrap_err()
-            .to_string()
-            .contains("inventory changed"));
+        let error = result.unwrap_err();
+        assert!(
+            error.to_string().contains("inventory changed"),
+            "expected an inventory-change refusal, got: {error:#}"
+        );
         assert!(!erased.get());
         assert_eq!(
             std::fs::read_to_string(base.db_file()).unwrap(),
@@ -10715,6 +12362,10 @@ mod tests {
 
     #[test]
     fn uninstall_never_erases_parent_after_child_failure_and_preparation_failure_erases_nothing() {
+        isolated_maintenance_assertions("failure");
+    }
+
+    fn uninstall_failure_assertions() {
         let (_fixture, base) = MaintenanceFixture::new();
         let named = base.named("child").unwrap();
         super::Paths::from_dirs(named.data_dir.clone(), named.config_dir.clone()).unwrap();
@@ -10733,8 +12384,12 @@ mod tests {
                 })
             },
         );
-        assert!(result.is_err());
-        assert_eq!(*erased.borrow(), ["child"]);
+        let error = result.unwrap_err();
+        assert_eq!(
+            *erased.borrow(),
+            ["child"],
+            "maintenance failed before the child erase attempt: {error:#}"
+        );
         assert_eq!(
             std::fs::read_to_string(base.db_file()).unwrap(),
             "default sentinel"
@@ -10749,8 +12404,18 @@ mod tests {
                 Ok(())
             },
         );
-        assert!(result.is_err());
+        let error = result.unwrap_err();
+        assert!(
+            error
+                .to_string()
+                .contains("private manager fixture rejected reject"),
+            "expected the injected preparation failure, got: {error:#}"
+        );
         assert!(erased.borrow().is_empty());
+        assert_eq!(
+            std::fs::read_to_string(base.config_dir.join("operations")).unwrap(),
+            "reject\n"
+        );
         assert_eq!(
             std::fs::read_to_string(named.db_file()).unwrap(),
             "child sentinel"
@@ -10770,7 +12435,18 @@ mod tests {
     }
 
     fn isolated_maintenance_assertions(mode: &str) {
-        assert!(matches!(mode, "release" | "refusal"));
+        assert!(matches!(
+            mode,
+            "clone"
+                | "clone-cli"
+                | "clone-cli-missing-config"
+                | "failure"
+                | "inventory"
+                | "release"
+                | "refusal"
+                | "rename"
+                | "rename-cli"
+        ));
         let mut child = IsolatedMaintenanceProcess(
             std::process::Command::new(std::env::current_exe().unwrap())
                 .args([
@@ -10818,8 +12494,33 @@ mod tests {
     #[ignore = "private subprocess fixture for immediate maintenance lock assertions"]
     fn maintenance_isolation_child_fixture() {
         match std::env::var("FORMLESS_TEST_MAINTENANCE_ISOLATION").as_deref() {
+            Ok("clone") => profile_clone_assertions(),
+            Ok("clone-cli") => profile_transfer_cli_assertions(
+                "default",
+                "scratch",
+                &["formless", "profiles", "clone", "default", "scratch"],
+            ),
+            Ok("clone-cli-missing-config") => {
+                profile_clone_cli_missing_config_ancestors_assertions()
+            }
+            Ok("failure") => uninstall_failure_assertions(),
+            Ok("inventory") => uninstall_inventory_change_assertions(),
             Ok("release") => maintenance_release_assertions(),
             Ok("refusal") => maintenance_refusal_assertions(),
+            Ok("rename") => profile_rename_assertions(),
+            Ok("rename-cli") => profile_transfer_cli_assertions(
+                "scratch",
+                "renamed",
+                &[
+                    "formless",
+                    "--profile",
+                    "scratch",
+                    "profiles",
+                    "rename",
+                    "scratch",
+                    "renamed",
+                ],
+            ),
             _ => panic!("invoke only through the isolated maintenance parent tests"),
         }
     }
@@ -11506,21 +13207,51 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
     fn attachments_are_read_and_checked_up_front() {
         let dir = std::env::temp_dir().join(format!("fl-attach-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let limits = formless_protocol::AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 6,
+            max_file_bytes: 6,
+            inline_image_bytes: 4,
+        };
         let note = dir.join("notes.md");
         std::fs::write(&note, "# hi").unwrap();
-        let files = read_attachments(&[note.clone()]).unwrap();
+        assert_eq!(
+            preflight_attachment_metadata(&[note.clone()], limits, 0, 0, 0).unwrap(),
+            4
+        );
+        let files = read_attachments(&[note.clone()], limits, 0, 0, 0, 0).unwrap();
         assert_eq!(files, vec![("notes.md".to_string(), b"# hi".to_vec())]);
-        let missing = read_attachments(&[dir.join("nope.png")]).unwrap_err();
+        let missing = read_attachments(&[dir.join("nope.png")], limits, 0, 0, 0, 0).unwrap_err();
         assert!(missing.starts_with("cannot attach"), "{missing}");
+        let second = dir.join("second.txt");
+        std::fs::write(&second, b"123").unwrap();
+        assert_eq!(
+            read_attachments(&[note.clone(), second.clone()], limits, 0, 0, 0, 0).unwrap_err(),
+            limits.budget_error()
+        );
+        let third = dir.join("third.txt");
+        std::fs::write(&third, b"x").unwrap();
+        assert_eq!(
+            read_attachments(&[note, second, third], limits, 0, 0, 0, 0).unwrap_err(),
+            limits.budget_error()
+        );
         let big = dir.join("big.bin");
-        std::fs::write(
-            &big,
-            vec![0u8; formless_core::daemon::MAX_ATTACHMENT_BYTES + 1],
-        )
-        .unwrap();
-        assert!(read_attachments(&[big])
+        std::fs::write(&big, b"1234567").unwrap();
+        assert!(read_attachments(&[big], limits, 0, 0, 0, 0)
             .unwrap_err()
-            .contains("larger than 20 MB"));
+            .contains("larger than"));
+        assert_eq!(
+            read_piped_attachment(std::io::Cursor::new(b"12"), limits, 0, 4, 0, 0).unwrap(),
+            b"12"
+        );
+        assert_eq!(
+            read_piped_attachment(std::io::Cursor::new(b"12"), limits, 0, 5, 0, 0).unwrap_err(),
+            limits.budget_error()
+        );
+        assert_eq!(
+            read_piped_attachment(std::io::Cursor::new(b"x"), limits, 2, 0, 0, 0).unwrap_err(),
+            limits.budget_error()
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -11552,6 +13283,41 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
     }
 
     #[test]
+    fn whitespace_piped_input_at_full_attachment_count_is_discarded() {
+        let limits = formless_protocol::AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 6,
+            max_file_bytes: 4,
+            inline_image_bytes: 1,
+        };
+        let whitespace = read_piped_attachment(
+            std::io::Cursor::new(b"\n"),
+            limits,
+            limits.max_count,
+            0,
+            0,
+            0,
+        )
+        .unwrap();
+        assert_eq!(
+            run_input("keep this task".into(), Some(whitespace)).unwrap(),
+            ("keep this task".to_string(), None)
+        );
+        assert_eq!(
+            read_piped_attachment(
+                std::io::Cursor::new(b"\nnonempty"),
+                limits,
+                limits.max_count,
+                0,
+                0,
+                0,
+            )
+            .unwrap_err(),
+            limits.budget_error()
+        );
+    }
+
+    #[test]
     fn run_takes_its_task_or_an_attachment_from_stdin() {
         let piped = |s: &str| Some(s.as_bytes().to_vec());
         // `-`: the task is stdin.
@@ -11575,6 +13341,82 @@ exit "$FORMLESS_FIXTURE_CURL_STATUS"
             run_input("hi".into(), piped("\n")).unwrap(),
             ("hi".to_string(), None)
         );
+    }
+
+    #[test]
+    fn run_checks_attachment_count_before_reading_piped_stdin() {
+        use std::cell::Cell;
+
+        struct Probe<'a>(&'a Cell<bool>);
+        impl std::io::Read for Probe<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                assert!(self.0.get(), "stdin was read before checking the daemon");
+                assert_eq!(buf.len(), 1, "no room for another attachment");
+                buf[0] = b'x';
+                Ok(1)
+            }
+        }
+
+        let checked = Cell::new(false);
+        let limits = formless_protocol::AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 6,
+            max_file_bytes: 4,
+            inline_image_bytes: 1,
+        };
+        let error = read_run_attachment_input(&[], Some(Probe(&checked)), || {
+            checked.set(true);
+            Ok((limits, limits.max_count, 2))
+        })
+        .unwrap_err();
+        assert_eq!(error.to_string(), limits.budget_error());
+    }
+
+    #[test]
+    fn run_survives_empty_attachment_stdin_without_advertised_limits() {
+        let no_budget = || anyhow::bail!("daemon did not advertise attachment limits");
+        let (_, piped) = read_run_attachment_input(&[], Some(std::io::empty()), no_budget).unwrap();
+        assert!(piped.is_none());
+
+        let error = read_run_attachment_input(&[], Some(std::io::Cursor::new(b"x")), no_budget)
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "daemon did not advertise attachment limits"
+        );
+
+        let (_, piped) = read_run_attachment_input(&[], None::<std::io::Empty>, || {
+            panic!("no attachments or redirected attachment input")
+        })
+        .unwrap();
+        assert!(piped.is_none());
+    }
+
+    #[test]
+    fn empty_attachment_stdin_does_not_reject_an_over_budget_legacy_draft() {
+        let limits = formless_protocol::AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 6,
+            max_file_bytes: 4,
+            inline_image_bytes: 1,
+        };
+        for (count, bytes) in [(3, 3), (2, 7)] {
+            let (_, piped) = read_run_attachment_input(&[], Some(std::io::empty()), || {
+                Ok((limits, count, bytes))
+            })
+            .unwrap();
+            let (_, attachment) = run_input("task".into(), piped).unwrap();
+            assert!(attachment.is_none());
+            assert!(read_attachments(&[], limits, count, bytes, 0, 0)
+                .unwrap()
+                .is_empty());
+
+            let error = read_run_attachment_input(&[], Some(std::io::Cursor::new(b"x")), || {
+                Ok((limits, count, bytes))
+            })
+            .unwrap_err();
+            assert_eq!(error.to_string(), limits.budget_error());
+        }
     }
 
     use super::*;
