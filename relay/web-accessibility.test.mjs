@@ -39,12 +39,14 @@ function fixture() {
     note: () => {},
     summarizeArgs: () => 'args',
     elapsed: () => '2s',
+    tr: key => key,
     uiFixed: value => value.toFixed(1),
     uiFormat: String,
   });
   const announceStart = app.indexOf('  const chatAnnouncement =');
   const announceEnd = app.indexOf('\n\n  // -------------------------------------------------------- ask dialogs', announceStart);
   vm.runInContext(fn('updateText') + fn('toast') + fn('act') + fn('recordedDuration') + app.slice(announceStart, announceEnd), c);
+  vm.runInContext(fn('subagentStepText'), c);
   function advance(ms) {
     now += ms;
     while (true) {
@@ -155,7 +157,7 @@ function liveRendererFixture(tools) {
   c.announcedRun = null;
   c.lastAnnouncedFinishedRun = null;
   c.completedRunAnswer = () => '';
-  vm.runInContext(fn('reconcileChildren') + fn('liveToolRow') + fn('updateLiveTool') + fn('focusedLiveTools') + fn('liveTree') + fn('renderLive') + fn('onEvent'), c);
+  vm.runInContext(fn('releaseAttachmentObjectUrls') + fn('reconcileChildren') + fn('liveToolRow') + fn('updateLiveTool') + fn('focusedLiveTools') + fn('liveTree') + fn('renderLive') + fn('onEvent'), c);
   const createLiveToolRow = c.liveToolRow;
   c.liveToolRow = tool => {
     const row = createLiveToolRow(tool);
@@ -242,7 +244,7 @@ test('onEvent announces no streaming tokens or timer ticks and reads the final a
   c.$ = id => id === 'chat-announcer' ? announcer : id === 'live' ? liveElement : null;
   let elapsed = '1s';
   c.elapsed = () => elapsed;
-  vm.runInContext(fn('focusedLiveTools') + fn('onEvent') + fn('updateElapsedTimers'), c);
+  vm.runInContext(fn('focusedLiveTools') + fn('expireRetryActivity') + fn('onEvent') + fn('updateElapsedTimers'), c);
 
   c.onEvent({ type: 'run_started', session_id: 'session', run_id: 'run' });
   c.onEvent({ type: 'message_delta', session_id: 'session', delta: 'A token' });
@@ -357,7 +359,7 @@ test('live tool disclosure labels arguments and subagent progress separately in 
   c.updateLiveTool(row, 0);
   assert.doesNotMatch(accessibleText(row.summary), /arguments:/);
 
-  const subagent = { status: 'running', name: 'sub-agent: worker', version: 0, arguments: '', depth: 0, started: 0, subagent: 'child', step: 'step 2: answering' };
+  const subagent = { status: 'running', name: 'sub-agent: worker', version: 0, arguments: '', depth: 0, started: 0, subagent: 'child', step: { number: 2, toolCalls: [], answering: true } };
   const subagentRow = prepareRow(subagent);
   c.updateLiveTool(subagentRow, 0);
   const subagentName = accessibleText(subagentRow.summary);
