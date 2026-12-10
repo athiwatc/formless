@@ -586,28 +586,27 @@ fn stage(paths: &Paths, source: &str, git_ref: Option<&str>) -> Result<(PathBuf,
     }
 }
 
-/// Source retained in the approval, audit, and registry for an agent installation.
-pub(crate) fn agent_source_label(source: &str) -> String {
-    let label = if source.contains("://") {
-        match reqwest::Url::parse(source) {
-            Ok(mut url) => {
-                let _ = url.set_username("");
-                let _ = url.set_password(None);
-                url.set_query(None);
-                url.set_fragment(None);
-                url.to_string()
-            }
-            Err(_) => "(invalid source URL)".into(),
+/// Accept only sources that can be shown verbatim before fetching.
+pub(crate) fn validate_agent_source(source: &str) -> Result<()> {
+    if source.is_empty()
+        || source.len() > 1024
+        || source.chars().any(char::is_control)
+        || crate::secrets::scan(source).is_some()
+    {
+        bail!("agent Skill source must be a displayable path or URL without secrets");
+    }
+    if source.contains("://") {
+        let url =
+            reqwest::Url::parse(source).map_err(|_| anyhow!("invalid agent Skill source URL"))?;
+        if !url.username().is_empty()
+            || url.password().is_some()
+            || url.query().is_some()
+            || url.fragment().is_some()
+        {
+            bail!("agent Skill source URLs cannot contain user information, query parameters or fragments");
         }
-    } else {
-        source.to_string()
-    };
-    crate::secrets::redact(&label)
-        .0
-        .chars()
-        .map(|ch| if ch.is_control() { ' ' } else { ch })
-        .take(1024)
-        .collect()
+    }
+    Ok(())
 }
 
 // Normalize only recognized URI schemes for Git's transport lookup. Legacy
@@ -875,19 +874,12 @@ fn commit_with_copy_and_cleanup_hook(
             )?;
         }
         let script_flags = script_flags(&dest, &files(&dest)?)?;
-        let source_label;
-        let source = if author == "agent" {
-            source_label = agent_source_label(&staged.source);
-            &source_label
-        } else {
-            &staged.source
-        };
         let mut info = store.add_skill_version(
             &meta.name,
             &meta.description,
             version,
             &dest.to_string_lossy(),
-            source,
+            &staged.source,
             author,
             !script_flags.is_empty(),
         )?;

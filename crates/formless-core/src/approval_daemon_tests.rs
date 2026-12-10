@@ -858,6 +858,24 @@ async fn agent_skill_install_waits_for_user_review_and_explicit_enable() {
     let mut events = subscribe(&daemon);
     let cancel = CancellationToken::new();
     let name = "review-fixture";
+    let hidden = json!({"source": "https://repo.invalid/fixture.git?private=fixture"});
+    let refused = tokio::time::timeout(
+        std::time::Duration::from_secs(1),
+        daemon.harness_call(
+            &session,
+            &run,
+            "fixture-tool",
+            "skills.add",
+            &hidden,
+            "fixture",
+            &cancel,
+        ),
+    )
+    .await
+    .expect("an unreviewable source must be rejected before asking for approval")
+    .unwrap_err();
+    assert!(!refused.to_string().contains("private=fixture"));
+    assert!(refused.to_string().contains("query parameters"));
     let install = json!({"source":source});
     let added = approve_skill_change(
         &daemon,
@@ -993,11 +1011,16 @@ async fn approve_skill_change(
 }
 
 #[test]
-fn skill_install_source_label_omits_url_credentials_and_private_parameters() {
-    assert_eq!(
-        crate::skills::agent_source_label(
-            "https://user:fixture@repo.example/team/skill.git?private=fixture#ignored"
-        ),
-        "https://repo.example/team/skill.git"
-    );
+fn skill_install_source_requires_a_verbatim_reviewable_url() {
+    let url = "https://repo.example/team/skill.git";
+    assert!(crate::skills::validate_agent_source(url).is_ok());
+    for source in [
+        "https://example@repo.example/team/skill.git",
+        "https://:private@repo.example/team/skill.git",
+        "https://repo.example/team/skill.git?private=fixture",
+        "https://repo.example/team/skill.git#private",
+        "not\na path",
+    ] {
+        assert!(crate::skills::validate_agent_source(source).is_err());
+    }
 }

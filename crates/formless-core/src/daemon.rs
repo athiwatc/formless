@@ -13753,9 +13753,8 @@ impl Daemon {
         }
         let safe_install_args = if op == "skills.add" {
             let source = args["source"].as_str().context("source required")?;
-            Some(
-                json!({"source": crate::skills::agent_source_label(source), "subdir": args["subdir"]}),
-            )
+            crate::skills::validate_agent_source(source)?;
+            Some(json!({"source": source, "subdir": args["subdir"]}))
         } else {
             None
         };

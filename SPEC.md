@@ -3253,7 +3253,9 @@ API: `harness.read()` and `harness.call(op, args, reason)`.
   - `mcp`: `mcp.add` / `mcp.remove`.
   - `skills`: `skills.add` (a folder, git URL or zip, validated before
     install) leaves every version disabled. The user reviews the installed
-    body and files with `GetSkill` and enables it separately. `skills.remove`
+    body and files with `GetSkill` and enables it separately. The install approval
+    shows the source verbatim. Agent-proposed URLs must omit user information,
+    query parameters and fragments. `skills.remove`
     removes a Skill, and `skills.enable` accepts `enabled: false` to disable one.
   - `models`: `models.set` for the model keys (`provider.model`,
     effort, context tokens, fallback and routing lists).
