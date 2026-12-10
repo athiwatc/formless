@@ -1447,7 +1447,7 @@ function node(tag, attrs, ...children) {
 const all = (n) => typeof n === 'object' && n ? [n, ...n.children.flatMap(all)] : [];
 const plainText = n => typeof n === 'string' ? n : (n?.children || []).map(plainText).join('');
 test('reloaded tool results retain distinct collapsed outcome labels', () => {
-  const c = setup(['toolResultChip'], {
+  const c = setup(['toolResultChip', 'canvasRef'], {
     h: node,
     recordedDuration: () => '',
     logicalLineCount: () => 1,
