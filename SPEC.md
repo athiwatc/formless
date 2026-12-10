@@ -3065,7 +3065,14 @@ suite cannot measure preferences.
 
 - **Built-ins:** `remember({text, scope?})` saves a note of at most 300
   characters. `scope` is `global` (the default) or
-  `project:<absolute path>`. A duplicate (same scope, same text ignoring
+  `project:<absolute path>`. Project scopes use a native absolute filesystem
+  path and are limited to 4,096 UTF-8 bytes including the prefix. Whitespace,
+  control characters and bidirectional text controls are refused. Local paths
+  are canonicalised when resolvable (including symlinks). Missing paths and
+  Windows UNC shares are normalised lexically; the daemon does not contact a
+  network share to validate a memory label. Normalisation removes redundant
+  separators, dot components and trailing separators except at a root. Legacy
+  scopes that fail validation are excluded from newly rendered prompts. A duplicate (same scope, same text ignoring
   case and spacing) refreshes the existing note without changing its enabled
   state; if it is disabled, the agent and user are told it remains off.
   `forget({id})` deletes one.
@@ -3385,7 +3392,7 @@ safety bounds are stated explicitly.
 ### 8.4 Sandboxed replay (the promotion gate)
 
 - Before contacting the candidate-generation provider, freeze a **server-owned
-  replay manifest** from recent terminal success/failure Invocations. Selection
+  replay manifest** from recent terminal success/failure Invocations of the base version. The trigger window also uses only the current version. Selection
   is independent of outcome: there is no balancing or oversampling of failures.
   `optimiser.replay_pool_limit` defaults to 200 unique inputs (2–512). Scan
   four times that many recent records, then continue if the pool is short of
