@@ -18,7 +18,7 @@ function fixture(language = 'en', browser = 'en-US') {
   });
   const catalog = source.slice(source.indexOf('  const I18N ='), source.indexOf('  function uiLang()'));
   vm.runInContext(moneyPolicy + catalog, c);
-  vm.runInContext(['uiLang', 'tr', 'uiLocaleTag', 'uiLocale', 'uiFormat', 'uiFixed', 'uiMoney', 'compareListNames', 'compareSessions', 'visibleTools', 'applyLanguage', 'clock', 'relTime', 'humanBytes', 'usageText'].map(fn).join('\n'), c);
+  vm.runInContext(['uiLang', 'tr', 'trFormat', 'uiLocaleTag', 'uiLocale', 'uiFormat', 'uiFixed', 'uiMoney', 'compareListNames', 'compareSessions', 'visibleTools', 'applyLanguage', 'clock', 'relTime', 'humanBytes', 'usageText'].map(fn).join('\n'), c);
   return c;
 }
 
