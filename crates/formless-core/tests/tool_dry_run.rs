@@ -1,4 +1,5 @@
 //! Dry runs: a Tool run by hand without real side effects (SPEC §10.4).
+//! The process-effect fixture uses the Unix touch command and Unix path spelling.
 #![cfg(unix)]
 
 use formless_core::{Config, Paths, Store};

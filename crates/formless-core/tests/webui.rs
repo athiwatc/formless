@@ -1,5 +1,4 @@
 //! Opt-in localhost web UI (SPEC §12): static shell and Host checks.
-#![cfg(unix)]
 
 use formless_core::{Config, Paths};
 use formless_protocol::Request;
@@ -8,7 +7,7 @@ use std::sync::Arc;
 #[tokio::test(flavor = "multi_thread")]
 async fn local_web_ui_serves_its_shell_only_for_allowed_hosts() {
     let short = &uuid::Uuid::new_v4().to_string()[..8];
-    let base = std::path::PathBuf::from(format!("/tmp/fl-web-{short}"));
+    let base = std::env::temp_dir().join(format!("fl-web-{short}"));
     let paths = Paths {
         data_dir: base.join("d"),
         config_dir: base.join("c"),
