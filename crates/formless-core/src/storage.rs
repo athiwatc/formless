@@ -10,6 +10,7 @@ use serde_json::{json, Value};
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use unicode_normalization::UnicodeNormalization;
 
 #[cfg(test)]
@@ -9929,7 +9930,8 @@ pub fn estimate_tokens(text: &str) -> usize {
     crate::tokens::text(text)
 }
 
-pub type BuiltContext = (Vec<Value>, bool, i64);
+pub type BuiltContext<T = Vec<Value>> = (T, bool, i64);
+pub(crate) type SharedContext = BuiltContext<Arc<Vec<Value>>>;
 
 #[cfg(test)]
 #[path = "module_snapshot_tests.rs"]
@@ -9998,7 +10000,8 @@ pub struct ContextCache {
     /// (store rewrite count, checkpoint generation, up_to, system prompt).
     /// The generation invalidates local caching but never enters the wire.
     key: Option<(u64, String, i64, String)>,
-    ctx: Vec<Value>,
+    ctx: Arc<Vec<Value>>,
+    base_system: Value,
     total_tokens: usize,
     system_tokens: usize,
     last_tokens: usize,
@@ -10064,13 +10067,13 @@ impl ContextCache {
 
     /// Re-evaluate the decision with the complete calibrated prompt, including
     /// frozen schemas/images. A ratio below one can undo a raw heuristic trigger.
-    pub fn with_prompt_tokens(
+    pub fn with_prompt_tokens<T>(
         &self,
-        built: BuiltContext,
+        built: BuiltContext<T>,
         estimated: usize,
         window: u32,
         fraction: f64,
-    ) -> BuiltContext {
+    ) -> BuiltContext<T> {
         let (ctx, _, up_to) = built;
         match self.turn_cut() {
             Some(cut) if estimated as f64 > window as f64 * fraction => (ctx, true, cut),
@@ -10086,6 +10089,26 @@ impl ContextCache {
         context_tokens: u32,
         trigger_fraction: f64,
     ) -> Result<BuiltContext> {
+        let (context, needs, up_to) = self.build_shared(
+            store,
+            session_id,
+            system_prompt,
+            context_tokens,
+            trigger_fraction,
+            None,
+        )?;
+        Ok(((*context).clone(), needs, up_to))
+    }
+
+    pub(crate) fn build_shared(
+        &mut self,
+        store: &Store,
+        session_id: &str,
+        system_prompt: &str,
+        context_tokens: u32,
+        trigger_fraction: f64,
+        policy: Option<&crate::pipeline::CompiledRunOptions>,
+    ) -> Result<SharedContext> {
         let system_prompt =
             crate::main_topic_suggestions::system_prompt(store, session_id, system_prompt)?;
         let (checkpoint, summary, up_to) = store
@@ -10156,8 +10179,9 @@ impl ContextCache {
             }
             // A harness note right after a user message joins it, so strictly
             // alternating templates never see two user turns in a row.
-            if m.role == "system-note" {
-                if let Some(last) = self.ctx.last_mut().filter(|l| l["role"] == "user") {
+            if m.role == "system-note" && self.ctx.last().is_some_and(|last| last["role"] == "user")
+            {
+                if let Some(last) = Arc::make_mut(&mut self.ctx).last_mut() {
                     if let (Some(prev), Some(note)) =
                         (last["content"].as_str(), msg["content"].as_str())
                     {
@@ -10192,20 +10216,27 @@ impl ContextCache {
         }
         // Plan state is read on every projection, outside the cached base and
         // persisted prompt. Forecasts, compaction and dispatch share this path.
-        let mut context = self.ctx.clone();
+        let mut header = self.base_system.clone();
+        let header_slice = std::slice::from_mut(&mut header);
         let mut tokens = self.total_tokens;
-        if plan_context::append(store, session_id, &mut context)? {
-            let projected = crate::provenance::project(&context[..1]);
+        if plan_context::append(store, session_id, header_slice)? {
+            let projected = crate::provenance::project(header_slice);
             tokens = tokens
                 .saturating_sub(self.system_tokens)
                 .saturating_add(crate::tokens::value(&projected[0]));
+        }
+        if let Some(policy) = policy {
+            policy.project_context(header_slice)?;
+        }
+        if self.ctx[0] != header {
+            Arc::make_mut(&mut self.ctx)[0] = header;
         }
         let over = (tokens as f64) > (context_tokens as f64 * trigger_fraction);
         let (needs, compact_up_to) = match self.turn_cut() {
             Some(cut) if over => (true, cut),
             _ => (false, up_to),
         };
-        Ok((context, needs, compact_up_to))
+        Ok((Arc::clone(&self.ctx), needs, compact_up_to))
     }
 
     /// Where to compact: the end of a whole turn (just before a user
@@ -10232,10 +10263,11 @@ impl ContextCache {
         let tokens = crate::tokens::value(&projected[0]);
         if self.ctx.is_empty() {
             self.system_tokens = tokens;
+            self.base_system = msg.clone();
         }
         self.last_tokens = tokens;
         self.total_tokens += tokens;
-        self.ctx.push(msg);
+        Arc::make_mut(&mut self.ctx).push(msg);
     }
 }
 
@@ -11539,6 +11571,45 @@ mod context_watermark_tests {
             ),
             vec![old_steer.id]
         );
+    }
+
+    #[test]
+    fn shared_context_keeps_settled_content_between_steps() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap().id;
+        store
+            .append_message_meta(&session, "user", "settled message", None)
+            .unwrap();
+        let mut cache = ContextCache::default();
+        let (first, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        let (same, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &same));
+        let settled = first[1]["content"].as_str().unwrap().as_ptr();
+        drop(first);
+        drop(same);
+
+        store
+            .append_message_meta(&session, "assistant", "new answer", None)
+            .unwrap();
+        let (appended, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        assert_eq!(appended[1]["content"].as_str().unwrap().as_ptr(), settled);
+        assert_eq!(appended.len(), 3);
+
+        // A live provider snapshot must stay immutable during a concurrent build.
+        store
+            .append_message_meta(&session, "user", "concurrent request", None)
+            .unwrap();
+        let (concurrent, _, _) = cache
+            .build_shared(&store, &session, "system", 1000, 0.9, None)
+            .unwrap();
+        assert_eq!(appended.len(), 3);
+        assert_eq!(concurrent.len(), 4);
     }
 
     #[test]
