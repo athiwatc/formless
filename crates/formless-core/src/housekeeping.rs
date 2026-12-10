@@ -1774,6 +1774,7 @@ mod tests {
         let backups = root.join("backups");
         let session = store.create_session(Some("usage fixture".into())).unwrap();
         store.append_message(&session.id, "user", "hello").unwrap();
+        store.kv_set("shared:usage", "x", &json!(1)).unwrap();
         let tool_code = "function run(){return 1;}";
         let (tool, version) = store
             .create_tool_version(
@@ -1909,6 +1910,7 @@ mod tests {
                     {"kind": "sessions", "bytes": 5, "detail": "messages, inside the database", "inside_db": true},
                     {"kind": "invocation logs", "bytes": 5, "detail": "Tool inputs and outputs, inside the database", "inside_db": true},
                     {"kind": "tool versions", "bytes": tool_code.len() + 4, "detail": "every version's code, inside the database", "inside_db": true},
+                    {"kind": "Tool store", "bytes": 14, "orphaned_namespaces": 1, "orphaned_bytes": 14, "detail": "inside the database, 1 shared namespaces without a Tool version (14 B retained)", "inside_db": true},
                     {"kind": "file snapshots", "bytes": 6 + 2 + after_state.len(), "rows": 1, "retained_files": 1, "before_bytes": 6, "metadata_bytes": 2, "after_state_bytes": after_state.len(), "detail": "1 recorded paths, 1 retained snapshots, inside the database", "inside_db": true},
                     {"kind": "routing receipts", "bytes": 0, "calls": 0, "tasks": 0, "links": 0, "payload_bytes": 0, "link_id_bytes": 0, "detail": "0 calls, 0 tasks, 0 links; UTF-8 payload and link-ID bytes are logical only, excluding indexes and SQLite page overhead", "inside_db": true},
                     {"kind": "artifacts", "bytes": 11, "detail": "1 stored outputs"},
