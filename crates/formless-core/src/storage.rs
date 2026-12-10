@@ -5409,10 +5409,8 @@ impl Store {
             params![run_id],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
-        Ok(
-            forecast_report_storage::covered_requests(expected, rows, known)
-                && main >= self.run_steps(run_id)?,
-        )
+        let steps = self.run_steps(run_id)?;
+        Ok(forecast_report_storage::covered_requests(expected, rows, known) && main >= steps)
     }
 
     /// Check coverage for a branch's allocated Runs in one statement.
@@ -5440,8 +5438,7 @@ impl Store {
             };
             let (expected, main) = read_counts(0)?;
             let (recorded, covered) = read_counts(1)?;
-            // Match run_steps' zero fallback for a missing or invalid value.
-            let steps: i64 = row.get(2).unwrap_or_default();
+            let steps: i64 = row.get(2).context("cannot read the Run's step count")?;
             complete &=
                 expected > 0 && expected == recorded && expected == covered && main >= steps;
         }
