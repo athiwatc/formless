@@ -50,6 +50,7 @@ pub(super) struct Waiting<'a> {
     pub daemon: &'a Daemon,
     pub session: &'a str,
     pub id: &'a str,
+    pub outcome: String,
 }
 impl Drop for Waiting<'_> {
     fn drop(&mut self) {
@@ -57,6 +58,7 @@ impl Drop for Waiting<'_> {
         self.daemon.broadcast(Event::StepResolved {
             session_id: self.session.into(),
             step_id: self.id.into(),
+            outcome: self.outcome.clone(),
         });
     }
 }
@@ -123,7 +125,7 @@ impl Daemon {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::collections::HashSet;
+    use std::collections::{HashMap, HashSet};
     struct Fixture {
         daemon: Arc<Daemon>,
         session: String,
@@ -173,7 +175,14 @@ mod tests {
         fn start(
             &self,
             cancel: CancellationToken,
-        ) -> tokio::task::JoinHandle<Result<(Vec<ToolCall>, HashSet<String>)>> {
+        ) -> tokio::task::JoinHandle<
+            Result<(
+                Vec<ToolCall>,
+                HashSet<String>,
+                HashMap<String, String>,
+                bool,
+            )>,
+        > {
             self.daemon
                 .step_sessions
                 .locked()
@@ -187,7 +196,7 @@ mod tests {
                     arguments: "{\"value\":1}".into(),
                 }];
                 let mut unattended_note_written = false;
-                let skipped = daemon
+                let (skipped, decisions, interrupted) = daemon
                     .step_gate(
                         &session,
                         "fixture-run",
@@ -196,7 +205,7 @@ mod tests {
                         &mut unattended_note_written,
                     )
                     .await?;
-                Ok((calls, skipped))
+                Ok((calls, skipped, decisions, interrupted))
             })
         }
     }
@@ -424,9 +433,11 @@ mod tests {
             .pending_steps_snapshot(&f.session)
             .prompts
             .is_empty());
-        let (calls, skipped) = task.await.unwrap().unwrap();
+        let (calls, skipped, decisions, interrupted) = task.await.unwrap().unwrap();
         assert_eq!(calls[0].arguments, "{\"value\":2}");
         assert!(skipped.is_empty());
+        assert_eq!(decisions.get("call").map(String::as_str), Some("edit"));
+        assert!(!interrupted);
         assert!(f
             .daemon
             .handle(Request::StepDecision {
@@ -453,9 +464,11 @@ mod tests {
                 })
                 .await
                 .unwrap();
-            let (calls, skipped) = task.await.unwrap().unwrap();
+            let (calls, skipped, decisions, interrupted) = task.await.unwrap().unwrap();
             assert_eq!(calls[0].arguments, "{\"value\":1}");
             assert_eq!(skipped.contains("call"), action == "skip");
+            assert_eq!(decisions.get("call").map(String::as_str), Some(action));
+            assert!(!interrupted);
             assert_eq!(
                 f.daemon.step_sessions.locked().contains(&f.session),
                 action != "all"
@@ -520,7 +533,8 @@ mod tests {
         drop(rx);
 
         f.daemon.resolve_unattended_step_waiters();
-        let (calls, skipped) = task.await.unwrap().unwrap();
+        let (calls, skipped, _, interrupted) = task.await.unwrap().unwrap();
+        assert!(!interrupted);
         assert_eq!(calls[0].arguments, "{\"value\":1}");
         assert!(skipped.contains("call"));
         assert!(f
@@ -554,7 +568,8 @@ mod tests {
             })
             .await
             .unwrap();
-        let (calls, skipped) = task.await.unwrap().unwrap();
+        let (calls, skipped, _, interrupted) = task.await.unwrap().unwrap();
+        assert!(!interrupted);
         assert_eq!(calls[0].arguments, "{\"value\":1}");
         assert!(skipped.is_empty());
         assert!(!f.daemon.step_sessions.locked().contains(&f.session));
@@ -572,6 +587,34 @@ mod tests {
             action: "continue".into(),
             arguments: None,
         }));
+    }
+    #[tokio::test]
+    async fn accepted_step_decisions_win_when_cancellation_is_also_ready() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let f = Fixture::new();
+        let mut events = f.subscribe();
+        for _ in 0..16 {
+            let cancel = CancellationToken::new();
+            let task = f.start(cancel.clone());
+            let id = pending(&mut events).await;
+            f.daemon
+                .handle(Request::StepDecision {
+                    step_id: id,
+                    action: "continue".into(),
+                    arguments: None,
+                })
+                .await
+                .unwrap();
+            cancel.cancel();
+            let (_, _, decisions, interrupted) = task.await.unwrap().unwrap();
+            assert_eq!(decisions.get("call").map(String::as_str), Some("continue"));
+            assert!(!interrupted);
+            assert!(matches!(
+                resolved(&mut events).await,
+                Some(ServerMessage::Event(Event::StepResolved { outcome, .. }))
+                    if outcome == "continue"
+            ));
+        }
     }
     #[tokio::test]
     async fn cancellation_and_owner_abort_retire_inventory_and_emit_resolution() {

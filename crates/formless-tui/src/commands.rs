@@ -82,6 +82,12 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd("templates", "", "list Session templates", Session),
     cmd(
+        "canvas",
+        "[NAME]",
+        "read a Session Canvas, then press a to draft an annotation",
+        App,
+    ),
+    cmd(
         "relay",
         "",
         "pair a phone or browser: the relay link as a QR code",
@@ -250,13 +256,13 @@ pub const COMMANDS: &[Command] = &[
     cmd(
         "compare-models",
         "A B [prompt]",
-        "the same prompt on two models, side by side with time and cost",
+        "the same prompt on two models; each can run tools in the shared working directory",
         Run,
     ),
     cmd(
         "step",
         "",
-        "step mode: pause before each Tool call (Enter run, e edit, s skip)",
+        "step mode: pause before top-level Tool calls only (Enter run, e edit, s skip)",
         Run,
     ),
     cmd(
