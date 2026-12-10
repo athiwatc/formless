@@ -520,7 +520,7 @@ mod refresh_tests {
         expire(&fixture.app);
         assert_eq!(
             fixture.app.user_command_palette("work")[0].desc,
-            "Updated workflow"
+            "(project) Updated workflow"
         );
         assert_eq!(fixture.app.user_commands.borrow().loads, 2);
         let added = path.with_file_name("worker.md");
