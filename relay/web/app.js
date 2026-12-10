@@ -10237,9 +10237,9 @@
     draw();
   }
   /** "+ New session": with templates saved, pick one (or blank) first. */
-  async function pickNewSession() {
+  async function pickNewSession({ confirmBlank = false } = {}) {
     const list = (await request({ type: "list_session_templates" }).catch(() => [])) || [];
-    if (!list.length) return newSession();
+    if (!list.length && !confirmBlank) return newSession();
     const opts = ["", ...list.map((t) => t.name)];
     const body = h("div", { class: "questions" }, opts.map((name, i) => h("label", { class: "q-option" },
       h("input", { type: "radio", name: "tpl", value: name, checked: i === 0 }),
@@ -12086,6 +12086,10 @@
       stripLaunchParams(["view"]);
     }
     if (shareLaunchActive) setView("chat");
+    if (launchAction === "new-session") {
+      stripLaunchParams(["action"]);
+      if (!shareToken && !launchShareError) await pickNewSession({ confirmBlank: true });
+    }
     if (launchAction === "focus-pending") {
       focusPending();
       stripLaunchParams(["action"]);
