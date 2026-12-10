@@ -444,6 +444,38 @@ async fn weak_holdout_ack_composes_with_capability_network_and_schema_gates_with
 }
 
 #[tokio::test]
+async fn weakening_the_output_schema_cannot_turn_invalid_results_into_replay_wins() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let mut f = Fixture::with_codes(
+        &env,
+        2,
+        "function run(){throw new Error('old failure');}",
+        "function run(){return 42;}",
+    );
+    f.seed(10);
+    f.candidate.output_schema = "{}".into();
+    let (id, _) = f.attempt();
+    f.replay(&id).await;
+    assert_eq!(f.version(), 1);
+    assert_eq!(f.status(&id), "discarded");
+    assert_eq!(f.detail(&id)["holdout"]["paired"]["candidate_passes"], 0);
+}
+
+#[tokio::test]
+async fn narrowing_the_input_schema_cannot_count_excluded_inputs_as_replay_wins() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let mut f = Fixture::new(&env, 2);
+    f.seed(10);
+    f.candidate.input_schema =
+        json!({"type":"object","properties":{"case":{}},"additionalProperties":false}).to_string();
+    let (id, _) = f.attempt();
+    f.replay(&id).await;
+    assert_eq!(f.version(), 1);
+    assert_eq!(f.status(&id), "discarded");
+    assert_eq!(f.detail(&id)["holdout"]["paired"]["candidate_passes"], 0);
+}
+
+#[tokio::test]
 async fn malformed_candidate_output_schema_never_becomes_an_any_schema_replay_success() {
     let env = crate::credential_env::EnvGuard::isolated();
     let mut f = Fixture::new(&env, 2);

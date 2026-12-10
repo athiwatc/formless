@@ -3436,7 +3436,9 @@ safety bounds are stated explicitly.
 ### 8.5 Promotion
 
 - **Automatic bar:** evaluate Candidate and baseline on the **same held-out
-  unique inputs**. Require at least `optimiser.replay_min_holdout` samples
+  unique inputs**. Each arm must accept the recorded input under its own schema.
+  Candidate results must satisfy both the baseline and Candidate output schemas.
+  Require at least `optimiser.replay_min_holdout` samples
   (default 20, range 2–512), Candidate success ≥ `promotion_margin_points`
   (default 10 points) above baseline, zero regressions on previously-successful
   replays, and a two-sided exact paired McNemar test with p ≤
