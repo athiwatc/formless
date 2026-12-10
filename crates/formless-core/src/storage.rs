@@ -2035,6 +2035,7 @@ fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
     } else {
         None
     };
+    let started = std::time::Instant::now();
     let result: Result<()> = (|| {
         for (target, step) in MIGRATIONS {
             if version < target {
@@ -2056,6 +2057,16 @@ fn migrate(conn: &Connection, file: Option<&Path>) -> Result<()> {
         } else {
             let _ = std::fs::remove_file(migration_receipt_path(file));
         }
+    }
+    if version < SCHEMA_VERSION {
+        tracing::info!(
+            phase = "migration_steps",
+            from_version = version,
+            to_version = SCHEMA_VERSION,
+            succeeded = result.is_ok(),
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "daemon startup"
+        );
     }
     result?;
     conn.execute_batch(DERIVED_INDEXES)
@@ -2224,6 +2235,62 @@ fn reusable_migration_backup(conn: &Connection, file: &Path) -> Option<PathBuf> 
     Some(backup)
 }
 
+#[test]
+fn interrupted_handle_notes_commit_once_per_session_and_survive_failed_recovery() {
+    let store = Store::open_in_memory().unwrap();
+    let session = store.create_session(None).unwrap();
+    for handle in ["h1", "h2"] {
+        store
+            .add_pending_handle(handle, &session.id, "background-tool")
+            .unwrap();
+    }
+    store
+        .conn
+        .execute_batch(
+            "CREATE TEMP TRIGGER fail_second_restart_note BEFORE INSERT ON messages
+         WHEN NEW.content LIKE 'Invocation h2 %' BEGIN SELECT RAISE(ABORT, 'fixture'); END;",
+        )
+        .unwrap();
+    assert!(store.recover_pending_handle_notes().is_err());
+    assert!(store.list_messages(&session.id).unwrap().is_empty());
+    for handle in ["h1", "h2"] {
+        assert_eq!(store.pending_handle(handle).unwrap().unwrap().1, "pending");
+    }
+    store
+        .conn
+        .execute_batch("DROP TRIGGER fail_second_restart_note")
+        .unwrap();
+    store.recover_pending_handle_notes().unwrap();
+    store.recover_pending_handle_notes().unwrap();
+    assert_eq!(store.list_messages(&session.id).unwrap().len(), 2);
+    for handle in ["h1", "h2"] {
+        assert_eq!(
+            store.pending_handle(handle).unwrap().unwrap().1,
+            "interrupted"
+        );
+    }
+}
+
+/// Estimate the room needed for one compact copy. The current SQLite page
+/// image includes WAL changes and freelist pages need no space in the copy.
+fn migration_backup_bytes(conn: &Connection) -> Result<u64> {
+    let page_count: u64 = conn.query_row("PRAGMA page_count", [], |r| r.get(0))?;
+    let free_pages: u64 = conn.query_row("PRAGMA freelist_count", [], |r| r.get(0))?;
+    let page_size: u64 = conn.query_row("PRAGMA page_size", [], |r| r.get(0))?;
+    Ok(page_count
+        .saturating_sub(free_pages)
+        .saturating_mul(page_size))
+}
+
+fn require_migration_backup_space(path: &Path, needed: u64, available: u64) -> Result<()> {
+    anyhow::ensure!(
+        available >= needed,
+        "insufficient space for a pre-migration backup next to {}: approximately {needed} bytes required, {available} bytes available; free space and retry",
+        path.display()
+    );
+    Ok(())
+}
+
 /// Consistent copy (WAL included) next to the database, named after the
 /// version it holds and the time it was taken.
 fn backup_before_migration(conn: &Connection, file: &Path, version: i64) -> Result<PathBuf> {
@@ -2242,8 +2309,29 @@ fn backup_before_migration(conn: &Connection, file: &Path, version: i64) -> Resu
             .unwrap_or("formless.db")
     );
     let dest = file.with_file_name(name);
+    let needed = migration_backup_bytes(conn)?;
+    match file
+        .canonicalize()
+        .and_then(|path| crate::housekeeping::available_space(&path))
+    {
+        Ok(available) => require_migration_backup_space(file, needed, available)?,
+        Err(error) => {
+            tracing::warn!(%error, "could not estimate free space before migration backup")
+        }
+    }
+    tracing::info!(
+        version,
+        estimated_bytes = needed,
+        "starting pre-migration database backup"
+    );
+    let started = std::time::Instant::now();
     conn.execute("VACUUM INTO ?1", params![dest.to_string_lossy()])
         .with_context(|| format!("back up database to {}", dest.display()))?;
+    tracing::info!(
+        version,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "finished pre-migration database backup"
+    );
     // Record the initial state too, so an interrupted attempt before its
     // first committed step can reuse the snapshot on restart.
     if let Err(error) = remember_migration_backup(conn, file, &dest) {
@@ -5724,6 +5812,43 @@ impl Store {
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()?)
+    }
+
+    /// Keep the session's restart notices and the corresponding handle status
+    /// changes in the same commit, including when recovery itself is interrupted.
+    pub(crate) fn recover_pending_handle_notes(&self) -> Result<()> {
+        let mut query = self.ps(
+            "SELECT session_id, handle, tool_name FROM pending_handles WHERE status='pending' ORDER BY session_id, created_at, handle",
+        )?;
+        let handles = query
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(query);
+        for session_handles in handles.chunk_by(|left, right| left.0 == right.0) {
+            self.transaction(|st| {
+                for (session_id, handle, tool) in session_handles {
+                    if st.ex(
+                        "UPDATE pending_handles SET status='interrupted' WHERE handle=?1 AND session_id=?2 AND status='pending'",
+                        params![handle, session_id],
+                    )? == 0 {
+                        continue;
+                    }
+                    let note = format!(
+                        "Invocation {handle} ({tool}) was interrupted by a daemon restart; its outcome \
+                         is unknown and it was not re-run. Check its side effects or run it again."
+                    );
+                    st.append_message(session_id, "system-note", &note)?;
+                }
+                Ok(())
+            })?;
+        }
+        Ok(())
     }
 
     /// On daemon startup: every handle still pending lost its in-memory
@@ -10628,6 +10753,23 @@ mod message_search_maintenance_tests {
 #[cfg(test)]
 mod migration_failure_tests {
     use super::*;
+
+    #[test]
+    fn migration_backup_space_estimate_counts_live_pages_and_reports_a_shortfall() {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch("PRAGMA auto_vacuum=NONE; CREATE TABLE fixtures(payload BLOB); INSERT INTO fixtures VALUES (zeroblob(131072));").unwrap();
+        let full = migration_backup_bytes(&conn).unwrap();
+        conn.execute("DELETE FROM fixtures", []).unwrap();
+        let compact = migration_backup_bytes(&conn).unwrap();
+        assert!(compact > 0 && compact < full);
+        let file = Path::new("fixture.db");
+        require_migration_backup_space(file, compact, compact).unwrap();
+        let error = require_migration_backup_space(file, compact, compact - 1).unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("fixture.db"));
+        assert!(message.contains(&format!("{compact} bytes required")));
+        assert!(message.contains(&format!("{} bytes available", compact - 1)));
+    }
 
     #[cfg(unix)]
     mod unprivileged {

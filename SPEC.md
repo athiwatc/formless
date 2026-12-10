@@ -3943,7 +3943,14 @@ such as `read_file`, `read_text_file` and `file_read`.
    and `audit(created_at)`.
 
 Schema upgrades snapshot the database before any step, then commit each step
-and its version bump together. A failure leaves the last completed version
+and its version bump together. Before a fresh snapshot, the daemon estimates
+the space required from live SQLite pages, including changes in the WAL, and
+compares it with free space on the database volume. A shortfall reports the
+required and available bytes. The log records the estimate and copy duration. Startup
+logs also report elapsed times for database open, migration steps, orphan
+recovery, expired-session purge and the initial MCP sync, plus time from daemon
+start to the first accepted client. Each Session's interrupted-handle notices
+and the matching status updates commit together. A failure leaves the last completed version
 and preserves existing rows. A small atomic receipt binds the failed database's
 SHA-256 fingerprint to its original pre-upgrade snapshot and that snapshot's
 SHA-256. An unchanged retry reuses this verified recovery point; a changed

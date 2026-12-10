@@ -1794,6 +1794,14 @@ pub struct Daemon {
     _ownership: crate::profile_lock::ProfileLock,
 }
 
+fn record_startup_phase(phase: &'static str, since: std::time::Instant) {
+    tracing::info!(
+        phase,
+        elapsed_ms = since.elapsed().as_millis() as u64,
+        "daemon startup"
+    );
+}
+
 impl Daemon {
     pub fn new(paths: Paths) -> Result<Self> {
         Self::new_mode(paths, false)
@@ -1805,11 +1813,14 @@ impl Daemon {
     }
 
     fn new_mode(paths: Paths, offline: bool) -> Result<Self> {
+        let started = std::time::Instant::now();
         let ownership = crate::profile_lock::ProfileLock::owner(&paths)?;
         if endpoint_occupied(&paths)? {
             bail!("a daemon is already running for this data dir");
         }
+        let opening = std::time::Instant::now();
         let store = Store::open(&paths.db_file())?;
+        record_startup_phase("database_open", opening);
         let cwd = std::env::current_dir()?;
         let mut sensitive_anchors = [&paths.data_dir, &paths.config_dir]
             .into_iter()
@@ -1882,17 +1893,11 @@ impl Daemon {
                 }
             }
         }
+        let orphan_sweep = std::time::Instant::now();
         store.mark_orphan_runs_interrupted()?;
         store.recover_topic_workflows()?;
-        // Pending handles do not survive a restart; tell each Session's
-        // agent instead of leaving a handle that later reads "unknown".
-        for (handle, session_id, tool) in store.interrupt_pending_handles()? {
-            let note = format!(
-                "Invocation {handle} ({tool}) was interrupted by a daemon restart; its outcome \
-                 is unknown and it was not re-run. Check its side effects or run it again."
-            );
-            store.append_message(&session_id, "system-note", &note)?;
-        }
+        store.recover_pending_handle_notes()?;
+        record_startup_phase("orphan_recovery", orphan_sweep);
         let readers = (0..READER_CONNECTIONS)
             .map(|_| Store::open_reader(&paths.db_file()).map(StdMutex::new))
             .collect::<Result<Vec<_>>>()?;
@@ -2022,7 +2027,7 @@ impl Daemon {
             model_windows: StdMutex::new(HashMap::new()),
             shutdown: CancellationToken::new(),
             build: build_id(),
-            started: std::time::Instant::now(),
+            started,
             sensitive_anchors,
             _ownership: ownership,
         })
@@ -18667,6 +18672,7 @@ impl Daemon {
     /// List every enabled MCP server's tools into the registry, then keep
     /// it current (`tools/list_changed`) and stop idle servers.
     async fn mcp_loop(self: Arc<Self>) {
+        let initial_sync = std::time::Instant::now();
         if let Ok(cfg) = self.config() {
             for name in cfg.mcp.servers.keys() {
                 if let Err(e) = self.sync_mcp_server(&cfg, name).await {
@@ -18674,6 +18680,7 @@ impl Daemon {
                 }
             }
         }
+        record_startup_phase("mcp_sync", initial_sync);
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
             let Ok(cfg) = self.config() else { continue };
@@ -19422,9 +19429,11 @@ impl Daemon {
             }
         }
         // Deletes whose undo window passed while the daemon was down.
+        let purge = std::time::Instant::now();
         if let Err(error) = self.purge_expired_deleted_sessions().await {
             tracing::warn!("Skipping deleted-session startup cleanup: {error:#}");
         }
+        record_startup_phase("expired_session_purge", purge);
         let watcher = {
             let this = self.clone();
             tokio::spawn(async move { this.idle_watcher().await })
@@ -19521,6 +19530,7 @@ impl Daemon {
 
     #[cfg(unix)]
     async fn accept_loop(self: &Arc<Self>, listener: tokio::net::UnixListener) -> Result<()> {
+        let mut first_accept = Some(self.started);
         loop {
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
@@ -19529,6 +19539,9 @@ impl Daemon {
                     if !unix_peer_is_owner(&stream) {
                         tracing::warn!("rejecting Unix socket peer without owner credentials");
                         continue;
+                    }
+                    if let Some(started) = first_accept.take() {
+                        record_startup_phase("first_accept_since_start", started);
                     }
                     let this = self.clone();
                     tokio::spawn(async move { this.handle_conn(stream).await });
@@ -19564,6 +19577,7 @@ impl Daemon {
         self: &Arc<Self>,
         mut server: tokio::net::windows::named_pipe::NamedPipeServer,
     ) -> Result<()> {
+        let mut first_accept = Some(self.started);
         loop {
             tokio::select! {
                 _ = self.shutdown.cancelled() => break,
@@ -19571,6 +19585,9 @@ impl Daemon {
                     r?;
                     // Keep the connected instance open while creating its replacement.
                     let next = self.pipe_instance(false)?;
+                    if let Some(started) = first_accept.take() {
+                        record_startup_phase("first_accept_since_start", started);
+                    }
                     let this = self.clone();
                     tokio::spawn(async move { this.handle_conn(server).await });
                     server = next;
