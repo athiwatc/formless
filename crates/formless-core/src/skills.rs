@@ -586,6 +586,30 @@ fn stage(paths: &Paths, source: &str, git_ref: Option<&str>) -> Result<(PathBuf,
     }
 }
 
+/// Source retained in the approval, audit, and registry for an agent installation.
+pub(crate) fn agent_source_label(source: &str) -> String {
+    let label = if source.contains("://") {
+        match reqwest::Url::parse(source) {
+            Ok(mut url) => {
+                let _ = url.set_username("");
+                let _ = url.set_password(None);
+                url.set_query(None);
+                url.set_fragment(None);
+                url.to_string()
+            }
+            Err(_) => "(invalid source URL)".into(),
+        }
+    } else {
+        source.to_string()
+    };
+    crate::secrets::redact(&label)
+        .0
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .take(1024)
+        .collect()
+}
+
 // Normalize only recognized URI schemes for Git's transport lookup. Legacy
 // git@ and .git spellings still delegate validation/policy to Git itself.
 fn git_source(source: &str) -> Option<std::borrow::Cow<'_, str>> {
@@ -851,12 +875,19 @@ fn commit_with_copy_and_cleanup_hook(
             )?;
         }
         let script_flags = script_flags(&dest, &files(&dest)?)?;
+        let source_label;
+        let source = if author == "agent" {
+            source_label = agent_source_label(&staged.source);
+            &source_label
+        } else {
+            &staged.source
+        };
         let mut info = store.add_skill_version(
             &meta.name,
             &meta.description,
             version,
             &dest.to_string_lossy(),
-            &staged.source,
+            source,
             author,
             !script_flags.is_empty(),
         )?;
