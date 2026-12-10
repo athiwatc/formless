@@ -7,11 +7,16 @@
 //! into `<data_dir>/models/` (pinned revision, SHA-256 verified). Until
 //! they are present, or when inference fails, a heuristic title taken
 //! from the first user message is used instead.
+//! Loaded weights are evicted after 15 minutes without a title, and failed
+//! model loads get one re-download retry before being suppressed durably.
 
 use anyhow::{bail, Context, Result};
 use sha2::{Digest, Sha256};
+use std::io::Write;
 use std::path::PathBuf;
-use std::time::Duration;
+#[cfg(any(feature = "embedded-llm", test))]
+use std::time::Instant;
+use std::time::{Duration, UNIX_EPOCH};
 use unicode_segmentation::UnicodeSegmentation;
 
 use crate::Paths;
@@ -56,22 +61,329 @@ impl ModelSpec {
     }
 }
 
-/// Delete a spec's files after they failed to load, once per process, so
-/// the next Session downloads them again instead of failing forever.
-#[cfg_attr(not(feature = "embedded-llm"), allow(dead_code))]
-fn discard_once(paths: &Paths, spec: &ModelSpec) {
-    static DISCARDED: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
-    let mut done = DISCARDED.lock().unwrap_or_else(|e| e.into_inner());
-    if done.contains(&spec.id) {
-        return;
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct FileStamp {
+    bytes: u64,
+    modified_secs: u64,
+    modified_nanos: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ModelFiles {
+    gguf: FileStamp,
+    tokenizer: FileStamp,
+}
+
+fn file_stamp(path: &std::path::Path) -> Result<FileStamp> {
+    let metadata =
+        std::fs::metadata(path).with_context(|| format!("inspect {}", path.display()))?;
+    anyhow::ensure!(metadata.is_file(), "not a model file: {}", path.display());
+    let modified = metadata
+        .modified()
+        .with_context(|| format!("read modification time for {}", path.display()))?
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default();
+    Ok(FileStamp {
+        bytes: metadata.len(),
+        modified_secs: modified.as_secs(),
+        modified_nanos: modified.subsec_nanos(),
+    })
+}
+
+fn model_files(paths: &Paths, spec: &ModelSpec) -> Result<ModelFiles> {
+    Ok(ModelFiles {
+        gguf: file_stamp(&spec.gguf_path(paths))?,
+        tokenizer: file_stamp(&spec.tokenizer_path(paths))?,
+    })
+}
+
+fn spec_signature(spec: &ModelSpec) -> String {
+    let mut hash = Sha256::new();
+    let arch = match spec.arch {
+        Arch::Qwen2 => "qwen2",
+        Arch::Lfm2 => "lfm2",
+    };
+    for field in [
+        spec.id,
+        arch,
+        spec.gguf_url,
+        spec.gguf_sha256,
+        spec.tokenizer_url,
+        spec.tokenizer_sha256,
+        spec.bos,
+    ] {
+        hash.update((field.len() as u64).to_le_bytes());
+        hash.update(field.as_bytes());
     }
-    done.push(spec.id);
-    tracing::warn!(
-        "session-naming model {} would not load; downloading it again",
-        spec.id
+    hash.update(spec.gguf_bytes.to_le_bytes());
+    hash.update((spec.stop.len() as u64).to_le_bytes());
+    for stop in spec.stop {
+        hash.update((stop.len() as u64).to_le_bytes());
+        hash.update(stop.as_bytes());
+    }
+    format!("{:x}", hash.finalize())
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LoadFailurePhase {
+    CleanupPending,
+    RetryAvailable,
+    Blocked,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct LoadFailureState {
+    spec_signature: String,
+    files: ModelFiles,
+    phase: LoadFailurePhase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[cfg(any(feature = "embedded-llm", test))]
+enum LoadDisposition {
+    FirstAttempt,
+    Retry,
+    Blocked,
+}
+
+#[cfg(any(feature = "embedded-llm", test))]
+fn load_disposition(
+    state: Option<&LoadFailureState>,
+    signature: &str,
+    files: ModelFiles,
+) -> LoadDisposition {
+    match state.filter(|state| state.spec_signature == signature) {
+        Some(LoadFailureState {
+            phase: LoadFailurePhase::Blocked,
+            files: failed_files,
+            ..
+        }) if *failed_files == files => LoadDisposition::Blocked,
+        Some(LoadFailureState {
+            phase: LoadFailurePhase::RetryAvailable,
+            ..
+        }) => LoadDisposition::Retry,
+        _ => LoadDisposition::FirstAttempt,
+    }
+}
+
+fn load_failure_path(paths: &Paths, spec: &ModelSpec) -> PathBuf {
+    models_dir(paths).join(format!("{}.load-failure", spec.file_stem()))
+}
+
+fn parse_load_failure_state(contents: &str) -> Option<LoadFailureState> {
+    let fields = contents.lines().collect::<Vec<_>>();
+    if fields.len() != 9 || !matches!(fields[0], "v1" | "v2") {
+        return None;
+    }
+    let phase = match (fields[0], fields[2]) {
+        ("v1", "retry") | ("v2", "cleanup") => LoadFailurePhase::CleanupPending,
+        ("v2", "retry") => LoadFailurePhase::RetryAvailable,
+        ("v1" | "v2", "blocked") => LoadFailurePhase::Blocked,
+        _ => return None,
+    };
+    let number_u64 = |index: usize| fields[index].parse::<u64>().ok();
+    let number_u32 = |index: usize| fields[index].parse::<u32>().ok();
+    Some(LoadFailureState {
+        spec_signature: fields[1].to_owned(),
+        phase,
+        files: ModelFiles {
+            gguf: FileStamp {
+                bytes: number_u64(3)?,
+                modified_secs: number_u64(4)?,
+                modified_nanos: number_u32(5)?,
+            },
+            tokenizer: FileStamp {
+                bytes: number_u64(6)?,
+                modified_secs: number_u64(7)?,
+                modified_nanos: number_u32(8)?,
+            },
+        },
+    })
+}
+
+fn read_load_failure_state(paths: &Paths, spec: &ModelSpec) -> Result<Option<LoadFailureState>> {
+    match std::fs::read_to_string(load_failure_path(paths, spec)) {
+        Ok(contents) => Ok(parse_load_failure_state(&contents)),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).context("read naming model load-failure state"),
+    }
+}
+
+fn write_load_failure_state(
+    paths: &Paths,
+    spec: &ModelSpec,
+    state: &LoadFailureState,
+) -> Result<()> {
+    let directory = models_dir(paths);
+    std::fs::create_dir_all(&directory)?;
+    let destination = load_failure_path(paths, spec);
+    let temporary = directory.join(format!(
+        "{}.{}.tmp",
+        destination
+            .file_name()
+            .and_then(|name| name.to_str())
+            .context("invalid naming model failure-state filename")?,
+        uuid::Uuid::new_v4()
+    ));
+    let phase = match state.phase {
+        LoadFailurePhase::CleanupPending => "cleanup",
+        LoadFailurePhase::RetryAvailable => "retry",
+        LoadFailurePhase::Blocked => "blocked",
+    };
+    let contents = format!(
+        "v2\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n{}\n",
+        state.spec_signature,
+        phase,
+        state.files.gguf.bytes,
+        state.files.gguf.modified_secs,
+        state.files.gguf.modified_nanos,
+        state.files.tokenizer.bytes,
+        state.files.tokenizer.modified_secs,
+        state.files.tokenizer.modified_nanos,
     );
-    let _ = std::fs::remove_file(spec.gguf_path(paths));
-    let _ = std::fs::remove_file(spec.tokenizer_path(paths));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let write_result = (|| -> Result<()> {
+        let mut file = options.open(&temporary)?;
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()?;
+        drop(file);
+        #[cfg(windows)]
+        if destination.exists() {
+            std::fs::remove_file(&destination)?;
+        }
+        std::fs::rename(&temporary, &destination)?;
+        #[cfg(unix)]
+        if let Ok(directory) = std::fs::File::open(&directory) {
+            let _ = directory.sync_all();
+        }
+        Ok(())
+    })();
+    if write_result.is_err() {
+        let _ = std::fs::remove_file(&temporary);
+    }
+    write_result
+}
+
+#[cfg(feature = "embedded-llm")]
+fn clear_load_failure_state(paths: &Paths, spec: &ModelSpec) -> Result<()> {
+    match std::fs::remove_file(load_failure_path(paths, spec)) {
+        Ok(()) => Ok(()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(error).context("clear naming model load-failure state"),
+    }
+}
+
+fn file_stamp_if_present(path: &std::path::Path) -> Result<Option<FileStamp>> {
+    match std::fs::metadata(path) {
+        Ok(_) => file_stamp(path).map(Some),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("inspect {}", path.display())),
+    }
+}
+
+fn finish_pending_cleanup(
+    paths: &Paths,
+    spec: &ModelSpec,
+    state: &LoadFailureState,
+) -> Result<LoadFailureState> {
+    anyhow::ensure!(
+        state.phase == LoadFailurePhase::CleanupPending,
+        "naming model cleanup is not pending"
+    );
+    for (path, expected) in [
+        (spec.gguf_path(paths), state.files.gguf),
+        (spec.tokenizer_path(paths), state.files.tokenizer),
+    ] {
+        if file_stamp_if_present(&path)? == Some(expected) {
+            match std::fs::remove_file(&path) {
+                Ok(()) => (),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => (),
+                Err(error) => {
+                    return Err(error).with_context(|| {
+                        format!("remove failed naming model file {}", path.display())
+                    })
+                }
+            }
+        }
+    }
+    let retry = LoadFailureState {
+        phase: LoadFailurePhase::RetryAvailable,
+        ..state.clone()
+    };
+    write_load_failure_state(paths, spec, &retry)?;
+    Ok(retry)
+}
+
+fn prepare_model_download(paths: &Paths, spec: &ModelSpec) -> Result<()> {
+    let Some(state) = read_load_failure_state(paths, spec)? else {
+        return Ok(());
+    };
+    if state.phase == LoadFailurePhase::CleanupPending {
+        finish_pending_cleanup(paths, spec, &state)?;
+        return Ok(());
+    }
+    if state.phase == LoadFailurePhase::Blocked
+        && state.spec_signature == spec_signature(spec)
+        && spec.installed(paths)
+        && model_files(paths, spec)? == state.files
+    {
+        bail!(
+            "naming model {} previously failed to load; replace its files or change the spec to retry",
+            spec.id
+        );
+    }
+    Ok(())
+}
+
+#[cfg(any(feature = "embedded-llm", test))]
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct CacheIdentity {
+    spec_signature: String,
+    gguf_path: PathBuf,
+    tokenizer_path: PathBuf,
+    files: ModelFiles,
+}
+
+#[cfg(any(feature = "embedded-llm", test))]
+impl CacheIdentity {
+    fn matches(&self, paths: &Paths, spec: &ModelSpec, signature: &str, files: ModelFiles) -> bool {
+        self.spec_signature == signature
+            && self.gguf_path == spec.gguf_path(paths)
+            && self.tokenizer_path == spec.tokenizer_path(paths)
+            && self.files == files
+    }
+}
+
+#[cfg(any(feature = "embedded-llm", test))]
+fn evict_cache_on_error<T, U, E>(
+    cache: &mut Option<T>,
+    result: std::result::Result<U, E>,
+) -> std::result::Result<U, E> {
+    if result.is_err() {
+        *cache = None;
+    }
+    result
+}
+
+#[cfg(any(feature = "embedded-llm", test))]
+fn evict_idle_cache<T>(
+    cache: &mut Option<T>,
+    last_used: Instant,
+    now: Instant,
+    idle_period: Duration,
+) -> bool {
+    if cache.is_some() && now.saturating_duration_since(last_used) >= idle_period {
+        *cache = None;
+        true
+    } else {
+        false
+    }
 }
 
 /// Default: Qwen2.5-0.5B-Instruct (Apache-2.0). It titles better than
@@ -271,6 +583,10 @@ pub fn remove_cached_models(paths: &Paths, selected: &[ModelSpec]) -> Result<Cac
                 files.push((file, size));
             }
         }
+        let failure_state = load_failure_path(paths, spec);
+        if let Some(size) = cached_file_bytes(&failure_state)? {
+            files.push((failure_state, size));
+        }
     }
     let mut removed = CacheRemoval::default();
     for (file, bytes) in files {
@@ -325,6 +641,7 @@ pub async fn download(paths: &Paths, spec: &ModelSpec) -> Result<()> {
             }
         }
     }
+    prepare_model_download(paths, spec)?;
     let http = download_client(DOWNLOAD_IDLE_TIMEOUT, DOWNLOAD_TIMEOUT)?;
     fetch_verified(
         &http,
@@ -659,10 +976,13 @@ fn truncate_chars(s: &str, n: usize) -> &str {
     }
 }
 
+#[cfg(any(feature = "embedded-llm", test))]
 const SYSTEM: &str = "You write short titles for chat conversations. Reply with only the title, a short phrase in the same language as the conversation (a few words; for Thai, Chinese or Japanese a short phrase without spaces), no quotes, no trailing punctuation.";
 const MAX_PROMPT_CHARS: usize = 1200;
+#[cfg(feature = "embedded-llm")]
 const MAX_NEW_TOKENS: usize = 24;
 
+#[cfg(any(feature = "embedded-llm", test))]
 fn prompt(spec: &ModelSpec, user: &str) -> String {
     format!(
         "{}<|im_start|>system\n{SYSTEM}<|im_end|>\n<|im_start|>user\nConversation:\n{}\n\nTitle:<|im_end|>\n<|im_start|>assistant\n",
@@ -673,11 +993,16 @@ fn prompt(spec: &ModelSpec, user: &str) -> String {
 
 #[cfg(feature = "embedded-llm")]
 mod embedded {
-    use super::{prompt, Arch, ModelSpec, MAX_NEW_TOKENS};
+    use super::{evict_idle_cache, prompt, Arch, CacheIdentity, ModelSpec, MAX_NEW_TOKENS};
     use crate::Paths;
-    use anyhow::Result;
+    use anyhow::{bail, Result};
     use candle_core::{quantized::gguf_file, Device, Tensor};
     use candle_transformers::models::{quantized_lfm2, quantized_qwen2};
+    use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
+
+    const CACHE_IDLE_PERIOD: Duration = Duration::from_secs(15 * 60);
+    const CACHE_SWEEP_INTERVAL: Duration = Duration::from_secs(30);
 
     enum Weights {
         Qwen2(quantized_qwen2::ModelWeights),
@@ -695,7 +1020,6 @@ mod embedded {
     /// Weights and tokenizer, loaded once per spec and reused: opening the
     /// GGUF costs more than titling itself.
     pub(super) struct Loaded {
-        id: &'static str,
         model: Weights,
         tok: tokenizers::Tokenizer,
         stops: Vec<u32>,
@@ -720,18 +1044,38 @@ mod embedded {
             .iter()
             .filter_map(|s| tok.token_to_id(s))
             .collect();
-        Ok(Loaded {
-            id: spec.id,
-            model,
-            tok,
-            stops,
-        })
+        Ok(Loaded { model, tok, stops })
     }
 
-    pub(super) static CACHE: std::sync::Mutex<Option<Loaded>> = std::sync::Mutex::new(None);
+    pub(super) struct CachedLoaded {
+        pub(super) identity: CacheIdentity,
+        pub(super) last_used: Instant,
+        pub(super) loaded: Loaded,
+    }
 
-    pub(super) fn cached_id(cache: &Option<Loaded>) -> Option<&'static str> {
-        cache.as_ref().map(|l| l.id)
+    pub(super) static CACHE: std::sync::Mutex<Option<CachedLoaded>> = std::sync::Mutex::new(None);
+
+    pub(super) fn ensure_idle_unloader() -> Result<()> {
+        static STARTED: OnceLock<std::result::Result<(), String>> = OnceLock::new();
+        match STARTED.get_or_init(|| {
+            std::thread::Builder::new()
+                .name("naming-model-cache".into())
+                .spawn(|| loop {
+                    std::thread::sleep(CACHE_SWEEP_INTERVAL);
+                    let mut cache = CACHE.lock().unwrap_or_else(|error| error.into_inner());
+                    let last_used = cache.as_ref().map(|cached| cached.last_used);
+                    if last_used.is_some_and(|last_used| {
+                        evict_idle_cache(&mut cache, last_used, Instant::now(), CACHE_IDLE_PERIOD)
+                    }) {
+                        tracing::debug!("unloaded idle session-naming model");
+                    }
+                })
+                .map(|_| ())
+                .map_err(|error| error.to_string())
+        }) {
+            Ok(()) => Ok(()),
+            Err(error) => bail!("could not start naming model cache idle-unloader: {error}"),
+        }
     }
 
     pub(super) fn generate(l: &mut Loaded, spec: &ModelSpec, user: &str) -> Result<String> {
@@ -779,21 +1123,110 @@ mod embedded {
 /// `spawn_blocking`, never from an async task.
 #[cfg(feature = "embedded-llm")]
 pub fn llm_title(paths: &Paths, spec: &ModelSpec, user: &str) -> Result<String> {
+    embedded::ensure_idle_unloader()?;
     let mut cache = embedded::CACHE.lock().unwrap_or_else(|e| e.into_inner());
-    if embedded::cached_id(&cache) != Some(spec.id) {
+    if !spec.installed(paths) {
         *cache = None;
-        let _lock = try_model_lock(&models_dir(paths), spec)?;
-        anyhow::ensure!(spec.installed(paths), "naming model files are missing");
+        bail!("naming model files are missing");
+    }
+    let _model_lock = match try_model_lock(&models_dir(paths), spec) {
+        Ok(lock) => lock,
+        Err(error) => {
+            *cache = None;
+            return Err(error);
+        }
+    };
+    if !spec.installed(paths) {
+        *cache = None;
+        bail!("naming model files are missing");
+    }
+    let signature = spec_signature(spec);
+    let mut failure_state = read_load_failure_state(paths, spec)?;
+    if let Some(state) = failure_state.as_ref() {
+        if state.phase == LoadFailurePhase::CleanupPending {
+            *cache = None;
+            failure_state = Some(finish_pending_cleanup(paths, spec, state)?);
+            if !spec.installed(paths) {
+                bail!("failed naming model files were removed; download them before retrying");
+            }
+        }
+    }
+    let files = match model_files(paths, spec) {
+        Ok(files) => files,
+        Err(error) => {
+            *cache = None;
+            return Err(error);
+        }
+    };
+    let identity = CacheIdentity {
+        spec_signature: signature.clone(),
+        gguf_path: spec.gguf_path(paths),
+        tokenizer_path: spec.tokenizer_path(paths),
+        files,
+    };
+    if !cache
+        .as_ref()
+        .is_some_and(|cached| cached.identity.matches(paths, spec, &signature, files))
+    {
+        *cache = None;
+        let disposition = load_disposition(failure_state.as_ref(), &signature, files);
+        if disposition == LoadDisposition::Blocked {
+            bail!(
+                "naming model {} previously failed to load; replace its files or change the spec to retry",
+                spec.id
+            );
+        }
         match embedded::load(paths, spec) {
-            Ok(l) => *cache = Some(l),
+            Ok(loaded) => {
+                clear_load_failure_state(paths, spec)?;
+                *cache = Some(embedded::CachedLoaded {
+                    identity,
+                    last_used: Instant::now(),
+                    loaded,
+                });
+            }
             Err(e) => {
-                discard_once(paths, spec);
+                let phase = if disposition == LoadDisposition::Retry {
+                    LoadFailurePhase::Blocked
+                } else {
+                    LoadFailurePhase::CleanupPending
+                };
+                let failure = LoadFailureState {
+                    spec_signature: signature,
+                    files,
+                    phase,
+                };
+                write_load_failure_state(paths, spec, &failure)?;
+                if phase == LoadFailurePhase::CleanupPending {
+                    tracing::warn!(
+                        "session-naming model {} would not load; deleting it for one re-download",
+                        spec.id
+                    );
+                    if let Err(cleanup_error) = finish_pending_cleanup(paths, spec, &failure) {
+                        return Err(e.context(format!(
+                            "load the naming model; cleanup failed: {cleanup_error:#}"
+                        )));
+                    }
+                } else {
+                    tracing::warn!(
+                        "session-naming model {} failed to load again; suppressing further downloads until its spec or files change",
+                        spec.id
+                    );
+                }
                 return Err(e.context("load the naming model"));
             }
         }
     }
-    let loaded = cache.as_mut().expect("loaded above");
-    embedded::generate(loaded, spec, user)
+    let loaded = &mut cache.as_mut().expect("loaded above").loaded;
+    let result = embedded::generate(loaded, spec, user);
+    let result = evict_cache_on_error(&mut cache, result);
+    if result.is_ok() {
+        cache
+            .as_mut()
+            .expect("successful generation retains cache")
+            .last_used = Instant::now();
+    }
+    result
 }
 
 #[cfg(not(feature = "embedded-llm"))]
@@ -831,6 +1264,295 @@ mod tests {
         let paths = Paths::from_dirs(root.join("d"), root.join("c")).unwrap();
         std::fs::create_dir_all(models_dir(&paths)).unwrap();
         (paths, root)
+    }
+
+    #[cfg(feature = "embedded-llm")]
+    fn invalid_fixture_spec() -> ModelSpec {
+        ModelSpec {
+            id: "invalid-fixture",
+            arch: Arch::Qwen2,
+            gguf_url: "http://127.0.0.1:1/weights",
+            gguf_sha256: "invalid-fixture-weights",
+            gguf_bytes: 4,
+            tokenizer_url: "http://127.0.0.1:1/tokenizer",
+            tokenizer_sha256: "invalid-fixture-tokenizer",
+            bos: "",
+            stop: &[],
+        }
+    }
+
+    #[cfg(feature = "embedded-llm")]
+    fn write_invalid_fixture(paths: &Paths, spec: &ModelSpec, marker: u8, timestamp: u64) {
+        let gguf = spec.gguf_path(paths);
+        let tokenizer = spec.tokenizer_path(paths);
+        std::fs::write(&gguf, [b'b', b'a', b'd', marker]).unwrap();
+        std::fs::write(&tokenizer, b"{}").unwrap();
+        let modified = std::time::SystemTime::now() + Duration::from_secs(timestamp);
+        for path in [gguf, tokenizer] {
+            std::fs::File::options()
+                .write(true)
+                .open(path)
+                .unwrap()
+                .set_times(std::fs::FileTimes::new().set_modified(modified))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn naming_cache_identity_tracks_model_files_and_spec() {
+        let (paths, root) = cache_fixture();
+        let spec = QWEN2_5_0_5B;
+        std::fs::write(spec.gguf_path(&paths), b"weights").unwrap();
+        std::fs::write(spec.tokenizer_path(&paths), b"tokenizer").unwrap();
+        let files = model_files(&paths, &spec).unwrap();
+        let signature = spec_signature(&spec);
+        let identity = CacheIdentity {
+            spec_signature: signature.clone(),
+            gguf_path: spec.gguf_path(&paths),
+            tokenizer_path: spec.tokenizer_path(&paths),
+            files,
+        };
+        assert!(identity.matches(&paths, &spec, &signature, files));
+
+        let other_paths = Paths::from_dirs(root.join("other-d"), root.join("other-c")).unwrap();
+        assert!(!identity.matches(&other_paths, &spec, &signature, files));
+
+        let changed_spec = ModelSpec {
+            gguf_sha256: "changed checksum",
+            ..spec
+        };
+        assert!(!identity.matches(&paths, &changed_spec, &spec_signature(&changed_spec), files));
+
+        let weights = spec.gguf_path(&paths);
+        let modified = std::time::SystemTime::now() + Duration::from_secs(10);
+        std::fs::File::options()
+            .write(true)
+            .open(weights)
+            .unwrap()
+            .set_times(std::fs::FileTimes::new().set_modified(modified))
+            .unwrap();
+        let changed_files = model_files(&paths, &spec).unwrap();
+        assert_ne!(files, changed_files);
+        assert!(!identity.matches(&paths, &spec, &signature, changed_files));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn naming_load_failure_is_durable_until_spec_or_files_change() {
+        let (paths, root) = cache_fixture();
+        let spec = QWEN2_5_0_5B;
+        std::fs::write(spec.gguf_path(&paths), b"weights").unwrap();
+        std::fs::write(spec.tokenizer_path(&paths), b"tokenizer").unwrap();
+        let files = model_files(&paths, &spec).unwrap();
+        let signature = spec_signature(&spec);
+        assert_eq!(
+            load_disposition(None, &signature, files),
+            LoadDisposition::FirstAttempt
+        );
+        write_load_failure_state(
+            &paths,
+            &spec,
+            &LoadFailureState {
+                spec_signature: signature.clone(),
+                files,
+                phase: LoadFailurePhase::RetryAvailable,
+            },
+        )
+        .unwrap();
+
+        let restarted = Paths::from_dirs(paths.data_dir.clone(), paths.config_dir.clone()).unwrap();
+        let retry_state = read_load_failure_state(&restarted, &spec).unwrap().unwrap();
+        assert_eq!(
+            load_disposition(Some(&retry_state), &signature, files),
+            LoadDisposition::Retry
+        );
+        let blocked = LoadFailureState {
+            phase: LoadFailurePhase::Blocked,
+            ..retry_state
+        };
+        write_load_failure_state(&restarted, &spec, &blocked).unwrap();
+        let blocked = read_load_failure_state(&restarted, &spec).unwrap().unwrap();
+        assert_eq!(
+            load_disposition(Some(&blocked), &signature, files),
+            LoadDisposition::Blocked
+        );
+        let changed_files = ModelFiles {
+            gguf: FileStamp {
+                bytes: files.gguf.bytes + 1,
+                ..files.gguf
+            },
+            ..files
+        };
+        assert_eq!(
+            load_disposition(Some(&blocked), &signature, changed_files),
+            LoadDisposition::FirstAttempt
+        );
+        let changed_spec = ModelSpec {
+            gguf_sha256: "changed checksum",
+            ..spec
+        };
+        assert_eq!(
+            load_disposition(Some(&blocked), &spec_signature(&changed_spec), files),
+            LoadDisposition::FirstAttempt
+        );
+        std::fs::remove_file(spec.gguf_path(&restarted)).unwrap();
+        std::fs::remove_file(spec.tokenizer_path(&restarted)).unwrap();
+        let failure_state_bytes = std::fs::metadata(load_failure_path(&restarted, &spec))
+            .unwrap()
+            .len();
+        assert_eq!(
+            remove_cached_models(&restarted, &[spec]).unwrap(),
+            CacheRemoval {
+                files: 1,
+                bytes: failure_state_bytes
+            }
+        );
+        assert!(read_load_failure_state(&restarted, &spec)
+            .unwrap()
+            .is_none());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "embedded-llm")]
+    #[tokio::test]
+    async fn llm_title_retries_once_then_persists_blocked_state_across_restart() {
+        let (paths, root) = cache_fixture();
+        let spec = invalid_fixture_spec();
+        write_invalid_fixture(&paths, &spec, b'1', 10);
+        let original_files = model_files(&paths, &spec).unwrap();
+
+        assert!(llm_title(&paths, &spec, "hello").is_err());
+        assert!(!spec.gguf_path(&paths).exists());
+        assert!(!spec.tokenizer_path(&paths).exists());
+        let retry = read_load_failure_state(&paths, &spec).unwrap().unwrap();
+        assert_eq!(retry.phase, LoadFailurePhase::RetryAvailable);
+        assert_eq!(retry.files, original_files);
+
+        write_invalid_fixture(&paths, &spec, b'2', 20);
+        let replacement_files = model_files(&paths, &spec).unwrap();
+        assert_ne!(original_files, replacement_files);
+        assert!(llm_title(&paths, &spec, "hello").is_err());
+        let blocked = read_load_failure_state(&paths, &spec).unwrap().unwrap();
+        assert_eq!(blocked.phase, LoadFailurePhase::Blocked);
+        assert_eq!(blocked.files, replacement_files);
+        assert!(spec.gguf_path(&paths).exists());
+        assert!(spec.tokenizer_path(&paths).exists());
+        let download_error = download(&paths, &spec).await.unwrap_err();
+        assert!(download_error
+            .to_string()
+            .contains("previously failed to load"));
+
+        let restarted = Paths::from_dirs(paths.data_dir.clone(), paths.config_dir.clone()).unwrap();
+        let error = llm_title(&restarted, &spec, "hello").unwrap_err();
+        assert!(error.to_string().contains("previously failed to load"));
+        assert_eq!(
+            read_load_failure_state(&restarted, &spec).unwrap().unwrap(),
+            blocked
+        );
+        assert!(spec.gguf_path(&restarted).exists());
+
+        write_invalid_fixture(&restarted, &spec, b'3', 30);
+        assert!(llm_title(&restarted, &spec, "hello").is_err());
+        let changed_file_retry = read_load_failure_state(&restarted, &spec).unwrap().unwrap();
+        assert_eq!(changed_file_retry.phase, LoadFailurePhase::RetryAvailable);
+        assert!(!spec.gguf_path(&restarted).exists());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "embedded-llm")]
+    #[test]
+    fn llm_title_resumes_legacy_retry_cleanup_after_crash() {
+        let (paths, root) = cache_fixture();
+        let spec = invalid_fixture_spec();
+        write_invalid_fixture(&paths, &spec, b'1', 10);
+        let files = model_files(&paths, &spec).unwrap();
+        let signature = spec_signature(&spec);
+        let legacy_state = format!(
+            "v1\n{signature}\nretry\n{}\n{}\n{}\n{}\n{}\n{}\n",
+            files.gguf.bytes,
+            files.gguf.modified_secs,
+            files.gguf.modified_nanos,
+            files.tokenizer.bytes,
+            files.tokenizer.modified_secs,
+            files.tokenizer.modified_nanos,
+        );
+        std::fs::write(load_failure_path(&paths, &spec), legacy_state).unwrap();
+
+        let restarted = Paths::from_dirs(paths.data_dir.clone(), paths.config_dir.clone()).unwrap();
+        let error = llm_title(&restarted, &spec, "hello").unwrap_err();
+        assert!(error
+            .to_string()
+            .contains("failed naming model files were removed"));
+        assert!(!spec.gguf_path(&restarted).exists());
+        assert!(!spec.tokenizer_path(&restarted).exists());
+        let retry = read_load_failure_state(&restarted, &spec).unwrap().unwrap();
+        assert_eq!(retry.phase, LoadFailurePhase::RetryAvailable);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(all(feature = "embedded-llm", unix))]
+    #[tokio::test]
+    async fn download_stops_when_pending_cleanup_cannot_remove_failed_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let (paths, root) = cache_fixture();
+        let spec = invalid_fixture_spec();
+        write_invalid_fixture(&paths, &spec, b'1', 10);
+        let state = LoadFailureState {
+            spec_signature: spec_signature(&spec),
+            files: model_files(&paths, &spec).unwrap(),
+            phase: LoadFailurePhase::CleanupPending,
+        };
+        write_load_failure_state(&paths, &spec, &state).unwrap();
+        drop(try_model_lock(&models_dir(&paths), &spec).unwrap());
+
+        let directory = models_dir(&paths);
+        let original_mode = std::fs::metadata(&directory).unwrap().permissions().mode();
+        std::fs::set_permissions(
+            &directory,
+            std::fs::Permissions::from_mode(original_mode & !0o222),
+        )
+        .unwrap();
+        let result = download(&paths, &spec).await;
+        std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(original_mode))
+            .unwrap();
+
+        let error = result.unwrap_err();
+        assert!(format!("{error:#}").contains("remove failed naming model file"));
+        assert!(spec.gguf_path(&paths).exists());
+        assert_eq!(
+            read_load_failure_state(&paths, &spec)
+                .unwrap()
+                .unwrap()
+                .phase,
+            LoadFailurePhase::CleanupPending
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn generation_failure_evicts_cached_weights_and_idle_period_expires() {
+        let mut cache = Some("loaded weights");
+        let result = evict_cache_on_error(&mut cache, Err::<(), _>("inference failed"));
+        assert_eq!(result, Err("inference failed"));
+        assert!(cache.is_none());
+
+        let last_used = Instant::now();
+        let mut cache = Some("loaded weights");
+        assert!(!evict_idle_cache(
+            &mut cache,
+            last_used,
+            last_used + Duration::from_secs(899),
+            Duration::from_secs(900)
+        ));
+        assert!(cache.is_some());
+        assert!(evict_idle_cache(
+            &mut cache,
+            last_used,
+            last_used + Duration::from_secs(900),
+            Duration::from_secs(900)
+        ));
+        assert!(cache.is_none());
     }
 
     #[test]

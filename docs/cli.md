@@ -36,7 +36,7 @@ covers every visible root command, including `help`. Use `formless COMMAND --hel
 | `formless modules` | `list`, `show`; `show --version N` | Read all modules, inspect metadata/history/dependents, or emit an exact stored source version. |
 | `formless naming` | `status`, `pull`, `test` | Inspect, install, or preview the embedded Session-naming model. |
 | `formless prices` | `import`, `list` | Import a model-price catalog or inspect prices and configured model references offline. |
-| `formless profiles` | `list`, `rm` | List or remove isolated profiles. |
+| `formless profiles` | `list [--json]`, `clone SRC DST [--config-only\|--without-sessions]`, `rename OLD NEW`, `rm NAME` | List, copy, rename, or remove isolated profiles. Clone stops and waits for the source daemon; rename requires it to be stopped. |
 | `formless prompts` | `list`, `diff`, `generate`, `apply`, `reject`, `rollback` | Inspect existing proposal comparisons and manage measured prompt/memory proposals. |
 | `formless providers` | `list`, `add`, `remove`, `test` | Manage named model providers and test a connection. |
 | `formless relay` | `enable`, `disable`, `status` | Manage encrypted browser access through the relay. |

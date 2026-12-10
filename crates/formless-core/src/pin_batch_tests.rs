@@ -150,6 +150,70 @@ fn listings_preserve_preview_first_pins_snapshots_order_and_inactive_merge() {
 }
 
 #[test]
+fn pinned_tool_retire_restore_and_disable_preserve_definition_order() {
+    let store = Store::open_in_memory().unwrap();
+    let zeta = tool(&store, "zeta");
+    tool(&store, "mu");
+    let beta = tool(&store, "beta");
+    tool(&store, "alpha");
+    store.set_tool_pinned(&zeta, true).unwrap();
+    store.set_tool_pinned(&beta, true).unwrap();
+    let session = store.create_session(None).unwrap();
+
+    let initial = tool_definitions(&store, Some(&session.id), 10).unwrap();
+    let initial_bytes = serde_json::to_vec(&initial).unwrap();
+    let assert_stable = |definitions: &[Value], change: &str| {
+        assert!(
+            serde_json::to_vec(definitions).unwrap().as_slice() == initial_bytes.as_slice(),
+            "{change} changed the frozen tool-definition bytes"
+        );
+    };
+    assert_eq!(
+        registry(initial.clone())
+            .iter()
+            .map(|definition| definition["function"]["name"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["beta", "zeta", "alpha", "mu"]
+    );
+
+    store.set_tool_retired(&zeta, true).unwrap();
+    assert_stable(
+        &tool_definitions(&store, Some(&session.id), 10).unwrap(),
+        "retiring zeta",
+    );
+
+    store.set_tool_retired(&zeta, false).unwrap();
+    assert_stable(
+        &tool_definitions(&store, Some(&session.id), 10).unwrap(),
+        "restoring zeta",
+    );
+
+    store.set_tool_retired(&beta, true).unwrap();
+    assert_stable(
+        &tool_definitions(&store, Some(&session.id), 10).unwrap(),
+        "retiring beta",
+    );
+
+    store.set_tool_retired(&beta, false).unwrap();
+    assert_stable(
+        &tool_definitions(&store, Some(&session.id), 10).unwrap(),
+        "restoring beta",
+    );
+
+    store.set_tool_disabled(&zeta, true).unwrap();
+    assert_stable(
+        &tool_definitions(&store, Some(&session.id), 10).unwrap(),
+        "disabling zeta",
+    );
+
+    store.set_tool_disabled(&zeta, false).unwrap();
+    assert_stable(
+        &tool_definitions(&store, Some(&session.id), 10).unwrap(),
+        "enabling zeta",
+    );
+}
+
+#[test]
 fn corrupt_pins_fall_back_locally_without_parsing_unused_rows() {
     let store = Store::open_in_memory().unwrap();
     let session = store.create_session(None).unwrap();
