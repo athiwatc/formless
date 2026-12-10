@@ -40,6 +40,8 @@ jobs:
         with:
           persist-credentials: false
       - uses: dtolnay/rust-toolchain@stable
+      - name: Windows login service command parsing
+        run: cargo test --locked -p formless-core --lib service::tests::native_cmd_preserves_service_assignment_paths_and_continues_script -- --exact
       - name: Open-handle log retention
         run: cargo test --locked -p formless-core --test logs
       - name: Detached daemon rotation and long profile paths
@@ -50,6 +52,8 @@ jobs:
         run: 'cargo test --locked -p formless-core --lib url_opener::tests:: -- --test-threads=1'
       - name: Windows update guidance
         run: cargo test --locked -p formless-bin --bin formless upgrade
+      - name: Windows profile rename refusal (mock credentials)
+        run: cargo test --locked -p formless-bin --bin formless tests::profile_rename_cli_refuses_running_daemon_and_case_collision -- --exact
       - name: Release check
         run: .\target\debug\formless.exe update check --json
 
@@ -141,7 +145,7 @@ jobs:
         if: steps.cargo-cache-stage.outputs.ready == 'true'
         id: cargo-cache
         continue-on-error: true
-        uses: actions/cache/restore@v4
+        uses: actions/cache/restore@v6
         with:
           path: |
             .formless-ci-cargo-cache/cache
@@ -324,7 +328,7 @@ jobs:
       - name: Save Cargo dependency cache
         if: steps.cargo-cache-save.outputs.staged == 'true'
         continue-on-error: true
-        uses: actions/cache/save@v4
+        uses: actions/cache/save@v6
         with:
           path: |
             .formless-ci-cargo-cache/cache

@@ -18,6 +18,8 @@ if '--version' in sys.argv:
         child=subprocess.Popen(['sleep','120'])
         pathlib.Path(os.environ['PROBE_PID']).write_text(str(child.pid))
         time.sleep(120)
+    if pathlib.Path(sys.argv[0]).name=='opencode' and os.environ.get('PROBE_OPENCODE_VERSION_DELAY'):
+        time.sleep(float(os.environ['PROBE_OPENCODE_VERSION_DELAY']))
     if os.environ.get('PROBE_GATE'):
         gate=pathlib.Path(os.environ['PROBE_GATE'])
         (gate/(pathlib.Path(sys.argv[0]).name+'.ready')).write_text('ready')
@@ -171,12 +173,16 @@ async fn list_probes_run_concurrently_with_pi_adapter_and_muse_allowance() {
     }
     ctx.environment
         .insert("PROBE_GATE".into(), root.0.clone().into_os_string());
+    // Exceeds the former test-only 2s budget while staying within production's 5s budget.
+    ctx.environment
+        .insert("PROBE_OPENCODE_VERSION_DELAY".into(), "2.2".into());
     let acp_starts = root.0.join("acp-starts");
     std::fs::create_dir(&acp_starts).unwrap();
     ctx.environment.insert(
         "PROBE_ACP_STARTS".into(),
         acp_starts.clone().into_os_string(),
     );
+    let started = tokio::time::Instant::now();
     let values = list_environment(ctx.environment, Duration::from_secs(10)).await;
     let acp_ids = super::super::acp_agents::agent_ids();
     assert_eq!(values.len(), 6 + acp_ids.len());
@@ -194,6 +200,7 @@ async fn list_probes_run_concurrently_with_pi_adapter_and_muse_allowance() {
         .all(|value| value.version.as_deref() == Some("fixture 1.0")
             && value.signed_in == Some(true)));
     assert!(root.0.join("opencode.ready").is_file());
+    assert!(started.elapsed() >= Duration::from_millis(2200));
     let pi = &values[2];
     assert_eq!(pi.kind, HarnessKind::Pi);
     assert_eq!(pi.version.as_deref(), Some("1.6.0"));
@@ -201,6 +208,7 @@ async fn list_probes_run_concurrently_with_pi_adapter_and_muse_allowance() {
     assert!(pi.detail.as_deref().unwrap().contains("Sign-in unknown"));
     let opencode = &values[3];
     assert_eq!(opencode.kind, HarnessKind::OpenCode);
+    assert!(opencode.installed);
     assert_eq!(opencode.version.as_deref(), Some("2.3.2"));
     assert_eq!(opencode.signed_in, None);
     assert!(opencode
@@ -490,6 +498,29 @@ async fn opencode_version_failure_and_muse_timeout_keep_auth_unknown_and_kill_ch
         }
         panic!("fallback probe left a live child");
     }
+}
+
+#[tokio::test]
+async fn opencode_version_hang_is_bounded() {
+    let (root, mut ctx) = fixture();
+    ctx.environment
+        .insert("PROBE_VERSION_HANG".into(), "1".into());
+    let started = tokio::time::Instant::now();
+    let value = tokio::time::timeout(
+        Duration::from_secs(8),
+        dispatch(HarnessKind::OpenCode, &ctx, None),
+    )
+    .await
+    .expect("OpenCode version hang should be bounded");
+    assert!(root.0.join("pid").is_file());
+    assert!(started.elapsed() < Duration::from_secs(8));
+    assert!(value.installed);
+    assert_eq!(value.version, None);
+    assert_eq!(value.signed_in, None);
+    assert!(value.detail.as_deref().is_some_and(|detail| {
+        detail.contains("OpenCode version probe timed out or disconnected")
+            && detail.contains("Credential status is unknown")
+    }));
 }
 
 #[tokio::test]

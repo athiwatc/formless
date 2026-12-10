@@ -8,6 +8,8 @@
 //! rounded up; machine paths, timestamps and IDs are normalized first. These
 //! estimates are not tokenizer measurements.
 mod common;
+#[path = "support/provider_wire.rs"]
+mod provider_wire;
 
 use common::Scenario;
 use formless_protocol::{Request, SendMode};
@@ -177,7 +179,7 @@ async fn creates_a_tool_and_reuses_it_in_a_fresh_session() {
         json!({
             "steps":5,
             "tool_calls":3,
-            "tokens":{"prompt":33002,"completion":178}
+            "tokens":{"prompt":34441,"completion":178}
         }),
     );
 }
@@ -273,7 +275,7 @@ async fn retries_rate_limit_and_dropped_stream_then_repairs_malformed_arguments(
         json!({
             "steps":4,
             "tool_calls":3,
-            "tokens":{"prompt":26284,"completion":100}
+            "tokens":{"prompt":27434,"completion":100}
         }),
     );
 }
@@ -314,7 +316,7 @@ async fn applies_a_steer_to_a_later_step_of_the_active_run() {
         json!({
             "steps":3,
             "tool_calls":2,
-            "tokens":{"prompt":19582,"completion":76}
+            "tokens":{"prompt":20445,"completion":76}
         }),
     );
 }
@@ -382,7 +384,7 @@ async fn compacts_a_session_and_continues_with_the_checkpoint() {
         json!({
             "steps":2,
             "tool_calls":0,
-            "tokens":{"prompt":7010,"completion":28}
+            "tokens":{"prompt":7329,"completion":28}
         }),
     );
 }
