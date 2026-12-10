@@ -404,7 +404,7 @@ export const SECURITY_HEADERS = {
   "referrer-policy": "no-referrer",
   "cache-control": "no-cache",
   "strict-transport-security": "max-age=31536000; includeSubDomains",
-  "permissions-policy": "camera=(), microphone=(), geolocation=(), payment=(), usb=()",
+  "permissions-policy": "camera=(self), microphone=(self), geolocation=(), payment=(), usb=()",
   "cross-origin-opener-policy": "same-origin",
 };
 
