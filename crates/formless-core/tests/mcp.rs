@@ -1991,6 +1991,7 @@ async fn oauth_protected_servers_log_in_refresh_and_logout_race() {
         .unwrap()
         .unwrap();
     assert!(formless_core::mcp_auth::has_login(&paths, "secure"));
+    check_moved_oauth_endpoint(&paths, &cfg).await;
 
     let mcp = Manager::default();
     let conn = mcp.connection(&paths, &cfg, "secure").await.unwrap();
@@ -2789,4 +2790,64 @@ async fn delayed_unauthorized_responses_share_one_rotating_refresh() {
         "fresh-2"
     );
     server.abort();
+}
+
+/// A stored login must neither authenticate a repointed endpoint nor let
+/// that endpoint select the old protected resource during a fresh login.
+async fn check_moved_oauth_endpoint(paths: &Paths, cfg: &McpCfg) {
+    use axum::{
+        http::{HeaderMap, StatusCode},
+        routing::{get, post},
+        Json, Router,
+    };
+    use std::sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    };
+    let posts = Arc::new(AtomicUsize::new(0));
+    let old_resource = cfg.servers["secure"].url.clone();
+    let app = Router::new()
+        .route(
+            "/mcp",
+            post({
+                let posts = posts.clone();
+                move |headers: HeaderMap, Json(message): Json<Value>| {
+                    assert!(!headers.contains_key("authorization"));
+                    if message["method"] == "initialize" {
+                        posts.fetch_add(1, Ordering::SeqCst);
+                    }
+                    async { StatusCode::UNAUTHORIZED }
+                }
+            }),
+        )
+        .route(
+            "/.well-known/oauth-protected-resource",
+            get(move || {
+                let resource = old_resource.clone();
+                async move { Json(json!({"resource":resource, "authorization_servers":[]})) }
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+    let task = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+    let mut moved = cfg.clone();
+    moved.servers.get_mut("secure").unwrap().url = url;
+    let error = Manager::default()
+        .connection(paths, &moved, "secure")
+        .await
+        .err()
+        .unwrap();
+    assert!(format!("{error:#}").contains("formless mcp login secure"));
+    let paths = paths.clone();
+    let error = tokio::task::spawn_blocking(move || {
+        formless_core::mcp_auth::login(&paths, "secure", &moved.servers["secure"], |_| {
+            panic!("unexpected authorization flow")
+        })
+    })
+    .await
+    .unwrap()
+    .unwrap_err();
+    assert!(format!("{error:#}").contains("metadata audience differs"));
+    assert_eq!(posts.load(Ordering::SeqCst), 2);
+    task.abort();
 }

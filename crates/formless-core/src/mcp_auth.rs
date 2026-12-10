@@ -94,6 +94,34 @@ pub fn has_login(paths: &Paths, server: &str) -> bool {
     load_named_secret(paths, &secret_name(server)).is_some()
 }
 
+/// Compare every recorded audience binding. Older records may have only
+/// the resource or the server URL; an entirely unbound record needs login.
+fn record_matches_server(record: &Value, server_url: &str) -> bool {
+    let Ok(expected) = reqwest::Url::parse(server_url) else {
+        return false;
+    };
+    if !matches!(expected.scheme(), "http" | "https") || expected.fragment().is_some() {
+        return false;
+    }
+    let mut bound = false;
+    for field in ["server_url", "resource"] {
+        match &record[field] {
+            Value::Null => continue,
+            Value::String(url) if url.is_empty() => continue,
+            Value::String(url) if reqwest::Url::parse(url).ok().as_ref() == Some(&expected) => {
+                bound = true
+            }
+            _ => return false,
+        }
+    }
+    bound
+}
+
+/// None means no saved login; false means a saved login has a stale audience.
+pub(crate) fn login_binding(paths: &Paths, server: &str, server_url: &str) -> Option<bool> {
+    stored_login_record(paths, server).map(|record| record_matches_server(&record, server_url))
+}
+
 pub(crate) fn stored_login_record(paths: &Paths, server: &str) -> Option<Value> {
     load_named_secret(paths, &secret_name(server))
 }
@@ -196,12 +224,8 @@ pub async fn bearer(paths: &Paths, server: &str, server_url: &str) -> Result<Opt
     let Some(rec) = load_named_secret(paths, &secret_name(server)) else {
         return Ok(None);
     };
-    let about = about_from_record(&rec);
-    if !about.server_url.is_empty() && about.server_url != server_url {
-        bail!(
-            "the stored login for MCP server '{server}' was made for {}, not {server_url}: run `formless mcp login {server}`",
-            about.server_url
-        );
+    if !record_matches_server(&rec, server_url) {
+        return Ok(None);
     }
     let tokens: OAuthTokens = serde_json::from_value(rec["tokens"].clone())?;
     if !tokens.is_expired(now_epoch()) {
@@ -247,11 +271,11 @@ async fn refresh_inner(
         format!("MCP server '{server}' needs authorization: run `formless mcp login {server}`")
     })?;
     let tokens: OAuthTokens = serde_json::from_value(rec["tokens"].clone())?;
-    let bound_url = about_from_record(&rec).server_url;
-    if !bound_url.is_empty() && server_url.as_ref().is_some_and(|url| url != &bound_url) {
-        bail!(
-            "MCP server '{server}' changed during token refresh: run `formless mcp login {server}`"
-        );
+    if server_url
+        .as_ref()
+        .is_some_and(|url| !record_matches_server(&rec, url))
+    {
+        bail!("MCP login audience changed: run `formless mcp login {server}`");
     }
     if observed.as_deref() != Some(tokens.access_token.as_str()) && !tokens.is_expired(now_epoch())
     {
@@ -302,7 +326,13 @@ fn discover(client: &reqwest::blocking::Client, server_url: &str) -> Result<(Str
     let origin = url.origin().ascii_serialization();
     let pr_url = hint.unwrap_or_else(|| format!("{origin}/.well-known/oauth-protected-resource"));
     let pr = get_json(client, &pr_url).context("fetch protected-resource metadata")?;
-    let resource = pr["resource"].as_str().unwrap_or(server_url).to_string();
+    let resource = pr["resource"]
+        .as_str()
+        .context("protected-resource metadata is missing its resource URL")?;
+    if reqwest::Url::parse(resource).ok().as_ref() != Some(&url) || url.fragment().is_some() {
+        bail!("protected-resource metadata audience differs from the configured MCP endpoint");
+    }
+    let resource = resource.to_string();
     let issuer = pr["authorization_servers"][0]
         .as_str()
         .context("protected-resource metadata names no authorization server")?;
@@ -359,8 +389,7 @@ where
     // A client registered by an earlier login for this server and token
     // endpoint is reused (same callback port), not registered again (#866).
     let earlier = load_named_secret(paths, &secret_name(server)).filter(|r| {
-        r["token_url"].as_str() == Some(token_url.as_str())
-            && r["server_url"].as_str() == Some(cfg.url.as_str())
+        r["token_url"].as_str() == Some(token_url.as_str()) && record_matches_server(r, &cfg.url)
     });
     let reuse = earlier.as_ref().and_then(|r| {
         Some((
