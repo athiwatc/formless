@@ -194,6 +194,78 @@ impl Drop for Fixture {
 }
 
 #[tokio::test]
+async fn manual_edit_supersedes_an_awaiting_candidate_without_overwriting_it() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, 2);
+    f.seed(10);
+    let (id, _) = f.attempt();
+    f.replay(&id).await;
+    let ticket = f.ticket();
+    f.daemon
+        .with_store(|st| {
+            st.create_tool_version(
+                &f.tool.name,
+                "manual edit",
+                "{}",
+                "{}",
+                "function run(){return {manual:true};}",
+                &Capabilities::default(),
+                64,
+                "user",
+            )
+        })
+        .unwrap();
+    f.daemon.clone().resume_promotion(ticket, true).await;
+    assert_eq!(f.status(&id), "discarded");
+    assert!(f.detail(&id).to_string().contains("stale"));
+    let (tool, version) = f
+        .daemon
+        .with_store(|st| st.get_tool_current(&f.tool.id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(tool.current_version, 2);
+    assert!(version.code.contains("manual:true"));
+}
+
+#[tokio::test]
+async fn failed_version_insert_is_terminal_and_audited() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, 2);
+    f.seed(20);
+    let (id, _) = f.attempt();
+    let connection = rusqlite::Connection::open(f.paths.db_file()).unwrap();
+    connection.execute_batch("CREATE TRIGGER refuse_fixture_version BEFORE INSERT ON tool_versions BEGIN SELECT RAISE(ABORT, 'fixture refuses version'); END;").unwrap();
+    f.replay(&id).await;
+    assert_eq!(f.version(), 1);
+    assert_eq!(f.status(&id), "failed");
+    assert!(f
+        .detail(&id)
+        .to_string()
+        .contains("fixture refuses version"));
+    let audit = f
+        .daemon
+        .with_store(|st| st.list_audit(Some("tool.promotion_failed"), None, 10))
+        .unwrap();
+    assert!(audit
+        .iter()
+        .any(|row| row.detail.contains(&id) && row.detail.contains("fixture refuses version")));
+}
+
+#[tokio::test]
+async fn a_promotion_decision_only_applies_to_a_waiting_attempt() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, 2);
+    f.seed(20);
+    let (id, _) = f.attempt();
+    f.daemon
+        .clone()
+        .resume_promotion(PromotionTicket::widening(id.clone()), true)
+        .await;
+    assert_eq!(f.status(&id), "generated");
+    assert_eq!(f.version(), 1);
+}
+
+#[tokio::test]
 async fn exact_five_vs_six_discordant_wins_select_manual_vs_automatic_promotion() {
     let env = crate::credential_env::EnvGuard::isolated();
     let manual = Fixture::new(&env, 2);
@@ -401,6 +473,9 @@ async fn weak_holdout_ack_composes_with_capability_network_and_schema_gates_with
     let (id, _) = f.attempt();
     f.daemon
         .with_store(|st| st.set_consecutive_failures(&f.tool.id, 2))
+        .unwrap();
+    f.daemon
+        .with_store(|st| st.update_attempt(&id, "awaiting_approval", "widening", None, None, 0, 0))
         .unwrap();
     f.daemon
         .request_promotion_ticket(&f.tool, PromotionTicket::widening(id.clone()), &f.candidate);

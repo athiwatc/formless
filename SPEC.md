@@ -3448,7 +3448,9 @@ safety bounds are stated explicitly.
   capability-widening, schema-breaking and replay-limited approval gates still
   compose with this decision; no evidence label grants approval authority.
 - Promotion is atomic: running Invocations finish on their starting version;
-  subsequent Invocations use the promoted version. Every version is retained
+  subsequent Invocations use the promoted version. A version-write failure leaves
+  the current version intact and records a failed attempt and audit entry. Only
+  attempts awaiting approval accept a promotion decision. Every version is retained
   with **one-action rollback** in the Tool browser. Promotions, rollbacks,
   Candidate discards, and `needs attention` flags are audit-logged (§14).
 

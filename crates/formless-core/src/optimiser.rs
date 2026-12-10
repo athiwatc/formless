@@ -1065,7 +1065,7 @@ impl Daemon {
         let Ok(Some(attempt)) = self.with_store(|st| st.get_attempt(&attempt_id)) else {
             return;
         };
-        if matches!(attempt.status.as_str(), "promoted" | "discarded" | "failed") {
+        if attempt.status != "awaiting_approval" {
             return;
         }
         let Ok(Some((info, _ver))) = self.with_store(|st| st.get_tool_current(&attempt.tool_id))
@@ -1098,7 +1098,13 @@ impl Daemon {
             }
             PromotionGate::ReplayLimited => {
                 approvals.replay_limited = true;
-                self.promote_attempt(&info, &attempt_id, &cfg, approvals);
+                self.promote_attempt_with_approvals(
+                    &info,
+                    &attempt_id,
+                    &attempt.candidate,
+                    &cfg,
+                    approvals,
+                );
             }
             PromotionGate::Holdout(context) => {
                 approvals.holdout_context = Some(context);
@@ -1395,36 +1401,6 @@ impl Daemon {
         }
     }
 
-    fn promote_attempt(
-        self: &Arc<Self>,
-        info: &ToolInfo,
-        attempt_id: &str,
-        cfg: &Config,
-        approvals: PromotionApprovals,
-    ) {
-        let Ok(Some(attempt)) = self.with_store(|st| st.get_attempt(attempt_id)) else {
-            return;
-        };
-        // Replay already passed; keep its scores, just flip the status.
-        let cand = attempt.candidate.clone();
-        if let Ok((detail, candidate_score, baseline_score, replay_total, regressions)) =
-            self.with_store(|st| st.attempt_scores(attempt_id))
-        {
-            let _ = self.with_store(|st| {
-                st.update_attempt(
-                    attempt_id,
-                    "replay_passed",
-                    &detail,
-                    candidate_score,
-                    baseline_score,
-                    replay_total,
-                    regressions,
-                )
-            });
-        }
-        self.promote_attempt_with_approvals(info, attempt_id, &cand, cfg, approvals);
-    }
-
     #[cfg(test)]
     fn promote_attempt_with(
         self: &Arc<Self>,
@@ -1455,6 +1431,14 @@ impl Daemon {
                 // Checked under the same store lock as the write: a Tool
                 // retired (or deleted) while the Candidate was measured stays
                 // retired, and the Candidate is discarded and logged (SPEC §16).
+                let attempt = st
+                    .get_attempt(attempt_id)?
+                    .ok_or_else(|| anyhow!("Attempt no longer exists"))?;
+                if matches!(attempt.status.as_str(), "promoted" | "discarded" | "failed") {
+                    return Ok(PromotionCommit::Discarded(
+                        format!("Candidate is already {}", attempt.status),
+                    ));
+                }
                 let live = st.get_tool_current(&info.id)?;
                 if live.as_ref().is_none_or(|(tool, _)| tool.retired) {
                     st.audit(
@@ -1465,7 +1449,7 @@ impl Daemon {
                             info.name
                         ),
                     )?;
-                    let _ = st.update_attempt(
+                    st.update_attempt(
                         attempt_id,
                         "discarded",
                         "the Tool was retired",
@@ -1473,17 +1457,9 @@ impl Daemon {
                         None,
                         0,
                         0,
-                    );
+                    )?;
                     return Ok(PromotionCommit::Discarded(
                         "the Tool was retired; Candidate discarded".into(),
-                    ));
-                }
-                let attempt = st
-                    .get_attempt(attempt_id)?
-                    .ok_or_else(|| anyhow!("Attempt no longer exists"))?;
-                if attempt.status == "promoted" {
-                    return Ok(PromotionCommit::Discarded(
-                        "Candidate was already promoted".into(),
                     ));
                 }
                 let (live, _) = live.expect("checked live Tool");
@@ -1591,7 +1567,22 @@ impl Daemon {
                 self.activity(&info.name, format!("candidate discarded: {reason}"))
             }
             Ok(PromotionCommit::HoldoutApproval(context)) => self.request_promotion_ticket(info,PromotionTicket {attempt_id:attempt_id.into(),gate:PromotionGate::Holdout(context),approvals},cand),
-            Err(e) => self.activity(&info.name, format!("promotion failed: {e}")),
+            Err(error) => {
+                let message = format!("promotion failed: {error}");
+                let saved = self.with_store(|st| st.transaction(|st| {
+                    let Some(attempt) = st.get_attempt(attempt_id)? else { return Ok(()); };
+                    if matches!(attempt.status.as_str(), "promoted" | "discarded" | "failed") {
+                        return Ok(());
+                    }
+                    let (_, candidate_score, baseline_score, total, regressions) = st.attempt_scores(attempt_id)?;
+                    st.update_attempt(attempt_id, "failed", &message, candidate_score, baseline_score, total, regressions)?;
+                    st.audit("optimiser", "tool.promotion_failed", &format!("{} ({attempt_id}): {error}", info.name))
+                }));
+                self.activity(&info.name, match saved {
+                    Ok(()) => message,
+                    Err(save_error) => format!("{message}; could not persist failure: {save_error}"),
+                });
+            }
         }
     }
 
