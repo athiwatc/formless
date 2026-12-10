@@ -9332,12 +9332,16 @@ impl Daemon {
             // neutral for routing, but remain real failures in Metrics. Local
             // admission/accounting failures still do not blame a model.
             match &outcome {
-                Ok(result) => self.record_model_outcome(
-                    provider.settings(),
-                    &result.model_used,
-                    true,
-                    started,
-                ),
+                Ok(result) => {
+                    let model = provider.settings().resolve_alias(&result.model_used);
+                    self.with_store(|st| {
+                        st.record_successful_step(
+                            run_id,
+                            &model,
+                            started.elapsed().as_millis() as i64,
+                        )
+                    })?;
+                }
                 Err(error) if !cancel.is_cancelled() && is_model_failure(error) => {
                     if let Some(identity) = routing_call.last_sent_identity() {
                         self.record_model_outcome(
@@ -9355,7 +9359,6 @@ impl Daemon {
 
             let mut result = match outcome {
                 Ok(r) => {
-                    let _ = self.with_store(|st| st.bump_run_steps(run_id));
                     if let Ok(mut usage) = self.usage_info(None, Some(run_id), &cfg) {
                         usage.context_used = r.usage.as_ref().map_or(0, |u| u.prompt_tokens as i64);
                         usage.context_tokens = i64::from(context_tokens);
