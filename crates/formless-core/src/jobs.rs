@@ -421,7 +421,7 @@ pub fn missed_since(cron: &str, due: DateTime<Local>, now: DateTime<Local>) -> u
 #[path = "job_delivery.rs"]
 mod delivery;
 pub use delivery::deliver;
-pub(crate) use delivery::{deliver_for_session, validate_delivery};
+pub(crate) use delivery::{deliver_for_session, receipt_detail, validate_delivery};
 
 #[cfg(test)]
 mod schedule_tests {

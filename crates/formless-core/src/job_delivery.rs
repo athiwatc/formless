@@ -38,6 +38,27 @@ fn webhook_url(raw: &str) -> Result<reqwest::Url> {
     Ok(url)
 }
 
+/// Older receipts embedded the full URL and repeated it in HTTP errors. Preserve
+/// earlier target results, and rebuild the webhook suffix from its host only.
+pub(crate) fn receipt_detail(detail: String) -> String {
+    for marker in ["posted to ", "webhook "] {
+        let Some((prefix, rest)) = detail.split_once(marker) else {
+            continue;
+        };
+        let Some(target) = rest.split_whitespace().next() else {
+            continue;
+        };
+        if target.contains("://") {
+            let host = reqwest::Url::parse(target)
+                .ok()
+                .and_then(|url| url.host_str().map(str::to_owned))
+                .unwrap_or_else(|| "[redacted]".into());
+            return format!("{prefix}{marker}{host}");
+        }
+    }
+    detail
+}
+
 pub(crate) fn validate_delivery(target: &Value) -> Result<()> {
     if target.is_null() {
         return Ok(());
@@ -239,6 +260,19 @@ mod tests {
         ] {
             validate_delivery(&target).unwrap();
         }
+    }
+
+    #[test]
+    fn historic_receipts_discard_url_secrets_and_repeated_error_details() {
+        let src = "job1: notified; webhook https://example.org/private?key=secret failed: request to https://example.org/private?key=secret";
+        assert_eq!(
+            receipt_detail(src.into()),
+            "job1: notified; webhook example.org"
+        );
+        assert_eq!(
+            receipt_detail("posted to hooks.example.org".into()),
+            "posted to hooks.example.org"
+        );
     }
 
     #[test]
