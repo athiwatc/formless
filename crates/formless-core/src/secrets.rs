@@ -70,7 +70,7 @@ fn assignment() -> &'static Regex {
     static R: OnceLock<Regex> = OnceLock::new();
     R.get_or_init(|| {
         Regex::new(
-            r#"(?i)\b((?:[a-z0-9_-]*(?:_key|token(?:[_-][a-z0-9_-]+)?|secret[a-z0-9_-]*|password[a-z0-9_-]*)|password|passwd|pwd|passphrase|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|cookie|credentials?)"?(\s*[:=]\s*|\s+is\s+)(["']?))([^\s"',;&<>]{4,})"#,
+            r#"(?i)\b((?P<name>[a-z0-9_-]*(?:_key|token(?:[_-][a-z0-9_-]+)?|secret[a-z0-9_-]*|password[a-z0-9_-]*)|password|passwd|pwd|passphrase|secret|client[_-]?secret|token|access[_-]?token|refresh[_-]?token|api[_-]?key|apikey|access[_-]?key|private[_-]?key|cookie|credentials?)"?(\s*[:=]\s*|\s+is\s+)(["']?))([^\s"',;&<>]{4,})"#,
         )
         .expect("valid")
     })
@@ -340,8 +340,17 @@ pub fn redact(text: &str) -> (String, Option<&'static str>) {
         let mut any = false;
         out = assignment()
             .replace_all(&out, |c: &regex::Captures| {
-                let value = &c[4];
-                let explicit = c[2].contains([':', '=']) || !c[3].is_empty();
+                // These configuration fields describe a budget, a cache policy, or an
+                // endpoint. Their values still go through the shared token scanner.
+                let name = &c["name"];
+                if ["token_budget", "cache_key", "prompt_cache_key", "token_url"]
+                    .iter()
+                    .any(|setting| name.eq_ignore_ascii_case(setting))
+                {
+                    return c[0].to_owned();
+                }
+                let value = &c[5];
+                let explicit = c[3].contains([':', '=']) || !c[4].is_empty();
                 if value.starts_with('[') || (!explicit && !prose_secret(value)) {
                     return c[0].to_string();
                 }
@@ -531,6 +540,23 @@ mod tests {
 
         let notes = format!("examples: dop_v1_short dop_{suffix}");
         assert_eq!(redact(&notes), (notes, None));
+    }
+
+    #[test]
+    fn ordinary_config_assignments_preserve_values_and_still_scan_for_tokens() {
+        for setting in [
+            "optimiser.token_budget = 4096",
+            r#"provider.cache_key = "session""#,
+            r#"{"PROMPT_CACHE_KEY":"session"}"#,
+            "token_url = https://example.org/token",
+        ] {
+            assert_eq!(redact(setting), (setting.into(), None));
+        }
+        let text = "cache_key = ghp_abcdefghijklmnopqrstuvwxyz0123456789";
+        assert_eq!(
+            redact(text),
+            ("cache_key = [REDACTED]".into(), Some("GitHub token"))
+        );
     }
 
     #[test]
