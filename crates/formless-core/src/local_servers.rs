@@ -673,12 +673,17 @@ mod tests {
             r#"{"models":[{"name":"private-v6"}]}"#.into(),
             "200 OK",
         );
-        let server = probe(
-            &client().unwrap(),
-            "ollama",
-            &[v4.local_addr().unwrap(), addr],
-        )
-        .unwrap();
+        let v4_addr = v4.local_addr().unwrap();
+        // Close the first connection without sending HTTP. Fallback ordering
+        // does not depend on waiting for a stalled request to expire.
+        let ipv4 = std::thread::spawn(move || drop(v4.accept().unwrap()));
+        let client = reqwest::blocking::Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .unwrap();
+        let server = probe(&client, "ollama", &[v4_addr, addr]).unwrap();
+        ipv4.join().unwrap();
         thread.join().unwrap();
         assert!(server.base_url.starts_with("http://[::1]:"));
         assert_eq!(server.models, 1);

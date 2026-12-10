@@ -162,6 +162,11 @@ async fn list_probes_run_concurrently_with_pi_adapter_and_muse_allowance() {
     ] {
         let target = root.0.join(kind_name(kind));
         std::fs::copy(&ctx.executable, &target).unwrap();
+        if kind == HarnessKind::Pi {
+            // Pi needs only --version. Keep its short process deadline independent
+            // of Python startup while the other adapters exercise the concurrency gate.
+            std::fs::write(&target, "#!/bin/sh\n[ \"$1\" = --version ] && echo 1.6.0\n").unwrap();
+        }
         ctx.environment.insert(
             format!(
                 "FORMLESS_TOPIC_{}_EXE",
@@ -203,7 +208,7 @@ async fn list_probes_run_concurrently_with_pi_adapter_and_muse_allowance() {
     assert!(started.elapsed() >= Duration::from_millis(2200));
     let pi = &values[2];
     assert_eq!(pi.kind, HarnessKind::Pi);
-    assert_eq!(pi.version.as_deref(), Some("1.6.0"));
+    assert_eq!(pi.version.as_deref(), Some("1.6.0"), "{pi:?}");
     assert_eq!(pi.signed_in, None);
     assert!(pi.detail.as_deref().unwrap().contains("Sign-in unknown"));
     let opencode = &values[3];
