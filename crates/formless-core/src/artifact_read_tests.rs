@@ -2,6 +2,63 @@
 //! paths as file capabilities. All data and restored databases are disposable.
 use super::*;
 
+fn subscribe(daemon: &Daemon) -> mpsc::Receiver<ServerMessage> {
+    let (tx, rx) = mpsc::channel(256);
+    daemon.subs.locked().push(Subscriber {
+        conn: 1,
+        tx: tx.into(),
+        filter: Arc::new(StdMutex::new(EventFilter::default())),
+        kick: CancellationToken::new(),
+        gaps: BTreeMap::new(),
+    });
+    rx
+}
+
+fn refreshed_sessions(events: &mut mpsc::Receiver<ServerMessage>) -> Vec<String> {
+    let mut sessions = Vec::new();
+    while let Ok(message) = events.try_recv() {
+        if let ServerMessage::Event(Event::MessagesEdited {
+            session_id,
+            metadata_only: Some(true),
+        }) = message
+        {
+            sessions.push(session_id);
+        }
+    }
+    sessions.sort_unstable();
+    sessions
+}
+
+fn assert_attachment_expired(daemon: &Daemon, session_id: &str, attachment_id: &str) {
+    let messages = daemon
+        .with_reader(|st| Ok(st.list_messages(session_id)?))
+        .unwrap();
+    let message = messages
+        .iter()
+        .find(|message| {
+            let Some(raw) = message.meta.as_deref() else {
+                return false;
+            };
+            let Ok(meta) = serde_json::from_str::<Value>(raw) else {
+                return false;
+            };
+            meta["attachments"].as_array().is_some_and(|attachments| {
+                attachments
+                    .iter()
+                    .any(|attachment| attachment["id"] == attachment_id)
+            })
+        })
+        .unwrap_or_else(|| panic!("Session {session_id} has no attachment {attachment_id}"));
+    let meta: Value = serde_json::from_str(message.meta.as_deref().unwrap()).unwrap();
+    let attachment = meta["attachments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|attachment| attachment["id"] == attachment_id)
+        .unwrap();
+    assert_eq!(attachment["expired"], true, "Session {session_id}");
+}
+
 #[cfg(unix)]
 #[path = "topic_orchestrator_tests.rs"]
 mod topic_orchestrator_tests;
@@ -49,6 +106,51 @@ impl Fixture {
             .with_store(|st| st.save_artifact(owner, path.to_str().unwrap(), "", bytes))
             .unwrap()
     }
+    fn reference_attachment(
+        &self,
+        session_id: &str,
+        id: &str,
+        name: &str,
+        bytes: usize,
+        expired: bool,
+    ) {
+        self.daemon()
+            .with_store(|st| {
+                st.append_message_meta(
+                    session_id,
+                    "user",
+                    "sent an attachment",
+                    Some(
+                        json!({"attachments": [{
+                            "id": id,
+                            "name": name,
+                            "mime": "application/octet-stream",
+                            "bytes": bytes,
+                            "expired": expired
+                        }]})
+                        .to_string(),
+                    ),
+                )?;
+                Ok(())
+            })
+            .unwrap();
+    }
+    async fn get_attachment(
+        &self,
+        session_id: &str,
+        id: &str,
+        offset: Option<usize>,
+        length: Option<usize>,
+    ) -> anyhow::Result<Value> {
+        self.daemon()
+            .handle(Request::GetAttachment {
+                session_id: session_id.to_string(),
+                id: id.to_string(),
+                offset,
+                length,
+            })
+            .await
+    }
     async fn assert_denied(&self, id: &str) {
         let agent = self
             .daemon()
@@ -77,6 +179,194 @@ impl Drop for Fixture {
     fn drop(&mut self) {
         drop(self.daemon.take());
         let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+#[tokio::test]
+async fn get_attachment_checks_session_expiry_and_rooted_paths() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let artifacts = f.paths.data_dir.join("artifacts/nested");
+    let stored = artifacts.join("stored.bin");
+    std::fs::write(&stored, b"abcdef").unwrap();
+    let id = f.record(&stored, 6, Some(&f.session));
+    f.reference_attachment(&f.session, &id, "stored.bin", 6, false);
+    let page = f
+        .get_attachment(&f.session, &id, Some(2), Some(3))
+        .await
+        .unwrap();
+    assert_eq!(
+        page,
+        json!({"id":id,"offset":2,"total_bytes":6,"data_b64":"Y2Rl"})
+    );
+
+    let unrelated = f
+        .daemon()
+        .with_store(|st| Ok(st.create_session(None)?.id))
+        .unwrap();
+    f.reference_attachment(&unrelated, &id, "stolen.bin", 6, false);
+    assert!(f.get_attachment(&unrelated, &id, None, None).await.is_err());
+
+    let expired_path = artifacts.join("expired.bin");
+    std::fs::write(&expired_path, b"expired").unwrap();
+    let expired = f.record(&expired_path, 7, Some(&f.session));
+    f.reference_attachment(&f.session, &expired, "expired.bin", 7, true);
+    assert!(f
+        .get_attachment(&f.session, &expired, None, None)
+        .await
+        .is_err());
+    assert!(f
+        .get_attachment(&f.session, "missing-artifact", None, None)
+        .await
+        .is_err());
+
+    let outside = f.paths.data_dir.join("outside.bin");
+    std::fs::write(&outside, b"outside").unwrap();
+    let outside_id = f.record(&outside, 7, Some(&f.session));
+    f.reference_attachment(&f.session, &outside_id, "outside.bin", 7, false);
+    let error = f
+        .get_attachment(&f.session, &outside_id, None, None)
+        .await
+        .unwrap_err();
+    assert!(!format!("{error:#}").contains(f.root.to_str().unwrap()));
+
+    #[cfg(unix)]
+    {
+        let link = artifacts.join("linked.bin");
+        std::os::unix::fs::symlink(&outside, &link).unwrap();
+        let link_id = f.record(&link, 7, Some(&f.session));
+        f.reference_attachment(&f.session, &link_id, "linked.bin", 7, false);
+        assert!(f
+            .get_attachment(&f.session, &link_id, None, None)
+            .await
+            .is_err());
+    }
+}
+
+#[tokio::test]
+async fn purging_attachment_owner_marks_surviving_fork_metadata_expired() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let mut events = subscribe(f.daemon());
+    let file = f.paths.data_dir.join("artifacts/nested/forked.bin");
+    let bytes = b"forked attachment";
+    std::fs::write(&file, bytes).unwrap();
+    let id = f.record(&file, bytes.len() as i64, Some(&f.session));
+    f.reference_attachment(&f.session, &id, "forked.bin", bytes.len(), false);
+    assert_eq!(
+        f.get_attachment(&f.session, &id, None, None).await.unwrap()["total_bytes"],
+        bytes.len()
+    );
+    let fork = f
+        .daemon()
+        .with_store(|st| Ok(st.fork_session(&f.session, None, None)?.unwrap()))
+        .unwrap();
+
+    f.daemon().purge_session(&f.session).await.unwrap();
+    let mut refreshed = false;
+    while let Ok(message) = events.try_recv() {
+        if matches!(
+            message,
+            ServerMessage::Event(Event::MessagesEdited {
+                session_id,
+                metadata_only: Some(true),
+            }) if session_id == fork.id
+        ) {
+            refreshed = true;
+            break;
+        }
+    }
+    assert!(
+        refreshed,
+        "purging the source should refresh the surviving fork"
+    );
+    let copied = f
+        .daemon()
+        .with_reader(|st| Ok(st.list_messages(&fork.id)?))
+        .unwrap()
+        .into_iter()
+        .find(|message| message.role == "user")
+        .unwrap();
+    let meta: Value = serde_json::from_str(copied.meta.as_deref().unwrap()).unwrap();
+    assert_eq!(meta["attachments"][0]["expired"], true);
+    assert!(!file.exists());
+    assert!(f.get_attachment(&fork.id, &id, None, None).await.is_err());
+}
+
+#[tokio::test]
+async fn artifact_retention_refreshes_session_attachment_metadata() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let mut events = subscribe(f.daemon());
+    let file = f.paths.data_dir.join("artifacts/nested/retained.bin");
+    let bytes = b"retained attachment";
+    std::fs::write(&file, bytes).unwrap();
+    let id = f.record(&file, bytes.len() as i64, Some(&f.session));
+    f.reference_attachment(&f.session, &id, "retained.bin", bytes.len(), false);
+    rusqlite::Connection::open(f.paths.db_file())
+        .unwrap()
+        .execute(
+            "UPDATE artifacts SET created_at='2000-01-01T00:00:00Z' WHERE id=?1",
+            [&id],
+        )
+        .unwrap();
+
+    let manual_file = f.paths.data_dir.join("artifacts/nested/manual-gc.bin");
+    std::fs::write(&manual_file, bytes).unwrap();
+    let manual_id = f.record(&manual_file, bytes.len() as i64, Some(&f.session));
+    f.reference_attachment(&f.session, &manual_id, "manual-gc.bin", bytes.len(), false);
+    rusqlite::Connection::open(f.paths.db_file())
+        .unwrap()
+        .execute(
+            "UPDATE artifacts SET created_at='2999-01-01T00:00:00Z' WHERE id=?1",
+            [&manual_id],
+        )
+        .unwrap();
+
+    let fork = f
+        .daemon()
+        .with_store(|st| Ok(st.fork_session(&f.session, None, None)?.unwrap()))
+        .unwrap();
+    let mut expected_sessions = vec![f.session.clone(), fork.id.clone()];
+    expected_sessions.sort_unstable();
+
+    let mut cfg = Config::default().artifacts;
+    cfg.max_age_days = 1;
+    let collected = f.daemon().collect_retained_artifacts(&cfg).unwrap();
+
+    assert_eq!(collected.files, 1);
+    assert!(!file.exists());
+    assert!(manual_file.exists());
+    assert_eq!(
+        refreshed_sessions(&mut events),
+        expected_sessions,
+        "hourly retention should refresh the owner and surviving fork"
+    );
+    for session_id in [&f.session, &fork.id] {
+        assert_attachment_expired(f.daemon(), session_id, &id);
+    }
+
+    rusqlite::Connection::open(f.paths.db_file())
+        .unwrap()
+        .execute(
+            "UPDATE artifacts SET created_at='2000-01-01T00:00:00Z' WHERE id=?1",
+            [&manual_id],
+        )
+        .unwrap();
+
+    f.daemon()
+        .handle(Request::Gc { dry_run: false })
+        .await
+        .unwrap();
+
+    assert!(!manual_file.exists());
+    assert_eq!(
+        refreshed_sessions(&mut events),
+        expected_sessions,
+        "explicit GC should refresh the owner and surviving fork"
+    );
+    for session_id in [&f.session, &fork.id] {
+        assert_attachment_expired(f.daemon(), session_id, &manual_id);
     }
 }
 
@@ -176,7 +466,6 @@ async fn text_pages_preserve_both_reader_shapes_defaults_caps_and_grep() {
         b"".as_slice(),
         b"ASCII\r\nlast\n",
         "ไทย 日本語 e\u{301} 🦀".as_bytes(),
-        b"a\xffb\xf0\x9f\x92",
     ] {
         std::fs::write(&file, bytes).unwrap();
         let id = f.record(&file, bytes.len() as i64, Some(&f.session));
@@ -231,6 +520,14 @@ async fn text_pages_preserve_both_reader_shapes_defaults_caps_and_grep() {
         assert_eq!(empty_grep["text"], text.as_ref());
         assert!(empty_grep.get("matches").is_none());
     }
+    let invalid_utf8 = b"a\xffb\xf0\x9f\x92";
+    std::fs::write(&file, invalid_utf8).unwrap();
+    let id = f.record(&file, invalid_utf8.len() as i64, Some(&f.session));
+    assert!(f
+        .daemon()
+        .read_artifact_impl(&f.session, &json!({"id":id}))
+        .is_err());
+
     let source = "NeedLE\r\nİSTANBUL\nΟΣ\nος\n日本語\n".to_string()
         + &"Needle🦀".repeat(600)
         + "\n"
@@ -1157,4 +1454,106 @@ async fn topic_fixture_scoped_mcp_results_conversations_files_and_cancellation()
         .daemon()
         .with_store(|st| st.authenticate_topic_attempt(&second.id, &token))
         .is_err());
+}
+
+#[test]
+fn office_attachment_artifacts_read_as_document_text_and_binary_spreadsheets_warn() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    for (name, member, xml, expected) in [
+        (
+            "fixture.docx",
+            "word/document.xml",
+            r#"<w:document><w:body><w:p><w:r><w:t>Office &amp; text</w:t></w:r></w:p></w:body></w:document>"#,
+            "Office & text",
+        ),
+        (
+            "fixture.odt",
+            "content.xml",
+            r#"<office:document-content><text:p>OpenDocument text</text:p></office:document-content>"#,
+            "OpenDocument text",
+        ),
+    ] {
+        let mut writer = zip::ZipWriter::new(std::io::Cursor::new(Vec::new()));
+        writer
+            .start_file(member, zip::write::SimpleFileOptions::default())
+            .unwrap();
+        std::io::Write::write_all(&mut writer, xml.as_bytes()).unwrap();
+        let package = writer.finish().unwrap().into_inner();
+        let path = f.paths.data_dir.join("artifacts").join(name);
+        std::fs::write(&path, &package).unwrap();
+        let id = f.record(&path, package.len() as i64, Some(&f.session));
+        let result: Value = serde_json::from_str(
+            &f.daemon()
+                .read_artifact_impl(&f.session, &json!({"id":id}))
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(result["text"], expected);
+        assert_eq!(result["total_chars"], expected.chars().count());
+        assert!(!result["text"].as_str().unwrap().contains("PK"));
+    }
+
+    let path = f.paths.data_dir.join("artifacts/fixture.xlsx");
+    let package = b"PK\x03\x04synthetic spreadsheet";
+    std::fs::write(&path, package).unwrap();
+    let id = f.record(&path, package.len() as i64, Some(&f.session));
+    let error = f
+        .daemon()
+        .read_artifact_impl(&f.session, &json!({"id":id}))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("only the attachment name and size"));
+
+    let path = f.paths.data_dir.join("artifacts/control-bytes.pdf");
+    let pdf = b"%PDF-1.7\n1 0 obj\n\x00\x01\x02binary\n%%EOF";
+    std::fs::write(&path, pdf).unwrap();
+    let id = f.record(&path, pdf.len() as i64, Some(&f.session));
+    let error = f
+        .daemon()
+        .read_artifact_impl(&f.session, &json!({"id":id}))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("cannot extract binary MIME type"));
+}
+
+#[test]
+fn ansi_colored_model_text_artifacts_remain_readable() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let text = "\u{1b}[1;31mwarning\u{1b}[0m plain text\n";
+    let path = f.paths.data_dir.join("artifacts/nested/model_text.log");
+    std::fs::write(&path, text).unwrap();
+    let id = f.record(&path, text.len() as i64, Some(&f.session));
+    let result: Value = serde_json::from_str(
+        &f.daemon()
+            .read_artifact_impl(&f.session, &json!({"id":id}))
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(result["text"], text);
+}
+
+#[test]
+fn chunked_probe_does_not_make_malformed_full_artifact_readable() {
+    use base64::Engine;
+
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env);
+    let mut bytes = vec![b'x'; 4095];
+    bytes.extend_from_slice(&[0xe2, b'(', 0xa1]);
+    let started = f
+        .daemon()
+        .attach_begin(&f.session, "malformed.log", bytes.len() as u64, None)
+        .unwrap();
+    let upload_id = started["upload_id"].as_str().unwrap();
+    let encoded = base64::engine::general_purpose::STANDARD.encode(&bytes);
+    f.daemon().attach_chunk(upload_id, 0, &encoded).unwrap();
+    let attached = f.daemon().attach_finish(upload_id).unwrap();
+    assert_eq!(attached["mime"], "text/plain");
+    assert!(attached.get("warning").is_none());
+
+    let error = f
+        .daemon()
+        .read_artifact_impl(&f.session, &json!({"id":attached["id"]}))
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("only the attachment name and size"));
 }

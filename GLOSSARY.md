@@ -89,6 +89,10 @@ _Avoid_: Persona, agent type
 A named model endpoint and its connection settings and credential reference. Roles select models from Providers.
 _Avoid_: Model, vendor
 
+**Utility Model**:
+An optional Provider model for background tasks when no task-specific model is set; ordinary request failures may retry once with the main model.
+_Avoid_: Background model
+
 **Profile**:
 An isolated set of Formless configuration, data, and daemon state selected with `--profile`.
 _Avoid_: Account, workspace
@@ -113,6 +117,14 @@ _Avoid_: Promotion, applied change
 A persisted automation that starts Runs on a configured schedule and records its delivery and execution state.
 _Avoid_: Run, Pending Invocation
 
+**Attachment**:
+A user-supplied file associated with a Session message, with message-level history metadata and bytes retained as an Artifact.
+_Avoid_: Artifact when referring specifically to the message's file entry
+
 **Artifact**:
 A file retained by the daemon for a Session, including emitted files and full output too large for the transcript, addressable through an artifact handle.
-_Avoid_: Attachment, Tool version
+_Avoid_: Attachment when referring specifically to a user-message file entry, Tool version
+
+**Canvas**:
+A named, Session-scoped document with immutable linear versions that agent and user edits append; restoring an older version creates a new head.
+_Avoid_: Overwritten artifact, attachment

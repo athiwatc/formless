@@ -328,6 +328,7 @@ pub struct ExecRequest {
 pub struct ExecOutcome {
     pub output: Value,
     pub logs: Vec<String>,
+    pub after_stub: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -3758,7 +3759,11 @@ pub fn execute(req: &ExecRequest, ops: Arc<dyn HostOps>) -> Result<ExecOutcome, 
         )));
     }
     let logs = state.logs.lock().map(|l| l.snapshot()).unwrap_or_default();
-    Ok(ExecOutcome { output, logs })
+    Ok(ExecOutcome {
+        output,
+        logs,
+        after_stub: state.stubbed.load(Ordering::SeqCst),
+    })
 }
 
 /// Convenience for callers that only need a Result.
