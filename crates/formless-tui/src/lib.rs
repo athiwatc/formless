@@ -7964,6 +7964,10 @@ impl App {
     }
 
     fn forecast_input(&self) -> ForecastInput {
+        // A late response can ask for a generation even while a review is pending.
+        if self.input.project_review_pending {
+            return ForecastInput::default();
+        }
         let text = self.input.expanded();
         let buffers: Vec<_> = self
             .attachments
@@ -8067,7 +8071,8 @@ impl App {
         ))
     }
     fn forecast_tick(&mut self) {
-        if self.offline.is_some()
+        if self.input.project_review_pending
+            || self.offline.is_some()
             || self.client.is_none()
             || self.current.is_none()
             || self.running()
@@ -8184,6 +8189,7 @@ impl App {
         if !self.expand_user_command() || self.topic_blocks_submit() {
             return;
         }
+        self.input.project_review_pending = false;
         let text = self.input.expanded();
         let has_input = !text.trim().is_empty();
         let is_slash_command =
@@ -13230,6 +13236,8 @@ impl App {
             };
             let mut input = input::InputLine::from(text);
             input.set_literal(literal_input);
+            input.project_review_pending =
+                literal_input && value["project_review_pending"].as_bool() == Some(true);
             self.drafts.insert(
                 sid,
                 Draft {
@@ -13243,7 +13251,9 @@ impl App {
     /// Persist every Session's text draft, the current one included.
     fn save_drafts(&self) {
         let encode = |input: &input::InputLine, literal: bool| {
-            if literal {
+            if input.project_review_pending {
+                serde_json::json!({"text":input.expanded(),"literal":true,"project_review_pending":true})
+            } else if literal {
                 serde_json::json!({"text":input.expanded(),"literal":true})
             } else {
                 serde_json::json!(input.expanded())
@@ -40622,6 +40632,10 @@ mod tests {
             app.client = Some(client);
             app.input.set("/workflow alpha  beta");
             app.submit_chat(mode == SendMode::Queue);
+            app.forecast_tick();
+            assert!(app.forecast.generation.is_empty());
+            assert!(app.forecast_input().draft.is_empty());
+            assert!(app.forecast.input_cache.borrow().is_none());
             assert!(sent.try_recv().is_err());
             app.submit_chat(mode == SendMode::Queue);
             let attachment: RequestEnvelope =
@@ -40658,6 +40672,7 @@ mod tests {
         let draft = app.drafts.remove("s1").unwrap();
         assert_eq!(draft.input, "/quit");
         assert!(draft.input.is_literal());
+        assert!(draft.input.project_review_pending);
         app.input = draft.input;
 
         let (client, sent) = DaemonClient::recording();

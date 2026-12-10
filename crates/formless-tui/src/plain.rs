@@ -1594,7 +1594,13 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 if source == formless_core::user_commands::Source::Project {
                     say(&format!(
                         "Project command draft:\n{}",
-                        escape_approval_controls(&expanded)
+                        expanded
+                            .split('\n')
+                            .map(|line| crate::text::escape_terminal_line(
+                                &escape_approval_controls(line)
+                            ))
+                            .collect::<Vec<_>>()
+                            .join("\n")
                     ));
                     say("Send this project command? [y/N]");
                     if !lines.recv().is_ok_and(|line| {

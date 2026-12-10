@@ -347,6 +347,7 @@ impl App {
                 self.palette_hidden = None;
                 self.forecast.revision = self.forecast.revision.wrapping_add(1);
                 if command.source == user_commands::Source::Project {
+                    self.input.project_review_pending = true;
                     self.notes.push(format!(
                         "Project command /{} expanded. Review the draft and press Enter to send.",
                         command.name

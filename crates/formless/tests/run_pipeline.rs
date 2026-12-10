@@ -771,7 +771,7 @@ fn shipped_plain_templates_expand_literally_and_help_reports_local_diagnostics()
     .unwrap();
     std::fs::write(
         local.join("literal.md"),
-        "---\ndescription: Literal slash body\n---\n/quit",
+        "---\ndescription: Literal slash body\n---\n/quit\nreview\u{001b}\rtext",
     )
     .unwrap();
     std::fs::write(local.join("quit.md"), "Never shadow the builtin").unwrap();
@@ -892,7 +892,12 @@ fn shipped_plain_templates_expand_literally_and_help_reports_local_diagnostics()
         .filter(|message| message.role == "user")
         .map(|message| message.content.as_str())
         .collect();
-    assert_eq!(users, ["Review Alpha  Beta", "/quit", "/quit"]);
+    let preview = String::from_utf8(captured.lock().unwrap().clone()).unwrap();
+    assert!(preview.contains("Project command draft:\n/quit\nreview\\u{1b}\\rtext"));
+    assert_eq!(
+        users,
+        ["Review Alpha  Beta", "/quit\nreview\u{001b}\rtext", "/quit"]
+    );
 }
 
 #[test]
