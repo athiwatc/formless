@@ -1976,8 +1976,13 @@ pasting paths.
 - `/compare MODEL_A MODEL_B [prompt]` (`CompareModels {session_id,
   models, prompt?}`, 2–4 models) forks the Session once per model, sets
   each fork's model, and asks the prompt there, or, without one, the
-  Session's last message again (forked just before it). The original
-  Session is left as it was.
+  last standalone user turn again (forked just before it); steer messages
+  are not prompts. Comparisons are refused while the original Session has
+  an active Run, and snapshots end at the last completed assistant turn,
+  excluding an unfinished turn and everything after it.
+  Each fork starts a full Run with tools against the original Session's
+  shared working directory, so tool side effects can happen once per model.
+  The original Session is left as it was.
 - When every fork's Run has ended, `ComparisonReady {session_id,
   comparison_id, results}` goes to the original Session: per model its
   answer, status, duration, tokens, steps and cost (when priced), and the

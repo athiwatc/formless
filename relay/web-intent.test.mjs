@@ -3231,11 +3231,26 @@ test('Session comparison is strict local read-only data, with honest costs and s
 });
 
 test('paid model comparison has an explicit distinct command route', async () => {
-  const calls=[];const c=setup(['compareModelsCommand'],{act:async req=>{calls.push(req);return null;},note(){},refreshSessions(){}});
+  const calls=[],notes=[],prompts=[];const c=setup(['compareModelsCommand'],{ask:async options=>{prompts.push(options);assert.equal(calls.length,0);return true;},act:async req=>{calls.push(req);return {started:true};},note:text=>notes.push(text),refreshSessions(){}});
   await c.compareModelsCommand('cheap costly explicit prompt');
+  assert.equal(prompts.length,1);
+  assert.ok(prompts[0].text.includes('same working directory')&&prompts[0].text.includes('once per model'));
   assert.deepEqual(JSON.parse(JSON.stringify(calls)),[{type:'compare_models',session_id:'A',models:['cheap','costly'],prompt:'explicit prompt'}]);
+  assert.ok(notes.some(text=>text.includes('shared working directory')&&text.includes('once per model')));
+  assert.ok(source.includes('no prompt: your last standalone user turn again'));
   assert.match(source,/name: "compare",[^\n]*run: compareSessionsCommand/);
-  assert.match(source,/name: "compare-models",[^\n]*run: compareModelsCommand/);
+  assert.match(source,/name: "compare-models",[^\n]*shared working directory[^\n]*run: compareModelsCommand/);
+});
+
+test('model comparison can be cancelled before launch', async () => {
+  const calls=[],prompts=[];
+  const c=setup(['compareModelsCommand'],{
+    ask:async options=>{prompts.push(options);return false;},
+    act:async request=>{calls.push(request);return {started:true};},
+  });
+  await c.compareModelsCommand('cheap costly');
+  assert.equal(prompts.length,1);
+  assert.equal(calls.length,0);
 });
 
 

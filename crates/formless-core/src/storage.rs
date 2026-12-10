@@ -3335,6 +3335,139 @@ impl Store {
             .optional()?)
     }
 
+    pub(crate) fn model_comparison_context(
+        &self,
+        session_id: &str,
+    ) -> Result<(i64, Option<(i64, String)>)> {
+        let messages = self.list_messages(session_id)?;
+        let snapshot_up_to = Self::completed_turn_boundary(&messages)?;
+        let last_standalone_user = messages
+            .iter()
+            .rev()
+            .find(|message| Self::is_standalone_user_message(message))
+            .map(|message| (message.seq, message.content.clone()));
+        Ok((snapshot_up_to, last_standalone_user))
+    }
+
+    fn is_standalone_user_message(message: &MessageInfo) -> bool {
+        Self::is_comparison_turn_start(message) && message.generated_by.is_none()
+    }
+
+    fn is_comparison_turn_start(message: &MessageInfo) -> bool {
+        message.role == "user" && !Self::is_steer_message(message)
+    }
+
+    fn is_steer_message(message: &MessageInfo) -> bool {
+        message
+            .meta
+            .as_deref()
+            .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+            .is_some_and(|meta| meta.get("steer").is_some_and(|steer| !steer.is_null()))
+    }
+
+    fn comparison_tool_call_ids(message: &MessageInfo) -> Result<Option<Vec<String>>> {
+        if message.role != "assistant"
+            || !message
+                .meta
+                .as_deref()
+                .is_some_and(|meta| meta.contains("\"tool_calls\""))
+        {
+            return Ok(None);
+        }
+        let meta: Value = serde_json::from_str(message.meta.as_deref().unwrap_or("{}"))?;
+        let Some(calls) = meta["tool_calls"]
+            .as_array()
+            .filter(|calls| !calls.is_empty())
+        else {
+            return Ok(None);
+        };
+        let ids = calls
+            .iter()
+            .map(|call| call["id"].as_str().map(str::to_owned))
+            .collect::<Option<Vec<_>>>()
+            .context("comparison snapshot found a tool call without an id")?;
+        Ok(Some(ids))
+    }
+
+    fn assistant_response_was_truncated(message: &MessageInfo) -> bool {
+        message.role == "assistant"
+            && message
+                .meta
+                .as_deref()
+                .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                .is_some_and(|meta| {
+                    meta["truncated"] == true
+                        || meta["stop_reason"] == "model_context_window_exceeded"
+                        || meta["stop_reason"] == "max_tokens"
+                })
+    }
+
+    fn completed_turn_boundary(messages: &[MessageInfo]) -> Result<i64> {
+        let mut safe_up_to = 0;
+        let mut turn_open = false;
+        let mut pending_tool_calls = BTreeSet::new();
+
+        for message in messages {
+            if Self::assistant_response_was_truncated(message) {
+                return Ok(safe_up_to);
+            }
+
+            if Self::is_comparison_turn_start(message) {
+                if turn_open {
+                    return Ok(safe_up_to);
+                }
+                turn_open = true;
+            }
+
+            if let Some(call_ids) = Self::comparison_tool_call_ids(message)? {
+                if !pending_tool_calls.is_empty() {
+                    return Ok(safe_up_to);
+                }
+                turn_open = true;
+                pending_tool_calls.extend(call_ids);
+                continue;
+            }
+
+            if message.role == "tool" {
+                if let Some(call_id) = message
+                    .meta
+                    .as_deref()
+                    .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                    .and_then(|meta| meta["tool_call_id"].as_str().map(str::to_owned))
+                {
+                    pending_tool_calls.remove(&call_id);
+                }
+                continue;
+            }
+
+            if message.role == "system-note" {
+                if !turn_open && pending_tool_calls.is_empty() {
+                    safe_up_to = message.seq;
+                }
+                continue;
+            }
+
+            if message.role == "assistant" {
+                let paused = message
+                    .meta
+                    .as_deref()
+                    .and_then(|meta| serde_json::from_str::<Value>(meta).ok())
+                    .is_some_and(|meta| meta["stop_reason"].as_str() == Some("pause_turn"));
+                if paused {
+                    turn_open = true;
+                    continue;
+                }
+                if !pending_tool_calls.is_empty() {
+                    return Ok(safe_up_to);
+                }
+                safe_up_to = message.seq;
+                turn_open = false;
+            }
+        }
+
+        Ok(safe_up_to)
+    }
+
     /// Suggest-name prompt: the latest four nonblank user rows, in transcript
     /// order. Step through a single SQL snapshot rather than materializing
     /// unrelated messages or retaining unbounded user text.
@@ -5844,6 +5977,10 @@ impl Store {
     /// result (the Run stopped mid-batch), as (call id, tool name).
     pub fn dangling_tool_calls(&self, session_id: &str) -> Result<Vec<(String, String)>> {
         let msgs = self.list_messages(session_id)?;
+        Self::dangling_tool_calls_in_messages(&msgs)
+    }
+
+    fn dangling_tool_calls_in_messages(msgs: &[MessageInfo]) -> Result<Vec<(String, String)>> {
         let Some(pos) = msgs.iter().rposition(|m| {
             m.role == "assistant"
                 && m.meta

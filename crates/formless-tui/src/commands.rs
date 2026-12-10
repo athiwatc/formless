@@ -256,7 +256,7 @@ pub const COMMANDS: &[Command] = &[
     cmd(
         "compare-models",
         "A B [prompt]",
-        "the same prompt on two models, side by side with time and cost",
+        "the same prompt on two models; each can run tools in the shared working directory",
         Run,
     ),
     cmd(
