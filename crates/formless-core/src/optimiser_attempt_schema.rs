@@ -78,7 +78,11 @@ impl Store {
                 .iter()
                 .any(|item| !item.recorded_success && item.tag == "validation"),
             None => self
-                .replay_set(&attempt.tool_id)?
+                .replay_set_for_version(
+                    &attempt.tool_id,
+                    attempt.base_version,
+                    crate::config::OptimiserCfg::default().replay_pool_limit,
+                )?
                 .iter()
                 .any(|item| !item.recorded_success && item.tag == "validation"),
         };
