@@ -150,11 +150,11 @@ fn commands_list_missing_roots_creates_no_profile_or_daemon_state() {
 fn commands_list_mirrors_current_metadata_overrides_and_builtin_shadowing_without_expansion() {
     let f = Fixture::new();
     f.file(
-        false,
+        true,
         "workflow.md",
-        "---\ndescription: Global review\n---\nGlobal $ARGUMENTS\n",
+        "---\ndescription: Project fallback\n---\nProject $ARGUMENTS\n",
     );
-    f.file(true,"workflow.md","---\ndescription: Project review\nargument-hint: '<change> [notes]'\nallowed-tools: example\n---\nReview $1 then $ARGUMENTS @never-open-this-file @blocked-attachment\n!touch should-not-exist\n$(touch should-not-exist)\n");
+    f.file(false,"workflow.md","---\ndescription: Personal review\nargument-hint: '<change> [notes]'\nallowed-tools: example\n---\nReview $1 then $ARGUMENTS @never-open-this-file @blocked-attachment\n!touch should-not-exist\n$(touch should-not-exist)\n");
     f.file(
         false,
         "release.md",
@@ -195,9 +195,9 @@ fn commands_list_mirrors_current_metadata_overrides_and_builtin_shadowing_withou
     let commands = value["commands"].as_array().unwrap();
     assert_eq!(commands.len(), 2);
     let review = commands.iter().find(|c| c["name"] == "workflow").unwrap();
-    assert_eq!(review["description"], "Project review");
+    assert_eq!(review["description"], "Personal review");
     assert_eq!(review["argument_hint"], "<change> [notes]");
-    assert_eq!(review["source"], "project");
+    assert_eq!(review["source"], "global");
     assert_eq!(review["max_position"], 1);
     assert_eq!(review["uses_arguments"], true);
     assert_eq!(value["diagnostics"][0]["warning"], true);
@@ -226,11 +226,11 @@ fn commands_list_mirrors_current_metadata_overrides_and_builtin_shadowing_withou
     assert!(text.contains("/workflow <change> [notes]"), "{text}");
     assert!(text.contains("/release [arguments…]"), "{text}");
     assert!(
-        text.contains("/workflow") && text.contains("Project review") && text.contains("/quit")
+        text.contains("/workflow") && text.contains("Personal review") && text.contains("/quit")
     );
     // A later file edit is visible in the very next invocation, with no daemon.
     f.file(
-        true,
+        false,
         "workflow.md",
         "---\ndescription: Changed review\n---\nChanged body\n",
     );

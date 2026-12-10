@@ -22,7 +22,10 @@ pub(super) fn load(paths: &Paths, session: &SessionInfo) -> Snapshot {
     user_commands::load(&paths.config_dir, cwd.as_deref(), &reserved_command_names())
 }
 
-pub(super) fn expand(snapshot: &Snapshot, input: &str) -> Result<Option<String>, String> {
+pub(super) fn expand(
+    snapshot: &Snapshot,
+    input: &str,
+) -> Result<Option<(user_commands::Source, String)>, String> {
     let Some(invocation) = input
         .strip_prefix('/')
         .filter(|text| !text.starts_with('/'))
@@ -51,7 +54,7 @@ pub(super) fn expand(snapshot: &Snapshot, input: &str) -> Result<Option<String>,
         .map_or("", |separator| &invocation[end + separator.len_utf8()..]);
     command
         .expand(args)
-        .map(Some)
+        .map(|text| Some((command.source, text)))
         .map_err(|error| format!("/{name}: {error}"))
 }
 
@@ -87,9 +90,12 @@ mod tests {
             let snapshot = load(&app.paths, &session);
             assert_eq!(
                 expand(&snapshot, "/workflow a  b").unwrap(),
-                Some(format!("{project} a  b"))
+                Some((user_commands::Source::Global, "Global a  b".into()))
             );
-            assert_eq!(expand(&snapshot, "/literal").unwrap(), Some("/quit".into()));
+            assert_eq!(
+                expand(&snapshot, "/literal").unwrap(),
+                Some((user_commands::Source::Project, "/quit".into()))
+            );
             for builtin in ["/help", "/exit", "/quit", "/switch 1"] {
                 assert_eq!(expand(&snapshot, builtin).unwrap(), None);
             }
@@ -119,7 +125,10 @@ mod tests {
         let snapshot = load(&app.paths, &session);
         assert_eq!(
             expand(&snapshot, "/price").unwrap(),
-            Some("Cost $5 or $9.99; `echo $1`".into())
+            Some((
+                user_commands::Source::Global,
+                "Cost $5 or $9.99; `echo $1`".into()
+            ))
         );
         let error = expand(&snapshot, "/required private-argument").unwrap_err();
         assert!(
@@ -132,7 +141,7 @@ mod tests {
         assert!(!error.contains("private-argument"), "{error}");
         assert_eq!(
             expand(&snapshot, "/required one two").unwrap(),
-            Some("one then two".into())
+            Some((user_commands::Source::Global, "one then two".into()))
         );
     }
 
@@ -156,7 +165,7 @@ mod tests {
         for name in ["main", "topic", "topics"] {
             assert_eq!(
                 expand(&snapshot, &format!("/{name} request")).unwrap(),
-                Some(format!("{name} request"))
+                Some((user_commands::Source::Global, format!("{name} request")))
             );
         }
         for builtin in ["/help", "/quit", "/exit", "/switch 1"] {

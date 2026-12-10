@@ -151,8 +151,9 @@ expansion with the filename, missing position and escape guidance before send;
 the message is not sent with text silently removed.
 
 New files and edits appear without restarting the TUI or plain client. `/help` lists them under
-**Yours**; project files override global files with the same name. Builtin
+**Yours**; global files take precedence over project files with the same name. Builtin
 commands always win, and shadowed files and malformed templates are reported.
+The TUI labels each template’s source in the palette. Project commands expand into an editable draft for review before sending; press Enter again to submit it. Plain mode asks for confirmation after displaying the expansion.
 Expansion substitutes arguments into prompt text; the full TUI then uses its
 existing `@path` attachment flow. Template text does not execute shell commands
 or Tools by itself.

@@ -40528,6 +40528,8 @@ mod tests {
             app.client = Some(client);
             app.input.set("/workflow args");
             app.key(key(KeyCode::Enter));
+            assert!(sent.try_recv().is_err());
+            app.key(key(KeyCode::Enter));
             let envelope: RequestEnvelope =
                 serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
             assert!(
@@ -40588,7 +40590,7 @@ mod tests {
             .notes
             .last()
             .unwrap()
-            .contains("Project command overrides global command"));
+            .contains("Global command takes precedence"));
         let path = project.join(".formless/commands/broken.md");
         for _ in 0..2 {
             std::fs::write(&path, "---\ndescription: not closed").unwrap();
@@ -40620,6 +40622,8 @@ mod tests {
             app.client = Some(client);
             app.input.set("/workflow alpha  beta");
             app.submit_chat(mode == SendMode::Queue);
+            assert!(sent.try_recv().is_err());
+            app.submit_chat(mode == SendMode::Queue);
             let attachment: RequestEnvelope =
                 serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
             assert!(
@@ -40643,7 +40647,7 @@ mod tests {
         let (mut app, project) = custom_command_fixture("/quit");
         assert!(app.expand_user_command()); // Ordinary input is initially empty.
         app.input.set("/workflow");
-        assert!(app.expand_user_command());
+        assert!(!app.expand_user_command());
         assert!(app.input.is_literal());
         assert!(app.palette_items().is_empty());
         app.save_drafts();
@@ -40668,6 +40672,8 @@ mod tests {
         app.sessions[0].cwd = Some(other.to_string_lossy().into_owned());
         app.input.set("/workflow");
         app.key(key(KeyCode::Enter));
+        assert!(sent.try_recv().is_err());
+        app.key(key(KeyCode::Enter));
         let send: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(
             matches!(send.request,Request::SendMessage{ref content,..} if content == "Other root")
@@ -40679,6 +40685,8 @@ mod tests {
         let (client, sent) = DaemonClient::recording();
         app.client = Some(client);
         app.input.set("/workflow");
+        app.key(key(KeyCode::Enter));
+        assert!(sent.try_recv().is_err());
         app.key(key(KeyCode::Enter));
         let first: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(matches!(first.request,Request::SendMessage{ref content,..} if content == "/quit"));
@@ -40706,7 +40714,7 @@ mod tests {
         );
         assert!(!app.should_quit);
         app.input.set("/workflow");
-        assert!(app.expand_user_command());
+        assert!(!app.expand_user_command());
         app.key(KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL));
         assert!(app.input.is_empty());
         app.key(KeyEvent::new(KeyCode::Char('/'), KeyModifiers::CONTROL));
@@ -40751,6 +40759,8 @@ mod tests {
         app.client = Some(client);
         app.inbox = Some(inbox);
         app.input.set("/workflow");
+        app.key(key(KeyCode::Enter));
+        assert!(sent.try_recv().is_err());
         app.key(key(KeyCode::Enter));
         let preview: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
         assert!(
@@ -40858,7 +40868,7 @@ mod tests {
             app.client = Some(client);
             if literal {
                 app.input.set("/workflow");
-                assert!(app.expand_user_command());
+                assert!(!app.expand_user_command());
             } else {
                 app.input.set("/quit");
             }
@@ -40896,7 +40906,7 @@ mod tests {
             app.client = Some(client);
             if literal {
                 app.input.set("/workflow");
-                assert!(app.expand_user_command());
+                assert!(!app.expand_user_command());
             } else {
                 app.input.set("/quit");
             }

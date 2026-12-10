@@ -1590,7 +1590,19 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             say(&note);
         }
         match templates::expand(&templates, &text) {
-            Ok(Some(expanded)) => {
+            Ok(Some((source, expanded))) => {
+                if source == formless_core::user_commands::Source::Project {
+                    say(&format!(
+                        "Project command draft:\n{}",
+                        escape_approval_controls(&expanded)
+                    ));
+                    say("Send this project command? [y/N]");
+                    if !lines.recv().is_ok_and(|line| {
+                        matches!(line.trim().to_ascii_lowercase().as_str(), "y" | "yes")
+                    }) {
+                        continue;
+                    }
+                }
                 // Do not redispatch a body beginning with slash or shell syntax.
                 send_plain_text(&sends, &client, session.id.clone(), expanded);
                 continue;

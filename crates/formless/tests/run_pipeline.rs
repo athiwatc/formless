@@ -761,7 +761,7 @@ fn shipped_plain_templates_expand_literally_and_help_reports_local_diagnostics()
     std::fs::create_dir_all(f.paths.config_dir.join("commands")).unwrap();
     std::fs::write(
         f.paths.config_dir.join("commands/workflow.md"),
-        "Global review",
+        "---\ndescription: My review template\n---\nReview $ARGUMENTS",
     )
     .unwrap();
     std::fs::write(
@@ -824,7 +824,7 @@ fn shipped_plain_templates_expand_literally_and_help_reports_local_diagnostics()
     let help = wait_for("Shadowed /workflow");
     assert!(
         help.contains("Yours")
-            && help.contains("Project review template")
+            && help.contains("My review template")
             && help.contains("Shadowed /workflow"),
         "{help}"
     );
@@ -844,9 +844,13 @@ fn shipped_plain_templates_expand_literally_and_help_reports_local_diagnostics()
         0,
         "help/errors are local and never sent to a model"
     );
+    input.write_all(b"/literal\n").unwrap();
+    wait_for("Send this project command? [y/N]");
+    assert_eq!(f.provider.count(), 0);
+    input.write_all(b"n\n").unwrap();
     for (line, response) in [
         ("/workflow Alpha  Beta\n", "REVIEW-DELIVERED"),
-        ("/literal\n", "LITERAL-DELIVERED"),
+        ("/literal\nyes\n", "LITERAL-DELIVERED"),
         ("//quit\n", "ESCAPED-DELIVERED"),
     ] {
         f.provider.queue(response);
