@@ -4677,6 +4677,11 @@ run_tool = "network_policy"     # a registry Tool, or…
 
 ### 10.3 Approvals (modal)
 
+The TUI `/approvals` pager and the web Approvals view list remembered denials.
+Use `/approvals forget CAPABILITY` in the TUI or **Forget** beside a web
+denial to remove that exact denial. The web view also displays the shared
+daemon security report.
+
 - **Plain-language summary.** Code means little to non-programmers, so a
   Tool's approval also shows what it does in a few plain sentences: what
   it reads, what it changes or sends, anything risky.

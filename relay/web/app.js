@@ -1655,7 +1655,7 @@
     if (view === "tools") { refreshTools(); refreshModules(); }
     if (view === "metrics") { refreshTools(); refreshModelStats(); refreshForecastMetrics(); }
     if (view === "proposals") refreshProposals();
-    if (view === "approvals") refreshApprovals();
+    if (view === "approvals") { refreshApprovals(); refreshDenialOverview(); }
     if (view === "settings") refreshSettings();
     renderChrome();
     renderView();
@@ -7701,6 +7701,47 @@
     renderApprovals();
     return true;
   }
+  let denialOverviewSeq = 0;
+  async function refreshDenialOverview() {
+    const seq = ++denialOverviewSeq;
+    if (!$("denial-overview").open || S.view !== "approvals") return;
+    const scope = S.storageScope, socket = S.ws;
+    const current = () => seq === denialOverviewSeq && S.ws === socket && S.storageScope === scope
+      && S.view === "approvals" && $("denial-overview").open;
+    const list = $("remembered-denials"), overview = $("security-overview");
+    list.textContent = "Loading…";
+    overview.textContent = "Loading…";
+    const [denials, security] = await Promise.allSettled([request({ type: "list_denials" }), request({ type: "security_status" })]);
+    if (!current()) return;
+    if (security.status === "fulfilled") {
+      overview.textContent = security.value.report || JSON.stringify(security.value, null, 2);
+    } else {
+      overview.textContent = "Security overview unavailable.";
+    }
+    if (denials.status !== "fulfilled" || !Array.isArray(denials.value)) {
+      list.textContent = "Remembered denials unavailable.";
+      return;
+    }
+    list.replaceChildren();
+    if (!denials.value.length) list.textContent = "No remembered denials.";
+    for (const row of denials.value) {
+      list.append(h("div", { class: "actions" },
+        h("code", {}, row.capability),
+        h("span", { class: "muted" }, row.tool_name),
+        h("button", { type: "button", class: "btn small", onclick: async () => {
+          if (!current()) return;
+          if (!await ask({ title: "Forget remembered denial?", body: h("p", {}, row.capability), ok: "Forget" })) return;
+          if (!current()) return;
+          try {
+            await request({ type: "forget_denial", capability: row.capability });
+          } catch (error) {
+            if (current()) toast("Could not confirm removal: " + error.message, true);
+          }
+          if (current()) await refreshDenialOverview();
+        } }, "Forget")));
+    }
+  }
+  $("denial-overview").addEventListener("toggle", refreshDenialOverview);
   const grantKey = (g) => [g.tool_id, g.capability, g.scope, g.session_id || ""].join("|");
   function shownGrants() {
     const fam = $("approvals-family").value;

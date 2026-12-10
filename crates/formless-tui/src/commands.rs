@@ -382,7 +382,7 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd(
         "approvals",
-        "[FAMILY]",
+        "[FAMILY | forget CAPABILITY]",
         "every approval: Tool, Capability, scope, when, by whom, last used",
         Tools,
     ),
