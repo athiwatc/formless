@@ -1350,8 +1350,53 @@ fn run_duration_ms(created: &str, updated: &str) -> i64 {
     }
 }
 
+/// Preserve only links whose two endpoints still exist on upgrade.
+const SCHEMA_V88_RUN_MEMORIES: &str = "
+CREATE TABLE run_memories_new (
+  run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+  memory_id TEXT NOT NULL REFERENCES memories(id) ON DELETE CASCADE,
+  PRIMARY KEY (run_id, memory_id));
+INSERT INTO run_memories_new(run_id,memory_id)
+  SELECT rm.run_id, rm.memory_id FROM run_memories rm
+  JOIN runs r ON r.id=rm.run_id JOIN memories m ON m.id=rm.memory_id;
+DROP TABLE run_memories;
+ALTER TABLE run_memories_new RENAME TO run_memories;
+CREATE INDEX idx_run_memories_memory ON run_memories(memory_id);
+";
+
+#[cfg(test)]
+#[test]
+fn run_memory_migration_preserves_valid_links_and_cascades_parent_removal() {
+    let conn = schema_at(87).unwrap();
+    conn.execute_batch(
+        "PRAGMA foreign_keys=ON;
+         INSERT INTO sessions(id,name,created_at,updated_at) VALUES('s','fixture','','');
+         INSERT INTO runs(id,session_id,status,created_at,updated_at) VALUES('r','s','completed','','');
+         INSERT INTO memories(id,text,dedup_key,created_at,updated_at)
+           VALUES('m','note','note','',''),('m2','another note','another','','');
+         INSERT INTO run_memories VALUES('r','m'),('r','m2'),('r','gone'),('orphan','m');",
+    ).unwrap();
+    conn.execute_batch(SCHEMA_V88_RUN_MEMORIES).unwrap();
+    let count = || {
+        conn.query_row("SELECT COUNT(*) FROM run_memories", [], |row| {
+            row.get::<_, i64>(0)
+        })
+        .unwrap()
+    };
+    assert_eq!(count(), 2);
+    assert!(conn
+        .execute("INSERT INTO run_memories VALUES('orphan','m')", [])
+        .is_err());
+    conn.execute("DELETE FROM memories WHERE id='m'", [])
+        .unwrap();
+    assert_eq!(count(), 1);
+    conn.execute("DELETE FROM sessions WHERE id='s'", [])
+        .unwrap();
+    assert_eq!(count(), 0);
+}
+
 /// Schema version this build writes (`PRAGMA user_version`).
-pub const SCHEMA_VERSION: i64 = 87;
+pub const SCHEMA_VERSION: i64 = 88;
 
 #[path = "topic_context.rs"]
 mod topic_context;
@@ -1659,7 +1704,7 @@ fn migrate_v82(conn: &Connection) -> Result<()> {
 }
 
 /// Migration steps by the version they produce.
-const MIGRATIONS: [(i64, MigrationStep); 85] = [
+const MIGRATIONS: [(i64, MigrationStep); 86] = [
     (1, |c| Ok(c.execute_batch(SCHEMA_V1)?)),
     (2, |c| {
         add_column(c, "messages", "meta TEXT")?;
@@ -2048,6 +2093,7 @@ const MIGRATIONS: [(i64, MigrationStep); 85] = [
             "run_usd_parent_id TEXT REFERENCES runs(id) ON DELETE SET NULL",
         )
     }),
+    (88, |c| Ok(c.execute_batch(SCHEMA_V88_RUN_MEMORIES)?)),
 ];
 
 /// Empty schema at a stamped historical version, for offline backup inspection.
@@ -8725,7 +8771,8 @@ impl Store {
     pub fn set_run_memories(&self, run_id: &str, ids: &[String]) -> Result<()> {
         for id in ids {
             self.ex(
-                "INSERT OR IGNORE INTO run_memories(run_id, memory_id) VALUES(?1,?2)",
+                "INSERT OR IGNORE INTO run_memories(run_id, memory_id)
+                 SELECT ?1,id FROM memories WHERE id=?2 AND EXISTS(SELECT 1 FROM runs WHERE id=?1)",
                 params![run_id, id],
             )?;
         }
