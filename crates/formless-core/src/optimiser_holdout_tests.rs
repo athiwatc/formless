@@ -623,3 +623,44 @@ async fn mixed_prior_success_and_latest_capability_denials_make_zero_provider_re
         0
     );
 }
+
+#[tokio::test]
+async fn promotion_starts_new_trigger_and_replay_windows() {
+    let env = crate::credential_env::EnvGuard::isolated();
+    let f = Fixture::new(&env, 2);
+    let mut cfg = f.daemon.config().unwrap();
+    cfg.metrics.trigger_min_invocations = 5;
+    f.seed(32);
+    assert!(f.daemon.scan_triggers(&cfg).unwrap().contains(&f.tool.id));
+    let (attempt, _) = f.attempt();
+    f.replay(&attempt).await;
+    assert_eq!(f.version(), 2);
+    assert!(!f.daemon.scan_triggers(&cfg).unwrap().contains(&f.tool.id));
+    f.daemon
+        .with_store(|st| {
+            assert_eq!(st.windowed_success(&f.tool.id, 100)?, (0, None));
+            assert!(st.replay_set(&f.tool.id)?.is_empty());
+            let fresh = st.create_replay_snapshot(&f.tool.id, 2, 20, 50)?;
+            assert_eq!(fresh.source_count, 0);
+            st.record_invocation(
+                &f.tool.id,
+                2,
+                None,
+                None,
+                None,
+                "success",
+                "",
+                r#"{"current":true}"#,
+                "{}",
+                "",
+                1,
+                1000,
+            )?;
+            assert_eq!(st.windowed_success(&f.tool.id, 100)?, (1, Some(1.0)));
+            let replay = st.replay_set(&f.tool.id)?;
+            assert_eq!(replay.len(), 1);
+            assert_eq!(replay[0].input, r#"{"current":true}"#);
+            Ok(())
+        })
+        .unwrap();
+}

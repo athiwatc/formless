@@ -3379,7 +3379,7 @@ safety bounds are stated explicitly.
 ### 8.4 Sandboxed replay (the promotion gate)
 
 - Before contacting the candidate-generation provider, freeze a **server-owned
-  replay manifest** from recent terminal success/failure Invocations. Selection
+  replay manifest** from recent terminal success/failure Invocations of the base version. The trigger window also uses only the current version. Selection
   is independent of outcome: there is no balancing or oversampling of failures.
   `optimiser.replay_pool_limit` defaults to 200 unique inputs (2–512). Scan
   four times that many recent records, then continue if the pool is short of
