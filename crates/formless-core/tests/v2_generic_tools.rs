@@ -16,7 +16,11 @@ use tokio_util::sync::CancellationToken;
 
 fn temp_paths(tag: &str) -> Paths {
     let short = &uuid::Uuid::new_v4().to_string()[..8];
-    let base = std::path::PathBuf::from(format!("/tmp/fl-{tag}-{short}"));
+    // Use the identity the runtime records for successful filesystem operations.
+    let base = std::env::temp_dir()
+        .canonicalize()
+        .unwrap()
+        .join(format!("fl-{tag}-{short}"));
     let paths = Paths {
         data_dir: base.join("d"),
         config_dir: base.join("c"),
