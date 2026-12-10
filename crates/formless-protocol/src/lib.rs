@@ -2657,6 +2657,14 @@ pub struct ToolDataNamespaceInfo {
     #[serde(default)]
     pub potential_writers: Vec<String>,
     pub entries: Vec<ToolDataEntryInfo>,
+    #[serde(default)]
+    pub has_more: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ToolDataPage {
+    pub entries: Vec<ToolDataEntryInfo>,
+    pub has_more: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -3999,6 +4007,13 @@ pub enum Request {
     /// List namespace/key metadata and recorded writers for a Tool.
     ListToolData {
         id: String,
+    },
+    /// Read the next bounded page in key order, exclusive of `after`.
+    ListToolDataPage {
+        id: String,
+        namespace: String,
+        #[serde(default)]
+        after: Option<String>,
     },
     /// Read one value; `reveal` explicitly bypasses secret masking.
     ShowToolData {

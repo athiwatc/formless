@@ -6392,6 +6392,28 @@ impl Daemon {
                 })?;
                 Ok(serde_json::to_value(namespaces)?)
             }
+            Request::ListToolDataPage {
+                id,
+                namespace,
+                after,
+            } => {
+                let page = self.with_store(|st| {
+                    let page = st.list_tool_data_page(&id, &namespace, after.as_deref())?;
+                    st.audit(
+                        "user",
+                        "tool.data.list",
+                        &crate::secrets::redact(&format!(
+                            "{} {} entries={}",
+                            id,
+                            namespace,
+                            page.entries.len()
+                        ))
+                        .0,
+                    )?;
+                    Ok(page)
+                })?;
+                Ok(serde_json::to_value(page)?)
+            }
             Request::ShowToolData {
                 id,
                 namespace,

@@ -469,6 +469,11 @@ enum Pending {
     },
     ExportTool,
     ExportSession,
+    ToolDataPage {
+        id: String,
+        namespace: String,
+        after: Option<String>,
+    },
     ToolDataShow,
     ToolDataMutation {
         tool_id: String,
@@ -4409,6 +4414,36 @@ impl App {
                                         Some((d.tool.id.clone(), d.tool.current_version));
                                 }
                                 self.replace_tool_detail(d);
+                            }
+                        }
+                        Pending::ToolDataPage {
+                            id,
+                            namespace,
+                            after,
+                        } => {
+                            let Ok(page) =
+                                serde_json::from_value::<formless_protocol::ToolDataPage>(result)
+                            else {
+                                continue;
+                            };
+                            if self.selected_tool().map(|tool| &tool.id) != Some(&id) {
+                                continue;
+                            }
+                            let selection =
+                                self.tool_data_target().map(|(ns, key, _, _, _)| (ns, key));
+                            if let Some(mut detail) = self.tool_detail.take() {
+                                if let Some(info) = detail.data.iter_mut().find(|info| {
+                                    detail.tool.id == id
+                                        && info.namespace == namespace
+                                        && info.has_more
+                                        && info.entries.last().map(|entry| &entry.key)
+                                            == after.as_ref()
+                                }) {
+                                    info.entries.extend(page.entries);
+                                    info.has_more = page.has_more;
+                                    self.restore_tool_data_selection(&detail, selection);
+                                }
+                                self.tool_detail = Some(detail);
                             }
                         }
                         Pending::ToolDataShow => {
@@ -12040,6 +12075,34 @@ impl App {
                         self.tool_data_namespace_idx = namespace;
                         self.tool_data_idx = if empty { total } else { start };
                         self.tool_data_arm = None;
+                    }
+                }
+                KeyCode::Char('L') => {
+                    if let Some(detail) = self.tool_detail.as_ref().filter(|detail| {
+                        self.selected_tool()
+                            .is_some_and(|tool| tool.id == detail.tool.id)
+                    }) {
+                        if let Some(info) = detail
+                            .data
+                            .get(self.tool_data_namespace_idx)
+                            .filter(|info| info.has_more)
+                        {
+                            let id = detail.tool.id.clone();
+                            let namespace = info.namespace.clone();
+                            let after = info.entries.last().map(|entry| entry.key.clone());
+                            self.request(
+                                Pending::ToolDataPage {
+                                    id: id.clone(),
+                                    namespace: namespace.clone(),
+                                    after: after.clone(),
+                                },
+                                Request::ListToolDataPage {
+                                    id,
+                                    namespace,
+                                    after,
+                                },
+                            );
+                        }
                     }
                 }
                 KeyCode::Char(',') | KeyCode::Char('.') => {
@@ -22627,6 +22690,9 @@ fn tool_detail_lines(app: &App) -> Vec<Line<'static>> {
                         ),
                         Span::styled(format!("  ({shared})"), ui::dim(app.color)),
                     ]));
+                    if namespace.has_more {
+                        lines.push(Line::raw("    More keys available · L load next page"));
+                    }
                     for entry in &namespace.entries {
                         let selected = selected_data.as_ref().is_some_and(|(name, key)| {
                             name == &namespace.namespace && key == &entry.key
@@ -39508,6 +39574,7 @@ mod tests {
         let mut detail = description_fixture_detail();
         detail.tool.capabilities = vec!["store:team".into()];
         detail.data = vec![formless_protocol::ToolDataNamespaceInfo {
+            has_more: true,
             namespace: "store:team".into(),
             shared: true,
             writers: vec!["reader".into()],
@@ -39532,6 +39599,12 @@ mod tests {
         app.tool_data_idx = 0;
         app.tool_data_namespace_idx = 0;
         assert_eq!(app.tool_data_target().unwrap().1, "cursor");
+
+        app.key(key(KeyCode::Char('L')));
+        let more: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(more.request, Request::ListToolDataPage {
+            ref namespace, ref after, ..
+        } if namespace == "store:team" && after.as_deref() == Some("cursor")));
 
         app.key(key(KeyCode::Char('m')));
         let masked: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
@@ -39622,6 +39695,7 @@ mod tests {
         let own_namespace = format!("tool:{}", detail.tool.id);
         detail.data = vec![
             formless_protocol::ToolDataNamespaceInfo {
+                has_more: false,
                 namespace: own_namespace.clone(),
                 shared: false,
                 writers: vec![],
@@ -39629,6 +39703,7 @@ mod tests {
                 entries: vec![],
             },
             formless_protocol::ToolDataNamespaceInfo {
+                has_more: false,
                 namespace: "store:team".into(),
                 shared: true,
                 writers: vec!["shared".into()],

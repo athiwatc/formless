@@ -110,3 +110,31 @@ test('Tool data web export serializes the daemon object response as a bundle', a
   assert.equal(bundle.values.wide, '9007199254740993');
   assert.equal(f.downloads[0].blob.type, 'application/json');
 });
+
+test('Tool data panel resumes after its last key and removes the finished page control', async () => {
+  const buttons = [], calls = [];
+  let replacement;
+  const context = vm.createContext({
+    h: (tag, attrs, ...children) => {
+      const node = {tag, ...attrs, children, isConnected:true,
+        append(child) { children.push(child); },
+        replaceWith(next) { replacement = next; }};
+      if (tag === 'button' && children[0] === 'Load more keys') buttons.push(node);
+      return node;
+    },
+    relTime: stamp => stamp,
+    act: async req => {
+      calls.push(JSON.parse(JSON.stringify(req)));
+      return {entries:[{key:'second',bytes:4,updated_at:'2026-01-01'}],has_more:false};
+    },
+  });
+  vm.runInContext(section('  function renderToolData(', '  function renderToolDetail('), context);
+  const namespace = {namespace:'tool:test',entries:[{key:'first',bytes:1}],has_more:true};
+  context.renderToolData({id:'test'}, [namespace]);
+  assert.equal(buttons.length, 1);
+  await buttons[0].onclick({currentTarget:buttons[0]});
+  assert.deepEqual(calls, [{type:'list_tool_data_page',id:'test',namespace:'tool:test',after:'first'}]);
+  assert.deepEqual(namespace.entries.map(e=>e.key), ['first','second']);
+  assert.equal(replacement.tag, 'section');
+  assert.equal(buttons.length, 1);
+});

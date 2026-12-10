@@ -1100,6 +1100,8 @@ END;
 INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
 ";
 
+const TOOL_DATA_PAGE_SIZE: usize = 100;
+
 /// Largest stored value (JSON bytes) and namespace total.
 pub const KV_MAX_VALUE: usize = 64 * 1024;
 pub const KV_MAX_NAMESPACE: i64 = 5 * 1024 * 1024;
@@ -7645,6 +7647,40 @@ impl Store {
         Ok(self.ex("DELETE FROM tool_kv WHERE namespace=?1", params![namespace])?)
     }
 
+    fn tool_data_page(
+        &self,
+        storage: &str,
+        after: Option<&str>,
+        limit: usize,
+    ) -> Result<formless_protocol::ToolDataPage> {
+        let mut stmt = self.ps(
+            "SELECT key,length(CAST(value AS BLOB)),updated_at FROM tool_kv
+             WHERE namespace=?1 AND key>?2 ORDER BY key LIMIT ?3",
+        )?;
+        let mut entries = stmt
+            .query_map(params![storage, after.unwrap_or(""), limit + 1], |row| {
+                Ok(ToolDataEntryInfo {
+                    key: row.get(0)?,
+                    bytes: row.get::<_, i64>(1)?.max(0) as u64,
+                    updated_at: row.get(2)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let has_more = entries.len() > limit;
+        entries.truncate(limit);
+        Ok(formless_protocol::ToolDataPage { entries, has_more })
+    }
+
+    pub fn list_tool_data_page(
+        &self,
+        id: &str,
+        namespace: &str,
+        after: Option<&str>,
+    ) -> Result<formless_protocol::ToolDataPage> {
+        let storage = self.resolve_tool_data_namespace(id, namespace)?;
+        self.tool_data_page(&storage, after, TOOL_DATA_PAGE_SIZE)
+    }
+
     pub fn tool_data_namespaces(&self, id: &str) -> Result<Vec<ToolDataNamespaceInfo>> {
         let tool = self
             .tool_info(id)?
@@ -7676,21 +7712,12 @@ impl Store {
             )
         }));
 
+        let mut preview_remaining = TOOL_DATA_PAGE_SIZE;
         namespaces
             .into_iter()
             .map(|(display, storage, is_shared)| {
-                let mut stmt = self.ps(
-                    "SELECT key,length(CAST(value AS BLOB)),updated_at FROM tool_kv WHERE namespace=?1 ORDER BY key",
-                )?;
-                let entries = stmt
-                    .query_map(params![storage], |row| {
-                        Ok(ToolDataEntryInfo {
-                            key: row.get(0)?,
-                            bytes: row.get::<_, i64>(1)?.max(0) as u64,
-                            updated_at: row.get(2)?,
-                        })
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let page = self.tool_data_page(&storage, None, preview_remaining)?;
+                preview_remaining -= page.entries.len();
                 let (writers, potential_writers) = if is_shared {
                     let mut stmt = self.ps(
                         "SELECT tool_id FROM tool_kv_writers WHERE namespace=?1 ORDER BY tool_id",
@@ -7724,7 +7751,8 @@ impl Store {
                     shared: is_shared,
                     writers,
                     potential_writers,
-                    entries,
+                    entries: page.entries,
+                    has_more: page.has_more,
                 })
             })
             .collect()
@@ -12580,6 +12608,61 @@ mod session_selection_store;
 #[cfg(test)]
 mod tool_data_savepoint_tests {
     use super::*;
+
+    #[test]
+    fn tool_detail_bounds_key_metadata_and_pages_only_authorized_namespaces() {
+        let store = Store::open_in_memory().unwrap();
+        let caps = Capabilities::parse(&["store:shared-fixture".into()]).unwrap();
+        let (tool, _) = store
+            .create_tool_version(
+                "page_fixture",
+                "",
+                r#"{"type":"object"}"#,
+                "{}",
+                "function run(){ return null; }",
+                &caps,
+                64,
+                "user",
+            )
+            .unwrap();
+        let own = format!("tool:{}", tool.id);
+        for ns in [own.as_str(), "shared:shared-fixture"] {
+            store
+                .ex(
+                    "WITH RECURSIVE seq(i) AS (VALUES(0) UNION ALL SELECT i+1 FROM seq WHERE i<249)
+                 INSERT INTO tool_kv(namespace,key,value,updated_at)
+                 SELECT ?1,printf('%03d',i),'0','2026-01-01' FROM seq",
+                    [ns],
+                )
+                .unwrap();
+        }
+        let preview = store.tool_data_namespaces(&tool.id).unwrap();
+        assert_eq!(preview[0].entries.len(), 100);
+        assert!(preview[0].has_more && preview[1].has_more);
+        assert!(preview[1].entries.is_empty());
+        let mut keys = Vec::new();
+        loop {
+            let page = store
+                .list_tool_data_page(
+                    &tool.id,
+                    "store:shared-fixture",
+                    keys.last().map(String::as_str),
+                )
+                .unwrap();
+            assert!(page.entries.len() <= 100);
+            keys.extend(page.entries.into_iter().map(|entry| entry.key));
+            if !page.has_more {
+                break;
+            }
+        }
+        assert_eq!(
+            keys,
+            (0..250).map(|i| format!("{i:03}")).collect::<Vec<_>>()
+        );
+        assert!(store
+            .list_tool_data_page(&tool.id, "store:unrelated", None)
+            .is_err());
+    }
 
     #[test]
     fn draft_tool_data_writes_do_not_require_a_registry_row() {

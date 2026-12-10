@@ -8070,7 +8070,17 @@
           h("code", null, entry.key), " · ", entry.bytes, " bytes · ", relTime(entry.updated_at), " ",
           h("button", { class: "btn ghost small", type: "button", onclick: () => showToolData(t, info.namespace, entry.key, false) }, "Show"),
           h("button", { class: "btn ghost small", type: "button", onclick: () => showToolData(t, info.namespace, entry.key, true) }, "Reveal"),
-          h("button", { class: "btn ghost small danger", type: "button", onclick: () => removeToolData(t, info.namespace, entry.key) }, "Delete")))) : h("p", { class: "muted" }, "Empty"),
+          h("button", { class: "btn ghost small danger", type: "button", onclick: () => removeToolData(t, info.namespace, entry.key) }, "Delete")))) : h("p", { class: "muted" }, info.has_more ? "Keys available" : "Empty"),
+        info.has_more ? h("button", { class: "btn small", type: "button", onclick: async (event) => {
+          const button = event.currentTarget;
+          button.disabled = true;
+          const page = await act({ type: "list_tool_data_page", id: t.id, namespace: info.namespace, after: entries.at(-1)?.key ?? null });
+          button.disabled = false;
+          if (!button.isConnected || !page) return;
+          info.entries = entries.concat(page.entries);
+          info.has_more = page.has_more;
+          panel.replaceWith(renderToolData(t, namespaces));
+        } }, "Load more keys") : null,
         h("div", { class: "detail-actions" },
           h("button", { class: "btn small danger", type: "button", onclick: () => clearToolData(t, info.namespace, info) }, "Clear namespace"),
           h("button", { class: "btn small", type: "button", onclick: () => exportToolData(t, info.namespace) }, "Export data"),

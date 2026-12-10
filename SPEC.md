@@ -2562,10 +2562,13 @@ pattern (§4.4).
       with owner-only permissions on Unix.
     - Tool-data RPCs use the normal tagged request envelope:
       `list_tool_data{id}` returns namespace descriptors
-      `{namespace,shared,writers,potential_writers,entries}`; `writers` are
+      `{namespace,shared,writers,potential_writers,entries,has_more}`; `writers` are
       recorded successful writers and `potential_writers` are Tools whose
       declared store capability matches without a recorded write (possible
       legacy writers; writes are unconfirmed, not an approval status).
+      Tool detail and namespace lists preview at most 100 keys across all namespaces.
+      `list_tool_data_page{id,namespace,after?}` returns `{entries,has_more}`
+      with up to 100 keys in ascending order, starting after the supplied key.
       `show_tool_data{id,namespace,key,reveal}`
       returns `{value,masked,revealed}` and `reveal` defaults to `false` when
       omitted. `remove_tool_data{id,namespace,key}` returns `{removed}`.

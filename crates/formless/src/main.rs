@@ -10038,11 +10038,30 @@ fn tools_data_cmd(paths: &Paths, action: ToolsDataAction) -> Result<()> {
         ToolsDataAction::List {
             namespace, json, ..
         } => {
-            let mut data: Vec<formless_protocol::ToolDataNamespaceInfo> = serde_json::from_value(
-                request_once(paths, Request::ListToolData { id: tool.id })?,
-            )?;
+            let mut data: Vec<formless_protocol::ToolDataNamespaceInfo> =
+                serde_json::from_value(request_once(
+                    paths,
+                    Request::ListToolData {
+                        id: tool.id.clone(),
+                    },
+                )?)?;
             if let Some(namespace) = namespace {
                 data.retain(|item| item.namespace == namespace);
+            }
+            for info in &mut data {
+                while info.has_more {
+                    let page: formless_protocol::ToolDataPage =
+                        serde_json::from_value(request_once(
+                            paths,
+                            Request::ListToolDataPage {
+                                id: tool.id.clone(),
+                                namespace: info.namespace.clone(),
+                                after: info.entries.last().map(|entry| entry.key.clone()),
+                            },
+                        )?)?;
+                    info.entries.extend(page.entries);
+                    info.has_more = page.has_more;
+                }
             }
             if json {
                 println!("{}", serde_json::to_string_pretty(&data)?);
@@ -10145,13 +10164,7 @@ fn tools_data_cmd(paths: &Paths, action: ToolsDataAction) -> Result<()> {
                 }
             }
             if std::io::stdin().is_terminal() {
-                if !force
-                    && !confirm(&format!(
-                        "Clear all {} key(s) in {}? [y/N] ",
-                        info.entries.len(),
-                        info.namespace
-                    ))?
-                {
+                if !force && !confirm(&format!("Clear all keys in {}? [y/N] ", info.namespace))? {
                     bail!("clear cancelled");
                 }
             } else if !force {
