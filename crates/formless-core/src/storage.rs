@@ -9134,7 +9134,7 @@ impl Store {
     /// (success+failure only). Returns (sample, rate).
     pub fn windowed_success(&self, tool_id: &str, window: usize) -> Result<(i64, Option<f64>)> {
         let (sample, succ): (i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(SUM(status='success'),0) FROM (SELECT status FROM invocations WHERE tool_id=?1 AND status IN ('success','failure') ORDER BY rowid DESC LIMIT ?2)",
+            "SELECT COUNT(*), COALESCE(SUM(status='success'),0) FROM (SELECT status FROM invocations WHERE tool_id=?1 AND version=(SELECT current_version FROM tools WHERE id=?1) AND status IN ('success','failure') ORDER BY created_at DESC,rowid DESC LIMIT ?2)",
             params![tool_id, window as i64],
             |r| Ok((r.get(0)?, r.get(1)?)),
         )?;
@@ -9152,9 +9152,9 @@ impl Store {
         let mut stmt = self.ps("SELECT tool_id,COUNT(*),COALESCE(SUM(status='success'),0)
              FROM (
                  SELECT i.tool_id,i.status,
-                        ROW_NUMBER() OVER (PARTITION BY i.tool_id ORDER BY i.rowid DESC) AS position
+                        ROW_NUMBER() OVER (PARTITION BY i.tool_id ORDER BY i.created_at DESC,i.rowid DESC) AS position
                  FROM invocations i JOIN tools t ON t.id=i.tool_id
-                 WHERE i.status IN ('success','failure') AND t.retired=0 AND t.needs_attention=0
+                 WHERE i.version=t.current_version AND i.status IN ('success','failure') AND t.retired=0 AND t.needs_attention=0
              )
              WHERE position<=?1
              GROUP BY tool_id")?;
@@ -9170,8 +9170,32 @@ impl Store {
 
     /// Bounded recent terminal inputs, selected without balancing outcomes.
     pub fn replay_set(&self, tool_id: &str) -> Result<Vec<ReplayItem>> {
+        let version: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT current_version FROM tools WHERE id=?1",
+                [tool_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        match version {
+            Some(version) => self.replay_set_for_version(
+                tool_id,
+                version,
+                crate::config::OptimiserCfg::default().replay_pool_limit,
+            ),
+            None => Ok(Vec::new()),
+        }
+    }
+
+    pub(crate) fn replay_set_for_version(
+        &self,
+        tool_id: &str,
+        version: i64,
+        limit: usize,
+    ) -> Result<Vec<ReplayItem>> {
         Ok(self
-            .replay_pool(tool_id, 200)?
+            .replay_pool(tool_id, version, limit)?
             .0
             .into_iter()
             .map(|group| {
