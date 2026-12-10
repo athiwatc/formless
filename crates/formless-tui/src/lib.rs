@@ -4277,6 +4277,10 @@ impl App {
                                 viewport: Default::default(),
                                 styled: Vec::new(),
                             });
+                            // Only the latest grants page owns the follow-up denials list.
+                            self.pending.retain(|_, pending| {
+                                !matches!(pending, Pending::ApprovalDenials { .. })
+                            });
                             self.request(Pending::ApprovalDenials { family }, Request::ListDenials);
                         }
                         Pending::ApprovalDenials { family } => {
