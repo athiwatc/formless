@@ -31750,6 +31750,25 @@ mod tests {
     }
 
     #[test]
+    fn denial_pager_lists_only_matching_capabilities_and_forget_instructions() {
+        let row = DenialInfo {
+            capability: "fs:read:/fixture".into(),
+            tool_name: "Reader".into(),
+            denied_by: "plain".into(),
+            created_at: "2026-01-01".into(),
+        };
+        assert!(denial_lines(std::slice::from_ref(&row), Some("net"))
+            .contains(&"No matching denials.".into()));
+        let lines = denial_lines(&[row], Some("fs"));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("fs:read:/fixture") && line.contains("Reader")));
+        assert!(lines
+            .iter()
+            .any(|line| line.contains("/approvals forget CAPABILITY")));
+    }
+
+    #[test]
     fn approvals_list_by_family() {
         let grant = |cap: &str, scope| GrantInfo {
             scope_warning: None,
