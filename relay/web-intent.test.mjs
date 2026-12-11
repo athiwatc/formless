@@ -2151,6 +2151,35 @@ test('a capture stays in memory when its local-only marker could not be saved', 
   assert.equal(c.loadDraft('test-room', 'A'), 'local note');
   assert.equal(prefs.get(c.draftStorageKey('test-room', 'A'), null), null);
 });
+test('clearing or sending a memory-only capture preserves the newer draft in another tab', () => {
+  for (const action of ['clear', 'submit']) {
+    const prefs = memoryPrefs(), save = prefs.set;
+    prefs.set = (key, value) => key.startsWith('local-capture:') ? false : save(key, value);
+    const c = setup(['markCaptureText'], { prefs });
+    c.saveDraft('A', 'earlier text');
+    c.markCaptureText('test-room', 'A');
+    c.saveDraft('A', 'local capture');
+    const sibling = setup(['saveDraft'], { prefs });
+    sibling.saveDraft('A', 'newer shared text');
+    c.onStorage({ key: 'formless.draft:test-room:A', newValue: JSON.stringify('newer shared text') });
+    assert.equal(c.loadDraft('test-room', 'A'), 'local capture');
+    assert.equal(c.saveDraft('A', 'local capture plus caption'), false);
+    c.clearSubmittedDraft('test-room', 'A', 'local capture');
+    assert.equal(c.loadDraft('test-room', 'A'), 'local capture plus caption', 'late cleanup preserves the newer local edit');
+    if (action === 'clear') {
+      c.$('input').value = '';
+      c.saveDraft('A', '');
+      assert.equal(c.$('input').value, 'newer shared text');
+    } else {
+      c.clearSubmittedDraft('test-room', 'A', 'local capture plus caption');
+    }
+    assert.equal(c.loadDraft('test-room', 'A'), 'newer shared text');
+    assert.equal(sibling.loadDraft('test-room', 'A'), 'newer shared text');
+    assert.equal(c.hasCaptureText('test-room', 'A'), false);
+    assert.equal(c.saveDraft('A', 'ordinary draft'), true);
+    assert.equal(sibling.loadDraft('test-room', 'A'), 'ordinary draft');
+  }
+});
 test('current forecast hint shows compaction without changing the draft', async () => {
   const c = forecastContext(['forecastStamp', 'scheduleForecast'], { request: async () => ({hint:'~$0.04–0.11 · ~6 steps · will compact', warnings:['N comparable Runs']}) });
   c.$('input').value = 'keep my draft'; c.scheduleForecast(); await c.fire();

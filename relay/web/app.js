@@ -136,7 +136,6 @@
     prefs.remove?.("local-capture:" + key);
   }
   function clearSubmittedDraft(scope, sessionId, snapshot) {
-    clearSharedSlashDraft(scope, sessionId);
     const fallbackKey = sessionCacheKey(scope, sessionId);
     const fallbacks = S.unpersistedDrafts || (S.unpersistedDrafts = new Map());
     const sharedValues = S.unpersistedDraftSharedValues || (S.unpersistedDraftSharedValues = new Map());
@@ -150,6 +149,7 @@
     if (fallbackIsSubmitted) {
       fallbacks.delete(fallbackKey);
       sharedValues.delete(fallbackKey);
+      S.memoryOnlyCaptureKeys?.delete(key);
     }
     const sharedMatchesSnapshot = typeof shared === "string" && normalizeTextareaValue(shared) === snapshot;
     const sharedIsUnchanged = hasSharedBaseline && typeof shared === "string" && Object.is(shared, sharedBaseline);
@@ -162,6 +162,7 @@
       }
     }
     const latest = loadDraft(scope, sessionId);
+    if (!latest || !isSharedSlashDraft(scope, sessionId, latest)) clearSharedSlashDraft(scope, sessionId);
     if (!latest && hasCaptureText(scope, sessionId)) clearCaptureText(key);
     if (scope === S.storageScope) {
       if (latest) S.drafts[sessionId] = latest;
@@ -298,6 +299,18 @@
     S.unpersistedDraftSharedValues = S.unpersistedDraftSharedValues || new Map();
     const fallbackKey = sessionCacheKey(scope, sessionId);
     const hasFallback = S.unpersistedDrafts.has(fallbackKey);
+    if (!value && hasFallback && hasCaptureText(scope, sessionId)) {
+      // Clearing a tab-only capture must not erase a newer draft in another
+      // tab. Apply the same compare-and-clear rule as an outbox submission.
+      const snapshot = normalizeTextareaValue(S.unpersistedDrafts.get(fallbackKey));
+      const latest = clearSubmittedDraft(scope, sessionId, snapshot);
+      if (latest && scope === S.storageScope && S.current === sessionId && !S.editMessageId && !$("input").value) {
+        $("input").value = latest;
+        autosize();
+        note("The local capture was cleared. A newer draft from another tab was restored.");
+      }
+      return !S.unpersistedDrafts.has(fallbackKey);
+    }
     const sharedValue = hasFallback ? null : prefs.get(key, null);
     const saved = value ? !S.memoryOnlyCaptureKeys?.has(key) && prefs.set(key, value)
       : typeof prefs.remove === "function" ? prefs.remove(key) : prefs.set(key, "");
