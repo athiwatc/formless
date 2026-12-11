@@ -4879,8 +4879,9 @@ run_tool = "network_policy"     # a registry Tool, or…
   - TUI: `a` archives or restores the selected Session, and the `v`
     quick filter cycles all → running → archived.
   - Web: the sidebar loads 50 Sessions at a time. Load more Sessions reads
-    the next page. The switcher searches beyond the loaded rows, and a
-    Session link opens by ID even when its row is outside the sidebar page.
+    the next page. The switcher searches beyond the loaded rows, includes
+    ID prefixes, and ranks an exact ID first. A Session link opens by ID
+    even when its row is outside the sidebar page.
     A collapsible archive group shows the loaded archived Sessions.
   - CLI: `formless sessions list [--archived]`, `formless sessions
     archive|unarchive ID` (an id prefix is enough).

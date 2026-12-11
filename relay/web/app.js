@@ -9280,21 +9280,25 @@
     const owner = sessionCatalog();
     const close = () => { clearTimeout(searchTimer); closeDialog(dialog); };
     function draw() {
-      const q = input.value;
+      const q = input.value, prefix = q.trim().toLowerCase();
       const candidates = new Map([...S.sessions, ...found].map(s => [s.id, s]));
       matches = [...candidates.values()].filter((s) => !s.archived).map((s) => {
         // The name counts most, then tags, then the preview.
         const fields = [s.name, (s.tags || []).map((t) => "#" + t).join(" "), s.preview || ""];
         const scores = fields.map((f, k) => { const m = fuzzyMatch(q, f || ""); return m && m[0] - 20 * k; }).filter((x) => x !== null);
-        return { s, score: scores.length ? Math.max(...scores) : null, pos: new Set((fuzzyMatch(q, s.name) || [0, []])[1]) };
+        // The daemon also returns ID prefixes, even if no text field matches.
+        const id = s.id.toLowerCase();
+        const byId = !!prefix && id.startsWith(prefix);
+        if (byId) scores.push(0);
+        return { s, byId, exactId: id === prefix, score: scores.length ? Math.max(...scores) : null, pos: new Set((fuzzyMatch(q, s.name) || [0, []])[1]) };
       }).filter((x) => x.score !== null)
-        .sort((a, b) => q.trim() ? b.score - a.score : String(b.s.updated_at).localeCompare(String(a.s.updated_at)))
+        .sort((a, b) => prefix ? Number(b.exactId) - Number(a.exactId) || b.score - a.score : String(b.s.updated_at).localeCompare(String(a.s.updated_at)))
         .slice(0, 100);
-      sel = Math.min(sel, Math.max(0, matches.length - 1));
+      sel = Math.max(0, Math.min(sel, matches.length - 1));
       list.replaceChildren(...matches.map((x, i) => {
         const name = [...x.s.name].map((ch, n) => x.pos.has(n) ? h("mark", null, ch) : ch);
         const li = h("li", { role: "option", "aria-selected": String(i === sel), class: i === sel ? "sel" : null },
-          h("span", { class: "picker-id" }, name),
+          h("span", { class: "picker-id" }, name, x.byId ? h("span", { class: "muted" }, " · " + x.s.id) : null),
           h("span", { class: "muted" }, relTime(x.s.updated_at) + (x.s.preview ? " · “" + x.s.preview.slice(0, 50) + "”" : "")));
         li.onclick = () => { sel = i; finish(false); };
         return li;
