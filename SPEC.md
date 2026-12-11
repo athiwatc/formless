@@ -4299,8 +4299,11 @@ run_tool = "network_policy"     # a registry Tool, or…
 ```
 
 - **Input:** a hook gets the event as JSON: event, tool, arguments, the
-  Tool's Capabilities, Session and Run. post_tool adds the result
-  (clipped to 4000 characters) and `ok`; run_end has the Run's `status`.
+  Tool's Capabilities, Session and Run. `post_tool` adds the final `result`
+  (clipped to 4000 characters) and the success flag `ok`. When a Tool
+  call returns a pending handle (§6.2), the hook waits for the Invocation
+  to finish and receives its output or error once, even if the caller
+  never collects the handle. `run_end` has the Run's `status`.
   A Tool hook gets it as input, and a command gets it on stdin.
   For Tool calls, the `capabilities` payload and filter use scopes bound to the
   call arguments. A binding failure keeps the declared list for the hook.
