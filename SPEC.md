@@ -6555,11 +6555,23 @@ platform APIs leave the feature inactive and do not retry automatically.
   builds one. On the relay it includes the pairing key, still only in the
   fragment, and the menu says so. Locally the login token is single-use,
   so the link is just `#s=…` and opens in a browser already signed in.
+  **Long transcripts:** the web client mounts a sliding window of 16 messages
+  for Sessions with at least 64 messages. Scroll or use the earlier/later
+  controls to move the window. Keyboard activation focuses the nearest
+  newly visible message, not an empty spacer. When viewport observation is
+  available, message bodies are built near the visible area, across animation frames.
+  Without it, the same window is rendered eagerly. Print and PDF output
+  temporarily render all loaded messages, including unvisited rows, then
+  restore the screen window. Collapsed historical Tool calls and results
+  build their full payload the first time they open.
   The page is an installable app: a web manifest and icons, and a service
   worker (`/sw.js`) with a content-derived build ID and a build-specific shell
   cache. The index pins the app script, stylesheet, transport module, manifest
-  and icons to its content-derived build ID. Installation fetches the full
-  pinned shell, including Mermaid, and caches it only when every response's
+  and icons to its content-derived build ID. Installation fetches the pinned
+  shell, including Mermaid unless the browser reports data saving or a slow
+  connection (slow-2g, 2g, or 3g). On those connections, diagrams show their
+  source and offer **Render diagram**; the renderer is fetched on demand.
+  Installation caches the selected assets only when every response's
   `x-formless-build-id` matches the worker; a failed or mixed-build install is
   rejected and its partial cache is discarded. Current-build shell assets are
   served cache-first with background revalidation, and a response from another
