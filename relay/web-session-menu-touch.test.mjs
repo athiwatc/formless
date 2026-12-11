@@ -32,11 +32,11 @@ function parse(text) {
 const { top, media } = parse(css);
 const rulesFor = (rules, sel) => rules.filter(r => r.selectors.includes(sel));
 const noHover = media.filter(m => /^@media \(hover: ?none\)$/.test(m.query)).flatMap(m => m.rules);
-test('desktop: Session actions stay hidden until hover, focus-within, active or expanded', () => {
+test('desktop: Session actions show for hover, focus, focus restoration, active or expanded rows', () => {
   assert.deepEqual(rulesFor(top, '.session .menu').map(r => r.body), ['visibility: hidden;']);
   const reveal = top.find(r => r.selectors.includes('.session:hover .menu'));
   assert.ok(reveal);
-  assert.deepEqual(reveal.selectors, ['.session:hover .menu', '.session:focus-within .menu', '.session.active .menu', '.session .menu[aria-expanded="true"]']);
+  assert.deepEqual(reveal.selectors, ['.session:hover .menu', '.session:focus-within .menu', '.session .menu[data-restoring-focus]', '.session.active .menu', '.session .menu[aria-expanded="true"]']);
   assert.equal(reveal.body, 'visibility: visible;');
 });
 test('hover:none reveals every Session row menu and still reveals the message menu', () => {
@@ -46,7 +46,7 @@ test('hover:none reveals every Session row menu and still reveals the message me
 test('the touch reveal does not leak outside the hover:none query', () => {
   for (const r of top) for (const s of r.selectors)
     if (/^\.session\b.*\.menu\b/.test(s) && /visibility: visible/.test(r.body))
-      assert.ok(/:hover|:focus-within|\.active|\[aria-expanded/.test(s), 'unconditional reveal: ' + s);
+      assert.ok(s === '.session .menu[data-restoring-focus]' || /:hover|:focus-within|\.active|\[aria-expanded/.test(s), 'unconditional reveal: ' + s);
   for (const m of media) if (!/hover: ?none/.test(m.query))
     assert.equal(rulesFor(m.rules, '.session .menu').length, 0, 'session menu rule in ' + m.query);
 });
