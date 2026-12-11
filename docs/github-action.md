@@ -1,9 +1,10 @@
 # Run Formless in GitHub Actions
 
-Use [the composite action](../.github/actions/run/action.yml) in a checked-out
-repository on a **GitHub-hosted Ubuntu 24.04 x64** runner. It needs Python 3.11+
-and curl. Pin the action to a reviewed commit, not a moving branch. The action
-and the CLI have **separate pins**: the default CLI is the published
+Use [the composite action](https://github.com/athiwatc/formless/blob/b470c27829f380dad587b5ada8d515abaf140a8f/.github/actions/run/action.yml)
+in a checked-out repository on a **GitHub-hosted Ubuntu 24.04 x64** runner.
+It needs Python 3.11+ and curl. Pin the action to a reviewed commit, not a
+moving branch. The action and the CLI have **separate pins**: the default CLI
+is the published
 [Linux x64 preview](https://github.com/athiwatc/formless/releases/tag/main-f8fe5069c4921708ed7b360eca70ebf67321a0e1)
 with a hardcoded SHA-256. To switch releases, set both `version` (the tag)
 and `sha256` (the independently verified hex digest of its
