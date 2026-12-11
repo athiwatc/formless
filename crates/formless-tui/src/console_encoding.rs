@@ -222,9 +222,11 @@ mod tests {
                 assert_ne!(SetConsoleCP(page), 0);
                 assert_ne!(SetConsoleOutputCP(page), 0);
             }
+            // SAFETY: STD_OUTPUT_HANDLE selects a borrowed process handle; the fixture never closes it.
             let output_handle = unsafe { GetStdHandle(STD_OUTPUT_HANDLE) };
             let mut original_mode = 0;
             assert_ne!(
+                // SAFETY: The handle is borrowed from the attached console and the mode output is writable.
                 unsafe { GetConsoleMode(output_handle, &mut original_mode) },
                 0,
                 "stdout must be a native console handle"
@@ -233,9 +235,11 @@ mod tests {
             let nested = ConsoleEncoding::enable();
             // SAFETY: query the attached console without changing it.
             assert_eq!(unsafe { GetConsoleCP() }, 65001);
+            // SAFETY: The fixture keeps the console attached for this parameterless code-page query.
             assert_eq!(unsafe { GetConsoleOutputCP() }, 65001);
             let mut enabled_mode = 0;
             assert_ne!(
+                // SAFETY: The handle is borrowed from the attached console and the mode output is writable.
                 unsafe { GetConsoleMode(output_handle, &mut enabled_mode) },
                 0
             );
@@ -264,6 +268,7 @@ mod tests {
             terminal.draw(|frame| crate::draw(frame, &mut app)).unwrap();
             drop(terminal);
             drop(nested);
+            // SAFETY: The fixture keeps the console attached for this parameterless code-page query.
             assert_eq!(unsafe { GetConsoleOutputCP() }, 65001);
             if page == 437 {
                 drop(guard);
@@ -271,10 +276,13 @@ mod tests {
                 restore_before_exit();
                 drop(guard);
             }
+            // SAFETY: The fixture keeps the console attached for this parameterless code-page query.
             assert_eq!(unsafe { GetConsoleCP() }, page);
+            // SAFETY: The fixture keeps the console attached for this parameterless code-page query.
             assert_eq!(unsafe { GetConsoleOutputCP() }, page);
             let mut restored_mode = 0;
             assert_ne!(
+                // SAFETY: The handle is borrowed from the attached console and the mode output is writable.
                 unsafe { GetConsoleMode(output_handle, &mut restored_mode) },
                 0
             );

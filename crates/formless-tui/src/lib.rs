@@ -1,3 +1,18 @@
+//! # Unsafe code inventory
+//!
+//! - `console_encoding` borrows Windows console handles to enable and restore
+//!   UTF-8 and terminal modes. Its smoke test also attaches or allocates a console
+//!   and queries the code pages and mode before and after the guard drops.
+//! - `external_editor` checks Unix file ownership and saves, installs and
+//!   restores signal handlers. Its Unix subprocess tests limit core dumps,
+//!   raise signals, and inspect signal masks and handlers.
+//! - On Windows, `external_editor` registers a console callback, creates private
+//!   files and directories, and reads or sets owner and DACL information on
+//!   open handles. Its tests alter a fixture DACL, query and convert descriptors,
+//!   and read bounded UTF-16 strings before releasing their native allocations.
+//! - `theme::query_background` checks terminal descriptors, polls stdin and
+//!   reads the terminal's background-color response into a fixed-size buffer.
+
 mod branch_summary;
 pub mod client;
 mod clipboard_write;
