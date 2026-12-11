@@ -645,6 +645,106 @@ fn tool_definitions_exclude_tools_without_a_current_version() {
 }
 
 #[test]
+fn current_tools_skip_tools_with_a_missing_current_version() {
+    let db = temp_db("current-tools-missing-version");
+    let store = Store::open(&db).unwrap();
+    let caps = formless_runtime::Capabilities::parse(&[]).unwrap();
+    let (valid, _) = store
+        .create_tool_version(
+            "valid_current_tools_fixture",
+            "valid current Tools fixture",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){}",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    let (dangling, _) = store
+        .create_tool_version(
+            "dangling_current_tools_fixture",
+            "dangling current Tools fixture",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){}",
+            &caps,
+            64,
+            "test",
+        )
+        .unwrap();
+    drop(store);
+
+    let connection = Connection::open(&db).unwrap();
+    connection
+        .execute(
+            "UPDATE tools SET current_version=0 WHERE id=?1",
+            params![&dangling.id],
+        )
+        .unwrap();
+    drop(connection);
+
+    let store = Store::open(&db).unwrap();
+    assert!(store.get_tool_current(&dangling.id).unwrap().is_none());
+    assert!(store.set_approval(&dangling.id, &caps, 64).is_err());
+    let current = store.current_tools().unwrap();
+    assert!(current.iter().any(|(tool, _)| tool.id == valid.id));
+    assert!(!current.iter().any(|(tool, _)| tool.id == dangling.id));
+    drop(store);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn failed_tool_commit_rolls_back_and_releases_the_writer() {
+    let db = temp_db("tool-commit-rollback");
+    let store = Store::open(&db).unwrap();
+    let second_writer = Connection::open(&db).unwrap();
+    second_writer
+        .execute_batch(
+            "PRAGMA busy_timeout=0;
+             CREATE TABLE tool_commit_parent(id INTEGER PRIMARY KEY);
+             CREATE TABLE tool_commit_child(
+                 parent_id INTEGER REFERENCES tool_commit_parent(id) DEFERRABLE INITIALLY DEFERRED
+             );
+             CREATE TRIGGER fail_tool_commit AFTER INSERT ON tool_versions
+             BEGIN INSERT INTO tool_commit_child VALUES(1); END;",
+        )
+        .unwrap();
+
+    let name = "tool_commit_rollback_fixture";
+    let error = store
+        .create_tool_version(
+            name,
+            "commit error fixture",
+            r#"{"type":"object"}"#,
+            "{}",
+            "function run(){}",
+            &formless_runtime::Capabilities::default(),
+            64,
+            "test",
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("FOREIGN KEY constraint failed"));
+
+    // Check both properties while the original writer connection is still open.
+    let leftover = store
+        .list_tools(false)
+        .unwrap()
+        .iter()
+        .any(|tool| tool.name == name);
+    let second_write = second_writer.execute_batch("BEGIN IMMEDIATE; COMMIT;");
+
+    drop(second_writer);
+    drop(store);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+
+    assert!(
+        !leftover && second_write.is_ok(),
+        "failed COMMIT left a partial Tool: {leftover}; second writer: {second_write:?}"
+    );
+}
+
+#[test]
 fn windowed_successes_ignores_retired_and_attention_tools() {
     let db = temp_db("windowed-eligible-tools");
     let store = Store::open(&db).unwrap();

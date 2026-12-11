@@ -74,7 +74,7 @@ fn recent_pool_is_bounded_and_not_balanced_by_outcome() {
     for index in 30..60 {
         record(&st, &tool, &json!({"i":index}).to_string(), true);
     }
-    let (pool, source_count, _) = st.replay_pool(&tool, 10).unwrap();
+    let (pool, source_count, _) = st.replay_pool(&tool, 1, 10).unwrap();
     assert_eq!(pool.len(), 10);
     assert_eq!(
         source_count, 40,
@@ -115,7 +115,7 @@ fn duplicate_heavy_history_reaches_older_distinct_inputs_without_bias() {
     assert_eq!(snapshot.excluded_count, 0);
     assert_eq!(snapshot.holdout.len(), 51);
     assert_eq!(snapshot.generation.len(), 52);
-    let (pool, count, _) = st.replay_pool(&tool, 40).unwrap();
+    let (pool, count, _) = st.replay_pool(&tool, 1, 40).unwrap();
     assert_eq!(count, 1037);
     assert_eq!(pool.len(), 40);
     assert_eq!(pool[3].item.input, r#"{"older":99.0}"#);
@@ -131,12 +131,12 @@ fn duplicate_heavy_scan_stays_bounded_and_uses_the_recency_index() {
         .conn
         .query_row(
             &format!("EXPLAIN QUERY PLAN {REPLAY_POOL_SQL}"),
-            params![tool, MAX_INPUT as i64, MAX_SCAN_ROWS as i64],
+            params![tool, MAX_INPUT as i64, MAX_SCAN_ROWS as i64, 1],
             |row| row.get::<_, String>(3),
         )
         .unwrap();
     assert!(
-        plan.contains("idx_inv_replay_recent") && !plan.contains("SCAN"),
+        plan.contains("idx_inv_tool ") && !plan.contains("SCAN"),
         "{plan}"
     );
     assert_eq!(
@@ -144,7 +144,7 @@ fn duplicate_heavy_scan_stays_bounded_and_uses_the_recency_index() {
             .prepare(&format!("EXPLAIN QUERY PLAN {REPLAY_POOL_SQL}"))
             .unwrap()
             .query_map(
-                params![tool, MAX_INPUT as i64, MAX_SCAN_ROWS as i64],
+                params![tool, MAX_INPUT as i64, MAX_SCAN_ROWS as i64, 1],
                 |row| { row.get::<_, String>(3) }
             )
             .unwrap()
@@ -157,19 +157,19 @@ fn duplicate_heavy_scan_stays_bounded_and_uses_the_recency_index() {
         st.ex(
             "WITH RECURSIVE seq(n) AS (SELECT 1 UNION ALL SELECT n+1 FROM seq WHERE n<?1)
              INSERT INTO invocations(id,tool_id,version,status,input,created_at)
-             SELECT ?2 || n, ?3, 1, 'success', ?4, '' FROM seq",
-            params![count as i64, label, tool, input],
+             SELECT ?2 || n, ?3, 1, 'success', ?4, ?5 FROM seq",
+            params![count as i64, label, tool, input, now()],
         )
         .unwrap();
     };
     fill("0", MAX_SCAN_ROWS + 1, "repeat-");
-    let (pool, count, excluded) = st.replay_pool(&tool, 2).unwrap();
+    let (pool, count, excluded) = st.replay_pool(&tool, 1, 2).unwrap();
     assert_eq!((pool.len(), count, excluded), (1, MAX_SCAN_ROWS, 0));
 
     let large = format!("\"{}\"", "a".repeat(MAX_INPUT - 2));
     let additional = MAX_EXTENSION_BYTES / large.len();
     fill(&large, additional + 9, "large-");
-    let (pool, count, excluded) = st.replay_pool(&tool, 2).unwrap();
+    let (pool, count, excluded) = st.replay_pool(&tool, 1, 2).unwrap();
     assert_eq!((pool.len(), count, excluded), (1, additional + 8, 0));
 }
 
@@ -438,7 +438,7 @@ fn mixed_outcome_duplicates_preserve_any_known_success_regression_guard() {
         [&tool],
     )
     .unwrap();
-    let (groups, source_count, excluded) = st.replay_pool(&tool, 10).unwrap();
+    let (groups, source_count, excluded) = st.replay_pool(&tool, 1, 10).unwrap();
     assert_eq!(source_count, 2);
     assert_eq!(excluded, 0);
     assert_eq!(groups.len(), 1, "equivalent inputs count once");
