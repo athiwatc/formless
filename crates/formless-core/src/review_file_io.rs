@@ -1880,7 +1880,7 @@ mod metadata_tests {
 #[path = "review_file_windows.rs"]
 mod windows;
 #[cfg(windows)]
-pub(crate) use windows::WindowsDirectoryProof;
+pub(crate) use windows::{object_security_digest, WindowsDirectoryProof};
 
 #[cfg(all(test, unix))]
 mod snapshot_tests {

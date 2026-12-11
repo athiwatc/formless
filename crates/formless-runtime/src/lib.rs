@@ -333,6 +333,7 @@ pub struct ExecOutcome {
     pub logs: Vec<String>,
     pub exercised_capabilities: Vec<String>,
     pub capability_evidence_complete: bool,
+    pub after_stub: bool,
 }
 
 #[derive(Debug, Clone, serde::Deserialize)]
@@ -3957,6 +3958,7 @@ pub fn execute(req: &ExecRequest, ops: Arc<dyn HostOps>) -> Result<ExecOutcome, 
         logs,
         exercised_capabilities,
         capability_evidence_complete,
+        after_stub: state.stubbed.load(Ordering::SeqCst),
     })
 }
 

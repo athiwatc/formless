@@ -66,6 +66,13 @@ mod tests {
         std::fs::write(global.join("workflow.md"), "Global $ARGUMENTS").unwrap();
         std::fs::write(global.join("help.md"), "---\ndescription: not closed").unwrap();
         std::fs::write(global.join("exit.md"), "---\ndescription: not closed").unwrap();
+        for builtin in ["retry", "limit", "good", "bad", "unrate", "queue"] {
+            std::fs::write(
+                global.join(format!("{builtin}.md")),
+                format!("shadowed {builtin} $ARGUMENTS"),
+            )
+            .unwrap();
+        }
         let mut session: SessionInfo = serde_json::from_value(
             serde_json::json!({"id":"s", "name":"Plain", "created_at":"", "updated_at":""}),
         )
@@ -85,6 +92,17 @@ mod tests {
             assert_eq!(expand(&snapshot, "/literal").unwrap(), Some("/quit".into()));
             for builtin in ["/help", "/exit", "/quit", "/switch 1"] {
                 assert_eq!(expand(&snapshot, builtin).unwrap(), None);
+            }
+            for builtin in [
+                "/retry",
+                "/retry --model fixture",
+                "/limit 3",
+                "/good",
+                "/bad",
+                "/unrate",
+                "/queue",
+            ] {
+                assert_eq!(expand(&snapshot, builtin).unwrap(), None, "{builtin}");
             }
             assert_eq!(expand(&snapshot, "//workflow literal").unwrap(), None);
             assert_eq!(expand(&snapshot, "/notpresent").unwrap(), None);
