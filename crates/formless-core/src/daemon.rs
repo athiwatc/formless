@@ -26742,9 +26742,9 @@ mod ollama_pull_tests {
         settings.aliases.insert("A".into(), "B".into());
         settings.aliases.insert("b".into(), "C".into());
         let resolved = resolve_ollama_model_alias(&settings, "A").unwrap();
-        assert_eq!(resolved, "B");
+        assert_eq!(resolved, "C");
         assert_eq!(
-            resolve_ollama_model_alias(&settings, "A").unwrap(),
+            resolve_ollama_model_alias(&settings, &resolved).unwrap(),
             resolved
         );
     }

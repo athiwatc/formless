@@ -504,8 +504,7 @@ without redesign.
   `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` apply as usual. `formless
   doctor` and `Status.proxy` show which.
 - **Ollama.** `/pull MODEL [--provider NAME]` rejects cyclic aliases before
-  starting a job and resolves one alias level, matching chat's existing
-  `ProviderCfg::resolve_alias` semantics. It verifies `/api/version` or
+  starting a job and follows the alias chain to its final model, as chat does. It verifies `/api/version` or
   `/api/tags`, and streams `ModelPullProgress` with a pull ID, resolved model,
   optional `requested_model` (the original alias for repeatable resume
   guidance), provider, state, byte counts, expected size when `/api/tags`
