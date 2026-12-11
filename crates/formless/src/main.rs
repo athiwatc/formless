@@ -52,9 +52,11 @@ use formless_core::provider::probe_blocking;
 use formless_core::{Config, Paths};
 use formless_protocol::{
     ApprovalScope, Event, Question, QuestionAnswer, Request, SendMode, ServerMessage, SessionInfo,
+    SessionListPage,
 };
 use formless_tui::local_timestamp;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::io::Write;
 use std::sync::Arc;
 use table::{c, t, Table, Tone};
@@ -7228,6 +7230,46 @@ enum SessionsAction {
     },
 }
 
+fn list_all_sessions(daemon: &impl Fn(Request) -> Result<Value>) -> Result<Vec<SessionInfo>> {
+    let mut sessions = Vec::new();
+    let mut cursor = None;
+    let mut seen_cursors = HashSet::new();
+    loop {
+        let response = match daemon(Request::ListSessionsPage {
+            limit: None,
+            cursor: cursor.clone(),
+            query: None,
+            archived: None,
+        }) {
+            Ok(response) => response,
+            Err(error)
+                if sessions.is_empty()
+                    && cursor.is_none()
+                    && formless_tui::client::has_code(
+                        &error,
+                        formless_protocol::codes::UNSUPPORTED,
+                        "unsupported:",
+                    ) =>
+            {
+                return serde_json::from_value(daemon(Request::ListSessions)?)
+                    .context("invalid legacy Session list response");
+            }
+            Err(error) => return Err(error),
+        };
+        let page: SessionListPage =
+            serde_json::from_value(response).context("invalid paginated Session list response")?;
+        sessions.extend(page.sessions);
+        let Some(next_cursor) = page.next_cursor else {
+            break;
+        };
+        if !seen_cursors.insert(next_cursor.clone()) {
+            bail!("Session list returned a repeated pagination cursor");
+        }
+        cursor = Some(next_cursor);
+    }
+    Ok(sessions)
+}
+
 fn sessions_cmd(paths: Paths, action: SessionsAction) -> Result<()> {
     if let SessionsAction::Export { format, output, .. } = &action {
         session_export_format(*format, output.as_deref())?;
@@ -7304,7 +7346,7 @@ fn sessions_cmd(paths: Paths, action: SessionsAction) -> Result<()> {
             tag,
             json,
         } => {
-            let list: Vec<SessionInfo> = serde_json::from_value(daemon(Request::ListSessions)?)?;
+            let list = list_all_sessions(&daemon)?;
             let normalized_tag = tag.as_ref().map(|tag| tag.to_lowercase());
             let shown: Vec<&SessionInfo> = list
                 .iter()

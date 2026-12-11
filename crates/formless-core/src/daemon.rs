@@ -19,6 +19,10 @@ use crate::tools as toolreg;
 use crate::Paths;
 use correction_loop::{CorrectionBatch, CorrectionClass, CorrectionStreak};
 
+#[cfg(test)]
+#[path = "session_list_tests.rs"]
+mod session_list_tests;
+
 #[path = "topic_orchestrator.rs"]
 mod topic_orchestrator;
 
@@ -2858,7 +2862,7 @@ impl Daemon {
                 "features": formless_protocol::FEATURES,
             })),
             Request::Status => {
-                let sessions = self.with_reader(|s| Ok(s.list_sessions()?.len()))?;
+                let sessions = self.with_reader(|s| s.session_count())?;
                 let auth = self.config().map(|cfg| {
                     let status = crate::auth::auth_status(&self.paths, &cfg.provider);
                     json!({
@@ -3217,6 +3221,14 @@ impl Daemon {
             Request::ListSessions => Ok(serde_json::to_value(
                 self.with_reader(|s| s.list_sessions())?,
             )?),
+            Request::ListSessionsPage {
+                limit,
+                cursor,
+                query,
+                archived,
+            } => Ok(serde_json::to_value(self.with_reader(|store| {
+                store.list_sessions_page(limit, cursor.as_deref(), query.as_deref(), archived)
+            })?)?),
             Request::CreateSession { name } => {
                 let s = self.with_store(|st| st.create_session(name))?;
                 Ok(serde_json::to_value(s)?)

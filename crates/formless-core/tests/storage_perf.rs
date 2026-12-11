@@ -155,6 +155,172 @@ fn v39_ships_the_missing_indexes() {
 }
 
 #[test]
+fn session_list_pages_bound_10k_fixture_and_use_the_order_index() {
+    let db = temp_db("session-list-page");
+    let store = Store::open(&db).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "WITH RECURSIVE seq(n) AS (
+             SELECT 1 UNION ALL SELECT n + 1 FROM seq WHERE n < 10000
+         )
+         INSERT INTO sessions(id, name, created_at, updated_at)
+         SELECT 'session-' || n, 'fixture', '2026-01-01', '2026-01-01' FROM seq;
+         UPDATE sessions SET deleted_at='2026-01-02'
+         WHERE id LIKE 'session-%' AND CAST(substr(id, 9) AS INTEGER) <= 25;
+         UPDATE sessions SET archived=1
+         WHERE id LIKE 'session-%' AND CAST(substr(id, 9) AS INTEGER) BETWEEN 26 AND 50;",
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let first = store
+        .list_sessions_page(Some(200), None, None, None)
+        .unwrap();
+    let elapsed = started.elapsed();
+    let bytes = serde_json::to_vec(&first).unwrap().len();
+    assert_eq!(first.total, 9_975);
+    assert_eq!(first.sessions.len(), 200);
+    assert!(first.next_cursor.is_some());
+    assert!(bytes < 1024 * 1024, "page serialized to {bytes} bytes");
+    assert!(elapsed < Duration::from_millis(50), "page took {elapsed:?}");
+
+    let second = store
+        .list_sessions_page(Some(200), first.next_cursor.as_deref(), None, None)
+        .unwrap();
+    assert_eq!(second.sessions.len(), 200);
+    assert_ne!(
+        first.sessions.last().unwrap().id,
+        second.sessions.first().unwrap().id
+    );
+
+    let unarchived = store
+        .list_sessions_page(None, None, Some("FIXTURE"), Some(false))
+        .unwrap();
+    assert_eq!(unarchived.total, 9_950);
+    assert_eq!(unarchived.sessions.len(), 200);
+    let archived = store
+        .list_sessions_page(None, None, None, Some(true))
+        .unwrap();
+    assert_eq!(archived.total, 25);
+    let no_match = store
+        .list_sessions_page(None, None, Some("not present"), None)
+        .unwrap();
+    assert_eq!(no_match.total, 0);
+    assert!(no_match.sessions.is_empty());
+
+    let mut plan = conn
+        .prepare(
+            "EXPLAIN QUERY PLAN SELECT s.* FROM sessions s WHERE s.deleted_at IS NULL
+             ORDER BY s.archived, s.pinned DESC, s.updated_at DESC, s.id LIMIT 201",
+        )
+        .unwrap();
+    let details = plan
+        .query_map([], |row| row.get::<_, String>(3))
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    let details = details.join("\n");
+    assert!(details.contains("idx_sessions_catalog_order"), "{details}");
+    assert!(!details.contains("USE TEMP B-TREE"), "{details}");
+    println!("10k sessions: first page {elapsed:?}, {bytes} bytes; plan: {details}");
+
+    drop(plan);
+    assert_eq!(store.session_count().unwrap(), 9_975);
+    assert_eq!(
+        store.session_count().unwrap() as usize,
+        store.list_sessions().unwrap().len()
+    );
+    drop(conn);
+    drop(store);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn session_pages_order_equal_keys_by_id_and_reject_bad_cursors() {
+    let db = temp_db("session-page-ties");
+    let store = Store::open(&db).unwrap();
+    let conn = Connection::open(&db).unwrap();
+    conn.execute_batch(
+        "INSERT INTO sessions(id, name, created_at, updated_at) VALUES
+         ('tie-e', 'e', 'same', 'same'),
+         ('tie-c', 'c', 'same', 'same'),
+         ('tie-a', 'a', 'same', 'same'),
+         ('tie-d', 'd', 'same', 'same'),
+         ('tie-b', 'b', 'same', 'same');",
+    )
+    .unwrap();
+    drop(conn);
+
+    let mut cursor = None;
+    let mut ids = Vec::new();
+    loop {
+        let page = store
+            .list_sessions_page(Some(1), cursor.as_deref(), None, None)
+            .unwrap();
+        assert_eq!(page.total, 5);
+        ids.extend(page.sessions.into_iter().map(|session| session.id));
+        let Some(next) = page.next_cursor else {
+            break;
+        };
+        cursor = Some(next);
+    }
+    assert_eq!(ids, ["tie-a", "tie-b", "tie-c", "tie-d", "tie-e"]);
+    assert!(store
+        .list_sessions_page(Some(1), Some("sessions:v1:not-base64"), None, None)
+        .is_err());
+
+    drop(store);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn v85_catalog_index_migrates_without_changing_session_rows() {
+    let db = temp_db("session-catalog-v85");
+    let store = Store::open(&db).unwrap();
+    let first = store.create_session(Some("first".into())).unwrap().id;
+    let second = store.create_session(Some("second".into())).unwrap().id;
+    drop(store);
+
+    let raw = Connection::open(&db).unwrap();
+    raw.execute_batch("DROP INDEX idx_sessions_catalog_order; PRAGMA user_version=84;")
+        .unwrap();
+    let mut before = raw
+        .prepare("SELECT id, name FROM sessions ORDER BY id")
+        .unwrap()
+        .query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    before.sort_by(|a, b| a.0.cmp(&b.0));
+    drop(raw);
+
+    let migrated = Store::open(&db).unwrap();
+    let mut after = migrated
+        .list_sessions()
+        .unwrap()
+        .into_iter()
+        .map(|session| (session.id, session.name))
+        .collect::<Vec<_>>();
+    after.sort_by(|a, b| a.0.cmp(&b.0));
+    assert_eq!(after, before);
+    assert!(after.iter().any(|(id, _)| id == &first));
+    assert!(after.iter().any(|(id, _)| id == &second));
+    let index_count: i64 = Connection::open(&db)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name='idx_sessions_catalog_order'",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(index_count, 1);
+    drop(migrated);
+    std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn opening_a_v67_database_adds_query_indexes_once_without_changing_checkpoint_rows() {
     let db = temp_db("checkpoint-usage-indexes");
     let store = Store::open(&db).unwrap();
