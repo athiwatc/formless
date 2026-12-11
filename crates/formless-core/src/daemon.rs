@@ -1644,6 +1644,8 @@ pub struct Daemon {
     forecast_consents: StdMutex<HashMap<String, ForecastConsent>>,
     run_admissions: StdMutex<HashMap<String, Arc<RunAdmission>>>,
     pipeline_policies: Arc<StdMutex<crate::pipeline_policy::Registry>>,
+    /// Each outstanding registry post-hook call holds one additional reference.
+    registry_post_hooks: Arc<()>,
     pipeline_keys: StdMutex<HashMap<SendKey, pipeline_daemon::CachedPipeline>>,
     input_taint: crate::approval_preview::TaintIndex,
     #[cfg(test)]
@@ -1945,6 +1947,7 @@ impl Daemon {
             forecast_consents: StdMutex::new(Default::default()),
             run_admissions: StdMutex::new(Default::default()),
             pipeline_policies: Arc::new(StdMutex::new(Default::default())),
+            registry_post_hooks: Arc::new(()),
             pipeline_keys: StdMutex::new(Default::default()),
             input_taint: Arc::new(StdMutex::new(Default::default())),
             #[cfg(test)]
@@ -10740,6 +10743,17 @@ impl Daemon {
                 depth: 0,
             });
         }
+        let has_post_hook = cfg.hooks.iter().any(|hook| {
+            hook.event == "post_tool" && crate::hooks::matches(hook, &tc.name, &hook_caps)
+        });
+        // Acquire both leases before the worker can publish completion and
+        // release its own pipeline policy, including at the soft deadline.
+        let hook_lifetime = (!bootstrap && has_post_hook).then(|| {
+            (
+                self.pipeline_policies.locked().lookup(run_id),
+                self.registry_post_hooks.clone(),
+            )
+        });
         let mut pending = None;
         let text = match tc.name.as_str() {
             crate::main_topic_suggestions::READ_TOPIC_CONTEXT
@@ -11163,28 +11177,33 @@ impl Daemon {
                 elapsed_ms,
             });
         }
-        if !cancel.is_cancelled() && cfg.hooks.iter().any(|h| h.event == "post_tool") {
+        if !cancel.is_cancelled() && has_post_hook {
             if let Some(entry) = pending {
                 let daemon = self.clone();
                 let cfg = cfg.clone();
                 let cancel = cancel.clone();
-                tokio::spawn(async move {
-                    if let Some((ok, result)) = daemon.wait_pending(&entry, None, &cancel).await {
-                        daemon
-                            .run_tool_hooks(
-                                "post_tool",
-                                &entry.session_id,
-                                &entry.run_id,
-                                &entry.tool_name,
-                                &args,
-                                &hook_caps,
-                                Some((ok, &result)),
-                                &cfg,
-                                &cancel,
-                            )
-                            .await;
-                    }
-                });
+                tokio::spawn(crate::routing_task_observation::scope(
+                    entry.routing_task.clone(),
+                    async move {
+                        let _lifetime = hook_lifetime;
+                        if let Some((ok, result)) = daemon.wait_pending(&entry, None, &cancel).await
+                        {
+                            daemon
+                                .run_tool_hooks(
+                                    "post_tool",
+                                    &entry.session_id,
+                                    &entry.run_id,
+                                    &entry.tool_name,
+                                    &args,
+                                    &hook_caps,
+                                    Some((ok, &result)),
+                                    &cfg,
+                                    &cancel,
+                                )
+                                .await;
+                        }
+                    },
+                ));
             } else {
                 self.run_tool_hooks(
                     "post_tool",
@@ -19300,16 +19319,18 @@ impl Daemon {
         }
     }
 
+    fn pending_work_in_flight(&self) -> bool {
+        self.pending
+            .locked()
+            .values()
+            .any(|entry| entry.result.locked().is_none())
+            || Arc::strong_count(&self.registry_post_hooks) > 1
+    }
+
     /// Would shutting down now interrupt anything? A Run, a held Tool
     /// call, or an attached client (which would see the connection drop).
     fn nothing_in_flight(&self) -> bool {
-        let held = self
-            .pending
-            .lock()
-            .unwrap()
-            .values()
-            .any(|e| e.result.locked().is_none());
-        !held
+        !self.pending_work_in_flight()
             && !self.backup_retry_pending.load(Ordering::SeqCst)
             && self.runs.locked().is_empty()
             && !self.topic_work_in_flight()
@@ -19375,12 +19396,6 @@ impl Daemon {
             if grace == u64::MAX {
                 continue; // idle-close disabled (used by explicit foreground serve in tests)
             }
-            let pending_running = self
-                .pending
-                .lock()
-                .unwrap()
-                .values()
-                .any(|e| e.result.locked().is_none());
             let jobs_waiting = self.config().is_ok_and(|c| c.daemon.keep_alive_for_jobs)
                 && self.with_store(|st| st.has_active_jobs()).unwrap_or(false);
             // `daemon serve --stay` (the login service) never idles out.
@@ -19389,7 +19404,7 @@ impl Daemon {
                 self.forecast_admission.try_lock(),
                 Err(std::sync::TryLockError::WouldBlock)
             );
-            let busy = pending_running
+            let busy = self.pending_work_in_flight()
                 || stay
                 || jobs_waiting
                 || maintenance_in_flight
