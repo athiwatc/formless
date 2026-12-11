@@ -165,7 +165,7 @@ h3 { font-size: 0.9375rem; margin: 1.375rem 0 0.5rem; }
 .session .name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .session .when { font-size: 0.75rem; color: var(--muted); white-space: nowrap; }
 .session .menu { visibility: hidden; }
-.session:hover .menu, .session:focus-within .menu, .session.active .menu, .session .menu[aria-expanded="true"] { visibility: visible; }
+.session:hover .menu, .session:focus-within .menu, .session .menu[data-restoring-focus], .session.active .menu, .session .menu[aria-expanded="true"] { visibility: visible; }
 /* No hover on touch screens: every row shows its Session actions (#1735) */
 @media (hover: none) { .session .menu { visibility: visible; } }
 .session .running { width: 0.5rem; height: 0.5rem; border-radius: 50%; background: var(--warn); animation: pulse 1.2s infinite; }

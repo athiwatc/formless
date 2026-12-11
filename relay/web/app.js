@@ -1813,6 +1813,20 @@
       else if (rect.bottom < bottom) container.scrollTop += rect.bottom - bottom;
     }
   }
+  function focusSessionControl(control) {
+    // A rebuilt inactive menu is hidden until its row has focus. Expose it
+    // for the focus call itself; :focus-within keeps it visible afterwards.
+    const menu = control.classList.contains("menu");
+    if (menu) control.setAttribute("data-restoring-focus", "");
+    try {
+      if (focusVisible(control)) control.focus({ preventScroll: true });
+    } finally {
+      if (menu) control.removeAttribute("data-restoring-focus");
+    }
+    if (document.activeElement !== control) return false;
+    revealSessionControl(control);
+    return true;
+  }
   function revealSessionControl(control) {
     const list = $("sessions");
     if (list.contains(control) && focusVisible(control)) revealViewportControl(control, list, safeViewportBounds());
@@ -2473,9 +2487,7 @@
     } else if (menuSession) closePopover();
     if (replacementFocus) {
       const control = replacementFocus.querySelector("." + focusedControl);
-      if (focusedControl === "menu" && !focusVisible(control)) replacementFocus.querySelector(".session-open").focus({ preventScroll: true });
-      control.focus({ preventScroll: true });
-      revealSessionControl(document.activeElement);
+      focusSessionControl(control);
     }
   }
 
@@ -7336,16 +7348,10 @@
     const sessionRow = el?.closest("#sessions [data-session-id]");
     const sessionControl = sessionRow && ["mark", "session-open", "menu"].find((name) => el.classList.contains(name));
     const allowed = !top || dialogAllows(top, el);
-    if (allowed && sessionControl === "menu" && !focusVisible(el)) {
-      const sessionOpen = sessionRow.querySelector(".session-open");
-      if (focusVisible(sessionOpen)) sessionOpen.focus({ preventScroll: true });
-    }
-    if (allowed && focusVisible(el)) {
+    if (allowed && sessionControl && focusSessionControl(el)) return;
+    if (allowed && !sessionControl && focusVisible(el)) {
       el.focus({ preventScroll: true });
-      if (document.activeElement === el) {
-        if (sessionControl) revealSessionControl(el);
-        return;
-      }
+      if (document.activeElement === el) return;
     }
     if (top) return focusDialog(top);
     // A re-render or view change can remove/hide the original control.
