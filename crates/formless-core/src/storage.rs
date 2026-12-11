@@ -13,6 +13,10 @@ use std::path::{Path, PathBuf};
 use unicode_normalization::UnicodeNormalization;
 
 #[cfg(test)]
+#[path = "statement_counts.rs"]
+pub(crate) mod statement_counts;
+
+#[cfg(test)]
 #[path = "job_schedule_tests.rs"]
 mod job_schedule_tests;
 
