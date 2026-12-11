@@ -212,7 +212,9 @@ mod tests {
         key(&mut app, KeyCode::Enter);
         let request: formless_protocol::RequestEnvelope =
             serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
-        assert!(matches!(request.request,Request::GetTool{id} if id=="tool-01"));
+        assert!(
+            matches!(request.request,Request::GetTool{id,versions:formless_protocol::RegistryVersions::History} if id=="tool-01")
+        );
         assert!(sent.try_recv().is_err());
         let mut detail = crate::tests::description_fixture_detail();
         detail.tool = app.tools[1].clone();

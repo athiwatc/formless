@@ -4025,16 +4025,15 @@ impl Daemon {
                 Err(anyhow!("subscribe applies to a client connection"))
             }
             Request::DiffToolVersions { id, from, to } => {
-                let d = self
-                    .with_reader(|st| st.tool_detail(&id))?
-                    .context(RequestFailure::not_found("tool not found"))?;
-                let find = |v: i64| d.versions.iter().find(|x| x.version == v);
-                let (a, b) = (
-                    find(from)
-                        .with_context(|| RequestFailure::not_found(format!("no version {from}")))?,
-                    find(to)
-                        .with_context(|| RequestFailure::not_found(format!("no version {to}")))?,
-                );
+                let (a, b) = self.with_reader(|st| {
+                    st.tool_info(&id)?
+                        .context(RequestFailure::not_found("tool not found"))?;
+                    let selected = |v| {
+                        st.selected_tool_version(&id, v)?
+                            .with_context(|| RequestFailure::not_found(format!("no version {v}")))
+                    };
+                    Ok((selected(from)?, selected(to)?))
+                })?;
                 let compatibility = self.with_reader(|st| {
                     st.schema_change_report_from_version(
                         &id,
@@ -4044,7 +4043,7 @@ impl Daemon {
                     )
                 })?;
                 Ok(
-                    json!({"diff": crate::diff::version_diff(a, b), "schema_compatibility": compatibility}),
+                    json!({"diff": crate::diff::version_diff(&a, &b), "schema_compatibility": compatibility}),
                 )
             }
             Request::ListMcpServers => Ok(serde_json::to_value(self.mcp_servers().await?)?),
@@ -6130,38 +6129,24 @@ impl Daemon {
             Request::ListModules => Ok(serde_json::to_value(
                 self.with_reader(|s| s.list_modules())?,
             )?),
-            Request::GetModule { id } => {
-                let detail = self.with_reader(|st| {
-                    let Some(module) = st.find_module(&id)? else {
-                        return Ok(None);
-                    };
-                    let versions = st
-                        .module_versions(&module.id)?
-                        .into_iter()
-                        .map(|(version, code, author, created_at)| ModuleVersionInfo {
-                            version,
-                            author,
-                            created_at,
-                            code,
-                        })
-                        .collect();
-                    let mut used_by = st.module_dependents(&module.name)?;
-                    used_by.sort();
-                    Ok(Some(ModuleDetail {
-                        description_review: crate::descriptions::screen(&module.description),
-                        description_reviews: st.description_reviews(
-                            Some("module"),
-                            Some(&module.name),
-                            20,
-                        )?,
-                        module,
-                        versions,
-                        used_by,
-                    }))
-                })?;
-                Ok(serde_json::to_value(
-                    detail.context(RequestFailure::not_found("module not found"))?,
-                )?)
+            Request::GetModule {
+                id,
+                versions: selection,
+            } => {
+                if matches!(selection, RegistryVersions::Version(v) if v <= 0) {
+                    bail!(RequestFailure::invalid("version must be positive"));
+                }
+                let detail = self
+                    .with_reader(|st| st.module_detail_for(&id, selection))?
+                    .context(RequestFailure::not_found("module not found"))?;
+                if let RegistryVersions::Version(v) = selection {
+                    if detail.versions.is_empty() {
+                        bail!(RequestFailure::not_found(format!(
+                            "module has no stored version {v}"
+                        )));
+                    }
+                }
+                Ok(serde_json::to_value(detail)?)
             }
             Request::UpdateModuleCode { id, code } => {
                 let m = self
@@ -6180,10 +6165,8 @@ impl Daemon {
                         .find_module(&id)?
                         .context(RequestFailure::not_found("module not found"))?;
                     let code = st
-                        .module_versions(&m.id)?
-                        .into_iter()
-                        .find(|v| v.0 == version)
-                        .map(|v| v.1)
+                        .selected_module_version(&m.id, version)?
+                        .map(|v| v.code)
                         .with_context(|| {
                             RequestFailure::not_found(format!(
                                 "{} has no version {version}",
@@ -6214,9 +6197,8 @@ impl Daemon {
                 session_id,
             } => {
                 let tool = self
-                    .with_reader(|st| st.tool_detail(&id))?
-                    .context(RequestFailure::not_found("tool not found"))?
-                    .tool;
+                    .with_reader(|st| st.tool_info(&id))?
+                    .context(RequestFailure::not_found("tool not found"))?;
                 if tool.retired {
                     return Err(anyhow!("'{}' is retired", tool.name));
                 }
@@ -6337,10 +6319,25 @@ impl Daemon {
                 }
                 Ok(out)
             }
-            Request::GetTool { id } => {
+            Request::GetTool {
+                id,
+                versions: selection,
+            } => {
+                if matches!(selection, RegistryVersions::Version(v) if v <= 0) {
+                    bail!(RequestFailure::invalid("version must be positive"));
+                }
                 let mut d = self
-                    .with_reader(|st| st.tool_detail(&id))?
+                    .with_reader(|st| st.tool_detail_for(&id, selection))?
                     .context(RequestFailure::not_found("tool not found"))?;
+                if let RegistryVersions::Version(v) = selection {
+                    if d.versions.is_empty() {
+                        bail!(RequestFailure::not_found(format!("no version {v}")));
+                    }
+                    return Ok(serde_json::to_value(d)?);
+                }
+                if selection == RegistryVersions::Summaries {
+                    return Ok(serde_json::to_value(d)?);
+                }
                 // What listing it costs per request (the price of pinning).
                 if let Some(v) = d
                     .versions
@@ -16037,32 +16034,29 @@ impl Daemon {
 
     fn read_tool_impl(&self, session_id: &str, args: &Value) -> Result<String> {
         let name = args["name"].as_str().context("name required")?;
-        let (info, _) = self
-            .with_store(|st| st.get_tool_by_name(name))?
+        let info = self
+            .with_reader(|st| st.tool_info_by_name(name))?
             .with_context(|| RequestFailure::not_found(format!("no tool named '{name}'")))?;
         let upgraded = self.refresh_pins(session_id, std::slice::from_ref(&info.id))?;
-        let detail = self
-            .with_store(|st| st.tool_detail(&info.id))?
-            .context("tool vanished")?;
         let want = args["version"].as_i64().unwrap_or(info.current_version);
-        let ver = detail
-            .versions
-            .iter()
-            .find(|v| v.version == want)
-            .with_context(|| {
+        let (ver, diff, versions) = self.with_reader(|st| {
+            let ver = st.selected_tool_version(&info.id, want)?.with_context(|| {
                 RequestFailure::not_found(format!("'{name}' has no version {want}"))
             })?;
-        if let Some(from) = args["diff_from"].as_i64() {
-            if !detail
-                .versions
-                .iter()
-                .any(|version| version.version == from)
-            {
-                bail!(RequestFailure::not_found(format!(
-                    "diff_from: '{name}' has no version {from}"
-                )));
-            }
-        }
+            let diff = match args["diff_from"].as_i64() {
+                None => None,
+                Some(from) if from == want => Some(crate::diff::version_diff(&ver, &ver)),
+                Some(from) => {
+                    let old = st.selected_tool_version(&info.id, from)?.with_context(|| {
+                        RequestFailure::not_found(format!(
+                            "diff_from: '{name}' has no version {from}"
+                        ))
+                    })?;
+                    Some(crate::diff::version_diff(&old, &ver))
+                }
+            };
+            Ok((ver, diff, st.tool_version_labels(&info.id)?))
+        })?;
         let failures = self.with_store(|st| st.recent_failures(&info.id, 5))?;
         let example = self.with_reader(|st| st.tool_example(&info.id))?;
         let parse = |s: &str| serde_json::from_str::<Value>(s).unwrap_or(json!(s));
@@ -16084,14 +16078,8 @@ impl Daemon {
             "version": ver.version,
             "current_version": info.current_version,
             "upgraded": upgraded,
-            "diff": args["diff_from"].as_i64().and_then(|from| {
-                detail
-                    .versions
-                    .iter()
-                    .find(|v| v.version == from)
-                    .map(|old| crate::diff::version_diff(old, ver))
-            }),
-            "versions": detail.versions.iter().map(|v| json!({"version": v.version, "author": v.author, "created_at": v.created_at})).collect::<Vec<_>>(),
+            "diff": diff,
+            "versions": versions.iter().map(|(v, author, at)| json!({"version": v, "author": author, "created_at": at})).collect::<Vec<_>>(),
             "input_schema": parse(&ver.input_schema),
             "output_schema": parse(&ver.output_schema),
             "capabilities": ver.capabilities,

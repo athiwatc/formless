@@ -7169,6 +7169,7 @@
               scopePicker(req, c))),
         req.detail && !req.tool_id ? null : h("li", null, h("span", { class: "tag" }, "memory " + req.memory_mb + " MB"))),
       req.code ? h("details", { class: "chip" }, h("summary", null, "Code (first lines)"), h("pre", { class: "diff" }, approvalText(req.code))) : null,
+      req.tool_id && Number.isSafeInteger(req.version) && req.version > 0 ? approvalSource(req) : null,
       h("p", { class: "muted" }, tr(promo
         ? "The new version replaces the current one; rollback stays available."
         : "Approve lasts for this Tool until its capabilities widen. Allow once covers this call only."))));
@@ -7803,10 +7804,73 @@
   $("revoke-selected").onclick = () => revokeGrants(shownGrants().filter((g) => S.grantsSelected.has(grantKey(g))));
   $("revoke-all").onclick = () => revokeGrants(shownGrants());
 
+  // Older daemons ignore the selector. Never present their latest source as
+  // the requested historical version, especially in a pending approval.
+  async function loadRegistrySource(kind, id, version, pre, active) {
+    const channel = S.channel, ws = S.ws, conn = S.conn;
+    const valid = () => S.channel === channel && S.ws === ws && S.conn === conn && pre.isConnected && active();
+    if (!valid()) return false;
+    pre.textContent = "Loading v" + version + "…";
+    try {
+      const result = await request({ type: "get_" + kind, id, versions: { version } });
+      if (!valid()) return false;
+      const selected = result?.[kind]?.id === id && Array.isArray(result.versions) &&
+        result.versions.find((v) => v.version === version);
+      if (typeof selected?.code !== "string") throw new Error("No source returned for v" + version + ".");
+      pre.textContent = approvalText(selected.code);
+      return true;
+    } catch (e) {
+      if (valid()) pre.textContent = approvalText(e.message || e);
+      return false;
+    }
+  }
+  function approvalSource(req) {
+    const pre = h("pre", { class: "diff" });
+    let pending = false;
+    const details = h("details", { class: "chip", ontoggle: async () => {
+      if (!details.open || pending) return;
+      pending = true;
+      pending = await loadRegistrySource("tool", req.tool_id, req.version, pre, () => S.approvals[0] === req);
+    } }, h("summary", null, "Full code v" + req.version), pre);
+    return details;
+  }
+  function registryHistory(kind, d, rollback) {
+    const channel = S.channel, ws = S.ws, conn = S.conn;
+    const owner = d[kind];
+    const history = d.version_summaries?.length ? d.version_summaries : d.versions;
+    const pre = h("pre", { class: "code", hidden: true, tabindex: "0", "aria-live": "polite" });
+    const select = h("select", { "aria-label": owner.name + " source version" },
+      history.map((v) => h("option", { value: v.version, selected: v.version === owner.current_version },
+        "v" + v.version + (v.version === owner.current_version ? " (current)" : "") + " · " + approvalText(v.author) +
+        (v.created_at ? " · " + uiFormat(new Date(v.created_at), { dateStyle: "medium" }) : "") +
+        (v.size_bytes == null ? "" : " · " + uiFormat(v.size_bytes) + " B"))));
+    const action = h("div", { class: "detail-actions" });
+    let sequence = 0;
+    select.addEventListener("change", async () => {
+      const step = ++sequence, version = Number(select.value);
+      const active = () => step === sequence && select.isConnected &&
+        S.channel === channel && S.ws === ws && S.conn === conn &&
+        (kind === "module" ? S.moduleDetail === d : S.toolDetail === d && S.selectedTool === owner.id);
+      action.replaceChildren();
+      pre.textContent = "";
+      pre.hidden = version === owner.current_version;
+      if (pre.hidden || !Number.isSafeInteger(version) || version < 1) return;
+      const loaded = await loadRegistrySource(kind, owner.id, version, pre, active);
+      if (loaded && active()) action.replaceChildren(h("button", {
+        type: "button", class: "btn small", onclick: () => { if (active()) rollback(version); },
+      }, "Roll back to v" + version));
+    });
+    return h("div", { class: "versions" }, select, pre, action);
+  }
+
   // ----------------------------------------------------- modules (§7.7)
+  let moduleSeq = 0;
   async function openModule(id) {
+    const seq = ++moduleSeq, channel = S.channel, ws = S.ws, conn = S.conn;
     S.moduleEditing = false;
-    S.moduleDetail = id ? await act({ type: "get_module", id }) : null;
+    const detail = id ? await act({ type: "get_module", id, versions: "history" }) : null;
+    if (seq !== moduleSeq || channel !== S.channel || ws !== S.ws || conn !== S.conn) return;
+    S.moduleDetail = detail;
     renderTools();
   }
   function moduleDetail(d) {
@@ -7815,12 +7879,9 @@
     const box = h("div", { class: "module-detail" },
       h("h3", null, "Module " + m.name), descriptionReviewCard(d.description_review, d.description_reviews),
       h("dl", { class: "kv" },
-        h("dt", null, "Versions"), h("dd", null, h("div", { class: "versions" }, d.versions.map((v) =>
-          v.version === m.current_version
-            ? h("span", { class: "version current", title: "current" }, "v" + v.version + " " + v.author)
-            : h("button", { class: "version", type: "button", title: "Make v" + v.version + "'s code current again (as a new version)", onclick: async () => {
-              if (await act({ type: "rollback_module", id: m.id, version: v.version }, "Rolled " + m.name + " back to v" + v.version + "'s code")) openModule(m.id);
-            } }, "v" + v.version + " " + v.author)))),
+        h("dt", null, "Versions"), h("dd", null, registryHistory("module", d, async (version) => {
+          if (await act({ type: "rollback_module", id: m.id, version }, "Rolled " + m.name + " back to v" + version + "'s code")) openModule(m.id);
+        })),
         h("dt", null, "Used by"), h("dd", null, d.used_by.length ? dependencyLinks(d.used_by) : h("span", { class: "muted" }, "no Tool"))));
     if (S.moduleEditing) {
       const area = h("textarea", { class: "editor", spellcheck: "false", "aria-label": "Module code" });
@@ -7966,10 +8027,11 @@
     const channel = S.channel, ws = S.ws, conn = S.conn;
     const valid = () => {
       const d = S.toolDetail;
-      const idx = d && d.versions.findIndex((v) => v.version === to);
+      const history = d?.version_summaries?.length ? d.version_summaries : d?.versions;
+      const idx = history?.findIndex((v) => v.version === to);
       return S.channel === channel && S.ws === ws && S.conn === conn &&
         S.selectedTool === id && d && d.tool.id === id && d.tool.current_version === to &&
-        idx > 0 && d.versions[idx - 1].version === from;
+        idx > 0 && history[idx - 1].version === from;
     };
     const pre = h("pre", { class: "diff" }, "Open to load changes.");
     const details = h("details", { class: "chip" }, h("summary", null, "Changes v" + from + " → v" + to), pre);
@@ -8009,10 +8071,7 @@
     box.append(h("h3", null, toolLabel(t)), h("p", { class: "muted", style: "margin:0" }, t.description), descriptionReviewCard(d.description_review, d.description_reviews));
     box.append(h("dl", { class: "kv" },
       h("dt", null, "Status"), h("dd", null, h("span", { class: "status-pill " + (t.disabled ? "mid" : t.needs_attention ? "bad" : t.retired ? "" : "good") }, t.disabled ? "switched off" : t.needs_attention ? "needs attention" : t.retired ? "retired" : "active")),
-      h("dt", null, "Versions"), h("dd", null, h("div", { class: "versions" }, d.versions.map((v) =>
-        v.version === t.current_version
-          ? h("span", { class: "version current", title: "current" }, "v" + v.version + " " + v.author)
-          : h("button", { class: "version", type: "button", title: "Roll back to v" + v.version, onclick: () => rollbackTool(t, v.version) }, "v" + v.version + " " + v.author)))),
+      h("dt", null, "Versions"), h("dd", null, registryHistory("tool", d, (version) => rollbackTool(t, version))),
       h("dt", null, "Tags"), h("dd", null, h("input", { class: "tags-input", type: "text", value: (t.tags || []).join(" "), placeholder: "git web …", "aria-label": "Tags, separated by spaces", title: "Enter saves",
         onkeydown: (e) => { if (e.key === "Enter") act({ type: "set_tool_tags", id: t.id, tags: e.target.value.split(/[\s,]+/).filter(Boolean) }, "Tags saved"); } })),
       h("dt", null, "Uses"), h("dd", null, dependencyLinks(d.uses), (d.modules || []).length ? h("span", { class: "muted" }, (d.uses || []).length ? " · modules " : "modules ", d.modules.join(", ")) : null, !(d.uses || []).length && !(d.modules || []).length ? h("span", { class: "muted" }, "nothing") : null),
@@ -8046,10 +8105,11 @@
         h("div", { class: "muted" }, "input"), h("pre", null, pretty(d.example.input)),
         h("div", { class: "muted" }, "output"), h("pre", null, pretty(d.example.output))));
     }
-    const idx = d.versions.findIndex((v) => v.version === t.current_version);
+    const history = d.version_summaries?.length ? d.version_summaries : d.versions;
+    const idx = history.findIndex((v) => v.version === t.current_version);
     if (idx > 0) {
       // What the current version changed (optimiser promotion or agent edit).
-      const from = d.versions[idx - 1].version;
+      const from = history[idx - 1].version;
       box.append(toolVersionChanges(t.id, from, t.current_version));
     }
     const editing = S.editingCode && S.editingCode.toolId === t.id;
@@ -9898,7 +9958,7 @@
     S.toolDetailError = null;
     renderView();
     if (!quiet && S.editingCode && S.editingCode.toolId !== id) S.editingCode = null;
-    const d = await act({ type: "get_tool", id }, null, undefined, () => selectTool(id, true));
+    const d = await act({ type: "get_tool", id, versions: "history" }, null, undefined, () => selectTool(id, true));
     if (seq !== toolSeq || S.selectedTool !== id) return;
     if (d) S.toolDetail = d;
     else S.toolDetailError = id;

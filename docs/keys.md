@@ -134,7 +134,7 @@ Type `/` in the TUI or the web composer; the same commands work in both (a few a
 | `/tools` | open the Tools view |
 | `/tool NAME` | open a Tool's detail in the Tools view |
 | `/modules` | list shared modules |
-| `/module NAME [edit\|rollback N\|delete]` | open a shared module: code, versions, Tools using it |
+| `/module NAME [version N\|edit\|rollback N\|delete]` | open a shared module: code, versions, Tools using it |
 | `/tooloff NAME` | switch a Tool off for the agent, or back on (not a retirement) |
 | `/toolpin NAME` | pin or unpin a Tool: pinned Tools are always listed to the agent |
 | `/tooltag NAME [TAG…]` | set a Tool's tags (none clears them); filter the Tools view with #tag |

@@ -9647,12 +9647,8 @@ fn set_tool_disabled(paths: &Paths, name: &str, disabled: bool) -> Result<()> {
 fn set_tool_pinned(paths: &Paths, name: &str, pinned: bool) -> Result<()> {
     use formless_tui::client::request_once;
     let tool = find_tool(paths, name)?;
-    let detail: formless_protocol::ToolDetail = serde_json::from_value(request_once(
-        paths,
-        Request::GetTool {
-            id: tool.id.clone(),
-        },
-    )?)?;
+    let detail: formless_protocol::ToolDetail =
+        serde_json::from_value(request_once(paths, Request::get_tool(tool.id.clone()))?)?;
     request_once(
         paths,
         Request::SetToolPinned {
@@ -9779,8 +9775,21 @@ fn tools_cmd(paths: Paths, action: ToolsAction, prepared_input: Option<Value>) -
         }
         ToolsAction::Show { name, json, code } => {
             let tool = find_tool(&paths, &name)?;
-            let d: formless_protocol::ToolDetail =
-                serde_json::from_value(request_once(&paths, Request::GetTool { id: tool.id })?)?;
+            use formless_protocol::RegistryVersions;
+            let versions = if json {
+                RegistryVersions::All
+            } else if code {
+                RegistryVersions::Current
+            } else {
+                RegistryVersions::History
+            };
+            let d: formless_protocol::ToolDetail = serde_json::from_value(request_once(
+                &paths,
+                Request::GetTool {
+                    id: tool.id,
+                    versions,
+                },
+            )?)?;
             if code {
                 std::io::stdout().write_all(cli_tool_detail::current_source(&d)?.as_bytes())?;
                 return Ok(());
@@ -10024,7 +10033,7 @@ fn confirm(question: &str) -> Result<bool> {
 
 /// Tools whose code calls this one (SPEC §10.4).
 fn tool_dependents(paths: &Paths, id: &str) -> Vec<String> {
-    formless_tui::client::request_once(paths, Request::GetTool { id: id.into() })
+    formless_tui::client::request_once(paths, Request::get_tool(id.into()))
         .ok()
         .and_then(|v| serde_json::from_value(v["used_by"].clone()).ok())
         .unwrap_or_default()
