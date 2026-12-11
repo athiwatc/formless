@@ -3440,8 +3440,12 @@ safety bounds are stated explicitly.
 - A Tool that genuinely requires live network to replay is marked
   **replay-limited**; its Candidate can only be promoted with explicit user
   approval in the TUI, never automatically. A Candidate with an `mcp:`
-  Capability is replay-limited too: what it sends a server can't be
-  checked offline.
+  Capability is replay-limited too. Either arm can require this approval.
+  The same approval applies to process,
+  LLM, agent, environment, clipboard, notifications, harness access and sensitive
+  reads. A recorded success counts as a regression when the baseline passes and
+  the Candidate fails on the same replay input. Shared sandbox denials count
+  as paired failures. All improvement and significance gates still apply.
 
 ### 8.5 Promotion
 
