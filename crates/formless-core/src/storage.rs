@@ -1128,7 +1128,6 @@ INSERT INTO messages_fts(messages_fts) VALUES ('rebuild');
 /// Largest stored value (JSON bytes) and namespace total.
 pub const KV_MAX_VALUE: usize = 64 * 1024;
 pub const KV_MAX_NAMESPACE: i64 = 5 * 1024 * 1024;
-const KV_MAX_PROFILE: i64 = 50 * 1024 * 1024;
 
 /// Token use of one model: (model, prompt, completion, cached,
 /// provider-reported USD when every request reported one).
@@ -7640,6 +7639,21 @@ impl Store {
 
     /// Store a JSON value, within the size caps.
     pub fn kv_set(&self, namespace: &str, key: &str, value: &Value) -> Result<()> {
+        self.kv_set_with_profile_limit(
+            namespace,
+            key,
+            value,
+            crate::config::DEFAULT_MAX_STORE_PROFILE_BYTES,
+        )
+    }
+
+    pub(crate) fn kv_set_with_profile_limit(
+        &self,
+        namespace: &str,
+        key: &str,
+        value: &Value,
+        limit_bytes: u64,
+    ) -> Result<()> {
         if key.is_empty() || key.len() > 256 {
             anyhow::bail!("store keys must be 1-256 UTF-8 bytes");
         }
@@ -7669,11 +7683,9 @@ impl Store {
                        FROM tool_kv WHERE namespace=?1 AND key=?2
                      ),0) FROM tool_store_profile_usage WHERE singleton=1",
                 )?.query_row(params![namespace, key], |r| r.get(0))?;
-                if used + new_bytes + namespace.len() as i64 > KV_MAX_PROFILE {
-                    anyhow::bail!(
-                        "profile Tool store is full ({} MiB); delete keys first",
-                        KV_MAX_PROFILE / 1024 / 1024
-                    );
+                let projected = u64::try_from(used)? + new_bytes as u64 + namespace.len() as u64;
+                if projected > limit_bytes {
+                    anyhow::bail!("profile Tool store is full ({limit_bytes} bytes, tools.max_store_profile_bytes); delete keys first");
                 }
             }
             st.ex(

@@ -2272,6 +2272,8 @@ impl Default for MetricsCfg {
     }
 }
 
+pub(crate) const DEFAULT_MAX_STORE_PROFILE_BYTES: u64 = 50 * 1024 * 1024;
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ToolsCfg {
@@ -2279,6 +2281,8 @@ pub struct ToolsCfg {
     pub default_memory_mb: u32,
     pub max_memory_mb: u32,
     pub artifact_preview_chars: usize,
+    /// Combined payload budget for persistent Tool and draft-test namespaces.
+    pub max_store_profile_bytes: u64,
     /// Registry size up to which every Tool is listed to the model; past
     /// it, Sessions see loaded + most-used Tools and use find_tools.
     pub inline_limit: usize,
@@ -2401,6 +2405,7 @@ impl Default for ToolsCfg {
             default_memory_mb: 256,
             max_memory_mb: 4096,
             artifact_preview_chars: 2000,
+            max_store_profile_bytes: DEFAULT_MAX_STORE_PROFILE_BYTES,
             inline_limit: 40,
             search: default_tool_search(),
             session_max_loaded: default_session_max_loaded(),
