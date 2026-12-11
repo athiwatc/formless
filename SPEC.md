@@ -3076,7 +3076,14 @@ suite cannot measure preferences.
 
 - **Built-ins:** `remember({text, scope?})` saves a note of at most 300
   characters. `scope` is `global` (the default) or
-  `project:<absolute path>`. A duplicate (same scope, same text ignoring
+  `project:<absolute path>`. Project scopes use a native absolute filesystem
+  path and are limited to 4,096 UTF-8 bytes including the prefix. Whitespace,
+  control characters and bidirectional text controls are refused. Local paths
+  are canonicalised when resolvable (including symlinks). Missing paths and
+  Windows UNC shares are normalised lexically; the daemon does not contact a
+  network share to validate a memory label. Normalisation removes redundant
+  separators, dot components and trailing separators except at a root. Legacy
+  scopes that fail validation are excluded from newly rendered prompts. A duplicate (same scope, same text ignoring
   case and spacing) refreshes the existing note without changing its enabled
   state; if it is disabled, the agent and user are told it remains off.
   `forget({id})` deletes one.
@@ -3465,7 +3472,9 @@ safety bounds are stated explicitly.
   capability-widening, schema-breaking and replay-limited approval gates still
   compose with this decision; no evidence label grants approval authority.
 - Promotion is atomic: running Invocations finish on their starting version;
-  subsequent Invocations use the promoted version. Every version is retained
+  subsequent Invocations use the promoted version. A version-write failure leaves
+  the current version intact and records a failed attempt and audit entry. Only
+  attempts awaiting approval accept a promotion decision. Every version is retained
   with **one-action rollback** in the Tool browser. Promotions, rollbacks,
   Candidate discards, and `needs attention` flags are audit-logged (§14).
 
