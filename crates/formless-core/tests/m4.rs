@@ -3647,6 +3647,7 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
         max_steps: Some(7),
     })
     .await;
+    let mut saved_reports = Vec::new();
     for prompt in [Some("which is best?".to_owned()), None] {
         let expected = if let Some(text) = &prompt {
             text.clone()
@@ -3719,6 +3720,21 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
             assert_ne!(result.session_id, id, "each in its own fork");
             let messages = store.list_messages(&result.session_id).unwrap();
             let users: Vec<_> = messages.iter().filter(|m| m.role == "user").collect();
+            let prompt = users.last().unwrap();
+            let metadata: Value = serde_json::from_str(prompt.meta.as_deref().unwrap()).unwrap();
+            let receipt = c
+                .rpc_result(Request::GetComparisonFork {
+                    run_id: metadata["comparison"]["run_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned(),
+                })
+                .await
+                .unwrap();
+            assert_eq!(receipt["origin"], id);
+            assert_eq!(receipt["forks"].as_array().unwrap().len(), 2);
+            assert_eq!(receipt["result"], serde_json::to_value(result).unwrap());
+            saved_reports.push(receipt);
             assert_eq!(users.last().unwrap().content, expected);
             assert!(!messages.iter().any(|m| m.content == "after latest user"));
         }
@@ -3901,6 +3917,22 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
                     | "later completed answer"
             )
         }));
+    }
+    // Reopen the durable snapshot in a new daemon after deleting the origin.
+    // The new process has neither the comparison map nor its broadcast history.
+    assert!(store.delete_session(&id).unwrap());
+    let restored = temp_paths("m4cmp-restart");
+    store.backup_into(&restored.db_file()).unwrap();
+    let reopened = Arc::new(formless_core::daemon::Daemon::new(restored).unwrap());
+    for receipt in saved_reports {
+        let run_id = receipt["run_id"].as_str().unwrap().to_owned();
+        assert_eq!(
+            reopened
+                .handle(Request::GetComparisonFork { run_id })
+                .await
+                .unwrap(),
+            receipt
+        );
     }
     server.abort();
 }

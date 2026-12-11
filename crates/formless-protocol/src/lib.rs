@@ -3324,6 +3324,11 @@ pub enum Request {
         #[serde(default)]
         prompt: Option<String>,
     },
+    /// Read a comparison member by its original Run, including sibling Run IDs,
+    /// current Run status and the frozen result when completion was recorded.
+    GetComparisonFork {
+        run_id: String,
+    },
     /// Step mode (`/step`): pause before each Tool call of this Session's
     /// Runs until the user decides (SPEC §5.9).
     SetStepMode {

@@ -4110,6 +4110,80 @@ impl Store {
     pub(crate) fn abandon_resumable_runs(&self, session: &str) -> Result<usize> {
         Ok(self.conn.execute("UPDATE runs SET status='abandoned',updated_at=?2 WHERE session_id=?1 AND status IN ('paused','interrupted')",params![session,now()])?)
     }
+    /// A fork owns its receipt through the exact prompt its Run started from.
+    /// Copies of the prompt in subsequent forks cannot become the Run's receipt.
+    pub(crate) fn comparison_fork(&self, run_id: &str) -> Result<Option<Value>> {
+        let row = self
+            .ps("SELECT r.status, json_extract(m.meta, '$.comparison')
+             FROM runs r JOIN messages m ON m.id=r.start_message_id AND m.session_id=r.session_id
+             JOIN sessions s ON s.id=r.session_id AND s.deleted_at IS NULL
+             WHERE r.id=?1 AND json_valid(m.meta)")?
+            .query_row([run_id], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+            })
+            .optional()?;
+        let Some((status, Some(receipt))) = row else {
+            return Ok(None);
+        };
+        let mut receipt: Value = serde_json::from_str(&receipt)?;
+        if receipt["run_id"].as_str() != Some(run_id) {
+            return Ok(None);
+        }
+        if receipt["result"].is_object() {
+            // The report owns metrics, while the transcript owns answer text. Editing
+            // or deleting the answer must not leave an extra copy in the prompt.
+            let answer = match receipt["answer_message_id"].as_str() {
+                Some(id) => self
+                    .ps(
+                        "SELECT m.content FROM messages m JOIN runs r ON r.session_id=m.session_id
+                                     WHERE r.id=?1 AND m.id=?2 AND m.role='assistant'",
+                    )?
+                    .query_row(params![run_id, id], |r| r.get::<_, String>(0))
+                    .optional()?,
+                None => Some(String::new()),
+            };
+            receipt["result"]["answer"] = json!(answer);
+        }
+        receipt["run_status"] = json!(status);
+        Ok(Some(receipt))
+    }
+
+    pub(crate) fn record_comparison_prompt(
+        &self,
+        message: &mut MessageInfo,
+        receipt: &Value,
+    ) -> Result<()> {
+        let metadata: String = self
+            .ps(
+                "UPDATE messages SET meta=json_set(COALESCE(meta,'{}'),'$.comparison',json(?2))
+             WHERE id=?1 RETURNING meta",
+            )?
+            .query_row(params![message.id, receipt.to_string()], |r| r.get(0))?;
+        message.meta = Some(metadata);
+        Ok(())
+    }
+
+    pub(crate) fn record_comparison_result(
+        &self,
+        run_id: &str,
+        result: &formless_protocol::ComparisonResult,
+        answer_id: Option<&str>,
+    ) -> Result<()> {
+        let mut summary = serde_json::to_value(result)?;
+        summary
+            .as_object_mut()
+            .context("comparison result is not an object")?
+            .remove("answer");
+        self.ex(
+            "UPDATE messages SET meta=json_set(meta,'$.comparison.result',json(?2),'$.comparison.answer_message_id',?3)
+             WHERE id=(SELECT start_message_id FROM runs WHERE id=?1)
+             AND json_extract(meta,'$.comparison.run_id')=?1
+             AND json_extract(meta,'$.comparison.result') IS NULL",
+            params![run_id, summary.to_string(), answer_id],
+        )?;
+        Ok(())
+    }
+
     pub fn run_status(&self, run_id: &str) -> Result<Option<String>> {
         Ok(self
             .conn
