@@ -3584,6 +3584,9 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
     write_cfg(&paths, &base, 30, false, 128_000);
+    let mut config = formless_core::Config::load_file_only(&paths).unwrap();
+    config.limits.run_usd = Some(2.0);
+    config.save(&paths).unwrap();
     let server = start_daemon(&paths).await;
     let mut c = Client::connect(&paths).await;
     let id = c
@@ -3602,6 +3605,21 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
         })
         .await;
     assert!(bad.is_err(), "needs two models");
+    let store = formless_core::Store::open(&paths.db_file()).unwrap();
+    let before = store.list_sessions().unwrap();
+    let unknown = c
+        .rpc_result(Request::CompareModels {
+            session_id: id.clone(),
+            models: vec!["alpha".into(), "unlisted".into()],
+            prompt: Some("compare".into()),
+        })
+        .await
+        .unwrap_err();
+    assert!(
+        unknown.contains("unlisted") && unknown.contains("alpha") && unknown.contains("beta"),
+        "{unknown}"
+    );
+    assert_eq!(store.list_sessions().unwrap(), before);
     let compare = |prompt| Request::CompareModels {
         session_id: id.clone(),
         models: vec!["alpha".into(), "beta".into()],
@@ -3610,7 +3628,11 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
     let missing = c.rpc_result(compare(None)).await.unwrap_err();
     assert!(missing.contains("nothing to compare"), "{missing}");
 
-    let store = formless_core::Store::open(&paths.db_file()).unwrap();
+    c.rpc(Request::SetStepLimit {
+        session_id: id.clone(),
+        max_steps: Some(7),
+    })
+    .await;
     for prompt in [Some("which is best?".to_owned()), None] {
         let expected = if let Some(text) = &prompt {
             text.clone()
@@ -3624,6 +3646,7 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
         };
         let original = serde_json::to_value(store.list_messages(&id).unwrap()).unwrap();
         c.send(compare(prompt)).await;
+        let mut saw_limits = false;
         let results = loop {
             let line =
                 tokio::time::timeout(std::time::Duration::from_secs(30), c.lines.next_line())
@@ -3631,6 +3654,21 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
                     .expect("timed out")
                     .unwrap()
                     .unwrap();
+            if let Ok(ServerMessage::Event(Event::Note {
+                session_id: Some(ref origin),
+                ref text,
+            })) = serde_json::from_str::<ServerMessage>(&line)
+            {
+                if origin == &id && text.starts_with("Starting comparison") {
+                    assert!(
+                        text.contains("2 Runs")
+                            && text.contains("$4 across")
+                            && text.contains("7 steps per Run"),
+                        "{text}"
+                    );
+                    saw_limits = true;
+                }
+            }
             if let Ok(ServerMessage::Event(Event::ComparisonReady {
                 session_id,
                 results,
@@ -3641,6 +3679,7 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
                 break results;
             }
         };
+        assert!(saw_limits);
         assert_eq!(results.len(), 2);
         for model in ["alpha", "beta"] {
             let result = results.iter().find(|r| r.model == model).unwrap();
@@ -3851,7 +3890,9 @@ async fn a_panicking_run_frees_its_session() {
     let app = Router::new()
         .route(
             "/models",
-            get(|| async { Json(json!({"data": [{"id": "mock-1"}]})) }),
+            get(|| async {
+                Json(json!({"data": [{"id": "mock-1"}, {"id":"alpha"}, {"id":"beta"}]}))
+            }),
         )
         .route("/chat/completions", post(|| async { sse_text("fine") }));
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

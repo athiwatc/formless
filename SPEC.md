@@ -1982,7 +1982,13 @@ pasting paths.
   excluding an unfinished turn and everything after it.
   Each fork starts a full Run with tools against the original Session's
   shared working directory, so tool side effects can happen once per model.
-  The original Session is left as it was.
+  Compare checks the selected models against their providers’ listings before
+  launching any Run. A missing model or unavailable listing leaves no forks.
+  Before launching the Runs, the daemon reports their count, the configured
+  dollar thresholds across all forks, and the per-fork step limit. Unpriced
+  usage is excluded from dollar limits. Each fork inherits the originating
+  Session’s current `/limit` override for its comparison Run. The originating
+  Session keeps its override for its own next Run.
 - When every fork's Run has ended, `ComparisonReady {session_id,
   comparison_id, results}` goes to the original Session: per model its
   answer, status, duration, tokens, steps and cost (when priced), and the

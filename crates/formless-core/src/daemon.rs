@@ -6566,7 +6566,7 @@ impl Daemon {
                 session_id,
                 models,
                 prompt,
-            } => self.compare_models(&session_id, models, prompt),
+            } => self.compare_models(&session_id, models, prompt).await,
             Request::SetStepMode { session_id, on } => {
                 let mut set = self.step_sessions.locked();
                 if on {
@@ -9888,7 +9888,7 @@ impl Daemon {
 
     /// `CompareModels` (SPEC §5.10): one fork per model, each asked the
     /// same thing on its own model.
-    fn compare_models(
+    async fn compare_models(
         self: &Arc<Self>,
         session_id: &str,
         models: Vec<String>,
@@ -9904,8 +9904,6 @@ impl Daemon {
                 "compare 2 to 4 models: /compare MODEL_A MODEL_B [prompt]"
             ));
         }
-        let _admission = self.forecast_admission.locked();
-        let _settings = self.config_guard();
         if self.runs.locked().contains_key(session_id) {
             return Err(RequestFailure::busy(
                 "cannot compare while the Session has an active Run; wait for it to finish",
@@ -9914,28 +9912,32 @@ impl Daemon {
         }
         let cfg = self.config()?;
         let comparison_id = uuid::Uuid::new_v4().to_string();
-        let prepared = self.with_store(|st| {
+        let refusal = |f: &RunForecast| {
+            anyhow::Error::new(RequestFailure::invalid(format!("Comparison not started: {} requires forecast confirmation. Batch forecast approval is not supported; review and confirm each model in an individual Session before sending. No comparison forks were created.",f.hint)))
+        };
+        let context = |st: &Store| {
             Self::ensure_session_description_trust(st, session_id)?;
             let session = st
                 .get_session(session_id)?
                 .context(RequestFailure::not_found("session not found"))?;
-            let (snapshot_up_to, last_standalone_user) =
-                st.model_comparison_context(session_id)?;
-            let (up_to, text) = match prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty())
+            let (snapshot_up_to, last_standalone_user) = st.model_comparison_context(session_id)?;
+            let (up_to, text) = match prompt
+                .as_ref()
+                .map(|p| p.trim().to_string())
+                .filter(|p| !p.is_empty())
             {
                 Some(prompt) => (Some(snapshot_up_to), prompt),
                 None => {
-                    let (seq, text) = last_standalone_user.context(
-                        "nothing to compare: give a prompt, or send a message first",
-                    )?;
+                    let (seq, text) = last_standalone_user
+                        .context("nothing to compare: give a prompt, or send a message first")?;
                     (Some(seq.saturating_sub(1).min(snapshot_up_to)), text)
                 }
             };
-            let refusal = |f: &RunForecast| {
-                anyhow::Error::new(RequestFailure::invalid(format!("Comparison not started: {} requires forecast confirmation. Batch forecast approval is not supported; review and confirm each model in an individual Session before sending. No comparison forks were created.",f.hint)))
-            };
-            // Build prospective forks solely in memory BEFORE any source write.
-            // Keep the source mutex/config guard until the real atomic admission.
+            Ok::<_, anyhow::Error>((session, up_to, text))
+        };
+        let selections = self.with_reader(|st| {
+            let (_, up_to, text) = context(st)?;
+            // Forecast refusal must precede any provider contact.
             if cfg.limits.forecast_confirm_usd.is_some() {
                 let copy = st.preview_copy()?;
                 for model in &models {
@@ -9949,15 +9951,77 @@ impl Daemon {
                         ..Default::default()
                     };
                     let selected = self.action_model(&copy, &cfg, &input)?;
-                    let f = self.forecast_estimate_selected(&copy, &cfg, &input, Some(&selected))?;
+                    let f =
+                        self.forecast_estimate_selected(&copy, &cfg, &input, Some(&selected))?;
                     if f.confirmation_required {
                         return Err(refusal(&f));
                     }
                 }
             }
+            models
+                .iter()
+                .map(|model| {
+                    crate::forecast::model_selection(st, &cfg, None, Some(model))
+                        .with_context(|| format!("cannot resolve comparison model '{model}'"))
+                })
+                .collect::<Result<Vec<_>>>()
+        })?;
+        // A listing is shared by every fork using the same provider. Do not hold
+        // an admission lock or a database connection across network I/O.
+        let mut catalogs = HashMap::new();
+        for selection in &selections {
+            if !catalogs.contains_key(&selection.provider) {
+                let listed = tokio::time::timeout(std::time::Duration::from_secs(15), async {
+                    self.provider_named(&cfg, Some(&selection.provider))
+                        .await?
+                        .list_models()
+                        .await
+                })
+                .await
+                .context("comparison model listing timed out")?
+                .with_context(|| {
+                    format!(
+                        "cannot list comparison models on provider '{}'",
+                        selection.provider
+                    )
+                })?;
+                catalogs.insert(selection.provider.clone(), listed);
+            }
+        }
+        let validate = |requested: &str, provider: &str, selected: &str| -> Result<()> {
+            let available = &catalogs[provider];
+            if !available.iter().any(|id| id == selected) {
+                return Err(RequestFailure::invalid(format!(
+                    "comparison model '{requested}' resolves to '{selected}', which is unavailable on provider '{provider}'. Available models: {}",
+                    available.join(", ")
+                )).into());
+            }
+            Ok(())
+        };
+        for (requested, selection) in models.iter().zip(&selections) {
+            if !ProviderCfg::is_auto_model(&selection.model) {
+                validate(requested, &selection.provider, &selection.model)?;
+            }
+        }
+        let _admission = self.forecast_admission.locked();
+        let _settings = self.config_guard();
+        if self.runs.locked().contains_key(session_id) {
+            return Err(RequestFailure::busy(
+                "cannot compare while the Session has an active Run; wait for it to finish",
+            )
+            .into());
+        }
+        if serde_json::to_value(&cfg)? != serde_json::to_value(self.config()?)? {
+            return Err(RequestFailure::busy(
+                "settings changed during comparison model discovery; retry the comparison",
+            )
+            .into());
+        }
+        let prepared = self.with_store(|st| {
+            let (session, up_to, text) = context(st)?;
             st.transaction(|st| {
                 let mut prepared = Vec::new();
-                for model in &models {
+                for (model, selection) in models.iter().zip(&selections) {
                     let fork = st
                         .fork_session(
                             session_id,
@@ -9974,12 +10038,14 @@ impl Daemon {
                         ..Default::default()
                     };
                     let selected = self.action_model(st, &cfg, &input)?;
+                    validate(model, &selection.provider, &selected)?;
                     let forecast =
                         self.forecast_estimate_selected(st, &cfg, &input, Some(&selected))?;
                     if forecast.confirmation_required {
                         return Err(refusal(&forecast));
                     }
-                    let admission = self.prepare_run_admission(st, &cfg, &fork.id, &forecast, None)?;
+                    let admission =
+                        self.prepare_run_admission(st, &cfg, &fork.id, &forecast, None)?;
                     let run = st.create_run(&fork.id)?;
                     st.record_forecast(&run, &forecast)?;
                     prepared.push((fork, message, run, admission, model.clone()));
@@ -9995,6 +10061,28 @@ impl Daemon {
             comparison_id.clone(),
             (session_id.to_string(), forks.clone()),
         );
+        let step_cap = {
+            let mut limits = self.step_limits.locked();
+            if let Some(limit) = limits.get(session_id).copied() {
+                for (fork, _, _) in &forks {
+                    limits.insert(fork.clone(), limit);
+                }
+                Some(u64::from(limit))
+            } else {
+                cfg.limits.run_steps
+            }
+        };
+        let count = forks.len();
+        let spend = cfg.limits.run_usd.map_or_else(|| "no per-Run dollar limit".to_owned(), |limit|
+            format!("${limit} per Run (${} across {count} Runs at the configured thresholds; unpriced usage is excluded)", limit * count as f64));
+        let steps = step_cap.map_or_else(
+            || "no step limit".to_owned(),
+            |n| format!("{n} steps per Run"),
+        );
+        self.broadcast(Event::Note {
+            session_id: Some(session_id.to_owned()),
+            text: format!("Starting comparison: {count} Runs, {spend}, {steps}."),
+        });
         for (fork, message, run, admission, _) in prepared {
             self.broadcast(Event::SessionUpdated {
                 session: fork.clone(),
