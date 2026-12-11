@@ -117,6 +117,24 @@
     const marked = sharedSlashDraftValue(scope, sessionId);
     return marked !== null && normalizeTextareaValue(marked) === normalizeTextareaValue(value);
   }
+  // A scanned value is a local draft, not a request for a forecast or a
+  // file search. Remember this across edits, Session switches and reloads.
+  function markCaptureText(scope, sessionId) {
+    const key = draftStorageKey(scope, sessionId);
+    if (!prefs.set("local-capture:" + key, true)) {
+      // Don't persist captured text without its marker if storage is full.
+      (S.memoryOnlyCaptureKeys ||= new Set()).add(key);
+    }
+  }
+  function hasCaptureText(scope, sessionId) {
+    if (!scope || !sessionId) return false;
+    const key = draftStorageKey(scope, sessionId);
+    return S.memoryOnlyCaptureKeys?.has(key) || prefs.get("local-capture:" + key, false) === true;
+  }
+  function clearCaptureText(key) {
+    S.memoryOnlyCaptureKeys?.delete(key);
+    prefs.remove?.("local-capture:" + key);
+  }
   function clearSubmittedDraft(scope, sessionId, snapshot) {
     clearSharedSlashDraft(scope, sessionId);
     const fallbackKey = sessionCacheKey(scope, sessionId);
@@ -144,6 +162,7 @@
       }
     }
     const latest = loadDraft(scope, sessionId);
+    if (!latest && hasCaptureText(scope, sessionId)) clearCaptureText(key);
     if (scope === S.storageScope) {
       if (latest) S.drafts[sessionId] = latest;
       else delete S.drafts[sessionId];
@@ -280,8 +299,10 @@
     const fallbackKey = sessionCacheKey(scope, sessionId);
     const hasFallback = S.unpersistedDrafts.has(fallbackKey);
     const sharedValue = hasFallback ? null : prefs.get(key, null);
-    const saved = value ? prefs.set(key, value) : typeof prefs.remove === "function" ? prefs.remove(key) : prefs.set(key, "");
+    const saved = value ? !S.memoryOnlyCaptureKeys?.has(key) && prefs.set(key, value)
+      : typeof prefs.remove === "function" ? prefs.remove(key) : prefs.set(key, "");
     if (saved) {
+      if (!value && hasCaptureText(scope, sessionId)) clearCaptureText(key);
       S.unpersistedDrafts.delete(fallbackKey);
       S.unpersistedDraftSharedValues.delete(fallbackKey);
     } else {
@@ -4874,6 +4895,7 @@
     return m && !t.value.startsWith("/") ? { query: m[2], start: before.length - m[2].length - 1 } : null;
   }
   async function updateMentions() {
+    if (!S.editMessageId && hasCaptureText(S.storageScope, S.current)) return closeMentions();
     const at = mentionAtCaret();
     if (!at) return closeMentions();
     if (at.query === mention.query) return;
@@ -6784,12 +6806,14 @@
     if (!warnings.length) disclosure.open = false;
   }
   function scheduleForecast() {
-    const stamp = forecastStamp();
+    const local = !S.editMessageId && hasCaptureText(S.storageScope, S.current);
+    const stamp = local ? "local-capture" : forecastStamp();
     if (stamp === forecastStampLast) return;
     forecastStampLast = stamp;
     const sequence = ++forecastSequence;
     clearTimeout(forecastTimer);
     renderForecastPreview(null);
+    if (local) return;
     const draft = $("input").value.trim();
     if (!S.daemonOnline || !S.current || !draft || draft.startsWith("/") || isRunning() || currentTopicAttempt()) return;
     const sid = S.current;
@@ -13308,7 +13332,8 @@
         ...items,
         { file, duration, url: duration ? URL.createObjectURL(file) : null }
       ]);
-      if (!input.value) {
+      if (!input.value.trim()) {
+        markCaptureText(scope, sid);
         input.value = file.name;
         input.dispatchEvent(new Event("input", { bubbles: true }));
       }
@@ -13471,7 +13496,8 @@
                 }
                 input.setRangeText(rawValue, ...cursor, "end");
                 // A barcode is captured text, including when it starts with a slash.
-                if (input.value.startsWith("/")) rememberSharedSlashDraft(scope, sid, input.value);
+                markCaptureText(scope, sid);
+                if (input.value.trimStart().startsWith("/")) rememberSharedSlashDraft(scope, sid, input.value);
                 input.dispatchEvent(new Event("input", { bubbles: true }));
                 cleanup();
                 input.focus();

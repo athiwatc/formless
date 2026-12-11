@@ -6562,6 +6562,15 @@ platform APIs leave the feature inactive and do not retry automatically.
   and URL fragments never reach it. Offline, the status pill says "offline
   · daemon unreachable" and the transcript says the daemon is offline. The
   CSP allows `manifest-src 'self'` and `worker-src 'self'` for this.
+  **Composer capture:** In a writable Session the Capture sheet can record
+  a voice note (playable mono WAV with duration), combine ordered photos into
+  a PDF, or use the browser's barcode detector to insert text at the caret
+  or attach a text note. Unsupported recording/scanning and denied microphone
+  access are explained in the sheet. Files remain in this tab, scoped to the
+  pairing and Session, until Send starts the normal attachment budget and upload
+  flow. Reloading loses unuploaded files. Inserted capture text is saved as
+  a local draft without automatic forecasts or file lookups until cleared or
+  submitted. Send still applies the configured forecast confirmation.
   Installed browsers that implement Web Share Target can share a title,
   text, URL, image, text file or PDF to Formless. The service worker stores
   the incoming content in the browser's IndexedDB until the client connects.

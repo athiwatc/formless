@@ -115,7 +115,12 @@ try:
         open_sheet()
         dialog.get_by_label("Scan a code from a photo").set_input_files(red)
         dialog.get_by_role("button", name="Attach as note").click()
+        # Let the ordinary 300 ms composer forecast debounce finish. Scans
+        # must stay local even if the user pauses before pressing Send.
+        page.wait_for_timeout(600)
         assert not page.evaluate("uploadFrames.some(f=>f.type.startsWith('attach_'))")
+        assert not page.evaluate("""uploadFrames.some(f=>f.type==='forecast_run' &&
+            (f.input.draft.includes('fixture-code') || f.input.draft==='voice-note.wav'))""")
         page.get_by_role("button", name="Send", exact=True).click()
         page.wait_for_function("!!window.sentFixture")
         sent = page.evaluate("sentFixture")

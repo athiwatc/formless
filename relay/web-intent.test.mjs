@@ -91,8 +91,8 @@ function setup(names, extras = {}) {
   if (names.some(name => ['rateButtons', 'retryRun'].includes(name))) {
     vm.runInContext(['currentRunTarget', 'ensureRunTarget'].map(fn).join('\n'), context);
   }
-  const storageFunctions = ['outboxStorageKey','draftStorageKey','attachmentStorageKey','sessionCacheKey','outboxLockName','sessionStorageKey','loadDraft','normalizeTextareaValue','sharedSlashDraftKey','sharedSlashDraftValue','rememberSharedSlashDraft','clearSharedSlashDraft','clearEditedSharedSlashDraft','isSharedSlashDraft','shareSendBlocked','clearShareAttachmentFailure','resolveFailedSharedFiles','clearSubmittedDraft','loadOutbox','saveDraft','restoreDraft','persistOutbox','hasOutboxLock','withOutboxLock','refreshOutbox','activateStorageScope','loadAttachmentInventory','saveAttachmentInventory','refreshAttachmentInventory','fetchFreshAttachmentInventory','enqueueOutbox','canFlushOutbox','discardOutbox','flushOutbox','onStorage'];
-  const dependencies = [...(names.includes('attachmentTags') ? ['attachmentReadWarning'] : []), ...(names.some(name => ['messageBody', 'renderHistory'].includes(name)) ? ['releaseAttachmentObjectUrls'] : []), ...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState', 'snapshotRetryActivity'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview'] : []), ...(names.some(name => ['pushOn', 'restorePushSubscription'].includes(name)) ? ['pushReplacementEndpoint'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
+  const storageFunctions = ['markCaptureText','hasCaptureText','clearCaptureText','outboxStorageKey','draftStorageKey','attachmentStorageKey','sessionCacheKey','outboxLockName','sessionStorageKey','loadDraft','normalizeTextareaValue','sharedSlashDraftKey','sharedSlashDraftValue','rememberSharedSlashDraft','clearSharedSlashDraft','clearEditedSharedSlashDraft','isSharedSlashDraft','shareSendBlocked','clearShareAttachmentFailure','resolveFailedSharedFiles','clearSubmittedDraft','loadOutbox','saveDraft','restoreDraft','persistOutbox','hasOutboxLock','withOutboxLock','refreshOutbox','activateStorageScope','loadAttachmentInventory','saveAttachmentInventory','refreshAttachmentInventory','fetchFreshAttachmentInventory','enqueueOutbox','canFlushOutbox','discardOutbox','flushOutbox','onStorage'];
+  const dependencies = [...(names.includes('attachmentTags') ? ['attachmentReadWarning'] : []), ...(names.some(name => ['messageBody', 'renderHistory'].includes(name)) ? ['releaseAttachmentObjectUrls'] : []), ...(names.some(name => ['decide', 'renderApproval'].includes(name)) ? ['approvalHelpSeen', 'rememberApprovalHelp'] : []), ...(names.includes('handleLaunchRoute') ? ['readPendingShareLaunch','rememberPendingShareLaunch','pendingShareLaunchForScope','clearPendingShareLaunch'] : []), ...(names.includes('openSession') ? ['restoreSessionRunState', 'snapshotRetryActivity'] : []), ...(names.includes('showNextAsk') ? ['configureAskInput', 'showAskError'] : []), ...(names.includes('scheduleForecast') ? ['renderForecastPreview','hasCaptureText','draftStorageKey'] : []), ...(names.some(name => ['pushOn', 'restorePushSubscription'].includes(name)) ? ['pushReplacementEndpoint'] : []), ...(names.some(name => storageFunctions.includes(name)) || names.includes('submit') || names.includes('openSession') || names.includes('acceptMention') || names.includes('acceptCommand') ? storageFunctions : [])];
   if (names.includes('showNextAsk')) vm.runInContext(source.slice(source.indexOf('  let askResolve'), source.indexOf('  /** Promise-based prompt')), context);
   if (names.includes('renderApproval') || names.includes('branchSummaryReviewText')) {
     const start = source.indexOf('  const BIDI =');
@@ -2101,6 +2101,55 @@ test('forecast hints debounce and reject stale draft, model, Session and attachm
     wait.resolve({ hint: 'stale', warnings: [] }); await fire;
     assert.notEqual(c.$('forecast-hint').textContent, 'stale');
   }
+});
+test('local capture text skips automatic forecasts and file lookups until submitted or cleared', async () => {
+  const prefs = memoryPrefs(), calls = [];
+  const options = { prefs, request: async frame => { calls.push(frame); return {}; }, closeMentions() {} };
+  const handlers = ['forecastStamp', 'scheduleForecast', 'markCaptureText', 'updateMentions', 'confirmForecast'];
+  const c = forecastContext(handlers, options);
+  c.$('input').value = 'ordinary';
+  c.scheduleForecast();
+  c.markCaptureText('test-room', 'A');
+  c.$('input').value = 'barcode';
+  c.saveDraft('A', 'barcode');
+  c.scheduleForecast();
+  await c.updateMentions();
+  await c.fire();
+  assert.deepEqual(calls, [], 'marking a capture cancels an outstanding draft preview');
+  const afterReload = forecastContext(handlers, options);
+  afterReload.$('input').value = afterReload.loadDraft('test-room', 'A') + ' with caption';
+  afterReload.saveDraft('A', afterReload.$('input').value);
+  afterReload.scheduleForecast();
+  await afterReload.fire();
+  assert.deepEqual(calls, []);
+  assert.equal(afterReload.hasCaptureText('other-room', 'A'), false);
+  assert.equal(afterReload.hasCaptureText('test-room', 'B'), false);
+  const confirming = afterReload.confirmForecast('A', afterReload.$('input').value);
+  afterReload.scheduleForecast(); // a composer repaint must not invalidate explicit Send
+  assert.equal(await confirming, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].for_send, true, 'explicit Send still runs the normal confirmation gate');
+  afterReload.clearSubmittedDraft('test-room', 'A', afterReload.$('input').value);
+  assert.equal(afterReload.hasCaptureText('test-room', 'A'), false);
+  afterReload.markCaptureText('test-room', 'A');
+  afterReload.saveDraft('A', 'another note');
+  afterReload.saveDraft('A', '');
+  assert.equal(afterReload.hasCaptureText('test-room', 'A'), false);
+  afterReload.$('input').value = 'ordinary again';
+  afterReload.scheduleForecast();
+  await afterReload.fire();
+  assert.equal(calls[1].input.draft, 'ordinary again');
+});
+test('a capture stays in memory when its local-only marker could not be saved', () => {
+  const prefs = memoryPrefs();
+  const save = prefs.set;
+  prefs.set = (key, value) => key.startsWith('local-capture:') ? false : save(key, value);
+  const c = setup(['markCaptureText'], { prefs });
+  c.markCaptureText('test-room', 'A');
+  assert.equal(c.saveDraft('A', 'local note'), false);
+  assert.equal(c.hasCaptureText('test-room', 'A'), true);
+  assert.equal(c.loadDraft('test-room', 'A'), 'local note');
+  assert.equal(prefs.get(c.draftStorageKey('test-room', 'A'), null), null);
 });
 test('current forecast hint shows compaction without changing the draft', async () => {
   const c = forecastContext(['forecastStamp', 'scheduleForecast'], { request: async () => ({hint:'~$0.04–0.11 · ~6 steps · will compact', warnings:['N comparable Runs']}) });
