@@ -1361,10 +1361,15 @@ async fn pending_post_hook_keeps_pipeline_routing_and_daemon_alive_until_complet
         reply.hold = true;
         f.queue(reply);
     }
-    let task = crate::routing_task_observation::Task::with_recorder(
+    let (tx, mut records) = mpsc::unbounded_channel();
+    let task = crate::routing_task_observation::Task::new(
         "pending-hook",
         None,
-        f.d().routing_recorder.clone(),
+        Arc::new(move |event| {
+            if let crate::routing_task_observation::Event::Closed(record) = event {
+                tx.send(record).unwrap();
+            }
+        }),
     )
     .unwrap();
     let call = ToolCall {
@@ -1414,19 +1419,12 @@ async fn pending_post_hook_keeps_pipeline_routing_and_daemon_alive_until_complet
     .await
     .unwrap();
     assert!(f.d().pipeline_policies.locked().lookup(&run).is_none());
-    let batch = f.d().routing_recorder.try_take().unwrap();
-    let calls: Vec<_> = batch
-        .receipts
-        .iter()
-        .filter_map(|receipt| match receipt {
-            crate::routing_recorder::Receipt::Call(call) => Some(call),
-            _ => None,
-        })
-        .collect();
-    assert_eq!(calls.len(), 2);
-    for call in calls {
-        assert_eq!(call.task_ids, task.ids());
-    }
-    drop(batch);
+    task.finish(crate::routing_task_observation::TaskOutcome::Completed);
+    let record = records.try_recv().unwrap();
+    assert_eq!(record.id, task.id());
+    assert_eq!(
+        record.expected_calls, 2,
+        "both worker and hook belong to the original task"
+    );
     f.shutdown().await;
 }
