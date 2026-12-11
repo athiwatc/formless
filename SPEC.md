@@ -1950,6 +1950,38 @@ pasting paths.
   work. Once every step is done and no Run is active it folds to
   "✓ Plan done (n/n)".
 
+### 5.8.1 Persistent shared Goals
+
+- A Goal is a durable user task ledger, not a Run plan, topic workflow, or
+  memory note. It has a title, acceptance criteria, `open`/`closed` status,
+  and ordered subtasks with `todo`/`doing`/`blocked`/`done` status, optional
+  due dates, and dependencies on other subtasks in the same Goal. A satisfied
+  subtask may link to its Run, Invocation, and artifact.
+- Creating a Goal explicitly links its creating Session. Other Sessions and
+  scheduled Jobs are linked explicitly; a Job link makes the Goal visible to
+  its configured Session and to Sessions recorded for its Runs. No Goal is
+  inherited from a shared Topic or copied into an unrelated Session. Links
+  across Topic scopes are refused, including for Job Sessions. Topic and
+  harness workflows remain user-defined and independent of Goal subtasks.
+- Open linked Goals are projected as framed data into the Session's system
+  context and refreshed after edits. Projection never changes stored Goal
+  bytes or transcript messages. Goal content is not included in compaction
+  summarizer input or checkpoints; after compaction and daemon restart, the
+  same stored content is projected again. Closed Goals remain archived and
+  are excluded from prompts unless explicitly requested by a management
+  client.
+- `manage_goal` creates, edits, links, closes, and lists Goals and subtasks;
+  the protocol also exposes `ListGoals` and `ManageGoal`. The CLI supports
+  `formless goals`; the TUI `/goals` lists the current Session's Goals and
+  `/goals all` lists them globally; desktop offers global and active-Session
+  Goal lists, and web Settings can filter by Session or show Goals globally.
+  Clients distinguish blocked and overdue subtasks. Goal status does
+  not replace `update_plan` or impose a workflow on a Topic.
+- The Goal ledger schema remains an unnumbered draft outside the ordered
+  migration queue until its owner confirms a merged predecessor and the
+  combined upgrade is verified on disposable data. Do not integrate or
+  renumber this draft before that confirmation.
+
 ### 5.9 Step mode
 
 - `/step` (`SetStepMode {session_id, on}`; `GetSession.step_mode`) makes
@@ -5863,6 +5895,7 @@ the TUI. Command-specific arguments and defaults are available through
 | `formless doctor` | `--json`, `--fix`, `--restore-drill` | Diagnose setup, apply safe fixes, or rehearse the newest backup. |
 | `formless export-all` | `--sessions`, `-o FILE` / `--output FILE`, `--overwrite` | Write a portable setup bundle, optionally including Session transcripts. To replace a file, pass `--overwrite` with `--output`. |
 | `formless gc` | `--dry-run`, `--json` | Free reclaimable storage or preview what would be freed. |
+| `formless goals` | `list`, `create`, `update`, `close`, `link-session`, `link-job`, `add-subtask`, `update-subtask` | Manage persistent shared Goals and dependency-aware subtasks through explicit Session and Job links. |
 | `formless help` | Optional command path, such as `sessions show` | Print help for the CLI or a nested command. |
 | `formless import-all` | `FILE` | Add a portable setup bundle without overwriting existing entries. |
 | `formless jobs` | `list`, `add`, `run`, `history ID [--limit N]`, `enable`, `disable`, `rm` | Manage scheduled prompts and inspect their history. |

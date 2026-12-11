@@ -1594,6 +1594,7 @@ impl Engine {
     }
 
     fn select(&mut self, session_id: Option<String>, generation: u64) {
+        let session_changed = self.active != session_id;
         self.live_overlay = Default::default();
         self.reader.clear();
         self.active = session_id;
@@ -1602,6 +1603,20 @@ impl Engine {
         self.dirty_session = true;
         if self.ready {
             self.subscribe();
+            if session_changed && self.page == Some(Destination::SessionGoals) {
+                self.pending.retain(|_, pending| {
+                    !matches!(
+                        pending,
+                        Pending::Page {
+                            destination: Destination::SessionGoals,
+                            ..
+                        }
+                    )
+                });
+                self.outgoing
+                    .retain(|request| self.pending.contains_key(&request.id));
+                self.load_page(Destination::SessionGoals);
+            }
         }
     }
 
@@ -1679,18 +1694,25 @@ impl Engine {
         {
             return;
         }
-        let request = match crate::manage::list_request(destination) {
-            Some(request) => request,
-            None => match destination {
-                Destination::Metrics => Request::RunMetrics {
-                    limit: Some(100),
-                    session_id: None,
-                    since: None,
+        let request = if destination == Destination::SessionGoals {
+            Request::ListGoals {
+                session_id: Some(self.active.clone().unwrap_or_default()),
+                include_closed: false,
+            }
+        } else {
+            match crate::manage::list_request(destination) {
+                Some(request) => request,
+                None => match destination {
+                    Destination::Metrics => Request::RunMetrics {
+                        limit: Some(100),
+                        session_id: None,
+                        since: None,
+                    },
+                    Destination::Proposals => Request::ListProposals,
+                    Destination::Settings => Request::GetSettings,
+                    _ => return,
                 },
-                Destination::Proposals => Request::ListProposals,
-                Destination::Settings => Request::GetSettings,
-                _ => return,
-            },
+            }
         };
         self.request(
             request,
@@ -2635,6 +2657,10 @@ impl Engine {
                             | (Destination::Skills, Event::SkillsChanged)
                             | (Destination::Memory, Event::MemoryUpdated)
                             | (Destination::Jobs, Event::JobsChanged)
+                            | (
+                                Destination::Goals | Destination::SessionGoals,
+                                Event::GoalsChanged
+                            )
                     );
                     if refresh {
                         self.invalidate_page(destination);
@@ -6062,6 +6088,31 @@ mod tests {
                 matches!(engine.updates.last(), Some(Update::Page { destination: d, result: Ok(_), .. }) if *d == destination)
             );
         }
+    }
+
+    #[test]
+    fn session_goals_reload_for_the_new_active_session() {
+        let mut engine = ready();
+        engine.select(Some("session-a".into()), 1);
+        let subscribe = engine.outgoing.pop_front().unwrap();
+        respond(
+            &mut engine,
+            subscribe.id,
+            json!({"subscribed":true,"conn":1}),
+        );
+        engine.load_page(Destination::SessionGoals);
+        let stale = engine.outgoing.front().unwrap().id;
+        assert!(matches!(
+            &engine.outgoing.front().unwrap().request,
+            Request::ListGoals { session_id: Some(id), .. } if id == "session-a"
+        ));
+
+        engine.select(Some("session-b".into()), 2);
+        assert!(!engine.outgoing.iter().any(|request| request.id == stale));
+        assert!(engine.outgoing.iter().any(|request| matches!(
+            &request.request,
+            Request::ListGoals { session_id: Some(id), .. } if id == "session-b"
+        )));
     }
 
     #[test]
