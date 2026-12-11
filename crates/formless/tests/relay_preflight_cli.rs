@@ -193,7 +193,7 @@ fn successful_off_preflight_warns_and_saves_the_requested_url() {
     );
     assert!(String::from_utf8_lossy(&output.stderr)
         .contains("warning: relay push notifications are not configured"));
-    let persisted = Config::load(&fixture.paths).unwrap();
+    let persisted = Config::load_file_only(&fixture.paths).unwrap();
     assert!(persisted.relay.enabled);
     assert_eq!(persisted.relay.url, url);
     assert_eq!(
@@ -208,6 +208,7 @@ fn successful_preflight_preserves_config_updates_made_while_health_is_pending() 
     let (url, request_received, release_response, health) = delayed_health_fixture();
     let mut command = fixture.command(&["relay", "enable", "--url", &url]);
     let child = command
+        .env("FORMLESS_MODEL", "environment-only-model")
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -216,7 +217,7 @@ fn successful_preflight_preserves_config_updates_made_while_health_is_pending() 
         .recv_timeout(Duration::from_secs(5))
         .unwrap();
 
-    let mut concurrent = Config::load(&fixture.paths).unwrap();
+    let mut concurrent = Config::load_file_only(&fixture.paths).unwrap();
     concurrent.provider.model = "updated-during-preflight".into();
     concurrent.save(&fixture.paths).unwrap();
     release_response.send(()).unwrap();
@@ -228,7 +229,7 @@ fn successful_preflight_preserves_config_updates_made_while_health_is_pending() 
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    let persisted = Config::load(&fixture.paths).unwrap();
+    let persisted = Config::load_file_only(&fixture.paths).unwrap();
     assert!(persisted.relay.enabled);
     assert_eq!(persisted.relay.url, url);
     assert_eq!(persisted.provider.model, "updated-during-preflight");
