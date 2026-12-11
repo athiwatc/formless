@@ -9356,8 +9356,15 @@ fn mcp_cmd(paths: Paths, action: McpAction) -> Result<()> {
                 lines: Some(lines),
             })?;
             let tail = r["lines"].as_array().cloned().unwrap_or_default();
-            if tail.is_empty() {
-                println!("(no output in {})", r["file"].as_str().unwrap_or_default());
+            if let Some(message) = r["message"].as_str() {
+                println!("{message}");
+            } else if let Some(file) = r["file"].as_str() {
+                if let Some(bytes) = r["bytes"].as_u64() {
+                    println!("{file} ({bytes} bytes)");
+                }
+                if tail.is_empty() {
+                    println!("(no output in {file})");
+                }
             }
             for l in tail {
                 println!("{}", l.as_str().unwrap_or_default());

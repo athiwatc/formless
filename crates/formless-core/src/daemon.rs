@@ -5642,24 +5642,24 @@ impl Daemon {
             }
             Request::McpServerLog { name, lines } => {
                 let cfg = self.config()?;
-                if !cfg.mcp.servers.contains_key(&name) {
-                    return Err(anyhow::Error::new(RequestFailure::not_found(format!(
-                        "no MCP server '{name}'"
-                    ))));
+                let server = cfg.mcp.servers.get(&name).with_context(|| {
+                    RequestFailure::not_found(format!("no MCP server '{name}'"))
+                })?;
+                if server.transport == "http" {
+                    return Ok(json!({"name":name, "file":null, "bytes":0, "lines":[],
+                        "message":"No stderr log (remote server)."}));
                 }
-                let file = crate::mcp_log::path(&self.paths, &name);
+                let file = crate::mcp_log::path(&self.paths, &name)?;
                 let log = file.clone();
+                let server = server.clone();
                 let lines = lines.unwrap_or(50).clamp(1, 1000);
-                let recent =
-                    tokio::task::spawn_blocking(move || crate::mcp_log::read_lines(&log, lines))
-                        .await?
-                        .unwrap_or_default();
-                let server = &cfg.mcp.servers[&name];
-                let tail = recent
-                    .iter()
-                    .map(|line| crate::mcp_catalog::redact_server_text(server, line))
-                    .collect::<Vec<_>>();
-                Ok(json!({"name": name, "file": file.display().to_string(), "lines": tail}))
+                let (bytes, tail) = tokio::task::spawn_blocking(move || {
+                    crate::mcp_log::read_lines(&log, lines, &server)
+                })
+                .await??;
+                Ok(
+                    json!({"name": name, "file": file.display().to_string(), "bytes":bytes, "lines": tail}),
+                )
             }
             Request::ListMcpTools { name } => {
                 let cfg = self.config()?;
@@ -12283,6 +12283,7 @@ impl Daemon {
                     v.disabled = true;
                     v.trusted = false;
                     server_review.push(json!({"name":k, "target":crate::mcp_catalog::safe_target(&v), "disabled":true, "trusted":false}));
+                    crate::mcp_log::remove(&self.paths, &k)?;
                     cfg.mcp.servers.insert(k, v);
                     count(&mut added, "mcp_servers");
                 } else {
@@ -18722,6 +18723,8 @@ impl Daemon {
                 bail!("server already configured");
             }
             self.with_store(|st| st.revoke_mcp_server(name))?;
+            // A newly added name may have a stale log from an older daemon.
+            crate::mcp_log::remove(&self.paths, name)?;
             cfg.mcp.servers.insert(name.to_string(), server);
             Ok(true)
         })?;
@@ -18743,6 +18746,10 @@ impl Daemon {
                 ))));
             }
             self.with_store(|st| st.revoke_mcp_server(name))?;
+            // Legacy invalid names cannot own a managed log, but remain removable.
+            if crate::mcp_auth::server_name_is_safe(name) {
+                crate::mcp_log::remove(&self.paths, name)?;
+            }
             cfg.mcp.servers.remove(name);
             Ok(true)
         })?;

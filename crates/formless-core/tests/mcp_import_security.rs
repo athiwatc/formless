@@ -566,20 +566,48 @@ async fn copying_values_is_explicit_and_list_and_stderr_json_mask_short_password
         "security overview must use the same safe targets"
     );
     std::fs::create_dir_all(paths.data_dir.join("mcp")).unwrap();
-    std::fs::write(
-        paths.data_dir.join("mcp/database.log"),
-        "postgresql://u:pw@h/db password pw K=s3cr3t",
-    )
-    .unwrap();
-    let view = daemon
+    let log = paths.data_dir.join("mcp/database.log");
+    let body = "postgresql://u:pw@h/db password pw K=s3cr3t\n-----BEGIN PRIVATE KEY-----\nprivate-material\n-----END PRIVATE KEY-----";
+    std::fs::write(&log, body).unwrap();
+    let request = || Request::McpServerLog {
+        name: "database".into(),
+        lines: Some(2),
+    };
+    let view = daemon.handle(request()).await.unwrap();
+    assert_eq!(view["bytes"], body.len());
+    assert_eq!(view["file"], log.to_str().unwrap());
+    let text = view["lines"].to_string();
+    assert!(!text.contains("pw") && !text.contains("s3cr3t") && !text.contains("private-material"));
+    assert!(text.contains("[REDACTED private key]"));
+    let remote = daemon
         .handle(Request::McpServerLog {
-            name: "database".into(),
+            name: "remote".into(),
             lines: None,
         })
         .await
-        .unwrap()
-        .to_string();
-    assert!(!view.contains("pw") && !view.contains("s3cr3t"));
+        .unwrap();
+    assert!(remote["file"].is_null());
+    assert_eq!(remote["message"], "No stderr log (remote server).");
+
+    daemon
+        .handle(Request::RemoveMcpServer {
+            name: "database".into(),
+        })
+        .await
+        .unwrap();
+    assert!(!log.exists());
+    // Older daemons could leave a removed server's log on disk.
+    std::fs::write(&log, "old identity").unwrap();
+    daemon
+        .handle(Request::AddMcpServer {
+            name: "database".into(),
+            server: json!({"command":"unused","disabled":true}),
+        })
+        .await
+        .unwrap();
+    let empty = daemon.handle(request()).await.unwrap();
+    assert_eq!(empty["bytes"], 0);
+    assert_eq!(empty["lines"], json!([]));
     release(&env, &paths, daemon).await;
 }
 

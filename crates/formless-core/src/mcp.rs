@@ -348,7 +348,7 @@ impl Connection {
         if cfg.command.is_empty() {
             return Err(anyhow!("MCP server '{name}' has no command"));
         }
-        let log_path = crate::mcp_log::path(paths, name);
+        let log_path = crate::mcp_log::path(paths, name)?;
         std::fs::create_dir_all(paths.data_dir.join("mcp"))?;
         let log = crate::mcp_log::open(&log_path)?;
         let mut cmd = tokio::process::Command::new(&cfg.command);
