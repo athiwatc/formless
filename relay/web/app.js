@@ -2417,6 +2417,7 @@
           running ? h("span", { class: "running", title: "running", "aria-hidden": "true" })
             : paused ? h("span", { class: "state", title: "paused", "aria-hidden": "true" }, "⏸") : null,
           h("span", { class: "name", title: s.name, style: "padding-inline-start:" + (row.depth * 0.75) + "rem" }, s.pinned ? "★ " : null, row.depth ? "↳ " : null, s.name,
+            (s.tags || []).some(t => t.startsWith("comparison:")) && s.forked_from ? h("span", {class:"muted"}, " · Comparison") : null,
             row.note ? h("span", { class: "muted lineage", title: row.note }, " · " + row.note) : null,
             s.preview ? h("span", { class: "preview", title: s.preview }, s.preview) : null),
           h("span", { class: "when", "data-updated-at": s.updated_at,
@@ -11452,11 +11453,26 @@
         if (here) {
           const modelLabel = (r) => r.served_model && r.served_model.name !== r.model
             ? r.model + " → " + r.served_model.name + " (via " + r.served_model.via + ")" : r.model;
+          const channel = S.channel, conn = S.conn;
+          const stillHere = () => S.current === ev.session_id && S.channel === channel && S.conn === conn;
           const cols = ev.results.map((r) => h("div", { class: "compare-col" },
             h("h3", null, modelLabel(r)),
             h("div", { class: "muted" }, r.status + " · " + uiFixed(r.duration_ms / 1000, 1) + "s · " + r.tokens + " tokens · " + r.steps + " steps" + (r.cost != null ? " · " + uiMoney(r.cost, 4) : "")),
             h("div", { class: "compare-answer" }, markdown(r.answer || "(no answer)")),
-            h("button", { class: "btn small", type: "button", onclick: (e) => { closeDialog(e.currentTarget.closest(".backdrop")); openSession(r.session_id); } }, "Continue in this Session")));
+            h("button", { class: "btn small", type: "button", onclick: (e) => { closeDialog(e.currentTarget.closest(".backdrop")); openSession(r.session_id); } }, "Continue in this Session"),
+            h("button", { class: "btn small", type: "button", onclick: async (e) => {
+              const dialog = e.currentTarget.closest(".backdrop");
+              if (!stillHere()) return;
+              const others = ev.results.filter(other => other.session_id !== r.session_id && other.session_id !== ev.session_id);
+              const ok = await ask({title: "Keep " + modelLabel(r) + " and delete other forks?", text: others.map(modelLabel).join(", "), ok:"Delete other forks", danger:true});
+              if (!ok || !stillHere()) return;
+              closeDialog(dialog);
+              for (const other of others) {
+                if (!stillHere()) return;
+                if (!await act({type:"delete_session", id:other.session_id})) return;
+              }
+              await refreshSessions();
+            } }, "Keep this fork and delete the others")));
           modal("Compare: " + ev.results.map(modelLabel).join(" vs "), h("div", { class: "compare" }, cols));
         }
         break;

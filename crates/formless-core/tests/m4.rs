@@ -3679,12 +3679,41 @@ async fn compare_runs_each_model_in_a_fork_and_reports_both() {
                 break results;
             }
         };
+        let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+        for table in ["routing_tasks", "routing_calls"] {
+            let count: i64 = db
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |row| {
+                    row.get(0)
+                })
+                .unwrap();
+            assert_eq!(count, 0, "comparison Runs should not train the router");
+        }
         assert!(saw_limits);
         assert_eq!(results.len(), 2);
         for model in ["alpha", "beta"] {
             let result = results.iter().find(|r| r.model == model).unwrap();
             assert_eq!(result.answer, format!("answer from {model}"));
             assert_ne!(result.session_id, id, "each in its own fork");
+            let fork = store.get_session(&result.session_id).unwrap().unwrap();
+            assert_eq!(fork.forked_from.as_ref(), Some(&id));
+            assert!(fork.tags.iter().any(|tag| tag.starts_with("comparison:")));
+            let retagged = store
+                .set_session_tags(&fork.id, &["review".into()])
+                .unwrap()
+                .unwrap();
+            assert!(retagged
+                .tags
+                .iter()
+                .any(|tag| tag.starts_with("comparison:")));
+            let search = |query| {
+                store
+                    .search_sessions(query, 50)
+                    .unwrap()
+                    .into_iter()
+                    .any(|hit| hit.session_id == fork.id)
+            };
+            assert!(!search("answer from"));
+            assert!(search("in:comparisons answer from"));
             let messages = store.list_messages(&result.session_id).unwrap();
             let users: Vec<_> = messages.iter().filter(|m| m.role == "user").collect();
             assert_eq!(users.last().unwrap().content, expected);

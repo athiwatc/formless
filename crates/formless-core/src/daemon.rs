@@ -10032,6 +10032,9 @@ impl Daemon {
                     let fork = st
                         .set_session_model(&fork.id, Some(model.clone()), None)?
                         .context("fork disappeared")?;
+                    let fork = st
+                        .set_session_tags(&fork.id, &[format!("comparison:{comparison_id}")])?
+                        .context("fork disappeared")?;
                     let message = st.append_message(&fork.id, "user", &text)?;
                     let input = ForecastInput {
                         session_id: Some(fork.id.clone()),
