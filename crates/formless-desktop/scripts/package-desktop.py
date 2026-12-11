@@ -316,13 +316,15 @@ def package(args, cli_binary=None):
     platform = {"darwin": "macos", "win32": "windows", "linux": "linux"}.get(sys.platform)
     if platform is None:
         raise ValueError("unsupported packaging host: " + sys.platform)
-    rustc = run(["rustc", "-vV"], repository)
+    # rustup selects the nearest toolchain file from the working directory,
+    # not Cargo's --manifest-path. The desktop and CLI pins are independent.
+    rustc = run(["rustc", "-vV"], desktop)
     host = next(line.removeprefix("host: ") for line in rustc.splitlines() if line.startswith("host: "))
-    common = ["--manifest-path", "crates/formless-desktop/Cargo.toml", "--locked",
+    common = ["--manifest-path", "Cargo.toml", "--locked",
               "--no-default-features", "--features", ",".join(SHIPPING_FEATURES)]
     if args.offline:
         common.append("--offline")
-    metadata = json.loads(run(["cargo", "metadata", *common, "--format-version", "1", "--filter-platform", host], repository))
+    metadata = json.loads(run(["cargo", "metadata", *common, "--format-version", "1", "--filter-platform", host], desktop))
     graph = shipping_graph(metadata)  # Refuse server/validation inputs before a build.
     command = ["cargo", "build", *common, "--bin", "formless-desktop", "--message-format=json-render-diagnostics"]
     if args.profile == "release":
@@ -330,7 +332,7 @@ def package(args, cli_binary=None):
     built = set()
     binary = None
     root_features = None
-    with subprocess.Popen(command, cwd=repository, stdout=subprocess.PIPE, encoding="utf-8") as process:
+    with subprocess.Popen(command, cwd=desktop, stdout=subprocess.PIPE, encoding="utf-8") as process:
         for line in process.stdout:
             event = json.loads(line)
             if event.get("reason") == "compiler-artifact":
@@ -369,7 +371,7 @@ def package(args, cli_binary=None):
     if not valid:
         raise ValueError("binary format does not match the native packaging host")
     relative = binary.resolve().relative_to(Path(metadata["target_directory"]).resolve())
-    targets = run(["rustc", "--print", "target-list"], repository).splitlines()
+    targets = run(["rustc", "--print", "target-list"], desktop).splitlines()
     if relative.parts[0] in targets and relative.parts[0] != host:
         raise ValueError("the Cargo configuration selected a cross target; use a native build configuration")
     own = next(item for item in metadata["packages"] if item["name"] == "formless-desktop")
@@ -412,6 +414,7 @@ def package(args, cli_binary=None):
         provenance = {"commit": commit, "dirty": dirty, "profile": args.profile, "target": host,
                       "version": version, "binary_sha256": digest(executable),
                       "lockfile_sha256": digest(desktop / "Cargo.lock"), "build_command": command,
+                      "build_working_directory": desktop.relative_to(repository).as_posix(),
                       "distribution": "development only; no distribution signing performed",
                       "native_acceptance": False,
                       "shipping_graph": graph,

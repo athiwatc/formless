@@ -439,12 +439,17 @@ class Packaging(unittest.TestCase):
                 self.assertIsNone(encoding)
                 return b""
             if arguments == ["rustc", "-vV"]:
+                self.assertEqual(_cwd, desktop)
                 return "host: aarch64-apple-darwin"
             if arguments[:2] == ["cargo", "metadata"]:
+                self.assertEqual(_cwd, desktop)
+                self.assertEqual(arguments[arguments.index("--manifest-path") + 1], "Cargo.toml")
                 return json.dumps(metadata)
             if arguments[:2] == ["cargo", "build"]:
+                self.assertEqual(_cwd, repository)
                 return json.dumps(dict(reason="compiler-artifact", target=dict(name="formless"), executable=str(binary)))
             if arguments == ["rustc", "--print", "target-list"]:
+                self.assertEqual(_cwd, desktop)
                 return "aarch64-apple-darwin"
             if arguments[:2] == ["otool", "-l"]:
                 self.assertIsNone(encoding)
@@ -460,6 +465,8 @@ class Packaging(unittest.TestCase):
             process.wait.return_value = 0
 
             def windows_build_pipe(_command, *, cwd, stdout, encoding=None, text=False):
+                self.assertEqual(cwd, desktop)
+                self.assertEqual(_command[_command.index("--manifest-path") + 1], "Cargo.toml")
                 output = json.dumps(artifact, ensure_ascii=False).encode("utf-8")
                 process.stdout = [output.decode(encoding or "cp1252") if encoding or text else output]
                 return popen.return_value
