@@ -1102,6 +1102,8 @@ async fn exact_32mib_ipc_request_crosses_the_native_relay_wire() {
             break;
         }
     }
+    // The Ping response alone does not prove that every delivery was ACKed.
+    ws.drain_up_to(0).await;
     assert!(ws.biggest <= 64 * 1024 + 1024);
     assert!(ws.biggest > 64 * 1024);
     shutdown.cancel();

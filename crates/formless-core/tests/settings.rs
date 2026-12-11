@@ -198,6 +198,15 @@ fn set_key_validates_types_keys_and_the_allow_list() {
     c.set_key("provider.fallback_models", serde_json::json!(["a", "b"]))
         .unwrap();
     assert_eq!(c.provider.fallback_models, ["a", "b"]);
+    c.set_key("provider.utility_model", serde_json::json!("cheap"))
+        .unwrap();
+    assert_eq!(c.provider.utility_model.as_deref(), Some("cheap"));
+    assert!(c
+        .set_key("provider.utility_model", serde_json::json!(1))
+        .is_err());
+    c.set_key("provider.utility_model", serde_json::Value::Null)
+        .unwrap();
+    assert_eq!(c.provider.utility_model, None);
     assert!(
         c.set_key("tools.inline_limit", serde_json::json!("lots"))
             .is_err(),
@@ -214,11 +223,33 @@ fn set_key_validates_types_keys_and_the_allow_list() {
     assert!(c
         .set_key("provider.api_style", serde_json::json!(1))
         .is_err());
-    assert!(
-        c.set_key("tools.inline_limitt", serde_json::json!(3))
-            .is_err(),
-        "typo caught"
-    );
+    let unknown = c
+        .set_key("tools.inline_limitt", serde_json::json!(3))
+        .unwrap_err()
+        .to_string();
+    let unknown_null = c
+        .set_key("tools.inline_limitt", serde_json::Value::Null)
+        .unwrap_err()
+        .to_string();
+    assert_eq!(unknown_null, unknown);
+    c.set_key(
+        "provider.model_context_tokens.unused",
+        serde_json::Value::Null,
+    )
+    .unwrap();
+    assert!(c
+        .setting_value("provider.model_context_tokens.unused")
+        .unwrap()
+        .is_none());
+    c.set_key("provider.api_style", serde_json::json!("Responses"))
+        .unwrap();
+    assert_eq!(c.provider.api_style, "responses");
+    c.set_key("tools.search", serde_json::json!("KEYWORD"))
+        .unwrap();
+    assert_eq!(c.tools.search, "keyword");
+    c.set_key("naming.model", serde_json::json!("LFM2.5-350M"))
+        .unwrap();
+    assert_eq!(c.naming.model, "lfm2.5-350m");
     for blocked in [
         "provider.base_url",
         "provider.extra_headers",
@@ -232,6 +263,75 @@ fn set_key_validates_types_keys_and_the_allow_list() {
             "{blocked}"
         );
     }
+}
+
+#[test]
+fn tui_language_accepts_regional_locale_tags() {
+    let mut config = Config::default();
+    config
+        .set_key("tui.language", serde_json::json!("th-TH"))
+        .unwrap();
+    assert_eq!(config.tui.language, "th-TH");
+    config
+        .set_key("tui.language", serde_json::json!("th_TH.UTF-8"))
+        .unwrap();
+    assert_eq!(config.tui.language, "th_TH.UTF-8");
+    config
+        .set_key("tui.language", serde_json::json!(" th-TH "))
+        .unwrap();
+    assert_eq!(config.tui.language, " th-TH ");
+    let error = config
+        .set_key("tui.language", serde_json::json!("fr-FR"))
+        .unwrap_err();
+    assert!(error.to_string().contains("must be one of"));
+    assert!(config
+        .set_key("tui.language", serde_json::json!("th-"))
+        .is_err());
+    assert!(config
+        .set_key("tui.language", serde_json::json!("th-TH.bad!"))
+        .is_err());
+    assert!(config
+        .set_key("tui.language", serde_json::json!("th-TH.UTF-8@bad!"))
+        .is_err());
+    assert!(config
+        .set_key("tui.language", serde_json::json!("th-.UTF-8"))
+        .is_err());
+}
+
+#[test]
+fn provider_model_meta_default_setter_and_validation() {
+    use serde_json::json;
+
+    let mut cfg = Config::default();
+    assert!(cfg.provider.model_meta.is_empty());
+
+    let configured = json!({
+        "gpt-5-custom": {"vision":true,"tools":false,"efforts":["xhigh"]}
+    });
+    cfg.set_key("provider.model_meta", configured.clone())
+        .unwrap();
+    assert_eq!(
+        cfg.setting_value("provider.model_meta").unwrap(),
+        Some(configured)
+    );
+
+    let before = cfg.provider.model_meta.clone();
+    assert!(cfg
+        .set_key("provider.model_meta.gpt-5-custom", json!({"vision":"true"}))
+        .is_err());
+    assert_eq!(cfg.provider.model_meta, before);
+
+    let entry = json!({"vision":false,"tools":true,"efforts":["ultra"]});
+    cfg.set_key("provider.model_meta.vendor/qwen2.5", entry.clone())
+        .unwrap();
+    assert_eq!(
+        cfg.setting_value("provider.model_meta.vendor/qwen2.5")
+            .unwrap(),
+        Some(entry)
+    );
+    assert!(formless_core::config::is_model_setting(
+        "provider.model_meta.vendor/qwen2.5"
+    ));
 }
 
 #[tokio::test(flavor = "multi_thread")]

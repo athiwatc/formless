@@ -1,3 +1,31 @@
+//! # Unsafe code inventory
+//!
+//! The following modules cross native API boundaries.
+//!
+//! - `win_pipe` builds owner-only descriptors and reads the process token.
+//!   `daemon` creates named pipes, detaches processes and checks the effective UID.
+//!   `logs` redirects standard streams and handles platform console resources.
+//! - `local_harness/pi`, `local_harness_probe`, `mcp` and `topic_orchestrator`
+//!   manage child processes and process groups. `service` looks up the Unix account,
+//!   and `url_opener` invokes the Windows shell.
+//! - `artifact_delete`, `artifact_delete_windows_directory`, `attachment_access`,
+//!   `paths`, `profile_lock` and `user_commands` use native directory, file
+//!   identity, descriptor and ownership APIs. `pipeline_output`,
+//!   `pipeline_output_windows` and `run_files_windows` handle output permissions.
+//! - `review_file_io`, `review_file_windows`, `review_journal`,
+//!   `review_retained_windows`, `review_unix_metadata` and `review_windows_namespace`
+//!   check file identity and metadata, preserve attributes, and publish reviewed files.
+//! - `forecast_snapshot` and `forecast_snapshot_macos` read SQLite files through
+//!   the native VFS and check platform locking behavior.
+//!
+//! Test-only sites include SQLite tracing in `attachment_expiry`,
+//! `forecast_report_storage_tests`, `routing_storage` and `storage_forecast`,
+//! SQLite/VFS fixtures in `forecast_snapshot_tests`, filesystem fixtures in
+//! `artifact_delete_tests` and `artifact_delete_windows_tests`, and child-process
+//! checks in `local_harness/opencode_tests` and `topic_orchestrator_tests`.
+//! Integration tests in `prepared_file_search` and `storage_perf` instrument
+//! the system allocator. `windows_pipe` inspects the pipe DACL.
+
 pub mod anthropic;
 mod approval_preview;
 mod artifact_delete;
@@ -9,6 +37,8 @@ pub mod auth;
 pub mod backup_verification;
 mod budget;
 pub mod bundle_json;
+mod canvas;
+pub mod capability;
 pub mod config;
 pub mod daemon;
 pub mod descriptions;
@@ -37,6 +67,7 @@ mod mcp_log;
 pub mod memory;
 mod model_test_cache;
 pub mod namer;
+mod office_documents;
 pub mod onboarding;
 pub mod optimiser;
 mod optimiser_statistics;
@@ -49,6 +80,7 @@ pub mod presets;
 mod probe_policy;
 pub mod profile_lock;
 pub mod profile_setup;
+pub mod profile_transfer;
 pub mod provenance;
 pub mod provider;
 mod rate_limits;
@@ -73,6 +105,7 @@ pub mod scripts;
 pub mod secrets;
 mod sensitive_reads;
 pub mod service;
+pub mod session_import;
 pub mod setup_draft;
 pub mod skills;
 pub mod storage;
@@ -82,6 +115,7 @@ pub mod tokens;
 pub mod tool_compatibility;
 pub mod tools;
 pub mod transcript;
+pub mod url_opener;
 pub mod user_commands;
 pub mod webui;
 #[cfg(windows)]

@@ -12,11 +12,106 @@ use std::{
     net::TcpListener,
     path::PathBuf,
     process::{Child, Command, Output, Stdio},
-    sync::atomic::{AtomicU64, Ordering},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 const BEGIN: &str = "PRIVATE_DOCTOR_STDOUT_BEGIN\n";
 const END: &str = "PRIVATE_DOCTOR_STDOUT_END\n";
+
+#[test]
+fn naming_status_reports_auto_download_and_model_size() {
+    let f = Fixture::new();
+    let mut cfg = Config::load(&f.paths).unwrap();
+    cfg.naming.enabled = true;
+    let status = super::naming_model_status(&f.paths, &cfg);
+    assert!(status.contains("not installed"), "{status}");
+    assert!(status.contains("auto-download"), "{status}");
+    assert!(!status.contains("auto-download on first use"), "{status}");
+    assert!(status.contains("409 MiB"), "{status}");
+}
+
+#[test]
+fn doctor_reports_model_alias_cycles_without_a_configured_provider() {
+    let f = Fixture::new();
+    std::fs::write(
+        &f.paths.config_file(),
+        "[provider]\nbase_url = \"\"\nmodel = \"\"\n\n[provider.aliases]\nfast = \"middle\"\nmiddle = \"fast\"\n",
+    )
+    .unwrap();
+
+    let problems = super::doctor_report(&f.paths, true).unwrap();
+    let alias_problem = problems
+        .iter()
+        .find(|problem| problem.what.contains("invalid model aliases"))
+        .expect("doctor should report the invalid alias configuration");
+    assert!(
+        alias_problem.what.contains("cycle"),
+        "{}",
+        alias_problem.what
+    );
+    f.assert_no_provider_calls();
+}
+
+#[test]
+fn doctor_reports_aliases_shadowing_listed_custom_model_ids() {
+    let provider = formless_core::config::ProviderCfg {
+        aliases: [("custom-real-id".into(), "friendly".into())].into(),
+        ..Default::default()
+    };
+    let problem =
+        super::doctor_model_alias_problem("default", &provider, &["custom-real-id".into()])
+            .expect("doctor should reject aliases that shadow listed endpoint IDs");
+
+    assert!(
+        problem.what.contains("shadows a real model id"),
+        "{}",
+        problem.what
+    );
+}
+
+#[test]
+fn doctor_suggests_a_cheaper_imported_model_for_background_tasks() {
+    let f = Fixture::new();
+    let mut cfg = Config::load_file_only(&f.paths).unwrap();
+    cfg.provider.model = "main".into();
+    cfg.provider.base_url.clear();
+    let retrieved_at = chrono::Utc::now().to_rfc3339();
+    cfg.provider.prices.insert(
+        "main".into(),
+        formless_core::config::ModelPrice {
+            input: 10.0,
+            output: 20.0,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: Some(retrieved_at.clone()),
+        },
+    );
+    cfg.provider.prices.insert(
+        "cheap".into(),
+        formless_core::config::ModelPrice {
+            input: 2.0,
+            output: 4.0,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: Some(retrieved_at),
+        },
+    );
+    cfg.save(&f.paths).unwrap();
+
+    let output = f.run("p", &["doctor"]);
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        stdout.contains("set provider.utility_model to use it"),
+        "{stdout}"
+    );
+    assert!(stdout.contains("cheap is at least 50% cheaper"), "{stdout}");
+    assert!(stdout.contains("approval summaries"), "{stdout}");
+    assert!(!stdout.contains("Making provider request"), "{stdout}");
+    f.assert_no_provider_calls();
+}
 
 struct OwnedChild(Child);
 impl Drop for OwnedChild {
@@ -27,6 +122,21 @@ impl Drop for OwnedChild {
         let _ = self.0.wait();
     }
 }
+
+#[derive(Clone)]
+struct SharedLogWriter(Arc<Mutex<Vec<u8>>>);
+
+impl Write for SharedLogWriter {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
 struct Fixture {
     root: PathBuf,
     paths: Paths,
@@ -249,6 +359,215 @@ fn doctor_child_fixture() {
     }
 }
 
+#[cfg(unix)]
+#[test]
+fn config_edit_warns_about_unknown_config_keys() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let editor = f.root.join("editor.sh");
+    std::fs::write(
+        &editor,
+        "#!/bin/sh\nprintf '%s\\n' '[provider]' 'model = \"fixture\"' 'modle = \"fixture\"' > \"$1\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let argv = ["formless", "--profile", "p", "config", "edit"];
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args([
+        "--exact",
+        "cli_doctor_tests::config_edit_child_fixture",
+        "--ignored",
+        "--nocapture",
+    ]);
+    for (key, _) in std::env::vars_os() {
+        let key_text = key.to_string_lossy().to_ascii_uppercase();
+        if [
+            "FORMLESS_",
+            "OPENAI_",
+            "ANTHROPIC_",
+            "GROK_",
+            "GOOGLE_",
+            "GEMINI_",
+        ]
+        .iter()
+        .any(|prefix| key_text.starts_with(prefix))
+            || key_text.contains("API_KEY")
+            || key_text.contains("OAUTH")
+        {
+            command.env_remove(key);
+        }
+    }
+    let output = command
+        .current_dir(&f.root)
+        .env("FORMLESS_DATA_DIR", f.root.join("d"))
+        .env("FORMLESS_CONFIG_DIR", f.root.join("c"))
+        .env(
+            "FORMLESS_TEST_CONFIG_EDIT_ARGS",
+            serde_json::to_string(&argv).unwrap(),
+        )
+        .env("EDITOR", &editor)
+        .env_remove("VISUAL")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr
+            .contains("unknown configuration key 'provider.modle'; did you mean 'provider.model'?"),
+        "{stderr}"
+    );
+    assert!(std::fs::read_to_string(f.paths.config_file())
+        .unwrap()
+        .contains("modle = \"fixture\""));
+}
+
+#[cfg(unix)]
+#[test]
+fn config_edit_rejects_invalid_values_without_changing_configuration() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new();
+    let original = std::fs::read(f.paths.config_file()).unwrap();
+    let editor = f.root.join("editor.sh");
+    std::fs::write(
+        &editor,
+        "#!/bin/sh\nprintf '%s\\n' '[limits]' 'daily_usd = -1' > \"$1\"\n",
+    )
+    .unwrap();
+    std::fs::set_permissions(&editor, std::fs::Permissions::from_mode(0o700)).unwrap();
+
+    let argv = ["formless", "--profile", "p", "config", "edit"];
+    let mut command = Command::new(std::env::current_exe().unwrap());
+    command.args([
+        "--exact",
+        "cli_doctor_tests::config_edit_child_fixture",
+        "--ignored",
+        "--nocapture",
+    ]);
+    for (key, _) in std::env::vars_os() {
+        let key_text = key.to_string_lossy().to_ascii_uppercase();
+        if [
+            "FORMLESS_",
+            "OPENAI_",
+            "ANTHROPIC_",
+            "GROK_",
+            "GOOGLE_",
+            "GEMINI_",
+        ]
+        .iter()
+        .any(|prefix| key_text.starts_with(prefix))
+            || key_text.contains("API_KEY")
+            || key_text.contains("OAUTH")
+        {
+            command.env_remove(key);
+        }
+    }
+    let output = command
+        .current_dir(&f.root)
+        .env("FORMLESS_DATA_DIR", f.root.join("d"))
+        .env("FORMLESS_CONFIG_DIR", f.root.join("c"))
+        .env(
+            "FORMLESS_TEST_CONFIG_EDIT_ARGS",
+            serde_json::to_string(&argv).unwrap(),
+        )
+        .env("EDITOR", &editor)
+        .env_remove("VISUAL")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("config.toml is invalid"), "{stderr}");
+    assert!(stderr.contains("limits.daily_usd"), "{stderr}");
+    assert!(stderr.contains("found -1"), "{stderr}");
+    assert_eq!(std::fs::read(f.paths.config_file()).unwrap(), original);
+}
+
+#[test]
+fn daemon_startup_logs_unknown_config_keys() {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "cli_doctor_tests::daemon_startup_log_child_fixture",
+            "--ignored",
+            "--nocapture",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "owned config-edit subprocess fixture"]
+fn config_edit_child_fixture() {
+    let _env = super::oauth_credential_env::EnvGuard::isolated();
+    let argv: Vec<String> = serde_json::from_str(
+        &std::env::var("FORMLESS_TEST_CONFIG_EDIT_ARGS")
+            .expect("owned config-edit parent arguments"),
+    )
+    .unwrap();
+    let cli = Cli::try_parse_from(argv).unwrap();
+    super::run_cli(cli).unwrap();
+}
+
+#[tokio::test]
+#[ignore = "owned daemon-startup subprocess fixture"]
+async fn daemon_startup_log_child_fixture() {
+    use tracing_subscriber::util::SubscriberInitExt;
+
+    let env = super::oauth_credential_env::EnvGuard::isolated();
+    for key in [
+        "FORMLESS_BASE_URL",
+        "FORMLESS_MODEL",
+        "FORMLESS_IDLE_GRACE_SECS",
+        "FORMLESS_SECURE",
+    ] {
+        env.remove(key);
+    }
+    let f = Fixture::new();
+    let mut config = Config::load_file_only(&f.paths).unwrap();
+    config.provider.model.clear();
+    config.save(&f.paths).unwrap();
+    let file = f.paths.config_file();
+    let original = std::fs::read_to_string(&file).unwrap();
+    let edited = original.replacen("[provider]\n", "[provider]\nmodle = \"gpt-5\"\n", 1);
+    assert_ne!(original, edited);
+    std::fs::write(&file, edited).unwrap();
+
+    let logs = Arc::new(Mutex::new(Vec::new()));
+    let writer = logs.clone();
+    tracing_subscriber::fmt()
+        .with_ansi(false)
+        .with_max_level(tracing_subscriber::filter::LevelFilter::WARN)
+        .with_writer(move || SharedLogWriter(writer.clone()))
+        .finish()
+        .try_init()
+        .unwrap();
+    let daemon = formless_core::daemon::Daemon::new(f.paths.clone()).unwrap();
+    let logs = String::from_utf8(logs.lock().unwrap().clone()).unwrap();
+    assert!(
+        logs.contains("unknown configuration key 'provider.modle'; did you mean 'provider.model'?"),
+        "{logs}"
+    );
+    drop(daemon);
+    f.assert_no_provider_calls();
+}
+
 #[test]
 fn doctor_reports_unknown_role_providers_without_changing_configuration() {
     use formless_core::config::{ProviderCfg, RoleCfg};
@@ -320,6 +639,50 @@ fn doctor_reports_unknown_role_providers_without_changing_configuration() {
         !f.paths.lock_file().exists(),
         "doctor must not publish a PID"
     );
+    f.assert_no_provider_calls();
+}
+
+#[test]
+fn doctor_reports_unknown_config_keys_and_suggestions() {
+    let f = Fixture::new();
+    let mut config = Config::load_file_only(&f.paths).unwrap();
+    config.provider.model.clear();
+    config.save(&f.paths).unwrap();
+    let file = f.paths.config_file();
+    let original = std::fs::read_to_string(&file).unwrap();
+    let edited = original.replacen("[provider]\n", "[provider]\nmodle = \"gpt-5\"\n", 1);
+    assert_ne!(original, edited);
+    std::fs::write(&file, &edited).unwrap();
+
+    let json = f.run("p", &["doctor", "--json"]);
+    assert_eq!(
+        json.status.code(),
+        Some(1),
+        "{}",
+        String::from_utf8_lossy(&json.stderr)
+    );
+    let value: Value = serde_json::from_slice(&json.stdout).unwrap();
+    let problems: Vec<_> = value["problems"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|problem| {
+            problem["what"]
+                .as_str()
+                .is_some_and(|what| what.contains("unknown configuration key"))
+        })
+        .collect();
+    assert_eq!(problems.len(), 1, "{value}");
+    assert!(problems[0]["what"]
+        .as_str()
+        .unwrap()
+        .contains("did you mean 'provider.model'?"));
+    let next = problems[0]["next"].as_str().unwrap();
+    assert!(
+        next.starts_with("review ") && next.ends_with(".toml"),
+        "{next}"
+    );
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), edited);
     f.assert_no_provider_calls();
 }
 

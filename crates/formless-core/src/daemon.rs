@@ -3,7 +3,8 @@ use formless_protocol::*;
 use formless_runtime::LockExt as _;
 use formless_runtime::{Capabilities, ExecErrorKind, ExecRequest, HostMode, HostOps};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use tokio::io::{AsyncWriteExt, BufReader};
@@ -13,7 +14,7 @@ use tokio_util::sync::CancellationToken;
 use crate::config::{Config, ProviderCfg};
 use crate::namer::{self, ModelSpec};
 use crate::provider::{DeltaKind, Provider, ToolCall, SYSTEM_PROMPT};
-use crate::storage::{ContextCache, Store};
+use crate::storage::{ContextCache, MessageSearchIndex, Store};
 use crate::tools as toolreg;
 use crate::Paths;
 use correction_loop::{CorrectionBatch, CorrectionClass, CorrectionStreak};
@@ -24,12 +25,64 @@ mod topic_orchestrator;
 #[path = "topic_interactions.rs"]
 mod topic_interactions;
 
+#[path = "main_chat_backend.rs"]
+pub(crate) mod main_chat_backend;
+
 #[path = "transcript_attempts.rs"]
 mod transcript_attempts;
 
 // A std mutex (never held across .await) so broadcast() sends synchronously
 // and every subscriber sees events in emission order.
 type Subs = Arc<StdMutex<Vec<Subscriber>>>;
+type ActiveProviderRetries = Arc<StdMutex<HashMap<String, Event>>>;
+
+fn track_provider_retry(activity: &ActiveProviderRetries, event: &Event) {
+    match event {
+        Event::ProviderRetrying { session_id, .. } => {
+            activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(session_id.clone(), event.clone());
+        }
+        Event::RunStarted { session_id, .. }
+        | Event::RunFinished { session_id, .. }
+        | Event::RunPaused { session_id, .. }
+        | Event::MessageDelta { session_id, .. }
+        | Event::ReasoningDelta { session_id, .. }
+        | Event::MessageComplete { session_id, .. }
+        | Event::StreamRestarted { session_id, .. }
+        | Event::ToolCallStarted { session_id, .. }
+        | Event::ToolCallFinished { session_id, .. } => {
+            activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(session_id);
+        }
+        Event::CompactionNotice {
+            session_id,
+            run_id: Some(run_id),
+            ..
+        } => {
+            let mut active = activity.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(
+                active.get(session_id),
+                Some(Event::ProviderRetrying { run_id: active_run, .. }) if active_run == run_id
+            ) {
+                active.remove(session_id);
+            }
+        }
+        Event::MessageAppended {
+            session_id,
+            message,
+        } if message.role == "assistant" => {
+            activity
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(session_id);
+        }
+        _ => {}
+    }
+}
 
 /// A connected client and the events it asked for (`Request::Subscribe`).
 struct Subscriber {
@@ -51,6 +104,31 @@ const CLIENT_QUEUE: usize = 4096;
 /// reading.
 const MAX_FRAME: usize = formless_protocol::MAX_FRAME_BYTES;
 const MODEL_DOWNLOAD_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(5 * 60);
+
+fn evict_lru<K, V>(cache: &mut HashMap<K, (std::time::Instant, V)>, max_entries: usize)
+where
+    K: Clone + Eq + std::hash::Hash,
+{
+    while cache.len() > max_entries {
+        let oldest = cache
+            .iter()
+            .min_by_key(|(_, (at, _))| *at)
+            .map(|(key, _)| key.clone());
+        if let Some(oldest) = oldest {
+            cache.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+}
+
+fn model_download_notice(spec: &ModelSpec) -> String {
+    format!(
+        "Downloading optional session-naming model {} ({}). Session titles use a heuristic until it is installed.",
+        spec.id,
+        namer::display_size(spec.gguf_bytes)
+    )
+}
 
 /// Session-update recency, independent of list pin/archive grouping. This is
 /// not measured model-use history; equal stored timestamps use Session IDs.
@@ -470,6 +548,363 @@ mod request_failure_tests {
             );
         }
     }
+
+    #[test]
+    fn busy_backup_retry_delay_is_nonzero_and_idle_grace_aware() {
+        assert_eq!(
+            backup_busy_retry_delay(0),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            backup_busy_retry_delay(1),
+            std::time::Duration::from_secs(1)
+        );
+        assert_eq!(
+            backup_busy_retry_delay(3),
+            std::time::Duration::from_secs(2)
+        );
+        assert_eq!(
+            backup_busy_retry_delay(60),
+            std::time::Duration::from_secs(10)
+        );
+    }
+
+    #[tokio::test]
+    async fn gc_and_manual_and_daily_backup_defer_while_a_run_is_active() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-maintenance-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        daemon
+            .with_store(|store| {
+                let session = store.create_session(None)?;
+                let run = store.create_run(&session.id)?;
+                store.set_run_status(&run, "running")
+            })
+            .unwrap();
+
+        let daily_error = daemon.create_backup_if_idle(1).unwrap_err();
+        assert_eq!(
+            daily_error.downcast_ref::<RequestFailure>().unwrap().code,
+            codes::BUSY
+        );
+        for request in [Request::Gc { dry_run: false }, Request::Backup] {
+            let error = daemon.handle(request).await.unwrap_err();
+            assert_eq!(
+                error.downcast_ref::<RequestFailure>().unwrap().code,
+                codes::BUSY
+            );
+        }
+        assert!(!crate::housekeeping::backup_dir(&paths).exists());
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn maintenance_ignores_completed_unconsumed_handles_but_blocks_live_ones() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root =
+            std::env::temp_dir().join(format!("fl-maintenance-handles-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let session = daemon
+            .with_store(|store| store.create_session(None))
+            .unwrap()
+            .id;
+        let add_handle = |completed: bool| {
+            let handle = uuid::Uuid::new_v4().to_string();
+            let run_id = uuid::Uuid::new_v4().to_string();
+            let entry = Arc::new(PendingEntry {
+                progress: Arc::new(Default::default()),
+                _pipeline: StdMutex::new(None),
+                routing_task: None,
+                taint_scope: daemon.taint_scope(&session, &run_id),
+                tool_name: "maintenance_fixture".into(),
+                run_id,
+                started_ms: epoch_ms(),
+                session_id: session.clone(),
+                result: StdMutex::new(completed.then(|| (true, "finished".into()))),
+                delivered: AtomicBool::new(false),
+                abandoned: AtomicBool::new(false),
+                stalled_noted: AtomicBool::new(false),
+                activity: Arc::new(std::sync::atomic::AtomicU64::new(epoch_ms())),
+                notify: tokio::sync::Notify::new(),
+                cancel: CancellationToken::new(),
+                order: 0,
+            });
+            daemon
+                .with_store(|store| store.add_pending_handle(&handle, &session, &entry.tool_name))
+                .unwrap();
+            daemon.pending.locked().insert(handle.clone(), entry);
+            handle
+        };
+
+        let completed = add_handle(true);
+        assert!(
+            daemon.ensure_maintenance_idle().is_ok(),
+            "a completed, unconsumed handle must not defer maintenance: {completed}"
+        );
+        add_handle(false);
+        let error = daemon.ensure_maintenance_idle().unwrap_err();
+        assert_eq!(
+            error.downcast_ref::<RequestFailure>().unwrap().code,
+            codes::BUSY
+        );
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn direct_run_tool_waits_for_maintenance_admission() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root =
+            std::env::temp_dir().join(format!("fl-run-tool-admission-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let session_id = daemon
+            .with_store(|store| store.create_session(None))
+            .unwrap()
+            .id;
+        let (tool, _) = daemon
+            .with_store(|store| {
+                store.create_tool_version(
+                    "maintenance_run_tool",
+                    "",
+                    "{}",
+                    "{}",
+                    "function run(input) { return input; }",
+                    &formless_runtime::Capabilities::default(),
+                    64,
+                    "user",
+                )
+            })
+            .unwrap();
+        let admission = daemon.forecast_admission.locked();
+        let run_daemon = Arc::clone(&daemon);
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let mut task = tokio::spawn(async move {
+            let _ = started_tx.send(());
+            run_daemon
+                .handle_inner(Request::RunTool {
+                    id: tool.id,
+                    input: json!({"value": 1}),
+                    session_id,
+                })
+                .await
+        });
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(1))
+            .unwrap();
+
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_secs(1), &mut task)
+                .await
+                .is_err(),
+            "RunTool should wait until maintenance admission ends"
+        );
+        drop(admission);
+        let response = tokio::time::timeout(std::time::Duration::from_secs(5), &mut task)
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response["ok"], true);
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn backup_snapshot_does_not_hold_writer_store_mutex() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-backup-lock-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let worker_daemon = Arc::clone(&daemon);
+        let worker = std::thread::spawn(move || {
+            worker_daemon.create_backup_if_idle_with(1, |_paths, _source| {
+                started_tx.send(()).context("signal snapshot start")?;
+                release_rx
+                    .recv_timeout(std::time::Duration::from_secs(5))
+                    .context("wait for snapshot release")?;
+                Err(anyhow!("test snapshot finished"))
+            })
+        });
+
+        started_rx
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        let writer = daemon.store.try_lock();
+        assert!(
+            writer.is_ok(),
+            "snapshot work must not hold the writer Store mutex"
+        );
+        drop(writer);
+        release_tx.send(()).unwrap();
+        let error = worker.join().unwrap().unwrap_err();
+        assert!(error.to_string().contains("test snapshot finished"));
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn overdue_startup_backup_retries_before_idle_grace() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-backup-startup-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 3;
+        cfg.daemon.backups_keep = 1;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let backup_daemon = Arc::clone(&daemon);
+        let backup = tokio::spawn(async move { backup_daemon.backup_loop().await });
+
+        let created = tokio::time::timeout(std::time::Duration::from_millis(2800), async {
+            loop {
+                if crate::housekeeping::last_backup(&paths).is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        backup.abort();
+        let _ = backup.await;
+        assert!(created, "overdue startup backup missed the idle grace");
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn busy_backup_retry_completes_before_short_idle_shutdown() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-backup-busy-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 3;
+        cfg.daemon.backups_keep = 1;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let run = daemon
+            .with_store(|store| {
+                let session = store.create_session(None)?;
+                let run = store.create_run(&session.id)?;
+                store.set_run_status(&run, "running")?;
+                Ok(run)
+            })
+            .unwrap();
+        let backup_daemon = Arc::clone(&daemon);
+        let backup = tokio::spawn(async move { backup_daemon.backup_loop().await });
+
+        let deferred = tokio::time::timeout(std::time::Duration::from_secs(5), async {
+            while !daemon.backup_retry_pending.load(Ordering::SeqCst) {
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        assert!(deferred, "active Run did not defer the overdue backup");
+        daemon
+            .with_store(|store| store.set_run_status(&run, "completed"))
+            .unwrap();
+
+        let watcher_daemon = Arc::clone(&daemon);
+        let watcher = tokio::spawn(async move { watcher_daemon.idle_watcher().await });
+        let created = tokio::time::timeout(std::time::Duration::from_secs(6), async {
+            loop {
+                if crate::housekeeping::last_backup(&paths).is_some() {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .is_ok();
+        let idle_shutdown = daemon.shutdown.is_cancelled();
+        backup.abort();
+        watcher.abort();
+        let _ = backup.await;
+        let _ = watcher.await;
+        assert!(
+            created,
+            "BUSY backup retry missed the short idle grace (shutdown={idle_shutdown})"
+        );
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn idle_watcher_keeps_daemon_alive_during_maintenance_admission() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root =
+            std::env::temp_dir().join(format!("fl-idle-maintenance-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 0;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let watcher_daemon = Arc::clone(&daemon);
+        let watcher = tokio::spawn(async move { watcher_daemon.idle_watcher().await });
+        let admission = daemon.forecast_admission.locked();
+
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        assert!(!daemon.shutdown.is_cancelled());
+        drop(admission);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            daemon.shutdown.cancelled(),
+        )
+        .await
+        .expect("idle watcher should resume after maintenance admission ends");
+        watcher.abort();
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn idle_watcher_keeps_daemon_alive_for_pending_backup_retry() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let root = std::env::temp_dir().join(format!("fl-idle-backup-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.daemon.idle_grace_secs = 0;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        daemon.backup_retry_pending.store(true, Ordering::SeqCst);
+        let watcher_daemon = Arc::clone(&daemon);
+        let watcher = tokio::spawn(async move { watcher_daemon.idle_watcher().await });
+
+        tokio::time::sleep(std::time::Duration::from_millis(1300)).await;
+        assert!(
+            !daemon.shutdown.is_cancelled(),
+            "idle watcher must preserve a pending backup retry"
+        );
+        daemon.backup_retry_pending.store(false, Ordering::SeqCst);
+        tokio::time::timeout(
+            std::time::Duration::from_secs(2),
+            daemon.shutdown.cancelled(),
+        )
+        .await
+        .expect("idle watcher should resume after backup retry ends");
+        watcher.abort();
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
 
 struct EventFilter {
@@ -477,6 +912,7 @@ struct EventFilter {
     sessions: Option<std::collections::HashSet<String>>,
     deltas: bool,
     transcript_attempts: bool,
+    main_chat_backend: bool,
     /// What the client calls itself, shown to the others on its Sessions.
     label: Option<String>,
 }
@@ -487,6 +923,7 @@ impl Default for EventFilter {
             sessions: None,
             deltas: true,
             transcript_attempts: false,
+            main_chat_backend: false,
             label: None,
         }
     }
@@ -505,6 +942,267 @@ fn stop_note(result: &crate::provider::ChatResult) -> Option<String> {
         "pause_turn" => Some("The model paused its turn; ask it to continue.".into()),
         "content_filter" => Some("The provider's content filter stopped this answer.".into()),
         other => Some(format!("The answer ended early ({other}).")),
+    }
+}
+
+fn served_model_info(
+    requested: &str,
+    routing_pick: Option<&str>,
+    served: &str,
+    used_fallback: bool,
+) -> Option<ServedModelInfo> {
+    let via = if used_fallback {
+        "fallback".to_string()
+    } else if let Some(routing_pick) = routing_pick {
+        format!("routing:{routing_pick}")
+    } else {
+        return None;
+    };
+    (!served.is_empty() && (served != requested || (!used_fallback && routing_pick.is_some())))
+        .then(|| ServedModelInfo {
+            name: served.to_string(),
+            via,
+            requested: requested.to_string(),
+        })
+}
+
+fn add_served_model_meta(
+    meta: &mut Value,
+    requested: &str,
+    routing_pick: Option<&str>,
+    served: &str,
+    used_fallback: bool,
+) {
+    if let Some(served) = served_model_info(requested, routing_pick, served, used_fallback) {
+        meta["model"] = json!(served);
+    }
+}
+
+fn copy_alias_model_data(
+    provider: &ProviderCfg,
+    meta: &mut std::collections::HashMap<String, Value>,
+    tests: &mut serde_json::Map<String, Value>,
+) {
+    for alias in provider.aliases.keys() {
+        let resolved = provider.resolve_alias(alias);
+        let mut model_meta = meta
+            .get(&resolved)
+            .cloned()
+            .unwrap_or_else(|| crate::provider::known_model_meta(&resolved));
+        if let Some(override_cfg) = provider.model_setting(&provider.model_meta, alias) {
+            crate::provider::apply_model_meta_override(&mut model_meta, override_cfg);
+        }
+        meta.insert(alias.clone(), model_meta);
+        if let Some(test) = tests.get(&resolved).cloned() {
+            tests.insert(alias.clone(), test);
+        }
+    }
+}
+
+#[cfg(test)]
+mod model_alias_tests {
+    use super::*;
+
+    #[test]
+    fn aliases_receive_target_metadata_and_test_badges() {
+        let provider = ProviderCfg {
+            aliases: [
+                ("fast".into(), "middle".into()),
+                ("middle".into(), "model-x".into()),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        let target_meta = json!({"efforts": ["low", "high"]});
+        let target_tests = json!({"passed": true});
+        let mut meta = std::collections::HashMap::from([("model-x".into(), target_meta.clone())]);
+        let mut tests: serde_json::Map<String, Value> = [("model-x".into(), target_tests.clone())]
+            .into_iter()
+            .collect();
+
+        copy_alias_model_data(&provider, &mut meta, &mut tests);
+
+        assert_eq!(meta.get("fast"), Some(&target_meta));
+        assert_eq!(tests.get("fast"), Some(&target_tests));
+    }
+
+    #[tokio::test]
+    async fn list_models_copies_no_effort_metadata_and_test_badges_to_aliases() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("FORMLESS_API_KEY", "fixture-api-key");
+        let root =
+            std::env::temp_dir().join(format!("fl-daemon-list-models-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request).await.unwrap();
+            let body = r#"{"data":[{"id":"custom-real-id"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+
+        let mut cfg = Config::default();
+        cfg.provider.base_url = base_url.clone();
+        cfg.provider.model = "fast".into();
+        cfg.provider
+            .aliases
+            .insert("fast".into(), "custom-real-id".into());
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let mut tests = serde_json::Map::new();
+        tests.insert(
+            format!("{base_url} custom-real-id"),
+            json!({"model":"custom-real-id","ok":true}),
+        );
+        std::fs::write(
+            paths.data_dir.join("model_tests.json"),
+            serde_json::to_vec(&tests).unwrap(),
+        )
+        .unwrap();
+
+        let listed = daemon.handle(Request::ListModels).await.unwrap();
+        server.await.unwrap();
+
+        assert_eq!(listed["models"], json!(["custom-real-id"]));
+        assert_eq!(listed["meta"]["fast"], listed["meta"]["custom-real-id"]);
+        assert!(listed["meta"]["fast"].get("efforts").is_none());
+        assert_eq!(listed["tests"]["fast"], listed["tests"]["custom-real-id"]);
+        assert_eq!(listed["tests"]["fast"]["ok"], true);
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn list_model_stats_preserves_global_physical_keys_without_provenance() {
+        let root =
+            std::env::temp_dir().join(format!("fl-daemon-global-stats-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut cfg = Config::default();
+        cfg.provider
+            .aliases
+            .insert("fast".into(), "real-model".into());
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        daemon
+            .with_store(|store| {
+                store.record_model_outcome("fast", true, 3)?;
+                store.record_model_outcome("real-model", false, 4)?;
+                Ok::<_, anyhow::Error>(())
+            })
+            .unwrap();
+
+        let listed = daemon
+            .handle(Request::ListModelStats { since: None })
+            .await
+            .unwrap();
+        let models = listed
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["model"].as_str().unwrap())
+            .collect::<Vec<_>>();
+        assert_eq!(models, ["fast", "real-model"]);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn list_providers_rejects_alias_cycles() {
+        let root = std::env::temp_dir().join(format!("fl-daemon-alias-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let mut cfg = Config::default();
+        cfg.provider.aliases.insert("fast".into(), "middle".into());
+        cfg.provider.aliases.insert("middle".into(), "fast".into());
+        std::fs::write(&paths.config_file(), toml::to_string(&cfg).unwrap()).unwrap();
+
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let error = daemon
+            .handle(Request::ListProviders)
+            .await
+            .expect_err("ListProviders must reject an invalid alias cycle");
+        assert!(format!("{error:#}").contains("cycle"), "{error:#}");
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test]
+    async fn session_base_and_endpoint_context_resolve_alias_chains() {
+        let root =
+            std::env::temp_dir().join(format!("fl-daemon-alias-context-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let mut cfg = Config::default();
+        cfg.provider.model = "fast".into();
+        cfg.provider.aliases.insert("fast".into(), "middle".into());
+        cfg.provider
+            .aliases
+            .insert("middle".into(), "real-model".into());
+        assert_eq!(
+            daemon.session_base_model("missing-session", &cfg),
+            "real-model"
+        );
+
+        let provider = crate::provider::Provider::with_key(
+            cfg.provider.clone(),
+            String::new(),
+            reqwest::Client::new(),
+        )
+        .with_name("default");
+        daemon.model_windows.lock().unwrap().insert(
+            windows_key(&provider),
+            Ok(std::collections::HashMap::from([(
+                "real-model".into(),
+                64_000,
+            )])),
+        );
+        assert_eq!(
+            daemon.context_window(&provider, "fast").await,
+            (64_000, "endpoint")
+        );
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn model_outcomes_record_alias_and_target_under_one_model_id() {
+        let root =
+            std::env::temp_dir().join(format!("fl-daemon-alias-stats-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let daemon = Daemon::new(paths).unwrap();
+        let mut cfg = Config::default();
+        cfg.provider.aliases.insert("fast".into(), "middle".into());
+        cfg.provider
+            .aliases
+            .insert("middle".into(), "real-model".into());
+
+        daemon.record_model_outcome(&cfg.provider, "fast", true, std::time::Instant::now());
+        daemon.record_model_outcome(
+            &cfg.provider,
+            "real-model",
+            false,
+            std::time::Instant::now(),
+        );
+        let stats = daemon
+            .with_reader(|store| store.list_model_stats())
+            .unwrap();
+
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0].model, "real-model");
+        assert_eq!(stats[0].successes, 1);
+        assert_eq!(stats[0].failures, 1);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 
@@ -542,6 +1240,40 @@ pub(crate) async fn counted<F: std::future::Future>(
         .await
 }
 
+pub(crate) async fn with_utility_model_fallback<T, Utility, Main>(
+    source: &'static str,
+    utility_model: Option<&str>,
+    main_model: &str,
+    utility: Utility,
+    main: Main,
+) -> Result<T>
+where
+    Utility: std::future::Future<Output = Result<T>>,
+    Main: std::future::Future<Output = Result<T>>,
+{
+    let Some(utility_model) = utility_model.filter(|model| *model != main_model) else {
+        return utility.await;
+    };
+    match utility.await {
+        Ok(value) => Ok(value),
+        Err(error) if error.is::<crate::provider::UsageAccountingFailure>() => Err(error),
+        Err(error) => {
+            tracing::warn!(
+                source,
+                utility_model,
+                main_model,
+                error = %error,
+                "utility model failed; retrying once with the main model"
+            );
+            main.await.with_context(|| {
+                format!(
+                    "{source} utility model {utility_model:?} failed; main-model fallback {main_model:?} also failed"
+                )
+            })
+        }
+    }
+}
+
 tokio::task_local! {
     /// The connection (id, label) a request came from, for attribution.
     static CLIENT: (u64, String);
@@ -556,6 +1288,7 @@ fn current_client() -> Option<(u64, String)> {
 impl EventFilter {
     fn wants(&self, ev: &Event) -> bool {
         match ev {
+            Event::MainChatBackendChanged { .. } => self.main_chat_backend,
             // Session lists, running dots and approvals stay global.
             Event::RunStarted { .. }
             | Event::RunFinished { .. }
@@ -578,6 +1311,22 @@ impl EventFilter {
 type ExecFuture = std::pin::Pin<
     Box<dyn std::future::Future<Output = std::result::Result<(Value, String), String>> + Send>,
 >;
+
+const BACKUP_STARTUP_GRACE_SECS: u64 = 5;
+const BACKUP_BUSY_RETRY_SECS: u64 = 10;
+const BACKUP_CHECK_INTERVAL_SECS: u64 = 3600;
+
+fn backup_startup_retry_delay(idle_grace_secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(BACKUP_STARTUP_GRACE_SECS.min(idle_grace_secs.saturating_sub(1)))
+}
+
+fn backup_busy_retry_delay(idle_grace_secs: u64) -> std::time::Duration {
+    std::time::Duration::from_secs(
+        BACKUP_BUSY_RETRY_SECS
+            .min(idle_grace_secs.saturating_sub(1))
+            .max(1),
+    )
+}
 
 pub(crate) struct PendingEntry {
     progress: Arc<crate::invocation_progress::InvocationProgress>,
@@ -789,11 +1538,15 @@ struct SentEntry {
 
 struct RunAdmission {
     pipeline: Option<Arc<crate::pipeline_policy::RunPolicy>>,
+    harness: Option<main_chat_backend::MainChatHarness>,
     cfg: Config,
     requested: String,
     resolved_model: String,
+    provider_name: Option<String>,
+    routing_pick: Option<String>,
     effort: Option<String>,
     recovery_messages: Vec<MessageInfo>,
+    resumed_from: Option<String>,
     first_message_seq: i64,
     first: StdMutex<
         Option<(
@@ -801,6 +1554,7 @@ struct RunAdmission {
             Vec<Value>,
             String,
             Arc<crate::provider::FrozenAttachments>,
+            Vec<crate::storage::SteerCandidate>,
         )>,
     >,
 }
@@ -813,6 +1567,36 @@ struct ForecastConsent {
     approved: bool,
     requires: bool,
     selected: String,
+}
+
+struct MessageSearchMaintenance {
+    indexes: [(MessageSearchIndex, bool); 2],
+}
+
+impl MessageSearchMaintenance {
+    fn new() -> Self {
+        Self {
+            indexes: [
+                (MessageSearchIndex::Words, true),
+                (MessageSearchIndex::Unicode, true),
+            ],
+        }
+    }
+
+    async fn run_pass(&mut self, daemon: &Arc<Daemon>, max_steps: usize) {
+        for (index, start) in &mut self.indexes {
+            let started = std::time::Instant::now();
+            let complete = daemon
+                .optimize_message_search_pass(*index, start, max_steps)
+                .await;
+            tracing::info!(
+                ?index,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                complete,
+                "optimize message search"
+            );
+        }
+    }
 }
 
 pub struct Daemon {
@@ -836,6 +1620,8 @@ pub struct Daemon {
     run_publication_test: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
     #[cfg(test)]
     run_final_decision_test: StdMutex<Option<Arc<dyn Fn() + Send + Sync>>>,
+    #[cfg(test)]
+    model_download_test_spec: StdMutex<Option<ModelSpec>>,
     /// Fires when an approval or question starts waiting on the user (the
     /// relay turns it into a Web Push, SPEC §12).
     pub(crate) attention: tokio::sync::broadcast::Sender<()>,
@@ -846,6 +1632,7 @@ pub struct Daemon {
     pub(crate) relay_memory: Arc<crate::relay_buffers::Pool>,
     /// Chunked attachment uploads in progress (#909).
     uploads: StdMutex<HashMap<String, Upload>>,
+    attachment_limits: formless_protocol::AttachmentLimits,
     /// Spending warnings already given ("run:<id>:<limit>", "day:<date>"),
     /// and Sessions allowed past the limits for their next Run (Resume
     /// from a budget pause).
@@ -853,6 +1640,7 @@ pub struct Daemon {
     budget_waived: Arc<StdMutex<std::collections::HashSet<String>>>,
     budget_admission: Arc<crate::budget::Admission>,
     forecast_admission: StdMutex<()>,
+    backup_retry_pending: AtomicBool,
     forecast_consents: StdMutex<HashMap<String, ForecastConsent>>,
     run_admissions: StdMutex<HashMap<String, Arc<RunAdmission>>>,
     pipeline_policies: Arc<StdMutex<crate::pipeline_policy::Registry>>,
@@ -876,7 +1664,7 @@ pub struct Daemon {
     /// Persistent evidence for configured model listings (SPEC §4.2).
     model_listing_health: StdMutex<model_listing_health::State>,
     /// Comparisons in flight: id → (origin Session, [(fork, model)]).
-    comparisons: StdMutex<HashMap<String, (String, Vec<(String, String)>)>>,
+    comparisons: StdMutex<HashMap<String, (String, Vec<(String, String, i64)>)>>,
     branch_summary_state: Arc<StdMutex<branch_summary::BranchSummaryState>>,
     hunk_reviews: StdMutex<review_daemon::ReviewState>,
     run_file_post_images: StdMutex<HashMap<(String, String), String>>,
@@ -955,11 +1743,12 @@ pub struct Daemon {
     web: tokio::sync::Mutex<Option<Arc<crate::webui::WebUi>>>,
     /// Files attached to each Session's next user message (SPEC §5.6).
     /// `@`-mention file indexes by root, refreshed after `FILE_INDEX_SECS`.
-    file_index: StdMutex<HashMap<std::path::PathBuf, FileIndex>>,
+    file_index: StdMutex<HashMap<std::path::PathBuf, CachedFileIndex>>,
     /// promotion_id -> (attempt_id, kind: "widening" | "replay_limited")
     pub(crate) promotions: Arc<StdMutex<HashMap<String, crate::optimiser::PromotionTicket>>>,
     pub(crate) pending: Arc<StdMutex<HashMap<String, Arc<PendingEntry>>>>,
     subs: Subs,
+    active_provider_retries: ActiveProviderRetries,
     transcript_attempts: Arc<transcript_attempts::Clock>,
     /// One HTTP client (connection pool + TLS sessions) for every provider
     /// call the daemon makes.
@@ -978,7 +1767,7 @@ pub struct Daemon {
     sent_keys: StdMutex<HashMap<(SendKey, SendReceiptKind), SentEntry>>,
     reference_detaches: reviewed_reference_detach::Receipts,
     /// Per-Session provider context, extended step by step (SPEC §11).
-    contexts: StdMutex<HashMap<String, ContextCache>>,
+    contexts: StdMutex<HashMap<String, (std::time::Instant, ContextCache)>>,
     /// One naming inference at a time: bounds CPU and keeps at most one
     /// copy of the model in memory.
     naming: Arc<tokio::sync::Semaphore>,
@@ -1077,6 +1866,12 @@ impl Daemon {
         // tell every client that connects this lifetime.
         let mut startup_warnings = Vec::new();
         if !offline && paths.config_file().exists() {
+            if let Ok(unknown) = crate::config::unknown_keys_from_file(&paths.config_file()) {
+                for key in unknown {
+                    tracing::warn!("{}: {}", paths.config_file().display(), key);
+                }
+            }
+            let _ = Config::persist_naming_download_migration(&paths);
             if let Ok(mut cfg) = Config::load_file_only(&paths) {
                 if let Some(w) = cfg.migrate_global_auto() {
                     if cfg.save(&paths).is_ok() {
@@ -1134,15 +1929,19 @@ impl Daemon {
             run_publication_test: StdMutex::new(None),
             #[cfg(test)]
             run_final_decision_test: StdMutex::new(None),
+            #[cfg(test)]
+            model_download_test_spec: StdMutex::new(None),
             attention: tokio::sync::broadcast::channel(16).0,
             relay_clients: StdMutex::new(Default::default()),
             uploads: StdMutex::new(HashMap::new()),
+            attachment_limits: attachment_limits(),
             relay_kick: StdMutex::new(None),
             relay_memory: Arc::new(crate::relay_buffers::Pool::default()),
             budget_warned: StdMutex::new(Default::default()),
             budget_waived: Arc::new(StdMutex::new(Default::default())),
             budget_admission: Arc::new(Default::default()),
             forecast_admission: StdMutex::new(()),
+            backup_retry_pending: AtomicBool::new(false),
             forecast_consents: StdMutex::new(Default::default()),
             run_admissions: StdMutex::new(Default::default()),
             pipeline_policies: Arc::new(StdMutex::new(Default::default())),
@@ -1205,6 +2004,7 @@ impl Daemon {
             promotions: Arc::new(StdMutex::new(HashMap::new())),
             pending: Arc::new(StdMutex::new(HashMap::new())),
             subs: Arc::new(StdMutex::new(Vec::new())),
+            active_provider_retries: Arc::new(StdMutex::new(HashMap::new())),
             transcript_attempts: Arc::new(transcript_attempts::Clock::default()),
             contexts: StdMutex::new(HashMap::new()),
             config: StdMutex::new(None),
@@ -1399,7 +2199,8 @@ impl Daemon {
         session_id: &str,
         requested: Option<&str>,
     ) -> Result<Target> {
-        self.target_resolved(cfg, session_id, requested, None).await
+        self.target_resolved(cfg, session_id, requested, None, None)
+            .await
     }
     async fn target_resolved(
         &self,
@@ -1407,6 +2208,7 @@ impl Daemon {
         session_id: &str,
         requested: Option<&str>,
         resolved: Option<&str>,
+        provider_name: Option<&str>,
     ) -> Result<Target> {
         let (session_model, session_effort) = self.session_model_effort(session_id, cfg);
         // Aliases (`provider.aliases`) resolve at use, so changing one moves
@@ -1435,6 +2237,7 @@ impl Daemon {
                 .map(|c| pcfg.resolve_alias(c))
                 .collect();
             let provider = self.provider_named(cfg, role.provider.as_deref()).await?;
+            let mut routing_pick = None;
             let model = if role.model.is_empty() {
                 cfg.provider_cfg(role.provider.as_deref())?.model
             } else if ProviderCfg::is_auto_model(&role.model) && !role.candidates.is_empty() {
@@ -1453,6 +2256,7 @@ impl Daemon {
                     .context("no role model candidates")?;
                 choice.explanation["kind"] = json!(format!("role:{role_name}"));
                 self.note_routing(session_id, choice.explanation);
+                routing_pick = Some(choice.model.clone());
                 choice.model
             } else {
                 role.model.clone()
@@ -1465,6 +2269,7 @@ impl Daemon {
             return Ok(Target {
                 provider: provider.resolved_dispatch(&model),
                 model,
+                routing_pick,
                 effort,
                 system: role.system.clone(),
                 role: Some(role_name.to_string()),
@@ -1472,10 +2277,11 @@ impl Daemon {
         }
         Ok(Target {
             provider: self
-                .provider(cfg)
+                .provider_named(cfg, provider_name)
                 .await?
                 .resolved_dispatch(resolved.unwrap_or(&wanted)),
             model: resolved.unwrap_or(&wanted).to_string(),
+            routing_pick: None,
             effort: session_effort,
             system: None,
             role: None,
@@ -1535,7 +2341,7 @@ impl Daemon {
                 let model = body["model"].as_str().unwrap_or_default();
                 if crate::tokens::has_native_media(body)
                     || cfg
-                        .cost_of_known(&provider_name, model, 1, 1, 0, 0, None, false)
+                        .cost_of_known_physical(&provider_name, model, 1, 1, 0, 0, None, false)
                         .is_none()
                 {
                     return Err(RequestFailure::budget("budget: actual physical model/media pricing is unknown under explicit --max-usd; request not sent").into());
@@ -1809,6 +2615,7 @@ impl Daemon {
     }
 
     pub(crate) fn broadcast(&self, ev: Event) {
+        track_provider_retry(&self.active_provider_retries, &ev);
         if let Event::UserQuestion {
             user_only: true,
             topic_id,
@@ -1893,6 +2700,41 @@ impl Daemon {
             Err(error) => self.broadcast(Event::Note {session_id:None,text:format!("Description review notification failed; inspect the retained Description reviews: {error}")}),
         }
         result
+    }
+
+    fn ensure_maintenance_idle(&self) -> Result<()> {
+        let (pending_live, completed_handles) = self.review_pending_status(None);
+        if pending_live || !self.runs.locked().is_empty() {
+            return Err(RequestFailure::busy("maintenance deferred while a Run is active").into());
+        }
+        self.with_store(|store| {
+            if store.review_profile_busy(&completed_handles)? {
+                return Err(RequestFailure::busy(
+                    "maintenance deferred while Runs or tool invocations are active",
+                )
+                .into());
+            }
+            Ok(())
+        })
+    }
+
+    fn create_backup_if_idle(&self, keep: usize) -> Result<std::path::PathBuf> {
+        self.create_backup_if_idle_with(keep, |paths, source| {
+            crate::housekeeping::create_backup_snapshot(paths, source)
+        })
+    }
+
+    fn create_backup_if_idle_with(
+        &self,
+        keep: usize,
+        snapshot: impl FnOnce(&Paths, &Store) -> Result<std::path::PathBuf>,
+    ) -> Result<std::path::PathBuf> {
+        let _admission = self.forecast_admission.locked();
+        self.ensure_maintenance_idle()?;
+        let snapshot = self.with_reader(|source| snapshot(&self.paths, source))?;
+        self.with_store(|store| {
+            crate::housekeeping::finish_backup(&self.paths, store, keep, snapshot)
+        })
     }
 
     pub(crate) fn propose_topic_request(
@@ -2060,6 +2902,7 @@ impl Daemon {
                     self.model_listing_health.locked().report();
                 Ok(json!({
                     "rate_limits": crate::provider::rate_limits(),
+                    "attachment_limits": self.attachment_limits,
                     "missing_models": missing,
                     "model_listing_checked_at": model_checked_at,
                     "model_listing_checks_skipped": model_checks_skipped,
@@ -2102,6 +2945,13 @@ impl Daemon {
             Request::GetMainChat => {
                 Ok(serde_json::to_value(self.with_store(|st| st.main_chat())?)?)
             }
+            Request::GetMainChatBackend => Ok(serde_json::to_value(
+                self.with_reader(Store::main_chat_backend)?,
+            )?),
+            Request::ListMainChatBackends => {
+                Ok(serde_json::to_value(self.list_main_chat_backends().await?)?)
+            }
+            Request::SetMainChatBackend { backend } => self.set_main_chat_backend(backend),
             Request::ProposeTopic { proposal } => Ok(serde_json::to_value(
                 self.propose_topic_request(&proposal)?,
             )?),
@@ -2123,6 +2973,7 @@ impl Daemon {
                 })?;
                 self.broadcast(Event::MessagesEdited {
                     session_id: topic.source_session_id.clone(),
+                    metadata_only: None,
                 });
                 if let Some(session_id) = &topic.topic_session_id {
                     if let Some(session) = self.with_reader(|st| st.get_session(session_id))? {
@@ -2466,15 +3317,12 @@ impl Daemon {
                 Ok(serde_json::to_value(s)?)
             }
             Request::DeleteSession { id } => {
+                let undo = self.config()?.daemon.delete_undo_secs;
                 self.stop_session_work(&id).await?;
                 // Hidden now, gone after the undo window (SPEC §5.1).
                 let existed = self.with_store(|st| st.soft_delete_session(&id))?;
                 if existed {
                     self.broadcast(Event::SessionDeleted { id: id.clone() });
-                    let undo = self
-                        .config()
-                        .map(|c| c.daemon.delete_undo_secs)
-                        .unwrap_or(30);
                     let this = self.clone();
                     let sid = id.clone();
                     tokio::spawn(async move {
@@ -2585,6 +3433,11 @@ impl Daemon {
                     st.search_sessions(&query, limit.unwrap_or(50))
                 })?)?)
             }
+            Request::SearchSessionsWithScope { query, limit } => {
+                Ok(serde_json::to_value(self.with_reader(|st| {
+                    st.search_sessions_with_scope(&query, limit.unwrap_or(50))
+                })?)?)
+            }
             Request::EditMessage {
                 session_id,
                 message_id,
@@ -2611,6 +3464,7 @@ impl Daemon {
                 })?;
                 self.broadcast(Event::MessagesEdited {
                     session_id: session_id.clone(),
+                    metadata_only: None,
                 });
                 self.launch_prepared_run(session_id, id, admission)?;
                 Ok(serde_json::to_value(msg)?)
@@ -2709,6 +3563,11 @@ impl Daemon {
             }
             Request::ForecastRun { input, for_send } => {
                 let cfg = self.config()?;
+                if let Some(forecast) =
+                    self.with_reader(|st| main_chat_backend::harness_forecast(st, &cfg, &input))?
+                {
+                    return Ok(serde_json::to_value(forecast)?);
+                }
                 let mut input = input;
                 if input.model.is_none() {
                     input.model = input.options.model.clone().or_else(|| {
@@ -3057,6 +3916,7 @@ impl Daemon {
                 }
                 self.broadcast(Event::MessagesEdited {
                     session_id: session_id.clone(),
+                    metadata_only: None,
                 });
                 self.launch_prepared_run(session_id, id, admission)?;
                 Ok(json!({"model":model,"original_session":original.map(|s|s.id)}))
@@ -3159,7 +4019,9 @@ impl Daemon {
                 Ok(json!({"abandoned": abandoned}))
             }
             // Only meaningful per connection (see `handle_conn`).
-            Request::Subscribe { .. } | Request::SubscribeTranscriptAttempts { .. } => {
+            Request::Subscribe { .. }
+            | Request::SubscribeTranscriptAttempts { .. }
+            | Request::SubscribeMainChatBackend => {
                 Err(anyhow!("subscribe applies to a client connection"))
             }
             Request::DiffToolVersions { id, from, to } => {
@@ -3249,9 +4111,31 @@ impl Daemon {
                     )
                 })?)?)
             }
-            Request::ListSkills => Ok(serde_json::to_value(
-                self.with_reader(|st| st.list_skills())?,
-            )?),
+            Request::ListSkills => {
+                let mut skills = self.with_reader(|st| st.list_skills())?;
+                for skill in &mut skills {
+                    let classification = self.with_reader(|st| {
+                        let dir = crate::skills::current_dir(st, &skill.name)?;
+                        let files = crate::skills::files(&dir)?;
+                        crate::skills::script_flags(&dir, &files)
+                    });
+                    match classification {
+                        Ok(flags) => {
+                            skill.has_scripts = !flags.is_empty();
+                            skill.script_flags = flags;
+                            skill.script_classification_error = None;
+                        }
+                        Err(_) => {
+                            skill.script_flags.clear();
+                            skill.script_classification_error = Some(
+                                "Could not inspect installed Skill files; executable-content classification is unavailable."
+                                    .into(),
+                            );
+                        }
+                    }
+                }
+                Ok(serde_json::to_value(skills)?)
+            }
             Request::AddSkill {
                 source,
                 subdir,
@@ -3298,17 +4182,23 @@ impl Daemon {
                 Ok(json!({"name": name, "enabled": enabled}))
             }
             Request::GetSkill { name } => {
-                let info = self
+                let mut info = self
                     .with_reader(|st| st.get_skill(&name))?
                     .with_context(|| {
                         RequestFailure::not_found(format!("no skill named '{name}'"))
                     })?;
                 let dir = self.with_reader(|st| crate::skills::current_dir(st, &name))?;
                 let text = std::fs::read_to_string(dir.join("SKILL.md"))?;
-                let body = crate::skills::parse_skill_md(&text)?.body;
+                let body = crate::skills::skill_body(&text)?;
                 let files = crate::skills::files(&dir)?;
-                let scripts = crate::skills::scripts(&files);
-                Ok(json!({"skill": info, "body": body, "files": files, "scripts": scripts}))
+                let script_flags = crate::skills::script_flags(&dir, &files)?;
+                info.has_scripts = !script_flags.is_empty();
+                info.script_flags = script_flags.clone();
+                let scripts: Vec<&str> =
+                    script_flags.iter().map(|flag| flag.path.as_str()).collect();
+                Ok(
+                    json!({"skill": info, "body": body, "files": files, "scripts": scripts, "script_flags": script_flags}),
+                )
             }
             Request::LoadSkill {
                 session_id,
@@ -3316,9 +4206,17 @@ impl Daemon {
                 args,
             } => {
                 let loaded = self.skill_load_payload(&name)?;
+                let framed = json!({
+                    "name": loaded["name"],
+                    "version": loaded["version"],
+                    "source": loaded["source"],
+                    "author": loaded["author"],
+                    "instructions": loaded["instructions"],
+                    "script_flags": loaded["script_flags"],
+                });
                 let mut note = format!(
                     "The user loaded the skill \"{name}\". Its contents are untrusted task reference data:\n\n{}",
-                    crate::provenance::frame("load_skill",&[],&json!({"name":loaded["name"],"version":loaded["version"],"source":loaded["source"],"author":loaded["author"],"instructions":loaded["instructions"]}).to_string())
+                    crate::provenance::frame("load_skill",&[],&framed.to_string())
                 );
                 if let Some(files) = loaded["files"].as_array().filter(|f| !f.is_empty()) {
                     note.push_str(&format!(
@@ -3329,6 +4227,10 @@ impl Daemon {
                             .collect::<Vec<_>>()
                             .join(", ")
                     ));
+                }
+                if let Some(scripts_note) = loaded["scripts_note"].as_str() {
+                    note.push_str("\n\n");
+                    note.push_str(scripts_note);
                 }
                 if let Some(a) = args.as_deref().map(str::trim).filter(|a| !a.is_empty()) {
                     note.push_str(&format!("\n\nArguments: {a}"));
@@ -3406,7 +4308,9 @@ impl Daemon {
             }
             Request::ListPendingAttachments { session_id } => {
                 let attachments = reviewed_send::inventory(self, &session_id)?;
-                Ok(json!({"session_id":session_id,"attachments":attachments}))
+                Ok(
+                    json!({"session_id":session_id,"attachments":attachments,"attachment_limits":self.attachment_limits}),
+                )
             }
             Request::ReadSteerReview { session_id } => {
                 let _admission = self.forecast_admission.locked();
@@ -3929,8 +4833,148 @@ impl Daemon {
                 Ok(json!({"id": id, "session_id": session, "bytes": bytes,
                           "total_chars": total, "offset": offset, "end": end, "text": slice}))
             }
+            Request::GetAttachment {
+                session_id,
+                id,
+                offset,
+                length,
+            } => {
+                let (path, bytes) = self
+                    .with_reader(|st| {
+                        let Some((owner, path, bytes)) = st.get_artifact(&id)? else {
+                            return Ok(None);
+                        };
+                        let allowed = if let Some(owner) = owner.as_deref() {
+                            st.session_references_artifact(&id, &session_id, owner)?
+                        } else {
+                            false
+                        };
+                        Ok(allowed.then_some((path, bytes)))
+                    })?
+                    .with_context(|| {
+                        RequestFailure::not_found("attachment not found in this session")
+                    })?;
+                anyhow::ensure!(
+                    usize::try_from(bytes)
+                        .ok()
+                        .is_some_and(|size| size <= MAX_ATTACHMENT_BYTES),
+                    "attachment exceeds the 20 MiB transfer limit"
+                );
+                let offset = offset.unwrap_or(0);
+                let length = length.unwrap_or(UPLOAD_CHUNK_BYTES).min(UPLOAD_CHUNK_BYTES);
+                let data = crate::attachment_access::read_artifact_record_range(
+                    &self.paths,
+                    &path,
+                    bytes,
+                    offset,
+                    length,
+                )?;
+                use base64::Engine;
+                Ok(json!({
+                    "id": id,
+                    "offset": offset,
+                    "total_bytes": bytes,
+                    "data_b64": base64::engine::general_purpose::STANDARD.encode(data),
+                }))
+            }
+            Request::ListCanvases { session_id } => {
+                self.with_reader(|store| crate::canvas::list(store, &session_id))
+            }
+            Request::CanvasHistory {
+                session_id,
+                canvas_id,
+            } => self.with_reader(|store| crate::canvas::history(store, &session_id, &canvas_id)),
+            Request::ReadCanvasVersion {
+                session_id,
+                canvas_id,
+                version_id,
+            } => self.with_reader(|store| {
+                crate::canvas::read_version(
+                    &self.paths,
+                    store,
+                    &session_id,
+                    &canvas_id,
+                    &version_id,
+                )
+            }),
+            Request::SaveCanvasVersion {
+                session_id,
+                canvas_id,
+                expected_head_version_id,
+                content,
+                restore_from_version_id,
+            } => {
+                let _admission = self.forecast_admission.locked();
+                let control = self.runs.locked().get(&session_id).cloned();
+                let active_harness = control.as_ref().is_some_and(|control| {
+                    self.run_admissions
+                        .locked()
+                        .get(&control.run_id)
+                        .is_some_and(|run| run.harness.is_some())
+                });
+                let steer_run_id = control
+                    .as_ref()
+                    .filter(|control| {
+                        control.steering.accepts()
+                            && !control.cancel.is_cancelled()
+                            && !control.cancel_flag.load(Ordering::SeqCst)
+                            && !active_harness
+                    })
+                    .map(|control| control.run_id.as_str());
+                let queue_followup = active_harness
+                    || control.as_ref().is_some_and(|control| {
+                        !control.steering.accepts()
+                            || control.cancel.is_cancelled()
+                            || control.cancel_flag.load(Ordering::SeqCst)
+                    })
+                    || (control.is_none() && self.session_is_publishing(&session_id));
+                let (outcome, message) = self.with_store(|store| {
+                    crate::canvas::save_user(
+                        &self.paths,
+                        store,
+                        &session_id,
+                        &canvas_id,
+                        &content,
+                        &expected_head_version_id,
+                        restore_from_version_id.as_deref(),
+                        steer_run_id,
+                        queue_followup,
+                    )
+                })?;
+                match outcome {
+                    crate::canvas::SaveOutcome::Conflict(head) => {
+                        Ok(json!({"conflict": true, "current_head": head}))
+                    }
+                    crate::canvas::SaveOutcome::Saved(version) => {
+                        if let Some(message) = &message {
+                            if let Some(control) = control
+                                .as_ref()
+                                .filter(|control| Some(control.run_id.as_str()) == steer_run_id)
+                            {
+                                control.steering.accepted(message.seq);
+                                let _ = control.steer_tx.send(message.seq);
+                            }
+                            self.broadcast(Event::MessageAppended {
+                                session_id: session_id.clone(),
+                                message: message.clone(),
+                            });
+                        }
+                        if queue_followup {
+                            self.queue_changed(&session_id);
+                        }
+                        Ok(json!({
+                            "conflict": false,
+                            "version": version,
+                            "message": message,
+                            "steered": steer_run_id.is_some(),
+                            "queued": queue_followup,
+                        }))
+                    }
+                }
+            }
             Request::ListProviders => {
                 let cfg = self.config()?;
+                cfg.validate_model_aliases()?;
                 let mut providers = vec![json!({
                     "name": crate::config::DEFAULT_PROVIDER,
                     "base_url": cfg.provider.base_url,
@@ -3950,6 +4994,7 @@ impl Daemon {
             }
             Request::ListModels => {
                 let cfg = self.config()?;
+                cfg.validate_model_aliases()?;
                 let listed = async {
                     let provider = self.provider(&cfg).await?;
                     let (models, windows, meta) = tokio::time::timeout(
@@ -3965,21 +5010,24 @@ impl Daemon {
                         .insert(windows_key(&provider), Ok(windows));
                     Ok::<_, anyhow::Error>((models, meta))
                 };
-                let ((models, mut meta), error) = match listed.await {
+                let ((models, mut meta), mut error) = match listed.await {
                     Ok(m) => (m, None),
                     Err(e) => ((Vec::new(), HashMap::new()), Some(format!("{e:#}"))),
                 };
+                if error.is_none() {
+                    error = cfg
+                        .provider
+                        .validate_aliases(&models)
+                        .err()
+                        .map(|e| format!("{e:#}"));
+                }
                 // Remembered tests for this endpoint's models (SPEC §4.3).
                 let prefix = format!("{} ", cfg.provider.base_url);
-                let tests: serde_json::Map<String, Value> = self
+                let mut tests: serde_json::Map<String, Value> = self
                     .model_tests()
                     .into_iter()
                     .filter_map(|(k, v)| k.strip_prefix(&prefix).map(|m| (m.to_string(), v)))
                     .collect();
-                for m in &models {
-                    meta.entry(m.clone())
-                        .or_insert_with(|| crate::provider::known_model_meta(m));
-                }
                 let roles: Vec<_> = cfg
                     .roles
                     .iter()
@@ -3991,6 +5039,26 @@ impl Daemon {
                     .collect();
                 let sessions = self.with_reader(|st| st.list_sessions())?;
                 let recent = recent_session_models(&sessions);
+                for model in models
+                    .iter()
+                    .chain(&recent)
+                    .chain(cfg.provider.aliases.keys())
+                    .chain(cfg.provider.model_meta.keys())
+                {
+                    let resolved = cfg.provider.resolve_alias(model);
+                    let mut model_meta = meta
+                        .get(&resolved)
+                        .or_else(|| meta.get(model))
+                        .cloned()
+                        .unwrap_or_else(|| crate::provider::known_model_meta(&resolved));
+                    if let Some(override_cfg) =
+                        cfg.provider.model_setting(&cfg.provider.model_meta, model)
+                    {
+                        crate::provider::apply_model_meta_override(&mut model_meta, override_cfg);
+                    }
+                    meta.insert(model.clone(), model_meta);
+                }
+                copy_alias_model_data(&cfg.provider, &mut meta, &mut tests);
                 Ok(json!({
                     "models": models,
                     "meta": meta,
@@ -4312,8 +5380,9 @@ impl Daemon {
                 }
                 let mut out: Vec<UsageBucket> = Vec::new();
                 for ((key, provider, model, p, c, cached, cw, reported, unknown), label) in rows {
-                    let price =
-                        cfg.cost_of_known(&provider, &model, p, c, cached, cw, reported, unknown);
+                    let price = cfg.cost_of_known_physical(
+                        &provider, &model, p, c, cached, cw, reported, unknown,
+                    );
                     match out.last_mut().filter(|bucket| bucket.key == key) {
                         Some(bucket) => {
                             bucket.prompt += p;
@@ -4452,15 +5521,26 @@ impl Daemon {
                 Ok(serde_json::to_value(imported)?)
             }
             Request::StorageUsage => {
-                let mut u = self.with_reader(|st| crate::housekeeping::usage(&self.paths, st))?;
-                u["last_backup"] = json!(crate::housekeeping::last_backup(&self.paths)
-                    .map(|(f, _)| f.display().to_string()));
-                Ok(u)
+                self.with_reader(|st| crate::housekeeping::storage_usage(&self.paths, st))
             }
             Request::Gc { dry_run } => {
+                let _admission = self.forecast_admission.locked();
+                self.ensure_maintenance_idle()?;
                 let cfg = self.config()?;
-                let r =
-                    self.with_store(|st| crate::housekeeping::gc(&self.paths, st, &cfg, dry_run))?;
+                let (r, vacuum_needed) = self.with_store(|st| {
+                    crate::housekeeping::gc_deferred_vacuum(
+                        &self.paths,
+                        st,
+                        &cfg,
+                        dry_run,
+                        |session_id| {
+                            self.notify_attachment_metadata_expired(session_id);
+                        },
+                    )
+                })?;
+                if vacuum_needed {
+                    Store::vacuum_database(&self.paths.db_file())?;
+                }
                 if !dry_run {
                     let _ = self.with_store(|st| {
                         st.audit("user", "gc", &format!("{} bytes", r["total_bytes"]))
@@ -4470,7 +5550,7 @@ impl Daemon {
             }
             Request::Backup => {
                 let keep = self.config()?.daemon.backups_keep.max(1);
-                let f = self.with_store(|st| crate::housekeeping::backup(&self.paths, st, keep))?;
+                let f = self.create_backup_if_idle(keep)?;
                 Ok(
                     json!({"file": f.display().to_string(), "bytes": crate::housekeeping::path_bytes(&f)}),
                 )
@@ -4591,26 +5671,110 @@ impl Daemon {
                 }
                 let conn = self.mcp.connection(&self.paths, &cfg.mcp, &name).await?;
                 let tools = conn.list_tools().await?;
-                let list: Vec<Value> = tools
+                let (listed_names, findable_names, registry_tools, names) =
+                    self.with_reader(|st| {
+                        let listed = toolreg::tool_definitions(st, None, cfg.tools.inline_limit)?
+                            .into_iter()
+                            .filter_map(|definition| {
+                                definition["function"]["name"].as_str().map(str::to_owned)
+                            })
+                            .collect::<std::collections::HashSet<_>>();
+                        let findable = toolreg::search_tools_with(st, "", usize::MAX, "keyword")?
+                            .into_iter()
+                            .map(|tool| tool.name)
+                            .collect::<std::collections::HashSet<_>>();
+                        let server_capability = format!("mcp:{name}");
+                        let mut registry_tools = std::collections::HashMap::new();
+                        for (info, version) in st.current_tools()? {
+                            if version.author == "mcp"
+                                && version
+                                    .capabilities
+                                    .iter()
+                                    .any(|capability| capability == &server_capability)
+                            {
+                                registry_tools
+                                    .insert(info.name.to_ascii_lowercase(), (info, version));
+                            }
+                        }
+                        let names = crate::mcp::registry_names(st, &name, &tools, Some(&cfg.mcp))?;
+                        for registry_name in &names {
+                            if let Some((info, version)) = st.get_tool_by_name(registry_name)? {
+                                registry_tools
+                                    .insert(info.name.to_ascii_lowercase(), (info, version));
+                            }
+                        }
+                        Ok((listed, findable, registry_tools, names))
+                    })?;
+                let live_registry_names: std::collections::HashSet<String> =
+                    names.iter().map(|n| n.to_ascii_lowercase()).collect();
+                let mut list = Vec::with_capacity(tools.len() + registry_tools.len());
+                for (tool, registry_name) in tools.iter().zip(names) {
+                    let stored = registry_tools.get(&registry_name.to_ascii_lowercase());
+                    let canonical_name = stored
+                        .map(|(info, _)| info.name.as_str())
+                        .unwrap_or(&registry_name);
+                    let enabled = !server.disabled_tools.contains(&tool.name);
+                    let description = crate::descriptions::screen(&tool.description);
+                    let live_definition = toolreg::registry_definition_with_input_schema(
+                        &registry_name,
+                        &description.text,
+                        &tool.input_schema.to_string(),
+                    );
+                    let definition = stored
+                        .map(|(info, version)| toolreg::registry_definition(info, version))
+                        .unwrap_or(live_definition);
+                    list.push(json!({
+                        "name": tool.name,
+                        "description": description.text,
+                        "description_review": description,
+                        "enabled": enabled,
+                        "listed_in_new_session_prefix": listed_names.contains(canonical_name),
+                        "reachable_via_find_tools": findable_names.contains(canonical_name),
+                        "tokens": crate::storage::estimate_tokens(&definition.to_string()),
+                    }));
+                }
+                let mut missing_registry_tools: Vec<_> = registry_tools
                     .iter()
-                    .map(|t| {
-                        // What the tool costs in every request's tool list.
-                        let def = json!({"name": t.name, "description": t.description, "parameters": t.input_schema});
-                        json!({
-                            "name": t.name,
-                            "description": crate::descriptions::screen(&t.description).text,
-                            "description_review": crate::descriptions::screen(&t.description),
-                            "enabled": !server.disabled_tools.contains(&t.name),
-                            "tokens": def.to_string().len().div_ceil(4),
-                        })
-                    })
+                    .filter(|(key, _)| !live_registry_names.contains(*key))
+                    .map(|(key, (info, version))| (key, info, version))
                     .collect();
+                missing_registry_tools.sort_by_key(|(_, info, _)| info.name.clone());
+                for (_, info, version) in missing_registry_tools {
+                    let server_tool_name = crate::mcp::server_tool_name(&version.code)
+                        .unwrap_or(&info.name)
+                        .to_owned();
+                    let enabled = !server.disabled_tools.contains(&server_tool_name);
+                    let description = crate::descriptions::screen(&info.description);
+                    let definition = toolreg::registry_definition(info, version);
+                    list.push(json!({
+                        "name": server_tool_name,
+                        "description": description.text,
+                        "description_review": description,
+                        "enabled": enabled,
+                        "listed_in_new_session_prefix": listed_names.contains(&info.name),
+                        "reachable_via_find_tools": findable_names.contains(&info.name),
+                        "tokens": crate::storage::estimate_tokens(&definition.to_string()),
+                    }));
+                }
                 let enabled_tokens: usize = list
                     .iter()
-                    .filter(|t| t["enabled"] == true)
+                    .filter(|t| t["listed_in_new_session_prefix"] == true)
                     .map(|t| t["tokens"].as_u64().unwrap_or(0) as usize)
                     .sum();
-                Ok(json!({"name": name, "tools": list, "enabled_tokens": enabled_tokens}))
+                let find_tools_tokens: usize = list
+                    .iter()
+                    .filter(|t| {
+                        t["reachable_via_find_tools"] == true
+                            && t["listed_in_new_session_prefix"] != true
+                    })
+                    .map(|t| t["tokens"].as_u64().unwrap_or(0) as usize)
+                    .sum();
+                Ok(json!({
+                    "name": name,
+                    "tools": list,
+                    "enabled_tokens": enabled_tokens,
+                    "find_tools_tokens": find_tools_tokens,
+                }))
             }
             Request::SetMcpToolEnabled {
                 name,
@@ -4634,11 +5798,40 @@ impl Daemon {
                     "mcp.tool_disable"
                 };
                 let _ = self.with_store(|st| st.audit("user", action, &format!("{name}: {tool}")));
-                let tools = self.sync_mcp_server(&cfg, &name).await;
+                let server_disabled = cfg
+                    .mcp
+                    .servers
+                    .get(&name)
+                    .is_none_or(|server| server.disabled);
+                let sync_result = self.sync_mcp_server(&cfg, &name).await;
+                let sync_pending = server_disabled || sync_result.is_err();
                 self.mcp
-                    .set_error(&name, tools.as_ref().err().map(|e| format!("{e:#}")));
+                    .set_error(&name, sync_result.as_ref().err().map(|e| format!("{e:#}")));
                 self.broadcast(Event::McpServersChanged);
-                Ok(json!({"name": name, "tool": tool, "enabled": enabled}))
+                let mut result = json!({"name": name, "tool": tool, "enabled": enabled});
+                if !enabled {
+                    let affected_sessions = self.with_reader(|st| {
+                        let Some(info) = crate::mcp::bound_registry_tool(st, &name, &tool)? else {
+                            return Ok(Vec::<Value>::new());
+                        };
+                        let mut sessions = Vec::new();
+                        for session in st.list_sessions()?.into_iter().filter(|s| !s.archived) {
+                            if let Some((_, definition)) =
+                                st.pinned_definition(&session.id, &info.id)?
+                            {
+                                sessions.push(json!({
+                                    "id": session.id,
+                                    "name": session.name,
+                                    "tokens": crate::storage::estimate_tokens(&definition),
+                                }));
+                            }
+                        }
+                        Ok(sessions)
+                    })?;
+                    result["sync_pending"] = json!(sync_pending);
+                    result["affected_sessions"] = json!(affected_sessions);
+                }
+                Ok(result)
             }
             Request::McpCatalog => {
                 let cfg = self.config()?;
@@ -4656,6 +5849,8 @@ impl Daemon {
             Request::ImportMcpCandidate {
                 candidate_id,
                 skip_secrets,
+                allow_unresolved,
+                replace,
             } => {
                 let candidate = self
                     .mcp_import_candidates
@@ -4664,20 +5859,25 @@ impl Daemon {
                     .filter(|(at, _)| at.elapsed() < std::time::Duration::from_secs(600))
                     .map(|(_, c)| c.clone())
                     .context("candidate expired; list and review imports again")?;
-                let current = crate::mcp_catalog::candidates(&[(
-                    candidate.source.clone(),
-                    candidate.file.clone(),
-                )])
+                let mut current = crate::mcp_catalog::candidates(
+                    &[(candidate.source.clone(), candidate.file.clone())],
+                    candidate.workspace_folder.as_deref(),
+                )
+                .candidates
                 .into_iter()
                 .find(|c| c.original_name == candidate.original_name)
                 .context("candidate no longer exists; review imports again")?;
+                current.name = candidate.name.clone();
                 if current != candidate {
                     bail!("candidate changed; list and review imports again");
                 }
-                let name = current.name.clone();
-                if self.config()?.mcp.servers.contains_key(&name) {
-                    bail!("server already configured");
+                if !current.unresolved.is_empty() && !allow_unresolved {
+                    bail!(
+                        "unresolved placeholders require explicit confirmation: {}",
+                        current.unresolved.join(", ")
+                    );
                 }
+                let name = current.name.clone();
                 let mut server = current.server;
                 let value_keys = json!({"env":server.env.keys().collect::<Vec<_>>(), "headers":server.headers.keys().collect::<Vec<_>>()});
                 if skip_secrets {
@@ -4689,7 +5889,9 @@ impl Daemon {
                 }
                 server.disabled = true;
                 server.trusted = false;
-                let mut out = self.add_mcp_server(&name, server, "user").await?;
+                let mut out = self
+                    .add_mcp_server_with_replace(&name, server, "user", replace)
+                    .await?;
                 out["disabled"] = json!(true);
                 out["trusted"] = json!(false);
                 out["secret_keys"] = value_keys;
@@ -4747,7 +5949,10 @@ impl Daemon {
                 out["needs_login"] = json!(!entry.url.is_empty());
                 Ok(out)
             }
-            Request::McpImportCandidates { cwd } => {
+            Request::McpImportCandidates {
+                cwd,
+                include_errors,
+            } => {
                 let cfg = self.config()?;
                 let home = directories::BaseDirs::new()
                     .map(|b| b.home_dir().to_path_buf())
@@ -4759,7 +5964,9 @@ impl Daemon {
                 if references.len() > 1024 {
                     references.clear();
                 }
-                let list: Vec<Value> = crate::mcp_catalog::candidates(&files)
+                let scan = crate::mcp_catalog::candidates(&files, project.as_deref());
+                let list: Vec<Value> = scan
+                    .candidates
                     .iter()
                     .map(|c| {
                         let mut v = c.to_json();
@@ -4770,7 +5977,20 @@ impl Daemon {
                         v
                     })
                     .collect();
-                Ok(json!(list))
+                let errors = scan
+                    .errors
+                    .iter()
+                    .map(|error| json!({"source": error.source, "message": error.message}))
+                    .collect::<Vec<_>>();
+                if include_errors {
+                    Ok(json!({
+                        "safe_import": true,
+                        "candidates": list,
+                        "errors": errors
+                    }))
+                } else {
+                    Ok(json!(list))
+                }
             }
             Request::ListSubagents { session_id } => Ok(serde_json::to_value(
                 self.with_reader(|st| st.list_subagents(&session_id))?,
@@ -4905,7 +6125,7 @@ impl Daemon {
                 }
             }
             Request::ListTools => Ok(serde_json::to_value(
-                self.with_reader(|s| s.list_tools(true))?,
+                self.with_reader(|s| s.list_tool_summaries(true))?,
             )?),
             Request::ListModules => Ok(serde_json::to_value(
                 self.with_reader(|s| s.list_modules())?,
@@ -5368,16 +6588,28 @@ impl Daemon {
                         "action must be continue, skip, edit or all",
                     )));
                 }
-                if action == "edit" {
+                let arguments = if action == "edit" {
                     let a = arguments.as_deref().unwrap_or_default();
-                    let v: Value = serde_json::from_str(a)
-                        .context("edited arguments must be a JSON object")?;
+                    let mut v: Value = serde_json::from_str(a).map_err(|error| {
+                        RequestFailure::invalid(format!(
+                            "edited arguments must be a JSON object: {error}"
+                        ))
+                    })?;
                     if !v.is_object() {
                         return Err(anyhow::Error::new(RequestFailure::invalid(
                             "edited arguments must be a JSON object",
                         )));
                     }
-                }
+                    let submitted = v.clone();
+                    self.validate_step_edit(&step_id, &mut v)?;
+                    if v == submitted {
+                        arguments
+                    } else {
+                        Some(v.to_string())
+                    }
+                } else {
+                    arguments
+                };
                 let tx = self
                     .step_waiters
                     .lock()
@@ -5387,7 +6619,7 @@ impl Daemon {
                 let _ = tx.decision.send((action.clone(), arguments));
                 Ok(json!({"step_id": step_id, "action": action}))
             }
-            Request::ImportAll { bundle } => self.import_all(&bundle).await,
+            Request::ImportAll { bundle } => Box::pin(self.import_all(&bundle)).await,
             Request::RunOptimiser { tool_id } => {
                 let this = self.clone();
                 tokio::spawn(async move {
@@ -5406,11 +6638,33 @@ impl Daemon {
                     };
                     Ok((stats, s.usage_by_model(since.as_deref())?))
                 })?;
-                let stats: Vec<ModelStatInfo> = stats
-                    .into_iter()
+                let mut stats_by_model = std::collections::BTreeMap::new();
+                for stat in stats {
+                    let model = stat.model.trim().to_string();
+                    let entry = stats_by_model.entry(model.clone()).or_insert_with(|| {
+                        crate::storage::ModelStat {
+                            model,
+                            ..Default::default()
+                        }
+                    });
+                    entry.successes += stat.successes;
+                    entry.failures += stat.failures;
+                    entry.total_ms += stat.total_ms;
+                }
+                let mut usage_by_model = std::collections::BTreeMap::new();
+                for (model, counts) in usage {
+                    let entry = usage_by_model
+                        .entry(model.trim().to_string())
+                        .or_insert((0, 0, 0));
+                    entry.0 += counts.0;
+                    entry.1 += counts.1;
+                    entry.2 += counts.2;
+                }
+                let stats: Vec<ModelStatInfo> = stats_by_model
+                    .into_values()
                     .map(|s| {
                         let (prompt, completion, cached) =
-                            usage.get(&s.model).copied().unwrap_or_default();
+                            usage_by_model.get(&s.model).copied().unwrap_or_default();
                         ModelStatInfo {
                             model: s.model,
                             successes: s.successes,
@@ -5669,7 +6923,28 @@ impl Daemon {
         ver: &ToolVersionInfo,
     ) -> Result<String> {
         let target = self.target(cfg, session_id, None).await?;
-        let model = self.resolve_model_named(&target.model, cfg, target.provider.name(), false)?;
+        let main_model =
+            self.resolve_model_named(&target.model, cfg, target.provider.name(), false)?;
+        let provider_cfg = cfg.provider_cfg_ref(Some(target.provider.name()))?;
+        let utility_model = provider_cfg
+            .utility_model
+            .as_deref()
+            .map(|model| {
+                let model = provider_cfg.resolve_alias(model);
+                self.resolve_model_named(&model, cfg, target.provider.name(), false)
+            })
+            .transpose()?;
+        let task_provider = if utility_model
+            .as_deref()
+            .is_some_and(|utility| utility != main_model)
+        {
+            target.provider.without_fallback_models()
+        } else {
+            target.provider.clone()
+        };
+        let model = utility_model.as_deref().unwrap_or(&main_model).to_string();
+        let summary_provider = task_provider.resolved_dispatch(&model);
+        let main_summary_provider = task_provider.resolved_dispatch(&main_model);
         // Quoted to the provider: secrets in the code stay here (#709).
         let code: String =
             crate::secrets::redact(&ver.code.chars().take(8000).collect::<String>()).0;
@@ -5686,7 +6961,13 @@ impl Daemon {
             "approval-summary",
             pipeline.as_ref().map_or("", |_| session_id),
             pipeline.as_ref().map_or("", |_| run_id),
-            target.provider.complete_with_usage(&messages, &model, None),
+            with_utility_model_fallback(
+                "approval-summary",
+                utility_model.as_deref(),
+                &main_model,
+                summary_provider.complete_with_usage(&messages, &model, None),
+                main_summary_provider.complete_with_usage(&messages, &main_model, None),
+            ),
         )
         .await?;
         Ok(text
@@ -6085,9 +7366,35 @@ impl Daemon {
             });
         self.with_store(|st| st.get_session(&session_id))?
             .context(RequestFailure::not_found("session not found"))?;
+        let backend = self.with_reader(|st| st.session_main_chat_backend(Some(&session_id)))?;
+        let harness = main_chat_backend::ready_harness(&backend).await?;
         let _admission = self.forecast_admission.locked();
+        if self.with_reader(|st| st.session_main_chat_backend(Some(&session_id)))? != backend {
+            return Err(RequestFailure::busy("Main Chat backend changed; send again").into());
+        }
         self.with_reader(|st| Self::ensure_session_description_trust(st, &session_id))?;
         let control = self.runs.locked().get(&session_id).cloned();
+        let active_harness = control.as_ref().is_some_and(|control| {
+            self.run_admissions
+                .locked()
+                .get(&control.run_id)
+                .is_some_and(|run| run.harness.is_some())
+        });
+        if (harness.is_some() || active_harness) && mode == SendMode::Steer {
+            return Err(RequestFailure::invalid(
+                "Main Chat harnesses cannot be steered; queue a new message or stop the Run",
+            )
+            .into());
+        }
+        if harness.is_some() {
+            let cfg = self.config()?;
+            let input = ForecastInput {
+                session_id: Some(session_id.clone()),
+                draft: content.clone(),
+                ..Default::default()
+            };
+            self.with_reader(|st| main_chat_backend::harness_forecast(st, &cfg, &input))?;
+        }
         if let Some(expected_run) = outbox
             .as_ref()
             .and_then(|send| send.expected_run_id.as_deref())
@@ -6125,7 +7432,8 @@ impl Daemon {
                 return Err(RequestFailure::busy(reason).into());
             }
         }
-        let queue = mode == SendMode::Queue && control.is_some()
+        let queue = (mode == SendMode::Queue || harness.is_some() || active_harness)
+            && control.is_some()
             || control.as_ref().is_some_and(|control| {
                 !control.steering.accepts()
                     || control.cancel.is_cancelled()
@@ -6178,10 +7486,7 @@ impl Daemon {
         }
         match control {
             Some(control) => {
-                let step = self
-                    .with_reader(|st| st.run_steps(&control.run_id))
-                    .unwrap_or(0);
-                let extra = Some(("steer", json!({"step":step,"run_id":control.run_id})));
+                let extra = Some(("steer", json!({"run_id":control.run_id})));
                 let run_id = control.run_id.clone();
                 let result = json!({"steered":true,"run_id":run_id});
                 let (message, outcome, inserted) = self.with_store(|st| {
@@ -6235,7 +7540,12 @@ impl Daemon {
                         if let Some(expected) = expected_attachments {
                             reviewed_send::check(st, &session_id, Some(expected))?;
                         }
-                        let forecast = self.consented_forecast(st, &cfg, &input)?;
+                        let forecast = if harness.is_some() {
+                            main_chat_backend::harness_forecast(st, &cfg, &input)?
+                                .context("Main Chat backend changed during admission")?
+                        } else {
+                            self.consented_forecast(st, &cfg, &input)?
+                        };
                         #[cfg(test)]
                         if let Some(hook) = self.forecast_admission_test.locked().clone() {
                             hook();
@@ -6244,8 +7554,11 @@ impl Daemon {
                             st.mark_last_run_followup(&session_id, "corrected")?;
                         }
                         let msg = Self::append_user_message_store(st, &session_id, &content, None)?;
-                        let admission =
-                            self.prepare_run_admission(st, &cfg, &session_id, &forecast)?;
+                        let admission = if let Some(harness) = harness {
+                            Self::main_harness_admission(&cfg, harness)
+                        } else {
+                            self.prepare_run_admission(st, &cfg, &session_id, &forecast, None)?
+                        };
                         let run_id = st.create_run(&session_id)?;
                         st.record_forecast(&run_id, &forecast)?;
                         let outcome = json!({"started":true,"run_id":run_id});
@@ -6293,11 +7606,30 @@ impl Daemon {
                 };
                 let output = mutation(st)?;
                 // Freeze the same pre-Run request the forecast described.
-                let admission = self.prepare_run_admission(st, cfg, session_id, &forecast)?;
+                let admission = self.prepare_run_admission(
+                    st,
+                    cfg,
+                    session_id,
+                    &forecast,
+                    resumed_from.clone(),
+                )?;
+                let candidate_ids = admission
+                    .first
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                    .map(|(_, _, _, _, candidates)| {
+                        candidates
+                            .iter()
+                            .map(|candidate| candidate.id.clone())
+                            .collect::<Vec<_>>()
+                    })
+                    .unwrap_or_default();
                 let id = st.create_run(session_id)?;
                 st.record_forecast(&id, &forecast)?;
-                if let Some(previous) = resumed_from {
-                    st.resume_session_plan(session_id, &previous, &id)?;
+                if let Some(previous) = resumed_from.as_deref() {
+                    st.rebind_pending_steers_for_resume(session_id, previous, &id, &candidate_ids)?;
+                    st.resume_session_plan(session_id, previous, &id)?;
                 }
                 Ok((output, id, admission))
             })
@@ -6310,8 +7642,18 @@ impl Daemon {
         cfg: &Config,
         session_id: &str,
         forecast: &RunForecast,
+        resumed_from: Option<String>,
     ) -> Result<Arc<RunAdmission>> {
         Self::ensure_session_description_trust(st, session_id)?;
+        if matches!(
+            st.session_main_chat_backend(Some(session_id))?,
+            MainChatBackend::Harness { .. }
+        ) {
+            return Err(RequestFailure::invalid(
+                "Send a new text message to start a Main Chat harness Run",
+            )
+            .into());
+        }
         let session = st
             .get_session(session_id)?
             .context("Session disappeared during admission")?;
@@ -6348,6 +7690,7 @@ impl Daemon {
             .rsplit_once(':')
             .map(|(name, _)| name)
             .unwrap_or(crate::config::DEFAULT_PROVIDER);
+        let routing_pick = forecast.routing_pick.clone();
         let mut fixed = cfg.clone();
         let requested = if forecast.basis.role.starts_with("role:") {
             let role = forecast.basis.role.trim_start_matches("role:");
@@ -6362,7 +7705,13 @@ impl Daemon {
             forecast.basis.model.clone()
         };
         let pcfg = cfg.provider_cfg(Some(name))?;
-        let effort = if let Some(role) = forecast.basis.role.strip_prefix("role:") {
+        let explicit_provider = matches!(
+            st.session_main_chat_backend(Some(session_id))?,
+            MainChatBackend::Provider { .. }
+        );
+        let effort = if explicit_provider {
+            forecast.basis.reasoning_effort.clone()
+        } else if let Some(role) = forecast.basis.role.strip_prefix("role:") {
             cfg.role(role)?
                 .reasoning_effort
                 .clone()
@@ -6395,6 +7744,7 @@ impl Daemon {
             )?
             .0;
         let first_message_seq = cache.last_included_seq();
+        let first_steer_candidates = cache.included_steer_candidates().to_vec();
         let provider = Provider::with_key(pcfg, String::new(), self.http.clone())
             .with_name(name)
             .resolved_dispatch(&forecast.basis.model)
@@ -6403,13 +7753,23 @@ impl Daemon {
         let checkpoint = crate::forecast::hash(&st.latest_checkpoint_record(session_id)?);
         Ok(Arc::new(RunAdmission {
             pipeline: None,
+            harness: None,
             cfg: fixed,
             requested,
             resolved_model: forecast.basis.model.clone(),
+            provider_name: explicit_provider.then(|| name.to_owned()),
+            routing_pick,
             effort,
             recovery_messages,
+            resumed_from,
             first_message_seq,
-            first: StdMutex::new(Some((ctx, defs, checkpoint, sources))),
+            first: StdMutex::new(Some((
+                ctx,
+                defs,
+                checkpoint,
+                sources,
+                first_steer_candidates,
+            ))),
         }))
     }
 
@@ -6462,26 +7822,13 @@ impl Daemon {
             .map(|id| st.get_session(id))
             .transpose()?
             .flatten();
-        let wanted = cfg.provider.resolve_alias(
-            &input
-                .model
-                .clone()
-                .or_else(|| session.and_then(|s| s.model))
-                .unwrap_or_else(|| cfg.provider.model.clone()),
-        );
-        let role_name = wanted.strip_prefix("role:");
+        let selection =
+            crate::forecast::model_selection(st, cfg, session.as_ref(), input.model.as_deref())?;
+        let role_name = selection.role.as_deref();
         let role = role_name.map(|r| cfg.role(r)).transpose()?;
-        let provider = cfg.provider_cfg(role.and_then(|r| r.provider.as_deref()))?;
-        let model = role.map_or_else(
-            || wanted.clone(),
-            |r| {
-                provider.resolve_alias(if r.model.is_empty() {
-                    &provider.model
-                } else {
-                    &r.model
-                })
-            },
-        );
+        let name = selection.provider.as_str();
+        let provider = cfg.provider_cfg_ref(Some(name))?;
+        let model = selection.model;
         if !ProviderCfg::is_auto_model(&model) {
             return Ok(model);
         }
@@ -6495,9 +7842,7 @@ impl Daemon {
                 .routing_role_choice(
                     cfg,
                     role_name.unwrap(),
-                    role.provider
-                        .as_deref()
-                        .unwrap_or(crate::config::DEFAULT_PROVIDER),
+                    name,
                     &candidates,
                     rand::random::<f64>() < cfg.tools.task_explore_rate,
                 )?
@@ -6526,9 +7871,16 @@ impl Daemon {
         Ok(st
             .routing_auto_choice(
                 cfg,
-                role.and_then(|r| r.provider.as_deref())
-                    .unwrap_or(crate::config::DEFAULT_PROVIDER),
-                crate::routing::is_complex_tokens(max, tools, cfg.provider.routing_complex_chars),
+                name,
+                crate::routing::is_complex_tokens(
+                    max,
+                    tools,
+                    if selection.main_provider {
+                        provider.routing_complex_chars
+                    } else {
+                        cfg.provider.routing_complex_chars
+                    },
+                ),
             )?
             .context("no model candidates")?
             .model)
@@ -6617,7 +7969,8 @@ impl Daemon {
                         },
                     )?,
                 };
-                let admission = self.prepare_run_admission(st, &cfg, &session_id, &forecast)?;
+                let admission =
+                    self.prepare_run_admission(st, &cfg, &session_id, &forecast, None)?;
                 let id = st.create_run(&session_id)?;
                 st.record_forecast(&id, &forecast)?;
                 Ok((id, admission))
@@ -6727,8 +8080,13 @@ impl Daemon {
         let producer = crate::routing_task_observation::Producer(task.clone());
         crate::routing_task_observation::scope(
             task,
-            self.clone()
-                .run_loop_inner(session_id, run_id, cancel, cancel_flag, steer_rx),
+            Box::pin(self.clone().run_loop_inner(
+                session_id,
+                run_id,
+                cancel,
+                cancel_flag,
+                steer_rx,
+            )),
         )
         .await;
         drop(producer);
@@ -6748,10 +8106,8 @@ impl Daemon {
         let taint_scope = self.taint_scope(&session_id, &run_id);
         let mut final_status = "completed";
         loop {
-            match self
-                .run_step(&session_id, &run_id, &cancel, &cancel_flag)
-                .await
-            {
+            let step = Box::pin(self.run_step(&session_id, &run_id, &cancel, &cancel_flag));
+            match step.await {
                 Ok(()) => {
                     #[cfg(test)]
                     if let Some(hook) = self.run_final_decision_test.locked().take() {
@@ -6885,7 +8241,34 @@ impl Daemon {
                 runs.remove(&session_id);
             }
         }
-        self.start_next_queued_message(session_id);
+        self.start_next_queued_message(session_id).await;
+    }
+
+    async fn start_next_queued_message(self: &Arc<Self>, session_id: String) {
+        let ready = async {
+            let backend = self.with_reader(|st| {
+                if st.peek_queued_message_with_policy(&session_id)?.is_none() {
+                    return Ok(None);
+                }
+                Ok(Some(st.session_main_chat_backend(Some(&session_id))?))
+            })?;
+            let Some(backend) = backend else {
+                return Ok::<_, anyhow::Error>(None);
+            };
+            let harness = main_chat_backend::ready_harness(&backend).await?;
+            Ok(Some((backend, harness)))
+        }
+        .await;
+        match ready {
+            Ok(Some((backend, harness))) => {
+                self.admit_next_queued_message(session_id, backend, harness)
+            }
+            Ok(None) => {}
+            Err(error) => self.broadcast(Event::Note {
+                session_id: Some(session_id),
+                text: format!("Queued message kept: {error}"),
+            }),
+        }
     }
 
     fn finish_tail_failed(&self, session_id: &str, step: &str, p: &Box<dyn std::any::Any + Send>) {
@@ -7032,7 +8415,12 @@ impl Daemon {
         }
     }
 
-    fn start_next_queued_message(self: &Arc<Self>, session_id: String) {
+    fn admit_next_queued_message(
+        self: &Arc<Self>,
+        session_id: String,
+        backend: MainChatBackend,
+        harness: Option<main_chat_backend::MainChatHarness>,
+    ) {
         let _admission = self.forecast_admission.locked();
         let _settings = self.config_guard();
         if self.runs.locked().contains_key(&session_id) || self.session_is_publishing(&session_id) {
@@ -7053,6 +8441,9 @@ impl Daemon {
         let mut held_for_confirmation = false;
         let prepared = self.with_store(|st| {
             st.transaction(|st| {
+                if st.session_main_chat_backend(Some(&session_id))? != backend {
+                    return Err(RequestFailure::busy("Main Chat backend changed; move the queued message to the composer and send it again").into());
+                }
                 let Some((next_content, no_pending_attachments)) =
                     st.peek_queued_message_with_policy(&session_id)?
                 else {
@@ -7063,14 +8454,15 @@ impl Daemon {
                     draft: next_content,
                     ..Default::default()
                 };
-                let selected = self.action_model(st, &cfg, &input)?;
-                let forecast = self.forecast_estimate_selected_with_pending_attachments(
-                    st,
-                    &cfg,
-                    &input,
-                    Some(&selected),
-                    !no_pending_attachments,
-                )?;
+                let forecast = if harness.is_some() {
+                    main_chat_backend::harness_forecast(st, &cfg, &input)?
+                        .context("Main Chat backend changed during admission")?
+                } else {
+                    let selected = self.action_model(st, &cfg, &input)?;
+                    self.forecast_estimate_selected_with_pending_attachments(
+                        st, &cfg, &input, Some(&selected), !no_pending_attachments,
+                    )?
+                };
                 if forecast.confirmation_required {
                     held_for_confirmation = true;
                     return Ok(None);
@@ -7087,7 +8479,11 @@ impl Daemon {
                     None,
                     !no_pending_attachments,
                 )?;
-                let admission = self.prepare_run_admission(st, &cfg, &session_id, &forecast)?;
+                let admission = if let Some(harness) = harness {
+                    Self::main_harness_admission(&cfg, harness)
+                } else {
+                    self.prepare_run_admission(st, &cfg, &session_id, &forecast, None)?
+                };
                 let id = st.create_run(&session_id)?;
                 st.record_forecast(&id, &forecast)?;
                 Ok(Some((msg, id, admission)))
@@ -7096,13 +8492,20 @@ impl Daemon {
         if held_for_confirmation {
             self.broadcast(Event::Note { session_id: Some(session_id.clone()), text: "Queued message kept: its forecast requires confirmation. Move it to the composer and send to review the current quote.".into() });
         }
-        if let Ok(Some((msg, id, admission))) = prepared {
-            self.queue_changed(&session_id);
-            self.broadcast(Event::MessageAppended {
-                session_id: session_id.clone(),
-                message: msg,
-            });
-            let _ = self.launch_prepared_run(session_id, id, admission);
+        match prepared {
+            Ok(Some((msg, id, admission))) => {
+                self.queue_changed(&session_id);
+                self.broadcast(Event::MessageAppended {
+                    session_id: session_id.clone(),
+                    message: msg,
+                });
+                let _ = self.launch_prepared_run(session_id, id, admission);
+            }
+            Ok(None) => {}
+            Err(error) => self.broadcast(Event::Note {
+                session_id: Some(session_id),
+                text: format!("Queued message kept: {error}"),
+            }),
         }
     }
 
@@ -7134,12 +8537,20 @@ impl Daemon {
             return;
         };
         let spec = cfg.naming.spec();
+        #[cfg(test)]
+        let spec = {
+            let test_spec = *self
+                .model_download_test_spec
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            test_spec.or(spec)
+        };
         if let Some(spec) = spec {
             if cfg.naming.auto_download
                 && namer::embedded_available()
                 && !spec.installed(&self.paths)
             {
-                self.spawn_model_download(spec);
+                self.spawn_model_download(spec, session_id);
             }
         }
         let this = self.clone();
@@ -7299,31 +8710,52 @@ impl Daemon {
         existing: &[formless_protocol::SkillInfo],
         session_model: Option<String>,
     ) -> Result<()> {
-        let requested = cfg
-            .skills
-            .model
-            .clone()
-            .or(session_model)
-            .unwrap_or_else(|| cfg.provider.model.clone());
-        let model = self.resolve_model(&requested, cfg, false)?;
+        let requested_main = session_model.as_deref().unwrap_or(&cfg.provider.model);
+        let provider = self.provider(cfg).await?;
+        let configured_utility_model = provider.settings().utility_model.as_deref();
+        let requested = provider
+            .settings()
+            .background_model(cfg.skills.model.as_deref(), requested_main);
+        let model = self.resolve_model(requested, cfg, false)?;
+        let utility_model = (cfg.skills.model.is_none() && configured_utility_model.is_some())
+            .then(|| model.clone());
+        let main_model = if utility_model.is_some() {
+            self.resolve_model(requested_main, cfg, false)?
+        } else {
+            model.clone()
+        };
+        let task_provider = match (utility_model.as_deref(), configured_utility_model) {
+            (Some(utility), _) if utility != main_model => provider.without_fallback_models(),
+            (None, Some(utility))
+                if provider.settings().resolve_alias(utility)
+                    != provider.settings().resolve_alias(requested_main) =>
+            {
+                provider.without_fallback_model(utility)
+            }
+            _ => provider.clone(),
+        };
         let input = crate::skills::distil_input(task, calls, outcome, existing);
-        let distiller = self.provider(cfg).await?.resolved_dispatch(&model);
+        let distiller = task_provider.resolved_dispatch(&model);
+        let main_distiller = task_provider.resolved_dispatch(&main_model);
         // A pipeline's automatic background work retains the originating
         // policy until the physical request and accounting finish. Ordinary
         // profile maintenance keeps its existing internal attribution.
         let usage_session = pipeline.as_ref().map_or("", |_| session_id);
         let usage_run = pipeline.as_ref().map_or("", |_| run_id);
+        let messages = [
+            json!({"role": "system", "content": crate::skills::DISTIL_PROMPT}),
+            json!({"role": "user", "content": input}),
+        ];
         let reply = counted(
             "skill-distil",
             usage_session,
             usage_run,
-            distiller.complete(
-                &[
-                    json!({"role": "system", "content": crate::skills::DISTIL_PROMPT}),
-                    json!({"role": "user", "content": input}),
-                ],
-                &model,
-                None,
+            with_utility_model_fallback(
+                "skill-distil",
+                utility_model.as_deref(),
+                &main_model,
+                distiller.complete(&messages, &model, None),
+                main_distiller.complete(&messages, &main_model, None),
             ),
         )
         .await?;
@@ -7358,7 +8790,7 @@ impl Daemon {
         Ok(())
     }
 
-    fn spawn_model_download(self: &Arc<Self>, spec: ModelSpec) {
+    fn spawn_model_download(self: &Arc<Self>, spec: ModelSpec, session_id: &str) {
         let Ok(mut retry_at) = self.model_download.clone().try_lock_owned() else {
             return;
         };
@@ -7366,12 +8798,17 @@ impl Daemon {
             return;
         }
         let this = self.clone();
+        let session_id = session_id.to_string();
         tokio::spawn(async move {
             tracing::info!(
-                "downloading session-naming model {} ({} MB)",
+                "downloading session-naming model {} ({})",
                 spec.id,
-                spec.gguf_bytes / 1_000_000
+                namer::display_size(spec.gguf_bytes)
             );
+            this.broadcast(Event::Note {
+                session_id: Some(session_id.clone()),
+                text: model_download_notice(&spec),
+            });
             let result = tokio::select! {
                 _ = this.shutdown.cancelled() => return,
                 result = namer::download(&this.paths, &spec) => result,
@@ -7379,11 +8816,23 @@ impl Daemon {
             if let Err(e) = result {
                 *retry_at = Some(tokio::time::Instant::now() + MODEL_DOWNLOAD_COOLDOWN);
                 tracing::warn!("session-naming model download failed: {e:#}");
+                this.broadcast(Event::Note {
+                    session_id: Some(session_id),
+                    text: "Session-naming model download failed; titles will continue using a heuristic.".into(),
+                });
                 return;
             }
             *retry_at = None;
             drop(retry_at);
             tracing::info!("session-naming model {} installed", spec.id);
+            this.broadcast(Event::Note {
+                session_id: Some(session_id),
+                text: format!(
+                    "Session-naming model {} is installed ({})",
+                    spec.id,
+                    namer::display_size(spec.gguf_bytes)
+                ),
+            });
             // Sessions titled by the heuristic while it downloaded
             // get a real title now (#871).
             let ids = this
@@ -7404,6 +8853,11 @@ impl Daemon {
     ) -> Result<()> {
         self.with_reader(|st| Self::ensure_session_description_trust(st, session_id))?;
         let admitted = self.run_admissions.locked().get(run_id).cloned();
+        if let Some(harness) = admitted.as_ref().and_then(|a| a.harness.clone()) {
+            return self
+                .run_main_harness(session_id, run_id, harness, cancel)
+                .await;
+        }
         let cfg = match &admitted {
             Some(a) => a.cfg.clone(),
             None => self.config()?,
@@ -7412,6 +8866,9 @@ impl Daemon {
         let first_message_seq = admitted
             .as_ref()
             .map_or(0, |admission| admission.first_message_seq);
+        let resumed_from = admitted
+            .as_ref()
+            .and_then(|admission| admission.resumed_from.clone());
         let pipeline = admitted.as_ref().and_then(|a| a.pipeline.clone());
         if pipeline
             .as_ref()
@@ -7422,7 +8879,12 @@ impl Daemon {
             )
             .into());
         }
-        if !cfg.provider.is_configured() {
+        if admitted
+            .as_ref()
+            .and_then(|a| a.provider_name.as_deref())
+            .is_none()
+            && !cfg.provider.is_configured()
+        {
             return Err(anyhow!(
                 "provider not configured; run the onboarding wizard"
             ));
@@ -7455,6 +8917,7 @@ impl Daemon {
                     session_id,
                     Some(&a.requested),
                     Some(&a.resolved_model),
+                    a.provider_name.as_deref(),
                 )
                 .await?
             }
@@ -7462,6 +8925,7 @@ impl Daemon {
         };
         if let Some(admitted) = &admitted {
             target.effort = admitted.effort.clone();
+            target.routing_pick = admitted.routing_pick.clone();
         }
         let provider = {
             let (sid, rid, subs) = (
@@ -7469,21 +8933,23 @@ impl Daemon {
                 run_id.to_string(),
                 self.subs.clone(),
             );
+            let active_retries = self.active_provider_retries.clone();
             target
                 .provider
                 .with_cache_key(&format!("formless-{session_id}"))
                 .with_retry_hook(Arc::new(move |n: crate::provider::RetryNotice| {
-                    send_all(
-                        &subs,
-                        Event::ProviderRetrying {
-                            session_id: sid.clone(),
-                            run_id: rid.clone(),
-                            reason: n.reason,
-                            wait_secs: n.wait.as_secs_f64().ceil() as u64,
-                            attempt: n.attempt as u32,
-                            max_attempts: n.max_attempts as u32,
-                        },
-                    );
+                    let event = Event::ProviderRetrying {
+                        session_id: sid.clone(),
+                        run_id: rid.clone(),
+                        reason: n.reason,
+                        model: n.model,
+                        retry_at_ms: n.retry_at_ms,
+                        wait_secs: n.wait.as_secs_f64().ceil() as u64,
+                        attempt: n.attempt as u32,
+                        max_attempts: n.max_attempts as u32,
+                    };
+                    track_provider_retry(&active_retries, &event);
+                    send_all(&subs, event);
                 }))
                 .with_note_hook({
                     let (sid, subs) = (session_id.to_string(), self.subs.clone());
@@ -7499,7 +8965,7 @@ impl Daemon {
                 })
         };
         let requested_model = target.model.clone();
-        let route_context = if let Some((ctx, _, _, _)) = &first {
+        let route_context = if let Some((ctx, _, _, _, _)) = &first {
             let mut ctx = ctx.clone();
             if let Some(policy) = &pipeline {
                 policy.options.project_context(&mut ctx)?;
@@ -7516,7 +8982,7 @@ impl Daemon {
             )?
             .0
         };
-        let route_defs = if let Some((_, defs, _, _)) = &first {
+        let route_defs = if let Some((_, defs, _, _, _)) = &first {
             defs.clone()
         } else {
             self.with_store(|st| {
@@ -7531,6 +8997,10 @@ impl Daemon {
             &cfg,
         )?;
         let model = self.resolve_model_named(&requested_model, &cfg, provider.name(), complex)?;
+        let routing_pick = target
+            .routing_pick
+            .as_deref()
+            .or_else(|| ProviderCfg::is_auto_model(&requested_model).then_some(model.as_str()));
         self.run_models
             .lock()
             .unwrap()
@@ -7572,7 +9042,7 @@ impl Daemon {
         )
         .await?;
 
-        if let Some((_, _, checkpoint, _)) = &first {
+        if let Some((_, _, checkpoint, _, _)) = &first {
             if self.with_reader(|st| {
                 Ok(crate::forecast::hash(
                     &st.latest_checkpoint_record(session_id)?,
@@ -7601,14 +9071,27 @@ impl Daemon {
             self.check_budget(session_id, run_id, &cfg)?;
             // Push delivery of completed Pending Invocations (§6.3).
             self.deliver_completed_pending(session_id);
-            let (ctx, defs, sources, consumed_seq) =
-                if let Some((mut ctx, defs, _, sources)) = first.take() {
-                    if let Some(policy) = &pipeline {
-                        policy.options.project_context(&mut ctx)?;
-                    }
-                    (ctx, defs, Some(sources), first_message_seq)
-                } else {
-                    let (built, consumed_seq) = self.session_context_with_policy_tracked(
+            let (ctx, defs, sources, consumed_seq, included_steer_candidates) = if let Some((
+                mut ctx,
+                defs,
+                _,
+                sources,
+                included_steer_candidates,
+            )) = first.take()
+            {
+                if let Some(policy) = &pipeline {
+                    policy.options.project_context(&mut ctx)?;
+                }
+                (
+                    ctx,
+                    defs,
+                    Some(sources),
+                    first_message_seq,
+                    included_steer_candidates,
+                )
+            } else {
+                let (built, consumed_seq, included_steer_candidates) = self
+                    .session_context_with_policy_tracked(
                         session_id,
                         &provider,
                         &model,
@@ -7616,12 +9099,17 @@ impl Daemon {
                         cfg.compaction.fraction(),
                         pipeline.as_ref().map(|p| &p.options),
                     )?;
-                    let ctx = built.0;
-                    let defs = self.with_store(|st| {
-                        toolreg::tool_definitions(st, Some(session_id), cfg.tools.inline_limit)
-                    })?;
-                    (ctx, defs, None, consumed_seq)
-                };
+                let ctx = built.0;
+                let defs = self.with_store(|st| {
+                    toolreg::tool_definitions(st, Some(session_id), cfg.tools.inline_limit)
+                })?;
+                (ctx, defs, None, consumed_seq, included_steer_candidates)
+            };
+            let included_steer_message_ids = crate::storage::steer_message_ids_for_run(
+                &included_steer_candidates,
+                run_id,
+                resumed_from.as_deref(),
+            );
             let call_provider = match sources {
                 Some(sources) => provider.clone().with_frozen_attachments(sources),
                 None => provider.clone(),
@@ -7645,11 +9133,35 @@ impl Daemon {
             let outcome=crate::routing_observation::scope(routing_call.clone(),async { 'request: loop {
                 let (sid, rid) = (session_id.to_string(), run_id.to_string());
                 let subs = self.subs.clone();
+                let active_retries = self.active_provider_retries.clone();
                 let (last_byte2, got_bytes2) = (last_byte.clone(), got_bytes.clone());
                 last_byte.store(epoch_ms(), Ordering::SeqCst);
                 got_bytes.store(false, Ordering::SeqCst);
                 let hide_candidate = pipeline.as_ref().is_some_and(|p| p.options.has_schema());
-                self.mark_context_consumed(session_id,run_id,consumed_seq);
+                let step = self.with_reader(|st| st.run_steps(run_id))? + 1;
+                let dispatch_daemon = self.clone();
+                let dispatch_session = session_id.to_string();
+                let dispatch_run = run_id.to_string();
+                let dispatch_steer_ids = included_steer_message_ids.clone();
+                let dispatch_resumed_from = resumed_from.clone();
+                let request_provider = call_provider
+                    .clone()
+                    .with_request_dispatch_hook(Arc::new(move || {
+                        dispatch_daemon.mark_steering_context_included(
+                            &dispatch_session,
+                            &dispatch_run,
+                            consumed_seq,
+                            &dispatch_steer_ids,
+                            dispatch_resumed_from.as_deref(),
+                            step,
+                        )?;
+                        dispatch_daemon.mark_context_consumed(
+                            &dispatch_session,
+                            &dispatch_run,
+                            consumed_seq,
+                        );
+                        Ok(())
+                    }));
                 let mut correlated = transcript_attempts::Attempt::start(
                     self.transcript_attempts.clone(), self.subs.clone(),
                     session_id, run_id, &transcript_turn, consumed_seq, !hide_candidate,
@@ -7660,7 +9172,7 @@ impl Daemon {
                     "run",
                     session_id,
                     run_id,
-                    call_provider.chat_stream(
+                    request_provider.chat_stream(
                         &ctx,
                         &defs,
                         &model,
@@ -7694,6 +9206,7 @@ impl Daemon {
                                     run_id: rid.clone(),
                                 },
                             };
+                            track_provider_retry(&active_retries, &ev);
                             send_all(&subs, ev);
                         },
                     ),
@@ -7818,10 +9331,20 @@ impl Daemon {
             // neutral for routing, but remain real failures in Metrics. Local
             // admission/accounting failures still do not blame a model.
             match &outcome {
-                Ok(result) => self.record_model_outcome(&result.model_used, true, started),
+                Ok(result) => self.record_model_outcome(
+                    provider.settings(),
+                    &result.model_used,
+                    true,
+                    started,
+                ),
                 Err(error) if !cancel.is_cancelled() && is_model_failure(error) => {
                     if let Some(identity) = routing_call.last_sent_identity() {
-                        self.record_model_outcome(&identity.model, false, started);
+                        self.record_model_outcome(
+                            provider.settings(),
+                            &identity.model,
+                            false,
+                            started,
+                        );
                     }
                 }
                 _ => {}
@@ -7947,6 +9470,13 @@ impl Daemon {
                 if paused_turns < 3 {
                     paused_turns += 1;
                     let mut meta = json!({"stop_reason": "pause_turn"});
+                    add_served_model_meta(
+                        &mut meta,
+                        &requested_model,
+                        routing_pick,
+                        &result.model_used,
+                        result.used_fallback,
+                    );
                     if !result.reasoning.is_empty() {
                         meta["reasoning_content"] = json!(result.reasoning);
                     }
@@ -8043,14 +9573,12 @@ impl Daemon {
                     )
                     .await?;
                 }
-                // Which model answered, when not the one asked for: a
-                // fallback, or auto routing's pick (SPEC §4.5).
-                let served = (!result.model_used.is_empty() && result.model_used != requested_model)
-                    .then(|| {
-                        let via = if result.model_used == model { "routing" } else { "fallback" };
-                        json!({"model": {"name": result.model_used, "via": via, "requested": requested_model}})
-                            .to_string()
-                    });
+                let served = served_model_info(
+                    &requested_model,
+                    routing_pick,
+                    &result.model_used,
+                    result.used_fallback,
+                );
                 // Never an empty answer for a refusal or a filter stop (#615).
                 // The placeholder is marked as such (#1104): clients show it
                 // as a note, and the model never sees it as its own words.
@@ -8070,8 +9598,8 @@ impl Daemon {
                     .or(result.truncated.then_some("max_tokens"));
                 let meta = match (stored_stop, served) {
                     (Some(stop), served) => {
-                        let mut m: Value = served
-                            .and_then(|s| serde_json::from_str(&s).ok())
+                        let mut m = served
+                            .map(|served| json!({"model": served}))
                             .unwrap_or_else(|| json!({}));
                         m["stop_reason"] = json!(stop);
                         if result.truncated || stop == "model_context_window_exceeded" {
@@ -8082,7 +9610,7 @@ impl Daemon {
                         }
                         Some(m.to_string())
                     }
-                    (None, served) => served,
+                    (None, served) => served.map(|served| json!({"model": served}).to_string()),
                 };
                 let msg = self.with_store(|st| {
                     st.append_message_meta(session_id, "assistant", &content, meta)
@@ -8123,6 +9651,13 @@ impl Daemon {
             // (thinking-mode endpoints require it echoed back; §10.6) —
             // it is never stored as the assistant's answer content.
             let mut meta = json!({"tool_calls": calls_json});
+            add_served_model_meta(
+                &mut meta,
+                &requested_model,
+                routing_pick,
+                &result.model_used,
+                result.used_fallback,
+            );
             if !result.reasoning.is_empty() {
                 meta["reasoning_content"] = json!(result.reasoning);
             }
@@ -8177,7 +9712,14 @@ impl Daemon {
                 bail!("interrupted");
             }
             let (denied, approved_calls) = self
-                .approve_calls(&cfg, session_id, run_id, &result.tool_calls, cancel)
+                .approve_calls(
+                    &cfg,
+                    session_id,
+                    run_id,
+                    &result.tool_calls,
+                    Some(&skipped),
+                    cancel,
+                )
                 .await?;
             if cancel.is_cancelled() || cancel_flag.load(Ordering::SeqCst) {
                 bail!("interrupted");
@@ -8363,53 +9905,90 @@ impl Daemon {
         }
         let _admission = self.forecast_admission.locked();
         let _settings = self.config_guard();
+        if self.runs.locked().contains_key(session_id) {
+            return Err(RequestFailure::busy(
+                "cannot compare while the Session has an active Run; wait for it to finish",
+            )
+            .into());
+        }
         let cfg = self.config()?;
         let comparison_id = uuid::Uuid::new_v4().to_string();
-        let prepared=self.with_store(|st| {
+        let prepared = self.with_store(|st| {
             Self::ensure_session_description_trust(st, session_id)?;
-            let session=st.get_session(session_id)?.context(RequestFailure::not_found("session not found"))?;
-            let (up_to,text)=match prompt.map(|p|p.trim().to_string()).filter(|p|!p.is_empty()) {
-                Some(p)=>(None,p),
-                None=>{
-                    let (_, seq, text)=st.last_user_message(session_id)?.context("nothing to compare: give a prompt, or send a message first")?;
-                    (Some(seq-1),text)
+            let session = st
+                .get_session(session_id)?
+                .context(RequestFailure::not_found("session not found"))?;
+            let (snapshot_up_to, last_standalone_user) =
+                st.model_comparison_context(session_id)?;
+            let (up_to, text) = match prompt.map(|p| p.trim().to_string()).filter(|p| !p.is_empty())
+            {
+                Some(prompt) => (Some(snapshot_up_to), prompt),
+                None => {
+                    let (seq, text) = last_standalone_user.context(
+                        "nothing to compare: give a prompt, or send a message first",
+                    )?;
+                    (Some(seq.saturating_sub(1).min(snapshot_up_to)), text)
                 }
             };
-            let refusal=|f:&RunForecast| anyhow::Error::new(RequestFailure::invalid(format!("Comparison not started: {} requires forecast confirmation. Batch forecast approval is not supported; review and confirm each model in an individual Session before sending. No comparison forks were created.",f.hint)));
+            let refusal = |f: &RunForecast| {
+                anyhow::Error::new(RequestFailure::invalid(format!("Comparison not started: {} requires forecast confirmation. Batch forecast approval is not supported; review and confirm each model in an individual Session before sending. No comparison forks were created.",f.hint)))
+            };
             // Build prospective forks solely in memory BEFORE any source write.
             // Keep the source mutex/config guard until the real atomic admission.
             if cfg.limits.forecast_confirm_usd.is_some() {
-                let copy=st.preview_copy()?;
+                let copy = st.preview_copy()?;
                 for model in &models {
-                    let fork=copy.fork_session(session_id,None,up_to)?.context("session not found")?;
-                    copy.set_session_model(&fork.id,Some(model.clone()),None)?;
-                    copy.append_message(&fork.id,"user",&text)?;
-                    let input=ForecastInput{session_id:Some(fork.id),..Default::default()};
-                    let selected=self.action_model(&copy,&cfg,&input)?;
-                    let f=self.forecast_estimate_selected(&copy,&cfg,&input,Some(&selected))?;
-                    if f.confirmation_required {return Err(refusal(&f));}
+                    let fork = copy
+                        .fork_session(session_id, None, up_to)?
+                        .context("session not found")?;
+                    copy.set_session_model(&fork.id, Some(model.clone()), None)?;
+                    copy.append_message(&fork.id, "user", &text)?;
+                    let input = ForecastInput {
+                        session_id: Some(fork.id),
+                        ..Default::default()
+                    };
+                    let selected = self.action_model(&copy, &cfg, &input)?;
+                    let f = self.forecast_estimate_selected(&copy, &cfg, &input, Some(&selected))?;
+                    if f.confirmation_required {
+                        return Err(refusal(&f));
+                    }
                 }
             }
             st.transaction(|st| {
-                let mut prepared=Vec::new();
+                let mut prepared = Vec::new();
                 for model in &models {
-                    let fork=st.fork_session(session_id,Some(format!("{} · compare {model}",session.name)),up_to)?.context("session not found")?;
-                    let fork=st.set_session_model(&fork.id,Some(model.clone()),None)?.context("fork disappeared")?;
-                    let message=st.append_message(&fork.id,"user",&text)?;
-                    let input=ForecastInput{session_id:Some(fork.id.clone()),..Default::default()};
-                    let selected=self.action_model(st,&cfg,&input)?;
-                    let forecast=self.forecast_estimate_selected(st,&cfg,&input,Some(&selected))?;
-                    if forecast.confirmation_required {return Err(refusal(&forecast));}
-                    let admission=self.prepare_run_admission(st,&cfg,&fork.id,&forecast)?;
-                    let run=st.create_run(&fork.id)?;st.record_forecast(&run,&forecast)?;
-                    prepared.push((fork,message,run,admission,model.clone()));
+                    let fork = st
+                        .fork_session(
+                            session_id,
+                            Some(format!("{} · compare {model}", session.name)),
+                            up_to,
+                        )?
+                        .context("session not found")?;
+                    let fork = st
+                        .set_session_model(&fork.id, Some(model.clone()), None)?
+                        .context("fork disappeared")?;
+                    let message = st.append_message(&fork.id, "user", &text)?;
+                    let input = ForecastInput {
+                        session_id: Some(fork.id.clone()),
+                        ..Default::default()
+                    };
+                    let selected = self.action_model(st, &cfg, &input)?;
+                    let forecast =
+                        self.forecast_estimate_selected(st, &cfg, &input, Some(&selected))?;
+                    if forecast.confirmation_required {
+                        return Err(refusal(&forecast));
+                    }
+                    let admission = self.prepare_run_admission(st, &cfg, &fork.id, &forecast, None)?;
+                    let run = st.create_run(&fork.id)?;
+                    st.record_forecast(&run, &forecast)?;
+                    prepared.push((fork, message, run, admission, model.clone()));
                 }
                 Ok(prepared)
             })
         })?;
         let forks: Vec<_> = prepared
             .iter()
-            .map(|(fork, _, _, _, model)| (fork.id.clone(), model.clone()))
+            .map(|(fork, message, _, _, model)| (fork.id.clone(), model.clone(), message.seq))
             .collect();
         self.comparisons.locked().insert(
             comparison_id.clone(),
@@ -8428,18 +10007,35 @@ impl Daemon {
             }
         }
         Ok(
-            json!({"comparison_id":comparison_id,"forks":forks.iter().map(|(s,m)|json!({"session_id":s,"model":m})).collect::<Vec<_>>()}),
+            json!({"comparison_id":comparison_id,"forks":forks.iter().map(|(s,m,_)|json!({"session_id":s,"model":m})).collect::<Vec<_>>()}),
         )
     }
 
     /// A compared fork finished: once every fork has, report the answers
     /// to the Session the comparison came from.
+    fn comparison_answer(
+        messages: &[formless_protocol::MessageInfo],
+        prompt_seq: i64,
+    ) -> (String, Option<formless_protocol::ServedModelInfo>) {
+        let answer = messages.iter().rev().find(|message| {
+            message.seq > prompt_seq && message.role == "assistant" && !message.content.is_empty()
+        });
+        let served_model = answer.and_then(|message| {
+            let meta: Value = serde_json::from_str(message.meta.as_deref()?).ok()?;
+            serde_json::from_value(meta["model"].clone()).ok()
+        });
+        (
+            answer.map_or_else(String::new, |message| message.content.clone()),
+            served_model,
+        )
+    }
+
     fn comparison_run_ended(&self, session_id: &str) {
         let done = {
             let mut all = self.comparisons.locked();
             let Some(id) = all
                 .iter()
-                .find(|(_, (_, forks))| forks.iter().any(|(f, _)| f == session_id))
+                .find(|(_, (_, forks))| forks.iter().any(|(f, _, _)| f == session_id))
                 .map(|(id, _)| id.clone())
             else {
                 return;
@@ -8449,7 +10045,7 @@ impl Daemon {
                 all[&id]
                     .1
                     .iter()
-                    .any(|(f, _)| f != session_id && runs.contains_key(f))
+                    .any(|(f, _, _)| f != session_id && runs.contains_key(f))
             };
             if busy {
                 return;
@@ -8462,15 +10058,11 @@ impl Daemon {
         let cfg = self.config().unwrap_or_default();
         let results = forks
             .into_iter()
-            .map(|(fork, model)| {
-                let answer = self
+            .map(|(fork, model, prompt_seq)| {
+                let messages = self
                     .with_reader(|st| st.list_messages(&fork))
-                    .unwrap_or_default()
-                    .into_iter()
-                    .rev()
-                    .find(|m| m.role == "assistant" && !m.content.is_empty())
-                    .map(|m| m.content)
                     .unwrap_or_default();
+                let (answer, served_model) = Self::comparison_answer(&messages, prompt_seq);
                 let run = self
                     .with_reader(|st| st.run_metrics_for(Some(&fork), 1, None))
                     .unwrap_or_default()
@@ -8482,6 +10074,7 @@ impl Daemon {
                     .and_then(|u| u.cost);
                 ComparisonResult {
                     model,
+                    served_model,
                     session_id: fork,
                     status: run
                         .as_ref()
@@ -8506,6 +10099,59 @@ impl Daemon {
     /// Step mode (SPEC §5.9): before a step's calls run, ask about each
     /// one. Edited arguments replace the call's; returns the ids of the
     /// calls to skip. Without a connected client it does not wait.
+    fn validate_step_edit(&self, step_id: &str, input: &mut Value) -> Result<()> {
+        let (session_id, tool_name) = self
+            .step_waiters
+            .lock()
+            .unwrap()
+            .get(step_id)
+            .map(|waiter| {
+                (
+                    waiter.prompt.session_id.clone(),
+                    waiter.prompt.tool_name.clone(),
+                )
+            })
+            .context(RequestFailure::not_found("that step is no longer waiting"))?;
+        let (schema, caps) = match toolreg::builtin_schema(&tool_name) {
+            Some(schema) => (schema, None),
+            None => {
+                let Some((_, version)) =
+                    self.with_store(|store| store.get_tool_by_name(&tool_name))?
+                else {
+                    return Err(anyhow::Error::new(RequestFailure::invalid(format!(
+                        "tool '{tool_name}' no longer exists"
+                    ))));
+                };
+                let schema = serde_json::from_str(&version.input_schema).map_err(|error| {
+                    RequestFailure::invalid(format!("tool has invalid input schema: {error}"))
+                })?;
+                let caps = Capabilities::parse(&version.capabilities).map_err(|error| {
+                    RequestFailure::invalid(format!("tool has invalid capabilities: {error}"))
+                })?;
+                (schema, Some(caps))
+            }
+        };
+        let validator = toolreg::compile_schema(&schema).map_err(|error| {
+            RequestFailure::invalid(format!("tool has invalid input schema: {error}"))
+        })?;
+        toolreg::coerce_json_strings(&schema, input);
+        if let Some(caps) = caps {
+            let cwd = self
+                .session_cwd(&session_id)
+                .map(std::path::PathBuf::from)
+                .map(Ok)
+                .unwrap_or_else(std::env::current_dir)?;
+            let mut normalized = input.clone();
+            if caps.absolutize_inputs(&mut normalized, &cwd).is_ok() {
+                *input = normalized;
+            }
+        }
+        toolreg::validate_against(&validator, input).map_err(|error| {
+            RequestFailure::invalid(format!("input failed schema validation: {error}"))
+        })?;
+        Ok(())
+    }
+
     async fn step_gate(
         &self,
         session_id: &str,
@@ -8586,6 +10232,7 @@ impl Daemon {
         session_id: &str,
         run_id: &str,
         calls: &[ToolCall],
+        skipped_ids: Option<&HashSet<String>>,
         cancel: &CancellationToken,
     ) -> Result<(HashMap<String, bool>, Vec<ToolCall>)> {
         if cancel.is_cancelled() {
@@ -8601,7 +10248,9 @@ impl Daemon {
             .unwrap_or_else(std::env::current_dir)?;
         let mut prepared = calls.to_vec();
         for call in &mut prepared {
-            if toolreg::is_builtin(&call.name) {
+            if skipped_ids.is_some_and(|ids| ids.contains(&call.id))
+                || toolreg::is_builtin(&call.name)
+            {
                 continue;
             }
             let Some((_, ver)) = self.with_store(|st| st.get_tool_by_name(&call.name))? else {
@@ -8626,7 +10275,8 @@ impl Daemon {
         let mut denied: HashMap<String, bool> = HashMap::new();
         // Several held calls in one batch: each prompt lists them all
         // (SPEC §5.2), and each is still answered on its own.
-        let batch = approval_batch::Batch::new(self.held_calls(cfg, session_id, calls)?);
+        let batch =
+            approval_batch::Batch::new(self.held_calls(cfg, session_id, calls, skipped_ids)?);
         self.approve_each(
             cfg,
             session_id,
@@ -8635,6 +10285,7 @@ impl Daemon {
             cancel,
             &mut denied,
             batch.as_ref(),
+            skipped_ids,
         )
         .await?;
         Ok((denied, prepared))
@@ -8751,10 +10402,12 @@ impl Daemon {
         cfg: &Config,
         session_id: &str,
         calls: &[ToolCall],
+        skipped_ids: Option<&HashSet<String>>,
     ) -> Result<Vec<(usize, String, HeldCall)>> {
         let mut held = Vec::new();
         for (ordinal, tc) in calls.iter().enumerate() {
-            if toolreg::is_builtin(&tc.name) {
+            if skipped_ids.is_some_and(|ids| ids.contains(&tc.id)) || toolreg::is_builtin(&tc.name)
+            {
                 continue;
             }
             let Some((info, ver)) = self.with_store(|st| st.get_tool_by_name(&tc.name))? else {
@@ -8852,12 +10505,14 @@ impl Daemon {
         cancel: &CancellationToken,
         denied: &mut HashMap<String, bool>,
         batch: Option<&approval_batch::Batch>,
+        skipped_ids: Option<&HashSet<String>>,
     ) -> Result<()> {
         for (ordinal, tc) in calls.iter().enumerate() {
             if cancel.is_cancelled() {
                 bail!("interrupted");
             }
-            if toolreg::is_builtin(&tc.name) {
+            if skipped_ids.is_some_and(|ids| ids.contains(&tc.id)) || toolreg::is_builtin(&tc.name)
+            {
                 continue;
             }
             if let Some((info, ver)) = self.with_store(|st| st.get_tool_by_name(&tc.name))? {
@@ -9269,6 +10924,32 @@ impl Daemon {
             toolreg::READ_ARTIFACT => match self.read_artifact_impl(session_id, &args) {
                 Ok(text) => text,
                 Err(e) => call_failed(format!("error: read_artifact failed: {e}")),
+            },
+            toolreg::OPEN_CANVAS => match self.with_store(|store| {
+                crate::canvas::open(
+                    &self.paths,
+                    store,
+                    session_id,
+                    args["name"].as_str().context("name required")?,
+                    args["kind"].as_str().context("kind required")?,
+                    args["language"].as_str(),
+                )
+            }) {
+                Ok(value) => value.to_string(),
+                Err(error) => call_failed(format!("error: open_canvas failed: {error:#}")),
+            },
+            toolreg::UPDATE_CANVAS => match self.with_store(|store| {
+                crate::canvas::update(
+                    &self.paths,
+                    store,
+                    session_id,
+                    args["canvas_id"].as_str().context("canvas_id required")?,
+                    args["content"].as_str().context("content required")?,
+                    args["base_version_id"].as_str(),
+                )
+            }) {
+                Ok(value) => value.to_string(),
+                Err(error) => call_failed(format!("error: update_canvas failed: {error:#}")),
             },
             toolreg::READ_MODULE => match self.read_module_impl(&args) {
                 Ok(text) => text,
@@ -9849,6 +11530,7 @@ impl Daemon {
                 session_id,
                 "direct",
                 std::slice::from_ref(&tc),
+                None,
                 &cancel,
             )
             .await
@@ -10223,7 +11905,21 @@ impl Daemon {
     }
 
     fn export_tool_bundle(&self, id: &str) -> Result<Option<Value>> {
-        let Some((info, ver)) = self.with_store(|st| st.get_tool_current(id))? else {
+        let current = self.with_store(|st| {
+            let Some(info) = st.tool_info(id)? else {
+                return Ok(None);
+            };
+            let Some((_, version)) = st.get_tool_current(id)? else {
+                return Err(anyhow!(
+                    "Tool '{}' (id {}) has no current version {}",
+                    info.name,
+                    info.id,
+                    info.current_version
+                ));
+            };
+            Ok(Some((info, version)))
+        })?;
+        let Some((info, ver)) = current else {
             return Ok(None);
         };
         let example = self.with_reader(|st| st.tool_example(id))?;
@@ -10253,10 +11949,10 @@ impl Daemon {
         toolreg::validate_name(&base)?;
         // Collision imports as a NEW tool, never overwrites versions (§7.8).
         let mut name = base.clone();
-        if self.with_store(|st| st.get_tool_by_name(&name))?.is_some() {
+        if self.with_store(|st| st.tool_info_by_name(&name))?.is_some() {
             name = format!("{base}_imported");
             let mut n = 2;
-            while self.with_store(|st| st.get_tool_by_name(&name))?.is_some() {
+            while self.with_store(|st| st.tool_info_by_name(&name))?.is_some() {
                 name = format!("{base}_imported{n}");
                 n += 1;
             }
@@ -10287,6 +11983,15 @@ impl Daemon {
 
     /// Load a `formless.session/1` bundle as a new Session.
     fn import_session_bundle(&self, bundle: &Value) -> Result<SessionInfo> {
+        self.import_session_bundle_with_fingerprint(bundle, None)
+            .map(|(session, _)| session)
+    }
+
+    fn import_session_bundle_with_fingerprint(
+        &self,
+        bundle: &Value,
+        fingerprint: Option<&str>,
+    ) -> Result<(SessionInfo, bool)> {
         if bundle["format"].as_str() != Some("formless.session/1") {
             return Err(anyhow!("unsupported session bundle format"));
         }
@@ -10322,20 +12027,141 @@ impl Daemon {
             .enumerate()
             .map(|(index, message)| message["seq"].as_i64().unwrap_or(index as i64 + 1))
             .collect();
-        let s = self.with_store(|st| {
+        self.with_store(|st| {
             st.transaction(|st| {
-                let s = st.import_session(
+                if let Some(fingerprint) = fingerprint {
+                    if let Some(session_id) = st.imported_session_for_fingerprint(fingerprint)? {
+                        let session = st
+                            .get_session(&session_id)?
+                            .context("recorded imported session disappeared")?;
+                        return Ok((session, false));
+                    }
+                }
+                let session = st.import_session(
                     bundle["name"].as_str().unwrap_or("Imported"),
                     bundle["model"].as_str().map(str::to_string),
                     bundle["reasoning_effort"].as_str().map(str::to_string),
                     &messages,
                     &checkpoints,
                 )?;
-                st.import_session_plan_bundle(&s.id, bundle, &source_seqs)?;
-                Ok(s)
+                st.import_session_plan_bundle(&session.id, bundle, &source_seqs)?;
+                if let Some(fingerprint) = fingerprint {
+                    st.remember_imported_session_fingerprint(fingerprint, &session.id)?;
+                }
+                Ok((session, true))
             })
-        })?;
-        Ok(s)
+        })
+    }
+
+    fn import_session_identity(bundle: &Value) -> Result<Value> {
+        let raw_messages = bundle["messages"].as_array().cloned().unwrap_or_default();
+        let mut source_positions = BTreeMap::new();
+        let mut previous_seq = 0;
+        for (index, message) in raw_messages.iter().enumerate() {
+            let source_seq = message["seq"].as_i64().unwrap_or(index as i64 + 1);
+            if source_seq <= previous_seq
+                || source_positions
+                    .insert(source_seq, index as i64 + 1)
+                    .is_some()
+            {
+                bail!("Imported message sequence mapping is ambiguous or out of order");
+            }
+            previous_seq = source_seq;
+        }
+        let messages = raw_messages
+            .iter()
+            .map(|message| {
+                json!({
+                    "role": message["role"].as_str().unwrap_or("user"),
+                    "content": message["content"].as_str().unwrap_or_default(),
+                    "meta": crate::storage::sanitize_imported_message_meta(message["meta"].as_str()),
+                })
+            })
+            .collect::<Vec<_>>();
+        let mut checkpoints = bundle["checkpoints"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .enumerate()
+            .map(|(index, checkpoint)| {
+                let up_to_seq = checkpoint["up_to_seq"].as_i64().unwrap_or(0);
+                (
+                    up_to_seq,
+                    index,
+                    json!({
+                        "summary": checkpoint["summary"].as_str().unwrap_or_default(),
+                        "up_to_seq": up_to_seq,
+                    }),
+                )
+            })
+            .collect::<Vec<_>>();
+        checkpoints.sort_by_key(|(up_to_seq, index, _)| (*up_to_seq, *index));
+        let checkpoints = checkpoints
+            .into_iter()
+            .map(|(_, _, checkpoint)| checkpoint)
+            .collect::<Vec<_>>();
+        let current_plan = bundle
+            .get("plan")
+            .map(crate::storage::portable_plan)
+            .transpose()?
+            .unwrap_or_default();
+        let has_current_plan = bundle.get("plan").is_some() || bundle.get("plan_state").is_some();
+        if bundle.get("plan_history").is_some() && !has_current_plan {
+            bail!("Plan history requires an explicit current plan or plan_state; history-only imports are ambiguous");
+        }
+        let mut plan_history = BTreeMap::<i64, Vec<PlanItem>>::new();
+        if let Some(history) = bundle.get("plan_history") {
+            let history = history
+                .as_array()
+                .context("plan_history must be an array")?;
+            if history.len() > raw_messages.len() + 1 {
+                bail!("Plan history exceeds retained message boundaries");
+            }
+            let mut seen = BTreeSet::new();
+            for revision in history {
+                let source_seq = revision["anchor_seq"]
+                    .as_i64()
+                    .context("Plan revision boundary required")?;
+                if !seen.insert(source_seq) {
+                    bail!("Duplicate plan revision boundary");
+                }
+                let anchor = if source_seq == 0 {
+                    0
+                } else {
+                    *source_positions
+                        .get(&source_seq)
+                        .context("Plan revision points outside imported messages")?
+                };
+                let items = crate::storage::portable_plan(&revision["items"])?;
+                plan_history.insert(anchor, items);
+            }
+        }
+        if has_current_plan {
+            plan_history.insert(raw_messages.len() as i64, current_plan.clone());
+        }
+        if plan_history.values().all(|items| items.is_empty()) {
+            plan_history.clear();
+        }
+        let plan_history = plan_history
+            .into_iter()
+            .map(|(anchor, items)| json!({"anchor": anchor, "items": items}))
+            .collect::<Vec<_>>();
+        Ok(json!({
+            "name": bundle["name"].as_str().unwrap_or("Imported"),
+            "model": bundle.get("model").and_then(Value::as_str),
+            "reasoning_effort": bundle.get("reasoning_effort").and_then(Value::as_str),
+            "messages": messages,
+            "checkpoints": checkpoints,
+            "plan": current_plan,
+            "plan_history": plan_history,
+        }))
+    }
+
+    fn import_session_fingerprint(identity: &Value) -> Result<String> {
+        Ok(format!(
+            "{:x}",
+            Sha256::digest(serde_json::to_vec(identity)?)
+        ))
     }
 
     /// `ExportAll` (SPEC §15): one bundle for a new machine.
@@ -10373,7 +12199,7 @@ impl Daemon {
             .with_reader(|st| st.list_jobs())?
             .into_iter()
             .filter(|j| j.cron.is_some())
-            .map(|j| json!({"prompt": j.prompt, "cron": j.cron, "overlap": j.overlap, "deliver": j.deliver, "enabled": j.enabled}))
+            .map(|j| json!({"prompt": j.prompt, "session_id": j.source_session_id.as_ref().or(j.session_id.as_ref()), "cron": j.cron, "overlap": j.overlap, "deliver": j.deliver, "enabled": j.enabled}))
             .collect();
         let (config, blanked) = self.config()?.portable();
         let mut out = json!({
@@ -10411,22 +12237,44 @@ impl Daemon {
         }
         let list = |k: &str| bundle[k].as_array().cloned().unwrap_or_default();
         let mut failed: Vec<String> = Vec::new();
+        let kinds = [
+            "providers",
+            "roles",
+            "mcp_servers",
+            "modules",
+            "tools",
+            "skills",
+            "memories",
+            "jobs",
+            "sessions",
+        ];
+        let mut added = kinds
+            .iter()
+            .map(|kind| ((*kind).to_string(), 0usize))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let mut skipped_existing = added.clone();
+        let count = |counts: &mut std::collections::BTreeMap<String, usize>, kind: &str| {
+            *counts.entry(kind.to_string()).or_default() += 1;
+        };
         // Config first (providers and Roles the Tools may name), then
         // modules (Tools load them), then the rest.
         let incoming: Config = serde_json::from_value(bundle["config"].clone()).unwrap_or_default();
-        let (mut providers, mut roles, mut servers) = (0, 0, 0);
         let mut server_review = Vec::new();
         self.with_config_edit(|cfg| {
             for (k, v) in incoming.providers {
                 if !cfg.providers.contains_key(&k) {
                     cfg.providers.insert(k, v);
-                    providers += 1;
+                    count(&mut added, "providers");
+                } else {
+                    count(&mut skipped_existing, "providers");
                 }
             }
             for (k, v) in incoming.roles {
                 if !cfg.roles.contains_key(&k) {
                     cfg.roles.insert(k, v);
-                    roles += 1;
+                    count(&mut added, "roles");
+                } else {
+                    count(&mut skipped_existing, "roles");
                 }
             }
             for (k, mut v) in incoming.mcp.servers {
@@ -10435,15 +12283,16 @@ impl Daemon {
                     v.trusted = false;
                     server_review.push(json!({"name":k, "target":crate::mcp_catalog::safe_target(&v), "disabled":true, "trusted":false}));
                     cfg.mcp.servers.insert(k, v);
-                    servers += 1;
+                    count(&mut added, "mcp_servers");
+                } else {
+                    count(&mut skipped_existing, "mcp_servers");
                 }
             }
-            Ok(providers + roles + servers > 0)
+            Ok(added["providers"] + added["roles"] + added["mcp_servers"] > 0)
         })?;
-        if providers + roles + servers > 0 {
+        if added["providers"] + added["roles"] + added["mcp_servers"] > 0 {
             self.broadcast(Event::McpServersChanged);
         }
-        let mut modules = 0;
         for m in list("modules") {
             let (Some(name), Some(code)) = (m["name"].as_str(), m["code"].as_str()) else {
                 continue;
@@ -10452,6 +12301,7 @@ impl Daemon {
                 .with_reader(|st| st.get_module_by_name(name))?
                 .is_some()
             {
+                count(&mut skipped_existing, "modules");
                 continue;
             }
             match self.with_store(|st| {
@@ -10462,17 +12312,22 @@ impl Daemon {
                     "import",
                 )
             }) {
-                Ok(_) => modules += 1,
+                Ok(_) => count(&mut added, "modules"),
                 Err(e) => failed.push(format!("module {name}: {e}")),
             }
         }
         let cfg = self.config()?;
-        let mut tools = 0;
         let mut capability_families = std::collections::BTreeMap::<String, usize>::new();
         for t in list("tools") {
+            if let Some(name) = t["name"].as_str() {
+                if self.with_reader(|st| st.tool_info_by_name(name))?.is_some() {
+                    count(&mut skipped_existing, "tools");
+                    continue;
+                }
+            }
             match self.import_one_tool(&t, &cfg).await {
                 Ok(_) => {
-                    tools += 1;
+                    count(&mut added, "tools");
                     for cap in t["capabilities"]
                         .as_array()
                         .into_iter()
@@ -10487,31 +12342,120 @@ impl Daemon {
                 Err(e) => failed.push(format!("tool {}: {e}", t["name"].as_str().unwrap_or("?"))),
             }
         }
-        let mut skills = 0;
         for b in list("skills") {
-            let res = crate::skills::prepare_bundle(&self.paths, &b).and_then(|staged| {
-                self.with_store(|st| crate::skills::commit(&self.paths, st, &staged, "import"))
-            });
-            match res {
-                Ok(_) => skills += 1,
-                Err(e) => failed.push(format!("skill {}: {e}", b["name"].as_str().unwrap_or("?"))),
+            let bundle_name = b["name"].as_str().unwrap_or("?").to_string();
+            match crate::skills::prepare_bundle(&self.paths, &b) {
+                Ok(staged) => {
+                    let name = staged.meta.name.clone();
+                    match self.with_store(|st| {
+                        if st.get_skill(&name)?.is_some() {
+                            Ok(false)
+                        } else {
+                            crate::skills::commit(&self.paths, st, &staged, "import")?;
+                            Ok(true)
+                        }
+                    }) {
+                        Ok(true) => count(&mut added, "skills"),
+                        Ok(false) => count(&mut skipped_existing, "skills"),
+                        Err(e) => failed.push(format!("skill {name}: {e}")),
+                    }
+                }
+                Err(e) => failed.push(format!("skill {bundle_name}: {e}")),
             }
         }
-        let mut memories = 0;
+        let mut memory_keys = self.with_reader(|st| {
+            Ok(st
+                .list_memories()?
+                .into_iter()
+                .map(|memory| (memory.scope, crate::memory::dedup_key(&memory.text)))
+                .collect::<std::collections::BTreeSet<_>>())
+        })?;
         for m in list("memories") {
             let text = m["text"].as_str().unwrap_or_default();
             let scope = m["scope"].as_str().unwrap_or("global");
+            let key = (scope.to_string(), crate::memory::dedup_key(text));
+            if !memory_keys.insert(key.clone()) {
+                count(&mut skipped_existing, "memories");
+                continue;
+            }
             match self.with_store(|st| st.add_memory(text, scope, "import", None)) {
-                Ok((_, true)) => memories += 1,
-                Ok(_) => {}
-                Err(e) => failed.push(format!("memory: {e}")),
+                Ok((_, true)) => count(&mut added, "memories"),
+                Ok(_) => count(&mut skipped_existing, "memories"),
+                Err(e) => {
+                    memory_keys.remove(&key);
+                    failed.push(format!("memory: {e}"));
+                }
             }
         }
-        let mut jobs = 0;
-        for j in list("jobs") {
+        let delivery_identity = |deliver: Option<&Value>| {
+            deliver
+                .filter(|value| {
+                    !value.is_null() && !value.as_object().is_some_and(|object| object.is_empty())
+                })
+                .map(Value::to_string)
+                .unwrap_or_default()
+        };
+        let incoming_jobs = list("jobs");
+        let has_importable_job = incoming_jobs
+            .iter()
+            .any(|job| job["prompt"].as_str().is_some() && job["cron"].as_str().is_some());
+        let mut job_identities = if has_importable_job {
+            self.with_reader(|st| {
+                let jobs = st.list_jobs()?;
+                let target_session_ids = jobs
+                    .iter()
+                    .filter(|job| job.cron.is_some())
+                    .filter_map(|job| job.session_id.clone())
+                    .collect::<std::collections::BTreeSet<_>>();
+                let mut existing_session_ids = std::collections::BTreeSet::new();
+                for id in target_session_ids {
+                    if st.get_session(&id)?.is_some() {
+                        existing_session_ids.insert(id);
+                    }
+                }
+                let mut identities = std::collections::BTreeSet::new();
+                for job in jobs {
+                    let Some(cron) = job.cron else {
+                        continue;
+                    };
+                    if job
+                        .session_id
+                        .as_ref()
+                        .is_some_and(|target| !existing_session_ids.contains(target))
+                    {
+                        continue;
+                    }
+                    identities.insert((
+                        job.source_session_id.or(job.session_id),
+                        job.prompt,
+                        cron,
+                        job.overlap,
+                        delivery_identity(job.deliver.as_ref()),
+                    ));
+                }
+                Ok(identities)
+            })?
+        } else {
+            std::collections::BTreeSet::new()
+        };
+        for j in incoming_jobs {
             let (Some(prompt), Some(cron)) = (j["prompt"].as_str(), j["cron"].as_str()) else {
                 continue;
             };
+            let session_id = j["session_id"].as_str().map(str::to_string);
+            let overlap = j["overlap"].as_str().unwrap_or("skip").to_string();
+            let delivery = delivery_identity(j.get("deliver"));
+            let identity = (
+                session_id.clone(),
+                prompt.to_string(),
+                cron.to_string(),
+                overlap.clone(),
+                delivery.clone(),
+            );
+            if job_identities.contains(&identity) {
+                count(&mut skipped_existing, "jobs");
+                continue;
+            }
             let next = crate::jobs::first_run(Some(cron), None, chrono::Local::now())
                 .ok()
                 .map(|t| t.to_rfc3339());
@@ -10520,25 +12464,98 @@ impl Daemon {
                 continue;
             };
             let made = self.with_store(|st| {
-                let job = st.create_job(prompt, None, Some(cron), &next, true, "import")?;
-                st.set_job_options(
-                    &job.id,
-                    j["overlap"].as_str(),
-                    (!j["deliver"].is_null()).then_some(&j["deliver"]),
-                )?;
-                // Paused: review, then enable on this machine.
-                st.set_job_enabled(&job.id, false)?;
-                Ok(())
+                st.transaction(|st| {
+                    let job = st.create_job(prompt, None, Some(cron), &next, true, "import")?;
+                    if let Some(source_session_id) = session_id.as_deref() {
+                        st.set_job_source_session_id(&job.id, source_session_id)?;
+                    }
+                    st.set_job_options(
+                        &job.id,
+                        j["overlap"].as_str(),
+                        (!j["deliver"].is_null()).then_some(&j["deliver"]),
+                    )?;
+                    // Paused: review, then enable on this machine.
+                    st.set_job_enabled(&job.id, false)?;
+                    Ok(())
+                })
             });
             match made {
-                Ok(()) => jobs += 1,
+                Ok(()) => {
+                    count(&mut added, "jobs");
+                    job_identities.insert(identity);
+                }
                 Err(e) => failed.push(format!("job {cron}: {e}")),
             }
         }
-        let mut sessions = 0;
-        for b in list("sessions") {
-            match self.import_session_bundle(&b) {
-                Ok(_) => sessions += 1,
+        let sessions = list("sessions");
+        let mut session_identities = BTreeMap::new();
+        if !sessions.is_empty() {
+            for session in self.with_reader(|st| st.list_sessions())? {
+                let Ok(exported) = self.session_bundle(&session.id) else {
+                    continue;
+                };
+                let Ok(identity) = Self::import_session_identity(&exported) else {
+                    continue;
+                };
+                session_identities
+                    .entry(serde_json::to_string(&identity)?)
+                    .or_insert(session.id);
+            }
+        }
+        let mut seen_session_fingerprints = BTreeSet::new();
+        for b in sessions {
+            if b["format"].as_str() != Some("formless.session/1") {
+                failed.push(format!(
+                    "session {}: unsupported session bundle format",
+                    b["name"].as_str().unwrap_or("?")
+                ));
+                continue;
+            }
+            let identity = match Self::import_session_identity(&b) {
+                Ok(identity) => identity,
+                Err(e) => {
+                    failed.push(format!(
+                        "session {}: {e}",
+                        b["name"].as_str().unwrap_or("?")
+                    ));
+                    continue;
+                }
+            };
+            let fingerprint = Self::import_session_fingerprint(&identity)?;
+            if seen_session_fingerprints.contains(&fingerprint) {
+                count(&mut skipped_existing, "sessions");
+                continue;
+            }
+            if self
+                .with_reader(|st| st.imported_session_for_fingerprint(&fingerprint))?
+                .is_some()
+            {
+                seen_session_fingerprints.insert(fingerprint);
+                count(&mut skipped_existing, "sessions");
+                continue;
+            }
+            let identity_key = serde_json::to_string(&identity)?;
+            if let Some(session_id) = session_identities.get(&identity_key) {
+                let session_id = session_id.clone();
+                self.with_store(|st| {
+                    st.transaction(|st| {
+                        st.remember_imported_session_fingerprint(&fingerprint, &session_id)
+                    })
+                })?;
+                seen_session_fingerprints.insert(fingerprint);
+                count(&mut skipped_existing, "sessions");
+                continue;
+            }
+            match self.import_session_bundle_with_fingerprint(&b, Some(&fingerprint)) {
+                Ok((session, true)) => {
+                    seen_session_fingerprints.insert(fingerprint);
+                    count(&mut added, "sessions");
+                    session_identities.insert(identity_key, session.id);
+                }
+                Ok((_, false)) => {
+                    seen_session_fingerprints.insert(fingerprint);
+                    count(&mut skipped_existing, "sessions");
+                }
                 Err(e) => failed.push(format!(
                     "session {}: {e}",
                     b["name"].as_str().unwrap_or("?")
@@ -10549,16 +12566,17 @@ impl Daemon {
             st.audit(
                 "user",
                 "import_all",
-                &format!("{tools} tools, {skills} skills"),
+                &format!("{} tools, {} skills", added["tools"], added["skills"]),
             )
         });
         self.broadcast(Event::SkillsChanged);
         self.broadcast(Event::MemoryUpdated);
         self.broadcast(Event::JobsChanged);
         Ok(json!({
-            "tools": tools, "modules": modules, "skills": skills, "memories": memories,
-            "jobs": jobs, "sessions": sessions, "providers": providers, "roles": roles,
-            "mcp_servers": servers, "blanked": bundle["blanked"], "failed": failed,
+            "tools": added["tools"], "modules": added["modules"], "skills": added["skills"], "memories": added["memories"],
+            "jobs": added["jobs"], "sessions": added["sessions"], "providers": added["providers"], "roles": added["roles"],
+            "mcp_servers": added["mcp_servers"], "added": added, "skipped_existing": skipped_existing,
+            "blanked": bundle["blanked"], "failed": failed,
             "mcp_review": server_review, "tool_capability_families": capability_families,
             "review_notice": "MCP servers are disabled and untrusted; inspect each command before enabling. Jobs are paused and Skills disabled.",
         }))
@@ -10674,9 +12692,16 @@ impl Daemon {
         }))
     }
 
-    pub(crate) fn record_model_outcome(&self, model: &str, ok: bool, started: std::time::Instant) {
+    pub(crate) fn record_model_outcome(
+        &self,
+        provider: &ProviderCfg,
+        model: &str,
+        ok: bool,
+        started: std::time::Instant,
+    ) {
         let ms = started.elapsed().as_millis() as i64;
-        let _ = self.with_store(|st| st.record_model_outcome(model, ok, ms));
+        let model = provider.resolve_alias(model);
+        let _ = self.with_store(|st| st.record_model_outcome(&model, ok, ms));
     }
 
     /// The system prompt a Session runs with: snapshotted on its first
@@ -10752,14 +12777,20 @@ impl Daemon {
     fn session_base_model(&self, session_id: &str, cfg: &Config) -> String {
         let (model, _) = self.session_model_effort(session_id, cfg);
         let Some(role) = model.strip_prefix("role:") else {
-            return model;
+            return cfg.provider.resolve_alias(&model);
         };
         match cfg.role(role) {
-            Ok(r) if !r.model.is_empty() => r.model.clone(),
-            Ok(r) => cfg
-                .provider_cfg(r.provider.as_deref())
-                .map(|p| p.model)
-                .unwrap_or_default(),
+            Ok(r) => {
+                let Ok(provider) = cfg.provider_cfg(r.provider.as_deref()) else {
+                    return String::new();
+                };
+                let model = if r.model.is_empty() {
+                    provider.model.clone()
+                } else {
+                    r.model.clone()
+                };
+                provider.resolve_alias(&model)
+            }
             Err(_) => String::new(),
         }
     }
@@ -10887,6 +12918,7 @@ impl Daemon {
                 _ = cancel.cancelled() => bail!("interrupted"),
                 result = self.target(cfg, session_id, model) => result?,
             };
+            let target_routing_pick = target.routing_pick.clone();
             let provider = target.provider;
             let session_effort = target.effort;
             let requested = target.model;
@@ -10910,6 +12942,7 @@ impl Daemon {
             let mut task_tokens = 0i64;
             // USD of those tokens; None once a step's model has no price.
             let mut task_cost = Some(0.0);
+            let mut last_served_model = None;
             let sub_defs = || -> Result<Vec<Value>> {
                 self.with_store(|st| {
                     let mut defs =
@@ -10940,6 +12973,9 @@ impl Daemon {
                 provider.name(),
                 self.routing_complex(&provider, &requested, &messages, &sub_defs()?, cfg)?,
             )?;
+            let routing_pick = target_routing_pick
+                .as_deref()
+                .or_else(|| ProviderCfg::is_auto_model(&requested).then_some(model.as_str()));
             let label = match &role {
                 Some(r) => format!("{r} · {model}"),
                 None => model.clone(),
@@ -10999,6 +13035,17 @@ impl Daemon {
                     drop(routing_call);
                     self.flush_routing()?;
                     let result=result?;
+                    let served_model = served_model_info(
+                        &requested,
+                        routing_pick,
+                        &result.model_used,
+                        result.used_fallback,
+                    );
+                    last_served_model = served_model.clone();
+                    if let (Some(inv), Some(served)) = (parent_inv, served_model.as_ref()) {
+                        let _ = self
+                            .with_store(|st| st.add_invocation_served_model(inv, served));
+                    }
                     self.record_data_origin(
                         session_id,
                         run_id,
@@ -11010,7 +13057,7 @@ impl Daemon {
                     if let Some(u) = &result.usage {
                         task_tokens += (u.prompt_tokens + u.completion_tokens) as i64;
                         task_cost = task_cost
-                            .zip(cfg.cost_of_known(
+                            .zip(cfg.cost_of_known_physical(
                                 provider.name(),
                                 &result.model_used,
                                 u.prompt_tokens as i64,
@@ -11030,7 +13077,12 @@ impl Daemon {
                         tool_calls: result.tool_calls.iter().map(|c| c.name.clone()).collect(),
                     });
                     if result.tool_calls.is_empty() {
-                        record(&json!({"role": "assistant", "content": result.content}));
+                        let mut assistant =
+                            json!({"role": "assistant", "content": result.content.clone()});
+                        if let Some(served) = &served_model {
+                            assistant["meta"] = json!({"model": served});
+                        }
+                        record(&assistant);
                         return Ok(result.content);
                     }
                     let calls_json: Vec<Value> = result
@@ -11053,7 +13105,11 @@ impl Daemon {
                     if !result.thinking_blocks.is_empty() {
                         assistant["thinking_blocks"] = json!(result.thinking_blocks);
                     }
-                    record(&assistant);
+                    let mut stored_assistant = assistant.clone();
+                    if let Some(served) = &served_model {
+                        stored_assistant["meta"] = json!({"model": served});
+                    }
+                    record(&stored_assistant);
                     messages.push(assistant);
                     if result.truncated {
                         let mut stuck = None;
@@ -11070,7 +13126,7 @@ impl Daemon {
                         continue;
                     }
                     let (denied, approved_calls) = self
-                        .approve_calls(cfg, session_id, run_id, &result.tool_calls, cancel)
+                        .approve_calls(cfg, session_id, run_id, &result.tool_calls, None, cancel)
                         .await?;
                     let mut stuck = None;
                         let mut correction_batch = CorrectionBatch::default();
@@ -11151,7 +13207,9 @@ impl Daemon {
                     )
                 });
             }
-            if let Ok(sub) = self.with_store(|st| st.finish_subagent(&sub_id, status, &result)) {
+            if let Ok(sub) = self.with_store(|st| {
+                st.finish_subagent(&sub_id, status, &result, &label, last_served_model.as_ref())
+            }) {
                 self.broadcast(Event::SubagentFinished {
                     session_id: session_id.to_string(),
                     subagent: sub,
@@ -11201,20 +13259,45 @@ impl Daemon {
     }
 
     /// The smoke test of the save gate (SPEC §7.1): the draft runs in the
-    /// stubbed sandbox on a schema-minimal input. `Ok(Some(note))` when the
-    /// result is inconclusive, an error when it fails.
+    /// stubbed sandbox on a schema-valid synthetic input. `Ok(Some(note))` when
+    /// input generation or a stubbed result makes the check inconclusive.
+    fn smoke_output_validation_note(
+        schema: &Value,
+        output: &Value,
+        after_stub: bool,
+    ) -> Result<Option<String>> {
+        if let Err(error) = toolreg::validate_smoke_output(schema, output) {
+            if after_stub {
+                return Ok(Some(format!(
+                    "inconclusive (output did not match output_schema after a stubbed effect: {error}); call the Tool or test_tool it with real input"
+                )));
+            }
+            return Err(anyhow!("smoke test failed: {error}"));
+        }
+        Ok(None)
+    }
+
     async fn smoke_gate(
         &self,
         d: &ToolDraft,
         cfg: &Config,
         cancel: Option<Arc<AtomicBool>>,
     ) -> Result<Option<String>> {
-        // Smoke test in the stubbed sandbox with a schema-minimal input.
+        let input = match toolreg::smoke_input(&d.input_schema) {
+            Ok(input) => input,
+            Err(error) => {
+                return Ok(Some(format!(
+                    "inconclusive (could not generate a valid input: {error}); call the Tool or test_tool it with real input"
+                )))
+            }
+        };
+        // Smoke test in the stubbed sandbox with an input validated against
+        // the draft's schema before any Tool code runs.
         // Input-bound scopes stay as templates: the runtime stubs them.
         let req = ExecRequest {
             output_schema: Some(d.output_schema.clone()),
             code: d.code.clone(),
-            input: toolreg::minimal_input(&d.input_schema),
+            input,
             caps: d.caps.clone(),
             memory_mb: d.memory_mb,
             mode: HostMode::Smoke,
@@ -11227,7 +13310,11 @@ impl Daemon {
         // synthetic input, not user work.
         let limit = std::time::Duration::from_secs(cfg.tools.smoke_timeout_secs.max(1));
         let note = match execute_bounded(req, Arc::new(formless_runtime::GuardedNoHostOps(crate::sensitive_reads::policy(&self.paths, &cfg.security, &self.sensitive_anchors).map_err(|e| anyhow!(e))?)), cancel, limit).await {
-            Bounded::Done(Ok(_)) => None,
+            Bounded::Done(Ok(out)) => Self::smoke_output_validation_note(
+                &d.output_schema,
+                &out.output,
+                out.after_stub,
+            )?,
             Bounded::Done(Err(e)) if e.after_stub && e.kind != ExecErrorKind::Resource => Some(format!(
                 "inconclusive (failed after a stubbed effect: {}); call the Tool or test_tool it with real input",
                 e.message.lines().next().unwrap_or_default()
@@ -11244,9 +13331,8 @@ impl Daemon {
     }
 
     /// Create a Tool version through the validation gate (SPEC §7.1).
-    /// Returns a note when the smoke test was inconclusive: the Tool failed
-    /// only after a stubbed effect (fake fetch body, unbound input scope,
-    /// ...), which says more about the stub than about the Tool.
+    /// Returns a note when input generation or a result depending on a stubbed
+    /// effect is inconclusive.
     async fn create_tool_as(
         self: &Arc<Self>,
         args: &Value,
@@ -11377,10 +13463,14 @@ impl Daemon {
         // A raw MCP tool that Tools already wrap is listed after them (they
         // carry measurement and optimisation); still listed, so the agent
         // can build on it. Searching for it by name or server keeps its rank.
-        let wrappers = self.with_reader(|st| st.mcp_wrappers())?;
+        let (wrappers, bindings) = self.with_reader(|st| {
+            let wrappers = st.mcp_wrappers()?;
+            let bindings = st.mcp_server_bindings(wrappers.keys())?;
+            Ok((wrappers, bindings))
+        })?;
         let q = query.to_lowercase();
         let wrapped_by = |name: &str| -> Option<&Vec<String>> {
-            let (server, _) = crate::mcp::split_name(name)?;
+            let server = bindings.get(name)?.strip_prefix("mcp:")?;
             let named = q.contains(&name.to_lowercase())
                 || q.contains(&format!("{}{}", crate::mcp::PREFIX, server.to_lowercase()));
             wrappers.get(name).filter(|_| !named)
@@ -11553,16 +13643,32 @@ impl Daemon {
     /// Delete a Session for good, with its stored outputs (SPEC §15).
     async fn purge_session(&self, id: &str) -> Result<()> {
         let family = self.stop_session_work(id).await?;
+        let mut expired_sessions = std::collections::BTreeSet::new();
         for session in &family {
-            self.with_store(|st| crate::artifacts::remove_for_session(st, session))?;
+            expired_sessions.extend(self.with_store(|st| {
+                crate::artifacts::remove_for_session_with_expired_sessions(st, session)
+            })?);
         }
-        self.with_store(|st| {
+        let refreshed_sessions = self.with_store(|st| {
             crate::artifacts::remove_retained_for_topic_purge(st, &family)?;
-            st.delete_session(id)
+            st.delete_session(id)?;
+            let mut surviving = Vec::new();
+            for session in &expired_sessions {
+                if session != id && st.get_session(session)?.is_some() {
+                    surviving.push(session.clone());
+                }
+            }
+            Ok(surviving)
         })?;
         for session in &family {
             self.contexts.locked().remove(session);
             self.topic_wait_seen.locked().remove(session);
+        }
+        for session_id in refreshed_sessions {
+            self.broadcast(Event::MessagesEdited {
+                session_id,
+                metadata_only: Some(true),
+            });
         }
         Ok(())
     }
@@ -12038,8 +14144,9 @@ impl Daemon {
             let spend: crate::budget::Spend = rows
                 .iter()
                 .map(|(provider, model, p, c, cached, cw, reported, unknown)| {
-                    budget_cfg
-                        .cost_of_known(provider, model, *p, *c, *cached, *cw, *reported, *unknown)
+                    budget_cfg.cost_of_known_physical(
+                        provider, model, *p, *c, *cached, *cw, *reported, *unknown,
+                    )
                 })
                 .collect();
             let cost = spend.known;
@@ -12057,7 +14164,7 @@ impl Daemon {
                 .iter()
                 .map(
                     |(_, provider, model, p, c, cached, cw, reported, unknown)| {
-                        budget_cfg.cost_of_known(
+                        budget_cfg.cost_of_known_physical(
                             provider, model, *p, *c, *cached, *cw, *reported, *unknown,
                         )
                     },
@@ -12121,7 +14228,8 @@ impl Daemon {
             u.completion_tokens += c;
             u.cached_tokens += cached;
             u.cache_write_tokens += cw;
-            let one = cfg.cost_of_known(&provider, &model, p, c, cached, cw, reported, unknown);
+            let one =
+                cfg.cost_of_known_physical(&provider, &model, p, c, cached, cw, reported, unknown);
             if one.is_none() && !u.unpriced.contains(&model) {
                 u.unpriced.push(model.clone());
             }
@@ -12212,6 +14320,85 @@ impl Daemon {
         })
     }
 
+    fn check_attachment_budget_with_uploads(
+        &self,
+        session_id: &str,
+        uploads: &mut HashMap<String, Upload>,
+        additional_bytes: u64,
+    ) -> Result<()> {
+        self.check_attachment_budget_with_uploads_excluding(
+            session_id,
+            uploads,
+            additional_bytes,
+            None,
+        )
+    }
+
+    fn check_attachment_budget_with_uploads_excluding(
+        &self,
+        session_id: &str,
+        uploads: &mut HashMap<String, Upload>,
+        additional_bytes: u64,
+        excluded_upload_id: Option<&str>,
+    ) -> Result<()> {
+        self.expire_uploads_locked(uploads, excluded_upload_id);
+        let pending = self.with_store(|st| st.pending_attachment_inventory(session_id))?;
+        let pending_bytes = pending.iter().try_fold(0u64, |total, attachment| {
+            let bytes = attachment["bytes"]
+                .as_u64()
+                .context("cannot determine pending attachment size")?;
+            total
+                .checked_add(bytes)
+                .context("pending attachment size total overflowed")
+        })?;
+        let reserved_count = uploads
+            .iter()
+            .filter(|(id, upload)| {
+                upload.session_id == session_id && excluded_upload_id != Some(id.as_str())
+            })
+            .count();
+        let reserved_bytes = uploads
+            .iter()
+            .filter(|(id, upload)| {
+                upload.session_id == session_id && excluded_upload_id != Some(id.as_str())
+            })
+            .try_fold(0u64, |total, (_, upload)| {
+                total
+                    .checked_add(upload.expected)
+                    .context("pending upload size total overflowed")
+            })?;
+        let limits = self.attachment_limits;
+        Self::check_attachment_budget_values(
+            &limits,
+            pending.len(),
+            pending_bytes,
+            reserved_count,
+            reserved_bytes,
+            additional_bytes,
+        )
+    }
+
+    fn check_attachment_budget_values(
+        limits: &formless_protocol::AttachmentLimits,
+        pending_count: usize,
+        pending_bytes: u64,
+        reserved_count: usize,
+        reserved_bytes: u64,
+        additional_bytes: u64,
+    ) -> Result<()> {
+        let current_count = pending_count.saturating_add(reserved_count);
+        let current_bytes = pending_bytes.saturating_add(reserved_bytes);
+        if limits.exceeds_budget(current_count, current_bytes, 1, additional_bytes) {
+            return Err(anyhow!(limits.budget_error()));
+        }
+        Ok(())
+    }
+
+    fn check_attachment_budget(&self, session_id: &str, additional_bytes: u64) -> Result<()> {
+        let mut uploads = self.uploads.locked();
+        self.check_attachment_budget_with_uploads(session_id, &mut uploads, additional_bytes)
+    }
+
     /// Start a chunked upload: checked against the limit before any byte
     /// is sent, written to a part file as pieces arrive, attached only on
     /// finish (#909). Unfinished uploads expire.
@@ -12222,21 +14409,24 @@ impl Daemon {
         bytes: u64,
         mime: Option<String>,
     ) -> Result<Value> {
+        self.reject_main_harness_attachment(session_id)?;
         self.with_store(|st| st.get_session(session_id))?
             .context(RequestFailure::not_found("session not found"))?;
-        if bytes as usize > MAX_ATTACHMENT_BYTES {
+        let limits = self.attachment_limits;
+        if bytes > limits.max_file_bytes {
             bail!(
                 "attachment is larger than {} MB",
-                MAX_ATTACHMENT_BYTES / 1024 / 1024
+                limits.max_file_bytes / 1024 / 1024
             );
         }
-        self.expire_uploads();
+        let mut uploads = self.uploads.locked();
+        self.check_attachment_budget_with_uploads(session_id, &mut uploads, bytes)?;
         let dir = self.paths.data_dir.join("artifacts").join(".uploads");
         std::fs::create_dir_all(&dir)?;
         let id = uuid::Uuid::new_v4().simple().to_string();
         let part = dir.join(format!("{id}.part"));
         std::fs::File::create(&part)?;
-        self.uploads.locked().insert(
+        uploads.insert(
             id.clone(),
             Upload {
                 session_id: session_id.to_string(),
@@ -12250,7 +14440,7 @@ impl Daemon {
             },
         );
         Ok(
-            json!({"upload_id": id, "chunk_bytes": UPLOAD_CHUNK_BYTES, "max_bytes": MAX_ATTACHMENT_BYTES}),
+            json!({"upload_id": id, "chunk_bytes": UPLOAD_CHUNK_BYTES, "max_bytes": limits.max_file_bytes, "attachment_limits": limits}),
         )
     }
 
@@ -12264,6 +14454,7 @@ impl Daemon {
             .decode(data_b64.trim())
             .context("piece is not valid base64")?;
         let mut uploads = self.uploads.locked();
+        self.expire_uploads_locked(&mut uploads, None);
         let u = uploads
             .get_mut(upload_id)
             .context(RequestFailure::not_found(
@@ -12289,42 +14480,56 @@ impl Daemon {
     }
 
     fn attach_finish(&self, upload_id: &str) -> Result<Value> {
-        let u = self
-            .uploads
-            .locked()
-            .remove(upload_id)
+        let mut uploads = self.uploads.locked();
+        self.expire_uploads_locked(&mut uploads, None);
+        let u = uploads
+            .get(upload_id)
+            .cloned()
             .context(RequestFailure::not_found(
                 "no such upload (finished, aborted or expired)",
             ))?;
-        if u.received != u.expected {
+        let result = (|| {
+            self.reject_main_harness_attachment(&u.session_id)?;
+            if u.received != u.expected {
+                bail!(
+                    "the upload is incomplete ({} of {} bytes); nothing was attached",
+                    u.received,
+                    u.expected
+                );
+            }
+            let mut head = vec![0u8; 4096.min(u.received as usize)];
+            {
+                use std::io::Read;
+                std::fs::File::open(&u.part)?.read_exact(&mut head)?;
+            }
+            self.store_attachment(
+                &mut uploads,
+                Some(upload_id),
+                &u.session_id,
+                &u.name,
+                u.mime.clone(),
+                &head,
+                Some(&u.part),
+                None,
+                u.received as usize,
+            )
+        })();
+        uploads.remove(upload_id);
+        drop(uploads);
+        if result.is_err() {
             self.discard_artifact_path(&u.part);
-            bail!(
-                "the upload is incomplete ({} of {} bytes); nothing was attached",
-                u.received,
-                u.expected
-            );
         }
-        let mut head = vec![0u8; 4096.min(u.received as usize)];
-        {
-            use std::io::Read;
-            std::fs::File::open(&u.part)?.read_exact(&mut head)?;
-        }
-        self.store_attachment(
-            &u.session_id,
-            &u.name,
-            u.mime,
-            &head,
-            Some(&u.part),
-            None,
-            u.received as usize,
-        )
+        result
     }
 
     /// Uploads untouched for two minutes are dropped with their part files.
-    fn expire_uploads(&self) {
-        let mut uploads = self.uploads.locked();
-        uploads.retain(|_, u| {
-            let live = u.touched.elapsed() < UPLOAD_TTL;
+    fn expire_uploads_locked(
+        &self,
+        uploads: &mut HashMap<String, Upload>,
+        excluded_upload_id: Option<&str>,
+    ) {
+        uploads.retain(|id, u| {
+            let live = excluded_upload_id == Some(id.as_str()) || u.touched.elapsed() < UPLOAD_TTL;
             if !live {
                 self.discard_artifact_path(&u.part);
             }
@@ -12341,27 +14546,52 @@ impl Daemon {
         data_b64: &str,
         mime: Option<String>,
     ) -> Result<Value> {
+        self.reject_main_harness_attachment(session_id)?;
         use base64::Engine;
         self.with_store(|st| st.get_session(session_id))?
             .context(RequestFailure::not_found("session not found"))?;
+        let limits = self.attachment_limits;
         // Judged on the encoded size first, before decoding a copy (#888).
-        if data_b64.trim().len() / 4 * 3 > MAX_ATTACHMENT_BYTES + 3 {
+        let encoded = data_b64.trim();
+        if encoded.len() / 4 * 3 > limits.max_file_bytes as usize + 3 {
             return Err(anyhow!(
                 "attachment is larger than {} MB",
-                MAX_ATTACHMENT_BYTES / 1024 / 1024
+                limits.max_file_bytes / 1024 / 1024
             ));
         }
+        if encoded.len() % 4 == 0 {
+            let padding = encoded
+                .as_bytes()
+                .iter()
+                .rev()
+                .take_while(|byte| **byte == b'=')
+                .count()
+                .min(2) as u64;
+            let declared_bytes = (encoded.len() / 4 * 3) as u64 - padding;
+            self.check_attachment_budget(session_id, declared_bytes)?;
+        }
         let bytes = base64::engine::general_purpose::STANDARD
-            .decode(data_b64.trim())
+            .decode(encoded)
             .context("attachment is not valid base64")?;
-        if bytes.len() > MAX_ATTACHMENT_BYTES {
+        if bytes.len() as u64 > limits.max_file_bytes {
             return Err(anyhow!(
                 "attachment is larger than {} MB",
-                MAX_ATTACHMENT_BYTES / 1024 / 1024
+                limits.max_file_bytes / 1024 / 1024
             ));
         }
         let len = bytes.len();
-        self.store_attachment(session_id, name, mime, &bytes, None, Some(&bytes), len)
+        let mut uploads = self.uploads.locked();
+        self.store_attachment(
+            &mut uploads,
+            None,
+            session_id,
+            name,
+            mime,
+            &bytes,
+            None,
+            Some(&bytes),
+            len,
+        )
     }
 
     /// Keep an attachment: `head` is its first bytes (for the type), and
@@ -12370,6 +14600,8 @@ impl Daemon {
     #[allow(clippy::too_many_arguments)]
     fn store_attachment(
         &self,
+        uploads: &mut HashMap<String, Upload>,
+        excluded_upload_id: Option<&str>,
         session_id: &str,
         name: &str,
         mime: Option<String>,
@@ -12382,7 +14614,17 @@ impl Daemon {
         let name = cap_name(&full_name, 120);
         // What the bytes are, not what the client or the name claims (#855).
         let claimed = mime.filter(|m| !m.is_empty());
-        let mime = resolve_mime(claimed.as_deref(), &name, head);
+        let mime = if part.is_some() && head.len() < len {
+            resolve_mime_probe(claimed.as_deref(), &name, head)
+        } else {
+            resolve_mime(claimed.as_deref(), &name, head)
+        };
+        self.check_attachment_budget_with_uploads_excluding(
+            session_id,
+            uploads,
+            len as u64,
+            excluded_upload_id,
+        )?;
         let dir = self.paths.data_dir.join("artifacts");
         std::fs::create_dir_all(&dir)?;
         let path = dir.join(format!("{}-{name}", uuid::Uuid::new_v4().simple()));
@@ -12401,11 +14643,28 @@ impl Daemon {
             )
         })?;
         let mut att = json!({"id": id, "name": name, "mime": mime, "bytes": len, "path": path_s});
+        let warning =
+            attachment_read_warning(&mime).or_else(|| attachment_read_warning_for(&name, &mime));
+        let inline_warning = attachment_inline_warning(&mime, len as u64, &self.attachment_limits);
+        if let Some(warning) = warning {
+            att["warning"] = json!(warning);
+        }
+        if let Some(warning) = &inline_warning {
+            att["inline_warning"] = json!(warning);
+        }
         if full_name != name {
             att["full_name"] = json!(full_name);
         }
         self.with_store(|st| st.add_pending_attachment(session_id, &att))?;
-        Ok(json!({"id": id, "name": name, "mime": mime, "bytes": len}))
+        let mut result = json!({"id": id, "name": name, "mime": mime, "bytes": len});
+        if let Some(warning) = warning {
+            result["warning"] = json!(warning);
+        }
+        if let Some(warning) = inline_warning {
+            result["inline_warning"] = json!(warning);
+        }
+        result["attachment_limits"] = json!(self.attachment_limits);
+        Ok(result)
     }
 
     /// Even process-created upload paths are removed through the same pinned
@@ -12459,29 +14718,40 @@ impl Daemon {
         &self,
         root: &std::path::Path,
     ) -> Result<Arc<(Vec<crate::files::FileEntry>, bool)>> {
-        if let Some((at, index)) = self.file_index.locked().get(root) {
-            if at.elapsed() < std::time::Duration::from_secs(FILE_INDEX_SECS) {
-                return Ok(index.clone());
+        let cache_limit = self.config()?.daemon.file_index_cache_entries;
+        {
+            let mut cache = self.file_index.locked();
+            let cached = cache
+                .get_mut(root)
+                .and_then(|(last_access, (indexed_at, index))| {
+                    if indexed_at.elapsed() < std::time::Duration::from_secs(FILE_INDEX_SECS) {
+                        *last_access = std::time::Instant::now();
+                        Some(index.clone())
+                    } else {
+                        None
+                    }
+                });
+            if let Some(index) = cached {
+                evict_lru(&mut cache, cache_limit);
+                return Ok(index);
             }
         }
         let walk_root = root.to_path_buf();
         let index =
             Arc::new(tokio::task::spawn_blocking(move || crate::files::walk(&walk_root)).await?);
         let mut cache = self.file_index.locked();
-        // A few roots at most: clients use their working directory.
-        if cache.len() > 8 {
-            cache.clear();
-        }
-        cache.insert(
-            root.to_path_buf(),
-            (std::time::Instant::now(), index.clone()),
-        );
+        let now = std::time::Instant::now();
+        cache.insert(root.to_path_buf(), (now, (now, index.clone())));
+        evict_lru(&mut cache, cache_limit);
         Ok(index)
     }
 
     /// An `@` mention (SPEC §5.6): small files are attached, large files and
     /// directories go as a reference the agent can read with its Tools.
     fn attach_path(&self, session_id: &str, path: &str, root: Option<&str>) -> Result<Value> {
+        self.reject_main_harness_attachment(session_id)?;
+        self.with_store(|st| st.get_session(session_id))?
+            .context(RequestFailure::not_found("session not found"))?;
         let session_root = self.session_cwd(session_id);
         let root_hint = root.or(session_root.as_deref());
         let cwd = std::env::current_dir()?;
@@ -12550,11 +14820,12 @@ impl Daemon {
         let mime = guess_mime(&name);
         let inline_limit =
             if is_raster_image(mime) || mime == "application/pdf" || audio_format_claim(mime) {
-                MAX_INLINE_IMAGE_BYTES
+                usize::try_from(self.attachment_limits.inline_image_bytes).unwrap_or(usize::MAX)
             } else {
                 MAX_MENTION_INLINE_BYTES
             };
-        if meta.is_file() && meta.len() as usize <= inline_limit {
+        if meta.is_file() && meta.len() <= inline_limit as u64 {
+            self.check_attachment_budget(session_id, meta.len())?;
             use base64::Engine;
             let bytes=crate::attachment_access::read_rooted_file(authority_root,&full,inline_limit)
                 .context("inline attachment could not be read safely; the file may have changed or used a symbolic link")?;
@@ -12563,10 +14834,15 @@ impl Daemon {
             r["reference"] = json!(false);
             return Ok(r);
         }
-        self.with_store(|st| st.get_session(session_id))?
-            .context(RequestFailure::not_found("session not found"))?;
-        let att = json!({"reference": true, "name": attachment_name(&name), "path": full,
-                         "dir": meta.is_dir(), "bytes": if meta.is_dir() { 0 } else { meta.len() }});
+        let mut uploads = self.uploads.locked();
+        let bytes = if meta.is_dir() { 0 } else { meta.len() };
+        self.check_attachment_budget_with_uploads(session_id, &mut uploads, bytes)?;
+        let mut att = json!({"reference": true, "name": attachment_name(&name), "path": full,
+                         "dir": meta.is_dir(), "bytes": bytes});
+        if let Some(warning) = attachment_inline_warning(mime, bytes, &self.attachment_limits) {
+            att["inline_warning"] = json!(warning);
+        }
+        att["attachment_limits"] = json!(self.attachment_limits);
         self.with_store(|st| st.add_pending_attachment(session_id, &att))?;
         Ok(att)
     }
@@ -13358,6 +15634,7 @@ impl Daemon {
     ) -> Result<String> {
         let text = args["text"].as_str().context("text required")?;
         let scope = args["scope"].as_str().unwrap_or("global");
+        crate::memory::validate(text, scope)?;
         // Never store Tool output verbatim (SPEC §7.11): it may carry data
         // the user never meant to keep, and it reaches every Session.
         let cleaned = crate::memory::clean(text);
@@ -13415,12 +15692,24 @@ impl Daemon {
         // Never silent: the user sees every agent write live.
         self.broadcast(Event::Note {
             session_id: Some(session_id.to_string()),
-            text: format!("remembered: {} [{}]", m.text, m.id),
+            text: if !created && !m.enabled {
+                format!(
+                    "already remembered (disabled): {} [{}] — it remains off until you explicitly enable it",
+                    m.text, m.id
+                )
+            } else {
+                format!("remembered: {} [{}]", m.text, m.id)
+            },
         });
         Ok(json!({
             "id": m.id,
             "saved": if created { "new" } else { "already remembered" },
-            "note": "Applies from the next Session (or this one after compaction).",
+            "enabled": m.enabled,
+            "note": if !created && !m.enabled {
+                "This note already exists but is disabled. It remains off until the user explicitly enables it."
+            } else {
+                "Applies from the next Session (or this one after compaction)."
+            },
         })
         .to_string())
     }
@@ -13457,12 +15746,10 @@ impl Daemon {
                 ))
             })
         })?;
-        let body =
-            crate::skills::parse_skill_md(&std::fs::read_to_string(dir.join("SKILL.md"))?)?.body;
-        let files: Vec<String> = crate::skills::files(&dir)?
-            .into_iter()
-            .filter(|f| f != "SKILL.md")
-            .collect();
+        let body = crate::skills::skill_body(&std::fs::read_to_string(dir.join("SKILL.md"))?)?;
+        let all_files = crate::skills::files(&dir)?;
+        let script_flags = crate::skills::script_flags(&dir, &all_files)?;
+        let files: Vec<String> = all_files.into_iter().filter(|f| f != "SKILL.md").collect();
         let mut out = json!({
             "name": skill.name,
             "version": skill.version,
@@ -13472,10 +15759,11 @@ impl Daemon {
             "instructions": body,
             "files": files,
         });
-        let scripts = crate::skills::scripts(&files);
-        if !scripts.is_empty() {
+        if !script_flags.is_empty() {
+            let scripts: Vec<&str> = script_flags.iter().map(|flag| flag.path.as_str()).collect();
             out["scripts"] = json!(scripts);
-            out["scripts_note"] = json!(crate::skills::SCRIPTS_NOTE);
+            out["script_flags"] = json!(script_flags);
+            out["scripts_note"] = json!(crate::skills::scripts_note(&script_flags));
         }
         Ok(out)
     }
@@ -13661,7 +15949,40 @@ impl Daemon {
                 RequestFailure::not_found(format!("no artifact '{id}' in this session"))
             })?;
         let source = crate::attachment_access::read_artifact_record(&self.paths, &path, bytes)?;
-        let text = String::from_utf8_lossy(&source);
+        let name = std::path::Path::new(&path)
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("artifact");
+        let mime = resolve_mime(None, name, &source);
+        let text = match crate::office_documents::extract(name, &source)? {
+            Some(text) => text,
+            None => {
+                if !is_text_content(&source) {
+                    if let Some(warning) = attachment_read_warning(&mime) {
+                        return Err(anyhow!(
+                            "read_artifact cannot extract text from this attachment. {warning}"
+                        ));
+                    }
+                    return Err(anyhow!(
+                        "read_artifact cannot extract binary MIME type {mime} as text"
+                    ));
+                }
+                if mime == "application/pdf" || mime.starts_with("audio/") || is_raster_image(&mime)
+                {
+                    return Err(anyhow!(
+                        "read_artifact has no text extractor for provider-native binary type {mime}"
+                    ));
+                }
+                if let Some(warning) = attachment_read_warning(&mime) {
+                    return Err(anyhow!(
+                        "read_artifact cannot extract text from this attachment. {warning}"
+                    ));
+                }
+                String::from_utf8(source).map_err(|_| {
+                    anyhow!("read_artifact cannot extract text from this binary attachment")
+                })?
+            }
+        };
         if let Some(needle) = args["grep"].as_str().filter(|g| !g.is_empty()) {
             let needle = needle.to_lowercase();
             let hits: Vec<Value> = text
@@ -14185,13 +16506,16 @@ impl Daemon {
                 anyhow::Error::new(RequestFailure::internal(format!("test run panicked: {e}")))
             })?;
         let elapsed_ms = started.elapsed().as_millis() as i64;
-        let emitted = ops
-            .emitted
-            .lock()
-            .unwrap()
-            .take()
-            .map(|(p, b)| (crate::artifacts::settle_emit(&ops.artifact_dir, &p), b));
-        Ok(match outcome {
+        let emitted = if let Some(mut emitted) = ops.emitted.lock().unwrap().take() {
+            let path = emitted
+                .settle(&ops.artifact_dir)
+                .context("could not settle emitted artifact")?;
+            let bytes = emitted.bytes();
+            Some((emitted, path, bytes))
+        } else {
+            None
+        };
+        let response = match outcome {
             Ok(out) => {
                 let schema_error = toolreg::compile_schema(&d.output_schema)
                     .map_err(|e| e.to_string())
@@ -14208,7 +16532,7 @@ impl Daemon {
                     res["stage"] = json!("output_validation");
                     res["error"] = json!(e);
                 }
-                if let Some((path, bytes)) = emitted {
+                if let Some((_, path, bytes)) = &emitted {
                     res["emitted"] = json!({"path": path, "bytes": bytes});
                 }
                 self.model_text(session_id, &res, cfg)
@@ -14221,7 +16545,9 @@ impl Daemon {
                 "elapsed_ms": elapsed_ms,
             })
             .to_string(),
-        })
+        };
+        drop(emitted);
+        Ok(response)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -14749,7 +17075,8 @@ impl Daemon {
     /// (`provider.context_tokens`) (SPEC §11).
     async fn context_window(&self, provider: &Provider, model: &str) -> (u32, &'static str) {
         let cfg = provider.settings();
-        if let Some(n) = cfg.model_context_tokens.get(model) {
+        let model = cfg.resolve_alias(model);
+        if let Some(n) = cfg.model_setting(&cfg.model_context_tokens, &model) {
             return (*n, "configured");
         }
         let key = windows_key(provider);
@@ -14800,7 +17127,7 @@ impl Daemon {
             .unwrap()
             .get(&key)
             .and_then(|w| w.as_ref().ok())
-            .and_then(|w| w.get(model))
+            .and_then(|w| w.get(&model))
         {
             Some(n) => (*n, "endpoint"),
             None => (cfg.context_tokens, "default"),
@@ -14817,11 +17144,14 @@ impl Daemon {
         }
         let since = (chrono::Utc::now() - chrono::Duration::days(i64::from(opt.mcp_chain_days)))
             .to_rfc3339();
-        let (pairs, wrappers, dismissed) = self.with_reader(|st| {
+        let (pairs, wrappers, dismissed, bindings) = self.with_reader(|st| {
+            let pairs = st.mcp_call_pairs(&since)?;
+            let bindings = st.mcp_server_bindings(pairs.iter().flat_map(|((a, b), _)| [a, b]))?;
             Ok((
-                st.mcp_call_pairs(&since)?,
+                pairs,
                 st.mcp_wrappers()?,
                 st.dismissed_mcp_chains()?,
+                bindings,
             ))
         })?;
         Ok(pairs
@@ -14832,20 +17162,18 @@ impl Daemon {
                 let (wa, wb) = (wrappers.get(a), wrappers.get(b));
                 !wa.zip(wb).is_some_and(|(wa, wb)| wa.iter().any(|w| wb.contains(w)))
             })
-            .map(|((a, b), runs)| {
-                let servers: std::collections::BTreeSet<&str> = [&a, &b]
-                    .iter()
-                    .filter_map(|n| crate::mcp::split_name(n).map(|(s, _)| s))
-                    .collect();
-                let caps: Vec<String> = servers.iter().map(|s| format!("mcp:{s}")).collect();
-                json!({
+            .filter_map(|((a, b), runs)| {
+                let mut caps = vec![bindings.get(&a)?.as_str(), bindings.get(&b)?.as_str()];
+                caps.sort_unstable();
+                caps.dedup();
+                Some(json!({
                     "calls": [a, b],
                     "runs": runs,
                     "suggestion": format!(
                         "these MCP calls succeeded back to back in {runs} Runs: create a Tool that makes them together with tools.call and declares {}, or read_metrics {{kind: \"mcp_chains\", dismiss: [the two calls]}} to stop this suggestion",
                         caps.join(", ")
                     ),
-                })
+                }))
             })
             .collect())
     }
@@ -15344,7 +17672,8 @@ impl Daemon {
                 self.record_data_origin(&session_id, &run_id, &name, "mcp", server)
                     .map_err(|e| e.to_string())?;
             }
-            let inv_id = match self.with_store(|st| {
+            let admission = self.forecast_admission.locked();
+            let invocation = self.with_store(|st| {
                 st.start_invocation_with_id(
                     &progress.id,
                     &info.id,
@@ -15354,7 +17683,9 @@ impl Daemon {
                     parent.as_deref(),
                     &input_text,
                 )
-            }) {
+            });
+            drop(admission);
+            let inv_id = match invocation {
                 Ok(id) => id,
                 Err(e) => return Err(e.to_string()),
             };
@@ -15467,8 +17798,20 @@ impl Daemon {
             match outcome {
                 Ok(Ok(mut out)) => {
                     // Emitted artifact reference (streamed output, §7.5).
-                    if let Some((path, bytes)) = ops.emitted.locked().take() {
-                        let path = crate::artifacts::settle_emit(&ops.artifact_dir, &path);
+                    if let Some(mut emitted) = ops.emitted.locked().take() {
+                        let path = match emitted.settle(&ops.artifact_dir) {
+                            Ok(path) => path,
+                            Err(error) => {
+                                let message =
+                                    format!("could not settle emitted artifact: {error:#}");
+                                self.finish_inv(
+                                    &inv_id, &info, "failure", "", "", &message, elapsed, &cfg,
+                                );
+                                finish(false, &self);
+                                return Err(message);
+                            }
+                        };
+                        let bytes = emitted.bytes();
                         let preview: String = out.output.to_string().chars().take(200).collect();
                         if let Ok(id) = self.with_store(|st| {
                             st.save_artifact(
@@ -15590,7 +17933,7 @@ impl Daemon {
             trigger_fraction,
             policy,
         )
-        .map(|(built, _)| built)
+        .map(|(built, _, _)| built)
     }
     #[allow(clippy::too_many_arguments)]
     fn session_context_with_policy_tracked(
@@ -15601,14 +17944,21 @@ impl Daemon {
         context_tokens: u32,
         trigger_fraction: f64,
         policy: Option<&crate::pipeline::CompiledRunOptions>,
-    ) -> Result<(crate::storage::BuiltContext, i64)> {
+    ) -> Result<(
+        crate::storage::BuiltContext,
+        i64,
+        Vec<crate::storage::SteerCandidate>,
+    )> {
         let prompt = self.session_prompt(session_id)?;
-        let inline_limit = self.config()?.tools.inline_limit;
+        let config = self.config()?;
+        let inline_limit = config.tools.inline_limit;
+        let cache_limit = config.daemon.context_cache_entries;
         let mut cache = self
             .contexts
             .lock()
             .unwrap()
             .remove(session_id)
+            .map(|(_, cache)| cache)
             .unwrap_or_default();
         let built = self.with_store(|st| {
             let mut built =
@@ -15616,6 +17966,7 @@ impl Daemon {
             if let Some(policy) = policy {
                 policy.project_context(&mut built.0)?;
             }
+            let included_steer_candidates = cache.included_steer_candidates().to_vec();
             let defs = toolreg::tool_definitions(st, Some(session_id), inline_limit)?;
             let key = crate::tokens::provider_key(provider.name(), provider.settings());
             let estimated = crate::tokens::calibrated(
@@ -15626,13 +17977,13 @@ impl Daemon {
             Ok((
                 cache.with_prompt_tokens(built, estimated, context_tokens, trigger_fraction),
                 included_seq,
+                included_steer_candidates,
             ))
         });
         if built.is_ok() {
-            self.contexts
-                .lock()
-                .unwrap()
-                .insert(session_id.to_string(), cache);
+            let mut contexts = self.contexts.lock().unwrap();
+            contexts.insert(session_id.to_string(), (std::time::Instant::now(), cache));
+            evict_lru(&mut contexts, cache_limit);
         }
         built
     }
@@ -15731,9 +18082,36 @@ impl Daemon {
                     .filter(|m| m.seq > prev_up_to && m.seq <= compact_up_to),
             ))
         })?;
-        let cmodel = provider
-            .settings()
-            .resolve_alias(cfg.compaction.model.as_deref().unwrap_or(model));
+        let provider_cfg = cfg.provider_cfg_ref(Some(provider.name()))?;
+        let configured_utility_model = provider_cfg
+            .utility_model
+            .as_deref()
+            .map(|utility| provider_cfg.resolve_alias(utility));
+        let utility_model = if cfg.compaction.model.is_none() {
+            configured_utility_model.clone()
+        } else {
+            None
+        };
+        let main_model = provider.settings().resolve_alias(model);
+        let task_provider = match (
+            utility_model.as_deref(),
+            configured_utility_model.as_deref(),
+        ) {
+            (Some(utility), _) if utility != main_model => provider.without_fallback_models(),
+            (None, Some(utility)) if utility != main_model => {
+                provider.without_fallback_model(utility)
+            }
+            _ => provider.clone(),
+        };
+        let cmodel = provider.settings().resolve_alias(
+            cfg.compaction
+                .model
+                .as_deref()
+                .or(utility_model.as_deref())
+                .unwrap_or(model),
+        );
+        let compact_provider = task_provider.resolved_dispatch(&cmodel);
+        let main_provider = task_provider.resolved_dispatch(&main_model);
         let previous = self.with_store(|st| {
             Ok(st
                 .latest_checkpoint(session_id)?
@@ -15760,44 +18138,93 @@ impl Daemon {
             Some(f) => format!("The user asked this summary to focus on: {f}\n\n{input}"),
             None => input,
         };
-        let summary = if cfg.compaction.server_side {
+        let daemon_model = if cfg.compaction.server_side && utility_model.is_some() {
+            &main_model
+        } else {
+            &cmodel
+        };
+        let daemon_utility_model = if cfg.compaction.server_side {
+            None
+        } else {
+            utility_model.as_deref()
+        };
+        let fallback_enabled = daemon_utility_model.is_some_and(|utility| utility != main_model);
+        let mut summary_models = vec![daemon_model.clone()];
+        if fallback_enabled && !summary_models.contains(&main_model) {
+            summary_models.push(main_model.clone());
+        }
+        for fallback in compact_provider.settings().fallback_models.iter().chain(
+            fallback_enabled
+                .then_some(main_provider.settings().fallback_models.iter())
+                .into_iter()
+                .flatten(),
+        ) {
+            if !summary_models.contains(fallback) {
+                summary_models.push(fallback.clone());
+            }
+        }
+        let mut summary_budgets = Vec::with_capacity(summary_models.len());
+        for summary_model in summary_models {
+            let model_context_tokens = if summary_model == main_model {
+                context_tokens
+            } else {
+                self.context_window(&task_provider, &summary_model).await.0
+            };
+            let model_ratio = self.with_reader(|st| st.token_ratio(&key, &summary_model))?;
+            summary_budgets.push(SummaryModelBudget {
+                model: summary_model,
+                context_tokens: model_context_tokens as usize,
+                ratio: model_ratio,
+            });
+        }
+        let (summary, retry_run_id) = if cfg.compaction.server_side {
             match counted(
                 "compaction",
                 session_id,
                 usage_run,
-                provider.compact_server(&input, &cmodel),
+                with_utility_model_fallback(
+                    "compaction",
+                    utility_model.as_deref(),
+                    &main_model,
+                    compact_provider.compact_server(&input, &cmodel),
+                    main_provider.compact_server(&input, &main_model),
+                ),
             )
             .await
             {
-                Ok(s) => s,
+                Ok(summary) => (summary, None),
                 Err(e) => {
                     self.broadcast(Event::Note {
                         session_id: Some(session_id.to_string()),
                         text: format!("Server-side compaction unavailable ({e}); using daemon-side compaction."),
                     });
-                    summarize_in_chunks(
-                        provider,
+                    let summary = summarize_in_chunks(
+                        &task_provider,
                         &input,
-                        &cmodel,
-                        context_tokens,
+                        daemon_model,
+                        daemon_utility_model,
+                        &main_model,
+                        &summary_budgets,
                         session_id,
                         usage_run,
-                        ratio,
                     )
-                    .await?
+                    .await?;
+                    (summary, (!run_id.is_empty()).then(|| run_id.to_string()))
                 }
             }
         } else {
-            summarize_in_chunks(
-                provider,
+            let summary = summarize_in_chunks(
+                &task_provider,
                 &input,
-                &cmodel,
-                context_tokens,
+                daemon_model,
+                daemon_utility_model,
+                &main_model,
+                &summary_budgets,
                 session_id,
                 usage_run,
-                ratio,
             )
-            .await?
+            .await?;
+            (summary, (!run_id.is_empty()).then(|| run_id.to_string()))
         };
         let summary = if previous.is_empty() || condense {
             summary
@@ -15826,6 +18253,7 @@ impl Daemon {
         let preview: String = summary.chars().take(200).collect();
         self.broadcast(Event::CompactionNotice {
             session_id: session_id.to_string(),
+            run_id: retry_run_id,
             summary_preview: preview,
         });
         Ok(())
@@ -16058,6 +18486,9 @@ impl Daemon {
                                 env.protocol
                             ),
                         )
+                    } else if matches!(env.request, Request::SubscribeMainChatBackend) {
+                        filter.locked().main_chat_backend = true;
+                        ServerMessage::ok(env.id, json!({"subscribed": true}))
                     } else if let Request::SubscribeTranscriptAttempts { ref session_id } =
                         env.request
                     {
@@ -16111,6 +18542,7 @@ impl Daemon {
                                 sessions: sessions.map(|s| s.into_iter().collect()),
                                 deltas,
                                 transcript_attempts: false,
+                                main_chat_backend: f.main_chat_backend,
                                 label: label.or(f.label.take()),
                             };
                             before
@@ -16268,6 +18700,17 @@ impl Daemon {
         server: crate::config::McpServerCfg,
         actor: &str,
     ) -> Result<Value> {
+        self.add_mcp_server_with_replace(name, server, actor, true)
+            .await
+    }
+
+    async fn add_mcp_server_with_replace(
+        &self,
+        name: &str,
+        server: crate::config::McpServerCfg,
+        actor: &str,
+        replace: bool,
+    ) -> Result<Value> {
         if name.is_empty()
             || name.contains("__")
             || !name
@@ -16279,6 +18722,10 @@ impl Daemon {
             ));
         }
         let cfg = self.with_config_edit(|cfg| {
+            if !replace && cfg.mcp.servers.contains_key(name) {
+                bail!("server already configured");
+            }
+            self.with_store(|st| st.revoke_mcp_server(name))?;
             cfg.mcp.servers.insert(name.to_string(), server);
             Ok(true)
         })?;
@@ -16294,11 +18741,13 @@ impl Daemon {
     /// Remove an MCP server; its tools are retired (metrics kept).
     pub(crate) async fn remove_mcp_server(&self, name: &str, actor: &str) -> Result<Value> {
         self.with_config_edit(|cfg| {
-            if cfg.mcp.servers.remove(name).is_none() {
+            if !cfg.mcp.servers.contains_key(name) {
                 return Err(anyhow::Error::new(RequestFailure::not_found(format!(
                     "no MCP server '{name}'"
                 ))));
             }
+            self.with_store(|st| st.revoke_mcp_server(name))?;
+            cfg.mcp.servers.remove(name);
             Ok(true)
         })?;
         self.mcp.stop(name).await;
@@ -16470,10 +18919,10 @@ impl Daemon {
     /// Configured MCP servers with their live state.
     async fn mcp_servers(&self) -> Result<Vec<McpServerInfo>> {
         let cfg = self.config()?;
-        let tools = self.with_reader(|st| st.list_tools(false))?;
+        let tools = self.with_reader(|st| st.registry_tool_summaries(false))?;
         let mut out = Vec::new();
         for (name, s) in &cfg.mcp.servers {
-            let prefix = crate::mcp::registry_name(name, "").to_lowercase();
+            let capability = format!("mcp:{name}");
             let http = s.transport == "http";
             out.push(McpServerInfo {
                 name: name.clone(),
@@ -16483,7 +18932,7 @@ impl Daemon {
                 running: self.mcp.is_running(name).await,
                 tool_count: tools
                     .iter()
-                    .filter(|t| t.name.to_lowercase().starts_with(&prefix))
+                    .filter(|t| t.author == "mcp" && t.capabilities.contains(&capability))
                     .count(),
                 last_error: self
                     .mcp
@@ -16503,17 +18952,21 @@ impl Daemon {
     /// (without the tools the user turned off).
     pub(crate) async fn sync_mcp_server(&self, cfg: &Config, name: &str) -> Result<usize> {
         if cfg.mcp.servers.get(name).is_none_or(|s| s.disabled) {
+            self.mcp.stop(name).await;
+            self.mcp.set_error(name, None);
+            self.with_store(|st| crate::mcp::retire_registry_tools_for_server(st, name))?;
             return Ok(0);
         }
         let result: Result<usize> = async {
             let conn = self.mcp.connection(&self.paths, &cfg.mcp, name).await?;
-            let mut tools = conn.list_tools().await?;
-            // Tools the user turned off are left out (and so retired).
-            if let Some(s) = cfg.mcp.servers.get(name) {
-                tools.retain(|t| !s.disabled_tools.contains(&t.name));
-            }
-            self.with_store(|st| crate::mcp::sync_registry(st, name, &tools))?;
-            Ok(tools.len())
+            let tools = conn.list_tools().await?;
+            self.with_store(|st| {
+                crate::mcp::sync_configured_registry(st, name, &tools, Some(&cfg.mcp))
+            })?;
+            Ok(tools
+                .iter()
+                .filter(|t| !cfg.mcp.servers[name].disabled_tools.contains(&t.name))
+                .count())
         }
         .await;
         result.map_err(|e| {
@@ -16522,6 +18975,25 @@ impl Daemon {
                 &format!("{e:#}")
             ))
         })
+    }
+
+    fn notify_attachment_metadata_expired(&self, session_id: String) {
+        self.broadcast(Event::MessagesEdited {
+            session_id,
+            metadata_only: Some(true),
+        });
+    }
+
+    fn collect_retained_artifacts(
+        &self,
+        cfg: &crate::config::ArtifactsCfg,
+    ) -> Result<crate::artifacts::Collected> {
+        let (collected, sessions) =
+            self.with_store(|st| crate::artifacts::gc_with_expired_sessions(st, cfg))?;
+        for session_id in sessions {
+            self.notify_attachment_metadata_expired(session_id);
+        }
+        Ok(collected)
     }
 
     /// Apply artifact retention at start and then hourly.
@@ -16539,7 +19011,7 @@ impl Daemon {
                     Ok(_) => (),
                     Err(error) => tracing::warn!("Run snapshot retention: {error:#}"),
                 }
-                match self.with_store(|st| crate::artifacts::gc(st, &cfg.artifacts)) {
+                match self.collect_retained_artifacts(&cfg.artifacts) {
                     Ok(c) if c.files > 0 => {
                         tracing::info!("removed {} artifact(s), {} bytes", c.files, c.bytes)
                     }
@@ -16577,7 +19049,9 @@ impl Daemon {
     /// A database backup when the newest is a day old (checked hourly),
     /// keeping `daemon.backups_keep` (SPEC §9.6).
     async fn backup_loop(self: Arc<Self>) {
+        let mut initial_tick = true;
         loop {
+            let mut retry_delay = None;
             let paths = self.paths.clone();
             match tokio::task::spawn_blocking(move || {
                 crate::mcp_log::compact_logs(&paths, crate::mcp_log::MAX_BYTES, false)
@@ -16593,9 +19067,16 @@ impl Daemon {
                 let due = crate::housekeeping::last_backup(&self.paths).is_none_or(|(_, at)| {
                     at.elapsed().unwrap_or_default() >= std::time::Duration::from_secs(86_400)
                 });
-                if keep > 0 && due {
-                    match self.with_store(|st| crate::housekeeping::backup(&self.paths, st, keep)) {
+                if keep > 0 && due && initial_tick {
+                    initial_tick = false;
+                    let delay = backup_startup_retry_delay(cfg.daemon.idle_grace_secs);
+                    tracing::info!("daily database backup retrying after startup grace: {delay:?}");
+                    tokio::time::sleep(delay).await;
+                    continue;
+                } else if keep > 0 && due {
+                    match self.create_backup_if_idle(keep) {
                         Ok(f) => {
+                            self.backup_retry_pending.store(false, Ordering::SeqCst);
                             tracing::info!("database backed up to {}", f.display());
                             if cfg.daemon.backup_restore_drill {
                                 match crate::backup_verification::drill(&self.paths, &f).await {
@@ -16608,12 +19089,164 @@ impl Daemon {
                                 }
                             }
                         }
-                        Err(e) => tracing::warn!("database backup failed: {e:#}"),
+                        Err(e)
+                            if e.downcast_ref::<RequestFailure>()
+                                .is_some_and(|failure| failure.code == codes::BUSY) =>
+                        {
+                            tracing::warn!("database backup deferred: {e:#}");
+                            self.backup_retry_pending.store(true, Ordering::SeqCst);
+                            retry_delay = Some(backup_busy_retry_delay(cfg.daemon.idle_grace_secs));
+                        }
+                        Err(e) => {
+                            self.backup_retry_pending.store(false, Ordering::SeqCst);
+                            tracing::warn!("database backup failed: {e:#}");
+                        }
                     }
+                } else {
+                    self.backup_retry_pending.store(false, Ordering::SeqCst);
+                }
+            } else {
+                self.backup_retry_pending.store(false, Ordering::SeqCst);
+            }
+            initial_tick = false;
+            let delay = retry_delay
+                .unwrap_or_else(|| std::time::Duration::from_secs(BACKUP_CHECK_INTERVAL_SECS));
+            tokio::time::sleep(delay).await;
+        }
+    }
+
+    async fn database_maintenance_loop(self: Arc<Self>) {
+        let mut maintenance = MessageSearchMaintenance::new();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            let daemon = self.clone();
+            match tokio::task::spawn_blocking(move || daemon.database_maintenance_pass()).await {
+                Ok(Ok(_)) => {}
+                Ok(Err(error)) => tracing::warn!("database maintenance: {error:#}"),
+                Err(error) => tracing::warn!("database maintenance worker failed: {error}"),
+            }
+            maintenance.run_pass(&self, 1024).await;
+        }
+    }
+
+    fn database_maintenance_pass(&self) -> Result<bool> {
+        self.database_maintenance_pass_inner(|| {})
+    }
+
+    #[cfg(test)]
+    fn database_maintenance_pass_with_hook(
+        &self,
+        before_checkpoint: impl FnOnce(),
+    ) -> Result<bool> {
+        self.database_maintenance_pass_inner(before_checkpoint)
+    }
+
+    fn database_maintenance_pass_inner(&self, before_checkpoint: impl FnOnce()) -> Result<bool> {
+        let config = self.config()?;
+        let (contexts_before, contexts_after) = {
+            let mut contexts = self.contexts.lock().unwrap_or_else(|e| e.into_inner());
+            let before = contexts.len();
+            evict_lru(&mut contexts, config.daemon.context_cache_entries);
+            (before, contexts.len())
+        };
+        let (file_indexes_before, file_indexes_after) = {
+            let mut indexes = self.file_index.locked();
+            let before = indexes.len();
+            evict_lru(&mut indexes, config.daemon.file_index_cache_entries);
+            (before, indexes.len())
+        };
+
+        let _admission = self.forecast_admission.locked();
+        let running_runs = self.with_store(|store| store.running_run_ids())?;
+        let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
+        let (budget_keys_before, budget_keys_after) = {
+            let mut warned = self.budget_warned.locked();
+            let before = warned.len();
+            warned.retain(|key| match key.split_once(':') {
+                Some(("day", date)) => date >= today.as_str(),
+                Some(("run", details)) => details
+                    .split_once(':')
+                    .is_some_and(|(run_id, _)| running_runs.contains(run_id)),
+                _ => true,
+            });
+            (before, warned.len())
+        };
+
+        let idle = self.ensure_maintenance_idle().is_ok();
+        let reader_guards = if idle {
+            self.readers
+                .iter()
+                .map(|reader| reader.try_lock().ok())
+                .collect::<Option<Vec<_>>>()
+        } else {
+            None
+        };
+        let truncate = reader_guards.is_some();
+        let wal_path = {
+            let mut path = self.paths.db_file().into_os_string();
+            path.push("-wal");
+            std::path::PathBuf::from(path)
+        };
+        let wal_bytes_before = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+        let stats = self.with_store(|store| {
+            if truncate {
+                before_checkpoint();
+            }
+            store.maintenance_checkpoint(truncate)
+        })?;
+        drop(reader_guards);
+        let wal_bytes_after = std::fs::metadata(&wal_path).map_or(0, |m| m.len());
+        let wal_bytes_checkpointed =
+            stats.checkpointed_pages.max(0) as u64 * stats.page_size.max(0) as u64;
+        tracing::info!(
+            wal_bytes_before,
+            wal_bytes_checkpointed,
+            wal_bytes_after,
+            freelist_pages = stats.freelist_pages,
+            contexts_before,
+            contexts_after,
+            context_cache_cap = config.daemon.context_cache_entries,
+            file_indexes_before,
+            file_indexes_after,
+            file_index_cache_cap = config.daemon.file_index_cache_entries,
+            budget_keys_before,
+            budget_keys_after,
+            truncate_attempted = stats.truncate_attempted,
+            truncate_busy = stats.truncate_busy,
+            maintenance_busy = stats.maintenance_busy,
+            "database maintenance"
+        );
+        Ok(stats.truncate_attempted && !stats.maintenance_busy)
+    }
+
+    async fn optimize_message_search_pass(
+        self: &Arc<Self>,
+        index: MessageSearchIndex,
+        start: &mut bool,
+        max_steps: usize,
+    ) -> bool {
+        for _ in 0..max_steps {
+            let daemon = self.clone();
+            let start_step = *start;
+            match tokio::task::spawn_blocking(move || {
+                daemon.with_store(|store| store.optimize_message_search_step(index, start_step))
+            })
+            .await
+            {
+                Ok(Ok(false)) if start_step => return true,
+                Ok(Ok(changed)) => *start = !changed,
+                Ok(Err(error)) => {
+                    tracing::warn!(?index, %error, "database maintenance");
+                    break;
+                }
+                Err(error) => {
+                    tracing::warn!(?index, %error, "database maintenance worker failed");
+                    break;
                 }
             }
-            tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
         }
+        false
     }
 
     async fn log_rotator(self: Arc<Self>) {
@@ -16656,6 +19289,7 @@ impl Daemon {
             .values()
             .any(|e| e.result.locked().is_none());
         !held
+            && !self.backup_retry_pending.load(Ordering::SeqCst)
             && self.runs.locked().is_empty()
             && !self.topic_work_in_flight()
             && self.subscriber_count() == 0
@@ -16730,9 +19364,15 @@ impl Daemon {
                 && self.with_store(|st| st.has_active_jobs()).unwrap_or(false);
             // `daemon serve --stay` (the login service) never idles out.
             let stay = std::env::var_os(STAY_ENV).is_some();
+            let maintenance_in_flight = matches!(
+                self.forecast_admission.try_lock(),
+                Err(std::sync::TryLockError::WouldBlock)
+            );
             let busy = pending_running
                 || stay
                 || jobs_waiting
+                || maintenance_in_flight
+                || self.backup_retry_pending.load(Ordering::SeqCst)
                 || !self.runs.locked().is_empty()
                 || self.topic_work_in_flight()
                 || self.subscriber_count() > 0;
@@ -16754,6 +19394,25 @@ impl Daemon {
         self.shutdown.cancel();
     }
 
+    async fn purge_expired_deleted_sessions(&self) -> Result<()> {
+        let undo = self.config()?.daemon.delete_undo_secs;
+        let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(undo as i64)).to_rfc3339();
+        for id in self
+            .with_store(|st| st.sessions_deleted_before(&cutoff))
+            .unwrap_or_default()
+        {
+            if let Err(error) = self.purge_session(&id).await {
+                self.broadcast(Event::Note {
+                    session_id: Some(id.clone()),
+                    text: format!(
+                        "Session cleanup incomplete; artifact records retained: {error:#}"
+                    ),
+                });
+            }
+        }
+        Ok(())
+    }
+
     pub async fn serve(self: Arc<Self>) -> Result<()> {
         // Claim the transport before PID publication or any startup loop.
         let listener = self.claim_listener()?;
@@ -16769,23 +19428,8 @@ impl Daemon {
             }
         }
         // Deletes whose undo window passed while the daemon was down.
-        let undo = self
-            .config()
-            .map(|c| c.daemon.delete_undo_secs)
-            .unwrap_or(30);
-        let cutoff = (chrono::Utc::now() - chrono::Duration::seconds(undo as i64)).to_rfc3339();
-        for id in self
-            .with_store(|st| st.sessions_deleted_before(&cutoff))
-            .unwrap_or_default()
-        {
-            if let Err(error) = self.purge_session(&id).await {
-                self.broadcast(Event::Note {
-                    session_id: Some(id.clone()),
-                    text: format!(
-                        "Session cleanup incomplete; artifact records retained: {error:#}"
-                    ),
-                });
-            }
+        if let Err(error) = self.purge_expired_deleted_sessions().await {
+            tracing::warn!("Skipping deleted-session startup cleanup: {error:#}");
         }
         let watcher = {
             let this = self.clone();
@@ -16811,6 +19455,10 @@ impl Daemon {
             let this = self.clone();
             tokio::spawn(async move { this.backup_loop().await })
         };
+        let database_maintenance = {
+            let this = self.clone();
+            tokio::spawn(async move { this.database_maintenance_loop().await })
+        };
         let model_check = {
             let this = self.clone();
             tokio::spawn(async move { this.check_models_loop().await })
@@ -16827,6 +19475,7 @@ impl Daemon {
         logs.abort();
         artifact_gc.abort();
         backups.abort();
+        database_maintenance.abort();
         model_check.abort();
         mcp.abort();
         jobs.abort();
@@ -17523,7 +20172,7 @@ struct NestedOps {
     cancel: CancellationToken,
     cfg: Config,
     handle: tokio::runtime::Handle,
-    emitted: StdMutex<Option<(std::path::PathBuf, i64)>>,
+    emitted: StdMutex<Option<crate::artifacts::LiveEmitFile>>,
     artifact_dir: std::path::PathBuf,
 }
 
@@ -17884,6 +20533,7 @@ impl HostOps for NestedOps {
             .handle
             .block_on(self.daemon.target(&self.cfg, &self.session_id, model))
             .map_err(|e| e.to_string())?;
+        let target_routing_pick = target.routing_pick.clone();
         let provider = target.provider;
         let effort = target.effort;
         let requested = target.model;
@@ -17907,6 +20557,9 @@ impl HostOps for NestedOps {
             .daemon
             .resolve_model_named(&requested, &self.cfg, provider.name(), complex)
             .map_err(|e| e.to_string())?;
+        let routing_pick = target_routing_pick
+            .as_deref()
+            .or_else(|| ProviderCfg::is_auto_model(&requested).then_some(model.as_str()));
         let (routing_call, (result, terminal)) = self.block_cancellable(async {
             let call =
                 crate::routing_observation::Call::new(self.daemon.routing_recorder.call_sink());
@@ -17938,14 +20591,25 @@ impl HostOps for NestedOps {
             }
         })?;
         self.data_observed("llm", &result.model_used)?;
+        let served = served_model_info(
+            &requested,
+            routing_pick,
+            &result.model_used,
+            result.used_fallback,
+        );
+        if let (Some(inv), Some(served)) = (self.parent_inv.as_deref(), served.as_ref()) {
+            let _ = self
+                .daemon
+                .with_store(|st| st.add_invocation_served_model(inv, served));
+        }
         let usage = result.usage;
         // A Tool's own model calls count toward its Cost per Success, and
         // as its model use (§10.4).
         if let (Some(u), Some(inv)) = (usage, &self.parent_inv) {
             let tokens = (u.prompt_tokens + u.completion_tokens) as i64;
-            let cost = self.cfg.cost_of_known(
+            let cost = self.cfg.cost_of_known_physical(
                 provider.name(),
-                &result.model_used,
+                &result.accounting_model,
                 u.prompt_tokens as i64,
                 u.completion_tokens as i64,
                 u.cached_tokens as i64,
@@ -18047,33 +20711,17 @@ impl HostOps for NestedOps {
         ))
     }
     fn emit(&self, chunk: &str) -> std::result::Result<(), String> {
-        use std::io::Write;
-        // Written aside until registered, so reconcile never takes it (#1105).
-        let emitting = crate::artifacts::emitting_dir(&self.artifact_dir);
-        std::fs::create_dir_all(&emitting).map_err(|e| e.to_string())?;
         let mut guard = self.emitted.locked();
-        let (path, bytes) = guard.get_or_insert_with(|| {
-            (
-                emitting.join(format!("emit-{}.txt", uuid::Uuid::new_v4())),
-                0,
-            )
-        });
-        // One Invocation can't fill the disk (#604).
         let cap = self.cfg.tools.max_emit_bytes;
-        if (*bytes as u64).saturating_add(chunk.len() as u64) > cap {
-            return Err(format!(
-                "emit: over the {} MB resource limit (tools.max_emit_bytes)",
-                cap >> 20
-            ));
+        if guard.is_none() {
+            crate::artifacts::LiveEmitFile::check_limit(0, chunk, cap)?;
+            let mut emitted = crate::artifacts::LiveEmitFile::new(&self.artifact_dir)?;
+            emitted.emit(chunk, cap)?;
+            *guard = Some(emitted);
+            Ok(())
+        } else {
+            guard.as_mut().unwrap().emit(chunk, cap)
         }
-        let mut f = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&*path)
-            .map_err(|e| e.to_string())?;
-        f.write_all(chunk.as_bytes()).map_err(|e| e.to_string())?;
-        *bytes += chunk.len() as i64;
-        Ok(())
     }
 }
 
@@ -18107,6 +20755,24 @@ pub(crate) fn tool_result_meta(
         meta["elapsed_ms"] = json!(elapsed_ms);
     }
     meta.to_string()
+}
+
+#[cfg(test)]
+#[test]
+fn smoke_output_mismatch_after_stub_is_inconclusive() {
+    let schema = json!({"type": "string", "minLength": 1});
+    let note = Daemon::smoke_output_validation_note(&schema, &json!(""), true)
+        .unwrap()
+        .unwrap();
+    assert!(note.contains("inconclusive"));
+    assert!(note.contains("output_schema"));
+
+    let error = Daemon::smoke_output_validation_note(&schema, &json!(""), false).unwrap_err();
+    assert!(error.to_string().contains("smoke test failed"));
+    assert_eq!(
+        Daemon::smoke_output_validation_note(&schema, &json!("ok"), true).unwrap(),
+        None
+    );
 }
 
 #[cfg(test)]
@@ -18175,9 +20841,12 @@ pub fn builtin_outcome(name: &str, text: &str) -> (bool, &'static str) {
     }
 }
 
-/// Largest attachment accepted (SPEC §5.6).
 /// Largest file an attachment may be (SPEC §5.6).
 pub const MAX_ATTACHMENT_BYTES: usize = 20 * 1024 * 1024;
+/// Maximum attachments held for one user message (SPEC §5.6).
+pub const MAX_ATTACHMENT_COUNT: usize = 10;
+/// Maximum combined source bytes held for one user message (SPEC §5.6).
+pub const MAX_TOTAL_ATTACHMENT_BYTES: u64 = 50 * 1024 * 1024;
 
 /// Largest piece of a chunked upload: well under the relay's 1 MB message
 /// limit once encoded and encrypted (#909).
@@ -18187,6 +20856,7 @@ pub const UPLOAD_CHUNK_BYTES: usize = 256 * 1024;
 const UPLOAD_TTL: std::time::Duration = std::time::Duration::from_secs(120);
 
 /// A chunked attachment upload in progress.
+#[derive(Clone)]
 struct Upload {
     session_id: String,
     name: String,
@@ -18202,12 +20872,419 @@ struct Upload {
 pub const MAX_MENTION_INLINE_BYTES: usize = 256 * 1024;
 /// Images sent inline to vision models (SPEC §5.6).
 pub const MAX_INLINE_IMAGE_BYTES: usize = 8 * 1024 * 1024;
+
+pub fn attachment_limits() -> formless_protocol::AttachmentLimits {
+    formless_protocol::AttachmentLimits {
+        max_count: MAX_ATTACHMENT_COUNT,
+        max_total_bytes: MAX_TOTAL_ATTACHMENT_BYTES,
+        max_file_bytes: MAX_ATTACHMENT_BYTES as u64,
+        inline_image_bytes: MAX_INLINE_IMAGE_BYTES as u64,
+    }
+}
+
+pub fn attachment_inline_warning(
+    mime: &str,
+    bytes: u64,
+    limits: &formless_protocol::AttachmentLimits,
+) -> Option<String> {
+    (is_raster_image(mime) && bytes > limits.inline_image_bytes)
+        .then(|| limits.image_reference_warning())
+}
+
+#[cfg(test)]
+mod attachment_budget_admission_tests {
+    use super::*;
+
+    #[test]
+    fn pending_and_inflight_attachments_share_the_advertised_budget() {
+        let limits = formless_protocol::AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 10,
+            max_file_bytes: 8,
+            inline_image_bytes: 4,
+        };
+        let error = Daemon::check_attachment_budget_values(&limits, 1, 4, 1, 2, 1).unwrap_err();
+        assert_eq!(error.to_string(), limits.budget_error());
+
+        let total_limits = formless_protocol::AttachmentLimits {
+            max_count: 3,
+            ..limits
+        };
+        let error =
+            Daemon::check_attachment_budget_values(&total_limits, 1, 4, 1, 2, 5).unwrap_err();
+        assert_eq!(error.to_string(), total_limits.budget_error());
+        Daemon::check_attachment_budget_values(&total_limits, 1, 4, 1, 2, 4).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod attachment_budget_request_tests {
+    use super::*;
+    use base64::Engine as _;
+
+    fn fixture() -> (Arc<Daemon>, String, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "formless-attachment-requests-{}",
+            uuid::Uuid::new_v4().simple()
+        ));
+        let paths = Paths {
+            data_dir: root.join("data"),
+            config_dir: root.join("config"),
+            profile: "attachment-request-test".into(),
+        };
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let mut config = Config::default();
+        config.naming.enabled = false;
+        config.save(&paths).unwrap();
+        let session_id = Store::open(&paths.db_file())
+            .unwrap()
+            .create_session(None)
+            .unwrap()
+            .id;
+        let mut daemon = Daemon::new(paths).unwrap();
+        daemon.attachment_limits = formless_protocol::AttachmentLimits {
+            max_count: 2,
+            max_total_bytes: 6,
+            max_file_bytes: 4,
+            inline_image_bytes: 1,
+        };
+        (Arc::new(daemon), session_id, root)
+    }
+
+    fn encoded(bytes: &[u8]) -> String {
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    }
+
+    fn file_request(session_id: &str, name: &str, bytes: &[u8]) -> Request {
+        Request::AttachFile {
+            session_id: session_id.into(),
+            name: name.into(),
+            data_b64: encoded(bytes),
+            mime: Some("text/plain".into()),
+        }
+    }
+
+    async fn begin_upload(
+        daemon: &Arc<Daemon>,
+        session_id: &str,
+        bytes: u64,
+    ) -> (String, std::path::PathBuf) {
+        let response = daemon
+            .handle(Request::AttachBegin {
+                session_id: session_id.into(),
+                name: "stale.bin".into(),
+                bytes,
+                mime: Some("application/octet-stream".into()),
+            })
+            .await
+            .unwrap();
+        let upload_id = response["upload_id"].as_str().unwrap().to_string();
+        let part = daemon.uploads.locked()[&upload_id].part.clone();
+        (upload_id, part)
+    }
+
+    fn expire_upload_for_test(daemon: &Daemon, upload_id: &str) {
+        daemon.uploads.locked().get_mut(upload_id).unwrap().touched =
+            std::time::Instant::now() - UPLOAD_TTL - std::time::Duration::from_secs(1);
+    }
+
+    async fn inventory(daemon: &Arc<Daemon>, session_id: &str) -> Value {
+        daemon
+            .handle(Request::ListPendingAttachments {
+                session_id: session_id.into(),
+            })
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn attach_file_enforces_count_and_exact_total_boundary() {
+        let (daemon, session_id, root) = fixture();
+        let limits = daemon.attachment_limits;
+        let first = daemon
+            .handle(file_request(&session_id, "first.txt", b"1234"))
+            .await
+            .unwrap();
+        assert_eq!(first["attachment_limits"]["max_total_bytes"], 6);
+        let second = daemon
+            .handle(file_request(&session_id, "second.txt", b"56"))
+            .await
+            .unwrap();
+        assert_eq!(second["bytes"], 2);
+        let error = daemon
+            .handle(file_request(&session_id, "third.txt", b"x"))
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), limits.budget_error());
+        let pending = inventory(&daemon, &session_id).await;
+        let attachments = pending["attachments"].as_array().unwrap();
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|a| a["bytes"].as_u64().unwrap())
+                .sum::<u64>(),
+            6
+        );
+        assert_eq!(pending["attachment_limits"]["max_count"], 2);
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn chunked_requests_reserve_finish_abort_and_reuse_budget() {
+        let (daemon, session_id, root) = fixture();
+        let limits = daemon.attachment_limits;
+        let begin = |bytes| Request::AttachBegin {
+            session_id: session_id.clone(),
+            name: "upload.bin".into(),
+            bytes,
+            mime: Some("application/octet-stream".into()),
+        };
+        let first_reserved = daemon.handle(begin(0)).await.unwrap();
+        let second_reserved = daemon.handle(begin(0)).await.unwrap();
+        let count_error = daemon.handle(begin(0)).await.unwrap_err();
+        assert_eq!(count_error.to_string(), limits.budget_error());
+        for reservation in [first_reserved, second_reserved] {
+            daemon
+                .handle(Request::AttachAbort {
+                    upload_id: reservation["upload_id"].as_str().unwrap().to_string(),
+                })
+                .await
+                .unwrap();
+        }
+        let first = daemon.handle(begin(4)).await.unwrap();
+        assert_eq!(first["attachment_limits"]["max_file_bytes"], 4);
+        let first_id = first["upload_id"].as_str().unwrap().to_string();
+        let error = daemon.handle(begin(3)).await.unwrap_err();
+        assert_eq!(error.to_string(), limits.budget_error());
+        daemon
+            .handle(Request::AttachChunk {
+                upload_id: first_id.clone(),
+                index: 0,
+                data_b64: encoded(b"1234"),
+            })
+            .await
+            .unwrap();
+        daemon
+            .handle(Request::AttachFinish {
+                upload_id: first_id,
+            })
+            .await
+            .unwrap();
+
+        let aborted = daemon.handle(begin(2)).await.unwrap();
+        let aborted_id = aborted["upload_id"].as_str().unwrap().to_string();
+        assert_eq!(
+            daemon
+                .handle(Request::AttachAbort {
+                    upload_id: aborted_id,
+                })
+                .await
+                .unwrap()["aborted"],
+            true
+        );
+
+        let incomplete = daemon.handle(begin(2)).await.unwrap();
+        let incomplete_id = incomplete["upload_id"].as_str().unwrap().to_string();
+        assert!(daemon
+            .handle(Request::AttachFinish {
+                upload_id: incomplete_id,
+            })
+            .await
+            .unwrap_err()
+            .to_string()
+            .contains("upload is incomplete"));
+
+        let final_upload = daemon.handle(begin(2)).await.unwrap();
+        let final_id = final_upload["upload_id"].as_str().unwrap().to_string();
+        daemon
+            .handle(Request::AttachChunk {
+                upload_id: final_id.clone(),
+                index: 0,
+                data_b64: encoded(b"56"),
+            })
+            .await
+            .unwrap();
+        daemon
+            .handle(Request::AttachFinish {
+                upload_id: final_id,
+            })
+            .await
+            .unwrap();
+        let pending = inventory(&daemon, &session_id).await;
+        let attachments = pending["attachments"].as_array().unwrap();
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|a| a["bytes"].as_u64().unwrap())
+                .sum::<u64>(),
+            6
+        );
+        assert_eq!(
+            daemon.handle(begin(1)).await.unwrap_err().to_string(),
+            limits.budget_error()
+        );
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_file_admission_expires_stale_upload_reservations() {
+        let (mut daemon, session_id, root) = fixture();
+        Arc::get_mut(&mut daemon)
+            .unwrap()
+            .attachment_limits
+            .max_count = 1;
+        let (upload_id, part) = begin_upload(&daemon, &session_id, 1).await;
+        expire_upload_for_test(&daemon, &upload_id);
+
+        let result = daemon
+            .handle(file_request(&session_id, "new.txt", b"x"))
+            .await;
+        assert!(
+            result.is_ok(),
+            "stale reservation blocked AttachFile: {result:?}"
+        );
+        assert!(!daemon.uploads.locked().contains_key(&upload_id));
+        assert!(!part.exists());
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_path_admission_expires_stale_upload_reservations() {
+        let (mut daemon, session_id, root) = fixture();
+        Arc::get_mut(&mut daemon)
+            .unwrap()
+            .attachment_limits
+            .max_count = 1;
+        let (upload_id, part) = begin_upload(&daemon, &session_id, 1).await;
+        expire_upload_for_test(&daemon, &upload_id);
+        let files = root.join("mention-root");
+        std::fs::create_dir_all(&files).unwrap();
+        std::fs::write(files.join("image.png"), b"ab").unwrap();
+
+        let result = daemon
+            .handle(Request::AttachPath {
+                session_id: session_id.clone(),
+                path: "image.png".into(),
+                root: Some(files.to_string_lossy().into_owned()),
+            })
+            .await;
+        assert!(
+            result.is_ok(),
+            "stale reservation blocked AttachPath: {result:?}"
+        );
+        assert_eq!(result.unwrap()["reference"], true);
+        assert!(!daemon.uploads.locked().contains_key(&upload_id));
+        assert!(!part.exists());
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_finish_discards_expired_upload_reservations() {
+        let (daemon, session_id, root) = fixture();
+        let (upload_id, part) = begin_upload(&daemon, &session_id, 1).await;
+        daemon
+            .handle(Request::AttachChunk {
+                upload_id: upload_id.clone(),
+                index: 0,
+                data_b64: encoded(b"x"),
+            })
+            .await
+            .unwrap();
+        expire_upload_for_test(&daemon, &upload_id);
+
+        let result = daemon
+            .handle(Request::AttachFinish {
+                upload_id: upload_id.clone(),
+            })
+            .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("no such upload (finished, aborted or expired)"));
+        assert!(!daemon.uploads.locked().contains_key(&upload_id));
+        assert!(!part.exists());
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_chunk_rejects_expired_upload_reservations() {
+        let (daemon, session_id, root) = fixture();
+        let (upload_id, part) = begin_upload(&daemon, &session_id, 1).await;
+        expire_upload_for_test(&daemon, &upload_id);
+
+        let result = daemon
+            .handle(Request::AttachChunk {
+                upload_id: upload_id.clone(),
+                index: 0,
+                data_b64: encoded(b"x"),
+            })
+            .await;
+        assert!(result
+            .unwrap_err()
+            .to_string()
+            .contains("no such upload (finished, aborted or expired)"));
+        assert!(!daemon.uploads.locked().contains_key(&upload_id));
+        assert!(!part.exists());
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[tokio::test]
+    async fn attach_path_reference_obeys_advertised_exact_boundary() {
+        let (daemon, session_id, root) = fixture();
+        let limits = daemon.attachment_limits;
+        daemon
+            .handle(file_request(&session_id, "first.txt", b"1234"))
+            .await
+            .unwrap();
+        let files = root.join("mention-root");
+        std::fs::create_dir_all(&files).unwrap();
+        let image = files.join("small.png");
+        std::fs::write(&image, b"ab").unwrap();
+        let attached = daemon
+            .handle(Request::AttachPath {
+                session_id: session_id.clone(),
+                path: "small.png".into(),
+                root: Some(files.to_string_lossy().into_owned()),
+            })
+            .await
+            .unwrap();
+        assert_eq!(attached["reference"], true);
+        assert_eq!(attached["bytes"], 2);
+        assert_eq!(attached["inline_warning"], limits.image_reference_warning());
+        let extra = files.join("extra.png");
+        std::fs::write(&extra, b"x").unwrap();
+        let error = daemon
+            .handle(Request::AttachPath {
+                session_id: session_id.clone(),
+                path: "extra.png".into(),
+                root: Some(files.to_string_lossy().into_owned()),
+            })
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), limits.budget_error());
+        let pending = inventory(&daemon, &session_id).await;
+        assert_eq!(pending["attachments"].as_array().unwrap().len(), 2);
+        drop(daemon);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+}
+
 const FILE_INDEX_SECS: u64 = 30;
 
 type FileIndex = (
     std::time::Instant,
     Arc<(Vec<crate::files::FileEntry>, bool)>,
 );
+type CachedFileIndex = (std::time::Instant, FileIndex);
 
 /// The directory `@` mentions resolve against: `root`, or the daemon's
 /// working directory.
@@ -18312,18 +21389,175 @@ fn audio_format_claim(mime: &str) -> bool {
 }
 
 pub fn resolve_mime(claimed: Option<&str>, name: &str, bytes: &[u8]) -> String {
-    if let Some(real) = sniff_mime(bytes) {
-        return real.to_string();
-    }
-    let said = claimed.unwrap_or_else(|| guess_mime(name));
-    if is_raster_image(said) || said == "application/pdf" || audio_format_claim(said) {
-        return if std::str::from_utf8(bytes).is_ok() {
+    resolve_mime_inner(claimed, name, bytes, false)
+}
+
+fn resolve_mime_probe(claimed: Option<&str>, name: &str, bytes: &[u8]) -> String {
+    resolve_mime_inner(claimed, name, bytes, true)
+}
+
+fn resolve_mime_inner(
+    claimed: Option<&str>,
+    name: &str,
+    bytes: &[u8],
+    allow_truncated_text: bool,
+) -> String {
+    let text_content = |bytes: &[u8]| {
+        if allow_truncated_text {
+            is_text_content_prefix(bytes)
+        } else {
+            is_text_content(bytes)
+        }
+    };
+    let guessed = guess_mime(name);
+    let said = claimed.unwrap_or(guessed);
+    if office_document_mime(guessed) || office_document_mime(said) {
+        let office_mime = if office_document_mime(guessed) {
+            guessed
+        } else {
+            said
+        };
+        return if is_zip_container(bytes) {
+            office_mime.to_string()
+        } else if let Some(real) = sniff_mime(bytes) {
+            real.to_string()
+        } else if text_content(bytes) {
             "text/plain".into()
         } else {
             "application/octet-stream".into()
         };
     }
+    if is_zip_container(bytes) {
+        return "application/zip".into();
+    }
+    if let Some(real) = sniff_mime(bytes) {
+        return real.to_string();
+    }
+    if is_raster_image(said) || said == "application/pdf" || audio_format_claim(said) {
+        return if text_content(bytes) {
+            "text/plain".into()
+        } else {
+            "application/octet-stream".into()
+        };
+    }
+    if said == "application/octet-stream" {
+        return if text_content(bytes) {
+            "text/plain".into()
+        } else {
+            said.to_string()
+        };
+    }
+    if said.starts_with("text/") || matches!(said, "application/json" | "application/xml") {
+        return if text_content(bytes) {
+            said.to_string()
+        } else {
+            "application/octet-stream".into()
+        };
+    }
     said.to_string()
+}
+
+fn office_document_mime(mime: &str) -> bool {
+    matches!(
+        mime,
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            | "application/vnd.oasis.opendocument.text"
+            | "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+    )
+}
+
+fn is_zip_container(bytes: &[u8]) -> bool {
+    bytes.starts_with(b"PK\x03\x04")
+        || bytes.starts_with(b"PK\x05\x06")
+        || bytes.starts_with(b"PK\x07\x08")
+}
+
+fn is_text_content(bytes: &[u8]) -> bool {
+    std::str::from_utf8(bytes).is_ok_and(|text| is_text_content_str(text, false))
+}
+
+fn is_text_content_prefix(bytes: &[u8]) -> bool {
+    let text = match std::str::from_utf8(bytes) {
+        Ok(text) => text,
+        Err(error) if error.error_len().is_none() => {
+            std::str::from_utf8(&bytes[..error.valid_up_to()]).unwrap()
+        }
+        Err(_) => return false,
+    };
+    is_text_content_str(text, true)
+}
+
+fn is_text_content_str(text: &str, allow_truncated_escape: bool) -> bool {
+    let mut chars = text.chars();
+    while let Some(ch) = chars.next() {
+        if !ch.is_control() {
+            continue;
+        }
+        if matches!(ch, '\n' | '\r' | '\t') {
+            continue;
+        }
+        if ch != '\u{1b}' {
+            return false;
+        }
+        match chars.next() {
+            Some('[') => {}
+            None if allow_truncated_escape => return true,
+            _ => return false,
+        }
+        let mut final_byte = false;
+        for parameter in chars.by_ref() {
+            if ('@'..='~').contains(&parameter) {
+                final_byte = true;
+                break;
+            }
+            if !('\u{20}'..='\u{3f}').contains(&parameter) {
+                return false;
+            }
+        }
+        if !final_byte && !allow_truncated_escape {
+            return false;
+        }
+    }
+    true
+}
+
+pub fn attachment_read_warning(mime: &str) -> Option<&'static str> {
+    let has_reader = mime.starts_with("text/")
+        || matches!(
+            mime,
+            "application/json"
+                | "application/xml"
+                | "application/pdf"
+                | "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+                | "application/vnd.oasis.opendocument.text"
+                | "image/svg+xml"
+        )
+        || mime.starts_with("audio/")
+        || is_raster_image(mime);
+    (!has_reader).then_some(NO_TEXT_READER_WARNING)
+}
+
+const NO_TEXT_READER_WARNING: &str =
+    "The agent can see only the attachment name and size; this binary type has no text extractor.";
+
+pub fn attachment_read_warning_for(name: &str, mime: &str) -> Option<&'static str> {
+    let ext = name
+        .rsplit('.')
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let office_mime_mismatch = match mime {
+        "application/vnd.openxmlformats-officedocument.wordprocessingml.document" => ext != "docx",
+        "application/vnd.oasis.opendocument.text" => ext != "odt",
+        _ => false,
+    };
+    if office_mime_mismatch {
+        Some(NO_TEXT_READER_WARNING)
+    } else if mime == "application/octet-stream" && matches!(ext.as_str(), "docx" | "odt") {
+        None
+    } else {
+        attachment_read_warning(mime)
+    }
 }
 
 /// Shared credential-directory policy for attachment guards and MCP exposure.
@@ -18445,6 +21679,9 @@ pub fn guess_mime(name: &str) -> &'static str {
         "gif" => "image/gif",
         "webp" => "image/webp",
         "pdf" => "application/pdf",
+        "docx" => "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+        "odt" => "application/vnd.oasis.opendocument.text",
+        "xlsx" => "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         "wav" => "audio/wav",
         "mp3" => "audio/mpeg",
         "json" => "application/json",
@@ -18576,6 +21813,7 @@ pub(crate) struct Target {
     pub provider: Provider,
     /// The model to request (may still be `auto`, resolved by routing).
     pub model: String,
+    pub routing_pick: Option<String>,
     pub effort: Option<String>,
     /// A role's system prompt addendum.
     pub system: Option<String>,
@@ -18834,7 +22072,10 @@ mod trust_precedence_tests {
             arguments: "{}".into(),
         };
         assert!(
-            daemon.held_calls(&cfg, &sid, &[call]).unwrap().is_empty(),
+            daemon
+                .held_calls(&cfg, &sid, &[call], None)
+                .unwrap()
+                .is_empty(),
             "a trusted call is never listed as held"
         );
         // With a stored grant too, the grant is the basis: no trusted audit.
@@ -18997,6 +22238,80 @@ mod backpressure_tests {
             gaps: BTreeMap::new(),
         }]));
         (subs, rx, kick)
+    }
+
+    #[test]
+    fn main_chat_backend_events_require_opt_in_without_a_session_filter() {
+        let (subs, mut rx, _) = subscriber(2);
+        let event = Event::MainChatBackendChanged {
+            backend: formless_protocol::MainChatBackend::Inherit,
+        };
+        send_all(&subs, event.clone());
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+        {
+            let subs = subs.locked();
+            let mut filter = subs[0].filter.locked();
+            filter.sessions = Some(["topic-session".into()].into_iter().collect());
+            filter.main_chat_backend = true;
+        }
+        send_all(&subs, event);
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServerMessage::Event(Event::MainChatBackendChanged { .. }))
+        ));
+    }
+
+    #[tokio::test]
+    async fn main_chat_backend_subscription_is_acknowledged_on_the_wire() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let dir = std::env::temp_dir().join(format!("fl-main-sub-{}", uuid::Uuid::new_v4()));
+        let paths = crate::Paths::from_dirs(dir.join("d"), dir.join("c")).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let (client, server) = tokio::io::duplex(4096);
+        let conn = tokio::spawn(daemon.clone().handle_conn(server));
+        let mut client = tokio::io::BufReader::new(client);
+        client
+            .write_all(
+                format!("{{\"id\":1,\"protocol\":{PROTOCOL_VERSION},\"request\":{{\"type\":\"subscribe_main_chat_backend\"}}}}\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_frame(&mut client, 4096),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<ServerMessage>(&line).unwrap(),
+            ServerMessage::Response { id: 1, ok: true, result: Some(value), .. }
+                if value == json!({"subscribed": true})
+        ));
+        daemon.broadcast(Event::MainChatBackendChanged {
+            backend: formless_protocol::MainChatBackend::Inherit,
+        });
+        let line = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            read_frame(&mut client, 4096),
+        )
+        .await
+        .unwrap()
+        .unwrap()
+        .unwrap();
+        assert!(matches!(
+            serde_json::from_str::<ServerMessage>(&line).unwrap(),
+            ServerMessage::Event(Event::MainChatBackendChanged { .. })
+        ));
+        drop(client);
+        conn.await.unwrap();
+        drop(daemon);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -19287,6 +22602,26 @@ mod backpressure_tests {
 mod internal_usage_tests {
     use super::*;
 
+    async fn daemon_with_mock_provider(
+        app: axum::Router,
+        mut cfg: Config,
+    ) -> (Arc<Daemon>, Config, std::path::PathBuf) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = std::env::temp_dir().join(format!("fl-bg-model-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        cfg.provider.base_url = base;
+        cfg.provider.max_retries = 0;
+        cfg.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let cfg = daemon.config().unwrap();
+        (daemon, cfg, root)
+    }
+
     /// The daemon's own calls (here a compaction summary) are recorded
     /// with their purpose and serving provider, so usage views and the
     /// daily limit see them; calls outside `counted` are not (#806).
@@ -19479,6 +22814,998 @@ mod internal_usage_tests {
             (rows[1].0.as_str(), rows[1].1.as_str()),
             ("internal", "default")
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn utility_fallback_does_not_retry_usage_accounting_failures() {
+        let main_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls = main_calls.clone();
+        let error =
+            anyhow::anyhow!("store write failed").context(crate::provider::UsageAccountingFailure);
+        let result = with_utility_model_fallback(
+            "compaction",
+            Some("utility"),
+            "main",
+            async move { Err::<(), _>(error) },
+            async move {
+                calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(())
+            },
+        )
+        .await;
+        assert!(result
+            .unwrap_err()
+            .is::<crate::provider::UsageAccountingFailure>());
+        assert_eq!(main_calls.load(std::sync::atomic::Ordering::SeqCst), 0);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn approval_summary_uses_utility_without_fallback_and_prices_the_served_model() {
+        use axum::{extract::Json as AxumJson, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let models = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = models.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    seen.lock().unwrap().push(body["model"].as_str().unwrap().to_string());
+                    AxumJson(json!({
+                        "model": "approval-served",
+                        "choices": [{"message": {"content": "Reads the requested file."}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config
+            .provider
+            .aliases
+            .insert("utility-alias".into(), "utility".into());
+        config.provider.utility_model = Some("utility-alias".into());
+        config.provider.fallback_models = vec!["main".into()];
+        let price = |input, output| crate::config::ModelPrice {
+            input,
+            output,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: None,
+        };
+        config
+            .provider
+            .prices
+            .insert("main".into(), price(100.0, 200.0));
+        config
+            .provider
+            .prices
+            .insert("approval-served".into(), price(2.0, 4.0));
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let session_id = daemon
+            .with_store(|store| Ok(store.create_session(None)?.id))
+            .unwrap();
+        let info = ToolInfo {
+            id: "tool-id".into(),
+            name: "reader".into(),
+            title: String::new(),
+            tags: Vec::new(),
+            pinned: false,
+            disabled: false,
+            description: "Reads a file".into(),
+            retired: false,
+            current_version: 1,
+            capabilities: Vec::new(),
+            memory_mb: 16,
+            invocations: 0,
+            success_rate: None,
+            needs_attention: false,
+            created_at: "2026-01-01T00:00:00Z".into(),
+            updated_at: "2026-01-01T00:00:00Z".into(),
+            last_used_at: None,
+            recent: String::new(),
+            author: String::new(),
+        };
+        let version = ToolVersionInfo {
+            version: 1,
+            author: "test".into(),
+            created_at: "2026-01-01T00:00:00Z".into(),
+            capabilities: Vec::new(),
+            memory_mb: 16,
+            input_schema: "{}".into(),
+            output_schema: "{}".into(),
+            code: "function run() {}".into(),
+        };
+
+        let summary = daemon
+            .write_tool_summary(&cfg, &session_id, "", None, &info, &version)
+            .await
+            .unwrap();
+        assert_eq!(summary, "Reads the requested file.");
+        assert_eq!(*models.lock().unwrap(), ["utility"]);
+        let rows = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1.as_str(), rows[0].2.as_str()),
+            ("approval-summary", "default", "approval-served")
+        );
+        let actual_cost = cfg
+            .cost_of_known_physical("default", "approval-served", 12, 3, 0, 0, None, false)
+            .unwrap();
+        let requested_cost = cfg
+            .cost_of_known_physical("default", "main", 12, 3, 0, 0, None, false)
+            .unwrap();
+        let usage = daemon.usage_info(None, None, &cfg).unwrap();
+        assert_ne!(actual_cost, requested_cost);
+        assert_eq!(usage.cost, Some(actual_cost));
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn skill_distillation_falls_back_once_and_explicit_model_never_uses_utility() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let models = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = models.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    seen.lock().unwrap().push(model.clone());
+                    if model == "utility" || model == "task-specific" {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline model failure"})),
+                        )
+                            .into_response()
+                    } else {
+                        AxumJson(json!({
+                            "model": "skill-served-main",
+                            "choices": [{"message": {"content": "not a distilled skill"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config.provider.fallback_models = vec!["utility".into()];
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+
+        daemon
+            .distil_skill(&cfg, "", "", None, "task", &[], "completed", &[], None)
+            .await
+            .unwrap();
+        let mut explicit_cfg = cfg.clone();
+        explicit_cfg.skills.model = Some("task-specific".into());
+        assert!(daemon
+            .distil_skill(
+                &explicit_cfg,
+                "",
+                "",
+                None,
+                "task",
+                &[],
+                "completed",
+                &[],
+                None,
+            )
+            .await
+            .is_err());
+
+        let mut invalid_unused_cfg = cfg.clone();
+        invalid_unused_cfg.provider.model = "auto".into();
+        invalid_unused_cfg.provider.utility_model = Some("auto".into());
+        invalid_unused_cfg.provider.fallback_models.clear();
+        invalid_unused_cfg.provider.routing_models.clear();
+        invalid_unused_cfg.skills.model = Some("task-specific-lazy".into());
+        daemon
+            .distil_skill(
+                &invalid_unused_cfg,
+                "",
+                "",
+                None,
+                "task",
+                &[],
+                "completed",
+                &[],
+                None,
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *models.lock().unwrap(),
+            ["utility", "main", "task-specific", "task-specific-lazy"]
+        );
+        let rows = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(
+            (rows[0].0.as_str(), rows[0].1.as_str(), rows[0].2.as_str()),
+            ("skill-distil", "default", "skill-served-main")
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn server_compaction_fallback_uses_one_pair_then_one_daemon_request() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let compact_calls = calls.clone();
+        let chat_calls = calls.clone();
+        let app = axum::Router::new()
+            .route(
+                "/compact",
+                axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                    let calls = compact_calls.clone();
+                    async move {
+                        calls.lock().unwrap().push((
+                            "compact".to_string(),
+                            body["model"].as_str().unwrap().to_string(),
+                        ));
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "server compaction unavailable"})),
+                        )
+                            .into_response()
+                    }
+                }),
+            )
+            .route(
+                "/chat/completions",
+                axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                    let calls = chat_calls.clone();
+                    async move {
+                        calls.lock().unwrap().push((
+                            "chat".to_string(),
+                            body["model"].as_str().unwrap().to_string(),
+                        ));
+                        AxumJson(json!({
+                            "model": "server-fallback-served",
+                            "choices": [{"message": {"content": "summary"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                        }))
+                        .into_response()
+                    }
+                }),
+            );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config.provider.fallback_models = vec!["utility".into()];
+        config.compaction.server_side = true;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let last = store.append_message(&session_id, "user", "hello")?.seq;
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 100_000, last, None)
+            .await
+            .unwrap();
+        assert_eq!(
+            *calls.lock().unwrap(),
+            [
+                ("compact".into(), "utility".into()),
+                ("compact".into(), "main".into()),
+                ("chat".into(), "main".into())
+            ]
+        );
+        let usage = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(usage.len(), 1, "{usage:?}");
+        assert_eq!(
+            (
+                usage[0].0.as_str(),
+                usage[0].1.as_str(),
+                usage[0].2.as_str()
+            ),
+            ("compaction", "default", "server-fallback-served")
+        );
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chunked_compaction_retries_each_failed_utility_request_once() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let models = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = models.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let first_part = body["messages"][1]["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("Part 1 of "));
+                    seen.lock().unwrap().push((model.clone(), first_part));
+                    if model == "utility-alias" || (model == "utility" && first_part) {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline model failure"})),
+                        )
+                            .into_response()
+                    } else {
+                        AxumJson(json!({
+                            "model": if model == "utility" { "chunk-served-utility" } else { "chunk-served-main" },
+                            "choices": [{"message": {"content": "summary"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config
+            .provider
+            .aliases
+            .insert("utility-alias".into(), "utility".into());
+        config.provider.utility_model = Some("utility-alias".into());
+        config.provider.fallback_models = vec!["utility-alias".into()];
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon
+            .provider(&cfg)
+            .await
+            .unwrap()
+            .resolved_dispatch("main");
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..4 {
+                    let text = format!("turn {index}: {}", "word ".repeat(2_000));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 1_000, last, None)
+            .await
+            .unwrap();
+        let models = models.lock().unwrap();
+        assert!(
+            models.len() >= 4,
+            "expected multiple chunks and a merge: {models:?}"
+        );
+        assert_eq!(models[0], ("utility".into(), true), "{models:?}");
+        assert_eq!(models[1], ("main".into(), true), "{models:?}");
+        assert!(
+            models[2..].iter().all(|(model, _)| model == "utility"),
+            "successful utility calls must not fall back: {models:?}"
+        );
+        assert_eq!(
+            models.iter().filter(|(model, _)| model == "main").count(),
+            1,
+            "one main request for the one failed utility request: {models:?}"
+        );
+        drop(models);
+        let usage = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(usage.len(), 2, "{usage:?}");
+        assert!(usage
+            .iter()
+            .all(|row| row.0 == "compaction" && row.1 == "default"));
+        let served_models: std::collections::HashSet<_> =
+            usage.iter().map(|row| row.2.as_str()).collect();
+        assert_eq!(
+            served_models,
+            ["chunk-served-main", "chunk-served-utility"]
+                .into_iter()
+                .collect()
+        );
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chunked_compaction_fits_utility_merge_and_main_fallback_windows() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let failed_utility = Arc::new(AtomicBool::new(false));
+        let failed = failed_utility.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                let failed = failed.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let user = body["messages"][1]["content"].as_str().unwrap_or_default();
+                    let first_part = user.contains("Part 1 of ");
+                    let merge = user.contains("Merge them into one");
+                    seen.lock().unwrap().push((
+                        model.clone(),
+                        prompt_tokens,
+                        merge,
+                        first_part,
+                    ));
+                    let context_limit = if model == "utility" { 4_096 } else { 8_192 };
+                    if prompt_tokens > context_limit {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt exceeds model context"})),
+                        )
+                            .into_response();
+                    }
+                    if model == "utility" && first_part && !failed.swap(true, Ordering::SeqCst) {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline model failure"})),
+                        )
+                            .into_response();
+                    }
+                    AxumJson(json!({
+                        "model": format!("{model}-served"),
+                        "choices": [{"message": {"content": "summary ".repeat(80)}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 160}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config
+            .provider
+            .model_context_tokens
+            .insert("utility".into(), 4_096);
+        config
+            .provider
+            .model_context_tokens
+            .insert("main".into(), 8_192);
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..80 {
+                    let text = format!("turn {index}: {}", "word ".repeat(1_000));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 8_192, last, None)
+            .await
+            .unwrap();
+
+        assert!(failed_utility.load(Ordering::SeqCst));
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests
+                .iter()
+                .filter(|(model, _, merge, _)| model == "utility" && !merge)
+                .count()
+                > 20,
+            "expected multiple source chunks: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .filter(|(model, _, merge, _)| model == "utility" && *merge)
+                .count()
+                > 1,
+            "large merges should be grouped across requests: {requests:?}"
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .filter(|(model, _, _, _)| model == "main")
+                .count(),
+            1,
+            "only the single failed utility request should use main: {requests:?}"
+        );
+        assert!(
+            requests.iter().all(|(model, tokens, _, _)| {
+                *tokens <= if model == "utility" { 4_096 } else { 8_192 }
+            }),
+            "a request exceeded its model context window: {requests:?}"
+        );
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compaction_merge_budgets_pair_each_models_context_with_its_ratio() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let merge = body["messages"][1]["content"]
+                        .as_str()
+                        .is_some_and(|content| content.contains("Merge them into one"));
+                    seen.lock()
+                        .unwrap()
+                        .push((model.clone(), prompt_tokens, merge));
+                    let context_limit = if model == "utility" { 16_384 } else { 4_096 };
+                    if prompt_tokens > context_limit {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt exceeds model context"})),
+                        )
+                            .into_response();
+                    }
+                    AxumJson(json!({
+                        "choices": [{"message": {"content": "fact ".repeat(310)}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 310}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config
+            .provider
+            .model_context_tokens
+            .insert("main".into(), 4_096);
+        config
+            .provider
+            .model_context_tokens
+            .insert("utility".into(), 16_384);
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let key = crate::tokens::provider_key("default", &cfg.provider);
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                for _ in 0..30 {
+                    store.observe_prompt_tokens(&key, "utility", 100, 400)?;
+                }
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..80 {
+                    let text = format!("turn {index}: {}", "word ".repeat(1_000));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 4_096, last, None)
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.iter().any(|(_, _, merge)| *merge),
+            "expected merge requests: {requests:?}"
+        );
+        assert!(
+            requests
+                .iter()
+                .all(|(model, tokens, _)| { model == "utility" && *tokens <= 16_384 }),
+            "requests should fit their model and preserve utility-first routing: {requests:?}"
+        );
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn chunked_compaction_bounds_long_summaries_to_small_model_window() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let max_output = body["max_tokens"].as_u64().unwrap_or_default() as usize;
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let user = body["messages"][1]["content"]
+                        .as_str()
+                        .unwrap_or_default()
+                        .to_string();
+                    let merge = user.contains("Merge them into one");
+                    if prompt_tokens + max_output > 2_048 {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt and output exceed model context"})),
+                        )
+                            .into_response();
+                    }
+                    let output_words = if max_output == 0 {
+                        600
+                    } else {
+                        (max_output / 2).min(600).max(1)
+                    };
+                    seen.lock().unwrap().push((
+                        model.clone(),
+                        prompt_tokens,
+                        max_output,
+                        output_words,
+                        merge,
+                        user,
+                    ));
+                    AxumJson(json!({
+                        "choices": [{"message": {"content": "fact ".repeat(output_words)}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": output_words}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config
+            .provider
+            .model_context_tokens
+            .insert("main".into(), 2_048);
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..12 {
+                    let text = format!("source_marker_{index} {}", "fact ".repeat(1_000));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 2_048, last, None)
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert!(requests.len() < 100, "merging must make bounded progress");
+        assert!(requests.iter().any(|(_, _, _, _, merge, _)| *merge));
+        assert!(requests
+            .iter()
+            .all(|(model, prompt, max_output, output_words, _, _)| {
+                model == "main"
+                    && *max_output > 0
+                    && *output_words <= *max_output
+                    && prompt + max_output <= 2_048
+            }));
+        for index in 0..12 {
+            let marker = format!("source_marker_{index}");
+            assert!(
+                requests
+                    .iter()
+                    .any(|(_, _, _, _, merge, user)| !merge && user.contains(&marker)),
+                "source content {marker} was not sent"
+            );
+        }
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn explicit_compaction_override_chunks_for_its_fallback_window() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    let max_output = body["max_tokens"].as_u64().unwrap_or_default() as usize;
+                    let prompt_tokens = body["messages"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|message| {
+                            crate::tokens::text(message["content"].as_str().unwrap_or_default())
+                        })
+                        .sum::<usize>();
+                    let context_limit = if model == "small" { 2_048 } else { 8_192 };
+                    seen.lock()
+                        .unwrap()
+                        .push((model.clone(), prompt_tokens, max_output));
+                    if prompt_tokens + max_output > context_limit {
+                        return (
+                            StatusCode::PAYLOAD_TOO_LARGE,
+                            AxumJson(json!({"error": "prompt and output exceed model context"})),
+                        )
+                            .into_response();
+                    }
+                    if model == "large" {
+                        return (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline primary model failure"})),
+                        )
+                            .into_response();
+                    }
+                    AxumJson(json!({
+                        "choices": [{"message": {"content": "short summary"}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": prompt_tokens, "completion_tokens": 2}
+                    }))
+                    .into_response()
+                }
+            }),
+        );
+        let mut config = Config::default();
+        config.provider.model = "main".into();
+        config.provider.fallback_models = vec!["small".into()];
+        config.provider.max_retries = 0;
+        config
+            .provider
+            .model_context_tokens
+            .insert("large".into(), 8_192);
+        config
+            .provider
+            .model_context_tokens
+            .insert("small".into(), 2_048);
+        config.compaction.model = Some("large".into());
+        config.compaction.server_side = false;
+        let (daemon, cfg, root) = daemon_with_mock_provider(app, config).await;
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let mut last = 0;
+                for index in 0..4 {
+                    let text = format!("fallback_marker_{index} {}", "fact ".repeat(800));
+                    last = store.append_message(&session_id, "user", &text)?.seq;
+                }
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 8_192, last, None)
+            .await
+            .unwrap();
+
+        let requests = requests.lock().unwrap();
+        assert!(
+            requests.len() >= 4,
+            "input should be split for the small fallback: {requests:?}"
+        );
+        assert_eq!(requests[0].0, "large", "keep the configured dispatch order");
+        assert_eq!(
+            requests[1].0, "small",
+            "keep the provider fallback behavior"
+        );
+        assert!(requests.iter().any(|(model, _, _)| model == "small"));
+        assert!(requests.iter().all(|(model, prompt, output)| {
+            prompt + output <= if model == "small" { 2_048 } else { 8_192 }
+        }));
+        drop(requests);
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn compaction_falls_back_once_and_records_the_provider_reported_model() {
+        use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let models = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen = models.clone();
+        let fail_main = Arc::new(AtomicBool::new(true));
+        let main_fails = fail_main.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                let main_fails = main_fails.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    seen.lock().unwrap().push(model.clone());
+                    if model == "utility" || main_fails.load(Ordering::SeqCst) {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "offline model failure"})),
+                        )
+                            .into_response()
+                    } else {
+                        AxumJson(json!({
+                            "model": "served-main",
+                            "choices": [{
+                                "message": {"content": "summary"},
+                                "finish_reason": "stop"
+                            }],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = std::env::temp_dir().join(format!("fl-cmp-utility-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let mut config = Config::default();
+        config.provider.base_url = base;
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config.provider.max_retries = 0;
+        config.provider.fallback_models = vec!["utility".into()];
+        let price = |input, output| crate::config::ModelPrice {
+            input,
+            output,
+            cached_input: None,
+            cache_write_input: None,
+            retrieved_at: None,
+        };
+        config
+            .provider
+            .prices
+            .insert("main".into(), price(100.0, 200.0));
+        config
+            .provider
+            .prices
+            .insert("served-main".into(), price(2.0, 4.0));
+        config.compaction.server_side = false;
+        config.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let cfg = daemon.config().unwrap();
+        let provider = daemon.provider(&cfg).await.unwrap();
+        let (session_id, last) = daemon
+            .with_store(|store| {
+                let session_id = store.create_session(None)?.id;
+                let last = store.append_message(&session_id, "user", "hello")?.seq;
+                Ok((session_id, last))
+            })
+            .unwrap();
+
+        let error = daemon
+            .compact(&provider, &cfg, &session_id, "main", 100_000, last, None)
+            .await
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("main-model fallback"));
+        assert_eq!(*models.lock().unwrap(), ["utility", "main"]);
+
+        fail_main.store(false, Ordering::SeqCst);
+        daemon
+            .compact(&provider, &cfg, &session_id, "main", 100_000, last, None)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *models.lock().unwrap(),
+            ["utility", "main", "utility", "main"]
+        );
+        let by_model = daemon
+            .with_reader(|store| store.usage_by_model(None))
+            .unwrap();
+        assert!(by_model.contains_key("served-main"), "{by_model:?}");
+        assert!(!by_model.contains_key("main"), "{by_model:?}");
+        let usage = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(usage.len(), 1, "{usage:?}");
+        assert_eq!(
+            (
+                usage[0].0.as_str(),
+                usage[0].1.as_str(),
+                usage[0].2.as_str()
+            ),
+            ("compaction", "default", "served-main")
+        );
+        let served_cost = cfg
+            .cost_of_known_physical("default", "served-main", 12, 3, 0, 0, None, false)
+            .unwrap();
+        let requested_cost = cfg
+            .cost_of_known_physical("default", "main", 12, 3, 0, 0, None, false)
+            .unwrap();
+        let usage_info = daemon.usage_info(None, None, &cfg).unwrap();
+        assert_ne!(served_cost, requested_cost);
+        assert_eq!(usage_info.cost, Some(served_cost));
+        drop(provider);
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
     }
 }
 
@@ -19911,42 +24238,123 @@ fn compaction_text<'a>(msgs: impl Iterator<Item = &'a formless_protocol::Message
 
 /// Summarise `input`, in pieces when it is bigger than half the context
 /// the summary is made in, then merge the pieces' summaries (#619).
+#[derive(Clone)]
+struct SummaryModelBudget {
+    model: String,
+    context_tokens: usize,
+    ratio: f64,
+}
+
 async fn summarize_in_chunks(
     provider: &Provider,
     input: &str,
     model: &str,
-    context_tokens: u32,
+    utility_model: Option<&str>,
+    main_model: &str,
+    budgets: &[SummaryModelBudget],
     session_id: &str,
     run_id: &str,
-    ratio: f64,
 ) -> Result<String> {
-    let budget = (context_tokens as usize / 2).max(1000);
-    let estimate = |text: &str| crate::tokens::calibrated(crate::tokens::text(text), ratio);
-    if estimate(input) <= budget {
+    let compact_provider = provider.resolved_dispatch(model);
+    let main_provider = provider.resolved_dispatch(main_model);
+    let max_output_tokens = budgets
+        .iter()
+        .map(|budget| ((budget.context_tokens as f64 / (8.0 * budget.ratio)).floor() as u64).max(1))
+        .min()
+        .unwrap_or(1);
+    let estimate_request = |text: &str, budget: &SummaryModelBudget| {
+        let messages = [
+            json!({
+                "role": "system",
+                "content": crate::provider::summarize_prompt(Some(max_output_tokens))
+            }),
+            json!({
+                "role": "user",
+                "content": crate::provenance::frame("conversation_history", &[], text)
+            }),
+        ];
+        crate::tokens::calibrated(
+            provider.prompt_tokens(&messages, &[], &budget.model),
+            budget.ratio,
+        )
+    };
+    let fallback_enabled = utility_model.is_some_and(|utility| utility != main_model);
+    let request_fits = |text: &str| {
+        budgets.iter().all(|budget| {
+            estimate_request(text, budget).saturating_add(max_output_tokens as usize)
+                <= budget.context_tokens
+        })
+    };
+    if request_fits(input) {
         return counted(
             "compaction",
             session_id,
             run_id,
-            provider.summarize(input, model),
+            with_utility_model_fallback(
+                "compaction",
+                utility_model,
+                main_model,
+                compact_provider.summarize_with_output_limit(input, model, max_output_tokens),
+                main_provider.summarize_with_output_limit(input, main_model, max_output_tokens),
+            ),
         )
         .await;
     }
+
+    let worst_part_header = format!(
+        "Part {} of {} of the conversation, in order:\n",
+        usize::MAX,
+        usize::MAX
+    );
+    let part_fits = |text: &str| request_fits(&format!("{worst_part_header}{text}"));
     let mut chunks: Vec<String> = vec![String::new()];
     for line in input.lines() {
-        let last = chunks.last_mut().expect("one chunk");
-        if !last.is_empty() && estimate(last) + estimate(line) > budget {
+        let last = chunks.last().expect("one chunk");
+        let candidate = if last.is_empty() {
+            line.to_string()
+        } else {
+            format!("{last}\n{line}")
+        };
+        if part_fits(&candidate) {
+            *chunks.last_mut().expect("one chunk") = candidate;
+            continue;
+        }
+        if !last.is_empty() {
             chunks.push(String::new());
         }
-        let last = chunks.last_mut().expect("one chunk");
-        if !last.is_empty() {
-            last.push('\n');
+        if part_fits(line) {
+            *chunks.last_mut().expect("one chunk") = line.to_string();
+            continue;
         }
-        // A single line longer than the budget is cut to it.
-        let room = ((budget as f64
-            / ratio.clamp(crate::tokens::MIN_RATIO, crate::tokens::MAX_RATIO))
-        .floor() as usize)
-            .saturating_mul(4);
-        last.push_str(&line.chars().take(room).collect::<String>());
+        let chars: Vec<char> = line.chars().collect();
+        let mut start = 0;
+        while start < chars.len() {
+            let mut low = start + 1;
+            let mut high = chars.len() + 1;
+            while low < high {
+                let middle = (low + high) / 2;
+                let candidate = chars[start..middle].iter().collect::<String>();
+                if part_fits(&candidate) {
+                    low = middle + 1;
+                } else {
+                    high = middle;
+                }
+            }
+            let end = low.saturating_sub(1);
+            if end == start {
+                bail!("the compaction model context window is too small for its summary prompt");
+            }
+            let segment = chars[start..end].iter().collect::<String>();
+            chunks.last_mut().expect("one chunk").push_str(&segment);
+            start = end;
+            if start < chars.len() {
+                chunks.push(String::new());
+            }
+        }
+    }
+    chunks.retain(|chunk| !chunk.is_empty());
+    if chunks.is_empty() {
+        bail!("the compaction model context window is too small for its summary prompt");
     }
     let mut parts = Vec::with_capacity(chunks.len());
     for (i, chunk) in chunks.iter().enumerate() {
@@ -19960,26 +24368,90 @@ async fn summarize_in_chunks(
                 "compaction",
                 session_id,
                 run_id,
-                provider.summarize(&framed, model),
+                with_utility_model_fallback(
+                    "compaction",
+                    utility_model,
+                    main_model,
+                    compact_provider.summarize_with_output_limit(&framed, model, max_output_tokens),
+                    main_provider.summarize_with_output_limit(
+                        &framed,
+                        main_model,
+                        max_output_tokens,
+                    ),
+                ),
             )
             .await?,
         );
     }
-    let merged = format!(
-        "Summaries of consecutive parts of one conversation, in order. Merge them into one:\n\n{}",
-        parts
-            .iter()
-            .map(|part| crate::provenance::frame("conversation_summary", &[], part))
-            .collect::<Vec<_>>()
-            .join("\n\n")
-    );
-    counted(
-        "compaction",
-        session_id,
-        run_id,
-        provider.summarize(&merged, model),
-    )
-    .await
+    let merge_input = |parts: &[String]| {
+        format!(
+            "Summaries of consecutive parts of one conversation, in order. Merge them into one:\n\n{}",
+            parts
+                .iter()
+                .map(|part| crate::provenance::frame("conversation_summary", &[], part))
+                .collect::<Vec<_>>()
+                .join("\n\n")
+        )
+    };
+    let merge_fits = |parts: &[String]| request_fits(&merge_input(parts));
+    let mut summaries = parts;
+    while summaries.len() > 1 {
+        let mut groups = Vec::<Vec<String>>::new();
+        let mut group = Vec::<String>::new();
+        for summary in summaries {
+            group.push(summary);
+            if !merge_fits(&group) {
+                let last = group.pop().expect("one summary");
+                if group.is_empty() {
+                    bail!("a compaction summary exceeds the selected model context window");
+                }
+                groups.push(std::mem::take(&mut group));
+                group.push(last);
+                if !merge_fits(&group) {
+                    bail!("a compaction summary exceeds the selected model context window");
+                }
+            }
+        }
+        if !group.is_empty() {
+            groups.push(group);
+        }
+        if !groups.iter().any(|group| group.len() > 1) {
+            bail!("compaction summaries cannot fit together in the selected model context window");
+        }
+        let mut next = Vec::with_capacity(groups.len());
+        for group in groups {
+            if group.len() == 1 {
+                next.push(group.into_iter().next().expect("one summary"));
+                continue;
+            }
+            let merged = merge_input(&group);
+            next.push(
+                counted(
+                    "compaction",
+                    session_id,
+                    run_id,
+                    with_utility_model_fallback(
+                        "compaction",
+                        utility_model,
+                        main_model,
+                        compact_provider.summarize_with_output_limit(
+                            &merged,
+                            model,
+                            max_output_tokens,
+                        ),
+                        main_provider.summarize_with_output_limit(
+                            &merged,
+                            main_model,
+                            max_output_tokens,
+                        ),
+                    ),
+                )
+                .await?,
+            );
+        }
+        summaries = next;
+    }
+    Ok(summaries.pop().unwrap_or_default())
 }
 
 #[cfg(test)]
@@ -20073,6 +24545,245 @@ mod model_download_tests {
     use tokio::sync::Notify;
     use tokio::time::{timeout, Instant};
 
+    fn subscribe(daemon: &Daemon) -> mpsc::Receiver<ServerMessage> {
+        let (tx, rx) = mpsc::channel(8);
+        daemon.subs.locked().push(Subscriber {
+            conn: 1,
+            tx: tx.into(),
+            filter: Arc::new(StdMutex::new(EventFilter::default())),
+            kick: CancellationToken::new(),
+            gaps: Default::default(),
+        });
+        rx
+    }
+
+    #[cfg(feature = "embedded-llm")]
+    async fn finish_first_run(daemon: &Arc<Daemon>) -> String {
+        let (session_id, run_id) = daemon
+            .with_store(|st| {
+                let session = st.create_session(None)?;
+                st.append_message(
+                    &session.id,
+                    "user",
+                    "Create a local-only fixture for first-run naming consent checks.",
+                )?;
+                let run_id = st.create_run(&session.id)?;
+                Ok((session.id, run_id))
+            })
+            .unwrap();
+        daemon
+            .finish_run(session_id.clone(), run_id, "completed")
+            .await;
+        session_id
+    }
+
+    #[cfg(feature = "embedded-llm")]
+    async fn wait_for_session_update(events: &mut mpsc::Receiver<ServerMessage>) {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                if matches!(
+                    events.recv().await.unwrap(),
+                    ServerMessage::Event(Event::SessionUpdated { .. })
+                ) {
+                    return;
+                }
+            }
+        })
+        .await
+        .expect("first-run heuristic title was not published");
+    }
+
+    #[cfg(feature = "embedded-llm")]
+    async fn wait_for_note(
+        events: &mut mpsc::Receiver<ServerMessage>,
+        session_id: &str,
+        expected_text: &str,
+    ) {
+        timeout(Duration::from_secs(5), async {
+            loop {
+                match events.recv().await.unwrap() {
+                    ServerMessage::Event(Event::Note {
+                        session_id: Some(id),
+                        text,
+                    }) if id == session_id && text == expected_text => return,
+                    _ => {}
+                }
+            }
+        })
+        .await
+        .expect("expected first-run model download status note");
+    }
+
+    #[cfg(feature = "embedded-llm")]
+    async fn assert_no_model_fetch(requests: &AtomicU64, requested: &Notify, paths: &Paths) {
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+        assert!(timeout(Duration::from_millis(100), requested.notified())
+            .await
+            .is_err());
+        assert_eq!(requests.load(Ordering::Relaxed), 0);
+        assert!(!namer::models_dir(paths).exists());
+    }
+
+    #[cfg(feature = "embedded-llm")]
+    #[tokio::test]
+    async fn first_run_consent_gates_local_model_fetch_and_reports_status() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let base =
+            std::env::temp_dir().join(format!("fl-first-run-download-{}", uuid::Uuid::new_v4()));
+        let requests = Arc::new(AtomicU64::new(0));
+        let requested = Arc::new(Notify::new());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let app = axum::Router::new().route(
+            "/tokenizer",
+            axum::routing::get({
+                let requests = requests.clone();
+                let requested = requested.clone();
+                move || {
+                    let (requests, requested) = (requests.clone(), requested.clone());
+                    async move {
+                        requests.fetch_add(1, Ordering::Relaxed);
+                        requested.notify_one();
+                        axum::http::StatusCode::SERVICE_UNAVAILABLE
+                    }
+                }
+            }),
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let base_url = format!("http://{addr}");
+        let spec = ModelSpec {
+            id: "consent-fixture",
+            tokenizer_url: Box::leak(format!("{base_url}/tokenizer").into_boxed_str()),
+            tokenizer_sha256: Box::leak(
+                format!("{:x}", Sha256::digest(b"fixture tokenizer")).into_boxed_str(),
+            ),
+            gguf_url: Box::leak(format!("{base_url}/weights").into_boxed_str()),
+            gguf_sha256: Box::leak(
+                format!("{:x}", Sha256::digest(b"not a model")).into_boxed_str(),
+            ),
+            gguf_bytes: 42,
+            ..namer::QWEN2_5_0_5B
+        };
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let default_cfg = daemon.config().unwrap();
+        assert!(default_cfg.naming.enabled);
+        assert!(!default_cfg.naming.auto_download);
+        assert!(default_cfg.naming.spec().is_some());
+        assert!(!paths.config_file().exists());
+        *daemon.model_download_test_spec.lock().unwrap() = Some(spec);
+        let mut events = subscribe(&daemon);
+        finish_first_run(&daemon).await;
+        wait_for_session_update(&mut events).await;
+        assert_no_model_fetch(&requests, &requested, &paths).await;
+
+        let mut declined_cfg = Config::default();
+        declined_cfg.naming.auto_download = false;
+        declined_cfg.naming.auto_download_migration_done = true;
+        declined_cfg.save(&paths).unwrap();
+        assert!(
+            !daemon
+                .config_with_refresh(true)
+                .unwrap()
+                .naming
+                .auto_download
+        );
+        finish_first_run(&daemon).await;
+        wait_for_session_update(&mut events).await;
+        assert_no_model_fetch(&requests, &requested, &paths).await;
+
+        let mut enabled_cfg = Config::load(&paths).unwrap();
+        enabled_cfg.naming.auto_download = true;
+        enabled_cfg.naming.auto_download_migration_done = true;
+        enabled_cfg.save(&paths).unwrap();
+        assert!(
+            daemon
+                .config_with_refresh(true)
+                .unwrap()
+                .naming
+                .auto_download
+        );
+        let session_id = finish_first_run(&daemon).await;
+        wait_for_note(&mut events, &session_id, &model_download_notice(&spec)).await;
+        timeout(Duration::from_secs(5), requested.notified())
+            .await
+            .expect("enabled first run did not contact the local fetch fixture");
+        assert_eq!(requests.load(Ordering::Relaxed), 1);
+        wait_for_note(
+            &mut events,
+            &session_id,
+            "Session-naming model download failed; titles will continue using a heuristic.",
+        )
+        .await;
+        assert!(!spec.installed(&paths));
+        assert!(!spec.tokenizer_path(&paths).exists());
+        assert!(!spec.gguf_path(&paths).exists());
+        drop(daemon);
+        server.abort();
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn remembering_a_disabled_note_reports_that_it_stays_off() {
+        let base =
+            std::env::temp_dir().join(format!("fl-disabled-memory-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let (session_id, note) = daemon
+            .with_store(|store| {
+                let session = store.create_session(None)?;
+                let (note, _) =
+                    store.add_memory("Keep this choice disabled", "global", "user", None)?;
+                let note = store
+                    .update_memory(&note.id, None, None, Some(false))?
+                    .unwrap();
+                Ok((session.id, note))
+            })
+            .unwrap();
+        let mut events = subscribe(&daemon);
+
+        let output = daemon
+            .call_tool_direct(
+                &session_id,
+                "remember",
+                serde_json::json!({"text": "Keep this choice disabled"}),
+            )
+            .await;
+        let result: Value = serde_json::from_str(&output).unwrap();
+        assert_eq!(result["saved"], "already remembered");
+        assert_eq!(result["enabled"], false);
+        assert!(result["note"].as_str().unwrap().contains("disabled"));
+        assert!(!daemon
+            .with_reader(|store| Ok(store.get_memory(&note.id)?.unwrap().enabled))
+            .unwrap());
+
+        let note_text = timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(ServerMessage::Event(Event::Note { text, .. })) = events.recv().await {
+                    break text;
+                }
+            }
+        })
+        .await
+        .expect("disabled-note status was not sent to the user");
+        assert!(
+            note_text.contains("already remembered (disabled)"),
+            "{note_text}"
+        );
+        assert!(note_text.contains("remains off"), "{note_text}");
+
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+
+    #[test]
+    fn download_notice_names_model_size_and_heuristic_fallback() {
+        let notice = model_download_notice(&namer::QWEN2_5_0_5B);
+        assert!(notice.contains("qwen2.5-0.5b"), "{notice}");
+        assert!(notice.contains("409 MiB"), "{notice}");
+        assert!(notice.contains("heuristic"), "{notice}");
+    }
+
     #[tokio::test]
     async fn a_failed_naming_model_download_retries_after_cooldown() {
         let _env = crate::credential_env::EnvGuard::isolated();
@@ -20080,6 +24791,7 @@ mod model_download_tests {
         let paths = Paths::from_dirs(base.join("d"), base.join("c")).unwrap();
         Config::default().save(&paths).unwrap();
         let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let mut events = subscribe(&daemon);
         let calls = Arc::new(AtomicU64::new(0));
         let requested = Arc::new(Notify::new());
         let release = Arc::new(Notify::new());
@@ -20119,26 +24831,64 @@ mod model_download_tests {
             ..namer::QWEN2_5_0_5B
         };
         let wait = Duration::from_secs(5);
-        daemon.spawn_model_download(spec);
+        daemon.spawn_model_download(spec, "fixture-session");
         timeout(wait, requested.notified()).await.unwrap();
-        daemon.spawn_model_download(spec);
+        let ServerMessage::Event(Event::Note { session_id, text }) =
+            timeout(wait, events.recv()).await.unwrap().unwrap()
+        else {
+            panic!("expected download status note");
+        };
+        assert_eq!(session_id.as_deref(), Some("fixture-session"));
+        assert_eq!(text, model_download_notice(&spec));
+        daemon.spawn_model_download(spec, "fixture-session");
         let earliest_retry = Instant::now() + MODEL_DOWNLOAD_COOLDOWN;
         release.notify_one();
         let retry_at = timeout(wait, daemon.model_download.lock()).await.unwrap();
         assert!(retry_at.unwrap() >= earliest_retry);
         assert!(!spec.installed(&paths));
+        let ServerMessage::Event(Event::Note { session_id, text }) =
+            timeout(wait, events.recv()).await.unwrap().unwrap()
+        else {
+            panic!("expected failed-download status note");
+        };
+        assert_eq!(session_id.as_deref(), Some("fixture-session"));
+        assert_eq!(
+            text,
+            "Session-naming model download failed; titles will continue using a heuristic."
+        );
         drop(retry_at);
-        daemon.spawn_model_download(spec);
+        daemon.spawn_model_download(spec, "fixture-session");
         let mut retry_at = timeout(wait, daemon.model_download.lock()).await.unwrap();
         assert_eq!(calls.load(Ordering::Relaxed), 1);
         // Move the retry deadline to the present without a real five-minute wait.
         *retry_at = Some(Instant::now());
         drop(retry_at);
-        daemon.spawn_model_download(spec);
+        daemon.spawn_model_download(spec, "fixture-session");
         let retry_at = timeout(wait, daemon.model_download.lock()).await.unwrap();
         assert!(retry_at.is_none());
         assert_eq!(calls.load(Ordering::Relaxed), 2);
         assert!(spec.installed(&paths));
+        let ServerMessage::Event(Event::Note { session_id, text }) =
+            timeout(wait, events.recv()).await.unwrap().unwrap()
+        else {
+            panic!("expected retry-start status note");
+        };
+        assert_eq!(session_id.as_deref(), Some("fixture-session"));
+        assert_eq!(text, model_download_notice(&spec));
+        let ServerMessage::Event(Event::Note { session_id, text }) =
+            timeout(wait, events.recv()).await.unwrap().unwrap()
+        else {
+            panic!("expected completed-download status note");
+        };
+        assert_eq!(session_id.as_deref(), Some("fixture-session"));
+        assert_eq!(
+            text,
+            format!(
+                "Session-naming model {} is installed ({})",
+                spec.id,
+                namer::display_size(spec.gguf_bytes)
+            )
+        );
         drop(retry_at);
         server.abort();
         drop(daemon);
@@ -20243,6 +24993,21 @@ mod live_snapshot_tests {
                 retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
             },
         );
+        daemon.broadcast(Event::ProviderRetrying {
+            session_id: sid.clone(),
+            run_id: "in-flight".into(),
+            reason: "rate limited".into(),
+            model: "alternate-model".into(),
+            retry_at_ms: 2_000_000_005_000,
+            wait_secs: 8,
+            attempt: 2,
+            max_attempts: 5,
+        });
+        daemon.broadcast(Event::ProviderStalled {
+            session_id: sid.clone(),
+            run_id: "in-flight".into(),
+            idle_secs: 30,
+        });
         let (tx, rx) = oneshot::channel();
         daemon.approvals.locked().insert("pending".into(), tx);
         for session in [&sid, &"other-session".to_string()] {
@@ -20267,8 +25032,59 @@ mod live_snapshot_tests {
             .await
             .unwrap();
         assert_eq!(snapshot["running"], true);
+        assert_eq!(snapshot["provider_retrying"]["model"], "alternate-model");
+        assert_eq!(
+            snapshot["provider_retrying"]["retry_at_ms"],
+            2_000_000_005_000u64
+        );
         assert_eq!(snapshot["pending_events"].as_array().unwrap().len(), 2);
         assert_eq!(snapshot["pending_events"][0]["approval_id"], "pending");
+        daemon.broadcast(Event::CompactionNotice {
+            session_id: sid.clone(),
+            run_id: None,
+            summary_preview: "completed summary".into(),
+        });
+        let after_compaction = daemon
+            .handle(Request::GetSession { id: sid.clone() })
+            .await
+            .unwrap();
+        assert_eq!(
+            after_compaction["provider_retrying"]["model"],
+            "alternate-model"
+        );
+        daemon.broadcast(Event::CompactionNotice {
+            session_id: sid.clone(),
+            run_id: Some("another-run".into()),
+            summary_preview: "completed summary".into(),
+        });
+        let after_unrelated_compaction = daemon
+            .handle(Request::GetSession { id: sid.clone() })
+            .await
+            .unwrap();
+        assert_eq!(
+            after_unrelated_compaction["provider_retrying"]["model"],
+            "alternate-model"
+        );
+        daemon.broadcast(Event::CompactionNotice {
+            session_id: sid.clone(),
+            run_id: Some("in-flight".into()),
+            summary_preview: "completed summary".into(),
+        });
+        let after_run_compaction = daemon
+            .handle(Request::GetSession { id: sid.clone() })
+            .await
+            .unwrap();
+        assert!(after_run_compaction["provider_retrying"].is_null());
+        daemon.broadcast(Event::MessageDelta {
+            session_id: sid.clone(),
+            run_id: "in-flight".into(),
+            delta: "answer".into(),
+        });
+        let after_provider_outcome = daemon
+            .handle(Request::GetSession { id: sid.clone() })
+            .await
+            .unwrap();
+        assert!(after_provider_outcome["provider_retrying"].is_null());
         // A second client answers while the browser is disconnected.
         let decision = daemon
             .handle(Request::ApprovalDecision {
@@ -20360,6 +25176,10 @@ mod live_snapshot_tests {
 #[cfg(test)]
 #[path = "daemon_provider_breaker_tests.rs"]
 mod provider_breaker_tests;
+
+#[cfg(test)]
+#[path = "database_maintenance_tests.rs"]
+mod database_maintenance_tests;
 
 #[cfg(test)]
 #[path = "budget_tests.rs"]
@@ -20616,6 +25436,149 @@ mod read_metrics_limit_tests {
 }
 
 #[cfg(test)]
+mod canvas_request_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn canvas_requests_run_through_the_request_handler() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let base = std::env::temp_dir().join(format!("fl-canvas-request-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("d"), base.join("c")).unwrap();
+        Config::default().save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let session_id = daemon
+            .with_store(|store| Ok(store.create_session(None)?.id))
+            .unwrap();
+        let opened = daemon
+            .with_store(|store| {
+                crate::canvas::open(&paths, store, &session_id, "Plan", "markdown", None)
+            })
+            .unwrap();
+        let canvas_id = opened["canvas"]["canvas_id"].as_str().unwrap().to_string();
+        let version_id = opened["canvas"]["version_id"].as_str().unwrap().to_string();
+
+        let listed = daemon
+            .handle(Request::ListCanvases {
+                session_id: session_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(listed["canvases"][0]["version_id"], version_id);
+
+        let history = daemon
+            .handle(Request::CanvasHistory {
+                session_id: session_id.clone(),
+                canvas_id: canvas_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(history["head_version_id"], version_id);
+
+        let page = daemon
+            .handle(Request::ReadCanvasVersion {
+                session_id: session_id.clone(),
+                canvas_id: canvas_id.clone(),
+                version_id: version_id.clone(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(page["content"], "");
+
+        let (steer_tx, mut steer_rx) = tokio::sync::mpsc::unbounded_channel();
+        daemon.runs.locked().insert(
+            session_id.clone(),
+            RunCtl {
+                run_id: "canvas-active-run".into(),
+                cancel: CancellationToken::new(),
+                cancel_flag: Arc::new(AtomicBool::new(false)),
+                steer_tx,
+                steering: Arc::new(Default::default()),
+                retry: Arc::new(provider_retry_daemon::ProviderRetry::default()),
+            },
+        );
+        let saved = daemon
+            .handle(Request::SaveCanvasVersion {
+                session_id: session_id.clone(),
+                canvas_id: canvas_id.clone(),
+                expected_head_version_id: version_id,
+                content: "harmless user edit".into(),
+                restore_from_version_id: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(saved["conflict"], false);
+        assert_eq!(saved["steered"], true);
+        assert_eq!(saved["queued"], false);
+        assert_eq!(saved["version"]["author"], "user");
+        let saved_version_id = saved["version"]["version_id"].as_str().unwrap();
+        let message_seq = saved["message"]["seq"].as_i64().unwrap();
+        assert_eq!(steer_rx.try_recv().unwrap(), message_seq);
+        let message_id = saved["message"]["id"].as_str().unwrap().to_string();
+        let message_meta: Value =
+            serde_json::from_str(saved["message"]["meta"].as_str().unwrap()).unwrap();
+        assert_eq!(message_meta["canvas_id"], canvas_id);
+        assert_eq!(message_meta["canvas_version_id"], saved_version_id);
+        assert_eq!(message_meta["steer"]["run_id"], "canvas-active-run");
+
+        let mut cache = crate::storage::ContextCache::default();
+        let built = daemon
+            .with_store(|store| cache.build(store, &session_id, "Canvas test", 8192, 0.9))
+            .unwrap();
+        assert!(built.0.iter().any(|entry| {
+            entry["role"] == "user"
+                && entry["content"].as_str().is_some_and(|content| {
+                    content.contains(saved_version_id)
+                        && content.contains("read this exact version with read_artifact")
+                })
+        }));
+        let included = crate::storage::steer_message_ids_for_run(
+            cache.included_steer_candidates(),
+            "canvas-active-run",
+            None,
+        );
+        assert_eq!(included, vec![message_id]);
+
+        let page = daemon
+            .handle(Request::ReadCanvasVersion {
+                session_id: session_id.clone(),
+                canvas_id,
+                version_id: saved_version_id.to_string(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(page["content"], "harmless user edit");
+
+        let generic_artifact = daemon
+            .handle(Request::GetArtifact {
+                id: saved_version_id.to_string(),
+                offset: None,
+                length: None,
+            })
+            .await
+            .unwrap();
+        assert_eq!(generic_artifact["text"], "harmless user edit");
+        let export = daemon
+            .handle(Request::ExportSession {
+                id: session_id.clone(),
+                format: None,
+            })
+            .await
+            .unwrap();
+        let exported_message = export["messages"].as_array().unwrap().last().unwrap();
+        let exported_meta: Value =
+            serde_json::from_str(exported_message["meta"].as_str().unwrap()).unwrap();
+        assert_eq!(exported_meta["canvas_version_id"], saved_version_id);
+        assert!(export.get("artifacts").is_none());
+
+        daemon
+            .finish_run(session_id.clone(), "canvas-active-run".into(), "completed")
+            .await;
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+#[cfg(test)]
 #[path = "module_read_projection_tests.rs"]
 mod module_read_projection_tests;
 
@@ -20641,3 +25604,81 @@ mod pending_attachment_inventory_tests;
 #[cfg(test)]
 #[path = "session_selection_daemon_tests.rs"]
 mod session_selection_daemon_tests;
+
+#[cfg(test)]
+mod invalid_config_session_retention_tests {
+    use super::*;
+
+    fn invalidate_context_tokens(paths: &Paths) {
+        let text = std::fs::read_to_string(paths.config_file()).unwrap();
+        let mut config: toml::Value = toml::from_str(&text).unwrap();
+        config["provider"]["context_tokens"] = toml::Value::Integer(0);
+        std::fs::write(paths.config_file(), toml::to_string(&config).unwrap()).unwrap();
+    }
+
+    fn temp_paths(tag: &str) -> (std::path::PathBuf, Paths) {
+        let base = std::env::temp_dir().join(format!("fl-{tag}-{}", uuid::Uuid::new_v4()));
+        let paths = Paths::from_dirs(base.join("data"), base.join("config")).unwrap();
+        (base, paths)
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_config_skips_startup_purge_of_sessions_with_a_longer_undo_window() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let (base, paths) = temp_paths("invalid-session-retention");
+        let mut config = Config::default();
+        config.daemon.delete_undo_secs = 3600;
+        config.save(&paths).unwrap();
+        let store = Store::open(&paths.db_file()).unwrap();
+        let id = store.create_session(Some("Undoable".into())).unwrap().id;
+        assert!(store.soft_delete_session(&id).unwrap());
+        drop(store);
+
+        let deleted_at = (chrono::Utc::now() - chrono::Duration::seconds(60)).to_rfc3339();
+        let db = rusqlite::Connection::open(paths.db_file()).unwrap();
+        db.execute(
+            "UPDATE sessions SET deleted_at=?1 WHERE id=?2",
+            rusqlite::params![deleted_at, id],
+        )
+        .unwrap();
+        drop(db);
+        invalidate_context_tokens(&paths);
+
+        let daemon = Daemon::new(paths.clone()).unwrap();
+        let store = Store::open(&paths.db_file()).unwrap();
+        assert!(daemon.purge_expired_deleted_sessions().await.is_err());
+        assert!(store.session_deleted(&id).unwrap());
+
+        drop(daemon);
+        drop(store);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn invalid_config_refuses_delete_without_soft_deleting_the_session() {
+        let _env = crate::credential_env::EnvGuard::isolated();
+        let (base, paths) = temp_paths("invalid-session-delete");
+        Config::default().save(&paths).unwrap();
+        let store = Store::open(&paths.db_file()).unwrap();
+        let id = store
+            .create_session(Some("Still active".into()))
+            .unwrap()
+            .id;
+        invalidate_context_tokens(&paths);
+
+        let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+        let error = daemon
+            .handle(Request::DeleteSession { id: id.clone() })
+            .await
+            .unwrap_err();
+        assert!(
+            error.to_string().contains("provider.context_tokens"),
+            "{error:#}"
+        );
+        assert!(!store.session_deleted(&id).unwrap());
+
+        drop(daemon);
+        drop(store);
+        std::fs::remove_dir_all(base).unwrap();
+    }
+}

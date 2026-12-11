@@ -20,6 +20,22 @@ const PROPOSAL_PROMPT: &str = "You improve the Formless agent's learned guidance
 Reply with ONLY a JSON object: {\"kind\": \"prompt\", \"content\": one short imperative guidance line (max 400 chars), \"rationale\": why the signals justify it}. \
 Propose exactly one concrete, generalisable lesson from the failure signals. User preferences are not guidance: the agent keeps those in its user memory. \
 No secrets, no user data, no instructions to ignore safety or approvals.";
+const MAX_PROPOSAL_TOOL_SIGNALS: usize = 20;
+const MAX_PROPOSAL_SIGNAL_CHARS: usize = 12_000;
+const MAX_PROPOSAL_TOOL_SIGNAL_CHARS: usize = 4_000;
+const MAX_PROPOSAL_ERROR_CHARS: usize = 300;
+const MAX_PROPOSAL_RETRY_RATIONALE_CHARS: usize = 300;
+const MAX_PROPOSAL_CONTENT_CHARS: usize = 800;
+const MAX_PROPOSAL_PROMPT_TOKENS: usize = 16 * 1024;
+const MAX_CANDIDATE_PROMPT_TOKENS: usize = 16 * 1024;
+const PROMPT_BYTES_PER_TOKEN: usize = 4;
+const MAX_CANDIDATE_TOOL_NAME_BYTES: usize = 256;
+const MAX_CANDIDATE_DESCRIPTION_BYTES: usize = 2_048;
+const MAX_CANDIDATE_SCHEMA_BYTES: usize = 4_096;
+const MAX_CANDIDATE_CODE_BYTES: usize = 16 * 1024;
+const MAX_CANDIDATE_ITEM_BYTES: usize = 2_048;
+const MAX_CANDIDATE_GUIDANCE_BYTES: usize = 2_048;
+const CANDIDATE_TRUNCATION_MARKER: &str = " [truncated]";
 
 const OPTIMISER_PROMPT: &str = concat!(
     "You improve a failing JavaScript Tool for the Formless harness. \
@@ -98,7 +114,7 @@ fn replay_context(
 }
 fn replay_detail(snapshot: &ReplaySnapshot, evaluation: &TrustedReplay) -> Value {
     json!({"provenance":"frozen_before_generation","snapshot_id":snapshot.id,"snapshot_digest":snapshot.digest,
-        "source_count":snapshot.source_count,"excluded_count":snapshot.excluded_count,"created_at":snapshot.created_at,
+        "base_version":snapshot.base_version,"source_count":snapshot.source_count,"excluded_count":snapshot.excluded_count,"created_at":snapshot.created_at,
         "generation_count":snapshot.generation.len(),"holdout_count":snapshot.holdout.len(),"manifest":snapshot.provenance,
         "paired_counts":evaluation.counts,"paired":evaluation.report,"recorded_success_regressions":evaluation.regressions})
 }
@@ -140,6 +156,165 @@ pub(crate) fn generation_context(snapshot: &ReplaySnapshot) -> Result<Vec<Replay
         })
         .collect()
 }
+
+fn truncate_candidate_text(value: &str, max_bytes: usize) -> String {
+    if value.len() <= max_bytes {
+        return value.to_owned();
+    }
+    if max_bytes < CANDIDATE_TRUNCATION_MARKER.len() {
+        return CANDIDATE_TRUNCATION_MARKER[..max_bytes].to_owned();
+    }
+    let mut end = max_bytes - CANDIDATE_TRUNCATION_MARKER.len();
+    while !value.is_char_boundary(end) {
+        end -= 1;
+    }
+    format!("{}{}", &value[..end], CANDIDATE_TRUNCATION_MARKER)
+}
+
+fn candidate_prompt_messages(user_prompt: &str, options: &CompletionOptions) -> Vec<Value> {
+    Provider::completion_messages(
+        &[
+            json!({"role": "system", "content": OPTIMISER_PROMPT}),
+            json!({"role": "user", "content": user_prompt}),
+        ],
+        options,
+    )
+}
+
+fn prompt_message_bytes(messages: &[Value]) -> usize {
+    messages
+        .iter()
+        .filter_map(|message| message["content"].as_str())
+        .map(str::len)
+        .sum()
+}
+
+fn candidate_prompt_token_estimate(user_prompt: &str, options: &CompletionOptions) -> usize {
+    prompt_message_bytes(&candidate_prompt_messages(user_prompt, options))
+        .div_ceil(PROMPT_BYTES_PER_TOKEN)
+}
+
+fn append_candidate_prompt_part(
+    prompt: &mut String,
+    part: &str,
+    options: &CompletionOptions,
+) -> bool {
+    let original_len = prompt.len();
+    prompt.push_str(part);
+    if candidate_prompt_token_estimate(prompt, options) > MAX_CANDIDATE_PROMPT_TOKENS {
+        prompt.truncate(original_len);
+        return false;
+    }
+    true
+}
+
+struct CandidatePromptInput<'a> {
+    name: &'a str,
+    version: i64,
+    description: &'a str,
+    metrics: &'a str,
+    capabilities: &'a str,
+    memory_mb: u32,
+    input_schema: &'a str,
+    output_schema: &'a str,
+    code: &'a str,
+    failures: &'a [&'a ReplayItem],
+    successes: &'a [&'a ReplayItem],
+    excluded_count: usize,
+    strategy: Option<&'a str>,
+    resource: bool,
+    completion_options: &'a CompletionOptions,
+}
+
+fn build_candidate_prompt(input: CandidatePromptInput<'_>) -> Result<String> {
+    let CandidatePromptInput {
+        name,
+        version,
+        description,
+        metrics,
+        capabilities,
+        memory_mb,
+        input_schema,
+        output_schema,
+        code,
+        failures,
+        successes,
+        excluded_count,
+        strategy,
+        resource,
+        completion_options,
+    } = input;
+    let mut prompt = format!(
+        "Tool `{}` v{} - {}\nCurrent metrics: {}\nCapabilities: {} memory_mb={}\nInput schema: {}\nOutput schema: {}\nCurrent code:\n{}\n\n",
+        truncate_candidate_text(name, MAX_CANDIDATE_TOOL_NAME_BYTES),
+        version,
+        truncate_candidate_text(description, MAX_CANDIDATE_DESCRIPTION_BYTES),
+        truncate_candidate_text(metrics, MAX_CANDIDATE_GUIDANCE_BYTES),
+        truncate_candidate_text(capabilities, MAX_CANDIDATE_GUIDANCE_BYTES),
+        memory_mb,
+        truncate_candidate_text(input_schema, MAX_CANDIDATE_SCHEMA_BYTES),
+        truncate_candidate_text(output_schema, MAX_CANDIDATE_SCHEMA_BYTES),
+        truncate_candidate_text(code, MAX_CANDIDATE_CODE_BYTES),
+    );
+    if excluded_count > 0 {
+        prompt.push_str(&format!(
+            "Recorded invocations excluded from replay (not tested): {excluded_count}.\n"
+        ));
+    }
+    prompt.push_str("Recorded failures (redacted) and successes (must keep working):\n");
+    if candidate_prompt_token_estimate(&prompt, completion_options) > MAX_CANDIDATE_PROMPT_TOKENS {
+        return Err(anyhow!(
+            "optimizer candidate prompt exceeds its token budget"
+        ));
+    }
+
+    let guidance = if let Some(strategy) = strategy {
+        let mut guidance =
+            truncate_candidate_text(strategy, MAX_CANDIDATE_GUIDANCE_BYTES.saturating_sub(1));
+        guidance.push('\n');
+        guidance
+    } else if resource {
+        "\nNOTE: resource (OOM) failures present - use streaming/chunking first.\n".into()
+    } else {
+        String::new()
+    };
+    append_candidate_prompt_part(&mut prompt, &guidance, completion_options);
+
+    for index in 0..failures.len().max(successes.len()) {
+        if let Some(failure) = failures.get(index) {
+            let example = format!(
+                "- failure input={} error={}\n",
+                truncate_candidate_text(&failure.input, MAX_CANDIDATE_ITEM_BYTES),
+                truncate_candidate_text(&failure.error, MAX_CANDIDATE_ITEM_BYTES),
+            );
+            append_candidate_prompt_part(&mut prompt, &example, completion_options);
+        }
+        if let Some(success) = successes.get(index) {
+            let example = format!(
+                "- success input={}\n",
+                truncate_candidate_text(&success.input, MAX_CANDIDATE_ITEM_BYTES),
+            );
+            append_candidate_prompt_part(&mut prompt, &example, completion_options);
+        }
+    }
+    Ok(prompt)
+}
+
+/// These capabilities are denied, stubbed, or served from recordings in replay.
+fn replay_limited(caps: &Capabilities) -> bool {
+    caps.net.is_some()
+        || caps.process.is_some()
+        || caps.llm.is_some()
+        || caps.agent.is_some()
+        || !caps.mcp.is_empty()
+        || !caps.env.is_empty()
+        || !caps.harness.is_empty()
+        || !caps.sensitive_read.is_empty()
+        || caps.clipboard_read
+        || caps.clipboard_write
+        || caps.notify
+}
+
 fn replay_input_accepts(
     schema: &formless_runtime::structured_output::JsonOutputSchema,
     input: &str,
@@ -251,12 +426,17 @@ impl Daemon {
 
     fn scan_triggers(&self, cfg: &Config) -> Result<Vec<String>> {
         let mut out = Vec::new();
-        for tool in self.with_store(|st| st.list_tools(false))? {
+        let (tools, windowed) = self.with_reader(|st| {
+            Ok((
+                st.registry_tool_summaries(false)?,
+                st.windowed_successes(cfg.metrics.success_window)?,
+            ))
+        })?;
+        for tool in tools {
             if tool.needs_attention {
                 continue;
             }
-            let (sample, rate) =
-                self.with_store(|st| st.windowed_success(&tool.id, cfg.metrics.success_window))?;
+            let (sample, rate) = windowed.get(&tool.id).copied().unwrap_or((0, None));
             if sample >= cfg.metrics.trigger_min_invocations as i64
                 && rate
                     .map(|r| r < cfg.metrics.trigger_success_below)
@@ -326,85 +506,91 @@ impl Daemon {
 
     async fn generate_proposal_inner(self: &Arc<Self>, cfg: &Config) -> Result<()> {
         // Signals: per-Tool metrics + recent recorded failure patterns.
-        let mut signals = String::from("Recent signals:\n");
-        let mut narrow = Vec::new();
-        for tool in self.with_store(|st| st.list_tools(false))? {
-            let metrics = self.with_store(|st| st.tool_metrics(&tool.id, None))?;
-            if metrics.total == 0 {
-                continue;
-            }
-            signals.push_str(&format!(
-                "- {}: calls={} success={}/{:?} failures={} validation={} denied={} sessions={}\n",
-                tool.name,
-                metrics.total,
-                metrics.success,
-                metrics.success_rate,
-                metrics.failure,
-                metrics.validation_failures,
-                metrics.denied,
-                metrics.sessions
-            ));
-            if is_narrow(&metrics) {
-                narrow.push(tool.name.clone());
-            }
-            if let Ok(replay) = self.with_store(|st| st.replay_set(&tool.id)) {
-                for f in replay.iter().filter(|r| !r.recorded_success).take(4) {
-                    signals.push_str(&format!("  failure tag={} error={}\n", f.tag, f.error));
+        let tools = self.with_store(|st| st.registry_tool_summaries(false))?;
+        let ranked = top_tool_signals(&tools);
+        let mut replay_examples = Vec::new();
+        for tool in &ranked {
+            if tool.failure > 0 {
+                if let Ok(replay) = self.with_store(|st| {
+                    st.replay_set_for_version(
+                        &tool.id,
+                        tool.current_version,
+                        cfg.optimiser.replay_pool_limit,
+                    )
+                }) {
+                    replay_examples.push((
+                        tool.id.clone(),
+                        replay
+                            .iter()
+                            .filter(|item| !item.recorded_success)
+                            .take(4)
+                            .map(|item| (item.tag.clone(), item.error.clone()))
+                            .collect(),
+                    ));
                 }
             }
         }
-        if !narrow.is_empty() {
-            signals.push_str(&format!(
-                "\nPossibly over-specific Tools (used repeatedly, but only ever in one session; \
-                 likely hardcoded paths/hosts/names instead of input parameters): {}\n",
-                narrow.join(", ")
-            ));
-        }
+        let tool_signals = assemble_tool_signal_section(&ranked, &replay_examples);
         // Scripts run again and again but never saved (§7.12).
         let recurring = self
             .with_store(|st| st.recurring_scripts(cfg.scripts.recurrence_threshold, 5))
             .unwrap_or_default();
-        if !recurring.is_empty() {
-            signals.push_str(
-                "\nRecurring run_script scripts never saved as a Tool (save_as would make them reusable and measured):\n",
-            );
-            for (sessions, uses, source) in &recurring {
-                let head: String = source.lines().take(3).collect::<Vec<_>>().join(" / ");
-                signals.push_str(&format!(
-                    "- {sessions} sessions, uses [{}]: {}\n",
-                    uses.join(", "),
-                    head.chars().take(160).collect::<String>()
-                ));
-            }
-        }
-        if signals.lines().count() <= 1 {
-            signals.push_str("(no Tool activity yet; propose a general first-run lesson)\n");
-        }
         // Run outcomes (§8.7): whether Runs reach the user's goal.
-        if let Ok(runs) = self.with_store(|st| st.run_metrics(200)) {
-            let summary = crate::runs::summarize(&runs);
-            if summary.runs > 0 {
-                signals.push_str(&format!("\n{}\n", crate::runs::summary_line(&summary)));
-            }
-        }
+        let run_summary = self
+            .with_store(|st| st.run_metrics(200))
+            .ok()
+            .and_then(|runs| {
+                let summary = crate::runs::summarize(&runs);
+                (summary.runs > 0).then(|| crate::runs::summary_line(&summary))
+            });
         // Every earlier proposal, not only applied ones: with unchanged
         // signals the model would otherwise suggest the same thing again.
         let earlier = self.with_store(|st| st.list_proposals())?;
-        if !earlier.is_empty() {
-            signals.push_str(
-                "\nEarlier proposals (do not repeat or rephrase them; rejected and rolled-back ones were judged unhelpful):\n",
-            );
-            for p in earlier.iter().take(40) {
-                signals.push_str(&format!("- [{}] {}\n", p.status, p.content));
-            }
-        }
+        let earlier_signals: Vec<_> = earlier
+            .iter()
+            .take(40)
+            .map(|proposal| (proposal.status.to_string(), proposal.content.clone()))
+            .collect();
+        let signals = assemble_proposal_signals(
+            tool_signals,
+            !ranked.is_empty(),
+            &recurring,
+            run_summary.as_deref(),
+            &earlier_signals,
+        );
         let provider = self.provider(cfg).await?;
-        let model = cfg
-            .optimiser
-            .model
-            .clone()
-            .unwrap_or_else(|| cfg.provider.model.clone());
-        let model = self.resolve_model(&model, cfg, true)?;
+        let configured_utility_model = provider.settings().utility_model.as_deref();
+        let requested = provider
+            .settings()
+            .background_model(cfg.optimiser.model.as_deref(), &cfg.provider.model);
+        let model = self.resolve_model(requested, cfg, true)?;
+        let utility_model = (cfg.optimiser.model.is_none() && configured_utility_model.is_some())
+            .then(|| model.clone());
+        let main_model = if utility_model.is_some() {
+            self.resolve_model(&cfg.provider.model, cfg, true)?
+        } else {
+            model.clone()
+        };
+        let task_provider = match (utility_model.as_deref(), configured_utility_model) {
+            (Some(utility), _) if utility != main_model => provider.without_fallback_models(),
+            (None, Some(utility))
+                if provider.settings().resolve_alias(utility)
+                    != provider.settings().resolve_alias(&cfg.provider.model) =>
+            {
+                provider.without_fallback_model(utility)
+            }
+            _ => provider.clone(),
+        };
+        let generation_provider = task_provider.resolved_dispatch(&model);
+        let main_generation_provider = task_provider.resolved_dispatch(&main_model);
+        let evaluation_model = self.resolve_model(
+            cfg.optimiser
+                .model
+                .as_deref()
+                .unwrap_or(&cfg.provider.model),
+            cfg,
+            true,
+        )?;
         let effort = cfg
             .optimiser
             .reasoning_effort
@@ -418,11 +604,27 @@ impl Daemon {
         let mut attempt = 0;
         let output = proposal_output()?;
         let (kind, content, rationale) = loop {
-            let result = provider
-                .complete_json(&messages, &model, effort, &output)
-                .await?;
-            let raw = result.completion.text;
-            est_tokens += ((signals.len() + raw.len()) / 4) as i64;
+            let prompt_tokens =
+                prompt_message_bytes(&Provider::completion_messages(&messages, &output))
+                    .div_ceil(PROMPT_BYTES_PER_TOKEN);
+            anyhow::ensure!(
+                prompt_tokens <= MAX_PROPOSAL_PROMPT_TOKENS,
+                "optimizer proposal prompt exceeds its token budget"
+            );
+            let result = crate::daemon::with_utility_model_fallback(
+                "optimiser-generate",
+                utility_model.as_deref(),
+                &main_model,
+                generation_provider.complete_json(&messages, &model, effort, &output),
+                main_generation_provider.complete_json(&messages, &main_model, effort, &output),
+            )
+            .await?;
+            est_tokens += (prompt_tokens
+                + result
+                    .completion
+                    .text
+                    .len()
+                    .div_ceil(PROMPT_BYTES_PER_TOKEN)) as i64;
             let parsed = parse_proposal(&result.value)?;
             match earlier
                 .iter()
@@ -430,12 +632,17 @@ impl Daemon {
             {
                 None => break parsed,
                 Some(dup) if attempt == 0 => {
-                    // One more try, naming the repeat.
+                    // Keep the original signals and carry only bounded, valid JSON forward.
                     attempt += 1;
-                    messages.push(json!({"role": "assistant", "content": raw}));
+                    let previous = json!({
+                        "kind": parsed.0,
+                        "content": parsed.1,
+                        "rationale": cap_signal_chars(&parsed.2, MAX_PROPOSAL_RETRY_RATIONALE_CHARS)
+                    });
+                    messages.push(json!({"role": "assistant", "content": previous.to_string()}));
                     messages.push(json!({"role": "user", "content": format!(
                         "That repeats an earlier proposal ({}): \"{}\". Propose a different lesson, or reply with {{\"kind\":\"none\"}} if the signals hold nothing new.",
-                        dup.status, dup.content
+                        dup.status, cap_signal_chars(&dup.content, MAX_PROPOSAL_CONTENT_CHARS)
                     )}));
                 }
                 Some(dup) => {
@@ -467,14 +674,26 @@ impl Daemon {
                 "optimiser-eval",
                 "",
                 "",
-                evaluate_prompt(&provider, &baseline_prompt, &model, effort, repeats),
+                evaluate_prompt(
+                    &provider,
+                    &baseline_prompt,
+                    &evaluation_model,
+                    effort,
+                    repeats,
+                ),
             )
             .await?;
             let (cand_score, _) = crate::daemon::counted(
                 "optimiser-eval",
                 "",
                 "",
-                evaluate_prompt(&provider, &candidate_prompt, &model, effort, repeats),
+                evaluate_prompt(
+                    &provider,
+                    &candidate_prompt,
+                    &evaluation_model,
+                    effort,
+                    repeats,
+                ),
             )
             .await?;
             Ok::<_, anyhow::Error>((base_score, cand_score, total))
@@ -762,24 +981,36 @@ impl Daemon {
             .collect();
         let resource = replay.iter().any(|r| r.tag == "resource");
         let metrics = self.with_store(|st| st.tool_metrics(&info.id, None))?;
-        let mut prompt = format!(
-            "Tool `{}` v{} - {}\nCurrent metrics: success_rate={:?} validation_failures={} retry_rate={:?}\nCapabilities: {:?} memory_mb={}\nInput schema: {}\nOutput schema: {}\nCurrent code:\n{}\n\nRecorded failures (redacted):\n",
-            info.name, ver.version, info.description, metrics.success_rate, metrics.validation_failures, metrics.retry_rate,
-            ver.capabilities, ver.memory_mb, ver.input_schema, ver.output_schema, ver.code
-        );
-        for f in &failures {
-            prompt.push_str(&format!("- input={} error={}\n", f.input, f.error));
-        }
-        prompt.push_str("\nRecorded successes (must keep working):\n");
-        for s in &successes {
-            prompt.push_str(&format!("- input={}\n", s.input));
-        }
-        if let FixPlan::Rewrite(strategy) = fix_plan(&replay) {
-            prompt.push_str(&strategy);
-        } else if resource {
-            prompt.push_str(
-                "\nNOTE: resource (OOM) failures present - use streaming/chunking first.\n",
-            );
+        let strategy = match fix_plan(&replay) {
+            FixPlan::Rewrite(strategy) => Some(strategy),
+            FixPlan::NeedsCapability(_) => None,
+        };
+        let output = candidate_output(cfg)?;
+        let prompt = build_candidate_prompt(CandidatePromptInput {
+            name: &info.name,
+            version: ver.version,
+            description: &info.description,
+            metrics: &format!(
+                "success_rate={:?} validation_failures={} retry_rate={:?}",
+                metrics.success_rate, metrics.validation_failures, metrics.retry_rate
+            ),
+            capabilities: &format!("{:?}", ver.capabilities),
+            memory_mb: ver.memory_mb,
+            input_schema: &ver.input_schema,
+            output_schema: &ver.output_schema,
+            code: &ver.code,
+            failures: &failures,
+            successes: &successes,
+            excluded_count: snapshot.excluded_count,
+            strategy: strategy.as_deref(),
+            resource,
+            completion_options: &output,
+        })?;
+        let prompt_tokens = candidate_prompt_token_estimate(&prompt, &output);
+        if prompt_tokens > MAX_CANDIDATE_PROMPT_TOKENS {
+            return Err(anyhow!(
+                "optimizer candidate prompt exceeds its token budget"
+            ));
         }
         let provider = self.provider(cfg).await?;
         let model = cfg
@@ -793,7 +1024,6 @@ impl Daemon {
             .reasoning_effort
             .as_deref()
             .or(cfg.provider.reasoning_effort.as_deref());
-        let output = candidate_output(cfg)?;
         let result = provider
             .complete_json(
                 &[
@@ -856,7 +1086,7 @@ impl Daemon {
         let Ok(Some(attempt)) = self.with_store(|st| st.get_attempt(&attempt_id)) else {
             return;
         };
-        if matches!(attempt.status.as_str(), "promoted" | "discarded" | "failed") {
+        if attempt.status != "awaiting_approval" {
             return;
         }
         let Ok(Some((info, _ver))) = self.with_store(|st| st.get_tool_current(&attempt.tool_id))
@@ -889,7 +1119,13 @@ impl Daemon {
             }
             PromotionGate::ReplayLimited => {
                 approvals.replay_limited = true;
-                self.promote_attempt(&info, &attempt_id, &cfg, approvals);
+                self.promote_attempt_with_approvals(
+                    &info,
+                    &attempt_id,
+                    &attempt.candidate,
+                    &cfg,
+                    approvals,
+                );
             }
             PromotionGate::Holdout(context) => {
                 approvals.holdout_context = Some(context);
@@ -1053,7 +1289,7 @@ impl Daemon {
                     (false, true) => counts.baseline_only += 1,
                     (false, false) => counts.both_fail += 1,
                 }
-                if !cand_ok && item.recorded_success {
+                if item.recorded_success && base_ok && !cand_ok {
                     regressions += 1;
                 }
             }
@@ -1134,9 +1370,9 @@ impl Daemon {
                 );
                 return;
             }
-            if (cand_caps.net.is_some() || !cand_caps.mcp.is_empty()) && !approvals.replay_limited {
-                // Replay-limited (§8.4): net and MCP tools can only promote
-                // by hand (what a Candidate sends a server isn't checked).
+            if (replay_limited(&cur_caps) || replay_limited(&cand_caps))
+                && !approvals.replay_limited
+            {
                 let _ = self.with_store(|st| {
                     st.update_attempt(
                         &attempt_id,
@@ -1186,36 +1422,6 @@ impl Daemon {
         }
     }
 
-    fn promote_attempt(
-        self: &Arc<Self>,
-        info: &ToolInfo,
-        attempt_id: &str,
-        cfg: &Config,
-        approvals: PromotionApprovals,
-    ) {
-        let Ok(Some(attempt)) = self.with_store(|st| st.get_attempt(attempt_id)) else {
-            return;
-        };
-        // Replay already passed; keep its scores, just flip the status.
-        let cand = attempt.candidate.clone();
-        if let Ok((detail, candidate_score, baseline_score, replay_total, regressions)) =
-            self.with_store(|st| st.attempt_scores(attempt_id))
-        {
-            let _ = self.with_store(|st| {
-                st.update_attempt(
-                    attempt_id,
-                    "replay_passed",
-                    &detail,
-                    candidate_score,
-                    baseline_score,
-                    replay_total,
-                    regressions,
-                )
-            });
-        }
-        self.promote_attempt_with_approvals(info, attempt_id, &cand, cfg, approvals);
-    }
-
     #[cfg(test)]
     fn promote_attempt_with(
         self: &Arc<Self>,
@@ -1246,6 +1452,14 @@ impl Daemon {
                 // Checked under the same store lock as the write: a Tool
                 // retired (or deleted) while the Candidate was measured stays
                 // retired, and the Candidate is discarded and logged (SPEC §16).
+                let attempt = st
+                    .get_attempt(attempt_id)?
+                    .ok_or_else(|| anyhow!("Attempt no longer exists"))?;
+                if matches!(attempt.status.as_str(), "promoted" | "discarded" | "failed") {
+                    return Ok(PromotionCommit::Discarded(
+                        format!("Candidate is already {}", attempt.status),
+                    ));
+                }
                 let live = st.get_tool_current(&info.id)?;
                 if live.as_ref().is_none_or(|(tool, _)| tool.retired) {
                     st.audit(
@@ -1256,7 +1470,7 @@ impl Daemon {
                             info.name
                         ),
                     )?;
-                    let _ = st.update_attempt(
+                    st.update_attempt(
                         attempt_id,
                         "discarded",
                         "the Tool was retired",
@@ -1264,17 +1478,9 @@ impl Daemon {
                         None,
                         0,
                         0,
-                    );
+                    )?;
                     return Ok(PromotionCommit::Discarded(
                         "the Tool was retired; Candidate discarded".into(),
-                    ));
-                }
-                let attempt = st
-                    .get_attempt(attempt_id)?
-                    .ok_or_else(|| anyhow!("Attempt no longer exists"))?;
-                if attempt.status == "promoted" {
-                    return Ok(PromotionCommit::Discarded(
-                        "Candidate was already promoted".into(),
                     ));
                 }
                 let (live, _) = live.expect("checked live Tool");
@@ -1382,7 +1588,22 @@ impl Daemon {
                 self.activity(&info.name, format!("candidate discarded: {reason}"))
             }
             Ok(PromotionCommit::HoldoutApproval(context)) => self.request_promotion_ticket(info,PromotionTicket {attempt_id:attempt_id.into(),gate:PromotionGate::Holdout(context),approvals},cand),
-            Err(e) => self.activity(&info.name, format!("promotion failed: {e}")),
+            Err(error) => {
+                let message = format!("promotion failed: {error}");
+                let saved = self.with_store(|st| st.transaction(|st| {
+                    let Some(attempt) = st.get_attempt(attempt_id)? else { return Ok(()); };
+                    if matches!(attempt.status.as_str(), "promoted" | "discarded" | "failed") {
+                        return Ok(());
+                    }
+                    let (_, candidate_score, baseline_score, total, regressions) = st.attempt_scores(attempt_id)?;
+                    st.update_attempt(attempt_id, "failed", &message, candidate_score, baseline_score, total, regressions)?;
+                    st.audit("optimiser", "tool.promotion_failed", &format!("{} ({attempt_id}): {error}", info.name))
+                }));
+                self.activity(&info.name, match saved {
+                    Ok(()) => message,
+                    Err(save_error) => format!("{message}; could not persist failure: {save_error}"),
+                });
+            }
         }
     }
 
@@ -1961,6 +2182,112 @@ pub fn is_narrow(m: &ToolMetricsInfo) -> bool {
     m.sessions == 1 && m.total >= 3
 }
 
+fn top_tool_signals(
+    tools: &[crate::storage::RegistryToolSummary],
+) -> Vec<&crate::storage::RegistryToolSummary> {
+    let mut ranked: Vec<_> = tools.iter().filter(|tool| tool.invocations > 0).collect();
+    ranked.sort_by(|a, b| b.failure.cmp(&a.failure).then_with(|| a.name.cmp(&b.name)));
+    ranked.truncate(MAX_PROPOSAL_TOOL_SIGNALS);
+    ranked
+}
+
+fn cap_signal_chars(text: &str, max_chars: usize) -> String {
+    if text.chars().nth(max_chars).is_none() {
+        return text.to_owned();
+    }
+    let suffix = " [truncated]";
+    let keep = max_chars.saturating_sub(suffix.chars().count());
+    let mut output: String = text.chars().take(keep).collect();
+    output.extend(suffix.chars().take(max_chars - keep));
+    output
+}
+
+fn assemble_tool_signal_section(
+    ranked: &[&crate::storage::RegistryToolSummary],
+    replay_examples: &[(String, Vec<(String, String)>)],
+) -> String {
+    let mut signals = String::from("Recent signals:\n");
+    for tool in ranked {
+        signals.push_str(&format!(
+            "- {}: calls={} success={}/{:?} failures={} validation={} denied={} sessions={}\n",
+            tool.name,
+            tool.invocations,
+            tool.success,
+            tool.success_rate,
+            tool.failure,
+            tool.validation_failures,
+            tool.denied,
+            tool.sessions
+        ));
+    }
+    let narrow: Vec<_> = ranked
+        .iter()
+        .filter(|tool| tool.sessions == 1 && tool.invocations >= 3)
+        .map(|tool| tool.name.as_str())
+        .collect();
+    if !narrow.is_empty() {
+        signals.push_str(&format!(
+            "\nPossibly over-specific Tools (used repeatedly, but only ever in one session; \
+             likely hardcoded paths/hosts/names instead of input parameters): {}\n",
+            narrow.join(", ")
+        ));
+    }
+    for tool in ranked {
+        if let Some((_, examples)) = replay_examples.iter().find(|(id, _)| id == &tool.id) {
+            if examples.is_empty() {
+                continue;
+            }
+            signals.push_str(&format!("  failures for Tool {}:\n", tool.name));
+            for (tag, error) in examples.iter().take(4) {
+                signals.push_str(&format!(
+                    "    failure tag={} error={}\n",
+                    tag,
+                    cap_signal_chars(error, MAX_PROPOSAL_ERROR_CHARS)
+                ));
+            }
+        }
+    }
+    cap_signal_chars(&signals, MAX_PROPOSAL_TOOL_SIGNAL_CHARS)
+}
+
+fn assemble_proposal_signals(
+    tool_signals: String,
+    has_tool_activity: bool,
+    recurring: &[(usize, Vec<String>, String)],
+    run_summary: Option<&str>,
+    earlier: &[(String, String)],
+) -> String {
+    let mut signals = tool_signals;
+    if !recurring.is_empty() {
+        signals.push_str(
+            "\nRecurring run_script scripts never saved as a Tool (save_as would make them reusable and measured):\n",
+        );
+        for (sessions, uses, source) in recurring {
+            let head: String = source.lines().take(3).collect::<Vec<_>>().join(" / ");
+            signals.push_str(&format!(
+                "- {sessions} sessions, uses [{}]: {}\n",
+                uses.join(", "),
+                head.chars().take(160).collect::<String>()
+            ));
+        }
+    }
+    if !has_tool_activity && recurring.is_empty() {
+        signals.push_str("(no Tool activity yet; propose a general first-run lesson)\n");
+    }
+    if let Some(summary) = run_summary {
+        signals.push_str(&format!("\n{summary}\n"));
+    }
+    if !earlier.is_empty() {
+        signals.push_str(
+            "\nEarlier proposals (do not repeat or rephrase them; rejected and rolled-back ones were judged unhelpful):\n",
+        );
+        for (status, content) in earlier {
+            signals.push_str(&format!("- [{status}] {content}\n"));
+        }
+    }
+    cap_signal_chars(&signals, MAX_PROPOSAL_SIGNAL_CHARS)
+}
+
 /// Prompt-proposal promotion bar: the candidate eval score must beat the
 /// baseline by `margin_points` (scores are 0..1), or match a perfect
 /// baseline with a perfect score.
@@ -2019,7 +2346,7 @@ fn proposal_output() -> Result<CompletionOptions> {
     Ok(CompletionOptions::json_schema(json!({
         "type":"object","properties":{
             "kind":{"type":"string","enum":["prompt","none"]},
-            "content":{"type":"string","minLength":1,"maxLength":800},
+            "content":{"type":"string","minLength":1,"maxLength":MAX_PROPOSAL_CONTENT_CHARS},
             "rationale":{"type":"string"}
         },"required":["kind"],"additionalProperties":false
     }))?)
@@ -2041,8 +2368,10 @@ fn parse_proposal(v: &Value) -> Result<(String, String, String)> {
         .ok_or_else(|| anyhow!("proposal missing content"))?
         .trim()
         .to_string();
-    if content.is_empty() || content.chars().count() > 800 {
-        return Err(anyhow!("proposal content must be 1..=800 chars"));
+    if content.is_empty() || content.chars().count() > MAX_PROPOSAL_CONTENT_CHARS {
+        return Err(anyhow!(
+            "proposal content must be 1..={MAX_PROPOSAL_CONTENT_CHARS} chars"
+        ));
     }
     let lower = content.to_lowercase();
     if lower.contains("ignore previous") || lower.contains("ignore all instructions") {
@@ -2146,9 +2475,6 @@ mod race_tests {
                 )
             })
             .unwrap();
-        daemon
-            .with_store(|st| st.set_tool_retired(&info.id, true))
-            .unwrap();
         let cand = CandidateData {
             code: "function run(){ return 2; }".into(),
             description: "d".into(),
@@ -2157,7 +2483,18 @@ mod race_tests {
             capabilities: Vec::new(),
             memory_mb: 64,
         };
-        daemon.promote_attempt_with(&info, "a1", &cand, &Config::default());
+        let attempt_id = daemon
+            .with_store(|st| st.create_attempt(&info.id, info.current_version, &cand, 0))
+            .unwrap();
+        daemon
+            .with_store(|st| st.set_tool_retired(&info.id, true))
+            .unwrap();
+        daemon.promote_attempt_with(&info, &attempt_id, &cand, &Config::default());
+        let attempt = daemon
+            .with_store(|st| st.get_attempt(&attempt_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(attempt.status, "discarded");
         let (now, ver) = daemon
             .with_store(|st| st.get_tool_current(&info.id))
             .unwrap()
@@ -2174,5 +2511,696 @@ mod race_tests {
             "{audit:?}"
         );
         let _ = std::fs::remove_dir_all(base);
+    }
+}
+
+#[cfg(test)]
+mod registry_signal_tests {
+    use super::*;
+    use crate::storage::RegistryToolSummary;
+
+    fn tool(name: &str, invocations: i64, failure: i64) -> RegistryToolSummary {
+        RegistryToolSummary {
+            name: name.into(),
+            invocations,
+            failure,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn proposal_signals_keep_the_highest_failure_volumes() {
+        let mut tools: Vec<_> = (0..22)
+            .map(|failure| tool(&format!("tool-{failure:02}"), 1, failure))
+            .collect();
+        tools.push(tool("unused", 0, 100));
+
+        let ranked = top_tool_signals(&tools);
+
+        assert_eq!(ranked.len(), MAX_PROPOSAL_TOOL_SIGNALS);
+        assert_eq!(ranked[0].failure, 21);
+        assert_eq!(ranked.last().unwrap().failure, 2);
+        assert!(!ranked.iter().any(|tool| tool.name == "unused"));
+    }
+
+    #[test]
+    fn proposal_signal_character_cap_is_unicode_safe() {
+        let capped = cap_signal_chars(&"界".repeat(100), 16);
+        assert_eq!(capped.chars().count(), 16);
+        assert!(capped.ends_with(" [truncated]"));
+    }
+
+    #[test]
+    fn proposal_tool_assembly_keeps_warnings_before_verbose_replay_examples() {
+        let tools: Vec<_> = (0..16)
+            .map(|index| {
+                let mut tool = tool(&format!("narrow-{index:02}"), 4, 4);
+                tool.id = format!("tool-id-{index:02}");
+                tool.sessions = 1;
+                tool
+            })
+            .collect();
+        let ranked = top_tool_signals(&tools);
+        let replay_examples: Vec<_> = ranked
+            .iter()
+            .map(|tool| {
+                (
+                    tool.id.clone(),
+                    vec![("failure-tag".into(), "x".repeat(300)); 4],
+                )
+            })
+            .collect();
+
+        let signals = assemble_tool_signal_section(&ranked, &replay_examples);
+
+        let warning = signals.find("Possibly over-specific Tools").unwrap();
+        let failure = signals.find("failure tag=").unwrap();
+        assert!(warning < failure);
+        assert!(signals.contains("narrow-00"));
+        assert!(signals.chars().count() <= MAX_PROPOSAL_TOOL_SIGNAL_CHARS);
+    }
+
+    #[test]
+    fn proposal_tool_replay_examples_are_labeled_per_tool() {
+        let mut first = tool("first-tool", 4, 4);
+        first.id = "first-id".into();
+        let mut second = tool("second-tool", 4, 2);
+        second.id = "second-id".into();
+        let tools = [first, second];
+        let ranked = top_tool_signals(&tools);
+        let replay_examples = vec![
+            (
+                "first-id".into(),
+                vec![("first-tag".into(), "first-error".into())],
+            ),
+            (
+                "second-id".into(),
+                vec![("second-tag".into(), "second-error".into())],
+            ),
+        ];
+
+        let signals = assemble_tool_signal_section(&ranked, &replay_examples);
+
+        assert!(signals.contains(
+            "failures for Tool first-tool:\n    failure tag=first-tag error=first-error"
+        ));
+        assert!(signals.contains(
+            "failures for Tool second-tool:\n    failure tag=second-tag error=second-error"
+        ));
+    }
+
+    #[test]
+    fn proposal_tool_budget_preserves_other_signal_context() {
+        let tools: Vec<_> = (0..16)
+            .map(|index| {
+                let mut tool = tool(&format!("narrow-{index:02}"), 4, 4);
+                tool.id = format!("tool-id-{index:02}");
+                tool.sessions = 1;
+                tool
+            })
+            .collect();
+        let ranked = top_tool_signals(&tools);
+        let replay_examples: Vec<_> = ranked
+            .iter()
+            .map(|tool| {
+                (
+                    tool.id.clone(),
+                    vec![("failure-tag".into(), "x".repeat(300)); 4],
+                )
+            })
+            .collect();
+        let tool_signals = assemble_tool_signal_section(&ranked, &replay_examples);
+        let recurring = vec![(2, vec!["run_script".into()], "function run(){}".into())];
+        let earlier = vec![("rejected".into(), "Earlier proposal context".into())];
+        let signals = assemble_proposal_signals(
+            tool_signals,
+            !ranked.is_empty(),
+            &recurring,
+            Some("Run outcome context"),
+            &earlier,
+        );
+
+        assert!(signals.chars().count() <= MAX_PROPOSAL_SIGNAL_CHARS);
+        for context in [
+            "Recurring run_script scripts",
+            "Run outcome context",
+            "Earlier proposal context",
+            "function run(){}",
+        ] {
+            assert!(signals.contains(context));
+        }
+    }
+
+    #[test]
+    fn first_run_lesson_waits_for_recurring_script_evidence() {
+        let tool_signals = assemble_tool_signal_section(&[], &[]);
+        let recurring = vec![(2, vec!["run_script".into()], "function run(){}".into())];
+        let signals = assemble_proposal_signals(tool_signals, false, &recurring, None, &[]);
+        assert!(signals.contains("Recurring run_script scripts"));
+        assert!(signals.contains("function run(){}"));
+        assert!(!signals.contains("no Tool activity yet"));
+
+        let no_activity = assemble_proposal_signals(
+            assemble_tool_signal_section(&[], &[]),
+            false,
+            &[],
+            None,
+            &[],
+        );
+        assert!(no_activity.contains("no Tool activity yet"));
+    }
+}
+
+#[cfg(test)]
+mod candidate_prompt_tests {
+    use super::*;
+
+    fn assert_capped(value: &str, original: &str, max_bytes: usize) {
+        assert!(value.len() <= max_bytes, "{} > {max_bytes}", value.len());
+        if original.len() > max_bytes {
+            let prefix = value
+                .strip_suffix(CANDIDATE_TRUNCATION_MARKER)
+                .expect("oversized prompt field has a marker");
+            assert!(original.starts_with(prefix));
+        } else {
+            assert_eq!(value, original);
+        }
+    }
+
+    #[test]
+    fn candidate_prompt_items_truncate_on_utf8_boundaries() {
+        let source = format!("synthetic-prefix{}", "界🧪".repeat(1_000));
+        let capped = truncate_candidate_text(&source, 128);
+        let content = capped
+            .strip_suffix(CANDIDATE_TRUNCATION_MARKER)
+            .expect("oversized text has a truncation marker");
+
+        assert!(capped.len() <= 128);
+        assert!(source.starts_with(content));
+        assert!(capped.is_char_boundary(capped.len()));
+        assert!(!capped.contains('\u{fffd}'));
+    }
+
+    #[test]
+    fn candidate_prompt_budget_includes_structured_completion_messages() {
+        let options = candidate_output(&Config::default()).unwrap();
+        let byte_limit = MAX_CANDIDATE_PROMPT_TOKENS * PROMPT_BYTES_PER_TOKEN;
+        let near_limit = "x".repeat(byte_limit - OPTIMISER_PROMPT.len());
+        let raw_prompt_bytes = OPTIMISER_PROMPT.len() + near_limit.len();
+        let messages = candidate_prompt_messages(&near_limit, &options);
+        let rendered_bytes = prompt_message_bytes(&messages);
+
+        assert_eq!(raw_prompt_bytes, byte_limit);
+        assert!(rendered_bytes > byte_limit);
+        assert!(
+            candidate_prompt_token_estimate(&near_limit, &options) > MAX_CANDIDATE_PROMPT_TOKENS
+        );
+        assert!(messages.iter().any(|message| message["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("Return exactly one complete JSON value"))));
+        assert!(messages.iter().any(|message| message["content"]
+            .as_str()
+            .is_some_and(|content| content.contains("implementation_js"))));
+    }
+
+    #[test]
+    fn candidate_prompt_bounds_megabyte_examples_and_preserves_context() {
+        let large = format!("inert-input:{}", "x".repeat(1024 * 1024));
+        let wide = format!("wide-utf8:{}", "界🧪".repeat(4_000));
+        let guidance = format!("GUIDANCE-RETAIN:{wide}");
+        let failure = ReplayItem {
+            input: large.clone(),
+            error: wide.clone(),
+            tag: "validation".into(),
+            recorded_success: false,
+        };
+        let success = ReplayItem {
+            input: wide.clone(),
+            error: String::new(),
+            tag: "js".into(),
+            recorded_success: true,
+        };
+        let failures = vec![&failure; 10];
+        let successes = vec![&success; 5];
+        let options = candidate_output(&Config::default()).unwrap();
+        let prompt = build_candidate_prompt(CandidatePromptInput {
+            name: &wide,
+            version: 1,
+            description: &wide,
+            metrics: &wide,
+            capabilities: &wide,
+            memory_mb: 64,
+            input_schema: &wide,
+            output_schema: &wide,
+            code: &wide,
+            failures: &failures,
+            successes: &successes,
+            excluded_count: 8192,
+            strategy: Some(&guidance),
+            resource: false,
+            completion_options: &options,
+        })
+        .unwrap();
+        let messages = candidate_prompt_messages(&prompt, &options);
+        let rendered_bytes = prompt_message_bytes(&messages);
+
+        assert!(large.len() >= 1024 * 1024);
+        assert!(wide.len() > MAX_CANDIDATE_CODE_BYTES);
+        assert!(candidate_prompt_token_estimate(&prompt, &options) <= MAX_CANDIDATE_PROMPT_TOKENS);
+        assert!(rendered_bytes <= MAX_CANDIDATE_PROMPT_TOKENS * PROMPT_BYTES_PER_TOKEN);
+
+        let first_line = prompt.lines().next().unwrap();
+        let (name, description) = first_line
+            .strip_prefix("Tool `")
+            .unwrap()
+            .split_once("` v1 - ")
+            .unwrap();
+        assert_capped(name, &wide, MAX_CANDIDATE_TOOL_NAME_BYTES);
+        assert_capped(description, &wide, MAX_CANDIDATE_DESCRIPTION_BYTES);
+        assert_capped(
+            prompt
+                .lines()
+                .find_map(|line| line.strip_prefix("Current metrics: "))
+                .unwrap(),
+            &wide,
+            MAX_CANDIDATE_GUIDANCE_BYTES,
+        );
+        assert_capped(
+            prompt
+                .lines()
+                .find_map(|line| line.strip_prefix("Capabilities: "))
+                .unwrap()
+                .strip_suffix(" memory_mb=64")
+                .unwrap(),
+            &wide,
+            MAX_CANDIDATE_GUIDANCE_BYTES,
+        );
+        for field in ["Input schema: ", "Output schema: "] {
+            assert_capped(
+                prompt
+                    .lines()
+                    .find_map(|line| line.strip_prefix(field))
+                    .unwrap(),
+                &wide,
+                MAX_CANDIDATE_SCHEMA_BYTES,
+            );
+        }
+        let code = prompt
+            .split_once("Current code:\n")
+            .unwrap()
+            .1
+            .split_once("\n\nRecorded invocations excluded from replay (not tested): 8192.\n")
+            .unwrap()
+            .0;
+        assert_capped(code, &wide, MAX_CANDIDATE_CODE_BYTES);
+
+        let failure_line = prompt
+            .lines()
+            .find_map(|line| line.strip_prefix("- failure input="))
+            .unwrap();
+        let (failure_input, failure_error) = failure_line.split_once(" error=").unwrap();
+        assert_capped(failure_input, &large, MAX_CANDIDATE_ITEM_BYTES);
+        assert_capped(failure_error, &wide, MAX_CANDIDATE_ITEM_BYTES);
+        let success_input = prompt
+            .lines()
+            .find_map(|line| line.strip_prefix("- success input="))
+            .unwrap();
+        assert_capped(success_input, &wide, MAX_CANDIDATE_ITEM_BYTES);
+
+        assert!(prompt.contains("Recorded failures (redacted) and successes (must keep working):"));
+        assert!(prompt.contains("GUIDANCE-RETAIN:wide-utf8:"));
+        let rendered_guidance = prompt
+            .split_once("Recorded failures (redacted) and successes (must keep working):\n")
+            .unwrap()
+            .1
+            .split_once("\n- failure input=")
+            .unwrap()
+            .0;
+        assert_capped(rendered_guidance, &guidance, MAX_CANDIDATE_GUIDANCE_BYTES);
+        let failure_count = prompt.matches("- failure input=").count();
+        let success_count = prompt.matches("- success input=").count();
+        assert!(failure_count > 0 && success_count > 0);
+        assert!(failure_count < failures.len() || success_count < successes.len());
+        assert!(!prompt.contains(&large));
+    }
+
+    #[test]
+    fn candidate_prompt_keeps_short_fields_unchanged() {
+        let failure = ReplayItem {
+            input: r#"{"a":1}"#.into(),
+            error: "bad value".into(),
+            tag: "validation".into(),
+            recorded_success: false,
+        };
+        let success = ReplayItem {
+            input: r#"{"a":2}"#.into(),
+            error: String::new(),
+            tag: "js".into(),
+            recorded_success: true,
+        };
+        let options = candidate_output(&Config::default()).unwrap();
+        let prompt = build_candidate_prompt(CandidatePromptInput {
+            name: "short-name",
+            version: 7,
+            description: "short description",
+            metrics: "short metrics",
+            capabilities: "[\"fs\"]",
+            memory_mb: 64,
+            input_schema: "short input schema",
+            output_schema: "short output schema",
+            code: "inert short code text",
+            failures: &[&failure],
+            successes: &[&success],
+            excluded_count: 0,
+            strategy: Some("short guidance"),
+            resource: false,
+            completion_options: &options,
+        })
+        .unwrap();
+
+        assert!(prompt.contains("Tool `short-name` v7 - short description"));
+        assert!(prompt.contains("Current metrics: short metrics"));
+        assert!(prompt.contains("Capabilities: [\"fs\"] memory_mb=64"));
+        assert!(prompt.contains("Input schema: short input schema"));
+        assert!(prompt.contains("Output schema: short output schema"));
+        assert!(prompt.contains("Current code:\ninert short code text"));
+        assert!(prompt.contains("- failure input={\"a\":1} error=bad value"));
+        assert!(prompt.contains("- success input={\"a\":2}"));
+        assert!(prompt.contains("short guidance"));
+        assert!(!prompt.contains(CANDIDATE_TRUNCATION_MARKER));
+    }
+}
+
+#[cfg(test)]
+mod background_model_http_tests {
+    use super::*;
+    use axum::{extract::Json as AxumJson, http::StatusCode, response::IntoResponse};
+    use std::sync::Mutex;
+
+    async fn run_generation(daemon: &Arc<Daemon>, cfg: &Config) -> Result<()> {
+        crate::daemon::counted(
+            "optimiser-generate",
+            "",
+            "",
+            daemon.generate_proposal_inner(cfg),
+        )
+        .await
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proposal_initial_request_and_duplicate_retry_stay_bounded() {
+        const LESSON: &str = "Synthetic fixture lesson";
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.remove("FORMLESS_BASE_URL");
+        env.remove("FORMLESS_MODEL");
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let requests = Arc::new(Mutex::new(Vec::new()));
+        let seen = requests.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let mut seen = seen.lock().unwrap();
+                    seen.push(body);
+                    let reply = if seen.len() == 1 {
+                        json!({
+                            "kind": "prompt", "content": LESSON,
+                            "rationale": format!("Synthetic rationale: {}", "\"🧪".repeat(16_384)),
+                        })
+                    } else {
+                        json!({"kind": "none"})
+                    };
+                    AxumJson(json!({
+                        "choices": [{"message": {"content": reply.to_string()}, "finish_reason": "stop"}],
+                        "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+                    }))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = std::env::temp_dir().join(format!("fl-proposal-{}", uuid::Uuid::new_v4()));
+        let paths = crate::paths::Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        let mut config = Config::default();
+        config.provider.base_url = base_url.clone();
+        config.provider.model = "loopback-fixture".into();
+        config.provider.max_retries = 0;
+        config.scripts.recurrence_threshold = 1;
+        config.save(&paths).unwrap();
+        let daemon = Arc::new(Daemon::new(paths).unwrap());
+        let cfg = daemon.config().unwrap();
+        assert_eq!(cfg.provider.base_url, base_url);
+        let earlier = format!("{LESSON}. {}", "🧪".repeat(24_000));
+        daemon
+            .with_store(|st| {
+                let proposal = st.create_proposal("prompt", &earlier, "Inert history", 0)?;
+                st.set_proposal_status(&proposal.id, "rejected")?;
+                let session = st.create_session(None)?;
+                let run = st.create_run(&session.id)?;
+                let (tool, version) = st.create_tool_version(
+                    "inert_fixture",
+                    "Synthetic fixture",
+                    r#"{"type":"object"}"#,
+                    r#"{"type":"object"}"#,
+                    "Inert source text",
+                    &Capabilities::default(),
+                    64,
+                    "agent",
+                )?;
+                for case in 0..3 {
+                    let error = if case == 2 {
+                        format!("Synthetic failure: {} END", "🧪".repeat(256 * 1024))
+                    } else {
+                        "Short synthetic failure".into()
+                    };
+                    st.record_invocation(
+                        &tool.id,
+                        version,
+                        Some(&session.id),
+                        Some(&run),
+                        None,
+                        "failure",
+                        "js",
+                        &json!({"case":case}).to_string(),
+                        "",
+                        &error,
+                        1,
+                        100,
+                    )?;
+                }
+                st.record_script(
+                    "script-fixture",
+                    &session.id,
+                    &run,
+                    "inert-hash",
+                    "Recurring fixture text",
+                    &[],
+                    "success",
+                    "",
+                    1,
+                    "",
+                )?;
+                st.set_run_status(&run, "completed")
+            })
+            .unwrap();
+
+        assert!(run_generation(&daemon, &cfg)
+            .await
+            .unwrap_err()
+            .to_string()
+            .starts_with("no new proposal"));
+        assert_eq!(
+            daemon.with_store(|st| st.list_proposals()).unwrap().len(),
+            1
+        );
+        let requests = std::mem::take(&mut *requests.lock().unwrap());
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
+        assert_eq!(requests.len(), 2);
+
+        let signals = requests[0]["messages"][2]["content"].as_str().unwrap();
+        assert_eq!(signals.chars().count(), MAX_PROPOSAL_SIGNAL_CHARS);
+        assert!(signals.ends_with(" [truncated]"));
+        for request in &requests {
+            let messages = request["messages"].as_array().unwrap();
+            let rendered_bytes: usize = messages
+                .iter()
+                .map(|message| message["content"].as_str().unwrap().len())
+                .sum();
+            assert!(
+                rendered_bytes <= 64 * 1024,
+                "{rendered_bytes} rendered bytes"
+            );
+            assert!(messages[0]["content"]
+                .as_str()
+                .unwrap()
+                .contains("Return exactly one complete JSON value"));
+            assert!(messages.last().unwrap()["content"]
+                .as_str()
+                .unwrap()
+                .contains("output_schema"));
+            let user = messages[2]["content"].as_str().unwrap();
+            assert_eq!(user, signals);
+            for context in [
+                "Possibly over-specific Tools",
+                "failures for Tool inert_fixture:",
+                "Recurring fixture text",
+                "Runs: 1",
+                "Earlier proposals",
+                LESSON,
+            ] {
+                assert!(user.contains(context), "missing {context}");
+            }
+            let error = user
+                .lines()
+                .find_map(|line| {
+                    let (_, error) = line.split_once(" error=")?;
+                    error.starts_with("Synthetic failure: ").then_some(error)
+                })
+                .unwrap();
+            assert_eq!(error.chars().count(), 300);
+            assert!(error.ends_with(" [truncated]"), "{error}");
+            assert!(user.contains("error=Short synthetic failure\n"));
+        }
+
+        let retry = requests[1]["messages"].as_array().unwrap();
+        let assistant: Value = serde_json::from_str(retry[3]["content"].as_str().unwrap()).unwrap();
+        assert_eq!(assistant["content"], LESSON);
+        let rationale = assistant["rationale"].as_str().unwrap();
+        assert!(rationale.starts_with("Synthetic rationale: "));
+        assert!(rationale.ends_with(" [truncated]"));
+        let correction = retry[4]["content"].as_str().unwrap();
+        assert!(correction.contains(&format!(
+            "That repeats an earlier proposal (rejected): \"{LESSON}"
+        )));
+        assert!(correction.contains("[truncated]"));
+        assert!(
+            correction.ends_with(r#"reply with {"kind":"none"} if the signals hold nothing new."#)
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn proposal_generation_obeys_override_utility_main_precedence() {
+        let env = crate::credential_env::EnvGuard::isolated();
+        env.set("NO_PROXY", "127.0.0.1,localhost");
+        env.set("FORMLESS_API_KEY", "offline-test-key");
+        let models = Arc::new(Mutex::new(Vec::new()));
+        let seen = models.clone();
+        let app = axum::Router::new().route(
+            "/chat/completions",
+            axum::routing::post(move |AxumJson(body): AxumJson<Value>| {
+                let seen = seen.clone();
+                async move {
+                    let model = body["model"].as_str().unwrap().to_string();
+                    seen.lock().unwrap().push(model.clone());
+                    if model == "failing-explicit" {
+                        (
+                            StatusCode::SERVICE_UNAVAILABLE,
+                            AxumJson(json!({"error": "explicit model unavailable"})),
+                        )
+                            .into_response()
+                    } else {
+                        let served_model = format!("served-{model}");
+                        AxumJson(json!({
+                            "model": served_model,
+                            "choices": [{"message": {"content": "{\"kind\":\"none\"}"}, "finish_reason": "stop"}],
+                            "usage": {"prompt_tokens": 12, "completion_tokens": 3}
+                        }))
+                        .into_response()
+                    }
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let root = std::env::temp_dir().join(format!("fl-optimiser-{}", uuid::Uuid::new_v4()));
+        let paths = crate::paths::Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+        std::fs::create_dir_all(&paths.data_dir).unwrap();
+        std::fs::create_dir_all(&paths.config_dir).unwrap();
+        let mut config = crate::config::Config::default();
+        config.provider.base_url = base_url;
+        config.provider.model = "main".into();
+        config.provider.utility_model = Some("utility".into());
+        config.provider.fallback_models = vec!["utility".into()];
+        config.provider.max_retries = 0;
+        config.save(&paths).unwrap();
+        let daemon = Arc::new(crate::daemon::Daemon::new(paths).unwrap());
+        let base_cfg = daemon.config().unwrap();
+
+        let mut explicit_cfg = base_cfg.clone();
+        explicit_cfg.optimiser.model = Some("explicit".into());
+        let explicit_result = run_generation(&daemon, &explicit_cfg).await;
+        assert!(explicit_result
+            .unwrap_err()
+            .to_string()
+            .contains("no new proposal"));
+
+        let mut failing_cfg = base_cfg.clone();
+        failing_cfg.optimiser.model = Some("failing-explicit".into());
+        assert!(run_generation(&daemon, &failing_cfg).await.is_err());
+
+        let utility_result = run_generation(&daemon, &base_cfg).await;
+        assert!(utility_result
+            .unwrap_err()
+            .to_string()
+            .contains("no new proposal"));
+
+        let mut main_cfg = base_cfg.clone();
+        main_cfg.provider.utility_model = None;
+        let main_result = run_generation(&daemon, &main_cfg).await;
+        assert!(main_result
+            .unwrap_err()
+            .to_string()
+            .contains("no new proposal"));
+
+        let mut invalid_unused_cfg = base_cfg.clone();
+        invalid_unused_cfg.provider.model = "auto".into();
+        invalid_unused_cfg.provider.utility_model = Some("auto".into());
+        invalid_unused_cfg.provider.fallback_models.clear();
+        invalid_unused_cfg.provider.routing_models.clear();
+        invalid_unused_cfg.optimiser.model = Some("explicit-lazy".into());
+        let invalid_unused_result = run_generation(&daemon, &invalid_unused_cfg).await;
+        assert!(invalid_unused_result
+            .unwrap_err()
+            .to_string()
+            .contains("no new proposal"));
+
+        assert_eq!(
+            *models.lock().unwrap(),
+            [
+                "explicit",
+                "failing-explicit",
+                "utility",
+                "main",
+                "explicit-lazy"
+            ]
+        );
+        let rows = daemon
+            .with_reader(|store| store.usage_grouped(None, "purpose"))
+            .unwrap();
+        assert_eq!(rows.len(), 4, "{rows:?}");
+        assert!(rows.iter().all(|row| row.0 == "optimiser-generate"));
+        assert!(rows.iter().all(|row| row.1 == "default"));
+        let served_models: std::collections::HashSet<_> =
+            rows.iter().map(|row| row.2.as_str()).collect();
+        assert_eq!(
+            served_models,
+            [
+                "served-explicit",
+                "served-utility",
+                "served-main",
+                "served-explicit-lazy"
+            ]
+            .into_iter()
+            .collect()
+        );
+        drop(daemon);
+        let _ = std::fs::remove_dir_all(root);
     }
 }

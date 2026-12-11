@@ -18,6 +18,8 @@ if '--version' in sys.argv:
         child=subprocess.Popen(['sleep','120'])
         pathlib.Path(os.environ['PROBE_PID']).write_text(str(child.pid))
         time.sleep(120)
+    if pathlib.Path(sys.argv[0]).name=='opencode' and os.environ.get('PROBE_OPENCODE_VERSION_DELAY'):
+        time.sleep(float(os.environ['PROBE_OPENCODE_VERSION_DELAY']))
     if os.environ.get('PROBE_GATE'):
         gate=pathlib.Path(os.environ['PROBE_GATE'])
         (gate/(pathlib.Path(sys.argv[0]).name+'.ready')).write_text('ready')
@@ -35,6 +37,9 @@ if sys.argv[1:]==['login','status']:
 for line in sys.stdin:
     request=json.loads(line)
     with open(os.environ['PROBE_REQUESTS'],'a') as f:f.write(request['method']+'\n')
+    if request['method']=='initialize' and mode=='delay':
+        time.sleep(1)
+        print(json.dumps({'jsonrpc':'2.0','id':request['id'],'result':{'protocolVersion':1,'agentInfo':{'name':'Antigravity ACP Server','version':'1.5.14'}}}),flush=True);continue
     if request['method']=='session/new':
         assert request['params']['mcpServers']==[]
         assert pathlib.Path(request['params']['cwd']).is_dir()
@@ -91,6 +96,58 @@ async fn official_probes_report_version_and_explicit_auth_status() {
 }
 
 #[tokio::test]
+async fn antigravity_readiness_accepts_delayed_initialize_and_cancels_hangs() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let (root, mut ctx) = fixture();
+    ctx.environment.insert(
+        "FORMLESS_TOPIC_ANTIGRAVITY_EXE".into(),
+        ctx.executable.clone().into_os_string(),
+    );
+    ctx.environment.insert("PROBE_MODE".into(), "delay".into());
+    let started = tokio::time::Instant::now();
+    let delayed = probe_environment(
+        HarnessKind::Antigravity,
+        None,
+        &ctx.environment,
+        ctx.timeout,
+    )
+    .await;
+
+    assert!(delayed.installed, "{delayed:?}");
+    assert_eq!(delayed.version.as_deref(), Some("1.5.14"));
+    assert_eq!(delayed.signed_in, Some(true));
+    assert!(started.elapsed() >= Duration::from_secs(1));
+    let requests = std::fs::read_to_string(root.0.join("requests")).unwrap();
+    assert!(
+        requests.lines().any(|method| method == "initialize"),
+        "{requests:?}"
+    );
+
+    ctx.environment.insert("PROBE_MODE".into(), "hang".into());
+    let hanging = tokio::time::timeout(
+        Duration::from_secs(8),
+        probe_environment(
+            HarnessKind::Antigravity,
+            None,
+            &ctx.environment,
+            ctx.timeout,
+        ),
+    )
+    .await
+    .expect("hung ACP initialize should be cancelled within the outer deadline");
+
+    assert!(!hanging.installed, "{hanging:?}");
+    assert_eq!(hanging.version, None);
+    assert_eq!(hanging.signed_in, None);
+    assert!(
+        hanging.detail.as_deref().is_some_and(|detail| {
+            detail.contains("ACP initialize") && detail.contains("cancelled")
+        }),
+        "{hanging:?}"
+    );
+}
+
+#[tokio::test]
 async fn list_probes_run_concurrently_with_pi_adapter_and_muse_allowance() {
     let _env = crate::credential_env::EnvGuard::isolated();
     let (root, mut ctx) = fixture();
@@ -116,13 +173,17 @@ async fn list_probes_run_concurrently_with_pi_adapter_and_muse_allowance() {
     }
     ctx.environment
         .insert("PROBE_GATE".into(), root.0.clone().into_os_string());
+    // Exceeds the former test-only 2s budget while staying within production's 5s budget.
+    ctx.environment
+        .insert("PROBE_OPENCODE_VERSION_DELAY".into(), "2.2".into());
     let acp_starts = root.0.join("acp-starts");
     std::fs::create_dir(&acp_starts).unwrap();
     ctx.environment.insert(
         "PROBE_ACP_STARTS".into(),
         acp_starts.clone().into_os_string(),
     );
-    let values = list_environment(ctx.environment, Duration::from_secs(2)).await;
+    let started = tokio::time::Instant::now();
+    let values = list_environment(ctx.environment, Duration::from_secs(10)).await;
     let acp_ids = super::super::acp_agents::agent_ids();
     assert_eq!(values.len(), 6 + acp_ids.len());
     assert_eq!(
@@ -139,6 +200,7 @@ async fn list_probes_run_concurrently_with_pi_adapter_and_muse_allowance() {
         .all(|value| value.version.as_deref() == Some("fixture 1.0")
             && value.signed_in == Some(true)));
     assert!(root.0.join("opencode.ready").is_file());
+    assert!(started.elapsed() >= Duration::from_millis(2200));
     let pi = &values[2];
     assert_eq!(pi.kind, HarnessKind::Pi);
     assert_eq!(pi.version.as_deref(), Some("1.6.0"));
@@ -146,6 +208,7 @@ async fn list_probes_run_concurrently_with_pi_adapter_and_muse_allowance() {
     assert!(pi.detail.as_deref().unwrap().contains("Sign-in unknown"));
     let opencode = &values[3];
     assert_eq!(opencode.kind, HarnessKind::OpenCode);
+    assert!(opencode.installed);
     assert_eq!(opencode.version.as_deref(), Some("2.3.2"));
     assert_eq!(opencode.signed_in, None);
     assert!(opencode
@@ -357,28 +420,32 @@ async fn official_probe_timeout_is_unknown_and_bounded() {
 #[tokio::test]
 async fn acp_dispatch_receives_agent_id_and_missing_executable_keeps_identity() {
     let (root, mut ctx) = fixture();
-    let value = dispatch(HarnessKind::Acp, &ctx, Some("gemini")).await;
-    assert_eq!(value.acp_agent.as_deref(), Some("gemini"));
-    assert!(value.installed);
-    assert!(value.signed_in.is_none());
+    for id in ["grok", "gemini"] {
+        let value = dispatch(HarnessKind::Acp, &ctx, Some(id)).await;
+        assert_eq!(value.acp_agent.as_deref(), Some(id));
+        assert!(value.installed);
+        assert!(value.signed_in.is_none());
+    }
     ctx.environment.clear();
     let missing_path = root.0.join("missing-path");
     std::fs::create_dir(&missing_path).unwrap();
     ctx.environment
         .insert("PATH".into(), missing_path.into_os_string());
-    let missing = probe_environment(
-        HarnessKind::Acp,
-        Some("gemini"),
-        &ctx.environment,
-        Duration::from_secs(1),
-    )
-    .await;
-    assert_eq!(missing.acp_agent.as_deref(), Some("gemini"));
-    assert!(!missing.installed);
-    assert!(missing
-        .detail
-        .as_deref()
-        .is_some_and(|detail| detail.contains("not installed")));
+    for id in ["grok", "gemini"] {
+        let missing = probe_environment(
+            HarnessKind::Acp,
+            Some(id),
+            &ctx.environment,
+            Duration::from_secs(1),
+        )
+        .await;
+        assert_eq!(missing.acp_agent.as_deref(), Some(id));
+        assert!(!missing.installed);
+        assert!(missing
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("not installed")));
+    }
 }
 
 #[tokio::test]
@@ -431,6 +498,29 @@ async fn opencode_version_failure_and_muse_timeout_keep_auth_unknown_and_kill_ch
         }
         panic!("fallback probe left a live child");
     }
+}
+
+#[tokio::test]
+async fn opencode_version_hang_is_bounded() {
+    let (root, mut ctx) = fixture();
+    ctx.environment
+        .insert("PROBE_VERSION_HANG".into(), "1".into());
+    let started = tokio::time::Instant::now();
+    let value = tokio::time::timeout(
+        Duration::from_secs(8),
+        dispatch(HarnessKind::OpenCode, &ctx, None),
+    )
+    .await
+    .expect("OpenCode version hang should be bounded");
+    assert!(root.0.join("pid").is_file());
+    assert!(started.elapsed() < Duration::from_secs(8));
+    assert!(value.installed);
+    assert_eq!(value.version, None);
+    assert_eq!(value.signed_in, None);
+    assert!(value.detail.as_deref().is_some_and(|detail| {
+        detail.contains("OpenCode version probe timed out or disconnected")
+            && detail.contains("Credential status is unknown")
+    }));
 }
 
 #[tokio::test]

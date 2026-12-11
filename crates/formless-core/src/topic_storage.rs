@@ -1,8 +1,8 @@
 use super::*;
 use anyhow::{anyhow, bail, Context};
 use formless_protocol::{
-    HarnessKind, Question, QuestionAnswer, StepAccess, TopicArtifact, TopicAttemptStatus,
-    TopicFeatureProposal, TopicProposalRequest, WorkspaceKind,
+    HarnessKind, MainChatBackend, Question, QuestionAnswer, StepAccess, TopicArtifact,
+    TopicAttemptStatus, TopicFeatureProposal, TopicProposalRequest, WorkspaceKind,
 };
 use rusqlite::params;
 use std::collections::{HashMap, HashSet};
@@ -188,16 +188,34 @@ impl Store {
     }
     pub(crate) fn update_topic_message(&self, message: &MessageInfo) -> Result<()> {
         self.note_rewrite();
-        self.conn.execute(
-            "UPDATE messages SET content=?3,meta=?4 WHERE session_id=?1 AND id=?2",
-            params![
-                message.session_id,
-                message.id,
-                message.content,
-                message.meta
-            ],
-        )?;
-        Ok(())
+        self.transaction(|st| {
+            let existing: Option<(i64, String)> = st
+                .conn
+                .query_row(
+                    "SELECT rowid,content FROM messages WHERE session_id=?1 AND id=?2",
+                    params![message.session_id, message.id],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if let Some((rowid, previous_content)) = existing {
+                if previous_content != message.content {
+                    st.remove_unicode_search_index(rowid, &previous_content)?;
+                }
+                st.conn.execute(
+                    "UPDATE messages SET content=?3,meta=?4 WHERE session_id=?1 AND id=?2",
+                    params![
+                        message.session_id,
+                        message.id,
+                        message.content,
+                        message.meta
+                    ],
+                )?;
+                if previous_content != message.content {
+                    st.add_unicode_search_index(rowid, &message.content)?;
+                }
+            }
+            Ok(())
+        })
     }
     #[cfg(test)]
     pub(crate) fn delete_topic_message_for_test(
@@ -787,6 +805,72 @@ impl Store {
             )
             .optional()?;
         Ok(main_id.as_deref() == Some(session_id))
+    }
+
+    pub(crate) fn main_chat_backend(&self) -> Result<MainChatBackend> {
+        let stored: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT value FROM profile_metadata WHERE key='main_chat_backend'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        stored.map_or_else(
+            || Ok(MainChatBackend::Inherit),
+            |value| Ok(serde_json::from_str(&value)?),
+        )
+    }
+
+    pub(crate) fn set_main_chat_backend(&self, backend: &MainChatBackend) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO profile_metadata(key,value) VALUES('main_chat_backend',?1)
+             ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [serde_json::to_string(backend)?],
+        )?;
+        Ok(())
+    }
+
+    pub(crate) fn session_main_chat_backend(&self, id: Option<&str>) -> Result<MainChatBackend> {
+        match id {
+            Some(id) if self.is_main_chat(id)? => self.main_chat_backend(),
+            _ => Ok(MainChatBackend::Inherit),
+        }
+    }
+
+    pub(crate) fn main_harness_turns(
+        &self,
+        id: &str,
+        mut bytes: usize,
+    ) -> Result<Vec<(String, String)>> {
+        if !self.is_main_chat(id)? {
+            bail!("not the canonical Main Chat");
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT role, substr(content, 1, ?2) FROM messages
+             WHERE session_id=?1 AND role IN ('user','assistant') AND generated_by IS NULL
+             ORDER BY seq DESC LIMIT 128",
+        )?;
+        let mut rows = statement.query(params![id, bytes as i64])?;
+        let mut turns = Vec::new();
+        while bytes > 0 {
+            let Some(row) = rows.next()? else { break };
+            let role: String = row.get(0)?;
+            let content: String = row.get(1)?;
+            if !turns.is_empty() && content.len() > bytes {
+                break;
+            }
+            let content = if content.len() > bytes {
+                let end = content.floor_char_boundary(bytes);
+                format!("{}\n[message truncated]", &content[..end])
+            } else {
+                content
+            };
+            bytes = bytes.saturating_sub(content.len());
+            turns.push((role, content));
+        }
+        turns.reverse();
+        Ok(turns)
     }
 
     pub fn main_chat(&self) -> Result<SessionInfo> {
@@ -1815,5 +1899,27 @@ fn harness_label(harness: HarnessKind) -> &'static str {
         HarnessKind::Antigravity => "Antigravity",
         HarnessKind::Acp => "ACP",
         HarnessKind::Muse => "Muse",
+    }
+}
+
+#[cfg(test)]
+mod unicode_search_index_tests {
+    use super::*;
+
+    #[test]
+    fn topic_message_updates_refresh_unicode_search_index() {
+        let store = Store::open_in_memory().unwrap();
+        let session = store.create_session(None).unwrap();
+        let mut message = store
+            .append_message(&session.id, "assistant", "旧しい内容")
+            .unwrap();
+        message.content = "新しい内容".into();
+
+        store.update_topic_message(&message).unwrap();
+
+        assert!(store.search_sessions("旧しい", 20).unwrap().is_empty());
+        let hits = store.search_sessions("新しい", 20).unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].message_id, message.id);
     }
 }

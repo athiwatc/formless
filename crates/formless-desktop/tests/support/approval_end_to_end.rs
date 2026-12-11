@@ -1,7 +1,7 @@
 //! Real private daemon/Tool/fake provider into the TestPlatform approval modal.
 use super::*;
 use axum::response::IntoResponse;
-use formless_desktop::approvals::{Outcome, Status};
+use formless_desktop::approvals::{Action, Inventory, Outcome, Status};
 use formless_desktop::client::Endpoint;
 use formless_protocol::{Request, SendMode};
 use serde_json::{json, Value};
@@ -58,7 +58,7 @@ impl Fixture {
         let (daemon,server,provider,endpoint,session,tool)=runtime.block_on(async{
             let app=axum::Router::new().route("/models",axum::routing::get(||async{axum::Json(json!({"data":[{"id":"approval-private"}]}))})).route("/chat/completions",axum::routing::post({let calls=calls.clone();let tool_response=tool_response.clone();move|axum::Json(body):axum::Json<Value>|{let calls=calls.clone();let tool_response=tool_response.clone();async move{let n=calls.fetch_add(1,Ordering::SeqCst);assert!(n<4,"unexpected extra provider work");let tool_call=if multiple{!body["messages"].as_array().unwrap().iter().any(|m|m["role"]=="tool")}else{n.is_multiple_of(2)};if tool_call { tool_response.acquire().await.unwrap().forget(); } response(n,tool_call)}}}));
             let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let base=format!("http://{}",listener.local_addr().unwrap());let provider=tokio::spawn(async move{axum::serve(listener,app).await.unwrap()});
-            let paths=formless_core::Paths::from_dirs(root.join("d"),root.join("c")).unwrap();let mut config=formless_core::Config::default();config.provider.base_url=base;config.provider.api_style="openai".into();config.provider.model="approval-private".into();config.provider.max_retries=0;config.provider.auto_test_models=false;config.provider.model_context_tokens.insert("approval-private".into(),100_000);config.security.secure=true;config.naming.enabled=false;config.skills.auto_create=false;config.tools.approval_summaries=false;config.daemon.idle_grace_secs=3600;config.save(&paths).unwrap();
+            let paths=formless_core::Paths::from_dirs(root.join("d"),root.join("c")).unwrap();let mut config=formless_core::Config::default();config.provider.base_url=base;config.provider.api_style="chat".into();config.provider.model="approval-private".into();config.provider.max_retries=0;config.provider.auto_test_models=false;config.provider.model_context_tokens.insert("approval-private".into(),100_000);config.security.secure=true;config.naming.enabled=false;config.skills.auto_create=false;config.tools.approval_summaries=false;config.daemon.idle_grace_secs=3600;config.save(&paths).unwrap();
             let store=formless_core::Store::open(&paths.db_file()).unwrap();let project=root.join("project");std::fs::create_dir(&project).unwrap();let session=store.create_session(Some("Native approval private flow".into())).unwrap();store.set_session_cwd(&session.id,project.to_str()).unwrap();
             let caps=serde_json::from_value(json!({"net":null,"fs_read":[],"fs_write":[marker.to_str().unwrap()],"env":[],"process":null,"clipboard_read":false,"clipboard_write":false,"notify":false,"llm":null,"agent":null})).unwrap();
             let code=format!("function run(){{fs.write({},'native approved');return 'private approved result';}}",json!(marker.to_str().unwrap()));
@@ -142,7 +142,9 @@ impl Fixture {
                 "{label}; provider calls={}; subscribers={}; desktop={}; session={}; pending={}",
                 self.calls.load(Ordering::SeqCst),
                 self.daemon.subscriber_count(),
-                step(cx, h, |_, cx| s.read(cx).client_status_notice().to_owned()),
+                step(cx, h, |_, cx| desktop_status_category(
+                    s.read(cx).client_status_notice()
+                )),
                 self.snapshot(),
                 self.pending()
             );
@@ -181,12 +183,66 @@ fn pump(cx: &mut TestAppContext, handle: WindowHandle<Root>, shell: &Entity<Shel
         window.render_frame(cx);
     });
 }
+fn desktop_status_category(notice: &str) -> &'static str {
+    match notice {
+        "Connecting to the local Daemon Core…" => "connecting",
+        "Daemon connection lost; Run state unknown. Reconnecting without retrying actions."
+        | "Daemon disconnected. Run state is unknown; reconnecting."
+        | "Disconnected; reconnecting." => "disconnected",
+        "Desktop update queue unavailable; reconnecting to reload canonical state." => {
+            "update-queue-unavailable"
+        }
+        "Connected · provisional live text · canonical history on refresh"
+        | "Connected · canonical messages · live token streaming unavailable"
+        | "Connected · canonical history refreshed" => "connected",
+        _ if notice.starts_with("Cannot connect: ") => "connect-error",
+        _ => "unknown",
+    }
+}
+#[test]
+fn desktop_status_category_is_allowlisted_and_does_not_echo_notice_text() {
+    let notice = "Cannot connect: /private/fixture.sock request_id=fixture-123";
+    let diagnostic = format!("desktop={}", desktop_status_category(notice));
+    assert_eq!(diagnostic, "desktop=connect-error");
+    assert!(!diagnostic.contains("/private/fixture.sock"));
+    assert!(!diagnostic.contains("fixture-123"));
+    assert_eq!(
+        desktop_status_category("unexpected raw notice with an identifier"),
+        "unknown"
+    );
+}
 fn until(
     cx: &mut TestAppContext,
     handle: WindowHandle<Root>,
     shell: &Entity<Shell>,
     label: &str,
+    test: impl FnMut(&Shell) -> bool,
+) {
+    until_with_failure_category(cx, handle, shell, label, test, |_| None);
+}
+fn until_with_approval_diagnostic(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    shell: &Entity<Shell>,
+    label: &str,
+    selected_approval_id: &str,
+    test: impl FnMut(&Shell) -> bool,
+) {
+    until_with_failure_category(cx, handle, shell, label, test, |s| {
+        Some(format!(
+            "{}; desktop={}",
+            approval_status_category(&s.approval_review_status(), selected_approval_id),
+            desktop_status_category(s.client_status_notice())
+        ))
+    });
+}
+fn until_with_failure_category(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    shell: &Entity<Shell>,
+    label: &str,
     mut test: impl FnMut(&Shell) -> bool,
+    mut failure_category: impl FnMut(&Shell) -> Option<String>,
 ) {
     let deadline = Instant::now() + Duration::from_secs(15);
     loop {
@@ -194,8 +250,120 @@ fn until(
         if step(cx, handle, |_, cx| test(shell.read(cx))) {
             break;
         }
-        assert!(Instant::now() < deadline, "{label}");
+        assert!(
+            Instant::now() < deadline,
+            "{}",
+            step(cx, handle, |_, cx| match failure_category(shell.read(cx)) {
+                Some(category) => format!("{label}; approval status category: {category}"),
+                None => label.to_owned(),
+            })
+        );
         std::thread::sleep(Duration::from_millis(5));
+    }
+}
+fn approval_status_category(status: &Status, selected_approval_id: &str) -> String {
+    let action_category = |action: &Action| {
+        let selection = if action.prompt.id() == selected_approval_id {
+            "selected"
+        } else {
+            "other"
+        };
+        let decision = if action.allow { "allow" } else { "deny" };
+        format!("{selection}-{decision}")
+    };
+    match status {
+        Status::Idle => "idle".into(),
+        Status::Reserved(action) => format!("reserved-{}", action_category(action)),
+        Status::Sent(action) => format!("sent-{}", action_category(action)),
+        Status::Finished { action, outcome } => {
+            let outcome = match outcome {
+                Outcome::Accepted {
+                    audit_recorded: true,
+                } => "accepted-audited",
+                Outcome::Accepted {
+                    audit_recorded: false,
+                } => "accepted-audit-not-recorded",
+                Outcome::Rejected(_) => "rejected",
+                Outcome::Unknown => "unknown",
+            };
+            format!("finished-{}-{outcome}", action_category(action))
+        }
+    }
+}
+#[test]
+fn approval_status_diagnostic_exposes_only_state_categories() {
+    let inventory = Inventory::from_list(&formless_desktop::approvals::fixture_multiple()).unwrap();
+    let selected_prompt = inventory.prompts()[0].clone();
+    let other_prompt = inventory.prompts()[1].clone();
+    let selected_id = selected_prompt.id().to_owned();
+    let other_id = other_prompt.id().to_owned();
+    let action = |prompt, allow| Action {
+        client: uuid::Uuid::new_v4(),
+        connection: 1,
+        epoch: 1,
+        operation: uuid::Uuid::new_v4(),
+        prompt,
+        allow,
+    };
+    let selected_allow = action(selected_prompt.clone(), true);
+    let selected_deny = action(selected_prompt, false);
+    let other_allow = action(other_prompt.clone(), true);
+    let other_deny = action(other_prompt, false);
+    let statuses = [
+        (Status::Idle, "idle"),
+        (
+            Status::Reserved(selected_allow.clone()),
+            "reserved-selected-allow",
+        ),
+        (Status::Sent(other_deny.clone()), "sent-other-deny"),
+        (
+            Status::Finished {
+                action: selected_allow.clone(),
+                outcome: Outcome::Accepted {
+                    audit_recorded: true,
+                },
+            },
+            "finished-selected-allow-accepted-audited",
+        ),
+        (
+            Status::Finished {
+                action: selected_deny.clone(),
+                outcome: Outcome::Accepted {
+                    audit_recorded: false,
+                },
+            },
+            "finished-selected-deny-accepted-audit-not-recorded",
+        ),
+        (
+            Status::Finished {
+                action: selected_allow,
+                outcome: Outcome::Rejected("private rejection detail".into()),
+            },
+            "finished-selected-allow-rejected",
+        ),
+        (
+            Status::Finished {
+                action: other_deny,
+                outcome: Outcome::Unknown,
+            },
+            "finished-other-deny-unknown",
+        ),
+        (
+            Status::Finished {
+                action: other_allow,
+                outcome: Outcome::Accepted {
+                    audit_recorded: true,
+                },
+            },
+            "finished-other-allow-accepted-audited",
+        ),
+    ];
+    for (status, expected) in statuses {
+        let category = approval_status_category(&status, &selected_id);
+        assert_eq!(category, expected);
+        assert!(!category.contains(selected_id.as_str()));
+        assert!(!category.contains(other_id.as_str()));
+        assert!(!category.contains("private rejection detail"));
     }
 }
 #[gpui_kit::test]
@@ -483,11 +651,12 @@ fn native_multiple_security_approvals_decide_only_the_selected_session_and_never
         activate(w, cx, "approval-allow-once");
         chosen
     });
-    until(
+    until_with_approval_diagnostic(
         cx,
         h,
         &s,
         "selected allow receipt",
+        &chosen.0,
         |s| matches!(s.approval_review_status(),Status::Finished{action,outcome:Outcome::Accepted{audit_recorded:true}}if action.allow&&action.prompt.id()==chosen.0),
     );
     f.wait(cx, h, &s, "selected Run completed only", || {

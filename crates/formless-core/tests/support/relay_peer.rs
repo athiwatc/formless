@@ -188,11 +188,20 @@ impl RoomPeer {
                 self.welcomed = true;
             }
             Some("ack") => {
-                assert!(
-                    self.up.remove(frame["receipt"].as_str().unwrap()).is_some(),
-                    "unknown/replayed UP receipt"
-                );
-                self.last_up_ack = Some(Instant::now());
+                let progress = self
+                    .up
+                    .remove(frame["receipt"].as_str().unwrap())
+                    .expect("unknown/replayed UP receipt");
+                let now = Instant::now();
+                if progress.total > 1 && progress.index + 1 == progress.total {
+                    eprintln!(
+                        "native relay final UP receipt: fragments={}, age={:?}, previous ACK age={:?}",
+                        progress.total,
+                        now.duration_since(progress.sent_at),
+                        self.last_up_ack.map(|at| now.duration_since(at)),
+                    );
+                }
+                self.last_up_ack = Some(now);
             }
             Some("ready") => {
                 let cid = frame["cid"].as_str().unwrap();

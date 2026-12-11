@@ -82,6 +82,12 @@ pub const COMMANDS: &[Command] = &[
     ),
     cmd("templates", "", "list Session templates", Session),
     cmd(
+        "canvas",
+        "[NAME]",
+        "read a Session Canvas, then press a to draft an annotation",
+        App,
+    ),
+    cmd(
         "relay",
         "",
         "pair a phone or browser: the relay link as a QR code",
@@ -118,7 +124,7 @@ pub const COMMANDS: &[Command] = &[
         "list and switch Sessions (T toggles lineage tree)",
         Session,
     ),
-    cmd("main", "", "open the canonical Main Chat", Session),
+    cmd("main", "[backend]", "open Main Chat or choose its backend", Session),
     cmd("topics", "", "browse Main Chat and topic conversations", Session),
     cmd(
         "topic",
@@ -250,7 +256,7 @@ pub const COMMANDS: &[Command] = &[
     cmd(
         "compare-models",
         "A B [prompt]",
-        "the same prompt on two models, side by side with time and cost",
+        "the same prompt on two models; each can run tools in the shared working directory",
         Run,
     ),
     cmd(

@@ -5,7 +5,7 @@
 
 use crate::client::DaemonClient;
 use crate::text::escape_approval_controls;
-use anyhow::Result;
+use anyhow::{Context, Result};
 use formless_core::{Config, Paths};
 use formless_protocol::*;
 use std::collections::{HashMap, VecDeque};
@@ -73,6 +73,47 @@ pub(super) fn progress_diagnostic(fraction: Option<f64>, label: Option<&str>) ->
             .map(|l| format!(" ({})", display_text(l)))
             .unwrap_or_default()
     )
+}
+
+fn retry_announcement(
+    reason: &str,
+    wait_secs: u64,
+    attempt: u32,
+    max_attempts: u32,
+    interrupt_hint: &str,
+) -> String {
+    let reason = display_text(reason.trim());
+    let mut chars = reason.chars();
+    let reason = if let Some(first) = chars.next() {
+        let mut sentence = first.to_uppercase().collect::<String>();
+        sentence.push_str(chars.as_str());
+        sentence
+    } else {
+        "Provider error".into()
+    };
+    let reason = if reason
+        .chars()
+        .last()
+        .is_some_and(|c| matches!(c, '.' | '!' | '?'))
+    {
+        reason
+    } else {
+        format!("{reason}.")
+    };
+    let wait = if wait_secs == 1 {
+        "1 second".to_string()
+    } else {
+        format!("{wait_secs} seconds")
+    };
+    format!("{reason} Retrying in {wait}, attempt {attempt} of {max_attempts}. {interrupt_hint}")
+}
+
+fn queued_count_text(count: usize) -> String {
+    match count {
+        0 => "no messages waiting".into(),
+        1 => "1 message waiting".into(),
+        n => format!("{n} messages waiting"),
+    }
 }
 
 /// Stateful, bounded feedback shared with headless stderr. Legacy progress
@@ -147,6 +188,19 @@ impl LiveFeedback {
                     }
                 ))
             }
+            Event::ProviderRetrying {
+                reason,
+                wait_secs,
+                attempt,
+                max_attempts,
+                ..
+            } => Some(retry_announcement(
+                reason,
+                *wait_secs,
+                *attempt,
+                *max_attempts,
+                "Ctrl-C interrupts.",
+            )),
             Event::PlanUpdated {
                 items, plan_state, ..
             } => Some(plan_text(items, plan_state.as_ref())),
@@ -453,7 +507,7 @@ impl UnfinishedRun {
             format!(": {}", self.error)
         };
         format!(
-            "Run {}{reason}\nResume this Session in the TUI or web after reviewing the cause.",
+            "Run {}{reason}\nResume this Session by pressing Enter on an empty line in plain mode, or in the TUI/web, after reviewing the cause.",
             self.status
         )
     }
@@ -470,6 +524,7 @@ pub fn unfinished_run_text(value: &serde_json::Value) -> Option<String> {
 #[derive(Default)]
 struct RunState {
     generation: u64,
+    running: bool,
     run_id: Option<String>,
     recap: Option<RecordedRunRecap>,
     plan: Vec<PlanItem>,
@@ -481,6 +536,7 @@ impl RunState {
         match event {
             Event::RunStarted { run_id, .. } => {
                 self.generation = self.generation.wrapping_add(1);
+                self.running = true;
                 self.run_id = Some(run_id.clone());
                 self.recap = None;
                 self.unfinished = None;
@@ -518,15 +574,36 @@ impl RunState {
                     return false;
                 }
                 self.generation = self.generation.wrapping_add(1);
+                self.running = false;
                 self.unfinished = UnfinishedRun::from_value(
                     &serde_json::json!({"run_id":run_id,"status":"paused","error":error}),
                 );
             }
-            Event::RunFinished { run_id, .. } => {
+            Event::RunFinished { run_id, status, .. } => {
                 if self.run_id.as_ref().is_some_and(|id| id != run_id) {
                     return false;
                 }
                 self.generation = self.generation.wrapping_add(1);
+                self.running = false;
+                match status.as_str() {
+                    "interrupted" => {
+                        self.unfinished = Some(UnfinishedRun {
+                            run_id: run_id.clone(),
+                            status: status.clone(),
+                            error: String::new(),
+                        });
+                    }
+                    "paused" => {
+                        if self.unfinished.is_none() {
+                            self.unfinished = Some(UnfinishedRun {
+                                run_id: run_id.clone(),
+                                status: status.clone(),
+                                error: String::new(),
+                            });
+                        }
+                    }
+                    _ => self.unfinished = None,
+                }
             }
             _ => {}
         }
@@ -549,9 +626,12 @@ impl RunState {
             };
         }
         let mut lines = Vec::new();
+        if let Some(running) = value["running"].as_bool() {
+            self.running = running;
+        }
         self.run_id = value["latest_run"]["run_id"].as_str().map(str::to_owned);
         if !explicit {
-            let unfinished = if value["running"] == true {
+            let unfinished = if self.running {
                 None
             } else {
                 UnfinishedRun::from_value(&value["unfinished_run"])
@@ -582,6 +662,63 @@ impl RunState {
         self.recap = recap;
         lines
     }
+}
+
+type PendingSnapshots = HashMap<u64, (String, u64, bool)>;
+
+fn request_session_snapshot(
+    client: &DaemonClient,
+    snapshots: &mut PendingSnapshots,
+    session_id: &str,
+    state: &RunState,
+    explicit: bool,
+) -> u64 {
+    let request_id = client.send(Request::GetSession {
+        id: session_id.to_owned(),
+    });
+    snapshots.insert(
+        request_id,
+        (session_id.to_owned(), state.generation, explicit),
+    );
+    request_id
+}
+
+fn apply_snapshot_response(
+    snapshots: &mut PendingSnapshots,
+    request_id: u64,
+    selected_session_id: &str,
+    ok: bool,
+    result: Option<&serde_json::Value>,
+    state: &mut RunState,
+) -> Vec<String> {
+    let Some((snapshot_session_id, generation, explicit)) = snapshots.remove(&request_id) else {
+        return Vec::new();
+    };
+    if !ok || snapshot_session_id != selected_session_id {
+        return Vec::new();
+    }
+    result
+        .map(|result| state.snapshot(generation, result, explicit))
+        .unwrap_or_default()
+}
+
+fn switch_plain_session(
+    client: &DaemonClient,
+    session: &mut SessionInfo,
+    selected: SessionInfo,
+    state: &mut RunState,
+    feedback: &mut PlainFeedback,
+    snapshots: &mut PendingSnapshots,
+) -> u64 {
+    *session = selected;
+    *state = RunState::default();
+    *feedback = PlainFeedback::default();
+    client.send(Request::Subscribe {
+        sessions: Some(vec![session.id.clone()]),
+        deltas: true,
+        client: Some("TUI (plain)".into()),
+    });
+    request_session_snapshot(client, snapshots, &session.id, state, false)
 }
 
 fn wait_response(
@@ -772,6 +909,13 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
         Event::MessageComplete { .. } => {
             return (*streaming).then(|| end_stream(streaming).to_string());
         }
+        Event::MessageAppended { message, .. }
+            if message.role == "assistant"
+                && message.meta.as_deref().and_then(|meta| serde_json::from_str::<serde_json::Value>(meta).ok())
+                    .is_some_and(|meta| meta["harness"].is_string()) =>
+        {
+            format!("{}Formless: {}", end_stream(streaming), message.content)
+        }
         // Scripted output is never silently wrong (#1096).
         Event::DeltasDropped { .. } => {
             eprintln!("\n[display fell behind: live text, reasoning or progress updates were skipped; final answers remain in the transcript; recorded usage and tool activity are refreshed when affected]");
@@ -879,6 +1023,22 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
             "{}Note: the model has sent nothing for {idle_secs} s. /stop stops the Run.",
             end_stream(streaming)
         ),
+        Event::ProviderRetrying {
+            reason,
+            wait_secs,
+            attempt,
+            max_attempts,
+            ..
+        } => format!(
+            "{}{}",
+            end_stream(streaming),
+            retry_announcement(reason, *wait_secs, *attempt, *max_attempts, "/stop gives up.")
+        ),
+        Event::QueueChanged { queued, .. } => format!(
+            "{}Queue changed: {}.",
+            end_stream(streaming),
+            queued_count_text(queued.len())
+        ),
         Event::InvocationStalled {
             tool_name,
             last_fraction,
@@ -900,6 +1060,221 @@ pub(crate) fn format_event(ev: &Event, streaming: &mut bool, call_label: &str) -
         // A new event lands here by default: decide whether it belongs.
         _ => return None,
     })
+}
+
+const PLAIN_CONTROL_HELP: &str = "Run controls: /retry [--model MODEL], /limit N|off, /good [comment], /bad [comment], /unrate and /queue (list queued messages). Enter on an empty line resumes a paused or interrupted Run.";
+
+#[derive(Debug, PartialEq, Eq)]
+enum PlainCommand {
+    Retry {
+        model: Option<String>,
+    },
+    Limit {
+        max_steps: Option<u32>,
+    },
+    Rate {
+        rating: String,
+        comment: Option<String>,
+    },
+    Queue,
+}
+
+fn parse_plain_command(text: &str) -> Option<Result<PlainCommand, &'static str>> {
+    let boundary = text.find(char::is_whitespace).unwrap_or(text.len());
+    let (name, raw_args) = text.split_at(boundary);
+    let args = raw_args.trim();
+    match name {
+        "/retry" => {
+            let mut words = args.split_whitespace();
+            let model = match (words.next(), words.next(), words.next()) {
+                (None, None, None) => None,
+                (Some("--model"), Some(model), None) => Some(model.to_string()),
+                _ => return Some(Err("usage: /retry [--model MODEL]")),
+            };
+            Some(Ok(PlainCommand::Retry { model }))
+        }
+        "/limit" => {
+            let max_steps = match args {
+                "off" | "none" | "0" => None,
+                "" => return Some(Err("usage: /limit N (steps) or /limit off")),
+                n => match n.parse::<u32>() {
+                    Ok(n) => Some(n),
+                    Err(_) => return Some(Err("usage: /limit N (steps) or /limit off")),
+                },
+            };
+            Some(Ok(PlainCommand::Limit { max_steps }))
+        }
+        "/good" | "/bad" | "/unrate" => Some(Ok(PlainCommand::Rate {
+            rating: match name {
+                "/good" => "good",
+                "/bad" => "bad",
+                _ => "",
+            }
+            .into(),
+            comment: (!args.is_empty()).then(|| args.to_string()),
+        })),
+        "/queue" if args.is_empty() => Some(Ok(PlainCommand::Queue)),
+        "/queue" => Some(Err("usage: /queue (lists queued messages in plain mode)")),
+        _ => None,
+    }
+}
+
+fn plain_command_request(command: PlainCommand, session_id: &str) -> Request {
+    match command {
+        PlainCommand::Retry { model } => Request::RetryRun {
+            session_id: session_id.to_string(),
+            expected_run_id: None,
+            model,
+            keep_original: true,
+        },
+        PlainCommand::Limit { max_steps } => Request::SetStepLimit {
+            session_id: session_id.to_string(),
+            max_steps,
+        },
+        PlainCommand::Rate { rating, comment } => Request::RateRun {
+            session_id: session_id.to_string(),
+            run_id: None,
+            rating,
+            comment,
+        },
+        PlainCommand::Queue => Request::GetSession {
+            id: session_id.to_string(),
+        },
+    }
+}
+
+enum ForecastControlOutcome {
+    Sent,
+    Cancelled,
+}
+
+fn forecast_control_input(request: &Request) -> Option<ForecastInput> {
+    match request {
+        Request::RetryRun {
+            session_id, model, ..
+        } => Some(ForecastInput {
+            session_id: Some(session_id.clone()),
+            model: model.clone(),
+            retry: true,
+            ..Default::default()
+        }),
+        Request::ResumeRun { session_id } => Some(ForecastInput {
+            session_id: Some(session_id.clone()),
+            resume: true,
+            ..Default::default()
+        }),
+        _ => None,
+    }
+}
+
+fn forecast_control_dispatch(
+    request: Request,
+    confirmation_enabled: bool,
+    mut send: impl FnMut(Request) -> Result<serde_json::Value>,
+    mut confirm: impl FnMut(&serde_json::Value) -> Result<bool>,
+) -> Result<ForecastControlOutcome> {
+    let Some(input) = forecast_control_input(&request) else {
+        send(request)?;
+        return Ok(ForecastControlOutcome::Sent);
+    };
+    if !confirmation_enabled {
+        send(request)?;
+        return Ok(ForecastControlOutcome::Sent);
+    }
+    let forecast = send(Request::ForecastRun {
+        input,
+        for_send: true,
+    })?;
+    if !forecast["confirmation_required"]
+        .as_bool()
+        .context("forecast response did not include confirmation_required")?
+    {
+        send(request)?;
+        return Ok(ForecastControlOutcome::Sent);
+    }
+    let id = forecast["confirmation_id"]
+        .as_str()
+        .context("forecast requires confirmation but has no consent id")?
+        .to_string();
+    if !confirm(&forecast)? {
+        return Ok(ForecastControlOutcome::Cancelled);
+    }
+    send(Request::ConfirmForecast { id })?;
+    send(request)?;
+    Ok(ForecastControlOutcome::Sent)
+}
+
+fn forecast_confirmation_prompt(forecast: &serde_json::Value) -> String {
+    let mut details = Vec::new();
+    if let (Some(p50), Some(p90)) = (
+        forecast["cost_usd"]["p50"].as_f64(),
+        forecast["cost_usd"]["p90"].as_f64(),
+    ) {
+        details.push(format!("estimated cost p50 ${p50:.4}, p90 ${p90:.4}"));
+    } else if forecast["unpriced"] == true {
+        details.push("cost estimate unavailable".into());
+    }
+    if let Some(p90) = forecast["steps"]["p90"].as_f64() {
+        details.push(format!("up to {p90:.0} steps at p90"));
+    }
+    if details.is_empty() {
+        details.push("estimate unavailable".into());
+    }
+    format!(
+        "This action requires forecast confirmation: {}. Continue? [y/N]",
+        details.join("; ")
+    )
+}
+
+fn ask_forecast_confirmation(
+    forecast: &serde_json::Value,
+    lines: &mpsc::Receiver<String>,
+    say: &impl Fn(&str),
+) -> Result<bool> {
+    say(&forecast_confirmation_prompt(forecast));
+    Ok(lines
+        .recv()
+        .is_ok_and(|answer| matches!(answer.trim().to_ascii_lowercase().as_str(), "y" | "yes")))
+}
+
+fn queue_result_lines(result: &serde_json::Value) -> Result<Vec<String>> {
+    let queued: Vec<QueuedMessage> = serde_json::from_value(result["queued_items"].clone())?;
+    if queued.is_empty() {
+        return Ok(vec!["Queue: no messages waiting.".into()]);
+    }
+    let mut lines = vec![format!("Queue: {}.", queued_count_text(queued.len()))];
+    lines.extend(
+        queued
+            .iter()
+            .enumerate()
+            .map(|(i, item)| format!("{}. {}", i + 1, display_text(&item.content))),
+    );
+    Ok(lines)
+}
+
+fn empty_line_resume(session_id: &str, state: &RunState) -> Option<Request> {
+    (!state.running && state.unfinished.is_some()).then(|| Request::ResumeRun {
+        session_id: session_id.to_owned(),
+    })
+}
+
+fn send_plain_text(
+    sends: &std::cell::RefCell<crate::client::SendTracker>,
+    client: &DaemonClient,
+    session_id: String,
+    content: String,
+) {
+    sends
+        .borrow_mut()
+        .send(client, session_id, content, SendMode::Send);
+}
+
+fn plain_rating_message(rating: &str) -> &'static str {
+    match rating {
+        "good" => "Rated the latest Run good; /unrate clears it.",
+        "bad" => "Rated the latest Run bad; /unrate clears it.",
+        _ => "Rating cleared.",
+    }
 }
 
 /// A question as plain text: its number, text and numbered options.
@@ -938,12 +1313,12 @@ pub enum ChatStart {
 /// The line-oriented client: the TUI's `--plain`/screen-reader mode and
 /// `formless chat` (SPEC §10.5).
 pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
+    let _ = Config::persist_naming_download_migration(&paths);
     let cfg = Config::load(&paths)?;
     if !cfg.provider.is_configured() {
-        eprintln!(
-            "Formless isn't set up yet: run `formless` once without --plain to choose a provider."
-        );
-        return Ok(());
+        return Err(anyhow::anyhow!(
+            formless_core::profile_setup::missing_setup_message(&paths)
+        ));
     }
     formless_core::daemon::ensure_daemon(&paths)?;
     // Told in words here too: an older or rebuilt daemon, or one without
@@ -1004,17 +1379,11 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
     let mut prompts: VecDeque<Prompt> = VecDeque::new();
     let mut reply_acks = ReplyAcks::default();
     let mut streaming = false;
-    let mut running = false;
     let mut feedback = PlainFeedback::default();
     let mut template_diagnostics = VecDeque::new();
     let mut run_state = RunState::default();
-    let mut snapshots = HashMap::new();
-    snapshots.insert(
-        client.send(Request::GetSession {
-            id: session.id.clone(),
-        }),
-        (session.id.clone(), run_state.generation, false),
-    );
+    let mut snapshots = PendingSnapshots::default();
+    request_session_snapshot(&client, &mut snapshots, &session.id, &run_state, false);
     let mut gap_refreshes: HashMap<u64, GapRefresh> = HashMap::new();
     loop {
         loop {
@@ -1037,17 +1406,18 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     }
                     say(&notice);
                 }
-                if let Some((snapshot_session, generation, explicit)) = snapshots.remove(id) {
-                    if *ok && snapshot_session == session.id {
-                        if let Some(result) = result {
-                            for text in run_state.snapshot(generation, result, explicit) {
-                                if std::mem::take(&mut streaming) {
-                                    println!();
-                                }
-                                say(&text);
-                            }
-                        }
+                for text in apply_snapshot_response(
+                    &mut snapshots,
+                    *id,
+                    &session.id,
+                    *ok,
+                    result.as_ref(),
+                    &mut run_state,
+                ) {
+                    if std::mem::take(&mut streaming) {
+                        println!();
                     }
+                    say(&text);
                 }
                 if let Some(kind) = gap_refreshes.remove(id) {
                     if *ok {
@@ -1083,11 +1453,8 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     gap_refreshes.insert(client.send(request), kind);
                 }
             }
-            match &ev {
-                Event::RunStarted { .. } => running = true,
-                Event::RunFinished { .. } | Event::RunPaused { .. } => running = false,
-                Event::SessionUpdated { session: updated } => session = updated.clone(),
-                _ => {}
+            if let Event::SessionUpdated { session: updated } = &ev {
+                session = updated.clone();
             }
             let text = feedback.notice(&ev, &mut streaming);
             if let Some(text) = text {
@@ -1225,16 +1592,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
         match templates::expand(&templates, &text) {
             Ok(Some(expanded)) => {
                 // Do not redispatch a body beginning with slash or shell syntax.
-                sends.borrow_mut().send(
-                    &client,
-                    session.id.clone(),
-                    expanded,
-                    if running {
-                        SendMode::Steer
-                    } else {
-                        SendMode::Send
-                    },
-                );
+                send_plain_text(&sends, &client, session.id.clone(), expanded);
                 continue;
             }
             Err(error) => {
@@ -1243,11 +1601,87 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
             }
             Ok(None) => {}
         }
+        if let Some(command) = parse_plain_command(&text) {
+            match command {
+                Err(usage) => say(usage),
+                Ok(PlainCommand::Retry { model }) => {
+                    let request = plain_command_request(PlainCommand::Retry { model }, &session.id);
+                    let outcome = Config::load(&paths).and_then(|config| {
+                        forecast_control_dispatch(
+                            request,
+                            config.limits.forecast_confirm_usd.is_some(),
+                            |request| wait(client.send(request)),
+                            |forecast| ask_forecast_confirmation(forecast, &lines, &say),
+                        )
+                    });
+                    match outcome {
+                        Ok(ForecastControlOutcome::Sent) => say("Retry started."),
+                        Ok(ForecastControlOutcome::Cancelled) => {
+                            say("Retry cancelled; no Run started.")
+                        }
+                        Err(error) => say(&format!("Retry: {error}")),
+                    }
+                }
+                Ok(PlainCommand::Limit { max_steps }) => {
+                    match wait(client.send(plain_command_request(
+                        PlainCommand::Limit { max_steps },
+                        &session.id,
+                    ))) {
+                        Ok(result) if result["max_steps"].is_number() => say(&format!(
+                            "Step limit set to {} steps.",
+                            result["max_steps"].as_u64().unwrap_or_default()
+                        )),
+                        Ok(_) => say("Step limit cleared."),
+                        Err(error) => say(&format!("Step limit: {error}")),
+                    }
+                }
+                Ok(PlainCommand::Rate { rating, comment }) => {
+                    match wait(client.send(plain_command_request(
+                        PlainCommand::Rate {
+                            rating: rating.clone(),
+                            comment,
+                        },
+                        &session.id,
+                    ))) {
+                        Ok(_) => say(plain_rating_message(&rating)),
+                        Err(error) => say(&format!("Rating: {error}")),
+                    }
+                }
+                Ok(PlainCommand::Queue) => {
+                    match wait(client.send(plain_command_request(PlainCommand::Queue, &session.id)))
+                        .and_then(|result| queue_result_lines(&result))
+                    {
+                        Ok(lines) => lines.iter().for_each(|line| say(line)),
+                        Err(error) => say(&format!("Queue: {error}")),
+                    }
+                }
+            }
+            continue;
+        }
         match text.as_str() {
-            "" => {}
+            "" => {
+                if let Some(request) = empty_line_resume(&session.id, &run_state) {
+                    let outcome = Config::load(&paths).and_then(|config| {
+                        forecast_control_dispatch(
+                            request,
+                            config.limits.forecast_confirm_usd.is_some(),
+                            |request| wait(client.send(request)),
+                            |forecast| ask_forecast_confirmation(forecast, &lines, &say),
+                        )
+                    });
+                    match outcome {
+                        Ok(ForecastControlOutcome::Sent) => {}
+                        Ok(ForecastControlOutcome::Cancelled) => {
+                            say("Resume cancelled; no Run started.")
+                        }
+                        Err(error) => say(&format!("Resume: {error}")),
+                    }
+                }
+            }
             "/quit" | "/exit" => break,
             "/help" => {
                 say("Commands: /new starts a Session, /sessions lists them, /switch N opens one, /stop stops the Run, /files [RUN] shows tracked changes, /rewind [PATH] attempts safe restoration, /recap shows the recorded recap, /docs [topic] gives the guides' addresses; /docs --text [topic] reads bundled Markdown, /quit exits (Runs keep going in the daemon). Anything else is sent as a message; to send text that starts with /, begin it with //.");
+                say(PLAIN_CONTROL_HELP);
                 for line in crate::user_commands_ui::help_lines(&templates) {
                     say(&line);
                 }
@@ -1286,12 +1720,7 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 }
             }
             "/recap" => {
-                snapshots.insert(
-                    client.send(Request::GetSession {
-                        id: session.id.clone(),
-                    }),
-                    (session.id.clone(), run_state.generation, true),
-                );
+                request_session_snapshot(&client, &mut snapshots, &session.id, &run_state, true);
             }
             "/stop" => {
                 client.send(Request::InterruptRun {
@@ -1302,19 +1731,13 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                 let s: SessionInfo = serde_json::from_value(wait(
                     client.send(Request::CreateSession { name: None }),
                 )?)?;
-                session = s;
-                run_state = RunState::default();
-                feedback = PlainFeedback::default();
-                client.send(Request::Subscribe {
-                    sessions: Some(vec![session.id.clone()]),
-                    deltas: true,
-                    client: Some("TUI (plain)".into()),
-                });
-                snapshots.insert(
-                    client.send(Request::GetSession {
-                        id: session.id.clone(),
-                    }),
-                    (session.id.clone(), run_state.generation, false),
+                switch_plain_session(
+                    &client,
+                    &mut session,
+                    s,
+                    &mut run_state,
+                    &mut feedback,
+                    &mut snapshots,
                 );
                 say(&format!("New Session: {}.", session.name));
             }
@@ -1338,19 +1761,13 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     .and_then(|n| list.get(n.wrapping_sub(1)))
                 {
                     Some(s) => {
-                        session = s.clone();
-                        run_state = RunState::default();
-                        feedback = PlainFeedback::default();
-                        client.send(Request::Subscribe {
-                            sessions: Some(vec![session.id.clone()]),
-                            deltas: true,
-                            client: Some("TUI (plain)".into()),
-                        });
-                        snapshots.insert(
-                            client.send(Request::GetSession {
-                                id: session.id.clone(),
-                            }),
-                            (session.id.clone(), run_state.generation, false),
+                        switch_plain_session(
+                            &client,
+                            &mut session,
+                            s.clone(),
+                            &mut run_state,
+                            &mut feedback,
+                            &mut snapshots,
                         );
                         say(&format!("Switched to {}.", session.name));
                     }
@@ -1371,20 +1788,11 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
                     .strip_prefix('/')
                     .filter(|m| m.starts_with('/'))
                     .unwrap_or(msg);
-                sends.borrow_mut().send(
-                    &client,
-                    session.id.clone(),
-                    msg.to_string(),
-                    if running {
-                        SendMode::Steer
-                    } else {
-                        SendMode::Send
-                    },
-                );
+                send_plain_text(&sends, &client, session.id.clone(), msg.to_string());
             }
         }
     }
-    if running {
+    if run_state.running {
         say("A Run is still working in the daemon; it will continue.");
     }
     Ok(())
@@ -1393,6 +1801,618 @@ pub fn run_with(paths: Paths, start: ChatStart, label: &str) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn retrying_event() -> Event {
+        serde_json::from_value(serde_json::json!({
+            "type": "provider_retrying",
+            "session_id": "s",
+            "run_id": "r",
+            "reason": "rate limited",
+            "wait_secs": 8,
+            "attempt": 2,
+            "max_attempts": 5,
+            "model": "fixture",
+            "retry_at_ms": 0
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn retry_and_queue_events_are_announced_as_plain_sentences() {
+        let retry = retrying_event();
+        let expected = "Rate limited. Retrying in 8 seconds, attempt 2 of 5. /stop gives up.";
+        let headless_expected =
+            "Rate limited. Retrying in 8 seconds, attempt 2 of 5. Ctrl-C interrupts.";
+        assert_eq!(
+            format_event(&retry, &mut false, "").as_deref(),
+            Some(expected)
+        );
+        assert_eq!(
+            LiveFeedback::default().event(&retry).as_deref(),
+            Some(headless_expected)
+        );
+
+        let mut streaming = true;
+        assert_eq!(
+            format_event(&retry, &mut streaming, "").as_deref(),
+            Some("\nRate limited. Retrying in 8 seconds, attempt 2 of 5. /stop gives up.")
+        );
+        assert!(!streaming);
+
+        let queue = Event::QueueChanged {
+            session_id: "s".into(),
+            queued: vec![QueuedMessage {
+                id: 1,
+                content: "queued".into(),
+                revision: Some(1),
+            }],
+        };
+        assert_eq!(
+            format_event(&queue, &mut false, "").as_deref(),
+            Some("Queue changed: 1 message waiting.")
+        );
+    }
+
+    #[test]
+    fn plain_retry_limit_rating_and_queue_commands_are_reserved() {
+        for (input, expected) in [
+            ("/retry", PlainCommand::Retry { model: None }),
+            (
+                "/retry --model fixture/model",
+                PlainCommand::Retry {
+                    model: Some("fixture/model".into()),
+                },
+            ),
+            ("/limit 4", PlainCommand::Limit { max_steps: Some(4) }),
+            ("/limit off", PlainCommand::Limit { max_steps: None }),
+            (
+                "/good helpful",
+                PlainCommand::Rate {
+                    rating: "good".into(),
+                    comment: Some("helpful".into()),
+                },
+            ),
+            (
+                "/bad",
+                PlainCommand::Rate {
+                    rating: "bad".into(),
+                    comment: None,
+                },
+            ),
+            (
+                "/unrate",
+                PlainCommand::Rate {
+                    rating: "".into(),
+                    comment: None,
+                },
+            ),
+            ("/queue", PlainCommand::Queue),
+        ] {
+            assert_eq!(parse_plain_command(input), Some(Ok(expected)), "{input}");
+        }
+        assert!(matches!(parse_plain_command("/retry other"), Some(Err(_))));
+        assert!(matches!(parse_plain_command("/queue rm 1"), Some(Err(_))));
+        assert!(parse_plain_command("/retryx").is_none());
+        assert!(parse_plain_command("//retry").is_none());
+        for command in ["/retry", "/limit", "/good", "/bad", "/unrate", "/queue"] {
+            assert!(PLAIN_CONTROL_HELP.contains(command), "{command}");
+        }
+    }
+
+    #[test]
+    fn plain_command_dispatch_builds_daemon_requests() {
+        let dispatch = |input| {
+            plain_command_request(parse_plain_command(input).unwrap().unwrap(), "session-a")
+        };
+        assert!(matches!(
+            dispatch("/retry --model fixture/model"),
+            Request::RetryRun { session_id, expected_run_id: None, model: Some(model), keep_original: true }
+                if session_id == "session-a" && model == "fixture/model"
+        ));
+        assert!(matches!(
+            dispatch("/limit off"),
+            Request::SetStepLimit { session_id, max_steps: None }
+                if session_id == "session-a"
+        ));
+        assert!(matches!(
+            dispatch("/good clear prose"),
+            Request::RateRun { session_id, run_id: None, rating, comment: Some(comment) }
+                if session_id == "session-a" && rating == "good" && comment == "clear prose"
+        ));
+        assert!(matches!(
+            dispatch("/bad"),
+            Request::RateRun { rating, comment: None, .. } if rating == "bad"
+        ));
+        assert!(matches!(
+            dispatch("/unrate"),
+            Request::RateRun { rating, comment: None, .. } if rating.is_empty()
+        ));
+        assert!(matches!(
+            dispatch("/queue"),
+            Request::GetSession { id } if id == "session-a"
+        ));
+
+        let (client, sent) = crate::client::DaemonClient::recording();
+        client.send(dispatch("/retry"));
+        let envelope: formless_protocol::RequestEnvelope =
+            serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(envelope.request, Request::RetryRun { .. }));
+    }
+
+    #[test]
+    fn plain_retry_and_resume_confirm_forecasts_before_dispatch() {
+        for (request, retry) in [
+            (
+                Request::RetryRun {
+                    session_id: "s".into(),
+                    expected_run_id: None,
+                    model: Some("fixture".into()),
+                    keep_original: true,
+                },
+                true,
+            ),
+            (
+                Request::ResumeRun {
+                    session_id: "s".into(),
+                },
+                false,
+            ),
+        ] {
+            let calls = std::cell::RefCell::new(Vec::new());
+            let outcome = forecast_control_dispatch(
+                request,
+                true,
+                |request| match request {
+                    Request::ForecastRun { input, for_send } => {
+                        assert!(for_send);
+                        assert_eq!(input.session_id.as_deref(), Some("s"));
+                        assert_eq!(input.retry, retry);
+                        assert_eq!(input.resume, !retry);
+                        if retry {
+                            assert_eq!(input.model.as_deref(), Some("fixture"));
+                        }
+                        calls.borrow_mut().push("preview");
+                        Ok(serde_json::json!({
+                            "confirmation_required": true,
+                            "confirmation_id": "consent",
+                            "cost_usd": {"p50": 0.01, "p90": 0.02},
+                            "steps": {"p50": 1.0, "p90": 3.0},
+                            "unpriced": false
+                        }))
+                    }
+                    Request::ConfirmForecast { id } => {
+                        assert_eq!(id, "consent");
+                        calls.borrow_mut().push("confirm");
+                        Ok(serde_json::json!({"confirmed": true}))
+                    }
+                    Request::RetryRun { .. } => {
+                        calls.borrow_mut().push("retry");
+                        Ok(serde_json::json!({"started": true}))
+                    }
+                    Request::ResumeRun { .. } => {
+                        calls.borrow_mut().push("resume");
+                        Ok(serde_json::json!({"started": true}))
+                    }
+                    _ => panic!("unexpected request"),
+                },
+                |forecast| {
+                    assert!(forecast_confirmation_prompt(forecast).contains("p90 $0.0200"));
+                    Ok(true)
+                },
+            )
+            .unwrap();
+            assert!(matches!(outcome, ForecastControlOutcome::Sent));
+            assert_eq!(
+                *calls.borrow(),
+                if retry {
+                    ["preview", "confirm", "retry"]
+                } else {
+                    ["preview", "confirm", "resume"]
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn declining_plain_forecast_does_not_dispatch_retry_or_resume() {
+        let calls = std::cell::RefCell::new(Vec::new());
+        let outcome = forecast_control_dispatch(
+            Request::ResumeRun {
+                session_id: "s".into(),
+            },
+            true,
+            |request| match request {
+                Request::ForecastRun { .. } => {
+                    calls.borrow_mut().push("preview");
+                    Ok(serde_json::json!({
+                        "confirmation_required": true,
+                        "confirmation_id": "consent"
+                    }))
+                }
+                _ => panic!("declined forecast must not dispatch control"),
+            },
+            |_| Ok(false),
+        )
+        .unwrap();
+        assert!(matches!(outcome, ForecastControlOutcome::Cancelled));
+        assert_eq!(*calls.borrow(), ["preview"]);
+    }
+
+    #[tokio::test]
+    async fn simulated_provider_retry_reaches_plain_and_headless_announcements() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn read_request(stream: &mut tokio::net::TcpStream) {
+            let mut bytes = Vec::new();
+            let mut chunk = [0; 4096];
+            loop {
+                let n = stream.read(&mut chunk).await.unwrap();
+                assert_ne!(n, 0, "provider closed before sending its request");
+                bytes.extend_from_slice(&chunk[..n]);
+                let Some(headers_end) = bytes
+                    .windows(4)
+                    .position(|window| window == b"\r\n\r\n")
+                    .map(|position| position + 4)
+                else {
+                    continue;
+                };
+                let headers = String::from_utf8_lossy(&bytes[..headers_end]);
+                let content_length = headers
+                    .lines()
+                    .find_map(|line| {
+                        let (name, value) = line.split_once(':')?;
+                        name.eq_ignore_ascii_case("content-length")
+                            .then(|| value.trim().parse::<usize>().ok())
+                            .flatten()
+                    })
+                    .unwrap_or_default();
+                if bytes.len() >= headers_end + content_length {
+                    return;
+                }
+            }
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let proxy = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            for attempt in 0..2 {
+                let (mut stream, _) = listener.accept().await.unwrap();
+                read_request(&mut stream).await;
+                let (status, content_type, retry_after, body) = if attempt == 0 {
+                    (
+                        "429 Too Many Requests",
+                        "application/json",
+                        "Retry-After: 0\r\n",
+                        r#"{"error":{"message":"rate limited"}}"#,
+                    )
+                } else {
+                    (
+                        "200 OK",
+                        "text/event-stream",
+                        "",
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                };
+                let response = format!(
+                    "HTTP/1.1 {status}\r\ncontent-type: {content_type}\r\n{retry_after}content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let config = formless_core::config::ProviderCfg {
+            base_url: "http://simulated-provider.invalid/v1".into(),
+            api_style: "chat".into(),
+            model: "fixture-model".into(),
+            proxy,
+            max_retries: 1,
+            max_backoff_secs: 0,
+            fallback_models: Vec::new(),
+            ..Default::default()
+        };
+        let captured = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let hook_capture = captured.clone();
+        let provider = formless_core::provider::Provider::new(config, "fixture-key".into())
+            .unwrap()
+            .with_retry_hook(std::sync::Arc::new(move |notice| {
+                let event: Event = serde_json::from_value(serde_json::json!({
+                    "type":"provider_retrying",
+                    "session_id":"session-a",
+                    "run_id":"run-a",
+                    "reason":notice.reason,
+                    "wait_secs":notice.wait.as_secs_f64().ceil() as u64,
+                    "attempt":notice.attempt,
+                    "max_attempts":notice.max_attempts,
+                    "model":"fixture-model",
+                    "retry_at_ms":0
+                }))
+                .unwrap();
+                let mut streaming = false;
+                let plain = format_event(&event, &mut streaming, "").unwrap();
+                let mut feedback = LiveFeedback::default();
+                let headless = feedback.event(&event).unwrap();
+                hook_capture.lock().unwrap().push((plain, headless));
+            }));
+        let answer = provider
+            .chat_stream(
+                &[],
+                &[],
+                "fixture-model",
+                None,
+                &tokio_util::sync::CancellationToken::new(),
+                |_, _| {},
+            )
+            .await
+            .unwrap();
+        server.await.unwrap();
+        assert_eq!(answer.content, "ok");
+        let (plain, headless) = captured.lock().unwrap().pop().unwrap();
+        assert!(plain.starts_with("Rate limited. Retrying in "), "{plain}");
+        assert!(plain.ends_with("/stop gives up."), "{plain}");
+        assert!(
+            headless.starts_with("Rate limited. Retrying in "),
+            "{headless}"
+        );
+        assert!(headless.ends_with("Ctrl-C interrupts."), "{headless}");
+        assert!(!headless.contains("/stop"), "{headless}");
+    }
+
+    #[test]
+    fn queue_command_lists_sanitized_message_text() {
+        let lines = queue_result_lines(&serde_json::json!({
+            "queued_items": [{"id": 1, "content": "line\n\u{001b}[31mred", "revision": 1}]
+        }))
+        .unwrap();
+        assert_eq!(lines[0], "Queue: 1 message waiting.");
+        assert_eq!(lines[1], "1. line\\n\\u{1b}[31mred");
+        assert_eq!(
+            queue_result_lines(&serde_json::json!({"queued_items": []})).unwrap(),
+            ["Queue: no messages waiting."]
+        );
+    }
+
+    #[test]
+    fn empty_enter_resumes_only_an_unfinished_idle_run() {
+        let mut state = RunState {
+            unfinished: Some(UnfinishedRun {
+                run_id: "r".into(),
+                status: "paused".into(),
+                error: String::new(),
+            }),
+            ..RunState::default()
+        };
+        assert!(matches!(
+            empty_line_resume("s", &state),
+            Some(Request::ResumeRun { session_id }) if session_id == "s"
+        ));
+        state.running = true;
+        assert!(empty_line_resume("s", &state).is_none());
+        state.running = false;
+        state.unfinished = None;
+        assert!(empty_line_resume("s", &state).is_none());
+    }
+
+    #[test]
+    fn interrupted_run_finished_event_enables_empty_enter_resume() {
+        let mut state = RunState::default();
+        assert!(state.accept(&Event::RunStarted {
+            session_id: "s".into(),
+            run_id: "r".into(),
+        }));
+        assert!(state.running);
+        assert!(state.accept(&Event::RunFinished {
+            session_id: "s".into(),
+            run_id: "r".into(),
+            status: "interrupted".into(),
+        }));
+        assert!(!state.running);
+        assert_eq!(
+            state.unfinished.as_ref().map(|run| run.status.as_str()),
+            Some("interrupted")
+        );
+        assert!(matches!(
+            empty_line_resume("s", &state),
+            Some(Request::ResumeRun { session_id }) if session_id == "s"
+        ));
+    }
+
+    #[test]
+    fn switching_to_paused_session_applies_its_snapshot_before_empty_enter() {
+        let (client, sent) = crate::client::DaemonClient::recording();
+        let mut session: SessionInfo = serde_json::from_value(serde_json::json!({
+            "id": "active",
+            "name": "active",
+            "created_at": "",
+            "updated_at": ""
+        }))
+        .unwrap();
+        let mut state = RunState::default();
+        assert!(state.accept(&Event::RunStarted {
+            session_id: "active".into(),
+            run_id: "active-run".into(),
+        }));
+        assert!(state.running);
+        let mut feedback = PlainFeedback::default();
+        let mut snapshots = PendingSnapshots::default();
+        let active_snapshot_id =
+            request_session_snapshot(&client, &mut snapshots, &session.id, &state, false);
+        let paused_snapshot_id = switch_plain_session(
+            &client,
+            &mut session,
+            serde_json::from_value(serde_json::json!({
+                "id": "paused",
+                "name": "paused",
+                "created_at": "",
+                "updated_at": ""
+            }))
+            .unwrap(),
+            &mut state,
+            &mut feedback,
+            &mut snapshots,
+        );
+        assert_eq!(session.id, "paused");
+        assert!(!state.running);
+
+        let requests: Vec<RequestEnvelope> = sent
+            .try_iter()
+            .map(|line| serde_json::from_str(&line).unwrap())
+            .collect();
+        assert_eq!(requests.len(), 3);
+        assert!(matches!(
+            &requests[0].request,
+            Request::GetSession { id } if id == "active"
+        ));
+        assert!(matches!(
+            &requests[1].request,
+            Request::Subscribe { sessions: Some(sessions), deltas: true, client: Some(client) }
+                if sessions == &["paused"] && client == "TUI (plain)"
+        ));
+        assert!(matches!(
+            &requests[2].request,
+            Request::GetSession { id } if id == "paused"
+        ));
+
+        let stale_active_snapshot = serde_json::json!({
+            "running": true,
+            "latest_run": {"run_id": "active-run", "status": "running"},
+            "unfinished_run": null,
+            "plan": []
+        });
+        assert!(apply_snapshot_response(
+            &mut snapshots,
+            active_snapshot_id,
+            &session.id,
+            true,
+            Some(&stale_active_snapshot),
+            &mut state,
+        )
+        .is_empty());
+        assert!(!state.running);
+
+        let paused_snapshot = serde_json::json!({
+            "running": false,
+            "latest_run": {"run_id": "paused-run", "status": "paused"},
+            "unfinished_run": {
+                "run_id": "paused-run",
+                "status": "paused",
+                "error": "paused for review"
+            },
+            "plan": []
+        });
+        apply_snapshot_response(
+            &mut snapshots,
+            paused_snapshot_id,
+            &session.id,
+            true,
+            Some(&paused_snapshot),
+            &mut state,
+        );
+        assert!(!state.running);
+        assert!(state.unfinished.is_some());
+        assert!(matches!(
+            empty_line_resume(&session.id, &state),
+            Some(Request::ResumeRun { session_id }) if session_id == "paused"
+        ));
+    }
+
+    #[test]
+    fn switching_to_running_session_never_enables_empty_enter_resume() {
+        let (client, _sent) = crate::client::DaemonClient::recording();
+        let mut session: SessionInfo = serde_json::from_value(serde_json::json!({
+            "id": "active",
+            "name": "active",
+            "created_at": "",
+            "updated_at": ""
+        }))
+        .unwrap();
+        let mut state = RunState::default();
+        assert!(state.accept(&Event::RunStarted {
+            session_id: "active".into(),
+            run_id: "active-run".into(),
+        }));
+        let mut feedback = PlainFeedback::default();
+        let mut snapshots = PendingSnapshots::default();
+        switch_plain_session(
+            &client,
+            &mut session,
+            serde_json::from_value(serde_json::json!({
+                "id": "running",
+                "name": "running",
+                "created_at": "",
+                "updated_at": ""
+            }))
+            .unwrap(),
+            &mut state,
+            &mut feedback,
+            &mut snapshots,
+        );
+        let running_snapshot = serde_json::json!({
+            "running": true,
+            "latest_run": {"run_id": "running-run", "status": "running"},
+            "unfinished_run": {
+                "run_id": "running-run",
+                "status": "paused",
+                "error": "stale stored metadata"
+            },
+            "plan": []
+        });
+        let request_id = *snapshots.keys().next().unwrap();
+        apply_snapshot_response(
+            &mut snapshots,
+            request_id,
+            &session.id,
+            true,
+            Some(&running_snapshot),
+            &mut state,
+        );
+        assert!(state.running);
+        assert!(state.unfinished.is_none());
+        assert!(empty_line_resume(&session.id, &state).is_none());
+    }
+
+    #[test]
+    fn active_plain_followups_use_send_mode_for_harness_queueing() {
+        let mut state = RunState::default();
+        let generation = state.generation;
+        let snapshot = serde_json::json!({
+            "running": true,
+            "latest_run": {"run_id": "active-run", "status": "running"},
+            "unfinished_run": null,
+            "plan": [],
+            "plan_state": null,
+            "last_recap": null
+        });
+        assert!(state.snapshot(generation, &snapshot, false).is_empty());
+        assert!(state.running);
+
+        let (client, sent) = crate::client::DaemonClient::recording();
+        let sends = std::cell::RefCell::new(crate::client::SendTracker::default());
+        send_plain_text(&sends, &client, "s".into(), "follow-up".into());
+        let request: RequestEnvelope = serde_json::from_str(&sent.try_recv().unwrap()).unwrap();
+        assert!(matches!(
+            request.request,
+            Request::SendMessage {
+                session_id,
+                content,
+                mode: SendMode::Send,
+                ..
+            } if session_id == "s" && content == "follow-up"
+        ));
+    }
+
+    #[test]
+    fn plain_rating_messages_describe_runs_without_emoji() {
+        assert_eq!(
+            plain_rating_message("good"),
+            "Rated the latest Run good; /unrate clears it."
+        );
+        assert_eq!(
+            plain_rating_message("bad"),
+            "Rated the latest Run bad; /unrate clears it."
+        );
+        assert_eq!(plain_rating_message(""), "Rating cleared.");
+    }
 
     fn progress(id: Option<&str>, fraction: f64) -> Event {
         Event::ToolProgress {
@@ -1733,6 +2753,23 @@ mod tests {
         assert!(!out.contains("worHello"), "{out}");
         assert!(out.contains("starts again"), "{out}");
         assert!(out.ends_with("Formless: Hello world"), "{out}");
+    }
+
+    #[test]
+    fn events_print_harness_answers_without_streaming() {
+        let message = serde_json::from_value(serde_json::json!({
+            "id":"m", "session_id":"s", "seq":2, "role":"assistant",
+            "content":"harness reply", "created_at":"", "meta":"{\"harness\":\"Claude\"}"
+        }))
+        .unwrap();
+        let appended = Event::MessageAppended {
+            session_id: "s".into(),
+            message,
+        };
+        assert_eq!(
+            format_event(&appended, &mut false, "").as_deref(),
+            Some("Formless: harness reply")
+        );
     }
 
     #[test]
