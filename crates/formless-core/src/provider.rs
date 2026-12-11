@@ -5445,17 +5445,8 @@ fn retry_after_at(
     headers: &reqwest::header::HeaderMap,
     now: chrono::DateTime<chrono::Utc>,
 ) -> Option<Duration> {
-    let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
-    if let Some(v) = header("retry-after") {
-        if let Ok(secs) = v.trim().parse::<f64>() {
-            if let Some(wait) = retry_seconds(secs) {
-                return Some(wait);
-            }
-        }
-        if let Ok(at) = chrono::DateTime::parse_from_rfc2822(v.trim()) {
-            let wait = at.signed_duration_since(now);
-            return Some(wait.to_std().unwrap_or_default());
-        }
+    if let Some(wait) = retry_after_header(headers, now) {
+        return Some(wait);
     }
     headers
         .iter()
@@ -5469,6 +5460,22 @@ fn retry_after_at(
             parse_reset_duration(raw)
         })
         .max()
+}
+
+pub(crate) fn retry_after_header(
+    headers: &reqwest::header::HeaderMap,
+    now: chrono::DateTime<chrono::Utc>,
+) -> Option<Duration> {
+    let value = headers
+        .get(reqwest::header::RETRY_AFTER)?
+        .to_str()
+        .ok()?
+        .trim();
+    if let Ok(seconds) = value.parse::<f64>() {
+        return retry_seconds(seconds);
+    }
+    let at = chrono::DateTime::parse_from_rfc2822(value).ok()?;
+    Some(at.signed_duration_since(now).to_std().unwrap_or_default())
 }
 
 // Finite negatives retain the zero-wait behavior. Non-finite or overflowing
