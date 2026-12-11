@@ -2819,12 +2819,31 @@ None ship by default (principle 1).
   `test`, `login`, `logout`; TUI `/mcp` (and `/mcp restart NAME`); the web
   Settings view lists servers with Restart/Remove.
 - **State and logs.** `McpServerInfo.state` is `disabled`, `ready`
-  (running), `idle` (starts on first use), `failed` (the last start or
-  call failed) or `auth needed` (the error is a 401 / missing login).
+  (running without a recorded error), `idle` (starts on first use),
+  `failed` (the latest start, sync, or call failed) or `auth needed` (an
+  HTTP request or its local OAuth credential path has a structured
+  auth-required failure, such as a resource-server 401/403, a stored login
+  bound to a different URL, a missing refresh token, or structured
+  `invalid_grant`). A missing stored login alone does not make a server
+  `auth needed`. The separate `logged_in` flag reports whether OAuth
+  credentials are stored; it does not determine server state.
+  `last_error_at` is the Unix timestamp in seconds;
+  `last_error_http_status` records an HTTP response status when present and
+  `last_error_requires_auth` records the structured auth-required
+  classification, which can also come from local OAuth credential checks.
+  Connection-identity config changes or explicit stops clear the error.
+  Filter-only `disabled_tools` edits do not change connection identity or,
+  by themselves, clear an error; a successful re-sync clears it. On a
+  connection-identity change, old tool definitions are retired; a server
+  that was running is synced against the new config, while an idle server
+  stays unstarted. A dead connection is
+  reaped immediately, but its fresh error remains visible until the idle
+  interval expires; a successful sync/call also clears it. Error text does
+  not determine the state.
   `McpServerLog {name, lines?}` returns the end of the server's stderr
   log (`formless mcp log NAME`, TUI `/mcp log NAME` in the pager, web Log
-  button); the web shows Login (the `formless mcp login` command) for
-  `auth needed`.
+  button); the web shows Login (the `formless mcp login` command) only for
+  HTTP servers in `auth needed`.
 - **Listing costs and access.** `ListMcpTools {name}` returns each live
   server Tool and each still-active stored registry Tool omitted from the
   server's latest listing, with its `enabled` state, `listed_in_new_session_prefix` and
@@ -2848,8 +2867,9 @@ None ship by default (principle 1).
   next actual compaction, when the cached prefix is rebuilt. Replacement
   filler may occupy freed prefix slots, so disabling a Tool does not guarantee
   a net reduction in prefix tokens. If sync is pending, new Sessions do not
-  reflect the availability change until sync succeeds. CLI, TUI, and web
-  report this timing and the affected Session costs.
+  reflect the availability change until sync succeeds. A successful
+  `ListMcpTools` retries pending filter changes without republishing unrelated
+  Tools. CLI, TUI, and web report this timing and the affected Session costs.
 - **Catalog safety.** Every packaged stdio entry pins an exact npm/PyPI version.
   Catalog lists and Add review show its command/URL and warn that stdio entries
   download and run registry code on first use; Add requires explicit execution
