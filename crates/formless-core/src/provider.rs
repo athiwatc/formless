@@ -953,14 +953,8 @@ impl ChatTerminal {
     }
 }
 
-fn response_served_model(value: &Value) -> Option<&str> {
-    value
-        .get("model")
-        .and_then(Value::as_str)
-        .filter(|model| !model.trim().is_empty())
-}
-
 async fn completed_json(
+    cfg: &ProviderCfg,
     resp: reqwest::Response,
     mut permit: BreakerPermit,
     context: &'static str,
@@ -968,10 +962,18 @@ async fn completed_json(
     match resp.json::<Value>().await {
         Ok(value) => {
             permit.success();
-            if let (Some(model), Some(accounting)) =
-                (response_served_model(&value), permit.accounting.as_mut())
-            {
-                accounting.model = model.to_string();
+            let usage = Usage::parse(&value["usage"]);
+            if let (Some(model), Some(accounting)) = (
+                Provider::provider_reported_model(&value),
+                permit.accounting.as_mut(),
+            ) {
+                // Keep the dispatched tariff when a gateway reports an unpriced model.
+                if usage.as_ref().and_then(|u| u.cost).is_some()
+                    || cfg.price_for_physical(model).is_some()
+                    || cfg.price_for_physical(&accounting.model).is_none()
+                {
+                    accounting.model = model.to_string();
+                }
             }
             if value.get("error").is_none_or(Value::is_null) && value["status"] != "failed" {
                 if let Some(routing) = permit.accounting.as_ref().and_then(|a| a.routing.as_ref()) {
@@ -979,7 +981,7 @@ async fn completed_json(
                 }
             }
             permit.account_usage(
-                Usage::parse(&value["usage"]),
+                usage,
                 value.get("error").is_none_or(Value::is_null) && value["status"] != "failed",
                 true,
             )?;
@@ -2872,7 +2874,7 @@ impl Provider {
                 dispatch.post_provider(&mut body, None, true).await?;
             let unknown = permit.accounting.as_ref().is_some_and(|a| a.unknown_cost);
             (
-                completed_json(resp, permit, "parse Messages response").await?,
+                completed_json(&dispatch.cfg, resp, permit, "parse Messages response").await?,
                 served,
                 used_fallback,
                 unknown,
@@ -2971,7 +2973,7 @@ impl Provider {
             self.post_provider(body, effort, true).await?;
         let unknown = permit.accounting.as_ref().is_some_and(|a| a.unknown_cost);
         Ok((
-            completed_json(resp, permit, "parse chat completion").await?,
+            completed_json(&self.cfg, resp, permit, "parse chat completion").await?,
             served,
             used_fallback,
             unknown,
@@ -4272,7 +4274,7 @@ impl Provider {
             }
             break (resp, permit);
         };
-        let v = completed_json(resp, permit, "parse /compact").await?;
+        let v = completed_json(&self.cfg, resp, permit, "parse /compact").await?;
 
         for key in ["summary", "output", "content"] {
             if let Some(s) = v[key].as_str() {
@@ -5646,7 +5648,7 @@ async fn probe_tool_call(p: &Provider, model: &str, tool: &Value, forced: bool) 
             b["tool_choice"] = json!({"type": "any"});
         }
         let (resp, _, _, _, permit) = p.post_provider(&mut b, None, false).await?;
-        let v = completed_json(resp, permit, "parse probe response").await?;
+        let v = completed_json(&p.cfg, resp, permit, "parse probe response").await?;
         p.observe_probe_model(&v);
         return Ok(!crate::anthropic::response_parts(&v).1.is_empty());
     }
@@ -5674,7 +5676,7 @@ async fn probe_tool_call(p: &Provider, model: &str, tool: &Value, forced: bool) 
         b
     };
     let (resp, _, _, _, permit) = p.post_provider(&mut body, None, false).await?;
-    let v = completed_json(resp, permit, "parse probe response").await?;
+    let v = completed_json(&p.cfg, resp, permit, "parse probe response").await?;
     p.observe_probe_model(&v);
     if p.cfg.responses() {
         return Ok(!responses_tool_calls(&v).is_empty());
