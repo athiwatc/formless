@@ -2686,7 +2686,7 @@ async fn topic_orchestrator_fixture_duplicate_cancel_kills_cli_and_prevents_late
         .await
         .unwrap();
     assert_eq!(task.await.unwrap().unwrap()["status"], "cancelled");
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert!(probe_fixture_pid(pid).is_err());
     assert!(f
         .daemon()
         .run_topic_step_until_done(&session, &args, &CancellationToken::new())
@@ -2740,7 +2740,7 @@ async fn topic_shutdown_cancels_live_step_token_and_harness() {
     f.daemon().request_shutdown();
     assert!(token.is_cancelled());
     assert_eq!(running.await.unwrap().unwrap()["status"], "cancelled");
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert!(probe_fixture_pid(pid).is_err());
 }
 
 #[tokio::test]
@@ -2784,10 +2784,8 @@ async fn topic_interrupt_run_stops_live_harness_and_releases_chat() {
         .await
         .unwrap();
     settled(&f, &session).await;
-    wait_until(
-        || unsafe { libc::kill(pid, 0) } == -1 && f.daemon().topic_steps.locked().is_empty(),
-    )
-    .await;
+    wait_until(|| probe_fixture_pid(pid).is_err() && f.daemon().topic_steps.locked().is_empty())
+        .await;
     assert!(f.daemon().topic_steps.locked().is_empty());
     assert!(!f.daemon().shutdown.is_cancelled());
     server.abort();
@@ -2973,7 +2971,7 @@ assert sys.stdin.readline() == ""
             .unwrap()
             .parse::<i32>()
             .unwrap();
-        assert_eq!(unsafe { libc::kill(pid, 0) }, 0);
+        assert!(probe_fixture_pid(pid).is_ok());
         f.daemon().shutdown.cancel();
         Some(pid)
     } else {
@@ -2987,7 +2985,7 @@ assert sys.stdin.readline() == ""
     if let Some(pid) = pid {
         assert_eq!(result["status"], "cancelled", "{result}");
         assert_eq!(result["summary"], "Muse Code run cancelled");
-        wait_until(|| unsafe { libc::kill(pid, 0) } == -1).await;
+        wait_until(|| probe_fixture_pid(pid).is_err()).await;
         return;
     }
     assert_eq!(result["status"], "succeeded", "{result}");
@@ -3148,7 +3146,7 @@ async fn topic_orchestrator_fixture_recover_stops_live_harness_before_retry() {
         .await
         .unwrap();
     task.await.unwrap().unwrap();
-    assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+    assert!(probe_fixture_pid(pid).is_err());
     assert_eq!(
         state(&f, &topic.id).attempts[0].status,
         TopicAttemptStatus::Abandoned
@@ -3778,6 +3776,16 @@ while True:
     path
 }
 
+fn probe_fixture_pid(pid: i32) -> std::io::Result<()> {
+    // SAFETY: kill takes scalar arguments. Signal zero queries the fixture process
+    // without delivering a signal. Read errno immediately if the query fails.
+    if unsafe { libc::kill(pid, 0) } == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
 fn pid_is_running(pid: i32) -> bool {
     #[cfg(target_os = "linux")]
     if std::fs::read_to_string(format!("/proc/{pid}/stat"))
@@ -3790,7 +3798,7 @@ fn pid_is_running(pid: i32) -> bool {
     {
         return false;
     }
-    unsafe { libc::kill(pid, 0) == 0 }
+    probe_fixture_pid(pid).is_ok()
 }
 
 struct CwdFixtureDir(PathBuf);
@@ -4345,7 +4353,7 @@ async fn topic_orchestrator_fixture_antigravity_step_reaches_acp_with_permission
                 .unwrap()
                 .parse()
                 .unwrap();
-            assert_eq!(unsafe { libc::kill(pid, 0) }, -1);
+            assert!(probe_fixture_pid(pid).is_err());
             let paths = std::fs::read_to_string(f.root.join("agy-paths")).unwrap();
             let observed: Vec<_> = paths.lines().collect();
             let expected = executable.to_string_lossy();
@@ -4462,8 +4470,8 @@ while True:
 }
 
 fn grok_fixture_process_stopped(pid: i32) -> bool {
-    if unsafe { libc::kill(pid, 0) } == -1 {
-        return std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH);
+    if let Err(error) = probe_fixture_pid(pid) {
+        return error.raw_os_error() == Some(libc::ESRCH);
     }
     #[cfg(target_os = "linux")]
     {
@@ -4485,7 +4493,7 @@ fn grok_fixture_pid(path: &std::path::Path) -> Option<i32> {
         .trim()
         .parse::<i32>()
         .ok()
-        .filter(|pid| *pid > 0)
+        .filter(|pid| *pid > 1)
 }
 
 struct GrokFixtureProcessGuard {
@@ -4499,10 +4507,14 @@ impl GrokFixtureProcessGuard {
     fn terminate(&self) {
         self.cancel.cancel();
         if let Some(pid) = grok_fixture_pid(&self.agent_pid_path) {
+            // SAFETY: grok_fixture_pid excludes special IDs 0 and 1, so the
+            // negative fixture leader PID selects a single process group.
             unsafe { libc::kill(-pid, libc::SIGKILL) };
         }
         for path in [&self.agent_pid_path, &self.child_pid_path] {
             if let Some(pid) = grok_fixture_pid(path) {
+                // SAFETY: grok_fixture_pid accepts only positive fixture PIDs,
+                // so this request addresses one process.
                 unsafe { libc::kill(pid, libc::SIGKILL) };
             }
         }

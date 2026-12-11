@@ -441,6 +441,8 @@ mod tests {
             .share_mode(7)
             .open(&path)
             .unwrap();
+        // SAFETY: file keeps the WRITE_DAC handle live. The null DACL is the
+        // change under test; owner, group and SACL are unused for these flags.
         let result = unsafe {
             SetSecurityInfo(
                 file.as_raw_handle(),
