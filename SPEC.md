@@ -2783,10 +2783,13 @@ None ship by default (principle 1).
   calls in a Tool, never a 1:1 pass-through.
 - **HTTP transport** (`transport = "http"`, `url`, static `headers`):
   Streamable HTTP (every message POSTed; the answer comes back as the JSON
-  body or an SSE body; `Mcp-Session-Id` carried; 429/5xx retried with
-  jittered backoff). A 404 for a request carrying a session ID causes one
-  fresh initialize/initialized handshake and one retry; ambiguous transport
-  failures are not replayed. Stopping or dropping a session sends a best-effort
+  body or an SSE body; `Mcp-Session-Id` carried; only initialization, ping, list, read and prompt-get
+  requests retry 429/5xx responses. They honor Retry-After on 429/503 up to
+  30 seconds and otherwise use jittered backoff). A session-ID 404 triggers
+  one fresh handshake. Only those idempotent requests can be repeated after
+  recovery or a 401 token refresh. Tool calls, notifications, and server
+  replies are sent at most once. Configure the final server URL directly;
+  MCP clients refuse HTTP redirects. Stopping or dropping a session sends a best-effort
   DELETE with its session ID; 405 is accepted. The client falls back to the
   legacy HTTP+SSE transport (GET event stream announcing an `endpoint`) when
   the initialize POST is refused with 404/405.
@@ -3059,7 +3062,14 @@ suite cannot measure preferences.
 
 - **Built-ins:** `remember({text, scope?})` saves a note of at most 300
   characters. `scope` is `global` (the default) or
-  `project:<absolute path>`. A duplicate (same scope, same text ignoring
+  `project:<absolute path>`. Project scopes use a native absolute filesystem
+  path and are limited to 4,096 UTF-8 bytes including the prefix. Whitespace,
+  control characters and bidirectional text controls are refused. Local paths
+  are canonicalised when resolvable (including symlinks). Missing paths and
+  Windows UNC shares are normalised lexically; the daemon does not contact a
+  network share to validate a memory label. Normalisation removes redundant
+  separators, dot components and trailing separators except at a root. Legacy
+  scopes that fail validation are excluded from newly rendered prompts. A duplicate (same scope, same text ignoring
   case and spacing) refreshes the existing note without changing its enabled
   state; if it is disabled, the agent and user are told it remains off.
   `forget({id})` deletes one.
@@ -3379,7 +3389,7 @@ safety bounds are stated explicitly.
 ### 8.4 Sandboxed replay (the promotion gate)
 
 - Before contacting the candidate-generation provider, freeze a **server-owned
-  replay manifest** from recent terminal success/failure Invocations. Selection
+  replay manifest** from recent terminal success/failure Invocations of the base version. The trigger window also uses only the current version. Selection
   is independent of outcome: there is no balancing or oversampling of failures.
   `optimiser.replay_pool_limit` defaults to 200 unique inputs (2–512). Scan
   four times that many recent records, then continue if the pool is short of
@@ -3430,8 +3440,12 @@ safety bounds are stated explicitly.
 - A Tool that genuinely requires live network to replay is marked
   **replay-limited**; its Candidate can only be promoted with explicit user
   approval in the TUI, never automatically. A Candidate with an `mcp:`
-  Capability is replay-limited too: what it sends a server can't be
-  checked offline.
+  Capability is replay-limited too. Either arm can require this approval.
+  The same approval applies to process,
+  LLM, agent, environment, clipboard, notifications, harness access and sensitive
+  reads. A recorded success counts as a regression when the baseline passes and
+  the Candidate fails on the same replay input. Shared sandbox denials count
+  as paired failures. All improvement and significance gates still apply.
 
 ### 8.5 Promotion
 
@@ -3448,7 +3462,9 @@ safety bounds are stated explicitly.
   capability-widening, schema-breaking and replay-limited approval gates still
   compose with this decision; no evidence label grants approval authority.
 - Promotion is atomic: running Invocations finish on their starting version;
-  subsequent Invocations use the promoted version. Every version is retained
+  subsequent Invocations use the promoted version. A version-write failure leaves
+  the current version intact and records a failed attempt and audit entry. Only
+  attempts awaiting approval accept a promotion decision. Every version is retained
   with **one-action rollback** in the Tool browser. Promotions, rollbacks,
   Candidate discards, and `needs attention` flags are audit-logged (§14).
 
@@ -6539,11 +6555,27 @@ platform APIs leave the feature inactive and do not retry automatically.
   builds one. On the relay it includes the pairing key, still only in the
   fragment, and the menu says so. Locally the login token is single-use,
   so the link is just `#s=…` and opens in a browser already signed in.
+  **Message links and Find:** the message menu copies `#s=<session-id>&m=<seq>`
+  without a pairing key. In a connected browser, the link or a Session search
+  result opens the destination, expands its Tool details and briefly highlights
+  the message. Find in Session (Ctrl/Cmd+F or the Find control) searches the
+  loaded messages and Tool inputs/results, including unmounted rows.
+  Previous/Next moves between occurrences. Back dismisses the top dialog
+  or mobile drawer before returning to a previous Session or view in this tab.
+  **Long transcripts:** the web client mounts a sliding window of 16 messages
+  for Sessions with at least 64 messages. Scroll or use the earlier/later
+  controls to move the window. When viewport observation is available,
+  message bodies are built near the visible area, across animation frames.
+  Without it, the same window is rendered eagerly. Collapsed historical
+  Tool calls and results build their full payload the first time they open.
   The page is an installable app: a web manifest and icons, and a service
   worker (`/sw.js`) with a content-derived build ID and a build-specific shell
   cache. The index pins the app script, stylesheet, transport module, manifest
-  and icons to its content-derived build ID. Installation fetches the full
-  pinned shell, including Mermaid, and caches it only when every response's
+  and icons to its content-derived build ID. Installation fetches the pinned
+  shell, including Mermaid unless the browser reports data saving or a slow
+  connection (slow-2g, 2g, or 3g). On those connections, diagrams show their
+  source and offer **Render diagram**; the renderer is fetched on demand.
+  Installation caches the selected assets only when every response's
   `x-formless-build-id` matches the worker; a failed or mixed-build install is
   rejected and its partial cache is discarded. Current-build shell assets are
   served cache-first with background revalidation, and a response from another

@@ -2045,8 +2045,8 @@
       text += chunk.data;
     }
     const ranges = [];
-    const haystack = foldMap(text),
-      needle = foldMap(query).folded;
+    const haystack = foldMap(text, foldSearchCharacter),
+      needle = foldMap(query, foldSearchCharacter).folded;
     if (!needle) return;
     for (let offset = 0, at; (at = haystack.folded.indexOf(needle, offset)) >= 0; offset = at + needle.length)
       ranges.push([haystack.from[at], haystack.from[at + needle.length]]);
@@ -2073,6 +2073,8 @@
     S.messageFocusTicket = ticket;
     if (S.current !== target.session || S.sessionLoad?.status === "pending") await openSession(target.session);
     if (S.messageFocusTicket !== ticket || S.current !== target.session) return;
+    // Same-Session hits skip openSession(), but the mobile drawer still covers the destination.
+    if ($("sidebar").classList.contains("open")) closeSidebar();
     if (S.view !== "chat") setView("chat");
     const index = S.messages.findIndex(m => m.seq === target.seq);
     if (index < 0) {
@@ -2135,15 +2137,16 @@
     const box = $("message-find"),
       query = $("message-query").value.trim(),
       hits = [];
-    const needle = foldMap(query).folded;
+    const needle = foldMap(query, foldSearchCharacter).folded;
     if (needle)
       for (const m of S.messages) {
         let calls = [];
         try {
-          calls = JSON.parse(m.meta || "{}")?.tool_calls || [];
+          const parsed = JSON.parse(m.meta || "{}")?.tool_calls;
+          if (Array.isArray(parsed)) calls = parsed;
         } catch (_) {}
-        const fields = [m.content, ...calls.flatMap(call => [call.function?.name, call.function?.arguments])];
-        const text = foldMap(fields.filter(Boolean).join("\n")).folded;
+        const fields = [m.content, ...calls.flatMap(call => [call?.function?.name, call?.function?.arguments])];
+        const text = foldMap(fields.filter(Boolean).join("\n"), foldSearchCharacter).folded;
         for (let offset = 0, i = 0, at; (at = text.indexOf(needle, offset)) >= 0; offset = at + needle.length)
           hits.push({ seq: m.seq, occurrence: i++ });
       }
@@ -5737,7 +5740,7 @@
   // Retain an overlapping portion so the reading anchor survives a shift.
   function historyWindow(box) {
     const count = S.messages.length, size = 16;
-    if (count < 64 || typeof IntersectionObserver !== "function") return { rows: S.messages };
+    if (count < 64) return { rows: S.messages };
     let view = historyRender.window;
     if (!view || view.session !== S.current) {
       const saved = reading.anchor?.candidates.find(candidate => candidate.id)?.id;

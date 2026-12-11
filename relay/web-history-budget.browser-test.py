@@ -80,6 +80,16 @@ try:
         page.wait_for_selector(".diagram-img", state="attached")
         assert len(vendor) == 1, vendor
         print("500 messages, 20 diagrams, 4x CPU throttle; longest observed task", max(tasks, default=0), "ms")
+        # An embedded browser without IntersectionObserver still bounds the
+        # transcript. The mounted window builds eagerly and remains navigable.
+        page.add_init_script("window.IntersectionObserver = undefined")
+        page.reload()
+        page.evaluate("prepareFixture(); openFixtureHistory()")
+        page.wait_for_selector('[data-message-id="fixture-499"] .md', state="attached")
+        assert 1 < page.locator(".msg").count() <= 16
+        page.get_by_role("button", name="Show earlier messages").evaluate("button=>button.click()")
+        assert page.locator('[data-message-id="fixture-499"]').count() == 0
+        assert 1 < page.locator(".msg").count() <= 16
         browser.close()
 finally:
     server.shutdown()

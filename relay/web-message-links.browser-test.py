@@ -30,13 +30,14 @@ try:
             S.sessions=[{id:"A",name:"First"},{id:"B",name:"Second"}];
             const data = Object.fromEntries(S.sessions.map(s=>[s.id,Array.from({length:200},(_,seq)=>({
               id:s.id+"-"+seq,seq,role:seq===5 ? "tool" : "assistant",
-              content:seq===5 ? "one searchable payload" : seq===150 ? "a second searchable message" : "Message "+seq,
+              content:seq===5 ? "one searchable payload" : seq===150 ? "a second searchable message" :
+                seq===85 ? "ข่าว" : seq===86 ? "ข้าว" : "Message "+seq,
               meta:seq===5 ? JSON.stringify({name:"fixture"}) : null
             }))]));
             S.current="A"; S.messages=data.A; S.sessionLoad={id:"A",status:"loaded"};
             request=async r=>r.type==="session_usage" ? {runs:0,total:{steps:0}} : {};
             act=async r=>r.type==="get_session" ? {session:S.sessions.find(s=>s.id===r.id),messages:data[r.id]} : null;
-            window.showHits=()=>renderSearch([{session_id:"B",session_name:"Second",seq:5,snippet:"searchable",role:"tool"}],"searchable");
+            window.showHits=(session="B")=>renderSearch([{session_id:session,session_name:session==="B"?"Second":"First",seq:5,snippet:"searchable",role:"tool"}],"searchable");
             window.fixtureModal=()=>modal("Test modal","Body");
             renderHistory(); renderChrome(); S.navigation.changed();
           };
@@ -51,6 +52,9 @@ try:
         assert page.locator("#message-find-count").inner_text() == "1 of 2"
         query.press("Enter")
         page.wait_for_selector('[data-message-id="A-150"] mark.message-find-match')
+        query.fill("ข้าว")
+        assert page.locator("#message-find-count").inner_text() == "1 of 1", page.locator("#message-find-count").inner_text()
+        page.wait_for_selector('[data-message-id="A-86"] mark.message-find-match')
         query.press("Escape")
         assert not page.locator("#message-find").is_visible()
         page.evaluate("location.hash='s=A&m=5'")
@@ -59,6 +63,11 @@ try:
         row.locator(".msg-menu").evaluate("el=>el.click()")
         page.get_by_role("menuitem", name="Copy link", exact=True).click()
         assert page.evaluate("navigator.clipboard.readText()").endswith("/#s=A&m=5")
+        page.get_by_role("button",name="Sessions",exact=True).click()
+        page.evaluate("showHits('A')")
+        page.locator("#search-results .hit").click()
+        page.wait_for_selector('[data-message-id="A-5"] mark.message-find-match')
+        assert not page.locator("#sidebar").evaluate("el=>el.classList.contains('open')"), "same-Session hit left drawer covering the destination"
         page.get_by_role("button",name="Sessions",exact=True).click()
         page.evaluate("showHits()")
         page.locator("#search-results .hit").click()
