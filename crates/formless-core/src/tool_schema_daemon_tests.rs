@@ -242,6 +242,153 @@ fn legacy_object_input_schemas_are_omitted_from_provider_definitions() {
     std::fs::remove_dir_all(root).unwrap();
 }
 
+#[tokio::test]
+async fn agent_retire_tool_previews_dependents_and_requires_confirmation() {
+    let _env = crate::credential_env::EnvGuard::isolated();
+    let root = std::env::temp_dir().join(format!(
+        "formless-agent-retire-impact-{}",
+        uuid::Uuid::new_v4()
+    ));
+    let paths = Paths::from_dirs(root.join("data"), root.join("config")).unwrap();
+    Config::default().save(&paths).unwrap();
+    let daemon = Arc::new(Daemon::new(paths.clone()).unwrap());
+    let (session_id, run_id) = daemon
+        .with_store(|st| {
+            let (target, _) = st.create_tool_version(
+                "target",
+                "fixture target",
+                "{}",
+                "{}",
+                "function run() { return 'target'; }",
+                &Capabilities::default(),
+                64,
+                "fixture",
+            )?;
+            let (caller, _) = st.create_tool_version(
+                "caller",
+                "fixture caller",
+                "{}",
+                "{}",
+                "function run() { return tools.call('target', {}); }",
+                &Capabilities::default(),
+                64,
+                "fixture",
+            )?;
+            let session = st.create_session(None)?.id;
+            let unrelated = st
+                .create_session(Some("unrelated private fixture".into()))?
+                .id;
+            st.load_session_tools(&unrelated, std::slice::from_ref(&target.id), "found")?;
+            st.load_session_tools(&session, &[target.id.clone(), caller.id], "found")?;
+            let run = st.create_run(&session)?;
+            Ok((session, run))
+        })
+        .unwrap();
+    let cfg = daemon.config().unwrap();
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    let cancel = CancellationToken::new();
+    let denied = HashMap::new();
+    let invalid_reason_call = ToolCall {
+        id: "retire-invalid-reason".into(),
+        name: toolreg::RETIRE_TOOL.into(),
+        arguments: json!({"name":"target", "reason":"   ", "confirm":true}).to_string(),
+    };
+    let (invalid_reason_result, failed) = daemon
+        .dispatch_call(
+            &session_id,
+            &run_id,
+            &invalid_reason_call,
+            &cfg,
+            &cancel_flag,
+            &cancel,
+            &denied,
+        )
+        .await;
+    assert!(failed, "{invalid_reason_result}");
+    assert!(invalid_reason_result.contains("meaningful reason"));
+
+    let direct_confirm_call = ToolCall {
+        id: "retire-direct-confirm".into(),
+        name: toolreg::RETIRE_TOOL.into(),
+        arguments: json!({
+            "name":"target",
+            "reason":"fixture lifecycle preview",
+            "confirm":true
+        })
+        .to_string(),
+    };
+    let (first_result, failed) = daemon
+        .dispatch_call(
+            &session_id,
+            &run_id,
+            &direct_confirm_call,
+            &cfg,
+            &cancel_flag,
+            &cancel,
+            &denied,
+        )
+        .await;
+    assert!(!failed, "{first_result}");
+    let first_result: Value = serde_json::from_str(&first_result).unwrap();
+    assert_eq!(first_result["retired"], false);
+    assert_eq!(first_result["requires_confirmation"], true);
+    assert_eq!(first_result["dependent_count"], 1);
+    let confirmation_token = first_result["confirmation_token"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(first_result["impact"]["dependents"][0]["name"], "caller");
+    assert_eq!(first_result["impact"]["sessions"][0]["id"], session_id);
+    assert_eq!(
+        first_result["impact"]["sessions"].as_array().unwrap().len(),
+        1
+    );
+    assert!(
+        !daemon
+            .with_store(|st| st.get_tool_by_name("target"))
+            .unwrap()
+            .unwrap()
+            .0
+            .retired
+    );
+
+    let confirm_call = ToolCall {
+        id: "retire-confirm".into(),
+        name: toolreg::RETIRE_TOOL.into(),
+        arguments: json!({
+            "name":"target",
+            "reason":"fixture lifecycle preview",
+            "confirm":true,
+            "confirmation_token":confirmation_token
+        })
+        .to_string(),
+    };
+    let (confirmed_result, failed) = daemon
+        .dispatch_call(
+            &session_id,
+            &run_id,
+            &confirm_call,
+            &cfg,
+            &cancel_flag,
+            &cancel,
+            &denied,
+        )
+        .await;
+    assert!(!failed, "{confirmed_result}");
+    let confirmed_result: Value = serde_json::from_str(&confirmed_result).unwrap();
+    assert_eq!(confirmed_result["retired"], "target");
+    assert!(
+        daemon
+            .with_store(|st| st.get_tool_by_name("target"))
+            .unwrap()
+            .unwrap()
+            .0
+            .retired
+    );
+    drop(daemon);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
 #[test]
 fn invalid_legacy_schema_does_not_consume_provider_filler_slots() {
     let store = Store::open_in_memory().unwrap();
